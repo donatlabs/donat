@@ -42,3 +42,18 @@ Operators get a fail-fast metadata error instead of a broken MCP resource.
 The Petshop MCP example publishes only the supported tool contract. Adding
 schema resources later is an intentional protocol feature, not a metadata-only
 toggle.
+
+## Later, 2026-11-28: the flag stays reserved, and the schema is served as a tool
+
+`resources.schema.enabled: true` is still rejected at load, for the reason
+above: there is still no resources capability, no `resources/list` and no
+`resources/read`. A role-scoped schema description now exists, but as a *tool*,
+`describe_schema`, published by the `context:` section of `mcp.yaml`
+([[015-engine-owned-context-tools-are-published-through-mcp-yaml]]) — tools
+are the one primitive every client implements, and several clients implement
+no resources at all. The reserved flag was deliberately not reused as that
+switch, because it names a resource and would then mean two things. A future
+resources mirror serves the same text `describe_schema` serves for the
+session's role, may be turned on by this flag, and must still arrive with the
+capabilities, discovery, read dispatch and fixtures this decision requires in
+one change.

@@ -102,6 +102,16 @@ the role can't touch simply errors through the normal permission path).
 **Auth.** The MCP HTTP request carries the same headers; `resolve_session`
 applies. No tool can bypass a role.
 
+**What the agent knows.** A deployment with `mcp.yaml` may add a `context:`
+section and a `knowledge/` directory of prose rules and worked examples beside
+its metadata. The section publishes five engine-owned, read-only tools —
+`get_instructions`, `recall_queries`, `get_context`, `describe_schema`,
+`list_stored_queries` — that serve, per role and from what was loaded at boot,
+the rules and worked examples that name the caller's role and a description of
+the tables and columns the tools published to the caller reach. They run no
+SQL and no model. See
+[[decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]].
+
 ## Conformance
 
 TDD-first, same harness. Two extensions to `crates/conformance`:

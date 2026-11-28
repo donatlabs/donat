@@ -53,6 +53,7 @@ register does not waive upstream obligations.
 | CSV-1.4.0 | crates.io package `csv` 1.4.0 | compiled dependency; record reading only | Unlicense OR MIT; Donat selects MIT | compiled dependency only; no upstream source is copied; the header binding, the row bounds, and the coercion rules are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_is_deterministic` |
 | ZIP-8.6.0 | crates.io package `zip` 8.6.0 | compiled dependency; central-directory reading and deflate extraction, with `default-features = false` so `deflate` is the only compression method built | MIT | compiled dependency only; no upstream source is copied; the ordered bounds — entry count and declared expansion before extraction, real uncompressed bytes during it — are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_bounds_precede_decompression` |
 | RRULE-0.14.0 | crates.io package `rrule` 0.14.0 | compiled dependency; RFC 5545 `RRULE` parsing, validation, and occurrence iteration only, with `default-features = false` so neither the `cli-tool` binary nor the deprecated `exrule` handling is built | MIT OR Apache-2.0; Donat selects Apache-2.0 | compiled dependency only; no upstream source is copied. The expansion is driven over naive wall-clock time and the zone is resolved by Donat, so the library's own DST behaviour never runs; the pre-expansion boundedness arithmetic, the declared DST policy, and the refusal of anything that would read the machine's timezone are Donat-owned | `crates/connectors/src/local/recurrence.rs::recurrence_rejects_unbounded_rules` |
+| WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/markdown.py`; planned: `core/wren/src/wren/memory/{index_backend.py,schema_indexer.py,store.py}`; interface only: `core/wren/src/wren/mcp_server.py` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…003, with the further ports listed as planned under "Source-level ports"; interface reference for the context tools' names and result shapes; no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; later `crates/server/src/mcp/context` tests and `crates/conformance/tests/it/mcp_context.rs` |
 
 ## Verified behavior references
 
@@ -125,8 +126,148 @@ register does not waive upstream obligations.
   `stripe_checkout_posts_form_and_returns_typed_session` covers the resulting
   form contract.
 
+### WRENAI-CONTEXT-TOOLS — interface reference
+
+- Upstream: [Canner/WrenAI](https://github.com/Canner/WrenAI) @
+  `7ec42c34e26ae883d7a8dbed8423a936463b592d`
+- Source: `core/wren/src/wren/mcp_server.py:342-469`
+  (`_register_knowledge_tools`: `get_instructions` 343-351, `recall_queries`
+  353-368, `get_context` 370-413, `describe_schema` 415-428,
+  `list_stored_queries` 430-469)
+  (SHA-256: `dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea`)
+- License: Apache-2.0. No function body is copied.
+- Selected behavior: the names of the five engine-owned context tools, their
+  parameter names and defaults, and the keys of their results follow this
+  file, so that an agent or a skill written against the upstream's MCP server
+  finds the same tools here. What each returns is Donat's: rules and examples
+  scoped to the caller's role, an example whose payload is a published tool
+  call rather than SQL, and a schema text over the role's published surface.
+- Destination: independent Rust implementation in `crates/server/src/mcp`,
+  published by the `context:` section of `mcp.yaml`. **Not yet landed**; no
+  red test is named until the slice that adds the tools.
+
 No source-level port is made by these records, so `THIRD_PARTY_NOTICES.md` is
 not created or changed for this slice.
+
+## Source-level ports
+
+Each record below is a translation of named upstream functions into Donat's
+Rust, admitted under the rule at the top of this file. `WRENAI-CONTEXT` in
+"Active references" is the reference they share. Each record was written
+before its code, as the admission rule requires, and names the test that
+failed first. Line ranges are against the commit named; every file hash was
+re-taken from that checkout on 2026-11-28. The checkout was read and hashed
+only, never executed.
+
+Per the attribution rule in
+[[api-surfaces/decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]],
+this register, that decision and `THIRD_PARTY_NOTICES.md` are the only places
+that name the upstream. A Rust file holding translated code carries the single
+line `// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.`
+and nothing more specific.
+
+### PORT-2026-001 — knowledge front-matter splitting
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren-context-loader/src/project.rs:1379 (fence constant),
+  1858 (unclosed-fence message), 1869-1930 (`front_matter`, `leading_block`,
+  `split_lines`)
+  (SHA-256: 317f13b82ff3b98d88e4a06fc7c3a47c9b300e652263e0197abb58ae37314607)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/metadata/src/knowledge.rs (`split_front_matter`,
+  `split_lines`)
+- Adaptation: `leading_block` and `front_matter` become one
+  `split_front_matter`; `split_lines` keeps its shape. Changed: a text that
+  does not open with a fence is an error, where upstream answers "no front
+  matter"; the text after the closing fence is returned as the body, joined
+  with `\n` and trimmed, where upstream returns only the block; the file line
+  the block starts on is returned too, so that a YAML error is reported
+  against the file's own line numbers; the set of line endings is narrowed to
+  `\n`, `\r\n`, `\r`, U+2028 and U+2029 — U+000B, U+000C, U+001C–U+001E and
+  U+0085, which upstream also treats as line ends, stay inside their line here
+  and are refused as control characters; the unclosed-fence message is
+  reworded. Not ported: `parse_front_matter_yaml` (1860-1867) — merge keys are
+  not applied, and the block is deserialized into a typed struct that refuses
+  unknown keys, `<<` among them.
+- Red test: donat-metadata `knowledge::tests::unclosed_front_matter_is_an_error`
+- Green evidence: `cargo test -p donat-metadata --lib knowledge::` on 2026-11-28
+  — `test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 49 filtered
+  out`, among them
+  `unclosed_front_matter_is_an_error`,
+  `front_matter_skips_bom_and_leading_blank_lines`,
+  `indented_fence_does_not_close_front_matter` and
+  `cr_only_and_paragraph_separator_line_endings_split`. Red before the
+  implementation: the same command against functions that accepted everything
+  failed 16 of these 17.
+- Reviewer: pending — the independent review of the whole feature range
+  (CLAUDE.md, "Quality Review at Feature Completion")
+
+### PORT-2026-002 — knowledge id rule
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren-context-loader/src/project.rs:1932-1942
+  (`is_declared_default_id`)
+  (SHA-256: 317f13b82ff3b98d88e4a06fc7c3a47c9b300e652263e0197abb58ae37314607)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/metadata/src/knowledge.rs (`is_knowledge_id`)
+- Adaptation: the predicate is translated unchanged and renamed. It is applied
+  to the stem of a file name, where upstream applies it to an id declared
+  inside a file.
+- Red test: donat-metadata `knowledge::tests::file_name_must_be_a_slug`
+- Green evidence: the run recorded under PORT-2026-001;
+  `file_name_must_be_a_slug` failed before the implementation and passes.
+- Reviewer: pending — as PORT-2026-001
+
+### PORT-2026-003 — example loader
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/markdown.py:44-93 (`parse_query_markdown`,
+  `load_query_pairs`)
+  (SHA-256: d11221419a23b3ea4ce2503064aafd7ccc6fad386d29ae36d2275fe680e87154)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/metadata/src/knowledge.rs (`load_knowledge`,
+  `parse_example`)
+- Adaptation: structure only — the files of one directory read in sorted
+  order, each a front-matter mapping and a kept body. Changed: a malformed
+  file is a load error naming the file, where upstream returns an empty
+  mapping (61) and skips the file (84-85); the payload is `tool` and
+  `arguments` (a JSON object), not `sql`; `nl` is `question`; `roles` is added
+  and required; there is no `datasource`; `source` has no default, where
+  upstream defaults it to `user`; unknown keys are refused; the front matter
+  is split by PORT-2026-001's function rather than by this file's own line
+  scan; items are ordered by id; every field has a byte ceiling. Rule files
+  go through the same loader: upstream reads rules as unstructured text, so
+  the rule format is Donat's own.
+- Red test: donat-metadata
+  `knowledge::tests::unknown_front_matter_key_names_the_file`
+- Green evidence: the run recorded under PORT-2026-001;
+  `unknown_front_matter_key_names_the_file` and
+  `rules_and_examples_load_in_file_name_order` failed before the
+  implementation and pass. `cargo test -p donat-metadata` as a whole:
+  66 unit and 191 integration tests passed, none failed.
+- Reviewer: pending — as PORT-2026-001
+
+### Planned, not yet admitted
+
+These translations belong to later slices. They are listed so that the
+reference's whole surface is in one place; none has a record, a red test or a
+translated byte in the repository yet, and each gets its own `PORT-` record,
+with the test that fails first, before the change that lands it. The hashes
+are of the files as read on 2026-11-28.
+
+| What | Upstream source | SHA-256 of file | Planned destination |
+| --- | --- | --- | --- |
+| Lexical search | `core/wren/src/wren/memory/index_backend.py:26-30` (`_tokens`), `91-107` (`GrepIndex.search`) | `90f05ccb7641bdd6d295de0ad453d7c12f7fd7c955dd26ab7eb34dd2c398f59f` | `crates/server/src/mcp/context` |
+| Schema text | `core/wren/src/wren/memory/schema_indexer.py:94-124`, `127-152`, `155-196`, `216-227`, `647-653` | `d2bc99e486bcd89e02a582f0944240ec821a3a22860c2e5fcd3c7ea1d08f4f01` | `crates/server/src/mcp/context` |
+| Schema search documents | `core/wren/src/wren/memory/schema_indexer.py:309-360`, `366-401`, `404-448`, `451-474` | same file | `crates/server/src/mcp/context` |
+| Full-or-search switch | `core/wren/src/wren/memory/schema_indexer.py:70`; `core/wren/src/wren/memory/store.py:313-344` (`get_context`) | `store.py`: `e918732d1a90232966c8b895102ad29fbe29a18e23108dd2e40d854806742647` | `crates/server/src/mcp/context` |
+
+Not ported, recorded so that nobody ports them by assuming they were missed:
+`core/wren/src/wren/declared_defaults.py:185-198` (SHA-256:
+`8a346fd3df63d6bbae15786eb6953e38b00e835a7cbff092601d0b109c192a7a`), the
+Python twin of PORT-2026-001's source, read as a behaviour reference only; and
+`slugify` at `core/wren/src/wren/memory/markdown.py:32-37`, because Donat
+writes no knowledge file at run time.
 
 ## Per-port record template
 

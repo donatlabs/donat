@@ -49,6 +49,12 @@ separate branches and merge independently).
   — why the admin secret was deleted, why a deployment that can answer nobody
   refuses to boot, and why the engine now serves the OIDC login itself while
   still owning no identity
+- [[decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]]
+  — why the tools that tell an agent what the business is are published by a
+  `context:` section of `mcp.yaml` and exist in no mode without it, why a
+  knowledge file loads or the deployment does not, why the schema description
+  covers the published surface and never the role's whole schema, and where
+  the translated behaviour is recorded
 
 ## Cross-cutting
 
