@@ -24,8 +24,11 @@ two ways it can quietly stop being true:
    and a name filter that matches nothing passes it. Any other file belongs
    in `tests/it/`.
 
-A crate without `tests/it/main.rs` is not checked: it has not been merged, and
-this gate does not ask for that.
+A crate may have more than one merged binary — `conformance` has `tests/it/`
+for the engine's contract and `tests/system/` for whole applications — and
+every directory under `tests/` that holds a `main.rs` is checked the same way.
+A crate with none is not checked: it has not been merged, and this gate does
+not ask for that.
 """
 
 from __future__ import annotations
@@ -54,30 +57,44 @@ def selected_by_name(root: Path) -> set[str]:
     return names
 
 
-def check_crate(tests_dir: Path, selected: frozenset[str] = frozenset()) -> list[str]:
-    """Problems found in one crate's `tests/` directory."""
-    main = tests_dir / "it" / "main.rs"
-    if not main.is_file():
+def merged_binaries(tests_dir: Path) -> list[Path]:
+    """Directories under `tests/` that are one test binary: they hold a `main.rs`."""
+    if not tests_dir.is_dir():
         return []
+    return sorted(d for d in tests_dir.iterdir() if (d / "main.rs").is_file())
 
-    problems = []
+
+def check_merged(binary: Path) -> list[str]:
+    """Every file in one merged binary is declared, and every declaration has a file."""
+    main = binary / "main.rs"
     text = main.read_text(encoding="utf-8")
     declared = set(MOD_LINE.findall(text))
     # A `#[path = "..."] mod x;` names a file somewhere else on purpose.
     elsewhere = set(PATH_ATTR.findall(text))
 
-    present = {p.stem for p in (tests_dir / "it").glob("*.rs")} - {"main"}
-    present |= {
-        p.name for p in (tests_dir / "it").iterdir() if (p / "mod.rs").is_file()
-    }
+    present = {p.stem for p in binary.glob("*.rs")} - {"main"}
+    present |= {p.name for p in binary.iterdir() if (p / "mod.rs").is_file()}
 
+    problems = []
     for name in sorted(present - declared):
         problems.append(
-            f"{main}: `tests/it/{name}` is not declared — add `mod {name};`, "
+            f"{main}: `tests/{binary.name}/{name}` is not declared — add `mod {name};`, "
             "or its tests never run"
         )
     for name in sorted(declared - present - elsewhere):
-        problems.append(f"{main}: `mod {name};` has no file in tests/it/")
+        problems.append(f"{main}: `mod {name};` has no file in tests/{binary.name}/")
+    return problems
+
+
+def check_crate(tests_dir: Path, selected: frozenset[str] = frozenset()) -> list[str]:
+    """Problems found in one crate's `tests/` directory."""
+    binaries = merged_binaries(tests_dir)
+    if not binaries:
+        return []
+
+    problems = []
+    for binary in binaries:
+        problems.extend(check_merged(binary))
 
     for stray in sorted(tests_dir.glob("*.rs")):
         if stray.stem in selected:
@@ -85,10 +102,10 @@ def check_crate(tests_dir: Path, selected: frozenset[str] = frozenset()) -> list
         if not OWNS_THE_PROCESS.search(stray.read_text(encoding="utf-8")):
             problems.append(
                 f"{stray}: a file directly under tests/ is a test binary of its "
-                "own — move it to tests/it/ and declare it in main.rs (a test "
-                "keeps its own binary only if it installs a global allocator, "
-                "writes the environment, or is selected with `--test "
-                f"{stray.stem}` in CI or the Makefile)"
+                "own — move it into a merged binary (tests/it/) and declare it in "
+                "its main.rs (a test keeps its own binary only if it installs a "
+                "global allocator, writes the environment, or is selected with "
+                f"`--test {stray.stem}` in CI or the Makefile)"
             )
     return problems
 
@@ -122,6 +139,8 @@ def self_test() -> int:
         ("stray selected by the Makefile", {"it/main.rs": "mod a;\n", "it/a.rs": "", "live.rs": "", "/Makefile": "t:\n\tcargo test \\\n\t\t--test live\n"}, 0),
         ("CI selecting another name does not excuse it", {"it/main.rs": "mod a;\n", "it/a.rs": "", "extra.rs": "", "/.github/workflows/ci.yml": "run: cargo test --test other\n"}, 1),
         ("--test-threads is not a selection", {"it/main.rs": "mod a;\n", "it/a.rs": "", "threads.rs": "", "/Makefile": "t:\n\tcargo test -- --test-threads=4\n"}, 1),
+        ("a second merged binary is checked too", {"it/main.rs": "mod a;\n", "it/a.rs": "", "system/main.rs": "mod shop;\n", "system/shop.rs": "", "system/forgotten.rs": ""}, 1),
+        ("a second merged binary, complete", {"it/main.rs": "mod a;\n", "it/a.rs": "", "system/main.rs": "mod shop;\n", "system/shop.rs": ""}, 0),
         ("crate not merged is not checked", {"one.rs": "", "two.rs": ""}, 0),
     ]
     failed = 0

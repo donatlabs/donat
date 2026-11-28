@@ -3686,8 +3686,9 @@ mod tests {
         ];
 
         // A suite is a file: either a test binary of its own, directly under
-        // `tests/`, or a module of the one merged binary, under `tests/it/`.
-        // `tests/it/main.rs` only lists those modules and is not a suite.
+        // `tests/`, or a module of a merged binary — `tests/it/` for the
+        // engine's contract, `tests/system/` for whole applications. A
+        // `main.rs` there only lists those modules and is not a suite.
         let test_dir = workspace_root().join("crates/conformance/tests");
         let rust_files = |dir: &std::path::Path| {
             std::fs::read_dir(dir)
@@ -3696,13 +3697,15 @@ mod tests {
                 .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
                 .collect::<Vec<_>>()
         };
-        let merged_dir = test_dir.join("it");
         let mut test_files = rust_files(&test_dir);
-        test_files.extend(
-            rust_files(&merged_dir)
-                .into_iter()
-                .filter(|path| path != &merged_dir.join("main.rs")),
-        );
+        for merged in ["it", "system"] {
+            let merged_dir = test_dir.join(merged);
+            test_files.extend(
+                rust_files(&merged_dir)
+                    .into_iter()
+                    .filter(|path| path != &merged_dir.join("main.rs")),
+            );
+        }
         for path in &test_files {
             let source = std::fs::read_to_string(path).expect("reading conformance test source");
             assert!(

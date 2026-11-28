@@ -218,7 +218,7 @@ sits on top of a business domain whose YAML it never edits — collisions are
 refused rather than silently overridden. `examples/pethub` is that worked
 example: it composes `examples/petshop` and adds tenancy, grants and ceilings in
 four files. `git diff examples/petshop` staying empty is the acceptance
-criterion, and `crates/conformance/tests/it/pethub.rs` asserts it rather than
+criterion, and `crates/conformance/tests/system/pethub.rs` asserts it rather than
 assuming it.
 
 **Inside a tenant, `iam.yaml` lets the tenant decide.** A compiled role is the
