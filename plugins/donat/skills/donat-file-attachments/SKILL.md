@@ -166,4 +166,4 @@ deadline, that is a `gc` window question.
 - [`examples/petshop/metadata/storage.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/metadata/storage.yaml) — the file above, fully commented
 - [`examples/petshop/metadata/databases/default/tables/public_customer.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/metadata/databases/default/tables/public_customer.yaml)
 - [`examples/petshop/README.md`](https://github.com/donatlabs/donat/blob/main/examples/petshop/README.md), "Attaching a file"
-- [`crates/conformance/tests/it/file_attachments.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/file_attachments.rs)
+- [`crates/conformance/tests/system/file_attachments.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/system/file_attachments.rs)
