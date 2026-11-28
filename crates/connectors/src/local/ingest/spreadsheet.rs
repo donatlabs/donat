@@ -440,10 +440,10 @@ fn read_sheet(
 ///
 /// A cell the file itself typed as a date is only turned into one when its
 /// serial is inside the range a date can be named in. `calamine`'s conversion
-/// has no guard of its own — it saturates through `.floor() as u64` and then
-/// adds an epoch offset, so `<v>1e400</v>` (which parses to `f64::INFINITY`)
-/// overflows: a panic in debug and a wrapped, truncated year in release. The
-/// same clamp [`super::schema::from_serial`] applies to a bare number applies
+/// does not refuse one that is not: `<v>1e400</v>` (which parses to
+/// `f64::INFINITY`) overflowed before 0.37 — a panic in debug and a wrapped,
+/// truncated year in release — and is read as 9999-12-31 since. The same
+/// clamp [`super::schema::from_serial`] applies to a bare number applies
 /// here, and a serial outside it is a typed rejection rather than a date
 /// nobody can explain.
 fn cell(value: Option<&Data>, formula: Option<&String>) -> Cell {

@@ -34,8 +34,8 @@ ignore = [
     # which is Typst's CSL bibliography-style parser. `citationberg` 0.7.0 is
     # the newest published release and still requires quick-xml 0.38, so there
     # is no version of this tree that resolves the advisory; our own direct
-    # users of quick-xml (`calamine`, `phonenumber`) are already on the fixed
-    # 0.41.0.
+    # users of quick-xml are already past it (`phonenumber` on 0.41.0,
+    # `calamine` on 0.42.0).
     #
     # Reachability: both advisories are denial-of-service shaped — quadratic
     # time on duplicate attribute names, and unbounded allocation on namespace
