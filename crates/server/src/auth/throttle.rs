@@ -1,22 +1,35 @@
 //! Slowing down whoever is guessing passwords.
 //!
-//! Failed logins are counted per address being tried and per peer trying, in
-//! memory, over a sliding window. Past the limit, further attempts on that key
-//! are refused without looking at the password until the window has moved on.
+//! Attempts are counted in memory over a sliding window, under three kinds of
+//! key at once, each with its own limit:
+//!
+//! - **an address from one client** ([`LIMIT`]) — the brake on guessing one
+//!   account. Keyed on the pair, so the person whose account is being guessed
+//!   is not the one who is stopped: their own client has its own count.
+//! - **an address from anywhere** ([`ADDRESS_LIMIT`]) — for a guess spread
+//!   across many clients. High enough that reaching it takes a deliberate
+//!   effort, because this is the one count an outsider can run up against
+//!   somebody else.
+//! - **a client across every address** ([`CLIENT_LIMIT`]) — for one client
+//!   trying one password against many accounts.
+//!
+//! An attempt is counted when it is admitted, not when it fails, so requests
+//! sent at once cannot all pass before any of them is counted; one that turns
+//! out to be a sign-in is taken back off.
 //!
 //! In memory means per replica and forgotten on restart. That is a deliberate
-//! size: this is a brake on guessing, not an account lockout — it must never
-//! be something an outsider can use to keep a person out for long, and it
-//! must never need a database write to refuse a request.
+//! size: this is a brake, not an account lockout, and it must never need a
+//! database write to refuse a request.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Failed attempts allowed on one address inside one window.
+/// Attempts allowed on one address from one client inside one window.
 pub const LIMIT: usize = 10;
-/// And from one peer, across every address it tries. Higher, because a peer
-/// is often a proxy or an office with many people behind it.
-pub const PEER_LIMIT: usize = 100;
+/// On one address, from every client together.
+pub const ADDRESS_LIMIT: usize = 100;
+/// From one client, across every address it tries.
+pub const CLIENT_LIMIT: usize = 100;
 /// The window, in seconds.
 pub const WINDOW_SECONDS: u64 = 15 * 60;
 /// Past this many keys, the oldest half is forgotten. A flood of distinct
@@ -25,55 +38,79 @@ const MAX_KEYS: usize = 50_000;
 
 #[derive(Default)]
 pub struct Throttle {
-    failures: Mutex<HashMap<String, Vec<u64>>>,
+    attempts: Mutex<HashMap<String, Vec<u64>>>,
 }
 
 impl Throttle {
-    /// Whether an attempt on `key` may be looked at, at `now` (Unix seconds),
-    /// given that `limit` failures are allowed inside one window. When it may
-    /// not, how many seconds until it may.
-    pub fn admit(&self, key: &str, limit: usize, now: u64) -> Result<(), u64> {
-        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(times) = failures.get_mut(key) else {
-            return Ok(());
-        };
-        times.retain(|at| now.saturating_sub(*at) < WINDOW_SECONDS);
-        if times.len() < limit {
-            return Ok(());
+    /// Admit one attempt counted under every key in `keys`, each with its
+    /// limit, at `now` (Unix seconds) — or refuse it, saying how many seconds
+    /// until it would be admitted.
+    ///
+    /// All or nothing, under one lock: an attempt is either counted under all
+    /// of its keys or under none.
+    pub fn attempt(&self, keys: &[(&str, usize)], now: u64) -> Result<(), u64> {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retry_after = 0;
+        for (key, limit) in keys {
+            let Some(times) = attempts.get_mut(*key) else {
+                continue;
+            };
+            times.retain(|at| now.saturating_sub(*at) < WINDOW_SECONDS);
+            if times.len() >= *limit {
+                // The window frees a slot when enough of its oldest attempts
+                // have left it.
+                let mut sorted = times.clone();
+                sorted.sort_unstable();
+                let frees = sorted[sorted.len() - limit] + WINDOW_SECONDS;
+                retry_after = retry_after.max(frees.saturating_sub(now).max(1));
+            }
         }
-        // The window frees a slot when enough of its oldest failures leave it.
-        let mut sorted = times.clone();
-        sorted.sort_unstable();
-        let oldest = sorted[sorted.len() - limit];
-        Err((oldest + WINDOW_SECONDS).saturating_sub(now).max(1))
+        if retry_after > 0 {
+            return Err(retry_after);
+        }
+        if attempts.len() + keys.len() > MAX_KEYS {
+            forget_oldest(&mut attempts);
+        }
+        for (key, _) in keys {
+            attempts.entry((*key).to_string()).or_default().push(now);
+        }
+        Ok(())
     }
 
-    /// Record a failed attempt on `key`.
-    pub fn failed(&self, key: &str, now: u64) {
-        let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        if failures.len() >= MAX_KEYS && !failures.contains_key(key) {
-            let mut newest: Vec<(String, u64)> = failures
-                .iter()
-                .map(|(key, times)| (key.clone(), times.iter().copied().max().unwrap_or(0)))
-                .collect();
-            newest.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
-            newest.truncate(MAX_KEYS / 2);
-            let keep: std::collections::HashSet<String> =
-                newest.into_iter().map(|(key, _)| key).collect();
-            failures.retain(|key, _| keep.contains(key));
-        }
-        let times = failures.entry(key.to_string()).or_default();
-        times.retain(|at| now.saturating_sub(*at) < WINDOW_SECONDS);
-        times.push(now);
-    }
-
-    /// Forget `key`'s failures: somebody who signed in is not guessing.
-    pub fn succeeded(&self, key: &str) {
-        self.failures
+    /// Forget everything counted under `key`: whoever just proved they are
+    /// the account's owner was not guessing.
+    pub fn clear(&self, key: &str) {
+        self.attempts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
     }
+
+    /// Take one attempt made at `at` back off `key`: it turned out not to be
+    /// a guess, and should not count against everybody else who shares the
+    /// key.
+    pub fn forgive(&self, key: &str, at: u64) {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(times) = attempts.get_mut(key) {
+            if let Some(position) = times.iter().rposition(|time| *time == at) {
+                times.remove(position);
+            }
+            if times.is_empty() {
+                attempts.remove(key);
+            }
+        }
+    }
+}
+
+fn forget_oldest(attempts: &mut HashMap<String, Vec<u64>>) {
+    let mut newest: Vec<(String, u64)> = attempts
+        .iter()
+        .map(|(key, times)| (key.clone(), times.iter().copied().max().unwrap_or(0)))
+        .collect();
+    newest.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+    newest.truncate(MAX_KEYS / 2);
+    let keep: std::collections::HashSet<String> = newest.into_iter().map(|(key, _)| key).collect();
+    attempts.retain(|key, _| keep.contains(key));
 }
 
 #[cfg(test)]
@@ -85,66 +122,119 @@ mod tests {
         let throttle = Throttle::default();
         for attempt in 0..LIMIT as u64 {
             assert_eq!(
-                throttle.admit("ada@example.test", LIMIT, 1_000 + attempt),
+                throttle.attempt(&[("pair", LIMIT)], 1_000 + attempt),
                 Ok(())
             );
-            throttle.failed("ada@example.test", 1_000 + attempt);
         }
         assert_eq!(
-            throttle.admit("ada@example.test", LIMIT, 1_020),
+            throttle.attempt(&[("pair", LIMIT)], 1_020),
             Err(1_000 + WINDOW_SECONDS - 1_020),
-            "refused until the oldest failure leaves the window"
+            "refused until the oldest attempt leaves the window"
         );
-        // Somebody else is not affected.
-        assert_eq!(throttle.admit("grace@example.test", LIMIT, 1_020), Ok(()));
+        // Another key is not affected.
+        assert_eq!(throttle.attempt(&[("another", LIMIT)], 1_020), Ok(()));
     }
 
     #[test]
-    fn a_higher_limit_admits_what_a_lower_one_refuses() {
+    fn an_attempt_is_counted_under_every_key_or_under_none() {
         let throttle = Throttle::default();
-        for _ in 0..LIMIT {
-            throttle.failed("peer", 1_000);
+        for _ in 0..3 {
+            assert_eq!(
+                throttle.attempt(&[("narrow", 3), ("wide", 100)], 1_000),
+                Ok(())
+            );
         }
-        assert!(throttle.admit("peer", LIMIT, 1_001).is_err());
-        assert_eq!(throttle.admit("peer", PEER_LIMIT, 1_001), Ok(()));
+        // The narrow key is full: the attempt is refused and the wide key is
+        // not charged for it.
+        assert!(
+            throttle
+                .attempt(&[("narrow", 3), ("wide", 100)], 1_001)
+                .is_err()
+        );
+        assert_eq!(
+            throttle.attempts.lock().unwrap().get("wide").map(Vec::len),
+            Some(3)
+        );
+        // The wide key still admits what the narrow one does not share.
+        assert_eq!(
+            throttle.attempt(&[("other-narrow", 3), ("wide", 100)], 1_001),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_longest_wait_among_the_keys_is_the_one_reported() {
+        let throttle = Throttle::default();
+        assert_eq!(throttle.attempt(&[("early", 1)], 1_000), Ok(()));
+        assert_eq!(throttle.attempt(&[("late", 1)], 1_100), Ok(()));
+        assert_eq!(
+            throttle.attempt(&[("early", 1), ("late", 1)], 1_200),
+            Err(1_100 + WINDOW_SECONDS - 1_200)
+        );
     }
 
     #[test]
     fn the_window_moves_on() {
         let throttle = Throttle::default();
         for _ in 0..LIMIT {
-            throttle.failed("key", 1_000);
+            assert_eq!(throttle.attempt(&[("key", LIMIT)], 1_000), Ok(()));
         }
         assert!(
             throttle
-                .admit("key", LIMIT, 1_000 + WINDOW_SECONDS - 1)
+                .attempt(&[("key", LIMIT)], 1_000 + WINDOW_SECONDS - 1)
                 .is_err()
         );
-        assert_eq!(throttle.admit("key", LIMIT, 1_000 + WINDOW_SECONDS), Ok(()));
+        assert_eq!(
+            throttle.attempt(&[("key", LIMIT)], 1_000 + WINDOW_SECONDS),
+            Ok(())
+        );
     }
 
     #[test]
-    fn a_success_forgets_the_failures_before_it() {
+    fn a_sign_in_clears_its_own_key_and_is_taken_back_off_the_shared_ones() {
         let throttle = Throttle::default();
         for _ in 0..LIMIT {
-            throttle.failed("key", 1_000);
+            assert_eq!(
+                throttle.attempt(&[("pair", LIMIT), ("client", 100)], 1_000),
+                Ok(())
+            );
         }
-        throttle.succeeded("key");
-        assert_eq!(throttle.admit("key", LIMIT, 1_001), Ok(()));
+        throttle.clear("pair");
+        throttle.forgive("client", 1_000);
+        assert_eq!(throttle.attempt(&[("pair", LIMIT)], 1_001), Ok(()));
+        assert_eq!(
+            throttle
+                .attempts
+                .lock()
+                .unwrap()
+                .get("client")
+                .map(Vec::len),
+            Some(LIMIT - 1),
+            "one attempt forgiven, the failures before it still counted"
+        );
+        // Forgiving the last attempt on a key leaves nothing behind.
+        throttle.forgive("pair", 1_001);
+        assert!(!throttle.attempts.lock().unwrap().contains_key("pair"));
+        // And forgiving what was never counted changes nothing.
+        throttle.forgive("absent", 1);
     }
 
     #[test]
     fn a_flood_of_keys_does_not_grow_without_bound() {
         let throttle = Throttle::default();
         for index in 0..(MAX_KEYS + 10) {
-            throttle.failed(&format!("key-{index}"), index as u64);
+            let key = format!("key-{index}");
+            assert_eq!(
+                throttle.attempt(&[(key.as_str(), LIMIT)], index as u64),
+                Ok(())
+            );
         }
-        let held = throttle.failures.lock().unwrap().len();
+        let held = throttle.attempts.lock().unwrap().len();
         assert!(held <= MAX_KEYS, "{held} keys held");
         // The most recent ones are the ones kept.
         assert!(
             throttle
-                .failures
+                .attempts
                 .lock()
                 .unwrap()
                 .contains_key(&format!("key-{}", MAX_KEYS + 9))

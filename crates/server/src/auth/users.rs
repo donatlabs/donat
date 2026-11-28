@@ -87,7 +87,7 @@ impl User {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The person is this row, and their session is for this role.
-    SignedIn { user: User, role: String },
+    SignedIn { user: Box<User>, role: String },
     /// The person resolves to no role. Nothing was written.
     NoRole,
     /// The person's row is blocked. Nothing was written.
@@ -164,7 +164,10 @@ pub async fn sign_in(
         None => insert(&transaction, identity, decision, &role).await?,
     };
     transaction.commit().await?;
-    Ok(Outcome::SignedIn { user, role })
+    Ok(Outcome::SignedIn {
+        user: Box::new(user),
+        role,
+    })
 }
 
 /// Steps 1 and 2: the row linked to this identity of this provider, else the
@@ -425,7 +428,7 @@ pub async fn find_by_id(
 /// What registering somebody came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Registration {
-    Registered(User),
+    Registered(Box<User>),
     /// A row already holds this address — whether or not it has a password.
     /// Registering beside it would make two people of one address.
     EmailTaken,
@@ -474,7 +477,7 @@ pub async fn register(
         )
         .await?;
     transaction.commit().await?;
-    Ok(Registration::Registered(User::from_row(&row)))
+    Ok(Registration::Registered(Box::new(User::from_row(&row))))
 }
 
 /// Replace somebody's password, and end every session issued before now.
@@ -533,7 +536,7 @@ pub async fn invitation(
 /// What accepting an invitation came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Acceptance {
-    Accepted(User),
+    Accepted(Box<User>),
     /// The invitation is not open — unknown, used, expired, or for a blocked
     /// row.
     NotOpen,
@@ -602,7 +605,7 @@ pub async fn accept_invitation(
         Err(error) => return Err(error.into()),
     };
     transaction.commit().await?;
-    Ok(Acceptance::Accepted(User::from_row(&row)))
+    Ok(Acceptance::Accepted(Box::new(User::from_row(&row))))
 }
 
 /// Why a deploy-time command will not touch the row an address resolves to.
@@ -612,7 +615,9 @@ pub enum EnsureError {
     /// The only row holding the address is one somebody registered themselves:
     /// nobody has checked that it is theirs. Giving *that* row a role or a
     /// tenant would hand them to whoever typed the address first.
-    Unverified { user_id: String },
+    Unverified {
+        user_id: String,
+    },
 }
 
 impl std::fmt::Display for EnsureError {

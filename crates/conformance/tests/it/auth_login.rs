@@ -73,6 +73,15 @@ fn database(suite: &Running) -> postgres::Client {
 /// Run `donat auth …` against the suite's database, the way an operator
 /// would, and return what it printed.
 fn donat_auth(suite: &Running, args: &[&str], stdin: Option<&str>) -> String {
+    match try_donat_auth(suite, args, stdin) {
+        Ok(printed) => printed,
+        Err(complaint) => panic!("donat auth {args:?} failed: {complaint}"),
+    }
+}
+
+/// The same, for a command that is expected to refuse: what it printed, or
+/// what it complained about.
+fn try_donat_auth(suite: &Running, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
     use std::io::Write;
     let mut child = Command::new(engine_binary())
         .arg("auth")
@@ -93,12 +102,11 @@ fn donat_auth(suite: &Running, args: &[&str], stdin: Option<&str>) -> String {
             .expect("writing stdin");
     }
     let output = child.wait_with_output().expect("donat auth exits");
-    assert!(
-        output.status.success(),
-        "donat auth {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
 }
 
 /// Invite `email` under `role` and return the invitation's id.
@@ -321,19 +329,49 @@ fn every_failed_login_says_the_same_thing() {
     assert_eq!(answers[0], answers[2]);
 }
 
-/// Guessing is slowed down: after enough failures on one address, further
-/// attempts are refused without being looked at — including the right one.
+/// Guessing is slowed down — for whoever is guessing. After enough attempts
+/// on one address from one client, that client is refused without being
+/// looked at, even with the right password; the account's owner, signing in
+/// from somewhere else, is not held back by somebody else's guesses.
 #[test]
-fn repeated_failures_on_one_address_are_throttled() {
-    let s = suite("auth_throttle", &[]);
+fn repeated_attempts_on_one_address_are_throttled_for_the_client_making_them() {
+    // The stand has no proxy; naming a header lets one test client stand in
+    // for two.
+    let s = suite(
+        "auth_throttle",
+        &[("DONAT_AUTH_CLIENT_IP_HEADER", "x-test-client")],
+    );
     let base = s.base_url();
     invited_and_signed_in(&s, &base, "ada@example.test", "operator");
+    let attempt = |client_address: &str, email: &str, password: &str| {
+        client()
+            .post(format!("{base}/auth/login"))
+            .header("x-test-client", client_address)
+            .json(&json!({ "email": email, "password": password }))
+            .send()
+            .expect("the engine responds")
+    };
 
-    for attempt in 0..10 {
-        let refused = login(&base, "ada@example.test", "wrong");
-        assert_eq!(refused.status().as_u16(), 401, "attempt {attempt}");
+    // Typed with other spellings, it is still one address being guessed.
+    for (index, spelling) in [
+        "ada@example.test",
+        " ada@example.test ",
+        "ADA@example.test",
+        "Ada@Example.Test",
+        "ada@example.test",
+        "ada@example.test",
+        "ada@example.test",
+        "ada@example.test",
+        "ada@example.test",
+        "ada@example.test",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = attempt("203.0.113.9", spelling, "wrong");
+        assert_eq!(refused.status().as_u16(), 401, "attempt {index}");
     }
-    let throttled = login(&base, "ada@example.test", PASSWORD);
+    let throttled = attempt("203.0.113.9", "ada@example.test", PASSWORD);
     assert_eq!(throttled.status().as_u16(), 429);
     assert!(
         throttled
@@ -342,10 +380,15 @@ fn repeated_failures_on_one_address_are_throttled() {
             .is_some()
     );
     assert!(cookie_pair(&throttled, COOKIE).is_none());
-    // Somebody else's address is not held back by it.
+    assert_eq!(body(throttled)["error"], json!("too_many_attempts"));
+
+    // The owner, from their own address, signs in.
+    let owner = attempt("198.51.100.4", "ada@example.test", PASSWORD);
+    assert_eq!(owner.status().as_u16(), 200);
+    // And the guessing client can still reach somebody else's account.
     invited_and_signed_in(&s, &base, "grace@example.test", "operator");
     assert_eq!(
-        login(&base, "grace@example.test", PASSWORD)
+        attempt("203.0.113.9", "grace@example.test", PASSWORD)
             .status()
             .as_u16(),
         200
@@ -360,7 +403,6 @@ fn registration_creates_one_account_per_address_in_the_declared_role() {
         "auth_signup",
         &[
             ("DONAT_AUTH_SIGNUP_ROLE", "operator"),
-            ("DONAT_AUTH_ALLOWED_EMAIL_DOMAINS", "example.test"),
             ("DONAT_AUTH_PASSWORD_MIN_LENGTH", "12"),
         ],
     );
@@ -379,7 +421,6 @@ fn registration_creates_one_account_per_address_in_the_declared_role() {
 
     for (email, password, status, error) in [
         ("not-an-address", PASSWORD, 400, "invalid_email"),
-        ("ada@elsewhere.test", PASSWORD, 403, "email_not_allowed"),
         ("ada@example.test", "elevenchars", 400, "weak_password"),
     ] {
         let refused = post(
@@ -1051,4 +1092,209 @@ fn a_session_carries_the_tenant_of_the_persons_row() {
         .expect("assigning a tenant");
     let moved = sign_in("nowhere@example.test", None);
     assert_eq!(names(&moved), ["beta-one"]);
+}
+
+/// Accepting an invitation is a reset of who may sign in as the row: the
+/// sessions it held end, and every other link still open for it is withdrawn
+/// — an older one that leaked cannot be used to choose the password again.
+#[test]
+fn accepting_an_invitation_ends_the_rows_sessions_and_its_other_invitations() {
+    let s = suite("auth_invitation_resets", &[]);
+    let base = s.base_url();
+    let before = invited_and_signed_in(&s, &base, "ada@example.test", "operator");
+    assert!(answered(&graphql(&base, Some(&before), None, None)));
+
+    let older = invite(&s, "ada@example.test", "operator");
+    let newer = invite(&s, "ada@example.test", "operator");
+    let accepted = post(
+        &base,
+        &format!("/auth/invitation/{newer}"),
+        &json!({ "password": "the password chosen again" }),
+    );
+    assert_eq!(accepted.status().as_u16(), 200);
+    let after = cookie_pair(&accepted, COOKIE).expect("a session");
+
+    assert!(answered(&graphql(&base, Some(&after), None, None)));
+    assert_eq!(
+        error_code(&graphql(&base, Some(&before), None, None)),
+        "invalid-jwt",
+        "the session under the old password ended"
+    );
+    let stale = post(
+        &base,
+        &format!("/auth/invitation/{older}"),
+        &json!({ "password": "an attacker's choice of password" }),
+    );
+    assert_eq!(stale.status().as_u16(), 404, "the older link was withdrawn");
+    assert_eq!(
+        login(&base, "ada@example.test", "the password chosen again")
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+/// The deploy-time commands act on the person an operator means, and an
+/// address somebody typed into a registration form is not that: a
+/// self-registered account is never handed a role or a tenant by them.
+#[test]
+fn a_self_registered_account_is_not_adopted_by_the_command_line() {
+    let s = suite(
+        "auth_cli_unverified",
+        &[("DONAT_AUTH_SIGNUP_ROLE", "operator")],
+    );
+    let base = s.base_url();
+    // Somebody registers with an address that is not theirs.
+    let registered = post(
+        &base,
+        "/auth/signup",
+        &json!({ "email": "cfo@example.test", "password": PASSWORD }),
+    );
+    assert_eq!(registered.status().as_u16(), 200);
+
+    for command in ["user", "invite"] {
+        let complaint = try_donat_auth(
+            &s,
+            &[command, "--email", "cfo@example.test", "--role", "auditor"],
+            None,
+        )
+        .expect_err("the command refuses to adopt the row");
+        assert!(
+            complaint.contains("registered it themselves"),
+            "{complaint}"
+        );
+    }
+    let row = database(&s)
+        .query_one(
+            "select user_role, (select count(*) from donat.auth_invitation) from donat.auth_user",
+            &[],
+        )
+        .expect("one row");
+    assert_eq!(
+        row.get::<_, String>(0),
+        "operator",
+        "the role was not changed"
+    );
+    assert_eq!(row.get::<_, i64>(1), 0, "and no link to it was made");
+}
+
+/// One password per address. An invitation for a second row that carries an
+/// address somebody already signs in with says so, instead of failing.
+#[test]
+fn an_invitation_for_an_address_already_in_use_says_so() {
+    let s = suite("auth_invitation_address_in_use", &[]);
+    let base = s.base_url();
+    invited_and_signed_in(&s, &base, "ada@example.test", "operator");
+    database(&s)
+        .batch_execute(
+            "insert into donat.auth_user (user_id, user_email, user_role) \
+               values ('second-ada', 'ada@example.test', 'operator'); \
+             insert into donat.auth_invitation (id, user_id) \
+               values ('0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11', 'second-ada')",
+        )
+        .expect("a second row with the same address");
+    let refused = post(
+        &base,
+        "/auth/invitation/0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11",
+        &json!({ "password": "a password for the second row" }),
+    );
+    assert_eq!(refused.status().as_u16(), 409);
+    assert_eq!(body(refused)["error"], json!("email_taken"));
+    assert_eq!(
+        login(&base, "ada@example.test", PASSWORD).status().as_u16(),
+        200,
+        "the account that had the address still has it"
+    );
+}
+
+/// A subscription is answered as the session it was started with, for as
+/// long as that session stands. Blocking somebody closes the stream they have
+/// open, rather than leaving it the one place an ended session still reads.
+#[test]
+fn an_open_subscription_ends_with_its_session() {
+    use tungstenite::Message;
+    use tungstenite::client::IntoClientRequest;
+
+    let s = suite("auth_subscription", &[]);
+    let base = s.base_url();
+    let session = invited_and_signed_in(&s, &base, "ada@example.test", "operator");
+    let token = session.split_once('=').expect("name=value").1.to_string();
+
+    let mut request = format!("{}/v1/graphql", s.ws_base())
+        .into_client_request()
+        .expect("ws request");
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        "graphql-ws".parse().expect("protocol header"),
+    );
+    let (mut socket, _) = tungstenite::connect(request).expect("ws connect");
+    // A bound on every read, so a stream that is never closed fails this case
+    // instead of hanging it. Far longer than the few seconds a block takes to
+    // reach an open stream.
+    match socket.get_ref() {
+        tungstenite::stream::MaybeTlsStream::Plain(tcp) => tcp
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .expect("set_read_timeout"),
+        _ => panic!("expected a plain tcp stream"),
+    }
+    socket
+        .send(Message::text(
+            json!({
+                "type": "connection_init",
+                "payload": { "headers": { "Authorization": format!("Bearer {token}") } }
+            })
+            .to_string(),
+        ))
+        .expect("init");
+    socket
+        .send(Message::text(
+            json!({
+                "type": "start",
+                "id": "notes",
+                "payload": { "query": "subscription { note { id } }" }
+            })
+            .to_string(),
+        ))
+        .expect("start");
+
+    // Read until the first data frame: the stream is live, as the operator.
+    loop {
+        let frame: Json = match socket.read().expect("a frame") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).expect("JSON"),
+            _ => continue,
+        };
+        if frame["type"] == json!("data") {
+            assert_eq!(frame["payload"]["data"]["note"][0]["id"], json!(1));
+            break;
+        }
+    }
+
+    database(&s)
+        .batch_execute("update donat.auth_user set blocked = true")
+        .expect("blocking the user");
+
+    // The stream ends by itself: the next thing read is the close, with no
+    // further data in between. Waiting on the socket, not on a clock.
+    loop {
+        match socket.read() {
+            Err(tungstenite::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!("the subscription of a blocked user was never closed")
+            }
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(Message::Text(text)) => {
+                let frame: Json = serde_json::from_str(text.as_str()).expect("JSON");
+                assert_ne!(
+                    frame["type"],
+                    json!("data"),
+                    "nothing more is sent to an ended session: {frame}"
+                );
+            }
+            Ok(_) => {}
+        }
+    }
 }

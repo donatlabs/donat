@@ -99,30 +99,34 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                 }
                 let _ = send(&sender, json!({ "type": "ka" })).await;
 
-                // JWT mode: close the connection when the token expires.
-                if let Some(jwt) = &state.jwt {
+                // Close the connection when the token it was opened with
+                // expires — a session this engine issued, or an outside
+                // issuer's token.
+                let own_expiry = crate::auth::session_expiry(&state, &session_headers);
+                let outside_expiry = || {
+                    let jwt = state.jwt.as_ref()?;
                     let token = session_headers
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                        .map(str::to_string);
-                    if let Some(exp) = token.and_then(|t| jwt.token_expiry(&t)) {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let wait = exp.saturating_sub(now);
-                        let sender = sender.clone();
-                        if let Some(task) = expiry_task.take() {
-                            task.abort();
-                        }
-                        expiry_task = Some(tokio::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                            let mut sink = sender.lock().await;
-                            let _ = sink.send(Message::Close(None)).await;
-                            let _ = sink.close().await;
-                        }));
+                        .and_then(|v| v.strip_prefix("Bearer "))?;
+                    jwt.token_expiry(token)
+                };
+                if let Some(exp) = own_expiry.or_else(outside_expiry) {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let wait = exp.saturating_sub(now);
+                    let sender = sender.clone();
+                    if let Some(task) = expiry_task.take() {
+                        task.abort();
                     }
+                    expiry_task = Some(tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        let mut sink = sender.lock().await;
+                        let _ = sink.send(Message::Close(None)).await;
+                        let _ = sink.close().await;
+                    }));
                 }
             }
             Some("start") => {
@@ -194,6 +198,7 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                     );
                     let sender_task = sender.clone();
                     let id_task = id.clone();
+                    let headers_task = session_headers.clone();
                     let handle = tokio::spawn(async move {
                         // Keep the process-wide slot with the task itself so
                         // it is released immediately on normal exit or abort.
@@ -201,6 +206,20 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                         let mut last: Option<Json> = None;
                         tokio::time::sleep(initial_poll_delay).await;
                         loop {
+                            // A subscription is answered as the session it
+                            // was started with, for as long as that session
+                            // stands. One this engine issued can end while
+                            // the socket is open — the person blocked, their
+                            // role changed, their password replaced — and a
+                            // stream that kept flowing would be the one place
+                            // an ended session still read data. The check is
+                            // the same one every request gets, and as cheap.
+                            if crate::auth::ended(&state, &headers_task).await {
+                                let mut sink = sender_task.lock().await;
+                                let _ = sink.send(Message::Close(None)).await;
+                                let _ = sink.close().await;
+                                break;
+                            }
                             // Only an individual poll holds this permit. A
                             // long-lived subscription therefore cannot occupy
                             // a backend execution slot while it sleeps.

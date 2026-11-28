@@ -221,20 +221,30 @@ export async function changePassword(change: {
  * `redirect` arrives in a URL anybody can write, and a sign-in screen that
  * forwards to whatever it says is an open redirect on the one page people
  * type a password into. The rule is the engine's own for the same parameter —
- * starts with one `/`, not two, and carries no backslash — and anything else
- * is the start page.
+ * starts with one `/`, not two, carries no backslash and no control character
+ * — and anything else is the start page.
  */
 export function safeRedirect(requested: string | null | undefined): string {
   if (
     typeof requested === 'string' &&
     requested.startsWith('/') &&
     !requested.startsWith('//') &&
-    !requested.includes('\\')
+    !requested.includes('\\') &&
+    !CONTROL_CHARACTER.test(requested)
   ) {
     return requested;
   }
   return '/';
 }
+
+/**
+ * A tab, a newline, or any other control character.
+ *
+ * Refused in a path because a browser drops tabs and newlines while parsing a
+ * URL: `/<tab>/evil.example` is `//evil.example` — another site — by the time
+ * it is followed.
+ */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
 
 /**
  * The address that starts single sign-on with one provider.

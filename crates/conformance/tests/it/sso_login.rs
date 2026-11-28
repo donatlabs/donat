@@ -64,7 +64,8 @@ fn suite(name: &str, env: &[(&str, &str)]) -> Running {
     running
 }
 
-/// The variables of a generic provider pointed at `idp`, plus `extra`.
+/// The variables of a generic provider pointed at `idp`, plus `extra` — which
+/// may set a variable again; the later value is the one the engine sees.
 fn generic<'a>(idp: &idp_stub::IdpStub, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, String)> {
     let mut env = vec![
         (
@@ -84,6 +85,9 @@ fn generic<'a>(idp: &idp_stub::IdpStub, extra: &[(&'a str, &'a str)]) -> Vec<(&'
             "DONAT_SSO_GENERIC_USERINFO_ENDPOINT",
             idp.userinfo_endpoint(),
         ),
+        // Where this suite's provider puts a role. Naming the claim is what
+        // makes it one: see `a_role_claim_nobody_named_is_not_a_role`.
+        ("DONAT_SSO_GENERIC_USER_ROLE_ATTRIBUTE", "role".to_string()),
     ];
     env.extend(extra.iter().map(|(key, value)| (*key, value.to_string())));
     env
@@ -325,10 +329,10 @@ fn a_first_sign_in_creates_the_user_and_issues_the_engines_own_session() {
     assert_eq!(as_bearer["data"]["note"][0]["id"], json!(1));
 }
 
-/// Signing in again is the same person, not a second one — and what the
-/// provider now says about their role replaces what the row held.
+/// Signing in again is the same person, not a second one — and the role the
+/// provider gave them lasts exactly as long as the provider goes on giving it.
 #[test]
-fn a_second_sign_in_resolves_the_same_row_and_follows_the_providers_role() {
+fn a_second_sign_in_resolves_the_same_row_and_a_providers_role_does_not_outlive_it() {
     let idp = idp_stub::spawn(PROVIDER_KEY, provider_tokens());
     idp.set_userinfo(json!({
         "sub": "provider-subject-1",
@@ -338,19 +342,46 @@ fn a_second_sign_in_resolves_the_same_row_and_follows_the_providers_role() {
     let s = generic_suite("sso_second_sign_in", &idp, &[]);
     let base = s.base_url();
     assert_eq!(sign_in(&base, "/").status().as_u16(), 302);
+    let callback = sign_in(&base, "/");
+    assert_eq!(callback.status().as_u16(), 302);
+    let rows = users(&s);
+    assert_eq!(rows.len(), 1, "one person, one row: {rows:?}");
+    assert!(answered(&base, &session_of(&callback)));
 
-    // A role no metadata declares is not a role: the row keeps what it had.
+    // The provider stops naming a role anybody declares. The role on the row
+    // was the provider's, not somebody's assignment here, so it stops
+    // applying: with no default, the person is refused.
     idp.set_userinfo(json!({
         "sub": "provider-subject-1",
         "email": "ada@example.test",
         "role": "nobody-declared-this"
     }));
+    assert_refused(&sign_in(&base, "/"), "no_role");
+    assert_eq!(users(&s).len(), 1, "refused, not deleted");
+
+    // A role somebody assigned to the row here is the row's own, and stands
+    // whatever the provider says or does not say.
+    database(&s)
+        .batch_execute("update donat.auth_user set user_role = 'operator', sso_role = null")
+        .expect("assigning a role");
     let callback = sign_in(&base, "/");
     assert_eq!(callback.status().as_u16(), 302);
-    let rows = users(&s);
-    assert_eq!(rows.len(), 1, "one person, one row: {rows:?}");
-    assert_eq!(rows[0].4.as_deref(), Some("operator"));
     assert!(answered(&base, &session_of(&callback)));
+}
+
+/// A claim that merely happens to be called `role` grants nothing until a
+/// deployment says that is where its provider puts one.
+#[test]
+fn a_role_claim_nobody_named_is_not_a_role() {
+    let idp = idp_stub::spawn(PROVIDER_KEY, provider_tokens());
+    idp.set_userinfo(json!({ "sub": "provider-subject-1", "role": "operator" }));
+    let s = generic_suite(
+        "sso_unnamed_role_claim",
+        &idp,
+        &[("DONAT_SSO_GENERIC_USER_ROLE_ATTRIBUTE", "")],
+    );
+    assert_refused(&sign_in(&s.base_url(), "/"), "no_role");
+    assert!(users(&s).is_empty());
 }
 
 /// An invited person — a row somebody created before they ever signed in — is
@@ -443,7 +474,7 @@ fn an_address_outside_the_allowed_domains_is_refused_and_leaves_no_row() {
     let s = generic_suite(
         "sso_domain",
         &idp,
-        &[("DONAT_AUTH_ALLOWED_EMAIL_DOMAINS", "example.test")],
+        &[("DONAT_SSO_ALLOWED_EMAIL_DOMAINS", "example.test")],
     );
     let base = s.base_url();
 
@@ -453,6 +484,17 @@ fn an_address_outside_the_allowed_domains_is_refused_and_leaves_no_row() {
     // With a restriction, saying nothing about the address is not a way in.
     idp.set_userinfo(json!({ "sub": "provider-subject-1", "role": "operator" }));
     assert_refused(&sign_in(&base, "/"), "email_not_allowed");
+    assert!(users(&s).is_empty());
+
+    // Nor is an address in the right domain that the provider itself says it
+    // has not verified: "only these domains" is about whose address it is.
+    idp.set_userinfo(json!({
+        "sub": "provider-subject-1",
+        "email": "mallory@example.test",
+        "email_verified": false,
+        "role": "operator"
+    }));
+    assert_refused(&sign_in(&base, "/"), "email_not_verified");
     assert!(users(&s).is_empty());
 }
 
@@ -502,9 +544,19 @@ fn a_providers_groups_are_mapped_onto_declared_roles() {
         &idp,
         &[("DONAT_SSO_ROLE_MAPPINGS", &mapping)],
     );
-    let callback = sign_in(&s.base_url(), "/");
+    let base = s.base_url();
+    let callback = sign_in(&base, "/");
     assert_eq!(callback.status().as_u16(), 302, "mapped to a role");
     assert_eq!(users(&s)[0].4.as_deref(), Some("operator"));
+
+    // Taken out of the group, they lose what the group gave them: the role on
+    // the row was the mapping's, and no mapping matches any more.
+    idp.set_userinfo(json!({
+        "sub": "provider-subject-1",
+        "email": "ada@example.test",
+        "realm": { "groups": ["somewhere-else"] }
+    }));
+    assert_refused(&sign_in(&base, "/"), "no_role");
 }
 
 /// A provider that puts roles in its access token rather than in userinfo is
@@ -613,8 +665,122 @@ fn a_callback_without_the_browsers_own_run_creates_nobody() {
         .expect("callback responds");
     assert_eq!(forged.status().as_u16(), 400);
     assert!(cookie_pair(&forged, COOKIE).is_none(), "no session");
-    assert!(idp.exchanges().is_empty(), "the code was never exchanged");
+
+    // Nor does a callback for somebody else's run, arriving in a browser that
+    // did start one of its own: the `state` has to be this run's.
+    let http = client();
+    let login = http
+        .get(format!("{base}/sso/login"))
+        .send()
+        .expect("login responds");
+    let flow = set_cookie(&login, "donat_auth_flow").expect("the run is recorded");
+    let mismatched = http
+        .get(format!(
+            "{base}/sso/callback?code={}&state=another-runs-state",
+            idp_stub::CODE
+        ))
+        .header(
+            reqwest::header::COOKIE,
+            flow.split(';').next().expect("a cookie value"),
+        )
+        .send()
+        .expect("callback responds");
+    assert_eq!(mismatched.status().as_u16(), 400);
+    assert!(cookie_pair(&mismatched, COOKIE).is_none(), "no session");
+
+    assert!(idp.exchanges().is_empty(), "no code was ever exchanged");
     assert!(users(&s).is_empty());
+}
+
+/// A return path is a path on this origin. One that a browser would read as
+/// another site — however it is dressed — is replaced by the root.
+#[test]
+fn a_sign_in_never_returns_the_browser_to_another_site() {
+    let idp = idp_stub::spawn(PROVIDER_KEY, provider_tokens());
+    idp.set_userinfo(json!({ "sub": "provider-subject-1", "role": "operator" }));
+    let s = generic_suite("sso_redirect", &idp, &[]);
+    let base = s.base_url();
+    for redirect in [
+        "//evil.example",
+        "https://evil.example",
+        // A browser drops a tab while parsing a URL: this is `//evil.example`.
+        "/%09/evil.example",
+        "/%0a/evil.example",
+        "/%5Cevil.example",
+    ] {
+        let callback = sign_in(&base, redirect);
+        assert_eq!(callback.status().as_u16(), 302, "{redirect}");
+        assert_eq!(location(&callback), "/", "{redirect}");
+    }
+    assert_eq!(
+        location(&sign_in(&base, "/orders?page=2")),
+        "/orders?page=2"
+    );
+}
+
+/// An address is enough to claim an invitation nobody has taken up. It is not
+/// enough to walk into an account somebody already signs in to: that takes
+/// the provider saying it verified the address.
+#[test]
+fn an_account_with_a_password_is_linked_only_by_a_verified_address() {
+    let idp = idp_stub::spawn(PROVIDER_KEY, provider_tokens());
+    let s = generic_suite("sso_established_account", &idp, &[]);
+    let base = s.base_url();
+    database(&s)
+        .batch_execute(
+            "insert into donat.auth_user (user_id, user_email, user_role, password_hash) \
+             values ('the-operator', 'operator@example.test', 'operator', 'a-hash')",
+        )
+        .expect("seeding an account in use");
+
+    // The provider repeats the address and says nothing about verifying it.
+    idp.set_userinfo(json!({
+        "sub": "provider-subject-1",
+        "email": "operator@example.test",
+        "role": "operator"
+    }));
+    assert_eq!(sign_in(&base, "/").status().as_u16(), 302);
+    let rows = users(&s);
+    assert_eq!(
+        rows.len(),
+        2,
+        "a row of its own, not the operator's: {rows:?}"
+    );
+    let operator = rows
+        .iter()
+        .find(|row| row.0 == "the-operator")
+        .expect("kept");
+    assert_eq!(operator.1, None, "the account in use is linked to nobody");
+
+    // A different identity, whose address the provider says it verified.
+    idp.set_userinfo(json!({
+        "sub": "provider-subject-2",
+        "email": "operator@example.test",
+        "email_verified": true
+    }));
+    assert_eq!(sign_in(&base, "/").status().as_u16(), 302);
+    let rows = users(&s);
+    let operator = rows
+        .iter()
+        .find(|row| row.0 == "the-operator")
+        .expect("kept");
+    assert_eq!(operator.1.as_deref(), Some("provider-subject-2"));
+}
+
+/// An address the provider itself says it has not verified is not written to
+/// a row at all, where it would sit in the way of whoever really owns it.
+#[test]
+fn an_unverified_address_is_not_recorded() {
+    let idp = idp_stub::spawn(PROVIDER_KEY, provider_tokens());
+    idp.set_userinfo(json!({
+        "sub": "provider-subject-1",
+        "email": "somebody-elses@example.test",
+        "email_verified": false,
+        "role": "operator"
+    }));
+    let s = generic_suite("sso_unverified_address", &idp, &[]);
+    assert_eq!(sign_in(&s.base_url(), "/").status().as_u16(), 302);
+    assert_eq!(users(&s)[0].2, None);
 }
 
 /// Google: fixed claims, no role of its own, and an address it has not
@@ -846,4 +1012,57 @@ fn several_providers_are_offered_and_one_is_chosen() {
     let exchange = idp.exchanges().pop().expect("the code was exchanged");
     assert!(exchange.authorization.is_some());
     assert!(!exchange.form.contains_key("client_secret"));
+
+    // The same identifier arriving from the other provider is another
+    // person: an identity is a provider and an id, not an id alone. They get
+    // a row of their own, under a name of its own, and the first row's link
+    // is untouched.
+    let callback = sign_in_with(&base, Some("google"), "/");
+    assert_refused(&callback, "no_role");
+    idp.set_userinfo(json!({
+        "sub": "provider-subject-1",
+        "email": "grace@example.test",
+        "email_verified": true
+    }));
+    let before = users(&s);
+    assert_eq!(
+        before.len(),
+        1,
+        "a refused sign-in wrote nothing: {before:?}"
+    );
+    database(&s)
+        .batch_execute(
+            "insert into donat.auth_user (user_id, user_email, user_role) \
+             values ('invited-grace', 'grace@example.test', 'operator')",
+        )
+        .expect("inviting the second person");
+    assert_eq!(
+        sign_in_with(&base, Some("google"), "/").status().as_u16(),
+        302
+    );
+    let providers: Vec<(String, Option<String>, Option<String>)> = database(&s)
+        .query(
+            "select user_id, sso_provider, sso_user_id from donat.auth_user order by user_id",
+            &[],
+        )
+        .expect("reading the links")
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        providers,
+        vec![
+            (
+                "invited-grace".to_string(),
+                Some("google".to_string()),
+                Some("provider-subject-1".to_string())
+            ),
+            (
+                "provider-subject-1".to_string(),
+                Some("generic".to_string()),
+                Some("provider-subject-1".to_string())
+            ),
+        ],
+        "one identifier, two providers, two people"
+    );
 }

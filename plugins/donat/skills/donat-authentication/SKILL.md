@@ -87,9 +87,14 @@ update_permissions:
 - **Never grant `password_hash`, in any permission.** No screen needs it.
 - **Inviting is two inserts**: a row in `auth_user` (email + role), then a row
   in `auth_invitation` (`user_id`). The invitation's `id` is the link:
-  `<public url>/invitation/<id>`. So **whoever can read `auth_invitation` can
-  become anybody with an open invitation** — grant it as carefully as the
-  users table itself.
+  `<public url>/invitation/<id>`. So **whoever can insert into and read
+  `auth_invitation` can become anybody** — not only new people: an invitation
+  for an existing account sets that account's password. Grant it as carefully
+  as the users table itself. (Accepting one ends the account's sessions and
+  withdraws its other open invitations, so it is at least never quiet.)
+- **Bound it where there are tenants.** `filter: {}` on these tables is every
+  person of every tenant. In a tenanted application, scope the permission to
+  the operator's own tenant the way every other table's is.
 - **Whoever can write `user_role` can make anybody anything.** That is what
   managing users means; say it out loud when you grant it.
 - Blocking somebody, changing their role or tenant, or deleting the row ends
@@ -103,8 +108,10 @@ DONAT_AUTH_SIGNUP_ROLE=customer
 
 opens `POST /auth/signup` and gives every new account that one role. Ask before
 turning it on: it means **anybody on the internet becomes that role**, so it is
-for a role you would give a stranger. `DONAT_AUTH_ALLOWED_EMAIL_DOMAINS`
-narrows who may. Nothing checks that a registrant owns the address they typed.
+for a role you would give a stranger. Nothing checks that a registrant owns the
+address they typed, so nothing can restrict registration to a domain either —
+and an account somebody registered themselves is never linked to a single
+sign-on by its address, nor adopted by `donat auth user`.
 
 ### Single sign-on
 
@@ -121,7 +128,12 @@ DONAT_SSO_GENERIC_AUTHORIZATION_ENDPOINT=https://idp.example.com/authorize
 DONAT_SSO_GENERIC_TOKEN_ENDPOINT=https://idp.example.com/token
 DONAT_SSO_GENERIC_USERINFO_ENDPOINT=https://idp.example.com/userinfo
 DONAT_SSO_GENERIC_DISPLAY_NAME=Okta        # the button's label
+DONAT_SSO_GENERIC_USER_ROLE_ATTRIBUTE=role # only if the provider names a role
 ```
+
+A provider's endpoints must be `https` (plain `http` is accepted for
+`localhost` only): what it says about who signed in is believed because of the
+connection it arrives over.
 
 Register `<DONAT_AUTH_PUBLIC_URL>/sso/callback` with each provider as the
 redirect URI. Several providers can be on at once. With any provider named, the
@@ -130,18 +142,24 @@ password login turns **off** unless you say `DONAT_AUTH_PASSWORD=true`.
 What happens when somebody comes back from a provider, in order:
 
 1. **Who is it.** The provider's stable identifier — `sub`, or the directory
-   object id for Microsoft. No identifier, no sign-in.
-2. **May they sign in at all.** `DONAT_AUTH_ALLOWED_EMAIL_DOMAINS=example.com`
+   object id for Microsoft. No identifier, no sign-in. An identity is the
+   provider *and* the identifier: the same id from two providers is two people.
+2. **May they sign in at all.** `DONAT_SSO_ALLOWED_EMAIL_DOMAINS=example.com`
    admits only those domains, and refuses somebody the provider sends no
-   address for. `DONAT_SSO_REQUIRED_GROUP=staff` admits only that group's
-   members. Google must say it verified the address.
+   address for or says it has not verified. `DONAT_SSO_REQUIRED_GROUP=staff`
+   admits only that group's members. Google must say it verified the address.
 3. **Which row.** The row already linked to that identity; else an unlinked
    row whose `user_id` is that identifier; else an unlinked row with the same
    email — which is how an invited person's first single sign-on finds their
-   row. Nobody found → a new row.
+   row. An account that already signs in **with a password** is linked by
+   email only when the provider says it verified the address. Nobody found →
+   a new row.
 4. **Which role.** The first that applies, and only if the metadata declares
-   it: a group mapping, the provider's role claim, the role the row already
-   holds, `DONAT_SSO_DEFAULT_ROLE`. **No role → refused, nothing written.**
+   it: a group mapping, the provider's role claim (when
+   `…_USER_ROLE_ATTRIBUTE` names one), the role somebody assigned to the row
+   here, `DONAT_SSO_DEFAULT_ROLE`. **No role → refused, nothing written.**
+   A role the provider gave lasts as long as the provider gives it: taken out
+   of the group, the person loses the group's role at their next sign-in.
 5. **A session**, like any other sign-in.
 
 Mapping a provider's groups onto your roles — the first role, in the order
@@ -174,6 +192,11 @@ everything else.
   use: `donat auth user --user-id customer-1 …`, or `user_id` in the insert.
 - **A tenant is the row's `tenant_id`**, carried under the variable
   `tenancy.yaml` names. See `donat-multitenancy`.
+- **Behind a reverse proxy, say which header carries the client's address**:
+  `DONAT_AUTH_CLIENT_IP_HEADER=X-Forwarded-For` (the last address in it is
+  used). Failed sign-ins are counted per account *and client*; without this
+  every client is the proxy, and ten wrong passwords from anybody slow
+  everybody down.
 
 ### The routes
 
@@ -277,11 +300,13 @@ is the default and needs nothing.
    undeclared name is refused at sign-in.
 5. `DONAT_AUTH_SIGNUP_ROLE` and `DONAT_SSO_DEFAULT_ROLE` are unset, or are
    roles a stranger may hold.
-6. `password_hash` is in no permission; `auth_invitation` is readable only by
-   roles trusted with every invited account.
+6. `password_hash` is in no permission; `auth_invitation` is granted only to
+   roles trusted with every account.
 7. Row filters compare `X-Donat-User-Id` against `donat.auth_user.user_id`, or
    the rows were created with the application's own ids.
-8. For each single sign-on provider, `<public url>/sso/callback` is registered.
+8. For each single sign-on provider, `<public url>/sso/callback` is registered
+   and its endpoints are `https`. Behind a proxy,
+   `DONAT_AUTH_CLIENT_IP_HEADER` is set.
 9. With another issuer's tokens: `issuer` and `audience` set, and
    `x-donat-default-role` **mapped from the token**, never a literal.
 10. Verified by signing in: the right rows for one person, **nothing** for

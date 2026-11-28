@@ -144,11 +144,18 @@ is a deliberate difference, held by a test:
 | Allowed email domains are skipped when the provider sends no address; entries compared verbatim | With a restriction configured, no address is a refusal; entries are trimmed and lower-cased |
 | A lookup or insert failure is logged and a session is issued anyway | A sign-in that could not be recorded did not happen: no row, no session |
 | A row matched by `user_id` is used even when it is linked to a different provider identity | A linked row answers only for the identity it is linked to |
-| An account is linked by email whenever the provider does not say the address is unverified | The same — but never to a row whose own address nobody verified, so registering with somebody else's address does not capture their sign-in |
+| An account is linked by email whenever the provider does not say the address is unverified | The same for an invitation nobody has taken up. An account that already signs in with a password is linked only when the provider positively says it verified the address, and a row whose own address nobody verified (a self-registered one) is never linked — nor adopted by `donat auth user` |
+| A provider identity is its id; two providers issuing one id are one user | An identity is the provider and the id (`sso_provider`, `sso_user_id`) |
+| A role the provider gave is written to the user and stays after the provider stops giving it | The row remembers what the provider last resolved (`sso_role`); a role equal to it is the provider's and goes when the provider stops saying it, while a role somebody assigned here stands |
+| A role claim named `role` is read by default | A generic provider's role claim is read only when a deployment names it |
+| Provider endpoints may be plain HTTP | `https`, or `http` on this machine only: the transport is the reason an unverified id token is believed |
+| Allowed domains admit an address the provider says is unverified | With a restriction, an address the provider disowns is refused, for every provider |
 | Any of its role names is accepted from the provider | Only a role the metadata declares; anything else is skipped |
 | A directory lookup that fails counts as "no groups" | A sign-in whose role or admission depends on groups is refused when they cannot be read |
 | The session cookie is readable by scripts and carries an API key | `HttpOnly`, and the token grants nothing beyond the one role it names |
-| A session lives until it expires | A session ends when its row is blocked, changed or deleted |
+| A session lives until it expires | A session ends when its row is blocked, changed or deleted — an open subscription with it |
+| Accepting an invitation sets a password and nothing else | It also ends the account's sessions and withdraws its other open invitations |
+| Ten failures on an address lock the account for everybody | Attempts are counted per address *and client*, with wider limits per address and per client, so the owner is not the one stopped; counted on admission, so parallel guesses do not slip through |
 | The env password is the master key | There is no built-in account; the first person is a row |
 
 **The provider-token login is removed.** `DONAT_OIDC`, `/auth/login` and
@@ -196,15 +203,29 @@ What we pay:
   through a provider that has them.
 - **The throttle and the liveness cache are per replica and in memory.** Ten
   replicas admit ten times the guesses, and a block takes a few seconds to
-  reach each. Both are bounded and stated; neither is a lockout.
+  reach each. Both are bounded and stated; neither is a lockout. Behind a
+  reverse proxy the throttle needs `DONAT_AUTH_CLIENT_IP_HEADER` to tell
+  clients apart at all.
+- **Signing out forgets a cookie, not a token.** A session copied out as a
+  bearer — or forwarded to an action's handler by `forward_client_headers` —
+  is honoured until it expires or its row changes. Ending it everywhere is a
+  password change today.
+- **Registration tells a stranger whether an address has an account**
+  (`email_taken`), which the login is careful not to. Without email
+  verification there is nothing else to answer, and an open registration is
+  already a statement that accounts are not secret.
+- **A block is per row.** Somebody blocked under one provider who signs in
+  through a second is a new row, under whatever a new row gets. A deployment
+  that grants a default role and runs several providers should know that.
 - **Open registration cannot prove an address.** A self-registered row is
   marked unverified and is never linked to a single sign-on by address, which
   closes the account-capture this would otherwise open — and means such a
   person who later signs in through a provider is a second row.
-- **Whoever may write `user_role`, or read `auth_invitation`, holds every
-  account.** That was true of the provider's admin API too; here it is an
-  ordinary permission, which makes it easy to grant too widely. The skill says
-  so in the place the grant is written.
+- **Whoever may write `user_role`, or insert into `auth_invitation` and read
+  it, holds every account.** That was true of the provider's admin API too;
+  here it is an ordinary permission, which makes it easy to grant too widely.
+  The skill and the shipped metadata say so in the place the grant is written,
+  and the tests beside those tables hold what they refuse.
 - **A second source of truth for behaviour.** "What the reference does" is
   part of this engine's contract for sign-in. A deliberate difference is in
   the table above and has a test.

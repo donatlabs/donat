@@ -1,10 +1,16 @@
 # Invitations: the right to choose a password for one person, once.
 #
 # The `id` of a row is the secret half of a link — `<this deployment>/invitation/<id>`
-# — so whoever may read this table may sign in as anybody with an open
-# invitation. It is granted to `operator` for the same reason the people table
-# is: inviting somebody is what an operator does. Grant it to nobody a
-# deployment would not trust with its users.
+# — and an invitation may be made for any row, not only a new person's. So
+# whoever may insert here and read the id back may set the password of any
+# account: this permission is the keys to every one of them. It is granted to
+# `operator` for the same reason the people table is — inviting somebody is
+# what an operator does — and to nobody a deployment would not trust with all
+# of its users.
+#
+# What keeps that from being quiet: accepting an invitation ends every session
+# the account held and withdraws its other open invitations, so the person
+# whose password was chosen for them is signed out and finds out.
 table:
   name: auth_invitation
   schema: donat

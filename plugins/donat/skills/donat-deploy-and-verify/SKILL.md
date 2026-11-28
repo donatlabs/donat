@@ -61,7 +61,7 @@ The ones that shape behaviour rather than merely point at things:
 | `DONAT_GRAPHQL_JWT_SECRET` | JWT verification config — how role and session variables are established |
 | `DONAT_GRAPHQL_AUTH_HOOK` | a service that resolves the session instead, given the request's headers |
 | `DONAT_AUTH_SESSION_KEY`, `DONAT_AUTH_PUBLIC_URL` | the engine's own login: the key turns it on and signs sessions; the URL is the origin a browser uses |
-| `DONAT_AUTH_PASSWORD`, `DONAT_AUTH_SIGNUP_ROLE`, `DONAT_AUTH_ALLOWED_EMAIL_DOMAINS`, `DONAT_AUTH_SESSION_DURATION` | password sign-in, open registration into one role, who may sign in, how long a session lasts |
+| `DONAT_AUTH_PASSWORD`, `DONAT_AUTH_SIGNUP_ROLE`, `DONAT_AUTH_SESSION_DURATION`, `DONAT_AUTH_CLIENT_IP_HEADER` | password sign-in, open registration into one role, how long a session lasts, which header a proxy in front writes the client's address to |
 | `DONAT_SSO_*` | single sign-on providers (`GOOGLE`, `MICROSOFT`, `GENERIC`) and how their claims become roles — see `donat-authentication` |
 | `DONAT_UI_DIR` | a directory of built platform-UI files the engine serves itself; unset or empty serves none |
 | `DONAT_GRAPHQL_ENABLED_APIS` | restrict the mounted surfaces, e.g. `graphql` |

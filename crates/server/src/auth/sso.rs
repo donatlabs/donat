@@ -122,10 +122,7 @@ pub async fn callback(
         return not_configured();
     };
     let config = &auth.config;
-    let cookie = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| flow::cookie_value(value, flow::flow_cookie_name()));
+    let cookie = flow::request_cookie(&headers, flow::flow_cookie_name());
     let verified = match flow::verify_callback(&params, cookie.as_deref(), now_seconds()) {
         Ok(verified) => verified,
         Err(error) => {
@@ -172,9 +169,21 @@ pub async fn callback(
         tracing::info!(target: LOG, "sign-in refused: the provider has not verified the address");
         return refuse(config, "email_not_verified");
     }
-    if let Err(reason) = claims::admit(&identity, config.allowed_email_domains.as_deref()) {
-        tracing::info!(target: LOG, "sign-in refused: {reason:?}");
-        return refuse(config, "email_not_allowed");
+    if let Some(allowed) = sso.allowed_email_domains.as_deref() {
+        // "Only these domains" is a statement about whose address it is, so
+        // an address the provider itself disowns does not satisfy it —
+        // whichever provider says so.
+        if identity.email_verified == Some(false) {
+            tracing::info!(
+                target: LOG,
+                "sign-in refused: domains are restricted and the provider has not verified the address"
+            );
+            return refuse(config, "email_not_verified");
+        }
+        if let Err(reason) = claims::admit(&identity, Some(allowed)) {
+            tracing::info!(target: LOG, "sign-in refused: {reason:?}");
+            return refuse(config, "email_not_allowed");
+        }
     }
     let group_claim = sso
         .role_mappings
@@ -201,10 +210,17 @@ pub async fn callback(
     let Some(mut client) = super::database(&state).await else {
         return refuse(config, "unavailable");
     };
-    let outcome = users::sign_in(&mut client, &identity, provider.id, |stored| {
+    let decision = users::Decision {
+        provider: provider.id,
+        from_provider: from_provider.as_deref(),
+    };
+    // `assigned` is the role somebody gave the row here. A role the provider
+    // gave it last time is not offered back: when the provider stops saying
+    // it, it stops applying.
+    let outcome = users::sign_in(&mut client, &identity, &decision, |assigned| {
         claims::session_role(
             from_provider.as_deref(),
-            stored,
+            assigned,
             sso.default_role.as_deref(),
             &is_role,
         )
@@ -403,7 +419,7 @@ async fn directory_groups(
     while let Some(url) = next.take() {
         // Paging follows links the directory hands back. They are followed
         // only while they stay on the directory this deployment named.
-        if !url.starts_with(graph) {
+        if !within(graph, &url) {
             tracing::warn!(target: LOG, "the directory paged to another origin; stopping");
             return None;
         }
@@ -427,6 +443,23 @@ async fn directory_groups(
         next = link;
     }
     Some(groups)
+}
+
+/// Whether `url` is on the same origin as `base` and under its path.
+///
+/// Compared as parsed URLs, not as text: `https://graph.example` is a prefix
+/// of `https://graph.example.evil.test`, and the access token goes wherever
+/// the link is followed.
+fn within(base: &str, url: &str) -> bool {
+    let (Ok(base), Ok(url)) = (url::Url::parse(base), url::Url::parse(url)) else {
+        return false;
+    };
+    let base_path = base.path().trim_end_matches('/');
+    base.origin() == url.origin()
+        && url
+            .path()
+            .strip_prefix(base_path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// One page of a membership listing: the ids on it, and the next page's link
@@ -612,6 +645,35 @@ mod tests {
             group_page(&json!({ "value": [] })),
             Some((Vec::new(), None))
         );
+    }
+
+    #[test]
+    fn a_paging_link_is_followed_only_on_the_directory_that_was_named() {
+        let graph = "https://graph.example/v1.0";
+        assert!(within(
+            graph,
+            "https://graph.example/v1.0/me/memberOf?$skiptoken=x"
+        ));
+        assert!(within(graph, "https://graph.example/v1.0"));
+        for elsewhere in [
+            "https://graph.example.evil.test/v1.0/me/memberOf",
+            "https://graph.example/v1.0evil/me/memberOf",
+            "https://graph.example/other/me/memberOf",
+            "http://graph.example/v1.0/me/memberOf",
+            "https://graph.example:8443/v1.0/me/memberOf",
+            "not a url",
+        ] {
+            assert!(!within(graph, elsewhere), "{elsewhere}");
+        }
+        // A directory named without a path is its whole origin, and no more.
+        assert!(within(
+            "https://graph.example",
+            "https://graph.example/me/memberOf"
+        ));
+        assert!(!within(
+            "https://graph.example",
+            "https://graph.example.evil.test/me"
+        ));
     }
 
     #[test]

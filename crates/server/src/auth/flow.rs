@@ -381,7 +381,9 @@ mod tests {
         headers.append("cookie", "other=1".parse().expect("a header value"));
         headers.append(
             "cookie",
-            "donat_session=abc; another=2".parse().expect("a header value"),
+            "donat_session=abc; another=2"
+                .parse()
+                .expect("a header value"),
         );
         assert_eq!(
             request_cookie(&headers, "donat_session").as_deref(),

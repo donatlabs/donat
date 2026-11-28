@@ -92,11 +92,38 @@ fn presented_token(headers: &HeaderMap, cookie: &str) -> Option<String> {
     {
         return Some(bearer.to_string());
     }
-    headers
-        .get(header::COOKIE)
+    flow::request_cookie(headers, cookie).filter(|token| !token.is_empty())
+}
+
+/// The address an attempt is counted against.
+///
+/// The peer this engine sees, unless the deployment says a proxy in front of
+/// it writes the client's address to a header — then the last address in
+/// that header, the one the nearest proxy appended. Without that setting,
+/// behind a proxy, every client is one address and shares one count.
+fn client_address(config: &AuthConfig, headers: &HeaderMap, peer: SocketAddr) -> String {
+    config
+        .client_ip_header
+        .as_deref()
+        .and_then(|name| headers.get(name))
         .and_then(|value| value.to_str().ok())
-        .and_then(|cookies| flow::cookie_value(cookies, cookie))
-        .filter(|token| !token.is_empty())
+        .and_then(|value| value.rsplit(',').next())
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| peer.ip().to_string())
+}
+
+fn too_many(retry_after: u64, message: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [
+            (header::RETRY_AFTER, retry_after.to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        axum::Json(json!({ "error": "too_many_attempts", "message": message })),
+    )
+        .into_response()
 }
 
 fn session_ended() -> JwtError {
@@ -171,6 +198,26 @@ pub async fn resolve(
     }))
 }
 
+/// Whether these headers present a session of this deployment's that is no
+/// longer honoured — forged, expired, or ended with its row.
+///
+/// `false` for headers that present nothing of ours: an outside issuer's
+/// token and an anonymous request have no row here to disagree with.
+pub async fn ended(state: &crate::state::AppState, headers: &HeaderMap) -> bool {
+    matches!(resolve(state, headers, None, false).await, Some(Err(_)))
+}
+
+/// When the session these headers present expires, if it is one this
+/// deployment issued and it verifies.
+pub fn session_expiry(state: &crate::state::AppState, headers: &HeaderMap) -> Option<u64> {
+    let auth = state.auth.as_ref()?;
+    let token = presented_token(headers, &auth.config.cookie)?;
+    if !session::issued_here(&auth.config, &token) {
+        return None;
+    }
+    auth.verifier.token_expiry(&token)
+}
+
 // ------------------------------------------------------------------ helpers
 
 fn not_configured() -> Response {
@@ -214,9 +261,22 @@ async fn database(state: &SharedState) -> Option<deadpool_postgres::Client> {
     }
 }
 
-/// Every role the metadata serving right now declares.
+/// Every role the metadata serving right now declares: one that holds a
+/// permission on a table, a function, a command or an action, or that an
+/// inherited role is built from.
 pub(crate) async fn declared_roles(state: &SharedState) -> std::collections::BTreeSet<String> {
-    donat_schema::metadata_roles(&state.engine_snapshot().await.metadata)
+    let engine = state.engine_snapshot().await;
+    let mut roles = donat_schema::metadata_roles(&engine.metadata);
+    // A role may exist only to call an action.
+    roles.extend(
+        engine
+            .metadata
+            .actions
+            .iter()
+            .flat_map(|action| &action.permissions)
+            .map(|permission| permission.role.clone()),
+    );
+    roles
 }
 
 /// When a session for `user` issued now is issued at: now, or the first
@@ -360,6 +420,7 @@ pub struct Credentials {
 pub async fn login(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     axum::Json(credentials): axum::Json<Credentials>,
 ) -> Response {
     let Some(auth) = &state.auth else {
@@ -380,37 +441,29 @@ pub async fn login(
         )
     };
     let now = now_seconds();
+    // The address is counted as it is looked up: lower-cased, without the
+    // spaces a form leaves around it. Counting what was typed would give one
+    // account as many counters as it has spellings.
     let email = credentials.email.trim().to_lowercase();
-    let email_key = format!("email:{email}");
-    let peer_key = format!("peer:{}", peer.ip());
-    for (key, limit) in [
-        (&email_key, throttle::LIMIT),
-        (&peer_key, throttle::PEER_LIMIT),
-    ] {
-        if let Err(retry_after) = auth.throttle.admit(key, limit, now) {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [
-                    (header::RETRY_AFTER, retry_after.to_string()),
-                    (header::CACHE_CONTROL, "no-store".to_string()),
-                ],
-                axum::Json(json!({
-                    "error": "too_many_attempts",
-                    "message": "too many failed sign-ins; try again later",
-                })),
-            )
-                .into_response();
-        }
+    let client = client_address(&auth.config, &headers, peer);
+    let pair_key = format!("login:{email}|{client}");
+    let address_key = format!("login-address:{email}");
+    let client_key = format!("login-client:{client}");
+    if let Err(retry_after) = auth.throttle.attempt(
+        &[
+            (&pair_key, throttle::LIMIT),
+            (&address_key, throttle::ADDRESS_LIMIT),
+            (&client_key, throttle::CLIENT_LIMIT),
+        ],
+        now,
+    ) {
+        return too_many(retry_after, "too many sign-in attempts; try again later");
     }
-    let failed = || {
-        auth.throttle.failed(&email_key, now);
-        auth.throttle.failed(&peer_key, now);
-    };
 
-    let Some(client) = database(&state).await else {
+    let Some(client_db) = database(&state).await else {
         return unavailable();
     };
-    let found = match users::find_for_password(&client, &email).await {
+    let found = match users::find_for_password(&client_db, &email).await {
         Ok(found) => found,
         Err(error) => {
             tracing::error!(target: LOG, "the login could not read the user: {error}");
@@ -418,20 +471,35 @@ pub async fn login(
         }
     };
     let password = credentials.password;
-    let Some((user, stored)) = found else {
+    let Some((found, stored)) = found else {
         // Spend the time a real check would.
         let _ = tokio::task::spawn_blocking(move || password::verify_nothing(&password)).await;
-        failed();
         return wrong();
     };
-    let matches = tokio::task::spawn_blocking(move || password::verify(&password, &stored))
+    let checked = stored.clone();
+    let matches = tokio::task::spawn_blocking(move || password::verify(&password, &checked))
         .await
         .unwrap_or(false);
     if !matches {
-        failed();
         return wrong();
     }
-    auth.throttle.succeeded(&email_key);
+    // Checking took a moment, and the row may have changed in it. The
+    // session is for the row as it is now — and for nobody, if the password
+    // that was just proven has been replaced meanwhile.
+    let user = match users::reread_after_verification(&client_db, &found.user_id, &stored).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return wrong(),
+        Err(error) => {
+            tracing::error!(target: LOG, "the login could not re-read the user: {error}");
+            return unavailable();
+        }
+    };
+    // Whoever proved the password was not guessing: their own count starts
+    // over, and this attempt does not count against anybody they share an
+    // address or a client with.
+    auth.throttle.clear(&pair_key);
+    auth.throttle.forgive(&address_key, now);
+    auth.throttle.forgive(&client_key, now);
     // Said only to somebody who proved the password: by then it tells them
     // nothing they could not see by trying to use the account.
     if user.blocked {
@@ -468,27 +536,27 @@ pub struct Signup {
 pub async fn signup(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     axum::Json(signup): axum::Json<Signup>,
 ) -> Response {
     let Some(auth) = &state.auth else {
         return not_configured();
     };
-    // Registration is open to anybody, so it is counted per peer whatever it
-    // comes to: one address does not get to fill the table.
-    let peer_key = format!("signup:{}", peer.ip());
-    let now = now_seconds();
-    if auth
+    // Registration is open to anybody, so it is counted per client whatever
+    // it comes to: one client does not get to fill the table.
+    let client_key = format!(
+        "signup-client:{}",
+        client_address(&auth.config, &headers, peer)
+    );
+    if let Err(retry_after) = auth
         .throttle
-        .admit(&peer_key, throttle::PEER_LIMIT, now)
-        .is_err()
+        .attempt(&[(&client_key, throttle::CLIENT_LIMIT)], now_seconds())
     {
-        return refusal(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_attempts",
+        return too_many(
+            retry_after,
             "too many registrations from this address; try again later",
         );
     }
-    auth.throttle.failed(&peer_key, now);
     let (Some(role), Some(policy)) = (&auth.config.signup_role, &auth.config.password) else {
         return refusal(
             StatusCode::NOT_FOUND,
@@ -503,13 +571,6 @@ pub async fn signup(
             "that is not an email address",
         );
     };
-    if claims::email_admitted(Some(&email), auth.config.allowed_email_domains.as_deref()).is_err() {
-        return refusal(
-            StatusCode::FORBIDDEN,
-            "email_not_allowed",
-            "this email address is not allowed to register here",
-        );
-    }
     if let Err(reason) = password::acceptable(&signup.password, policy) {
         return refusal(StatusCode::BAD_REQUEST, "weak_password", &reason.message());
     }
@@ -595,6 +656,8 @@ pub struct Acceptance {
 /// `POST /auth/invitation/{id}` — accept an invitation by choosing a password.
 pub async fn accept_invitation(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     axum::Json(acceptance): axum::Json<Acceptance>,
 ) -> Response {
@@ -608,28 +671,60 @@ pub async fn accept_invitation(
             "this deployment does not sign anybody in with a password",
         );
     };
+    // An invitation's id is a secret somebody could try to guess, and
+    // accepting one costs a password hash. Both are bounded per client.
+    let client_key = format!(
+        "invitation-client:{}",
+        client_address(&auth.config, &headers, peer)
+    );
+    let now = now_seconds();
+    if let Err(retry_after) = auth
+        .throttle
+        .attempt(&[(&client_key, throttle::CLIENT_LIMIT)], now)
+    {
+        return too_many(retry_after, "too many attempts; try again later");
+    }
     let Ok(id) = id.parse::<uuid::Uuid>() else {
         return no_such_invitation();
     };
     if let Err(reason) = password::acceptable(&acceptance.password, policy) {
         return refusal(StatusCode::BAD_REQUEST, "weak_password", &reason.message());
     }
+    let Some(mut client) = database(&state).await else {
+        return unavailable();
+    };
+    // Looked up before anything is hashed: a request naming an invitation
+    // that does not exist is answered without the work a real one costs.
+    match users::invitation(&client, &id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return no_such_invitation(),
+        Err(error) => {
+            tracing::error!(target: LOG, "an invitation could not be read: {error}");
+            return unavailable();
+        }
+    }
     let password = acceptance.password;
     let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&password)).await else {
         return unavailable();
     };
-    let Some(mut client) = database(&state).await else {
-        return unavailable();
-    };
     let name = trimmed_name(acceptance.name.as_deref());
     let user = match users::accept_invitation(&mut client, &id, &hash, name.as_deref()).await {
-        Ok(Some(user)) => user,
-        Ok(None) => return no_such_invitation(),
+        Ok(users::Acceptance::Accepted(user)) => user,
+        // Spent or expired between the look and the write.
+        Ok(users::Acceptance::NotOpen) => return no_such_invitation(),
+        Ok(users::Acceptance::EmailTaken) => {
+            return refusal(
+                StatusCode::CONFLICT,
+                "email_taken",
+                "another account already signs in with this email address",
+            );
+        }
         Err(error) => {
             tracing::error!(target: LOG, "an invitation could not be accepted: {error}");
             return unavailable();
         }
     };
+    auth.throttle.forgive(&client_key, now);
     let declared = declared_roles(&state).await;
     match user
         .user_role
@@ -639,11 +734,14 @@ pub async fn accept_invitation(
         Some(role) => sign_in(&state, auth, &user, &role).await,
         // The password is set and the invitation is spent; the account simply
         // has nothing it may do yet. That is said, without a session.
-        None => refusal(
-            StatusCode::FORBIDDEN,
-            "no_role",
-            "the password is set, but this account has no role on this deployment yet",
-        ),
+        None => {
+            auth.standings.forget(&user.user_id);
+            refusal(
+                StatusCode::FORBIDDEN,
+                "no_role",
+                "the password is set, but this account has no role on this deployment yet",
+            )
+        }
     }
 }
 
@@ -681,13 +779,9 @@ pub async fn change_password(
         );
     };
     let now = now_seconds();
-    let key = format!("user:{}", own.user_id);
-    if auth.throttle.admit(&key, throttle::LIMIT, now).is_err() {
-        return refusal(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_attempts",
-            "too many failed attempts; try again later",
-        );
+    let key = format!("password-change:{}", own.user_id);
+    if let Err(retry_after) = auth.throttle.attempt(&[(&key, throttle::LIMIT)], now) {
+        return too_many(retry_after, "too many attempts; try again later");
     }
     if let Err(reason) = password::acceptable(&change.new_password, policy) {
         return refusal(StatusCode::BAD_REQUEST, "weak_password", &reason.message());
@@ -723,14 +817,13 @@ pub async fn change_password(
         .await
         .unwrap_or(false);
     if !proven {
-        auth.throttle.failed(&key, now);
         return refusal(
             StatusCode::FORBIDDEN,
             "invalid_credentials",
             "the current password is wrong",
         );
     }
-    auth.throttle.succeeded(&key);
+    auth.throttle.clear(&key);
     let new_password = change.new_password;
     let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&new_password)).await else {
         return unavailable();
@@ -933,6 +1026,26 @@ mod tests {
                 "donat_session"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn the_client_is_the_peer_unless_a_proxy_header_is_named() {
+        use super::config::test_config;
+        let peer: SocketAddr = "10.0.0.7:4711".parse().expect("an address");
+        let forwarded = headers(&[("x-forwarded-for", "203.0.113.9, 198.51.100.4")]);
+
+        // Unnamed, a header a caller can write is not believed.
+        let direct = test_config(&[]);
+        assert_eq!(client_address(&direct, &forwarded, peer), "10.0.0.7");
+
+        // Named, the address the nearest proxy appended is the client.
+        let proxied = test_config(&[("DONAT_AUTH_CLIENT_IP_HEADER", "X-Forwarded-For")]);
+        assert_eq!(client_address(&proxied, &forwarded, peer), "198.51.100.4");
+        // And a request that somehow arrives without it is still somebody.
+        assert_eq!(
+            client_address(&proxied, &HeaderMap::new(), peer),
+            "10.0.0.7"
         );
     }
 

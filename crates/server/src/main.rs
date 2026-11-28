@@ -991,6 +991,19 @@ async fn main() -> anyhow::Result<()> {
         .map(|raw| jwt::JwtConfig::from_env_value(&raw))
         .transpose()
         .map_err(|e| anyhow::anyhow!("DONAT_GRAPHQL_JWT_SECRET is unusable: {e}"))?;
+    // One key, one issuer. Configured as an outside issuer's key too, the
+    // session key would let a session be verified on that path — where
+    // nothing checks it against its row, so a blocked user's session would
+    // go on being answered.
+    if let Some(auth) = &auth
+        && std::env::var("DONAT_GRAPHQL_JWT_SECRET")
+            .is_ok_and(|raw| auth.config.shares_key_with(&raw))
+    {
+        anyhow::bail!(
+            "DONAT_GRAPHQL_JWT_SECRET verifies with the same key DONAT_AUTH_SESSION_KEY signs \
+             with. They are two issuers and need two keys: generate another for one of them."
+        );
+    }
     require_a_way_to_answer(
         jwt.is_some() || auth.is_some(),
         auth_hook.is_some(),

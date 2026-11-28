@@ -42,6 +42,14 @@ describe('where a browser may be sent once it is signed in', () => {
       expect(safeRedirect(elsewhere), String(elsewhere)).toBe('/');
     }
   });
+
+  it('refuses a path a browser would read as another site once it drops the control characters', () => {
+    // A browser removes tabs and newlines while parsing a URL, so each of
+    // these is `//evil.example` by the time it is followed.
+    for (const smuggled of ['/\t/evil.example', '/\n/evil.example', '/\r/evil.example', '/a\u0000b', '/a\u007fb']) {
+      expect(safeRedirect(smuggled), JSON.stringify(smuggled)).toBe('/');
+    }
+  });
 });
 
 describe('the address that starts single sign-on', () => {

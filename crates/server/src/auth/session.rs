@@ -223,6 +223,7 @@ mod tests {
             tenant_id: None,
             blocked: false,
             sessions_valid_from: 1,
+            sso_role: None,
         }
     }
 

@@ -35,11 +35,12 @@ the Rauthy service in the compose files and its bootstrap.
 | `DONAT_AUTH_PASSWORD` | `true`/`false`; password login. Default: on when no SSO provider is configured, off otherwise |
 | `DONAT_AUTH_PASSWORD_MIN_LENGTH` | default 8 |
 | `DONAT_AUTH_SIGNUP_ROLE` | set → `/auth/signup` is open and new accounts get this role |
-| `DONAT_AUTH_ALLOWED_EMAIL_DOMAINS` | comma list; applies to SSO and to signup |
+| `DONAT_AUTH_CLIENT_IP_HEADER` | header a trusted proxy writes the client address to (last value used); attempts are throttled per client |
+| `DONAT_SSO_ALLOWED_EMAIL_DOMAINS` | comma list; single sign-on only — a typed address at signup proves nothing |
 | `DONAT_SSO_DEFAULT_ROLE` | role for an SSO user nothing else names a role for |
 | `DONAT_SSO_ROLE_MAPPINGS` | JSON `{group_claim, default_role?, roles:{role:[groups]}}` |
 | `DONAT_SSO_REQUIRED_GROUP` | only members of this group (read from `group_claim`) may sign in |
-| `DONAT_SSO_GENERIC_*` | `CLIENT_ID`, `CLIENT_SECRET`, `AUTHORIZATION_ENDPOINT`, `TOKEN_ENDPOINT`, `USERINFO_ENDPOINT`, `SCOPE`, `INCLUDE_CLIENT_ID`, `DISPLAY_NAME` (button label), `USER_{ID,EMAIL,DISPLAY_NAME,FIRST_NAME,LAST_NAME,ROLE}_ATTRIBUTE` |
+| `DONAT_SSO_GENERIC_*` | `CLIENT_ID`, `CLIENT_SECRET`, `AUTHORIZATION_ENDPOINT`, `TOKEN_ENDPOINT`, `USERINFO_ENDPOINT` (https, or http on localhost), `SCOPE`, `INCLUDE_CLIENT_ID`, `DISPLAY_NAME` (button label), `USER_{ID,EMAIL,DISPLAY_NAME,FIRST_NAME,LAST_NAME}_ATTRIBUTE`, `USER_ROLE_ATTRIBUTE` (opt-in) |
 | `DONAT_SSO_GOOGLE_*` | `CLIENT_ID`, `CLIENT_SECRET` (+ endpoint overrides for a stand) |
 | `DONAT_SSO_MICROSOFT_*` | `CLIENT_ID`, `CLIENT_SECRET`, `TENANT` (+ endpoint overrides) |
 
@@ -65,7 +66,7 @@ JSON POST routes require `Content-Type: application/json`.
 
 ## Data
 
-`donat.auth_user`: `user_id` pk, `sso_user_id` unique, `user_email`,
+`donat.auth_user`: `user_id` pk, (`sso_provider`, `sso_user_id`) unique, `sso_role`, `user_email`,
 `user_alias`, `user_role`, `tenant_id`, `password_hash`, `email_verified`
 (false for a self-registered row: never linked to an SSO identity by email),
 `blocked`, `sessions_valid_after`, `metadata`, timestamps. A refused single
@@ -109,10 +110,10 @@ throttled per address and per peer in memory (10 in 15 minutes).
    group.
 5. [x] Removed `oidc.rs` login, `idp_proxy`, `idp_admin`; `DONAT_OIDC*` refused
    at boot by name.
-6. [ ] Panel: login, signup, invitation, account, people screens; provider
+6. [x] Panel: login, signup, invitation, account, people screens; provider
    screens removed.
 7. [x] Compose files, petshop example, skills, ADRs, CLAUDE.md.
-8. [ ] Full verification + one independent review of the whole range.
+8. [x] Full verification + one independent review of the whole range.
 
 ## Not in this work
 

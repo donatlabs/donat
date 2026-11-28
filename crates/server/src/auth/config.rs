@@ -12,8 +12,12 @@
 
 use serde_json::Value as Json;
 
-/// The cookie a session is written to.
+/// The cookie a session is written to on a plain-HTTP stand.
 pub const SESSION_COOKIE: &str = "donat_session";
+/// And over HTTPS. The `__Host-` prefix makes a browser refuse the cookie
+/// unless it is `Secure`, host-only and set for `/` — so a sibling subdomain
+/// cannot plant a session of its own choosing under this name.
+pub const SECURE_SESSION_COOKIE: &str = "__Host-donat_session";
 
 /// A signing key shorter than this is refused. HS256 is only as strong as its
 /// key, and this key is the only thing standing between a caller and a
@@ -38,7 +42,8 @@ const VARIABLES: &[&str] = &[
     "DONAT_AUTH_PASSWORD",
     "DONAT_AUTH_PASSWORD_MIN_LENGTH",
     "DONAT_AUTH_SIGNUP_ROLE",
-    "DONAT_AUTH_ALLOWED_EMAIL_DOMAINS",
+    "DONAT_AUTH_CLIENT_IP_HEADER",
+    "DONAT_SSO_ALLOWED_EMAIL_DOMAINS",
     "DONAT_SSO_DEFAULT_ROLE",
     "DONAT_SSO_ROLE_MAPPINGS",
     "DONAT_SSO_REQUIRED_GROUP",
@@ -89,9 +94,9 @@ pub struct AuthConfig {
     pub password: Option<PasswordPolicy>,
     /// The role somebody who registers themselves gets. Absent, nobody can.
     pub signup_role: Option<String>,
-    /// When set, only these email domains may sign in through a provider or
-    /// register.
-    pub allowed_email_domains: Option<Vec<String>>,
+    /// The request header a trusted proxy in front of this engine writes the
+    /// client's address to, lower-cased. Absent, the address is the peer's.
+    pub client_ip_header: Option<String>,
     pub sso: Option<SsoConfig>,
 }
 
@@ -109,6 +114,9 @@ pub struct SsoConfig {
     pub role_mappings: Option<RoleMappings>,
     /// Only members of this group may sign in.
     pub required_group: Option<String>,
+    /// When set, only addresses in these domains may sign in — and only ones
+    /// the provider does not disown.
+    pub allowed_email_domains: Option<Vec<String>>,
 }
 
 /// Which provider this is, where its answers differ from plain OpenID Connect.
@@ -223,14 +231,19 @@ impl AuthConfig {
         let Some(public) = get("DONAT_AUTH_PUBLIC_URL") else {
             return refuse("DONAT_AUTH_PUBLIC_URL is required when the login is on");
         };
-        let public_url = match url::Url::parse(&public) {
+        // Kept as the parser writes it — scheme and host lower-cased, a default
+        // port dropped — because it is compared: it is the issuer every
+        // session names, and what decides whether cookies are `Secure`.
+        let (public_url, cookie_secure) = match url::Url::parse(&public) {
             Ok(url)
                 if matches!(url.scheme(), "http" | "https")
                     && url.path() == "/"
                     && url.query().is_none()
-                    && url.fragment().is_none() =>
+                    && url.fragment().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none() =>
             {
-                public.trim_end_matches('/').to_string()
+                (url.origin().ascii_serialization(), url.scheme() == "https")
             }
             _ => {
                 return refuse(
@@ -265,11 +278,21 @@ impl AuthConfig {
             .map(|raw| RoleMappings::parse(&raw))
             .transpose()?;
         let required_group = get("DONAT_SSO_REQUIRED_GROUP");
+        let allowed_email_domains = get("DONAT_SSO_ALLOWED_EMAIL_DOMAINS").map(|raw| {
+            raw.split(',')
+                .map(|domain| domain.trim().to_ascii_lowercase())
+                .filter(|domain| !domain.is_empty())
+                .collect::<Vec<_>>()
+        });
+        if allowed_email_domains.as_ref().is_some_and(Vec::is_empty) {
+            return refuse("DONAT_SSO_ALLOWED_EMAIL_DOMAINS names no domain");
+        }
         let sso = if providers.is_empty() {
             for name in [
                 "DONAT_SSO_DEFAULT_ROLE",
                 "DONAT_SSO_ROLE_MAPPINGS",
                 "DONAT_SSO_REQUIRED_GROUP",
+                "DONAT_SSO_ALLOWED_EMAIL_DOMAINS",
             ] {
                 if get(name).is_some() {
                     return refuse(format!(
@@ -297,6 +320,7 @@ impl AuthConfig {
                 default_role: get("DONAT_SSO_DEFAULT_ROLE"),
                 role_mappings,
                 required_group,
+                allowed_email_domains,
             })
         };
 
@@ -340,32 +364,54 @@ impl AuthConfig {
             return refuse("DONAT_AUTH_PASSWORD_MIN_LENGTH is set and DONAT_AUTH_PASSWORD is off");
         }
 
-        let allowed_email_domains = get("DONAT_AUTH_ALLOWED_EMAIL_DOMAINS").map(|raw| {
-            raw.split(',')
-                .map(|domain| domain.trim().to_ascii_lowercase())
-                .filter(|domain| !domain.is_empty())
-                .collect::<Vec<_>>()
-        });
-        if allowed_email_domains.as_ref().is_some_and(Vec::is_empty) {
-            return refuse("DONAT_AUTH_ALLOWED_EMAIL_DOMAINS names no domain");
-        }
+        let client_ip_header = match get("DONAT_AUTH_CLIENT_IP_HEADER") {
+            Some(name) => match axum::http::HeaderName::try_from(name.as_str()) {
+                Ok(header) => Some(header.as_str().to_string()),
+                Err(_) => {
+                    return refuse(format!(
+                        "DONAT_AUTH_CLIENT_IP_HEADER must be a header name, not {name:?}"
+                    ));
+                }
+            },
+            None => None,
+        };
 
         Ok(Some(AuthConfig {
             redirect_uri: format!("{public_url}/sso/callback"),
-            cookie: SESSION_COOKIE.to_string(),
-            cookie_secure: public_url.starts_with("https://"),
+            cookie: if cookie_secure {
+                SECURE_SESSION_COOKIE
+            } else {
+                SESSION_COOKIE
+            }
+            .to_string(),
+            cookie_secure,
             public_url,
             session_key,
             session_seconds,
             password: password_on.then_some(PasswordPolicy { min_length }),
             signup_role,
-            allowed_email_domains,
+            client_ip_header,
             sso,
         }))
     }
 
     pub(super) fn session_key(&self) -> &[u8] {
         self.session_key.as_bytes()
+    }
+
+    /// Whether an outside issuer's configuration (`DONAT_GRAPHQL_JWT_SECRET`)
+    /// verifies with the key sessions are signed with.
+    ///
+    /// One key, one issuer. Sharing it would let a session be verified on the
+    /// outside issuer's path, where nothing checks it against its row — so a
+    /// blocked person's session would go on being answered.
+    pub fn shares_key_with(&self, jwt_secret: &str) -> bool {
+        serde_json::from_str::<Json>(jwt_secret)
+            .ok()
+            .and_then(|config| config.get("key").and_then(Json::as_str).map(str::to_string))
+            .is_some_and(|key| {
+                super::flow::constant_time_eq(self.session_key.as_bytes(), key.as_bytes())
+            })
     }
 
     /// The JWT configuration that verifies the sessions this configuration
@@ -435,8 +481,26 @@ fn endpoint(get: Get<'_>, name: &str, default: Option<&str>) -> Result<String, A
         (None, None) => return refuse(format!("{name} is required for this provider")),
     };
     match url::Url::parse(&value) {
-        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(value),
+        Ok(url) if url.scheme() == "https" => Ok(value),
+        // Plain HTTP only to this machine. What a provider says is believed
+        // because of the connection it arrives over; a connection anybody on
+        // the path can rewrite vouches for nothing.
+        Ok(url) if url.scheme() == "http" && is_loopback(&url) => Ok(value),
+        Ok(url) if url.scheme() == "http" => refuse(format!(
+            "{name} must be https: what the provider says about who signed in is trusted \
+             because of the connection it arrives over (plain http is accepted only for \
+             localhost)"
+        )),
         _ => refuse(format!("{name} is not an absolute http(s) URL")),
+    }
+}
+
+fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
     }
 }
 
@@ -615,7 +679,10 @@ fn generic(get: Get<'_>) -> Result<Option<Provider>, AuthConfigError> {
             display_name: attribute("DONAT_SSO_GENERIC_USER_DISPLAY_NAME_ATTRIBUTE", "name"),
             first_name: attribute("DONAT_SSO_GENERIC_USER_FIRST_NAME_ATTRIBUTE", "given_name"),
             last_name: attribute("DONAT_SSO_GENERIC_USER_LAST_NAME_ATTRIBUTE", "family_name"),
-            role: Some(attribute("DONAT_SSO_GENERIC_USER_ROLE_ATTRIBUTE", "role")),
+            // Opt-in. A claim that merely happens to be called `role` and
+            // to equal one of this deployment's roles is not a grant until a
+            // deployment says that claim is where its provider puts one.
+            role: get("DONAT_SSO_GENERIC_USER_ROLE_ATTRIBUTE"),
         },
     }))
 }
@@ -816,11 +883,11 @@ mod tests {
         assert_eq!(config.public_url, "https://app.example.com");
         assert_eq!(config.redirect_uri, "https://app.example.com/sso/callback");
         assert!(config.cookie_secure);
-        assert_eq!(config.cookie, "donat_session");
+        assert_eq!(config.cookie, "__Host-donat_session");
         assert_eq!(config.session_seconds, 24 * 60 * 60);
         assert_eq!(config.password, Some(PasswordPolicy { min_length: 8 }));
         assert_eq!(config.signup_role, None);
-        assert_eq!(config.allowed_email_domains, None);
+        assert_eq!(config.client_ip_header, None);
         assert!(config.sso.is_none());
     }
 
@@ -828,7 +895,29 @@ mod tests {
     fn a_plain_http_public_url_issues_cookies_a_plain_http_browser_will_send() {
         let mut env = minimal();
         env.insert("DONAT_AUTH_PUBLIC_URL", "http://127.0.0.1:8080".to_string());
-        assert!(!on(&env).cookie_secure);
+        let config = on(&env);
+        assert!(!config.cookie_secure);
+        assert_eq!(
+            config.cookie, "donat_session",
+            "a `__Host-` cookie is refused by a browser over plain http"
+        );
+    }
+
+    #[test]
+    fn the_public_url_is_kept_as_an_origin_however_it_was_typed() {
+        let mut env = minimal();
+        env.insert(
+            "DONAT_AUTH_PUBLIC_URL",
+            "HTTPS://App.Example.COM:443/".to_string(),
+        );
+        let config = on(&env);
+        assert_eq!(config.public_url, "https://app.example.com");
+        assert!(config.cookie_secure, "the scheme decides, not its spelling");
+        env.insert(
+            "DONAT_AUTH_PUBLIC_URL",
+            "https://user:secret@app.example.com".to_string(),
+        );
+        assert!(error(&env).contains("origin without a path"));
     }
 
     #[test]
@@ -908,10 +997,73 @@ mod tests {
                 display_name: "name".to_string(),
                 first_name: "given_name".to_string(),
                 last_name: "family_name".to_string(),
-                role: Some("role".to_string()),
+                role: None,
             }
         );
         assert!(config.provider("google").is_none());
+    }
+
+    #[test]
+    fn a_generic_provider_names_a_role_only_where_a_deployment_says_so() {
+        let mut env = with_generic();
+        env.insert(
+            "DONAT_SSO_GENERIC_USER_ROLE_ATTRIBUTE",
+            "realm.role".to_string(),
+        );
+        assert_eq!(
+            on(&env)
+                .provider("generic")
+                .expect("configured")
+                .attributes
+                .role
+                .as_deref(),
+            Some("realm.role")
+        );
+    }
+
+    #[test]
+    fn a_provider_is_reached_over_https_or_on_this_machine() {
+        for local in [
+            "http://localhost:8080/token",
+            "http://127.0.0.1:9/token",
+            "http://[::1]:9/token",
+        ] {
+            let mut env = with_generic();
+            env.insert("DONAT_SSO_GENERIC_TOKEN_ENDPOINT", local.to_string());
+            assert!(parse(&env).is_ok(), "{local}");
+        }
+        for remote in ["http://idp.example.com/token", "http://10.0.0.5/token"] {
+            let mut env = with_generic();
+            env.insert("DONAT_SSO_GENERIC_TOKEN_ENDPOINT", remote.to_string());
+            let message = error(&env);
+            assert!(
+                message.contains("DONAT_SSO_GENERIC_TOKEN_ENDPOINT"),
+                "{message}"
+            );
+            assert!(message.contains("must be https"), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_client_address_header_must_be_a_header_name() {
+        let mut env = minimal();
+        env.insert("DONAT_AUTH_CLIENT_IP_HEADER", "X-Real-IP".to_string());
+        assert_eq!(on(&env).client_ip_header.as_deref(), Some("x-real-ip"));
+        env.insert("DONAT_AUTH_CLIENT_IP_HEADER", "not a header".to_string());
+        assert!(error(&env).contains("DONAT_AUTH_CLIENT_IP_HEADER"));
+    }
+
+    #[test]
+    fn an_outside_issuer_configured_with_the_session_key_is_noticed() {
+        let config = on(&minimal());
+        assert!(config.shares_key_with(&format!(r#"{{"type":"HS256","key":"{KEY}"}}"#)));
+        assert!(
+            !config.shares_key_with(r#"{"type":"HS256","key":"another-key-of-the-same-length-0"}"#)
+        );
+        // A key set fetched from a URL has no key here to share, and a value
+        // that is not JSON is somebody else's error to report.
+        assert!(!config.shares_key_with(r#"{"jwk_url":"https://issuer.example/jwks"}"#));
+        assert!(!config.shares_key_with("not json"));
     }
 
     #[test]
@@ -1067,16 +1219,16 @@ mod tests {
 
     #[test]
     fn allowed_domains_are_trimmed_and_lower_cased() {
-        let mut env = minimal();
+        let mut env = with_generic();
         env.insert(
-            "DONAT_AUTH_ALLOWED_EMAIL_DOMAINS",
+            "DONAT_SSO_ALLOWED_EMAIL_DOMAINS",
             " Example.com, example.org ,".to_string(),
         );
         assert_eq!(
-            on(&env).allowed_email_domains,
+            on(&env).sso.expect("providers").allowed_email_domains,
             Some(vec!["example.com".to_string(), "example.org".to_string()])
         );
-        env.insert("DONAT_AUTH_ALLOWED_EMAIL_DOMAINS", " , ".to_string());
+        env.insert("DONAT_SSO_ALLOWED_EMAIL_DOMAINS", " , ".to_string());
         assert!(error(&env).contains("names no domain"));
     }
 
@@ -1086,6 +1238,7 @@ mod tests {
             "DONAT_SSO_DEFAULT_ROLE",
             "DONAT_SSO_REQUIRED_GROUP",
             "DONAT_SSO_ROLE_MAPPINGS",
+            "DONAT_SSO_ALLOWED_EMAIL_DOMAINS",
         ] {
             let mut env = minimal();
             env.insert(name, r#"{"group_claim":"g","roles":{}}"#.to_string());

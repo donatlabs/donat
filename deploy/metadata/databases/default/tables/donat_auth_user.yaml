@@ -9,6 +9,21 @@
 # `operator` is this deployment's own name for whoever runs it. It is not a
 # built-in role and it bypasses nothing: it is declared by these permissions,
 # and it sees these tables because they say so.
+#
+# What these permissions amount to, said plainly, because it is more than the
+# column lists suggest:
+#
+# - Whoever may write `user_role` may make anybody anything this deployment
+#   declares — including a role stronger than their own, if one is added.
+# - Whoever may insert a row with an address or a `user_id` decides who a
+#   later single sign-on from that address, or with that identifier, is.
+# - Together with the invitations table, whoever holds this role can set the
+#   password of any account, their fellow operators' included.
+#
+# That is what managing people means, and it is why this role is granted to
+# people rather than to an integration. `filter: {}` also means *every*
+# person: an application with tenants bounds these permissions to the
+# operator's own tenant, as it does every other table's.
 table:
   name: auth_user
   schema: donat
