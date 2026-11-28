@@ -82,7 +82,7 @@ declaration is refused where it is built, and the conformance fixture
 
 **And it stays out of the projection.** A value a deployment configures is never
 a Process input: `harvest::ACCOUNT_ID` and `harvest::USER_AGENT` join the
-reserved-name list in `crates/connectors/tests/projection.rs`, beside Twilio's
+reserved-name list in `crates/connectors/tests/it/projection.rs`, beside Twilio's
 Account SID and Basecamp's account prefix, so no operation can publish either as
 a slot a Process fills.
 

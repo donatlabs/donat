@@ -8,24 +8,25 @@ use std::process::Command;
 
 use donat_conformance::{engine_binary, pg_admin_url};
 
-const DUPLICATE_NAMES: &str = include_str!("../fixtures/rules/duplicate_names.yaml");
-const INVALID_SOURCE: &str = include_str!("../fixtures/rules/invalid_source.yaml");
-const INVALID_TYPE: &str = include_str!("../fixtures/rules/invalid_type.yaml");
-const INVALID_TYPE_LOCATION: &str = include_str!("../fixtures/rules/invalid_type_location.yaml");
+const DUPLICATE_NAMES: &str = include_str!("../../fixtures/rules/duplicate_names.yaml");
+const INVALID_SOURCE: &str = include_str!("../../fixtures/rules/invalid_source.yaml");
+const INVALID_TYPE: &str = include_str!("../../fixtures/rules/invalid_type.yaml");
+const INVALID_TYPE_LOCATION: &str = include_str!("../../fixtures/rules/invalid_type_location.yaml");
 const INVALID_DECISION_CONDITION_LOCATION: &str =
-    include_str!("../fixtures/rules/invalid_decision_condition_location.yaml");
-const MISSING_FIRST_DEFAULT: &str = include_str!("../fixtures/rules/missing_first_default.yaml");
-const UNIQUE_NO_MATCH: &str = include_str!("../fixtures/rules/unique_no_match.yaml");
+    include_str!("../../fixtures/rules/invalid_decision_condition_location.yaml");
+const MISSING_FIRST_DEFAULT: &str = include_str!("../../fixtures/rules/missing_first_default.yaml");
+const UNIQUE_NO_MATCH: &str = include_str!("../../fixtures/rules/unique_no_match.yaml");
 const UNIQUE_MULTIPLE_MATCHES: &str =
-    include_str!("../fixtures/rules/unique_multiple_matches.yaml");
-const FAILING_TEST_CASE: &str = include_str!("../fixtures/rules/failing_test_case.yaml");
-const OBJECT_ENUM_VALID: &str = include_str!("../fixtures/rules/object_enum_valid.yaml");
-const TYPE_CYCLE: &str = include_str!("../fixtures/rules/type_cycle.yaml");
-const DUPLICATE_TYPE: &str = include_str!("../fixtures/rules/duplicate_type.yaml");
+    include_str!("../../fixtures/rules/unique_multiple_matches.yaml");
+const FAILING_TEST_CASE: &str = include_str!("../../fixtures/rules/failing_test_case.yaml");
+const OBJECT_ENUM_VALID: &str = include_str!("../../fixtures/rules/object_enum_valid.yaml");
+const TYPE_CYCLE: &str = include_str!("../../fixtures/rules/type_cycle.yaml");
+const DUPLICATE_TYPE: &str = include_str!("../../fixtures/rules/duplicate_type.yaml");
 const PRIMITIVE_TYPE_COLLISION: &str =
-    include_str!("../fixtures/rules/primitive_type_collision.yaml");
-const UNKNOWN_TYPE_REFERENCE: &str = include_str!("../fixtures/rules/unknown_type_reference.yaml");
-const AMBIGUOUS_TYPE_BODY: &str = include_str!("../fixtures/rules/ambiguous_type_body.yaml");
+    include_str!("../../fixtures/rules/primitive_type_collision.yaml");
+const UNKNOWN_TYPE_REFERENCE: &str =
+    include_str!("../../fixtures/rules/unknown_type_reference.yaml");
+const AMBIGUOUS_TYPE_BODY: &str = include_str!("../../fixtures/rules/ambiguous_type_body.yaml");
 
 fn with_db(admin_url: &str, db: &str) -> String {
     let (prefix, _) = admin_url.rsplit_once('/').expect("PG_URL has a db path");

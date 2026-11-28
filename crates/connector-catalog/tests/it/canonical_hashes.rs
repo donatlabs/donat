@@ -35,9 +35,9 @@ fn fixture_document(source: &str) -> serde_json::Value {
 }
 
 fn positive_source_projection_cases() -> Vec<(&'static str, serde_json::Value)> {
-    let npm = fixture_document(include_str!("fixtures/serpapi-npm-record.yaml"));
-    let provider = fixture_document(include_str!("fixtures/provider-contract-record.yaml"));
-    let donat = fixture_document(include_str!("fixtures/donat-owned-record.yaml"));
+    let npm = fixture_document(include_str!("../fixtures/serpapi-npm-record.yaml"));
+    let provider = fixture_document(include_str!("../fixtures/provider-contract-record.yaml"));
+    let donat = fixture_document(include_str!("../fixtures/donat-owned-record.yaml"));
     let permissive_license = serde_json::json!({
         "kind": "permissive",
         "value": {
@@ -2103,7 +2103,7 @@ fn source_public_probe_family_route_delta_report() {
 #[test]
 fn artifact_hash_digest_route_resolves_its_keyed_public_delta() {
     let baseline_document =
-        fixture_document(include_str!("fixtures/provider-contract-record.yaml"));
+        fixture_document(include_str!("../fixtures/provider-contract-record.yaml"));
     let mut changed_document = baseline_document.clone();
     changed_document["artifact_hashes"][0]["digest"] =
         serde_json::json!("3333333333333333333333333333333333333333333333333333333333333333");
@@ -2601,7 +2601,7 @@ fn npm_integrity_projection_is_a_closed_algorithm_and_digest_object() {
 
 fn full_vector(label: &str) -> &'static str {
     let document = include_str!(
-        "../../../knowledgebase/declarative-saas/decisions/012-canonical-catalog-projections-and-persisted-header-capabilities.md"
+        "../../../../knowledgebase/declarative-saas/decisions/012-canonical-catalog-projections-and-persisted-header-capabilities.md"
     );
     let marker = format!("\n{label}:\n{{");
     let start = document.rfind(&marker).unwrap() + marker.len() - 1;
@@ -3025,13 +3025,13 @@ fn public_pipeline_semantic_bytes(
     document: &serde_json::Value,
     canonical_schema_epoch: u32,
 ) -> Vec<u8> {
-    let owned_source = std::str::from_utf8(include_bytes!("fixtures/donat-owned-record.yaml"))
+    let owned_source = std::str::from_utf8(include_bytes!("../fixtures/donat-owned-record.yaml"))
         .unwrap()
         .replace("operations: [get]", "operations: [op.read]");
     let owned = load_record_bytes(owned_source.as_bytes()).unwrap();
     let owned_id = owned.record_id();
     let provider =
-        load_record_bytes(include_bytes!("fixtures/provider-contract-record.yaml")).unwrap();
+        load_record_bytes(include_bytes!("../fixtures/provider-contract-record.yaml")).unwrap();
     let mut reviews = SourceReviewRegistry::default();
     reviews.approve_reviewed_use("review.demo").unwrap();
     let accepted = AcceptedRecordCatalog::build(
@@ -3065,13 +3065,13 @@ fn public_pipeline_provenance(
     classifier_epoch: u32,
     generator_epoch: u32,
 ) -> PublicProvenanceBuild {
-    let owned_source = std::str::from_utf8(include_bytes!("fixtures/donat-owned-record.yaml"))
+    let owned_source = std::str::from_utf8(include_bytes!("../fixtures/donat-owned-record.yaml"))
         .unwrap()
         .replace("operations: [get]", "operations: [op.read]");
     public_pipeline_provenance_with_inputs(PublicProvenanceInput {
         document,
         owned_source: owned_source.as_bytes(),
-        provider_source: include_bytes!("fixtures/provider-contract-record.yaml"),
+        provider_source: include_bytes!("../fixtures/provider-contract-record.yaml"),
         approved_reviews: &["review.demo"],
         policies: BTreeMap::new(),
         canonical_schema_epoch,
@@ -3163,9 +3163,9 @@ struct PublicProvenanceCase {
 }
 
 fn baseline_public_provenance_sources() -> (serde_json::Value, serde_json::Value) {
-    let mut owned = fixture_document(include_str!("fixtures/donat-owned-record.yaml"));
+    let mut owned = fixture_document(include_str!("../fixtures/donat-owned-record.yaml"));
     owned["admission"]["value"]["operations"] = serde_json::json!(["op.read"]);
-    let provider = fixture_document(include_str!("fixtures/provider-contract-record.yaml"));
+    let provider = fixture_document(include_str!("../fixtures/provider-contract-record.yaml"));
     (owned, provider)
 }
 
@@ -3655,10 +3655,10 @@ fn provenance_source_hash_delta_follows_generated_dependency_exactly() {
     )
     .unwrap();
 
-    let mut owned = fixture_document(include_str!("fixtures/donat-owned-record.yaml"));
+    let mut owned = fixture_document(include_str!("../fixtures/donat-owned-record.yaml"));
     owned["admission"]["value"]["operations"] = serde_json::json!(["op.read"]);
     owned["reviewer"] = serde_json::json!("reviewer.changed");
-    let mut provider = fixture_document(include_str!("fixtures/provider-contract-record.yaml"));
+    let mut provider = fixture_document(include_str!("../fixtures/provider-contract-record.yaml"));
     provider["reviewer"] = serde_json::json!("reviewer.changed");
     let owned = serde_yaml::to_string(&owned).unwrap();
     let provider = serde_yaml::to_string(&provider).unwrap();

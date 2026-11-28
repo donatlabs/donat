@@ -201,7 +201,7 @@ Recommend one, name the cost of the alternative, move on.
 - [`examples/petshop/bootstrap/`](https://github.com/donatlabs/donat/tree/main/examples/petshop/bootstrap)
   — a provider configured by files rather than by clicking: client, roles,
   users, and the attribute carrying the business id
-- [`crates/conformance/tests/jwt.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/jwt.rs),
-  [`jwk.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/jwk.rs),
-  [`jwt_claims_map.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/jwt_claims_map.rs)
+- [`crates/conformance/tests/it/jwt.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/jwt.rs),
+  [`jwk.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/jwk.rs),
+  [`jwt_claims_map.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/jwt_claims_map.rs)
   — the verification contract CI asserts

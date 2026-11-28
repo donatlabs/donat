@@ -19,7 +19,7 @@ from each other. That is a domain rule, it belongs in the store's own YAML, and
 `crates/conformance/tests/petshop.rs` now holds it there.
 
 `git diff ../petshop` is the proof, and
-`crates/conformance/tests/pethub.rs` is the executable form of it: it asserts
+`crates/conformance/tests/it/pethub.rs` is the executable form of it: it asserts
 that the store's metadata still loads on its own, still knows nothing about
 tenants, and that composition adds exactly Pethub's four platform tables and
 takes nothing away.

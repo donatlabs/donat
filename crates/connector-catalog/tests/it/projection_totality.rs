@@ -266,11 +266,11 @@ fn merge_schema(target: &mut Schema, source: Schema) {
 fn normalized_schema() -> Schema {
     let mut schema = Schema::default();
     for source in [
-        include_str!("../src/source.rs"),
-        include_str!("../src/model.rs"),
-        include_str!("../../value-contract/src/lib.rs"),
-        include_str!("../../connector-abi/src/lib.rs"),
-        include_str!("../../connector-abi/src/envelope.rs"),
+        include_str!("../../src/source.rs"),
+        include_str!("../../src/model.rs"),
+        include_str!("../../../value-contract/src/lib.rs"),
+        include_str!("../../../connector-abi/src/lib.rs"),
+        include_str!("../../../connector-abi/src/envelope.rs"),
     ] {
         merge_schema(&mut schema, collect_schema(source));
     }
@@ -1407,13 +1407,13 @@ fn macro_owner_paths_are_the_exact_independent_adr_set() {
 #[test]
 fn schema_generated_owner_to_path_mapping_is_exact_and_bidirectional() {
     let rows = mapping_rows();
-    let source = collect_schema(include_str!("../src/source.rs"));
-    let model = collect_schema(include_str!("../src/model.rs"));
-    let value_contract = collect_schema(include_str!("../../value-contract/src/lib.rs"));
-    let mut connector_abi = collect_schema(include_str!("../../connector-abi/src/lib.rs"));
+    let source = collect_schema(include_str!("../../src/source.rs"));
+    let model = collect_schema(include_str!("../../src/model.rs"));
+    let value_contract = collect_schema(include_str!("../../../value-contract/src/lib.rs"));
+    let mut connector_abi = collect_schema(include_str!("../../../connector-abi/src/lib.rs"));
     merge_schema(
         &mut connector_abi,
-        collect_schema(include_str!("../../connector-abi/src/envelope.rs")),
+        collect_schema(include_str!("../../../connector-abi/src/envelope.rs")),
     );
     let projection = collect_schema(CANONICAL_PROJECTION_SCHEMA_DECLARATIONS);
     let normalized = normalized_schema();
@@ -1581,7 +1581,7 @@ fn schema_generated_owner_to_path_mapping_is_exact_and_bidirectional() {
 
 #[test]
 fn projection_schema_macro_is_the_only_material_declaration_source() {
-    let implementation = include_str!("../src/canonical.rs");
+    let implementation = include_str!("../../src/canonical.rs");
     assert!(implementation.contains("macro_rules! projection_schema"));
     let invocation = implementation
         .split_once("projection_schema! {")

@@ -7,7 +7,7 @@
 //! credential-lifecycle properties rather than request-shape ones, and live in
 //! `crates/server/tests/google_workspace.rs`.
 
-mod google_workspace_support;
+use crate::google_workspace_support;
 
 use std::time::Duration;
 

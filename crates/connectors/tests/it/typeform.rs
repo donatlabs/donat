@@ -2,7 +2,7 @@
 //! inbound half spec 013 adds, both against the SDK's local provider stub.  No
 //! test reaches Typeform, and no test carries a real credential.
 
-mod webhook_support;
+use crate::webhook_support;
 
 use std::time::Duration;
 

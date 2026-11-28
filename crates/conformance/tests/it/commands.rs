@@ -1164,7 +1164,7 @@ fn command_deploy_validation_rejects_missing_underlying_insert_permission() {
     let (database_url, database_name) = validation_database("missing_insert_permission");
     let metadata_dir = validation_metadata_dir(
         "missing_insert_permission",
-        include_str!("../fixtures/commands/missing_insert_permission.yaml"),
+        include_str!("../../fixtures/commands/missing_insert_permission.yaml"),
         false,
     );
 
@@ -1191,7 +1191,7 @@ fn command_deploy_validation_rejects_update_and_delete_without_primary_key_predi
     let (database_url, database_name) = validation_database("missing_primary_key");
     let metadata_dir = validation_metadata_dir(
         "missing_primary_key",
-        include_str!("../fixtures/commands/missing_primary_key_predicate.yaml"),
+        include_str!("../../fixtures/commands/missing_primary_key_predicate.yaml"),
         true,
     );
 

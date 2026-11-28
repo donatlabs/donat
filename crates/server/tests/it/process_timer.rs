@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use donat_metadata::Metadata;
 use donat_server::processes::{StartConsumption, TransitionConsumption};

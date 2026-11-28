@@ -226,4 +226,4 @@ that command is the module's public entry point. Everything else signals.
 - [`examples/petshop/metadata/commands/b2b/submit-quote.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/metadata/commands/b2b/submit-quote.yaml) — `start_process`
 - [`examples/petshop/metadata/commands/fulfilment/record-shipment-result.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/metadata/commands/fulfilment/record-shipment-result.yaml) —
   `assert_when`
-- [`crates/conformance/tests/commands.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/commands.rs) — the behaviour CI asserts
+- [`crates/conformance/tests/it/commands.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/commands.rs) — the behaviour CI asserts

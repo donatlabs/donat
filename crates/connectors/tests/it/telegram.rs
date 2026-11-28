@@ -1,7 +1,7 @@
 //! Telegram connector proofs (spec 013 §4), against the SDK's local provider
 //! stub. No test reaches Telegram, and no test carries a real bot token.
 
-mod webhook_support;
+use crate::webhook_support;
 
 use donat_connectors::providers::inbound::EventIdentifier;
 use donat_connectors::providers::telegram;

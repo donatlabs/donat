@@ -19,7 +19,7 @@
 //! a provider's documentation site does. Dumping is hermetic and always runs;
 //! the comparison is a tool run on demand.
 
-mod declarations_support;
+use crate::declarations_support;
 
 use std::collections::BTreeMap;
 

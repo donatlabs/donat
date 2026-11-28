@@ -11,7 +11,7 @@ conformance source of truth.
 make conformance
 # or a single module:
 cargo build -p donat-server --bin donat
-cargo test -p donat-conformance --test jwt
+cargo test -p donat-conformance --test it jwt::
 ```
 
 `make conformance` is the complete Postgres reference suite. It requires

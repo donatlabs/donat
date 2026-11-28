@@ -68,7 +68,7 @@ fn operation_names(query: &str) -> BTreeSet<String> {
 #[test]
 fn pinned_contract_manifest_is_complete_and_byte_stable() {
     let manifest: Manifest = serde_json::from_str(include_str!(
-        "../../conformance/fixtures/tandt_clickhouse/manifest.json"
+        "../../../conformance/fixtures/tandt_clickhouse/manifest.json"
     ))
     .expect("manifest parses");
     assert_eq!(manifest.revision, REVISION);
@@ -173,8 +173,9 @@ fn pinned_contract_manifest_is_complete_and_byte_stable() {
 
 #[test]
 fn metadata_matches_the_tandt_multi_database_security_shape() {
-    let raw: Json = serde_json::from_str(include_str!("fixtures/tandt_clickhouse_metadata.json"))
-        .expect("metadata JSON parses");
+    let raw: Json =
+        serde_json::from_str(include_str!("../fixtures/tandt_clickhouse_metadata.json"))
+            .expect("metadata JSON parses");
     assert_eq!(raw["x_tandt_contract"]["revision"], REVISION);
 
     let metadata: Metadata = serde_json::from_value(raw).expect("metadata deserializes");
@@ -253,7 +254,7 @@ fn metadata_matches_the_tandt_multi_database_security_shape() {
 
 #[test]
 fn source_query_bundle_contains_all_pinned_and_sidecar_operations() {
-    let query = include_str!("fixtures/tandt_clickhouse_queries.graphql");
+    let query = include_str!("../fixtures/tandt_clickhouse_queries.graphql");
     let names = operation_names(query);
     let mut expected = PINNED_OPERATIONS
         .into_iter()

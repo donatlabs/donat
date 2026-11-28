@@ -2,7 +2,7 @@
 //! and against signatures this test generates itself. No test reaches GitHub,
 //! and no test carries a real credential.
 
-mod webhook_support;
+use crate::webhook_support;
 
 use std::time::Duration;
 

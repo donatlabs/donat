@@ -6,7 +6,7 @@
 //! against an instance produced by the ordinary start path, not by hand-built
 //! rows.
 
-mod support;
+use crate::support;
 
 use donat_server::processes::StartConsumption;
 use donat_server::processes::diagnostics;

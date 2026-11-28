@@ -6,7 +6,7 @@
 //! the startup half of the permission check — live in
 //! `crates/server/tests/microsoft_365.rs`.
 
-mod microsoft_graph_support;
+use crate::microsoft_graph_support;
 
 use donat_connectors::providers::{microsoft_graph, microsoft_onedrive};
 use donat_connectors::sdk::testing::{Expectation, ProviderStub, SECRET_SENTINEL};

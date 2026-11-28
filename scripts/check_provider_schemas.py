@@ -32,7 +32,7 @@ unverifiable by this method, and saying so is the point.
 Usage
 -----
 
-    cargo test -p donat-connectors --features testing --test provider_schema
+    cargo test -p donat-connectors --features testing --test it provider_schema::
     # with DONAT_DECLARATIONS_OUT=<path> to write the dump, then:
     python3 scripts/check_provider_schemas.py --declarations <path>
 

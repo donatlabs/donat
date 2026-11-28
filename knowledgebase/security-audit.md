@@ -57,7 +57,7 @@ The original ranked findings below are kept for history.
 > aggregates and was unaffected. Fixed in `plan.rs::parse_order_by` by
 > validating against the shared `AGGREGATE_COLUMN_OPS` allowlist (the same
 > one the `_aggregate_fields` selection path already used), with regression
-> tests in `crates/schema/tests/planner.rs`.
+> tests in `crates/schema/tests/it/planner.rs`.
 
 Audited every literal/identifier path in `crates/sqlgen`. No GraphQL-path
 injection found:

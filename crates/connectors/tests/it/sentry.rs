@@ -1,7 +1,7 @@
 //! Sentry connector proofs (spec 013 §4), against the SDK's local provider stub
 //! and against signatures this test generates itself.
 
-mod webhook_support;
+use crate::webhook_support;
 
 use donat_connectors::providers::inbound::EventIdentifier;
 use donat_connectors::providers::sentry;
