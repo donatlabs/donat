@@ -21,6 +21,10 @@ finding regardless of how it is spelled.
    anything. Most real findings are visible only in that matrix.
 2. Read `rules.yaml`, then `commands/`, `flows/`, `connectors/`, then
    `query_collections.yaml`, `rest_endpoints.yaml`, `mcp.yaml`, `storage.yaml`.
+   Where `mcp.yaml` has a `context:` section, read every file under
+   `knowledge/` once per role in its `roles:`, with the list of tools
+   `mcp.yaml` publishes to that role beside you: the question is what this
+   role is being told, and whether its tools could have told it.
 3. Cross-check against `migrations/` — the most common structural defect is a
    constraint in the wrong layer.
 4. Where a migrated database is reachable, run
@@ -59,6 +63,13 @@ Rank by severity and give `file:line` for each.
 - An `unbounded:` reason that is present but wrong: `operator` on a role that
   holds a person's own data, `worker` on a role people log into, or `command`
   where a generic root reaches the same permission.
+- A knowledge rule body, or a `comment` on a published table or column, that
+  tells a role about a column or table no tool published to it returns. The
+  engine checks a rule's `applies_to` against each role's tools; it does not
+  read prose. Quote the sentence and name the role.
+- A rule or example whose `roles:` reach past its audience — a staff procedure
+  that also names `customer` — or `context.instructions` holding anything that
+  is not public: `initialize` answers it before authentication.
 
 **Medium**
 - `columns: "*"` on a table whose columns will grow, or `filter: {}` broader
@@ -73,6 +84,13 @@ Rank by severity and give `file:line` for each.
 - `retry_on` including `validation` or `authentication`.
 - A credential header missing from `redaction`; `maximum_redirects` above 0.
 - A decision table with no test case for its fallback row.
+- Knowledge with no `knowledge/knowledge_test.yaml` case in which a role a
+  file does not name asks and is not told it.
+- A worked example that is true for only one of the roles it names, because
+  its tool returns different rows to each; or notes under an example's front
+  matter, which no agent is served.
+- A published MCP tool name outside letters, digits and `_` (64 at most): a
+  dot loads here and is refused or dropped by some clients.
 
 # Output
 

@@ -7,6 +7,8 @@ Read first, as needed:
 - `~/.codex/donat/skills/donat-processes/SKILL.md`
 - `~/.codex/donat/skills/donat-connectors/SKILL.md`
 - `~/.codex/donat/skills/donat-multitenancy/SKILL.md` (if `tenancy.yaml` exists)
+- `~/.codex/donat/skills/donat-api-surfaces/SKILL.md` (if `mcp.yaml` has
+  `context:` or `knowledge/` exists)
 
 Build a role × table matrix of what each role may read and write **before**
 judging anything — most real findings are only visible there. Then cross-check
@@ -45,6 +47,17 @@ a per-role validator, or a role-specific rule as a database CHECK;
 `retry_on` including `validation`/`authentication`; a credential header missing
 from `redaction`; `maximum_redirects` above 0; a decision table with no test
 case for its fallback row.
+
+**What an agent is told** (`context:` in `mcp.yaml`, files under `knowledge/`).
+The engine refuses a file whose `applies_to` or example call a named role
+cannot reach; it does not read prose. High: a rule body, or a `comment` on a
+published table or column, that tells a role about data no tool published to
+it returns; `roles:` wider than a rule's audience; anything non-public in
+`context.instructions`, which is served before authentication. Medium: no
+`knowledge/knowledge_test.yaml` case where a role a file does not name asks and
+is not told it; an example true for only one of the roles it names; notes under
+an example's front matter, which no agent is served; a tool name outside
+letters, digits and `_`, which some MCP clients refuse or drop.
 
 Finish by running `donat validate --metadata-dir <dir>` if a migrated database
 is reachable, and paste its output verbatim.

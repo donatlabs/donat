@@ -1,6 +1,6 @@
 ---
 name: donat-api-surfaces
-description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, or deciding which surfaces to mount.
+description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), or deciding which surfaces to mount.
 ---
 
 # GraphQL, REST and MCP
@@ -105,7 +105,7 @@ here**. Publication is an explicit act, separate from the permission.
 
 ```yaml
 tools:
-  - name: catalogue.search
+  - name: catalogue_search
     title: Search the catalogue
     description: List currently visible pets in catalogue order.
     source:
@@ -121,15 +121,15 @@ table_tools:
     description: Staff inventory operations.
     operations:
       - operation: query
-        name: inventory.lookup
+        name: inventory_lookup
         description: Search the inventory with a filter and order.
         permissions: [staff]
       - operation: insert
-        name: inventory.create
+        name: inventory_create
         description: Create an inventory item.
         permissions: [staff]
       - operation: update
-        name: inventory.update
+        name: inventory_update
         description: Update matching inventory items.
         permissions: [staff]
 ```
@@ -143,11 +143,170 @@ table_tools:
 - `permissions:` on a tool lists which roles may see and call it. A tool with a
   role the table does not grant is a tool that always fails; `donat validate`
   is the place to catch it.
-- `description` is the agent's only instruction. Write it for a model that has
-  never read your schema: what it returns, in what order, and what the
-  arguments mean.
+- `description` is what the agent reads when it picks a tool. Write it for a
+  model that has never read your schema: what it returns, in what order, and
+  what the arguments mean. What does not fit there — what a status means,
+  which tool answers which question — goes in `knowledge/`, below.
+- A tool `name` is letters, digits and underscores only, at most 64
+  characters: `catalogue_search`, never `catalogue.search`. The engine accepts
+  a dot and so does MCP, but one major client's API refuses such a name and
+  another silently drops the tool.
 
 Served at `/mcp` (streamable HTTP).
+
+### What the agent knows: `context:` and `knowledge/`
+
+`tools/list` gives an agent names and input schemas. It does not tell it that
+`pending` means reserved, that a price is in dollars, or which tool answers
+"what have we sold?". That is declared too, in files beside the metadata:
+
+```
+metadata/
+  mcp.yaml                    # gains a `context:` section
+  knowledge/
+    rules/<id>.md             # one thing the agent should know
+    examples/<id>.md          # one question, and the tool call that answers it
+    knowledge_test.yaml       # the tests beside them
+```
+
+`context:` in `mcp.yaml` is the act of publication. `knowledge/` without it
+does not load.
+
+```yaml
+context:
+  permissions: [customer, staff]   # who gets the context tools; same meaning as on a tool
+  instructions: >-                 # optional and public, at most 1,500 bytes
+    A pet shop. Prices are US dollars with two decimals.
+```
+
+With the section, the roles in `permissions` are listed five read-only tools
+the engine owns. You declare none of them, and may not name a tool of your own
+after one:
+
+| Tool | What the agent gets |
+|---|---|
+| `get_instructions` | every rule its role may read, as one Markdown text |
+| `recall_queries` | the worked examples most like a `question`, best first |
+| `list_stored_queries` | every worked example its role may read |
+| `describe_schema` | the tables and columns its published tools reach, as plain text |
+| `get_context` | that text whole while it is small, its best-matching parts when it is large |
+
+**A rule** — "the assistant should know that …":
+
+```markdown
+---
+description: A pet can be bought only while its status is available.
+roles: [customer, staff]
+applies_to:
+  tools: [catalogue_search]
+  columns: [pet.status]
+---
+A pet's `status` is available (for sale), pending (reserved in a cart; do not
+offer it) or sold (gone).
+```
+
+**An example** — "when someone asks X, the assistant should …":
+
+```markdown
+---
+question: Which pets have we sold?
+tool: inventory_lookup
+arguments:
+  columns: [id, name, price]
+  where: { status: { _eq: sold } }
+roles: [staff]
+---
+```
+
+What holds for both:
+
+- **The id is the file name**: lower-case letters, digits, `-` and `_`, then
+  `.md`. There is no `id:` key. Any other file under `knowledge/` — a stray
+  note, a subdirectory — refuses the whole deployment.
+- **Every file names its roles.** `roles:` is required and may not be empty,
+  and each role must be in `context.permissions`. A role the file does not
+  name is not told a shortened version: the rule or example is simply not in
+  its answers.
+- **An example is a tool call, not SQL and not GraphQL.** `tool` is one of your
+  published tools and `arguments` is what you would send it. `donat validate`
+  and the boot build that call for every role the file names, and refuse the
+  deployment if the tool would refuse it — a filter on a column the role
+  cannot select, an argument the saved query does not declare.
+- **Name only the roles the file is true for.** The same tool returns different
+  rows to different roles. "Which pets are for sale?" → `catalogue_search` is
+  right for `customer`, who is shown only available pets, and wrong for
+  `staff`, for whom the same call returns every pet. That is two examples, or
+  one that names one role.
+- **`applies_to` is checked; prose is not.** Every tool, table and
+  `<table>.<column>` a rule lists must be reachable by every role it names
+  through the tools published to that role, or the deployment is refused. What
+  the body says is yours to keep honest: do not describe a column the role's
+  tools never return.
+- **Guidance goes in a rule.** The agent is given an example's question, tool,
+  arguments and tags. Text written under an example's front matter is not
+  served to it.
+- **Recall matches words, not meanings.** Write `question` in the words someone
+  would type; a question that shares no word with it, its tool name or its
+  arguments does not find it.
+- **`context.instructions` is public.** It is added to the answer to
+  `initialize`, which is given before anyone is authenticated. One sentence
+  about the business, nothing a role should be needed for.
+
+`describe_schema` and `get_context` print what you wrote in the table files:
+`configuration.comment` for the table and `column_config.<column>.comment` for
+each column, and only for the tables and columns the caller's published tools
+reach. Each comment lands in the middle of a line — `- price (numeric) — <your
+comment> NOT NULL` — so write a phrase with no final full stop:
+
+```yaml
+configuration:
+  comment: A pet the shop sells, one row per animal
+  column_config:
+    status:
+      comment: available (for sale), pending (reserved in a cart) or sold
+```
+
+**The test is `knowledge/knowledge_test.yaml`**, and the case that matters is
+the role a file does not name, asking and not being told:
+
+```yaml
+tests:
+  - name: a customer is told the shop's rules and not the staff's
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: customer }
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params: { name: get_instructions, arguments: {} }
+        response:                       # compared exactly, so an extra rule fails it
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              instructions: |-
+                ## rules/pet-status.md
+
+                A pet can be bought only while its status is available.
+
+                A pet's `status` is available (for sale), pending (reserved in a cart; do not
+                offer it) or sold (gone).
+      - url: /mcp
+        headers: { X-Donat-Role: anonymous }     # not in context.permissions
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params: { name: get_instructions, arguments: {} }
+        response: { jsonrpc: "2.0", id: 2, result: { isError: true } }
+```
+
+A successful answer is pinned whole — each rule is rendered as
+`## rules/<id>.md`, its description, then its body, in file-name order. A
+refusal is asserted as `isError: true` and nothing more: the runner does not
+compare a tool's `content`, nor the details of an error.
 
 ## The publishing checklist
 
@@ -159,11 +318,18 @@ Served at `/mcp` (streamable HTTP).
 4. A test asks as the *wrong* role and gets nothing.
 5. If the surface is not needed, leave it out and narrow
    `DONAT_GRAPHQL_ENABLED_APIS`.
+6. For MCP: tool names use only letters, digits and `_`. What the agent must
+   know beyond a tool's description is a rule or an example under
+   `knowledge/`, each naming its roles, published by `context:` — and
+   `knowledge/knowledge_test.yaml` asks as a role a file does not name and is
+   not told it.
 
 ## Files to read
 
 - [`examples/petshop-rest/`](https://github.com/donatlabs/donat/tree/main/examples/petshop-rest) — a whole REST API: five tables, saved operations,
   endpoints, migrations. The fastest complete example in the repository.
 - [`examples/petshop-mcp/metadata/mcp.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop-mcp/metadata/mcp.yaml) — the agent contract above
+- [`examples/petshop-mcp/metadata/knowledge/`](https://github.com/donatlabs/donat/tree/main/examples/petshop-mcp/metadata/knowledge) — four rules, four worked examples
+  and `knowledge_test.yaml`, which asks the five context tools as each role
 - `examples/petshop/metadata/{query_collections,rest_endpoints}.yaml`
-- `crates/conformance/tests/it/{rest_endpoints,mcp_tools}.rs`
+- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context}.rs`

@@ -36,6 +36,13 @@ not hold, an MCP tool published for a role the table does not grant. It is the
 closest thing this architecture has to a compiler — treat a red `validate` the
 way you would treat a compile error.
 
+It also proves what an agent is told (`knowledge/`, see `donat-api-surfaces`),
+once per role each file names: a rule's `applies_to` is something that role
+reaches through the tools published to it, and a worked example is a call its
+tool accepts from that role. The serving engine runs the same proof at boot
+and does not start on a failure, so a knowledge file is never quietly withheld
+from a role it names.
+
 ## Local stand
 
 ```sh
@@ -230,6 +237,18 @@ the request it turns away. For every role and table, assert at least:
 3. a role with no permission gets the access-denied contract,
 4. a validator's message comes back verbatim, with code `validation-failed`.
 
+For what an agent is told (`knowledge/knowledge_test.yaml`, beside the rules
+and examples), assert:
+
+- a role a rule or an example does not name calls `get_instructions` or
+  `recall_queries` and the file is not in the answer — pin the whole answer,
+- a role outside `context.permissions` calls a context tool and is refused.
+
+A `url: /mcp` step is compared without `result.content`, and when the expected
+result says `isError: true` nothing else of it is compared — so a successful
+tool result is asserted in full under `structuredContent`, and a refusal as
+`isError: true` alone.
+
 For commands and processes, assert:
 
 5. a replayed idempotency key returns the original result and writes nothing new,
@@ -239,8 +258,9 @@ For commands and processes, assert:
    queue) and assert the `fail` code.
 
 The petshop's tests under `examples/petshop/metadata/**/*_test.yaml` are the
-model; `scripts/check_app_tests.py` refuses a table that grants a role
-something without a test beside it.
+model, and `examples/petshop-mcp/metadata/knowledge/knowledge_test.yaml` for
+knowledge; `scripts/check_app_tests.py` refuses a table that grants a role
+something, or a `knowledge/` directory, without a test beside it.
 
 ## Inspecting a running process
 
@@ -268,6 +288,9 @@ permission, not a bypass.
 | An error naming a `donat.*` table nobody recognises | the engine's own migrations were not applied — the `migrate` run against `/usr/share/donat/migrations` is missing |
 | Duplicate provider effect | a mutating connector operation with no `provider_idempotent` evidence, or a retry window longer than the provider's key retention |
 | Process parked forever | a `wait` with no `deadline`/`on_timeout`, or a `request` error class with no route |
+| `knowledge/ is declared but mcp.yaml has no context section` | rules or examples exist and nothing publishes them — add `context:` with the roles that should be told |
+| `tool ... is not published to role ...`, naming a knowledge file | the file's `roles:` include one its tool is not published to — narrow `roles:`, or publish the tool to that role on purpose |
+| A published MCP tool is missing or refused in one client and fine in another | its name has a dot or another character outside letters, digits and `_` — the engine accepts it, some clients do not |
 
 ## Files to read
 
