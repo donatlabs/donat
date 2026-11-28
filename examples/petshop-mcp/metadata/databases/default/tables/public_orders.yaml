@@ -1,8 +1,11 @@
 table:
   name: orders
   schema: public
-# Per-column documentation for the MCP `describe_table` tool.
+# Per-column documentation. No tool in mcp.yaml reaches this table, so no
+# agent is told any of it today; it becomes part of the schema text for a role
+# the day a tool published to that role does.
 configuration:
+  comment: An order a customer placed, with its fulfilment status
   column_config:
     id:
       comment: >-

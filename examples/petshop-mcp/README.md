@@ -24,13 +24,166 @@ agent-visible unless that file names it. Tool calls still run through the
 normal GraphQL planner, so a tool never bypasses a role, row filter, allowlist,
 or column permission.
 
+| Tool | Published to | What it does |
+|---|---|---|
+| `catalogue_search` | `anonymous`, `customer`, `staff` | The pets the caller may see, in catalogue order |
+| `inventory_lookup` | `staff` | Search the inventory with a filter and an order |
+| `inventory_create` | `staff` | Add a pet |
+| `inventory_update` | `staff` | Change the pets a filter matches |
+
+A tool name is letters, digits and underscores, at most 64 characters. A dot is
+valid MCP, but one major client's API refuses a name that has one and another
+filters the tool out — so `catalogue_search`, never `catalogue.search`.
+
+## What the agent knows
+
+`tools/list` gives an agent names and input schemas. It does not say what a
+`status` of `pending` means, that a price is in dollars, or which tool answers
+"what have we sold?". The shop says that in files beside its metadata, and the
+engine serves them to the agent, cut to its role:
+
+```
+metadata/
+  mcp.yaml                        # gains a `context:` section
+  knowledge/
+    rules/
+      pet-status.md               # customer, staff
+      prices.md                   # customer, staff
+      price-changes.md            # staff
+      catalogue-sections.md       # staff
+    examples/
+      available-pets.md           # customer  -> catalogue_search
+      sold-pets.md                # staff     -> inventory_lookup
+      mark-pet-sold.md            # staff     -> inventory_update
+      add-pet.md                  # staff     -> inventory_create
+    knowledge_test.yaml           # the tests beside them
+```
+
+**The `context:` section publishes the tools.** In
+[`metadata/mcp.yaml`](metadata/mcp.yaml):
+
+```yaml
+context:
+  permissions: [customer, staff]
+  instructions: >-
+    A pet shop. Prices are US dollars with two decimals. Shoppers are shown
+    only the pets that are for sale.
+```
+
+With it, `customer` and `staff` are listed five read-only tools the engine
+owns, ahead of the published ones. None runs SQL or a model: each answers from
+what was loaded at boot.
+
+| Tool | What the agent gets |
+|---|---|
+| `get_instructions` | Every rule its role may read, as one Markdown text |
+| `recall_queries` | The worked examples most like a question, best first |
+| `list_stored_queries` | Every worked example its role may read |
+| `describe_schema` | The tables and columns its tools reach, as plain text |
+| `get_context` | That text whole while it is small; the best-matching parts of a large one |
+
+`anonymous` is left out on purpose: a caller nobody signed in may search the
+catalogue and is told nothing else. The one thing every caller does get is
+`instructions`, which the engine adds to its `initialize` answer — that answer
+is given before anyone is authenticated, so the sentence is public.
+
+**A rule is a sentence and the prose behind it.**
+[`knowledge/rules/price-changes.md`](metadata/knowledge/rules/price-changes.md):
+
+```markdown
+---
+description: Change the price only of a pet that is still available, and name the pet by its id.
+roles: [staff]
+applies_to:
+  tools: [inventory_update]
+  columns: [pet.price, pet.status]
+tags: [inventory, prices]
+---
+A pending pet is reserved at the price its shopper saw, and the price of a
+sold pet is history: change neither. Before `inventory_update` sets a `price`,
+look the pet up and check that its `status` is `available`.
+
+Name the pet by `id` in `where`. Two pets may share a name, so a `where` on
+`name` can reprice the wrong animal.
+```
+
+The file name is the rule's id. `roles` says who may read it: a customer's
+`get_instructions` does not carry this rule at all. `applies_to` says what the
+rule is about, and the engine holds it to that — a rule that names a tool, a
+table or a column one of its roles cannot reach stops the deployment.
+
+**An example is a tool call, not SQL.**
+[`knowledge/examples/sold-pets.md`](metadata/knowledge/examples/sold-pets.md):
+
+```markdown
+---
+question: Which pets have we sold?
+tool: inventory_lookup
+arguments:
+  columns: [id, name, price]
+  where: { status: { _eq: sold } }
+  order_by: { id: asc }
+roles: [staff]
+tags: [inventory, sales]
+source: analyst
+---
+```
+
+It pairs a question, in the words somebody would ask it, with a published tool
+and arguments that tool accepts. At boot and in `donat validate` the engine
+builds that call for every role the file names, so an example that the tool
+would refuse never reaches an agent. The agent is given the question, the
+tool, the arguments and the tags; what it should be told beyond that is a
+rule, because nothing written under an example's front matter is served.
+
+The same question can have a different answer per role: "which pets are for
+sale?" is `catalogue_search` for a customer, because the catalogue shows a
+customer only available pets, and it is not offered to staff, for whom the
+same tool returns every pet.
+
+**The schema text comes from the comments.** `configuration.comment` and
+`column_config.<column>.comment` in
+[`public_pet.yaml`](metadata/databases/default/tables/public_pet.yaml) are
+what `describe_schema` prints. A customer, whose only tool reads four columns,
+is described four:
+
+```
+### Model: pet — A pet the shop sells, one row per animal
+  Primary key: id
+  Columns:
+    - id (int4) — The pet's number; use it, never the name, to say which pet is meant NOT NULL PRIMARY KEY
+    - name (text) — The name on the tag, such as Rex; two pets may share one NOT NULL
+    - price (numeric) — What the shop asks for the pet, in US dollars with two decimals, such as 350.00 NOT NULL
+    - status (text) — available (for sale), pending (reserved in a cart) or sold NOT NULL
+```
+
+Staff are described all six. `category`, `customer`, `orders` and `order_item`
+are tracked and permitted, and no published tool reaches them, so they are
+described to nobody: publishing a tool stays the one decision that shows data
+to an agent.
+
+**The tests sit beside the files.**
+[`knowledge/knowledge_test.yaml`](metadata/knowledge/knowledge_test.yaml) calls
+the five tools as each role and pins the whole answer — including the
+refusals: a customer is told no staff rule and recalls no staff example, and
+`anonymous` cannot call a context tool at all.
+[`public_pet_test.yaml`](metadata/databases/default/tables/public_pet_test.yaml)
+does the same for the table's permissions. Run them against any Postgres:
+
+```bash
+donat test --app-dir . --database-url postgresql://postgres:postgres@localhost:5432/postgres
+```
+
+(From the repository root, `make app-test APP_DIR=examples/petshop-mcp`.)
+
 ## Auth
 
 The MCP request carries the same auth as the rest of the engine: a verified
 token (`Authorization: Bearer <jwt>`), with the role read from its claims. An
 `X-Donat-Role` header only *picks* between several roles one token carries.
 Curated `tools/list` and `tools/call` both need a role, because the published
-catalogue is role-scoped.
+catalogue is role-scoped. A request with no token runs as `anonymous`, the
+role `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` names in `docker-compose.yml`.
 
 ## Connect an MCP client
 
@@ -85,6 +238,32 @@ curl -s localhost:8080/mcp -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
+Ask what the shop wants its agents to know, as the role the token carries:
+
+```bash
+curl -s localhost:8080/mcp \
+  -H 'content-type: application/json' \
+  -H "authorization: Bearer $STAFF" \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+        "name":"get_instructions", "arguments":{}}}'
+# result.structuredContent: {"instructions":"## rules/catalogue-sections.md\n\n..."}
+```
+
+Find the worked example for a question, then send the call it names:
+
+```bash
+curl -s localhost:8080/mcp \
+  -H 'content-type: application/json' \
+  -H "authorization: Bearer $STAFF" \
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{
+        "name":"recall_queries",
+        "arguments":{"question":"Which pets have we sold?"}}}'
+# result.structuredContent.matches[0]:
+#   {"nl_query":"Which pets have we sold?","tool":"inventory_lookup",
+#    "arguments":{"columns":["id","name","price"],"where":{"status":{"_eq":"sold"}},"order_by":{"id":"asc"}},
+#    "tags":"inventory,sales","path":"knowledge/examples/sold-pets.md","score":10}
+```
+
 Call the curated inventory lookup tool:
 
 ```bash
@@ -92,7 +271,7 @@ curl -s localhost:8080/mcp \
   -H 'content-type: application/json' \
   -H "authorization: Bearer $STAFF" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-        "name":"inventory.lookup",
+        "name":"inventory_lookup",
         "arguments":{"columns":["id","name","status"],"order_by":{"id":"asc"}}}}'
 ```
 
@@ -104,7 +283,7 @@ curl -s localhost:8080/mcp \
   -H 'content-type: application/json' \
   -H "authorization: Bearer $STAFF" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-        "name":"catalogue.search", "arguments":{"limit":10}}}'
+        "name":"catalogue_search", "arguments":{"limit":10}}}'
 ```
 
 Create an inventory item as staff:
@@ -114,10 +293,10 @@ curl -s localhost:8080/mcp \
   -H 'content-type: application/json' \
   -H "authorization: Bearer $STAFF" \
   -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-        "name":"inventory.create",
+        "name":"inventory_create",
         "arguments":{"objects":[{"name":"Milo","category_id":2,"price":80,"status":"available"}],
                      "returning":["id","name"]}}}'
-# result.structuredContent: {"affected_rows":1,"returning":[{"id":8,"name":"Milo"}]}
+# result.structuredContent: {"affected_rows":1,"returning":[{"id":7,"name":"Milo"}]}
 ```
 
 A mutating call under a role without permission is absent from discovery and

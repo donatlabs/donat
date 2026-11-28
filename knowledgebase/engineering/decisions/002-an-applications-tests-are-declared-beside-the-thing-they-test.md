@@ -109,6 +109,14 @@ files: tables declared inline in `tables.yaml` are covered by
 `tables_test.yaml` as one unit, which is weaker than one test per table and
 is the honest statement of what it checks.
 
+Knowledge is held to the same rule, with no baseline (added with
+[[api-surfaces/decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]]).
+A rule or a worked example under `knowledge/` names the roles that may read
+it, which is a grant like any other, so a metadata directory that declares one
+must hold `knowledge/knowledge_test.yaml` with a case. As for tables, the gate
+sees that a test is there, not what it asserts: that the case asks as a role a
+file does not name is what the skills teach and a reviewer checks.
+
 ## Alternatives
 
 | Option | Why Not |

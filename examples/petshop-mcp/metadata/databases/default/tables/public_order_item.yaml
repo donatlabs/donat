@@ -1,8 +1,11 @@
 table:
   name: order_item
   schema: public
-# Per-column documentation for the MCP `describe_table` tool.
+# Per-column documentation. No tool in mcp.yaml reaches this table, so no
+# agent is told any of it today; it becomes part of the schema text for a role
+# the day a tool published to that role does.
 configuration:
+  comment: One line of an order, a pet and how many of it
   column_config:
     id:
       comment: "Primary key of the line item: an auto-generated integer."

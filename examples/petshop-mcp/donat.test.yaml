@@ -1,0 +1,10 @@
+# The application's side of a test stand: what `donat test` boots for every
+# `*_test.yaml` under `metadata/`. Where Postgres is and which binary runs are
+# the machine's business (`donat test --help`).
+metadata: metadata
+migrations: migrations
+engine_env:
+  # The stand serves what docker-compose.yml serves: the MCP surface and
+  # nothing else, with a role-less request read as the public catalogue role.
+  DONAT_GRAPHQL_ENABLED_APIS: mcp
+  DONAT_GRAPHQL_UNAUTHORIZED_ROLE: anonymous

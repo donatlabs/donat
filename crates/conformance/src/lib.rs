@@ -3702,6 +3702,7 @@ mod tests {
             "mcp_tools",
             "migrate",
             "oidc_login",
+            "petshop_mcp_yaml",
             "petshop_yaml",
             "pethub",
             "process_activity",

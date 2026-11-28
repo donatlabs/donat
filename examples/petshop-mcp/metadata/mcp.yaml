@@ -1,7 +1,11 @@
 # The MCP publication layer. A tracked table or a saved GraphQL operation is
 # not agent-visible unless it is listed here.
+#
+# A tool name is letters, digits and underscores, at most 64 characters. A dot
+# is valid MCP, but one major client's API refuses a name that has one and
+# another filters the tool out, so `catalogue_search`, never `catalogue.search`.
 tools:
-  - name: catalogue.search
+  - name: catalogue_search
     title: Search the catalogue
     description: List currently visible pets in catalogue order.
     source:
@@ -17,14 +21,30 @@ table_tools:
     description: Staff inventory operations.
     operations:
       - operation: query
-        name: inventory.lookup
+        name: inventory_lookup
         description: Search the inventory with a filter and order.
         permissions: [staff]
       - operation: insert
-        name: inventory.create
+        name: inventory_create
         description: Create an inventory item.
         permissions: [staff]
       - operation: update
-        name: inventory.update
+        name: inventory_update
         description: Update matching inventory items.
         permissions: [staff]
+
+# What an agent is told before it calls a tool. This section publishes the
+# engine's five read-only context tools — get_instructions, recall_queries,
+# get_context, describe_schema, list_stored_queries — to the roles it names.
+# They serve the rules and worked examples under knowledge/, and a description
+# of the data the tools above reach, each cut to the caller's role.
+#
+# `anonymous` is left out on purpose: a caller nobody signed in may search the
+# catalogue and is told nothing else.
+context:
+  permissions: [customer, staff]
+  # Added to the engine's own instructions in the `initialize` result, which
+  # is answered before anyone is authenticated: this sentence is public.
+  instructions: >-
+    A pet shop. Prices are US dollars with two decimals. Shoppers are shown
+    only the pets that are for sale.
