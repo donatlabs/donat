@@ -1,0 +1,1325 @@
+//! Business knowledge declared beside the metadata.
+//!
+//! ```text
+//! metadata/
+//! └─ knowledge/
+//!    ├─ rules/<id>.md       # one prose rule per file
+//!    ├─ examples/<id>.md    # one worked example per file
+//!    └─ knowledge_test.yaml # the tests beside them, read by `donat test`
+//! ```
+//!
+//! A rule is a sentence an agent should know and the prose that explains it. An
+//! example pairs a question with the published tool call that answers it. Each
+//! is one Markdown file that opens with a YAML block between two `---` lines,
+//! and each names the roles that may read it. The file name is the id.
+//!
+//! This module decides only what the files alone can decide: that every file
+//! under `knowledge/` is one the engine reads, that it parses, and that it is
+//! within its bounds. A file that fails is a load error that names it — never a
+//! file skipped, because a skipped file is one somebody believes is served.
+//! Whether a role or a tool a file names exists is decided over the composed
+//! metadata, not here.
+//!
+//! Every size bound is in UTF-8 bytes.
+// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::loader::LoadError;
+use crate::types::Metadata;
+
+/// At most this many rule files, and this many example files.
+pub const MAX_KNOWLEDGE_FILES: usize = 1_000;
+/// Every rule and example file of a deployment together.
+pub const MAX_KNOWLEDGE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_RULE_BODY_BYTES: usize = 16_384;
+pub const MAX_EXAMPLE_BODY_BYTES: usize = 4_096;
+pub const MAX_DESCRIPTION_BYTES: usize = 256;
+pub const MAX_QUESTION_BYTES: usize = 512;
+pub const MAX_SOURCE_BYTES: usize = 128;
+/// An example's `arguments`, encoded as JSON.
+pub const MAX_ARGUMENTS_BYTES: usize = 4_096;
+pub const MAX_TAGS: usize = 16;
+/// A tag is counted in characters, not bytes: it is a word, not a size.
+pub const MAX_TAG_CHARS: usize = 32;
+/// `context.instructions` in `mcp.yaml`.
+pub const MAX_CONTEXT_INSTRUCTIONS_BYTES: usize = 1_500;
+
+const RULES_DIR: &str = "rules";
+const EXAMPLES_DIR: &str = "examples";
+const TEST_FILE_SUFFIX: &str = "_test.yaml";
+const FILE_SUFFIX: &str = ".md";
+
+const FRONT_MATTER_FENCE: &str = "---";
+const MISSING_FRONT_MATTER: &str = "front matter is missing: the file must open with a '---' line";
+const UNCLOSED_FRONT_MATTER: &str = "front matter is not closed by a '---' line";
+const UNEXPECTED_FILE: &str =
+    "unexpected file: only rules/*.md, examples/*.md and *_test.yaml belong under knowledge/";
+const BAD_FILE_NAME: &str = "file name must be [a-z0-9][a-z0-9_-]{0,63} followed by .md";
+
+/// What a deployment declared for its agents to know.
+///
+/// Loaded from the `knowledge/` directory of a metadata directory and of every
+/// base it extends. It is not part of the serialized metadata document.
+#[derive(Debug, Clone, Default)]
+pub struct Knowledge {
+    /// Every `knowledge/` directory that was present, bases first. A directory
+    /// that holds no rule and no example yet is still a declaration, and still
+    /// needs something to serve it.
+    pub directories: Vec<PathBuf>,
+    /// Ordered by id.
+    pub rules: Vec<KnowledgeRule>,
+    /// Ordered by id.
+    pub examples: Vec<KnowledgeExample>,
+    /// The size of every rule and example file together.
+    pub bytes: u64,
+}
+
+/// One prose rule: `knowledge/rules/<stem>.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeRule {
+    /// `rule:<stem>`.
+    pub id: String,
+    /// The file it was read from, for messages.
+    pub path: PathBuf,
+    /// One line: what search shows and what a schema description names.
+    pub description: String,
+    /// The roles that may read the rule. Never empty.
+    pub roles: Vec<String>,
+    pub applies_to: KnowledgeAppliesTo,
+    pub tags: Vec<String>,
+    /// The rule itself, in Markdown, with `\n` line endings.
+    pub body: String,
+}
+
+/// What a rule is about. Every entry narrows who the rule is served to: a role
+/// that cannot reach one of them is not served the rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeAppliesTo {
+    /// Names of tools published in `mcp.yaml`.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Table names as an agent sees them.
+    #[serde(default)]
+    pub tables: Vec<String>,
+    /// `<table>.<column>`.
+    #[serde(default)]
+    pub columns: Vec<String>,
+}
+
+/// One worked example: `knowledge/examples/<stem>.md`. A question in the
+/// user's own words and the published tool call that answers it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeExample {
+    /// `example:<stem>`.
+    pub id: String,
+    /// The file it was read from, for messages.
+    pub path: PathBuf,
+    pub question: String,
+    /// A tool published in `mcp.yaml`.
+    pub tool: String,
+    /// The arguments of the call. May be empty.
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+    /// The roles that may read the example. Never empty.
+    pub roles: Vec<String>,
+    pub tags: Vec<String>,
+    /// Who wrote the example, or where it came from.
+    pub source: Option<String>,
+    /// The file's body: notes for the agent. May be empty.
+    pub notes: String,
+}
+
+impl Knowledge {
+    /// Whether any composed directory has a `knowledge/` directory, with or
+    /// without files in it.
+    pub fn is_declared(&self) -> bool {
+        !self.directories.is_empty()
+    }
+
+    /// Put a base directory's knowledge under this one's.
+    ///
+    /// A union and nothing else. An id declared on both sides stays twice in
+    /// the list, base first, and is refused by [`validate_knowledge`] — where
+    /// the refusal can name both files.
+    pub(crate) fn merge_base(&mut self, base: Knowledge) {
+        let Knowledge {
+            mut directories,
+            mut rules,
+            mut examples,
+            bytes,
+        } = base;
+        directories.append(&mut self.directories);
+        self.directories = directories;
+        rules.append(&mut self.rules);
+        rules.sort_by(|a, b| a.id.cmp(&b.id));
+        self.rules = rules;
+        examples.append(&mut self.examples);
+        examples.sort_by(|a, b| a.id.cmp(&b.id));
+        self.examples = examples;
+        self.bytes += bytes;
+    }
+}
+
+/// Read `<metadata_dir>/knowledge`, or declare nothing when it is absent.
+///
+/// Files are read in name order, each to completion or to the first problem,
+/// which is returned naming the file.
+pub(crate) fn load_knowledge(metadata_dir: &Path) -> Result<Knowledge, LoadError> {
+    let root = metadata_dir.join("knowledge");
+    if !root.exists() {
+        return Ok(Knowledge::default());
+    }
+    if !root.is_dir() {
+        return Err(refused(&root, UNEXPECTED_FILE));
+    }
+
+    let mut rule_files = Vec::new();
+    let mut example_files = Vec::new();
+    for path in sorted_entries(&root)? {
+        let name = file_name(&path);
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            match name.as_str() {
+                RULES_DIR => rule_files = knowledge_files(&path)?,
+                EXAMPLES_DIR => example_files = knowledge_files(&path)?,
+                _ => return Err(refused(&first_file_in(&path)?, UNEXPECTED_FILE)),
+            }
+        } else if !name.ends_with(TEST_FILE_SUFFIX) {
+            return Err(refused(&path, UNEXPECTED_FILE));
+        }
+    }
+
+    // Sizes are taken from the directory before a byte of any file is read, so
+    // a directory over the ceiling costs a listing and nothing more.
+    let mut bytes = 0u64;
+    for (_, path) in rule_files.iter().chain(&example_files) {
+        let size = std::fs::metadata(path)
+            .map_err(|source| LoadError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .len();
+        bytes = bytes.saturating_add(size);
+    }
+    check_totals(&root, rule_files.len(), example_files.len(), bytes)?;
+
+    let mut rules = Vec::with_capacity(rule_files.len());
+    for (stem, path) in rule_files {
+        let text = read(&path)?;
+        let rule = parse_rule(format!("rule:{stem}"), &path, &text)
+            .map_err(|message| LoadError::Knowledge { path, message })?;
+        rules.push(rule);
+    }
+    let mut examples = Vec::with_capacity(example_files.len());
+    for (stem, path) in example_files {
+        let text = read(&path)?;
+        let example = parse_example(format!("example:{stem}"), &path, &text)
+            .map_err(|message| LoadError::Knowledge { path, message })?;
+        examples.push(example);
+    }
+    rules.sort_by(|a, b| a.id.cmp(&b.id));
+    examples.sort_by(|a, b| a.id.cmp(&b.id));
+
+    Ok(Knowledge {
+        directories: vec![root],
+        rules,
+        examples,
+        bytes,
+    })
+}
+
+/// What is decided once, over the composition that will be served.
+///
+/// A `knowledge/` directory in an overlay may be served by a `context:` its
+/// base declared, and an id may be declared once in each, so neither can be
+/// judged while one directory is being read.
+pub(crate) fn validate_knowledge(metadata: &Metadata) -> Result<(), LoadError> {
+    let knowledge = &metadata.knowledge;
+    let Some(root) = knowledge.directories.last() else {
+        return Ok(());
+    };
+    if metadata.mcp.context.is_none() {
+        return Err(refused(
+            root,
+            "knowledge/ is declared but mcp.yaml has no context section, so nothing would ever serve it",
+        ));
+    }
+    let twice = |id: &str, first: &Path, second: &Path| LoadError::Knowledge {
+        path: second.to_path_buf(),
+        message: format!(
+            "id `{id}` is declared twice: {} and {}",
+            first.display(),
+            second.display()
+        ),
+    };
+    if let Some(pair) = knowledge
+        .rules
+        .windows(2)
+        .find(|pair| pair[0].id == pair[1].id)
+    {
+        return Err(twice(&pair[0].id, &pair[0].path, &pair[1].path));
+    }
+    if let Some(pair) = knowledge
+        .examples
+        .windows(2)
+        .find(|pair| pair[0].id == pair[1].id)
+    {
+        return Err(twice(&pair[0].id, &pair[0].path, &pair[1].path));
+    }
+    check_totals(
+        root,
+        knowledge.rules.len(),
+        knowledge.examples.len(),
+        knowledge.bytes,
+    )
+}
+
+/// The shape of the `context:` section of `mcp.yaml`, as a message for the
+/// loader's own error.
+pub(crate) fn validate_context(context: &crate::types::McpContext) -> Result<(), String> {
+    if context.permissions.is_empty() {
+        return Err("context must declare at least one role".to_string());
+    }
+    if let Some(instructions) = &context.instructions {
+        ceiling(
+            "context.instructions",
+            instructions.len(),
+            MAX_CONTEXT_INSTRUCTIONS_BYTES,
+        )?;
+        // Stricter than a knowledge file: this text is one paragraph of an
+        // `initialize` result, where a tab has no business either.
+        if instructions
+            .chars()
+            .any(|ch| ch == '\t' || is_hidden_character(ch))
+        {
+            return Err(
+                "context.instructions contains a control or bidirectional formatting character"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The ceilings on a whole `knowledge/` directory, or on a whole composition.
+fn check_totals(root: &Path, rules: usize, examples: usize, bytes: u64) -> Result<(), LoadError> {
+    for (dir, count) in [(RULES_DIR, rules), (EXAMPLES_DIR, examples)] {
+        if count > MAX_KNOWLEDGE_FILES {
+            return Err(LoadError::Knowledge {
+                path: root.join(dir),
+                message: format!(
+                    "{dir}/ holds {count} files; at most {MAX_KNOWLEDGE_FILES} are allowed"
+                ),
+            });
+        }
+    }
+    if bytes > MAX_KNOWLEDGE_BYTES {
+        return Err(LoadError::Knowledge {
+            path: root.to_path_buf(),
+            message: format!(
+                "knowledge/ is {bytes} bytes; at most {MAX_KNOWLEDGE_BYTES} are allowed"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The `<stem>.md` files of `rules/` or `examples/`, in name order.
+fn knowledge_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, LoadError> {
+    let mut files = Vec::new();
+    for path in sorted_entries(dir)? {
+        let name = file_name(&path);
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            return Err(refused(&first_file_in(&path)?, UNEXPECTED_FILE));
+        }
+        if name.ends_with(TEST_FILE_SUFFIX) {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(FILE_SUFFIX) else {
+            return Err(refused(&path, UNEXPECTED_FILE));
+        };
+        if !is_knowledge_id(stem) {
+            return Err(refused(&path, BAD_FILE_NAME));
+        }
+        files.push((stem.to_string(), path));
+    }
+    Ok(files)
+}
+
+/// The file to name when a directory nothing reads is found: the first one in
+/// it, or the directory itself when it holds none.
+fn first_file_in(dir: &Path) -> Result<PathBuf, LoadError> {
+    for path in sorted_entries(dir)? {
+        if file_name(&path).starts_with('.') {
+            continue;
+        }
+        // A link is named, not followed: a link back up the tree would
+        // otherwise be walked forever.
+        if path.symlink_metadata().is_ok_and(|entry| entry.is_dir()) {
+            return first_file_in(&path);
+        }
+        return Ok(path);
+    }
+    Ok(dir.to_path_buf())
+}
+
+fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, LoadError> {
+    let io = |source| LoadError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(io)? {
+        entries.push(entry.map_err(io)?.path());
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn read(path: &Path) -> Result<String, LoadError> {
+    std::fs::read_to_string(path).map_err(|source| LoadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn refused(path: &Path, message: &str) -> LoadError {
+    LoadError::Knowledge {
+        path: path.to_path_buf(),
+        message: message.to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleFrontMatter {
+    description: String,
+    roles: Vec<String>,
+    #[serde(default)]
+    applies_to: KnowledgeAppliesTo,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExampleFrontMatter {
+    question: String,
+    tool: String,
+    arguments: serde_json::Map<String, serde_json::Value>,
+    roles: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn parse_rule(id: String, path: &Path, text: &str) -> Result<KnowledgeRule, String> {
+    let (front, body): (RuleFrontMatter, String) = parse_file(text)?;
+    one_line("description", &front.description, MAX_DESCRIPTION_BYTES)?;
+    check_roles(&front.roles)?;
+    for (field, names) in [
+        ("applies_to.tools", &front.applies_to.tools),
+        ("applies_to.tables", &front.applies_to.tables),
+        ("applies_to.columns", &front.applies_to.columns),
+    ] {
+        for name in names {
+            visible(field, name)?;
+        }
+    }
+    check_tags(&front.tags)?;
+    if !body.chars().any(is_visible_character) {
+        return Err("the rule's body must not be empty".to_string());
+    }
+    ceiling("body", body.len(), MAX_RULE_BODY_BYTES)?;
+    Ok(KnowledgeRule {
+        id,
+        path: path.to_path_buf(),
+        description: front.description,
+        roles: front.roles,
+        applies_to: front.applies_to,
+        tags: front.tags,
+        body,
+    })
+}
+
+fn parse_example(id: String, path: &Path, text: &str) -> Result<KnowledgeExample, String> {
+    let (front, notes): (ExampleFrontMatter, String) = parse_file(text)?;
+    one_line("question", &front.question, MAX_QUESTION_BYTES)?;
+    visible("tool", &front.tool)?;
+    let encoded = serde_json::Value::Object(front.arguments.clone()).to_string();
+    ceiling("arguments", encoded.len(), MAX_ARGUMENTS_BYTES)?;
+    // Keys and string values alike: the encoded form escapes a control
+    // character but writes a direction override as it is.
+    if front
+        .arguments
+        .iter()
+        .any(|(key, value)| key.chars().any(is_hidden_character) || has_hidden_text(value))
+    {
+        return Err(hidden_in("arguments"));
+    }
+    check_roles(&front.roles)?;
+    check_tags(&front.tags)?;
+    if let Some(source) = &front.source {
+        one_line("source", source, MAX_SOURCE_BYTES)?;
+    }
+    ceiling("body", notes.len(), MAX_EXAMPLE_BODY_BYTES)?;
+    Ok(KnowledgeExample {
+        id,
+        path: path.to_path_buf(),
+        question: front.question,
+        tool: front.tool,
+        arguments: front.arguments,
+        roles: front.roles,
+        tags: front.tags,
+        source: front.source,
+        notes,
+    })
+}
+
+/// One knowledge file as its typed front matter and its body.
+fn parse_file<T: serde::de::DeserializeOwned>(text: &str) -> Result<(T, String), String> {
+    // The raw text first, so that the refusal can name a line, and so that
+    // nothing a reviewer could not see is ever handed to the YAML parser.
+    if let Some(index) = split_lines(text).position(|line| line.chars().any(is_hidden_character)) {
+        return Err(format!(
+            "line {} contains a control or bidirectional formatting character",
+            index + 1
+        ));
+    }
+    let FrontMatter {
+        yaml,
+        body,
+        first_line,
+    } = split_front_matter(text)?;
+    // Parsed behind as many blank lines as precede it in the file, so that the
+    // line a YAML error reports is the line the analyst opens.
+    let padded = format!("{}{yaml}", "\n".repeat(first_line - 1));
+    let front = serde_yaml::from_str(&padded)
+        .map_err(|error| format!("front matter is not valid: {error}"))?;
+    Ok((front, body))
+}
+
+/// A leading `---` block and what follows it.
+struct FrontMatter {
+    /// The lines between the fences, joined with `\n`.
+    yaml: String,
+    /// Everything after the closing fence, with `\n` line endings and no
+    /// surrounding whitespace.
+    body: String,
+    /// The 1-based line of the file the block's first line is on.
+    first_line: usize,
+}
+
+/// Split a leading `---` fenced block off `text`.
+///
+/// A byte-order mark and leading whitespace are skipped. The block closes at
+/// the next line that is `---` once its trailing whitespace is trimmed, so an
+/// indented `---` inside a block scalar does not close it. A text that does not
+/// open with a fence, or whose fence never closes, is an error.
+fn split_front_matter(text: &str) -> Result<FrontMatter, &'static str> {
+    let opening = text.trim_start_matches('\u{feff}').trim_start();
+    let skipped = &text[..text.len() - opening.len()];
+    let mut lines = split_lines(opening);
+    if lines.next().map(str::trim_end) != Some(FRONT_MATTER_FENCE) {
+        return Err(MISSING_FRONT_MATTER);
+    }
+    let mut block = Vec::new();
+    let mut closed = false;
+    for line in lines.by_ref() {
+        if line.trim_end() == FRONT_MATTER_FENCE {
+            closed = true;
+            break;
+        }
+        block.push(line);
+    }
+    if !closed {
+        return Err(UNCLOSED_FRONT_MATTER);
+    }
+    let body = lines.collect::<Vec<_>>().join("\n");
+    Ok(FrontMatter {
+        yaml: block.join("\n"),
+        body: body.trim().to_string(),
+        // The fence is on the line after every line ending that was skipped.
+        first_line: skipped.chars().filter(|&ch| is_line_ending(ch)).count()
+            - skipped.matches("\r\n").count()
+            + 2,
+    })
+}
+
+/// The lines of `text`, without their endings: `\n`, `\r\n`, a bare `\r`,
+/// U+2028 and U+2029 each end a line, so a file saved with CR-only line endings
+/// is not read as a single line. A final line ending does not open an empty
+/// last line.
+fn split_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let Some((at, boundary)) = rest.char_indices().find(|&(_, ch)| is_line_ending(ch)) else {
+            return Some(std::mem::take(&mut rest));
+        };
+        let line = &rest[..at];
+        let mut next = at + boundary.len_utf8();
+        if boundary == '\r' && rest[next..].starts_with('\n') {
+            next += 1;
+        }
+        rest = &rest[next..];
+        Some(line)
+    })
+}
+
+fn is_line_ending(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// `^[a-z0-9][a-z0-9_-]{0,63}$`
+fn is_knowledge_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let allowed = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && allowed(&bytes[0])
+        && bytes[1..]
+            .iter()
+            .all(|b| allowed(b) || *b == b'_' || *b == b'-')
+}
+
+/// A character that can hide text from the person reviewing a file: a control
+/// character other than a tab or a newline, or one that changes the direction
+/// text is displayed in.
+fn is_hidden_character(ch: char) -> bool {
+    (ch.is_control() && ch != '\t' && ch != '\n')
+        || matches!(
+            ch,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Whether `ch` puts ink on the page: not whitespace, and not one of the
+/// zero-width characters a body could be "filled" with.
+fn is_visible_character(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !matches!(
+            ch,
+            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
+fn has_hidden_text(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.chars().any(is_hidden_character),
+        serde_json::Value::Array(items) => items.iter().any(has_hidden_text),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.chars().any(is_hidden_character) || has_hidden_text(value)),
+        _ => false,
+    }
+}
+
+fn hidden_in(field: &str) -> String {
+    format!("{field} contains a control or bidirectional formatting character")
+}
+
+/// A YAML escape puts a character in a value without putting it in the file,
+/// so a parsed value is checked as well as the raw text.
+fn visible(field: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(is_hidden_character) {
+        return Err(hidden_in(field));
+    }
+    Ok(())
+}
+
+fn ceiling(field: &str, bytes: usize, max: usize) -> Result<(), String> {
+    if bytes > max {
+        return Err(format!(
+            "{field} is {bytes} bytes; at most {max} are allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// A field that is shown on one line: present, one line, within its ceiling.
+fn one_line(field: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.trim().is_empty() || value.chars().any(is_line_ending) {
+        return Err(format!("{field} must be one line of at most {max} bytes"));
+    }
+    ceiling(field, value.len(), max)?;
+    visible(field, value)
+}
+
+fn check_roles(roles: &[String]) -> Result<(), String> {
+    if roles.is_empty() {
+        return Err("roles must name at least one role".to_string());
+    }
+    roles.iter().try_for_each(|role| visible("roles", role))
+}
+
+fn check_tags(tags: &[String]) -> Result<(), String> {
+    if tags.len() > MAX_TAGS {
+        return Err(format!(
+            "tags holds {} tags; at most {MAX_TAGS} are allowed",
+            tags.len()
+        ));
+    }
+    for tag in tags {
+        visible("tags", tag)?;
+        let length = tag.chars().count();
+        if length == 0
+            || length > MAX_TAG_CHARS
+            || !tag
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '-' || ch == '_')
+        {
+            return Err(format!(
+                "tag `{tag}` must be 1 to {MAX_TAG_CHARS} letters, digits, `-` or `_`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    /// A fresh, empty directory standing in for a metadata directory.
+    pub(crate) fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "donat_metadata_knowledge_{tag}_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    pub(crate) fn write(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    pub(crate) const RULE: &str = "\
+---
+description: A pet can be bought only while its status is \"available\".
+roles: [customer, staff]
+applies_to:
+  tools: [catalogue.search]
+  tables: [pet]
+  columns: [pet.status]
+tags: [catalogue, availability]
+---
+A pet's `status` is one of three values.
+
+Answer from the status and nothing else.
+";
+
+    pub(crate) const EXAMPLE: &str = "\
+---
+question: Which pets are for sale right now?
+tool: catalogue.search
+arguments:
+  limit: 10
+roles: [customer]
+tags: [catalogue]
+source: analyst, interview with the shop manager
+---
+\"For sale\" means status available.
+";
+
+    fn rule(text: &str) -> Result<KnowledgeRule, String> {
+        parse_rule("rule:x".to_string(), Path::new("x.md"), text)
+    }
+
+    fn example(text: &str) -> Result<KnowledgeExample, String> {
+        parse_example("example:x".to_string(), Path::new("x.md"), text)
+    }
+
+    /// A rule file with the given front matter lines and body.
+    fn rule_with(front: &str, body: &str) -> String {
+        format!("---\n{front}\n---\n{body}\n")
+    }
+
+    /// What the loader says about one file, as the analyst reads it.
+    fn refusal_of(rel: &str, content: &str) -> (PathBuf, String) {
+        let root = tempdir("refusal");
+        write(&root, rel, content);
+        let error = load_knowledge(&root)
+            .expect_err("the file must be refused")
+            .to_string();
+        (root.join(rel), error)
+    }
+
+    fn named(path: &Path, message: &str) -> String {
+        format!("invalid knowledge file {}: {message}", path.display())
+    }
+
+    #[test]
+    fn rules_and_examples_load_in_file_name_order() {
+        let root = tempdir("load");
+        write(&root, "knowledge/rules/returns-window.md", RULE);
+        write(&root, "knowledge/rules/buyable-pets.md", RULE);
+        write(&root, "knowledge/examples/for-sale.md", EXAMPLE);
+
+        let knowledge = load_knowledge(&root).expect("the directory loads");
+
+        assert!(knowledge.is_declared());
+        assert_eq!(knowledge.directories, vec![root.join("knowledge")]);
+        let ids: Vec<&str> = knowledge
+            .rules
+            .iter()
+            .map(|rule| rule.id.as_str())
+            .collect();
+        assert_eq!(ids, ["rule:buyable-pets", "rule:returns-window"]);
+
+        let rule = &knowledge.rules[0];
+        assert_eq!(rule.path, root.join("knowledge/rules/buyable-pets.md"));
+        assert_eq!(
+            rule.description,
+            "A pet can be bought only while its status is \"available\"."
+        );
+        assert_eq!(rule.roles, ["customer", "staff"]);
+        assert_eq!(rule.applies_to.tools, ["catalogue.search"]);
+        assert_eq!(rule.applies_to.tables, ["pet"]);
+        assert_eq!(rule.applies_to.columns, ["pet.status"]);
+        assert_eq!(rule.tags, ["catalogue", "availability"]);
+        assert_eq!(
+            rule.body,
+            "A pet's `status` is one of three values.\n\nAnswer from the status and nothing else."
+        );
+
+        assert_eq!(knowledge.examples.len(), 1);
+        let example = &knowledge.examples[0];
+        assert_eq!(example.id, "example:for-sale");
+        assert_eq!(example.question, "Which pets are for sale right now?");
+        assert_eq!(example.tool, "catalogue.search");
+        assert_eq!(
+            serde_json::Value::Object(example.arguments.clone()),
+            serde_json::json!({ "limit": 10 })
+        );
+        assert_eq!(example.roles, ["customer"]);
+        assert_eq!(example.tags, ["catalogue"]);
+        assert_eq!(
+            example.source.as_deref(),
+            Some("analyst, interview with the shop manager")
+        );
+        assert_eq!(example.notes, "\"For sale\" means status available.");
+
+        let sizes = (RULE.len() * 2 + EXAMPLE.len()) as u64;
+        assert_eq!(knowledge.bytes, sizes);
+    }
+
+    #[test]
+    fn a_metadata_directory_without_knowledge_declares_none() {
+        let root = tempdir("absent");
+        let knowledge = load_knowledge(&root).expect("nothing to load");
+        assert!(!knowledge.is_declared());
+        assert!(knowledge.rules.is_empty() && knowledge.examples.is_empty());
+    }
+
+    #[test]
+    fn front_matter_skips_bom_and_leading_blank_lines() {
+        let split = split_front_matter("\u{feff}\n\n---\na: 1\n---\nbody\n").expect("splits");
+        assert_eq!(split.yaml, "a: 1");
+        assert_eq!(split.body, "body");
+        // The fence is on the file's third line, so the YAML starts on the fourth.
+        assert_eq!(split.first_line, 4);
+
+        let split = split_front_matter("---   \na: 1\n---\t\n\n  body  \n\n").expect("splits");
+        assert_eq!(split.yaml, "a: 1");
+        assert_eq!(split.body, "body");
+        assert_eq!(split.first_line, 2);
+    }
+
+    #[test]
+    fn indented_fence_does_not_close_front_matter() {
+        let split =
+            split_front_matter("---\nnote: |\n  ---\n  still the note\nb: 2\n---\nbody\n---\n")
+                .expect("splits");
+        assert_eq!(split.yaml, "note: |\n  ---\n  still the note\nb: 2");
+        // Only the first closing fence closes; a later one is body text.
+        assert_eq!(split.body, "body\n---");
+    }
+
+    #[test]
+    fn unclosed_front_matter_is_an_error() {
+        assert_eq!(
+            split_front_matter("---\na: 1\nbody\n").err(),
+            Some("front matter is not closed by a '---' line")
+        );
+        assert_eq!(
+            split_front_matter("a: 1\n---\nbody\n").err(),
+            Some("front matter is missing: the file must open with a '---' line")
+        );
+        assert_eq!(
+            split_front_matter("").err(),
+            Some("front matter is missing: the file must open with a '---' line")
+        );
+
+        let (path, error) = refusal_of(
+            "knowledge/rules/open.md",
+            "---\ndescription: Never closed.\nroles: [staff]\nThe body.\n",
+        );
+        assert_eq!(
+            error,
+            named(&path, "front matter is not closed by a '---' line")
+        );
+        let (path, error) = refusal_of("knowledge/examples/bare.md", "Just prose.\n");
+        assert_eq!(
+            error,
+            named(
+                &path,
+                "front matter is missing: the file must open with a '---' line"
+            )
+        );
+    }
+
+    #[test]
+    fn cr_only_and_paragraph_separator_line_endings_split() {
+        let lines: Vec<&str> = split_lines("a\rb\r\nc\u{2028}d\u{2029}e\nf").collect();
+        assert_eq!(lines, ["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(split_lines("").count(), 0);
+        assert_eq!(split_lines("a\n").collect::<Vec<_>>(), ["a"]);
+        assert_eq!(split_lines("a\n\nb").collect::<Vec<_>>(), ["a", "", "b"]);
+
+        // A file saved with CR-only line endings still loads, and its body
+        // comes out with ordinary newlines.
+        let loaded = rule(&RULE.replace('\n', "\r")).expect("a CR-only file loads");
+        assert_eq!(loaded.roles, ["customer", "staff"]);
+        assert_eq!(
+            loaded.body,
+            "A pet's `status` is one of three values.\n\nAnswer from the status and nothing else."
+        );
+        let loaded = rule(&RULE.replace('\n', "\r\n")).expect("a CRLF file loads");
+        assert_eq!(loaded.tags, ["catalogue", "availability"]);
+
+        // A vertical tab or a form feed is not a line ending here: it stays
+        // inside its line, where it is refused as a control character.
+        assert_eq!(split_lines("a\u{0b}b\u{0c}c").count(), 1);
+    }
+
+    #[test]
+    fn unknown_front_matter_key_names_the_file() {
+        let (path, error) = refusal_of(
+            "knowledge/rules/typo.md",
+            &rule_with(
+                "description: A rule.\nrolez: [staff]\nroles: [staff]",
+                "Body.",
+            ),
+        );
+        assert!(
+            error.starts_with(&named(
+                &path,
+                "front matter is not valid: unknown field `rolez`"
+            )),
+            "{error}"
+        );
+
+        // An example is a tool call; a key that is not part of one is refused
+        // by name rather than dropped with the file.
+        let (path, error) = refusal_of(
+            "knowledge/examples/typo.md",
+            "---\nquestion: Which pets are sold?\nsql: select 1\ntool: t\narguments: {}\nroles: [staff]\n---\n",
+        );
+        assert!(
+            error.starts_with(&named(
+                &path,
+                "front matter is not valid: unknown field `sql`"
+            )),
+            "{error}"
+        );
+
+        // A missing required key is the same kind of refusal.
+        let (path, error) = refusal_of(
+            "knowledge/examples/no-tool.md",
+            "---\nquestion: Which pets are sold?\narguments: {}\nroles: [staff]\n---\n",
+        );
+        assert!(
+            error.starts_with(&named(
+                &path,
+                "front matter is not valid: missing field `tool`"
+            )),
+            "{error}"
+        );
+        let error = rule(&rule_with("description: A rule.", "Body.")).unwrap_err();
+        assert!(
+            error.starts_with("front matter is not valid: missing field `roles`"),
+            "{error}"
+        );
+        let error = rule(&rule_with(
+            "description: A rule.\nroles: [staff]\napplies_to:\n  views: [v]",
+            "Body.",
+        ))
+        .unwrap_err();
+        assert!(error.contains("unknown field `views`"), "{error}");
+        // Arguments are an object, never a list or a string.
+        let error = example(
+            "---\nquestion: Which pets are sold?\ntool: t\narguments: [1]\nroles: [staff]\n---\n",
+        )
+        .unwrap_err();
+        assert!(error.starts_with("front matter is not valid: "), "{error}");
+    }
+
+    #[test]
+    fn yaml_errors_point_at_the_file_line() {
+        // Two blank lines, the fence, a good key, then the unknown key: line 5.
+        let error =
+            rule("\n\n---\ndescription: A rule.\nrolez: [staff]\nroles: [staff]\n---\nBody.\n")
+                .unwrap_err();
+        assert!(error.contains("unknown field `rolez`"), "{error}");
+        assert!(error.contains("line 5"), "{error}");
+    }
+
+    #[test]
+    fn file_name_must_be_a_slug() {
+        for good in [
+            "a",
+            "0",
+            "returns-window",
+            "sold_last_week",
+            &"a".repeat(64),
+        ] {
+            assert!(is_knowledge_id(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "_a",
+            "A",
+            "returns window",
+            "returns.window",
+            "x\u{e9}",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_knowledge_id(bad), "{bad}");
+        }
+
+        let message = "file name must be [a-z0-9][a-z0-9_-]{0,63} followed by .md";
+        let (path, error) = refusal_of("knowledge/rules/Returns Window.md", RULE);
+        assert_eq!(error, named(&path, message));
+        let (path, error) = refusal_of("knowledge/examples/-for-sale.md", EXAMPLE);
+        assert_eq!(error, named(&path, message));
+        let (path, error) = refusal_of(&format!("knowledge/rules/{}.md", "a".repeat(65)), RULE);
+        assert_eq!(error, named(&path, message));
+    }
+
+    #[test]
+    fn empty_roles_are_refused() {
+        let (path, error) = refusal_of(
+            "knowledge/rules/nobody.md",
+            &rule_with("description: A rule.\nroles: []", "Body."),
+        );
+        assert_eq!(error, named(&path, "roles must name at least one role"));
+
+        let error = example(
+            "---\nquestion: Which pets are sold?\ntool: t\narguments: {}\nroles: []\n---\n",
+        )
+        .unwrap_err();
+        assert_eq!(error, "roles must name at least one role");
+    }
+
+    #[test]
+    fn one_line_fields_refuse_empty_and_multi_line() {
+        let description = "description must be one line of at most 256 bytes";
+        for front in [
+            "description: \"\"\nroles: [staff]",
+            "description: \"   \"\nroles: [staff]",
+            "description: |\n  first\n  second\nroles: [staff]",
+        ] {
+            assert_eq!(rule(&rule_with(front, "Body.")).unwrap_err(), description);
+        }
+
+        let example_with = |front: &str| {
+            example(&format!(
+                "---\n{front}\ntool: t\narguments: {{}}\nroles: [staff]\n---\n"
+            ))
+        };
+        assert_eq!(
+            example_with("question: \"\"").unwrap_err(),
+            "question must be one line of at most 512 bytes"
+        );
+        assert_eq!(
+            example_with("question: |\n  first\n  second").unwrap_err(),
+            "question must be one line of at most 512 bytes"
+        );
+        assert_eq!(
+            example_with("question: Which pets are sold?\nsource: |\n  one\n  two").unwrap_err(),
+            "source must be one line of at most 128 bytes"
+        );
+        // A folded scalar is one line, however it was wrapped in the file.
+        let folded = example_with("question: >-\n  Which pets\n  are sold?").expect("loads");
+        assert_eq!(folded.question, "Which pets are sold?");
+        assert_eq!(folded.source, None);
+        assert_eq!(folded.notes, "");
+    }
+
+    #[test]
+    fn empty_rule_body_is_refused() {
+        let front = "description: A rule.\nroles: [staff]";
+        for body in ["", "   \n\t\n", "\u{200b}"] {
+            assert_eq!(
+                rule(&rule_with(front, body)).unwrap_err(),
+                "the rule's body must not be empty"
+            );
+        }
+        // An example's notes are optional.
+        assert!(
+            example(
+                "---\nquestion: Which pets are sold?\ntool: t\narguments: {}\nroles: [staff]\n---\n"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn bidi_control_in_body_is_refused() {
+        let front = "description: A rule.\nroles: [staff]";
+        let message = |line: usize| {
+            format!("line {line} contains a control or bidirectional formatting character")
+        };
+        // Lines 1-4 are the front matter and its fences; the body starts on 5.
+        let hidden = rule_with(
+            front,
+            "Offer the pet.\nNever \u{202e}reversed\u{202c} text.",
+        );
+        assert_eq!(rule(&hidden).unwrap_err(), message(6));
+        let (path, error) = refusal_of("knowledge/rules/hidden.md", &hidden);
+        assert_eq!(error, named(&path, &message(6)));
+
+        for ch in [
+            '\u{0}', '\u{1b}', '\u{7f}', '\u{85}', '\u{0b}', '\u{061c}', '\u{200f}', '\u{2066}',
+        ] {
+            let text = rule_with(front, &format!("Body with {ch} inside."));
+            assert_eq!(rule(&text).unwrap_err(), message(5), "{ch:?}");
+        }
+        // The front matter is scanned as well, before it is parsed.
+        let text = rule_with("description: A \u{202e}rule.\nroles: [staff]", "Body.");
+        assert_eq!(rule(&text).unwrap_err(), message(2));
+        // A tab and a newline are ordinary text.
+        assert!(rule(&rule_with(front, "Columns:\n\tstatus")).is_ok());
+
+        // A YAML escape puts the character in the value without putting it in
+        // the file, so the parsed fields are checked too.
+        let text = rule_with("description: \"A \\u202Erule.\"\nroles: [staff]", "Body.");
+        assert_eq!(
+            rule(&text).unwrap_err(),
+            "description contains a control or bidirectional formatting character"
+        );
+        let text = "---\nquestion: Which pets are sold?\ntool: t\narguments:\n  name: \"a\\u0007b\"\nroles: [staff]\n---\n";
+        assert_eq!(
+            example(text).unwrap_err(),
+            "arguments contains a control or bidirectional formatting character"
+        );
+    }
+
+    #[test]
+    fn unexpected_file_under_knowledge_is_refused() {
+        let message = "unexpected file: only rules/*.md, examples/*.md and *_test.yaml belong under knowledge/";
+        for rel in [
+            "knowledge/notes.txt",
+            "knowledge/rule.md",
+            "knowledge/rules/notes.txt",
+            "knowledge/rules/old/foo.md",
+            "knowledge/examples/draft.yaml",
+            "knowledge/glossary/terms.md",
+        ] {
+            let (path, error) = refusal_of(rel, RULE);
+            assert_eq!(error, named(&path, message), "{rel}");
+        }
+
+        // A directory nothing reads is refused even when it is empty.
+        let root = tempdir("stray_dir");
+        std::fs::create_dir_all(root.join("knowledge/metrics")).unwrap();
+        assert_eq!(
+            load_knowledge(&root).unwrap_err().to_string(),
+            named(&root.join("knowledge/metrics"), message)
+        );
+
+        // `knowledge` itself must be a directory.
+        let root = tempdir("not_a_dir");
+        write(&root, "knowledge", "rules");
+        assert_eq!(
+            load_knowledge(&root).unwrap_err().to_string(),
+            named(&root.join("knowledge"), message)
+        );
+    }
+
+    #[test]
+    fn dotfiles_and_test_files_are_ignored() {
+        let root = tempdir("ignored");
+        write(&root, "knowledge/.gitkeep", "");
+        write(&root, "knowledge/knowledge_test.yaml", "- name: a case\n");
+        write(&root, "knowledge/rules/.gitkeep", "");
+        write(&root, "knowledge/rules/buyable-pets_test.yaml", "[]\n");
+        write(&root, "knowledge/examples/.DS_Store", "\u{1}");
+        write(&root, "knowledge/.obsidian/workspace.json", "{}");
+        write(&root, "knowledge/rules/buyable-pets.md", RULE);
+
+        let knowledge = load_knowledge(&root).expect("only the rule is read");
+        assert_eq!(knowledge.rules.len(), 1);
+        assert!(knowledge.examples.is_empty());
+        assert_eq!(knowledge.bytes, RULE.len() as u64);
+
+        // A directory holding nothing but ignored files is still declared.
+        let root = tempdir("only_gitkeep");
+        write(&root, "knowledge/rules/.gitkeep", "");
+        assert!(load_knowledge(&root).expect("loads").is_declared());
+    }
+
+    #[test]
+    fn tags_are_bounded() {
+        let with_tags = |tags: &str| {
+            rule(&rule_with(
+                &format!("description: A rule.\nroles: [staff]\ntags: {tags}"),
+                "Body.",
+            ))
+        };
+        assert!(with_tags("[sales, last-week, Q4_2026]").is_ok());
+        assert!(with_tags(&format!("[{}]", "a".repeat(32))).is_ok());
+
+        let many: Vec<String> = (0..17).map(|n| format!("t{n}")).collect();
+        assert_eq!(
+            with_tags(&format!("[{}]", many.join(", "))).unwrap_err(),
+            "tags holds 17 tags; at most 16 are allowed"
+        );
+        for bad in ["\"\"", "\"two words\"", "\"a.b\"", &"a".repeat(33)] {
+            let error = with_tags(&format!("[{bad}]")).unwrap_err();
+            assert!(
+                error.ends_with("must be 1 to 32 letters, digits, `-` or `_`"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            with_tags("[\"two words\"]").unwrap_err(),
+            "tag `two words` must be 1 to 32 letters, digits, `-` or `_`"
+        );
+    }
+
+    #[test]
+    fn ceilings_are_enforced() {
+        let front = "description: A rule.\nroles: [staff]";
+        let long = |n: usize| "a".repeat(n);
+
+        // Exactly at a ceiling loads; one byte over names the field.
+        assert!(
+            rule(&rule_with(
+                &format!("description: {}\nroles: [staff]", long(256)),
+                "B."
+            ))
+            .is_ok()
+        );
+        assert_eq!(
+            rule(&rule_with(
+                &format!("description: {}\nroles: [staff]", long(257)),
+                "B."
+            ))
+            .unwrap_err(),
+            "description is 257 bytes; at most 256 are allowed"
+        );
+        assert!(rule(&rule_with(front, &long(16_384))).is_ok());
+        assert_eq!(
+            rule(&rule_with(front, &long(16_385))).unwrap_err(),
+            "body is 16385 bytes; at most 16384 are allowed"
+        );
+
+        let example_with = |question: &str, extra: &str, body: &str| {
+            example(&format!(
+                "---\nquestion: {question}\ntool: t\n{extra}roles: [staff]\n---\n{body}\n"
+            ))
+        };
+        assert!(example_with(&long(512), "arguments: {}\n", "").is_ok());
+        assert_eq!(
+            example_with(&long(513), "arguments: {}\n", "").unwrap_err(),
+            "question is 513 bytes; at most 512 are allowed"
+        );
+        assert_eq!(
+            example_with(
+                "Q?",
+                &format!("arguments: {{}}\nsource: {}\n", long(129)),
+                ""
+            )
+            .unwrap_err(),
+            "source is 129 bytes; at most 128 are allowed"
+        );
+        assert!(example_with("Q?", "arguments: {}\n", &long(4_096)).is_ok());
+        assert_eq!(
+            example_with("Q?", "arguments: {}\n", &long(4_097)).unwrap_err(),
+            "body is 4097 bytes; at most 4096 are allowed"
+        );
+        // `{"q":"…"}` is eight bytes around the value.
+        assert!(example_with("Q?", &format!("arguments: {{ q: {} }}\n", long(4_088)), "").is_ok());
+        assert_eq!(
+            example_with("Q?", &format!("arguments: {{ q: {} }}\n", long(4_089)), "").unwrap_err(),
+            "arguments is 4097 bytes; at most 4096 are allowed"
+        );
+
+        // The directory-level ceilings name the directory.
+        let root = Path::new("metadata/knowledge");
+        assert!(check_totals(root, 1_000, 1_000, 4 * 1024 * 1024).is_ok());
+        assert_eq!(
+            check_totals(root, 1_001, 0, 0).unwrap_err().to_string(),
+            named(
+                &root.join("rules"),
+                "rules/ holds 1001 files; at most 1000 are allowed"
+            )
+        );
+        assert_eq!(
+            check_totals(root, 0, 1_001, 0).unwrap_err().to_string(),
+            named(
+                &root.join("examples"),
+                "examples/ holds 1001 files; at most 1000 are allowed"
+            )
+        );
+        assert_eq!(
+            check_totals(root, 1, 1, 4 * 1024 * 1024 + 1)
+                .unwrap_err()
+                .to_string(),
+            named(
+                root,
+                "knowledge/ is 4194305 bytes; at most 4194304 are allowed"
+            )
+        );
+
+        // And the loader applies them to what is on disk before it parses.
+        let dir = tempdir("too_big");
+        let megabyte = long(1024 * 1024);
+        for n in 0..5 {
+            write(&dir, &format!("knowledge/rules/big-{n}.md"), &megabyte);
+        }
+        assert_eq!(
+            load_knowledge(&dir).unwrap_err().to_string(),
+            named(
+                &dir.join("knowledge"),
+                "knowledge/ is 5242880 bytes; at most 4194304 are allowed"
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

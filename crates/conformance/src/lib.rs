@@ -908,6 +908,7 @@ fn default_metadata_with_configuration(
         tenancy: None,
         iam: None,
         quotas: None,
+        knowledge: Default::default(),
     }
 }
 

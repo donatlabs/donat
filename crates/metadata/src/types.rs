@@ -138,6 +138,15 @@ pub struct Metadata {
         skip_serializing_if = "crate::limits::LimitsMetadata::is_empty"
     )]
     pub limits: crate::limits::LimitsMetadata,
+
+    /// Business knowledge from the optional `knowledge/` directory: prose
+    /// rules and worked examples, each naming the roles that may read it.
+    ///
+    /// Not part of the serialized document. It is files beside the metadata,
+    /// read by the directory loader, and a deployment that declares it must
+    /// also declare `context:` in `mcp.yaml`, the section that serves it.
+    #[serde(skip)]
+    pub knowledge: crate::knowledge::Knowledge,
 }
 
 /// One named deployment instance of a connector module compiled into the
@@ -2068,6 +2077,25 @@ pub struct McpMetadata {
     pub table_tools: Vec<McpTableTool>,
     #[serde(default, skip_serializing_if = "McpResources::is_empty")]
     pub resources: McpResources,
+    /// Publishes the engine-owned context tools. Absent means none of them is
+    /// listed or callable, and a `knowledge/` directory is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<McpContext>,
+}
+
+/// The `context:` section of `mcp.yaml`: who is served what the deployment
+/// declared for its agents to know.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpContext {
+    /// The roles that get the context tools, with the semantics of
+    /// `permissions` on a published tool. One list for all of them.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// Appended to the engine's own text in the `initialize` result. That
+    /// result is answered before a session is resolved, so this is public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl McpMetadata {
@@ -2083,7 +2111,10 @@ impl McpMetadata {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty() && self.table_tools.is_empty() && self.resources.is_empty()
+        self.tools.is_empty()
+            && self.table_tools.is_empty()
+            && self.resources.is_empty()
+            && self.context.is_none()
     }
 }
 

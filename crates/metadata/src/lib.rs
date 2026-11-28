@@ -8,6 +8,7 @@ pub mod documents;
 pub mod iam;
 pub mod ingest;
 pub mod invoke;
+pub mod knowledge;
 pub mod limits;
 mod loader;
 pub mod local;
@@ -40,6 +41,7 @@ pub use invoke::{
     Bind, Foreach, InvokeSession, InvokeTarget, ThenCommand, Unnest, cron_target, event_target,
     validate_invoke_targets,
 };
+pub use knowledge::{Knowledge, KnowledgeAppliesTo, KnowledgeExample, KnowledgeRule};
 pub use limits::{Ceiling, LimitsMetadata};
 pub use loader::{LoadError, load_metadata_dir};
 pub use local::{

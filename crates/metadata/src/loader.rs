@@ -67,6 +67,8 @@ pub enum LoadError {
     Quotas { path: PathBuf, message: String },
     #[error("permission bounds ({path}): {message}")]
     PermissionBounds { path: PathBuf, message: String },
+    #[error("invalid knowledge file {path}: {message}")]
+    Knowledge { path: PathBuf, message: String },
 }
 
 /// Compose one metadata directory onto another.
@@ -209,6 +211,7 @@ fn load_one_metadata_dir(
     // (a mapping). Both are optional. This mirrors the donat-cli export.
     let (actions, custom_types) = load_actions(dir)?;
     let mcp = load_mcp(dir)?;
+    let knowledge = crate::knowledge::load_knowledge(dir)?;
 
     // Optional top-level sections, in the Donat v3 export layout. Each file
     // is a list (with `!include` allowed); absent files mean "none". This is
@@ -240,6 +243,7 @@ fn load_one_metadata_dir(
         tenancy: load_section(dir, "tenancy.yaml")?,
         iam: load_section(dir, "iam.yaml")?,
         quotas: load_section(dir, "quotas.yaml")?,
+        knowledge,
     };
     // A pin is derived, so a declared one is refused here rather than
     // overwritten by the stamp below — before anything else reads the process.
@@ -329,6 +333,9 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
         path: dir.join("mcp.yaml"),
         message,
     })?;
+    // Knowledge is served by `mcp.yaml`'s `context:` and either may come from
+    // a base, so the pair is judged here and not while a directory is read.
+    crate::knowledge::validate_knowledge(metadata)?;
     validate_storage(metadata).map_err(|message| LoadError::Storage {
         path: dir.join("storage.yaml"),
         message,
@@ -644,6 +651,9 @@ fn load_mcp(dir: &Path) -> Result<crate::types::McpMetadata, LoadError> {
 fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
     if mcp.resources.schema.enabled {
         return Err("MCP schema resources are not supported".to_string());
+    }
+    if let Some(context) = &mcp.context {
+        crate::knowledge::validate_context(context)?;
     }
     let mut names = HashSet::new();
     for tool in &mcp.tools {
@@ -1303,6 +1313,7 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
         tenancy,
         iam,
         quotas,
+        knowledge,
     } = base;
 
     let mut merged = overlay;
@@ -1457,6 +1468,7 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
         (None, base_tenancy) => merged.tenancy = base_tenancy,
         (Some(_), None) => {}
     }
+    merged.knowledge.merge_base(knowledge);
 
     Ok(merged)
 }
@@ -1531,4 +1543,263 @@ fn merge_single<T>(
         return Err(format!("both directories declare {what}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::knowledge::tests::{EXAMPLE, RULE, tempdir, write};
+
+    /// The smallest metadata directory that loads, plus `extra` files.
+    fn metadata_dir(root: &Path, extra: &[(&str, &str)]) {
+        write(root, "version.yaml", "version: 3\n");
+        write(root, "databases/databases.yaml", "[]\n");
+        for (rel, content) in extra {
+            write(root, rel, content);
+        }
+    }
+
+    const CONTEXT: &str = "context:\n  permissions: [customer, staff]\n";
+
+    #[test]
+    fn knowledge_with_context_loads() {
+        let root = tempdir("with_context");
+        metadata_dir(
+            &root,
+            &[
+                (
+                    "mcp.yaml",
+                    "context:\n  permissions: [customer, staff]\n  instructions: >-\n    Pet shop. Prices are US dollars\n    with two decimals.\n",
+                ),
+                ("knowledge/rules/buyable-pets.md", RULE),
+                ("knowledge/examples/for-sale.md", EXAMPLE),
+                ("knowledge/knowledge_test.yaml", "[]\n"),
+            ],
+        );
+
+        let metadata = load_metadata_dir(&root).expect("the directory loads");
+
+        let context = metadata.mcp.context.as_ref().expect("context is declared");
+        assert_eq!(context.permissions, ["customer", "staff"]);
+        assert_eq!(
+            context.instructions.as_deref(),
+            Some("Pet shop. Prices are US dollars with two decimals.")
+        );
+        assert!(!metadata.mcp.is_empty());
+        assert_eq!(metadata.knowledge.rules.len(), 1);
+        assert_eq!(metadata.knowledge.rules[0].id, "rule:buyable-pets");
+        assert_eq!(metadata.knowledge.examples.len(), 1);
+        assert_eq!(metadata.knowledge.examples[0].id, "example:for-sale");
+    }
+
+    #[test]
+    fn knowledge_without_context_is_refused() {
+        let message = "knowledge/ is declared but mcp.yaml has no context section, so nothing would ever serve it";
+
+        // No mcp.yaml at all.
+        let root = tempdir("no_mcp");
+        metadata_dir(&root, &[("knowledge/rules/buyable-pets.md", RULE)]);
+        let error = load_metadata_dir(&root).expect_err("nothing would serve the rule");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid knowledge file {}: {message}",
+                root.join("knowledge").display()
+            )
+        );
+        assert!(matches!(error, LoadError::Knowledge { .. }));
+
+        // An mcp.yaml that publishes tools but has no `context:`.
+        let root = tempdir("no_context");
+        metadata_dir(
+            &root,
+            &[
+                ("mcp.yaml", "tools: []\n"),
+                ("knowledge/examples/for-sale.md", EXAMPLE),
+            ],
+        );
+        let error = load_metadata_dir(&root).expect_err("nothing would serve the example");
+        assert!(error.to_string().ends_with(message), "{error}");
+
+        // A directory that holds no file yet is still a declaration.
+        let root = tempdir("empty_knowledge");
+        metadata_dir(&root, &[("knowledge/rules/.gitkeep", "")]);
+        let error = load_metadata_dir(&root).expect_err("the directory is declared");
+        assert!(error.to_string().ends_with(message), "{error}");
+
+        // No knowledge and no context is the engine as it was.
+        let root = tempdir("neither");
+        metadata_dir(&root, &[("mcp.yaml", "tools: []\n")]);
+        let metadata = load_metadata_dir(&root).expect("loads");
+        assert!(!metadata.knowledge.is_declared());
+        assert!(metadata.mcp.context.is_none());
+    }
+
+    #[test]
+    fn a_malformed_knowledge_file_stops_the_load() {
+        let root = tempdir("malformed");
+        metadata_dir(
+            &root,
+            &[
+                ("mcp.yaml", CONTEXT),
+                (
+                    "knowledge/rules/nobody.md",
+                    "---\ndescription: A rule.\nroles: []\n---\nBody.\n",
+                ),
+            ],
+        );
+        let error = load_metadata_dir(&root).expect_err("the rule serves nobody");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid knowledge file {}: roles must name at least one role",
+                root.join("knowledge/rules/nobody.md").display()
+            )
+        );
+    }
+
+    #[test]
+    fn extends_unions_knowledge_and_refuses_duplicate_ids() {
+        // The base declares the context and one rule; the overlay adds a rule
+        // and an example and is served by the base's context.
+        let root = tempdir("extends");
+        let base = root.join("base");
+        let overlay = root.join("overlay");
+        metadata_dir(
+            &base,
+            &[
+                ("mcp.yaml", CONTEXT),
+                ("knowledge/rules/buyable-pets.md", RULE),
+            ],
+        );
+        metadata_dir(
+            &overlay,
+            &[
+                ("extends.yaml", "extends:\n  - path: ../base\n"),
+                ("knowledge/rules/a-first-rule.md", RULE),
+                ("knowledge/examples/for-sale.md", EXAMPLE),
+            ],
+        );
+
+        let metadata = load_metadata_dir(&overlay).expect("the composition loads");
+        let ids: Vec<&str> = metadata
+            .knowledge
+            .rules
+            .iter()
+            .map(|rule| rule.id.as_str())
+            .collect();
+        assert_eq!(ids, ["rule:a-first-rule", "rule:buyable-pets"]);
+        assert_eq!(metadata.knowledge.examples.len(), 1);
+        // A base is named the way the overlay reached it.
+        let base_knowledge = overlay.join("../base").join("knowledge");
+        assert_eq!(
+            metadata.knowledge.directories,
+            vec![base_knowledge.clone(), overlay.join("knowledge")]
+        );
+        assert_eq!(
+            metadata.knowledge.bytes,
+            (RULE.len() * 2 + EXAMPLE.len()) as u64
+        );
+
+        // An overlay adds; it never replaces a base file.
+        write(&overlay, "knowledge/rules/buyable-pets.md", RULE);
+        let error = load_metadata_dir(&overlay).expect_err("the id is declared twice");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid knowledge file {overlay_file}: id `rule:buyable-pets` is declared twice: {base_file} and {overlay_file}",
+                base_file = base_knowledge.join("rules/buyable-pets.md").display(),
+                overlay_file = overlay.join("knowledge/rules/buyable-pets.md").display(),
+            )
+        );
+
+        // The same stem in the two kinds is two ids, not one.
+        std::fs::remove_file(overlay.join("knowledge/rules/buyable-pets.md")).unwrap();
+        write(&overlay, "knowledge/examples/buyable-pets.md", EXAMPLE);
+        assert!(load_metadata_dir(&overlay).is_ok());
+
+        // Knowledge only in the overlay and context only in the base is one
+        // deployment, and it is the composition that is checked.
+        let root = tempdir("extends_context_in_base");
+        let base = root.join("base");
+        let overlay = root.join("overlay");
+        metadata_dir(&base, &[("mcp.yaml", CONTEXT)]);
+        metadata_dir(
+            &overlay,
+            &[
+                ("extends.yaml", "extends:\n  - path: ../base\n"),
+                ("knowledge/rules/buyable-pets.md", RULE),
+            ],
+        );
+        assert!(load_metadata_dir(&overlay).is_ok());
+    }
+
+    #[test]
+    fn context_without_roles_is_refused() {
+        for mcp in ["context:\n  permissions: []\n", "context: {}\n"] {
+            let root = tempdir("context_roles");
+            metadata_dir(&root, &[("mcp.yaml", mcp)]);
+            let error = load_metadata_dir(&root).expect_err("context serves nobody");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid MCP metadata in {}: context must declare at least one role",
+                    root.join("mcp.yaml").display()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn context_refuses_unknown_keys() {
+        let root = tempdir("context_keys");
+        metadata_dir(
+            &root,
+            &[(
+                "mcp.yaml",
+                "context:\n  permissions: [staff]\n  instruction: Typo.\n",
+            )],
+        );
+        let error = load_metadata_dir(&root).expect_err("the key is unknown");
+        assert!(
+            error.to_string().contains("unknown field `instruction`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn context_instructions_are_bounded() {
+        let load = |instructions: &str| {
+            let root = tempdir("context_instructions");
+            metadata_dir(
+                &root,
+                &[(
+                    "mcp.yaml",
+                    &format!("context:\n  permissions: [staff]\n  instructions: {instructions}\n"),
+                )],
+            );
+            load_metadata_dir(&root).map_err(|error| match error {
+                LoadError::Mcp { message, .. } => message,
+                other => panic!("unexpected error: {other}"),
+            })
+        };
+
+        assert!(load(&"a".repeat(1_500)).is_ok());
+        assert_eq!(
+            load(&"a".repeat(1_501)).unwrap_err(),
+            "context.instructions is 1501 bytes; at most 1500 are allowed"
+        );
+        // Several lines are fine; a tab, another control character or a
+        // direction override is not.
+        assert!(load("\"Pet shop.\\nPrices are US dollars.\"").is_ok());
+        for hidden in ["\"a\\tb\"", "\"a\\u0007b\"", "\"a\\u202Eb\""] {
+            assert_eq!(
+                load(hidden).unwrap_err(),
+                "context.instructions contains a control or bidirectional formatting character",
+                "{hidden}"
+            );
+        }
+    }
 }
