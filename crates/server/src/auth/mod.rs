@@ -20,8 +20,10 @@
 
 pub mod claims;
 pub mod cli;
+pub mod clients;
 pub mod config;
 pub mod flow;
+pub mod oauth;
 pub mod password;
 pub mod session;
 pub mod sso;
@@ -79,6 +81,11 @@ pub struct OwnSession {
     pub role: String,
     pub vars: std::collections::HashMap<String, String>,
     pub user_id: String,
+    /// When the session was issued, in Unix seconds.
+    pub issued_at: i64,
+    /// The application the session was handed to, or `None` for one a person
+    /// signed in for themselves.
+    pub client: Option<String>,
 }
 
 /// The token a request presents: a bearer when there is one, else the session
@@ -101,15 +108,19 @@ fn presented_token(headers: &HeaderMap, cookie: &str) -> Option<String> {
 /// it writes the client's address to a header — then the last address in
 /// that header, the one the nearest proxy appended. Without that setting,
 /// behind a proxy, every client is one address and shares one count.
-fn client_address(config: &AuthConfig, headers: &HeaderMap, peer: SocketAddr) -> String {
+pub(crate) fn client_address(config: &AuthConfig, headers: &HeaderMap, peer: SocketAddr) -> String {
     config
         .client_ip_header
         .as_deref()
-        .and_then(|name| headers.get(name))
+        // The last line of the header, and the last address on it: a proxy
+        // may extend the header it received or add a line of its own, and
+        // either way what it wrote comes last. An earlier line, or an earlier
+        // address, is whatever the client chose to send.
+        .and_then(|name| headers.get_all(name).iter().next_back())
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.rsplit(',').next())
         .map(str::trim)
-        .filter(|address| !address.is_empty())
+        .filter(|address| !address.is_empty() && address.len() <= 64)
         .map(str::to_string)
         .unwrap_or_else(|| peer.ip().to_string())
 }
@@ -195,7 +206,42 @@ pub async fn resolve(
         role: verified.role,
         vars: verified.vars,
         user_id: issued.user_id,
+        issued_at: issued.issued_at,
+        client: issued.client,
     }))
+}
+
+/// The session of a person at their own browser, on a page of this
+/// deployment — or `None`.
+///
+/// For the few things only the person may do: allowing an application to act
+/// as them, and ending every session of their account. Three things are
+/// asked, and each closes a different way round:
+///
+/// - **no `Authorization` header** — a bearer is what an application holds;
+/// - **a session the person signed in for**, not one an application was
+///   handed: the same token sent as a cookie instead is still the
+///   application's, and says so in a claim the engine signed;
+/// - **from this origin**, as far as the browser says — a page somewhere
+///   else, even on a sibling host the cookie reaches, is not this
+///   deployment's screen.
+///
+/// Without the second, an approved application could allow the next one with
+/// no person involved, and turn one day's session into a chain of them.
+pub(crate) async fn person(
+    state: &crate::state::AppState,
+    auth: &Auth,
+    headers: &HeaderMap,
+) -> Option<OwnSession> {
+    if headers.contains_key(header::AUTHORIZATION)
+        || !oauth::same_origin(&auth.config.public_url, headers)
+    {
+        return None;
+    }
+    match resolve(state, headers, None, false).await {
+        Some(Ok(own)) if own.client.is_none() => Some(own),
+        _ => None,
+    }
 }
 
 /// Whether these headers present a session of this deployment's that is no
@@ -247,7 +293,7 @@ fn unavailable() -> Response {
     )
 }
 
-async fn database(state: &SharedState) -> Option<deadpool_postgres::Client> {
+pub(crate) async fn database(state: &SharedState) -> Option<deadpool_postgres::Client> {
     let Some(pool) = state.default_pool().await else {
         tracing::error!(target: LOG, "the login needs a Postgres default source to keep users in");
         return None;
@@ -289,13 +335,15 @@ pub(crate) fn issue_time(user: &User) -> u64 {
     now_seconds().max(u64::try_from(user.sessions_valid_from).unwrap_or(0))
 }
 
-/// Mint a session for `user` under `role` and build its `Set-Cookie`.
-pub(crate) async fn session_cookie(
+/// Mint a session for `user` under `role`: the token itself. `client` names
+/// the application it is handed to, when it is handed to one.
+pub(crate) async fn session_token(
     state: &SharedState,
     auth: &Auth,
     user: &User,
     role: &str,
     issued_at: u64,
+    client: Option<&str>,
 ) -> String {
     let tenancy_variable = state
         .engine_snapshot()
@@ -304,13 +352,25 @@ pub(crate) async fn session_cookie(
         .tenancy
         .as_ref()
         .map(|tenancy| tenancy.variable_key());
-    let token = session::mint(
+    session::mint_for(
         &auth.config,
         user,
         role,
         tenancy_variable.as_deref(),
         issued_at,
-    );
+        client,
+    )
+}
+
+/// Mint a session for `user` under `role` and build its `Set-Cookie`.
+pub(crate) async fn session_cookie(
+    state: &SharedState,
+    auth: &Auth,
+    user: &User,
+    role: &str,
+    issued_at: u64,
+) -> String {
+    let token = session_token(state, auth, user, role, issued_at, None).await;
     flow::session_cookie(
         &auth.config.cookie,
         &token,
@@ -352,23 +412,6 @@ fn signed_in(cookie: String, user: &User, role: &str) -> Response {
         .into_response()
 }
 
-/// Lower-case and trim an address, and check it is shaped like one.
-///
-/// Not a validation of deliverability — only enough that what is stored and
-/// compared is one address and not a sentence.
-fn normalized_email(raw: &str) -> Option<String> {
-    let email = raw.trim().to_lowercase();
-    let (local, domain) = email.split_once('@')?;
-    let well_formed = !local.is_empty()
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !domain.contains('@')
-        && email.len() <= 254
-        && !email.chars().any(|c| c.is_whitespace() || c.is_control());
-    well_formed.then_some(email)
-}
-
 fn trimmed_name(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|name| !name.is_empty())
@@ -398,6 +441,7 @@ pub async fn providers(State(state): State<SharedState>) -> Response {
         axum::Json(json!({
             "password": auth.config.password.is_some(),
             "signup": auth.config.signup_role.is_some(),
+            "recovery": auth.config.recovery,
             "password_min_length": auth.config.password.as_ref().map(|policy| policy.min_length),
             "sso": sso,
         })),
@@ -445,6 +489,11 @@ pub async fn login(
     // spaces a form leaves around it. Counting what was typed would give one
     // account as many counters as it has spellings.
     let email = credentials.email.trim().to_lowercase();
+    // Nothing longer than an address can be one — and the address is about
+    // to be remembered as a key, which a megabyte of text must not be.
+    if email.len() > 254 {
+        return wrong();
+    }
     let client = client_address(&auth.config, &headers, peer);
     let pair_key = format!("login:{email}|{client}");
     let address_key = format!("login-address:{email}");
@@ -503,6 +552,9 @@ pub async fn login(
     // Said only to somebody who proved the password: by then it tells them
     // nothing they could not see by trying to use the account.
     if user.blocked {
+        // The row was just read as blocked: whatever this replica remembered
+        // about it is out of date, and the sessions it holds stop now.
+        auth.standings.forget(&user.user_id);
         return refusal(
             StatusCode::FORBIDDEN,
             "blocked",
@@ -564,7 +616,7 @@ pub async fn signup(
             "this deployment does not let people register themselves",
         );
     };
-    let Some(email) = normalized_email(&signup.email) else {
+    let Some(email) = claims::email_address(&signup.email) else {
         return refusal(
             StatusCode::BAD_REQUEST,
             "invalid_email",
@@ -605,6 +657,83 @@ pub async fn signup(
     }
 }
 
+#[derive(Deserialize)]
+pub struct Recovery {
+    email: String,
+}
+
+/// `POST /auth/recovery` — ask for a link to choose a new password.
+///
+/// Says the same thing whatever the address is — an account, no account, an
+/// account with no password — because which it was is not the caller's to
+/// learn. Where there is an account that signs in with a password, a link is
+/// recorded for it: an invitation with `purpose = 'recovery'`, good for an
+/// hour, accepted at the same `/auth/invitation/{id}` every invitation is.
+///
+/// The engine does not send it. The row is the event, and a deployment that
+/// turns this on (`DONAT_AUTH_RECOVERY`) is one that declared an event
+/// trigger on `donat.auth_invitation` to carry the link to the person.
+pub async fn recovery(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(recovery): axum::Json<Recovery>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    if !auth.config.recovery {
+        return refusal(
+            StatusCode::NOT_FOUND,
+            "recovery_disabled",
+            "this deployment does not send password recovery links",
+        );
+    }
+    let accepted = || {
+        (
+            StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response()
+    };
+    let email = recovery.email.trim().to_lowercase();
+    if email.len() > 254 {
+        return accepted();
+    }
+    // Counted per address, whoever asks: each one admitted is a message in
+    // that person's mailbox. And per client, so one client does not get to
+    // ask about every address there is.
+    let address_key = format!("recovery-address:{email}");
+    let client_key = format!(
+        "recovery-client:{}",
+        client_address(&auth.config, &headers, peer)
+    );
+    if let Err(retry_after) = auth.throttle.attempt(
+        &[
+            (&address_key, throttle::RECOVERY_LIMIT),
+            (&client_key, throttle::CLIENT_LIMIT),
+        ],
+        now_seconds(),
+    ) {
+        return too_many(retry_after, "too many recovery requests; try again later");
+    }
+    // Answered before anything is looked up, and recorded afterwards: an
+    // answer that waited for the write would take longer for an account than
+    // for nobody, and would fail only where there was something to write.
+    // Whatever goes wrong from here is the deployment's to read in the log.
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Some(mut client) = database(&state).await else {
+            tracing::error!(target: LOG, "a recovery link could not be recorded: no database");
+            return;
+        };
+        if let Err(error) = users::start_recovery(&mut client, &email).await {
+            tracing::error!(target: LOG, "a recovery link could not be recorded: {error}");
+        }
+    });
+    accepted()
+}
+
 fn no_such_invitation() -> Response {
     refusal(
         StatusCode::NOT_FOUND,
@@ -634,6 +763,7 @@ pub async fn invitation(State(state): State<SharedState>, Path(id): Path<String>
             axum::Json(json!({
                 "email": invitation.user.user_email,
                 "name": invitation.user.user_alias,
+                "purpose": invitation.purpose,
                 "password_min_length": auth.config.password.as_ref().map(|policy| policy.min_length),
             })),
         )
@@ -962,6 +1092,51 @@ pub async fn logout(State(state): State<SharedState>) -> Response {
         .into_response()
 }
 
+/// `POST /auth/logout/everywhere` — end every session of the caller's account.
+///
+/// Signing out forgets a cookie in one browser. This ends the account's
+/// sessions wherever they are — other browsers, a token copied out as a
+/// bearer, every application the person connected — by moving forward the
+/// moment the row's sessions are valid from. It is what somebody with no
+/// password to change has instead, and it acts on the caller and nobody
+/// else: the row is the one the session names.
+///
+/// The person at their own browser only ([`person`]): not a bearer, not a
+/// session an application was handed, not a page somewhere else. An
+/// application does not get to sign its person out of everything, and
+/// neither does a form on a neighbouring site.
+pub async fn logout_everywhere(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let Some(own) = person(&state, auth, &headers).await else {
+        return refusal(
+            StatusCode::UNAUTHORIZED,
+            "not_signed_in",
+            "sign in to sign out everywhere",
+        );
+    };
+    let Some(client) = database(&state).await else {
+        return unavailable();
+    };
+    if let Err(error) = users::end_sessions(&client, &own.user_id).await {
+        tracing::error!(target: LOG, "sessions could not be ended: {error}");
+        return unavailable();
+    }
+    auth.standings.forget(&own.user_id);
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (
+                header::SET_COOKIE,
+                flow::clearing_cookie(&auth.config.cookie, auth.config.cookie_secure),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+    )
+        .into_response()
+}
+
 /// `POST /auth/logout` — the same, for a page that asks rather than navigates.
 pub async fn logout_post(State(state): State<SharedState>) -> Response {
     let Some(auth) = &state.auth else {
@@ -1047,30 +1222,13 @@ mod tests {
             client_address(&proxied, &HeaderMap::new(), peer),
             "10.0.0.7"
         );
-    }
 
-    #[test]
-    fn an_address_is_normalised_or_refused() {
-        assert_eq!(
-            normalized_email("  Ada@Example.Test "),
-            Some("ada@example.test".to_string())
-        );
-        for not_an_address in [
-            "",
-            "ada",
-            "@example.test",
-            "ada@",
-            "ada@localhost",
-            "ada@.test",
-            "ada@example.",
-            "ada@@example.test",
-            "ada lovelace@example.test",
-            "ada@exa\nmple.test",
-        ] {
-            assert_eq!(normalized_email(not_an_address), None, "{not_an_address:?}");
-        }
-        let long = format!("{}@example.test", "a".repeat(250));
-        assert_eq!(normalized_email(&long), None);
+        // A proxy that adds a line of its own rather than extending the one
+        // it received: the line the client sent is not the one believed.
+        let mut two_lines = HeaderMap::new();
+        two_lines.append("x-forwarded-for", "6.6.6.6".parse().expect("a value"));
+        two_lines.append("x-forwarded-for", "198.51.100.4".parse().expect("a value"));
+        assert_eq!(client_address(&proxied, &two_lines, peer), "198.51.100.4");
     }
 
     #[test]

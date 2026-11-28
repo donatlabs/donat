@@ -54,6 +54,10 @@ separate branches and merge independently).
   like any other token and ends with its row; why the provider-token login
   and everything built around it were removed; and which parts of the
   reference behaviour were deliberately not reproduced
+- [[decisions/016-an-mcp-client-is-handed-a-session-a-person-approved]] — why
+  the engine is the OAuth 2.1 authorization server for its own `/mcp`, why the
+  token is the person's ordinary session with no scopes, and why a code is
+  issued only from a consent screen
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 

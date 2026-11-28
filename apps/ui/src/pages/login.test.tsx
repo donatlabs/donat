@@ -90,6 +90,20 @@ describe('what the sign-in screen offers', () => {
     expect(screen.getByTestId('login-signup').getAttribute('href')).toBe('/signup');
   });
 
+  it('offers a way back in for a forgotten password only where the deployment sends one', async () => {
+    show({ 'GET /auth/providers': offers({ recovery: true }) });
+
+    await waitFor(() => expect(screen.getByTestId('login-recover')).toBeTruthy());
+    expect(screen.getByTestId('login-recover').getAttribute('href')).toBe('/recover');
+  });
+
+  it('does not offer one where the deployment sends none', async () => {
+    show({ 'GET /auth/providers': offers() });
+
+    await waitFor(() => expect(screen.getByTestId('login-submit')).toBeTruthy());
+    expect(screen.queryByTestId('login-recover')).toBeNull();
+  });
+
   /**
    * Registering sets a password, so an engine that takes none has no route for
    * it — whatever it says about a role for new accounts.

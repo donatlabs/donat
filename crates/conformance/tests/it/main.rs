@@ -46,6 +46,7 @@ mod invoke_triggers;
 mod jwk;
 mod jwt;
 mod jwt_claims_map;
+mod mcp_oauth;
 mod mcp_tools;
 mod migrate;
 mod pethub;

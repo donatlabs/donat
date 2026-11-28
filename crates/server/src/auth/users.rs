@@ -495,7 +495,7 @@ pub async fn set_password(
     let row = client
         .query_opt(
             "update donat.auth_user set \
-               password_hash = $2, sessions_valid_after = now(), updated_at = now() \
+               password_hash = $2, sessions_valid_after = clock_timestamp(), updated_at = now() \
              where user_id = $1 \
              returning floor(extract(epoch from sessions_valid_after))::bigint + 1",
             &[&user_id, &password_hash],
@@ -504,15 +504,34 @@ pub async fn set_password(
     Ok(row.map(|row| row.get(0)))
 }
 
+/// End every session the row holds, wherever it is held.
+pub async fn end_sessions(client: &deadpool_postgres::Client, user_id: &str) -> Result<(), Error> {
+    client
+        .execute(
+            "update donat.auth_user set sessions_valid_after = clock_timestamp(), updated_at = now() \
+             where user_id = $1",
+            &[&user_id],
+        )
+        .await?;
+    Ok(())
+}
+
 // --------------------------------------------------------------- invitations
 
 /// An invitation that can still be accepted, and whose row it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invitation {
     pub user: User,
+    /// `invitation`, or `recovery` for a link the person asked for.
+    pub purpose: String,
 }
 
 /// The open invitation with this id, if there is one.
+///
+/// Open also means the row's address is still the one the link was made for:
+/// a link reaches whoever reads that mailbox, and a row whose address has
+/// been changed since is not theirs to set a password on — or to be called
+/// verified by.
 pub async fn invitation(
     client: &deadpool_postgres::Client,
     id: &uuid::Uuid,
@@ -520,17 +539,88 @@ pub async fn invitation(
     let row = client
         .query_opt(
             &format!(
-                "select {COLUMNS} from donat.auth_invitation i \
+                "select {COLUMNS}, i.purpose from donat.auth_invitation i \
                  join donat.auth_user u using (user_id) \
                  where i.id = $1::text::uuid and i.accepted_at is null \
-                   and i.expires_at > now() and not u.blocked"
+                   and i.expires_at > now() and not u.blocked \
+                   and lower(u.user_email) is not distinct from lower(i.email)"
             ),
             &[&id.to_string()],
         )
         .await?;
     Ok(row.map(|row| Invitation {
         user: User::from_row(&row),
+        purpose: row.get("purpose"),
     }))
+}
+
+/// Minutes between two recovery links for one account. Asking again sooner
+/// records nothing: the link already sent is the answer.
+const RECOVERY_SPACING_MINUTES: i32 = 5;
+/// Recovery links one account is recorded in a day, whoever asks and whichever
+/// replica they ask. Counted from the table, so it holds across all of them.
+const RECOVERY_LINKS_A_DAY: i64 = 5;
+
+/// Record a recovery link for whoever signs in with a password at `email`.
+///
+/// A recovery link is an invitation the person asked for themselves: the
+/// same right — choose the password of one row, once — for an hour rather
+/// than a week. It is recorded only for a row that already signs in with a
+/// password and is not blocked; somebody who only ever signed in through a
+/// provider is not handed a second way in by whoever can read their mail.
+///
+/// Anybody can ask about anybody's address, so what a stranger can do with
+/// that is bounded here, in the table, where every replica agrees: nothing
+/// within [`RECOVERY_SPACING_MINUTES`] of the last link, and no more than
+/// [`RECOVERY_LINKS_A_DAY`] in a day. A link already sent is never withdrawn
+/// by a later request — the stranger does not get to cancel the one the
+/// person is about to use. Using any of them withdraws the rest.
+///
+/// Answers nothing about whether a row was found: the caller says the same
+/// thing either way. The engine sends no mail — the row is the event, and a
+/// deployment's own event trigger on `donat.auth_invitation` delivers it.
+pub async fn start_recovery(
+    client: &mut deadpool_postgres::Client,
+    email: &str,
+) -> Result<(), Error> {
+    let transaction = client.transaction().await?;
+    // The row is locked first, so two requests for one account take turns
+    // and the second sees what the first recorded.
+    let Some(target) = transaction
+        .query_opt(
+            "select user_id from donat.auth_user \
+             where lower(user_email) = $1 and password_hash is not null and not blocked \
+             for update",
+            &[&email],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let user_id: String = target.get(0);
+    transaction
+        .execute(
+            "delete from donat.auth_invitation \
+             where user_id = $1 and purpose = 'recovery' \
+               and created_at <= now() - interval '1 day'",
+            &[&user_id],
+        )
+        .await?;
+    transaction
+        .execute(
+            "insert into donat.auth_invitation (user_id, purpose, expires_at) \
+             select $1::text, 'recovery', now() + interval '1 hour' \
+             where not exists ( \
+                     select 1 from donat.auth_invitation \
+                     where user_id = $1 and purpose = 'recovery' \
+                       and created_at > now() - make_interval(mins => $2)) \
+               and (select count(*) from donat.auth_invitation \
+                    where user_id = $1 and purpose = 'recovery') < $3",
+            &[&user_id, &RECOVERY_SPACING_MINUTES, &RECOVERY_LINKS_A_DAY],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 /// What accepting an invitation came to.
@@ -565,6 +655,7 @@ pub async fn accept_invitation(
              from donat.auth_user u \
              where u.user_id = i.user_id and i.id = $1::text::uuid and i.accepted_at is null \
                and i.expires_at > now() and not u.blocked \
+               and lower(u.user_email) is not distinct from lower(i.email) \
              returning i.user_id",
             &[&id.to_string()],
         )
@@ -588,7 +679,7 @@ pub async fn accept_invitation(
                    password_hash = $2, \
                    email_verified = true, \
                    user_alias = coalesce(nullif(user_alias, ''), $3), \
-                   sessions_valid_after = now(), \
+                   sessions_valid_after = clock_timestamp(), \
                    updated_at = now() \
                  where user_id = $1 \
                  returning {COLUMNS}"

@@ -42,6 +42,7 @@ const VARIABLES: &[&str] = &[
     "DONAT_AUTH_PASSWORD",
     "DONAT_AUTH_PASSWORD_MIN_LENGTH",
     "DONAT_AUTH_SIGNUP_ROLE",
+    "DONAT_AUTH_RECOVERY",
     "DONAT_AUTH_CLIENT_IP_HEADER",
     "DONAT_SSO_ALLOWED_EMAIL_DOMAINS",
     "DONAT_SSO_DEFAULT_ROLE",
@@ -94,6 +95,9 @@ pub struct AuthConfig {
     pub password: Option<PasswordPolicy>,
     /// The role somebody who registers themselves gets. Absent, nobody can.
     pub signup_role: Option<String>,
+    /// Whether somebody who forgot their password may ask for a link to
+    /// choose a new one. Off unless a deployment says it delivers them.
+    pub recovery: bool,
     /// The request header a trusted proxy in front of this engine writes the
     /// client's address to, lower-cased. Absent, the address is the peer's.
     pub client_ip_header: Option<String>,
@@ -363,6 +367,25 @@ impl AuthConfig {
         if !password_on && get("DONAT_AUTH_PASSWORD_MIN_LENGTH").is_some() {
             return refuse("DONAT_AUTH_PASSWORD_MIN_LENGTH is set and DONAT_AUTH_PASSWORD is off");
         }
+        let recovery = match get("DONAT_AUTH_RECOVERY").as_deref() {
+            // Off unless said: the engine records a recovery link and sends
+            // nothing, so only a deployment that declared how the link
+            // reaches the person may promise them one.
+            None => false,
+            Some(value) if value.eq_ignore_ascii_case("true") => true,
+            Some(value) if value.eq_ignore_ascii_case("false") => false,
+            Some(other) => {
+                return refuse(format!(
+                    "DONAT_AUTH_RECOVERY must be \"true\" or \"false\", not {other:?}"
+                ));
+            }
+        };
+        if recovery && !password_on {
+            return refuse(
+                "DONAT_AUTH_RECOVERY lets somebody choose a new password, and \
+                 DONAT_AUTH_PASSWORD is off",
+            );
+        }
 
         let client_ip_header = match get("DONAT_AUTH_CLIENT_IP_HEADER") {
             Some(name) => match axum::http::HeaderName::try_from(name.as_str()) {
@@ -390,6 +413,7 @@ impl AuthConfig {
             session_seconds,
             password: password_on.then_some(PasswordPolicy { min_length }),
             signup_role,
+            recovery,
             client_ip_header,
             sso,
         }))
@@ -887,6 +911,7 @@ mod tests {
         assert_eq!(config.session_seconds, 24 * 60 * 60);
         assert_eq!(config.password, Some(PasswordPolicy { min_length: 8 }));
         assert_eq!(config.signup_role, None);
+        assert!(!config.recovery);
         assert_eq!(config.client_ip_header, None);
         assert!(config.sso.is_none());
     }
@@ -1215,6 +1240,21 @@ mod tests {
         let mut sso_only = with_generic();
         sso_only.insert("DONAT_AUTH_SIGNUP_ROLE", "customer".to_string());
         assert!(error(&sso_only).contains("DONAT_AUTH_SIGNUP_ROLE"));
+    }
+
+    #[test]
+    fn recovery_is_off_until_said_and_needs_a_password_to_recover() {
+        let mut env = minimal();
+        env.insert("DONAT_AUTH_RECOVERY", "true".to_string());
+        assert!(on(&env).recovery);
+        env.insert("DONAT_AUTH_RECOVERY", "false".to_string());
+        assert!(!on(&env).recovery);
+        env.insert("DONAT_AUTH_RECOVERY", "yes".to_string());
+        assert!(error(&env).contains("DONAT_AUTH_RECOVERY"));
+
+        let mut sso_only = with_generic();
+        sso_only.insert("DONAT_AUTH_RECOVERY", "true".to_string());
+        assert!(error(&sso_only).contains("DONAT_AUTH_RECOVERY"));
     }
 
     #[test]

@@ -985,6 +985,7 @@ fn several_providers_are_offered_and_one_is_chosen() {
         json!({
             "password": false,
             "signup": false,
+            "recovery": false,
             "password_min_length": null,
             "sso": [
                 { "id": "google", "name": "Google" },

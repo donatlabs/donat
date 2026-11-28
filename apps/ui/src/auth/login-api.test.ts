@@ -7,6 +7,7 @@ import {
   loadInvitation,
   loadLoginOptions,
   passwordLogin,
+  MAX_RETURN_PATH,
   safeRedirect,
   ssoLoginUrl,
 } from './login-api';
@@ -41,6 +42,17 @@ describe('where a browser may be sent once it is signed in', () => {
     ]) {
       expect(safeRedirect(elsewhere), String(elsewhere)).toBe('/');
     }
+  });
+
+  it('draws the line on length where the engine draws it', () => {
+    // The engine carries the return path through single sign-on in a cookie
+    // and gives up past this; a password sign-in must not land somewhere a
+    // provider sign-in would not.
+    const longest = `/${'a'.repeat(MAX_RETURN_PATH - 1)}`;
+    expect(safeRedirect(longest)).toBe(longest);
+    expect(safeRedirect(`${longest}a`)).toBe('/');
+    // Counted in bytes, as the engine counts.
+    expect(safeRedirect(`/${'é'.repeat(MAX_RETURN_PATH / 2)}`)).toBe('/');
   });
 
   it('refuses a path a browser would read as another site once it drops the control characters', () => {
@@ -83,6 +95,8 @@ describe('what the engine says its login offers', () => {
     expect(await loadLoginOptions()).toEqual({
       password: true,
       signup: true,
+      // Not said, so not offered: an engine that predates recovery sends none.
+      recovery: false,
       passwordMinLength: 12,
       sso: [
         { id: 'google', name: 'Google' },

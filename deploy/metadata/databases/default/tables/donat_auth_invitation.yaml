@@ -8,6 +8,10 @@
 # what an operator does — and to nobody a deployment would not trust with all
 # of its users.
 #
+# Reading alone is enough where a deployment turns recovery on
+# (`DONAT_AUTH_RECOVERY`): then anybody can cause a link to be made for an
+# account that has a password, and whoever can read this table can use it.
+#
 # What keeps that from being quiet: accepting an invitation ends every session
 # the account held and withdraws its other open invitations, so the person
 # whose password was chosen for them is signed out and finds out.
@@ -24,6 +28,7 @@ select_permissions:
       columns:
         - id
         - user_id
+        - purpose
         - expires_at
         - accepted_at
         - created_at

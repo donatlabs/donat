@@ -92,6 +92,27 @@ describe('an invitation that is still open', () => {
     });
   });
 
+  it('reads as choosing a new password when the person asked for the link themselves', async () => {
+    const { calls } = show({
+      [`GET ${ROUTE}`]: open({ name: 'Grace Hopper', purpose: 'recovery' }),
+      [`POST ${ROUTE}`]: signedInAs('grace@example.test'),
+    });
+
+    await waitFor(() => expect(screen.getByText('Choose a new password')).toBeTruthy());
+    // What setting it will do to whoever is signed in under the old one.
+    expect(screen.getByText(/signs this account out everywhere else/i)).toBeTruthy();
+    expect(screen.getByTestId('invitation-email').textContent).toBe('grace@example.test');
+    // They have a name here already; a forgotten password is not a reason to
+    // ask for it again, or to send one.
+    expect(screen.queryByTestId('invitation-name')).toBeNull();
+    await accept('a long enough passphrase');
+
+    await waitFor(() => expect(navigation.assign).toHaveBeenCalledWith('/'));
+    expect(calls.find((call) => call.method === 'POST')?.body).toEqual({
+      password: 'a long enough passphrase',
+    });
+  });
+
   it('keeps the form for a password that is too short, and says the minimum', async () => {
     show({
       [`GET ${ROUTE}`]: open(),

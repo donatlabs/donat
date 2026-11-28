@@ -60,7 +60,7 @@ test('a person can be made, opened and removed again', async ({ page }) => {
     // Creating lands on the record, which is read by `user_id` — the table
     // has no `id`. A regression there shows up here as "Failed to load
     // record" rather than as a wrong link somewhere.
-    await page.waitForURL(/\/users\/[^/]+$/, { timeout: 30_000 });
+    await page.waitForURL(/\/users\/(?!create$)[^/]+$/, { timeout: 30_000 });
     await expect(page.getByText(/failed to load/i)).toHaveCount(0);
     await expect(page.getByText(email).first()).toBeVisible({ timeout: 30_000 });
 

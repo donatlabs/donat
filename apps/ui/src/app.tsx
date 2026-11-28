@@ -5,8 +5,10 @@ import { generateRouteDescriptors, useApp, type RouteDescriptor } from '@refines
 import { Providers } from './components/providers';
 import AppShell from './layout/app-shell';
 import { AccountScreen } from './pages/account';
+import ConnectPage from './pages/connect';
 import InvitationPage from './pages/invitation';
 import LoginPage from './pages/login';
+import RecoverPage from './pages/recover';
 import SignupPage from './pages/signup';
 import { ResourceCreateBody } from './pages/resources/create';
 import { ResourceEditBody } from './pages/resources/edit';
@@ -75,7 +77,15 @@ export function AppRoutes(): ReactElement {
         deployment sends, `<origin>/invitation/<id>`.
       */}
       <Route path="/signup" element={<SignupPage />} />
+      <Route path="/recover" element={<RecoverPage />} />
       <Route path="/invitation/:id" element={<InvitationPage />} />
+      {/*
+        Where the engine sends a person whom an application asked to act for —
+        an agent's MCP client. A page of its own rather than a screen of the
+        shell: the person arrives from another program, and it signs them in
+        first when it has to.
+      */}
+      <Route path="/connect" element={<ConnectPage />} />
       <Route element={<AdminFrame />}>
         <Route
           index

@@ -28,11 +28,10 @@ async fn connect(database_url: &str) -> Result<tokio_postgres::Client> {
 }
 
 fn normalized(email: &str) -> Result<String> {
-    let email = email.trim().to_lowercase();
-    if !email.contains('@') {
-        bail!("`{email}` is not an email address");
+    match super::claims::email_address(email) {
+        Some(email) => Ok(email),
+        None => bail!("`{}` is not an email address", email.trim()),
     }
-    Ok(email)
 }
 
 /// What `donat auth invite` did, for printing.

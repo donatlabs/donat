@@ -58,3 +58,19 @@ tests:
                 path: $.selectionSet.donat_auth_user
                 code: validation-failed
               message: "field 'donat_auth_user' not found in type: 'query_root'"
+
+  - name: a row never carries something that is not an address
+    steps:
+      - as: { role: operator, user: user-operator }
+      # The address is what a password login finds a row by and what an
+      # invitation is sent to. The table holds its shape, so the refusal is the
+      # same whoever writes — this role, a sign-in, a deploy-time command.
+      - graphql: 'mutation { insert_donat_auth_user_one(object: {user_email: "not-an-address"}) { user_id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $
+                code: permission-error
+              message: 'new row for relation "auth_user" violates check constraint "auth_user_email_is_an_address"'
+      - sql: SELECT count(*)::int AS people FROM donat.auth_user
+        expect: [{ people: 0 }]

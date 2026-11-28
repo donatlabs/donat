@@ -30,6 +30,13 @@ pub const LIMIT: usize = 10;
 pub const ADDRESS_LIMIT: usize = 100;
 /// From one client, across every address it tries.
 pub const CLIENT_LIMIT: usize = 100;
+/// Recovery requests one address may be the subject of inside one window on
+/// this replica, whoever asks. Low, because each could be a message in
+/// somebody's mailbox — and being refused costs the person nothing: a link
+/// already sent still works. This is the bound that costs no database to
+/// apply; the one that holds across replicas is the table's
+/// (`users::start_recovery`).
+pub const RECOVERY_LIMIT: usize = 3;
 /// The window, in seconds.
 pub const WINDOW_SECONDS: u64 = 15 * 60;
 /// Past this many keys, the oldest half is forgotten. A flood of distinct

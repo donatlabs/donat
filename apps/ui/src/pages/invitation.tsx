@@ -142,7 +142,10 @@ export default function InvitationPage(): ReactElement {
     setError('');
     setBusy(true);
     try {
-      await acceptInvitation(id, { password, ...(name.trim() ? { name: name.trim() } : {}) });
+      await acceptInvitation(id, {
+        password,
+        ...(!invitation.recovery && name.trim() ? { name: name.trim() } : {}),
+      });
       // Signed in. Load the panel from the start, as whoever this now is.
       window.location.assign('/');
     } catch (cause: unknown) {
@@ -157,27 +160,31 @@ export default function InvitationPage(): ReactElement {
 
   return (
     <AuthCard
-      title="Accept your invitation"
+      title={invitation.recovery ? 'Choose a new password' : 'Accept your invitation'}
       description={
         <>
-          Choose a password for{' '}
+          {invitation.recovery ? 'A new password for' : 'Choose a password for'}{' '}
           <strong data-testid="invitation-email">{invitation.email ?? 'this account'}</strong>.
+          {invitation.recovery && ' Setting it signs this account out everywhere else.'}
         </>
       }
       testId="invitation"
     >
       <FormError testId="invitation-error">{error}</FormError>
       <form onSubmit={submit} noValidate className="space-y-4">
-        <div className="space-y-2">
-          <Label htmlFor="invitation-name">Name</Label>
-          <Input
-            id="invitation-name"
-            autoComplete="name"
-            data-testid="invitation-name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-          />
-        </div>
+        {/* Somebody replacing a password already has a name here. */}
+        {!invitation.recovery && (
+          <div className="space-y-2">
+            <Label htmlFor="invitation-name">Name</Label>
+            <Input
+              id="invitation-name"
+              autoComplete="name"
+              data-testid="invitation-name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </div>
+        )}
         <div className="space-y-2">
           <Label htmlFor="invitation-password" required>
             Password

@@ -30,7 +30,7 @@ pub use matching::{
 };
 pub use migrations::apply_sql_migration_dir;
 pub use runner::{Report, RunConfig};
-pub use stand::{Stand, StandConfig};
+pub use stand::{Stand, StandConfig, free_port};
 
 #[cfg(test)]
 mod unit_tests;

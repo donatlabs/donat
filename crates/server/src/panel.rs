@@ -63,6 +63,11 @@ const ENGINE_ROOTS: &[&str] = &[
     "/mcp",
     "/auth",
     "/sso",
+    "/oauth",
+    // The two discovery documents, and nothing else under `/.well-known`: a
+    // panel is free to publish a `security.txt` of its own there.
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-authorization-server",
     "/healthz",
     "/readyz",
 ];
@@ -98,7 +103,7 @@ where
                 return StatusCode::NOT_FOUND.into_response();
             }
             match files.oneshot(request).await {
-                Ok(response) => response.into_response(),
+                Ok(response) => unframeable(response.into_response()),
                 // The directory is deployment configuration; a panel that
                 // cannot be read is an operator's problem, and saying so beats
                 // a blank page.
@@ -109,6 +114,25 @@ where
             }
         }
     })
+}
+
+/// Forbid showing a panel page inside another page.
+///
+/// The panel has screens whose whole content is one consequential button —
+/// allowing an application to act as the person, most of all. A page that
+/// can be framed is a page whose button can be put under somebody's cursor
+/// with something else drawn over it.
+fn unframeable(mut response: axum::response::Response) -> axum::response::Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    response
 }
 
 /// A `Response` for the mounted-or-not decision, so `main` reads as one line.
@@ -166,6 +190,10 @@ mod tests {
             "/auth/session",
             "/sso/login",
             "/sso/callback",
+            "/oauth/authorize",
+            "/oauth/token",
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-protected-resource/mcp",
             "/healthz",
             "/readyz",
         ] {
@@ -184,6 +212,8 @@ mod tests {
             "/assets/index-abc123.js",
             "/login",
             "/signup",
+            "/connect",
+            "/.well-known/security.txt",
             "/invitation/0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11",
             "/account",
             "/clients",
@@ -191,6 +221,55 @@ mod tests {
         ] {
             assert!(!is_engine_path(path), "{path} belongs to the panel");
         }
+    }
+
+    /// Every page of the panel says it may not be shown inside another page —
+    /// the consent screen is one button, and a framed button can be clicked
+    /// for somebody. Asserted through the router, so it is the pages as they
+    /// are served that carry it.
+    #[tokio::test]
+    async fn a_panel_page_refuses_to_be_framed() {
+        use tower::ServiceExt as _;
+
+        let dir = std::env::temp_dir().join(format!("donat-panel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><title>panel</title>",
+        )
+        .expect("an index");
+        let app: Router = serve(Router::new(), dir.to_str().expect("a path"));
+
+        for path in ["/", "/connect?client_id=x", "/index.html"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .expect("a request"),
+                )
+                .await
+                .expect("the panel answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                    .and_then(|value| value.to_str().ok()),
+                Some("frame-ancestors 'none'"),
+                "{path}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::X_FRAME_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("DENY"),
+                "{path}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A path that merely starts with the same letters is not a prefix match.

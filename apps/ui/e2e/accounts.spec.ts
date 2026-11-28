@@ -36,7 +36,9 @@ test('somebody made and invited from the panel chooses a password at the link an
     await page.getByLabel(/^email/i).first().fill(email);
     await page.getByLabel(/^role/i).first().fill(OPERATOR_ROLE);
     await page.getByRole('button', { name: /^create$/i }).first().click();
-    await page.waitForURL(/\/users\/[^/]+$/, { timeout: 30_000 });
+    // The page the form goes to once the person exists — not the form itself,
+    // whose address has the same shape.
+    await page.waitForURL(/\/users\/(?!create$)[^/]+$/, { timeout: 30_000 });
     const userId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop()!);
 
     // The invitation, and the link the panel says to send.
@@ -227,6 +229,131 @@ test('a password changed on the account screen is the only one that signs in aft
     );
     await signIn(fresh, person.email, next);
     await expect(fresh).toHaveURL(/\/users/);
+    await other.close();
+  } finally {
+    await person.remove();
+  }
+});
+
+/**
+ * A forgotten password, from the link on the sign-in screen to being signed
+ * in under a new one. The engine records the link and sends nothing; here it
+ * is read the way an operator with nothing delivering links would find it —
+ * off the invitations their role may see.
+ */
+test('a forgotten password is replaced at a link asked for from the sign-in screen', async ({
+  page,
+  browser,
+}) => {
+  await page.goto('/login');
+  await expect(page.getByTestId('login')).toBeVisible();
+  test.skip(
+    (await page.getByTestId('login-recover').count()) === 0,
+    'this deployment sets no DONAT_AUTH_RECOVERY, which is the default',
+  );
+  await signIn(page);
+  const person = await personWhoCanSignIn(page, browser, 'forgot');
+  const next = 'e2e-recovered-passphrase-2026';
+
+  try {
+    // Somebody at another browser, who does not know the password.
+    const other = await browser.newContext();
+    const forgot = await other.newPage();
+    await forgot.goto('/login');
+    await forgot.getByTestId('login-recover').click();
+    await forgot.getByTestId('recover-email').fill(person.email);
+    await forgot.getByTestId('recover-submit').click();
+    await expect(forgot.getByTestId('recover-sent-message')).toContainText(
+      `If an account signs in with a password at ${person.email}`,
+    );
+
+    // Asking signed nobody out: the person's own browser is still theirs.
+    await person.theirs.goto('/account');
+    await expect(person.theirs.getByTestId('account-email')).toHaveText(person.email);
+
+    const found = await gql<{ links: Array<{ id: string }> }>(
+      page,
+      `query ($id: String!) {
+         links: donat_auth_invitation(
+           where: { user_id: { _eq: $id }, purpose: { _eq: "recovery" }, accepted_at: { _is_null: true } }
+         ) { id }
+       }`,
+      { id: person.id },
+    );
+    expect(found.links).toHaveLength(1);
+
+    await forgot.goto(`/invitation/${found.links[0].id}`);
+    await expect(forgot.getByTestId('invitation-email')).toHaveText(person.email, {
+      timeout: 30_000,
+    });
+    await expect(forgot.getByText('Choose a new password')).toBeVisible();
+    // They are not asked who they are again.
+    await expect(forgot.getByTestId('invitation-name')).toHaveCount(0);
+    await forgot.getByTestId('invitation-password').fill(next);
+    await forgot.getByTestId('invitation-submit').click();
+    await forgot.waitForURL((url) => !url.pathname.startsWith('/invitation'), { timeout: 30_000 });
+
+    // Whoever was signed in under the old password no longer is.
+    await person.theirs.goto('/users');
+    await person.theirs.waitForURL(/\/login/, { timeout: 30_000 });
+    await person.theirs.getByTestId('login-email').fill(person.email);
+    await person.theirs.getByTestId('login-password').fill(SCRATCH_PASSWORD);
+    await person.theirs.getByTestId('login-submit').click();
+    await expect(person.theirs.getByTestId('login-error')).toContainText(
+      /email address or the password is wrong/i,
+    );
+    await signIn(person.theirs, person.email, next);
+    await expect(person.theirs).toHaveURL(/\/users/);
+    await other.close();
+  } finally {
+    await person.remove();
+  }
+});
+
+test('a deployment that sends no recovery links says so instead of asking for an address', async ({
+  page,
+}) => {
+  await page.goto('/login');
+  await expect(page.getByTestId('login')).toBeVisible();
+  test.skip(
+    (await page.getByTestId('login-recover').count()) > 0,
+    'this deployment sets DONAT_AUTH_RECOVERY, so recovery is open',
+  );
+
+  await page.goto('/recover');
+
+  await expect(page.getByTestId('recover-closed-reason')).toContainText(
+    /does not send password recovery links/i,
+  );
+  await expect(page.getByTestId('recover-email')).toHaveCount(0);
+});
+
+/**
+ * Signing out forgets one browser. Signing out everywhere ends the account's
+ * sessions wherever they are held — proved by the other browser, which did
+ * nothing and is signed out all the same.
+ */
+test('signing out everywhere signs the other browser out too', async ({ page, browser }) => {
+  await signIn(page);
+  const person = await personWhoCanSignIn(page, browser, 'everywhere');
+
+  try {
+    const other = await browser.newContext();
+    const elsewhere = await other.newPage();
+    await signIn(elsewhere, person.email, SCRATCH_PASSWORD);
+    await elsewhere.goto('/account');
+    await expect(elsewhere.getByTestId('account-email')).toHaveText(person.email);
+
+    await person.theirs.goto('/account');
+    await person.theirs.getByTestId('account-sign-out-everywhere').click();
+    await person.theirs.waitForURL(/\/login/, { timeout: 30_000 });
+
+    await elsewhere.goto('/users');
+    await elsewhere.waitForURL(/\/login/, { timeout: 30_000 });
+
+    // It ended sessions, not the account: the same password still gets in.
+    await signIn(elsewhere, person.email, SCRATCH_PASSWORD);
+    await expect(elsewhere).toHaveURL(/\/users/);
     await other.close();
   } finally {
     await person.remove();

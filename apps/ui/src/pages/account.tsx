@@ -17,6 +17,7 @@ import {
   explainFailure,
   loadLoginOptions,
   passwordHint,
+  signOutEverywhere,
 } from '../auth/login-api';
 import type { SessionState } from '../auth/session';
 
@@ -148,6 +149,69 @@ function PasswordForm({ minLength }: { minLength: number | null }): ReactElement
   );
 }
 
+/**
+ * Ending every session of the account, wherever it is held.
+ *
+ * Signing out forgets this browser's cookie. This is for the other case —
+ * a laptop left somewhere, an application connected and regretted — and for
+ * somebody with no password to change, who has no other way to do it. The
+ * engine moves forward the moment the account's sessions are valid from, so
+ * every browser and every connected application has to sign in again; this
+ * browser goes with them, which is why it ends on the sign-in screen.
+ */
+function SignOutEverywhere(): ReactElement {
+  const auth = useAuth();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const end = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      await signOutEverywhere();
+      // The engine has already ended this session; leave the way signing out
+      // always leaves, so whatever the shell cached goes with it.
+      auth.signOut();
+    } catch (cause: unknown) {
+      setError(explainFailure(cause, HERE));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Sign out everywhere</CardTitle>
+        <CardDescription>
+          Ends every session of this account: other browsers, and every application you allowed
+          to act as you. Each has to sign in, or be allowed, again.
+        </CardDescription>
+      </CardHeader>
+      {error && (
+        <CardContent>
+          <p
+            role="alert"
+            className="font-medium text-destructive text-sm"
+            data-testid="account-everywhere-error"
+          >
+            {error}
+          </p>
+        </CardContent>
+      )}
+      <CardFooter>
+        <Button
+          variant="destructive"
+          disabled={busy}
+          data-testid="account-sign-out-everywhere"
+          onClick={end}
+        >
+          {busy ? 'Signing out…' : 'Sign out everywhere'}
+        </Button>
+      </CardFooter>
+    </Card>
+  );
+}
+
 export function AccountScreen(): ReactElement {
   const auth = useAuth();
   const [session, setSession] = useState<SessionState | undefined>();
@@ -235,6 +299,9 @@ export function AccountScreen(): ReactElement {
           </Button>
         </CardFooter>
       </Card>
+
+      {/* Only an account this deployment keeps has sessions it can end. */}
+      {user && <SignOutEverywhere />}
     </div>
   );
 }

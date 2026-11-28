@@ -291,6 +291,15 @@ fn run_migrate(cfg: &StandConfig, env: &[(String, String)], extra: &[String]) ->
 /// reused across runs and rebuilt exactly when a migration, the metadata or
 /// the engine changes. A Postgres advisory lock serializes concurrent
 /// builders (parallel cases, and parallel test binaries).
+///
+/// The name also says **whose** template it is — which application's — ahead
+/// of the content hash: `apptest_tpl_<application>_<content>_p<port>`. Two
+/// applications' suites share one Postgres (and, since the suites became one
+/// test binary, one process), and "a template with other content" is only a
+/// stale build when it is the *same* application's. Without the application
+/// in the name, each suite reclaimed the other's live template as stale, and
+/// the other's next case failed copying a database that had just been
+/// dropped.
 fn template_name(cfg: &StandConfig, providers_url: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -341,13 +350,46 @@ fn template_name(cfg: &StandConfig, providers_url: &str) -> Result<String> {
     // as a suffix, not in the hash, so cleanup can tell "same content, another
     // worker's port" from "stale content".
     let port = providers_url.rsplit(':').next().unwrap_or("0");
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // Which application this is: where its metadata lives. The path, not the
+    // content — the content is what changes between a live template and a
+    // stale one, and the application is what stays the same.
+    let application = Sha256::digest(
+        cfg.metadata_dir
+            .canonicalize()
+            .unwrap_or_else(|_| cfg.metadata_dir.clone())
+            .to_string_lossy()
+            .as_bytes(),
+    );
     Ok(format!(
-        "apptest_tpl_{}_p{port}",
-        digest[..6]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
+        "apptest_tpl_{}_{}_p{port}",
+        hex(&application[..4]),
+        hex(&digest[..6]),
     ))
+}
+
+/// Whether `candidate` is a stale build of the application `template`
+/// belongs to: the same application, other content.
+///
+/// A template of another application is not stale, whatever its content —
+/// its own suite may be copying from it right now. Neither is a sibling
+/// worker's template of the same content under another port, nor a name this
+/// function does not recognise: a database nobody can prove is stale is left
+/// alone.
+fn is_stale_build(template: &str, candidate: &str) -> bool {
+    fn parts(name: &str) -> Option<(&str, &str)> {
+        let rest = name.strip_prefix("apptest_tpl_")?;
+        let (application, rest) = rest.split_once('_')?;
+        let (content, port) = rest.split_once("_p")?;
+        (!application.is_empty() && !content.is_empty() && !port.is_empty())
+            .then_some((application, content))
+    }
+    match (parts(template), parts(candidate)) {
+        (Some((application, content)), Some((theirs, their_content))) => {
+            application == theirs && content != their_content
+        }
+        _ => false,
+    }
 }
 
 fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
@@ -393,16 +435,17 @@ fn ensure_template(
         if exists {
             return Ok(());
         }
-        // Same content prefix, another port: a sibling worker's template.
-        // A different prefix is a stale build to reclaim.
-        let prefix = &template[..template.rfind("_p").unwrap_or(template.len())];
-        for stale in admin.query(
-            "SELECT datname FROM pg_database WHERE datname LIKE 'apptest_tpl_%' \
-             AND position($1 in datname) <> 1",
-            &[&prefix],
+        // Reclaim this application's stale builds — and only those. Another
+        // application's template is in use by its own suite.
+        for candidate in admin.query(
+            "SELECT datname FROM pg_database WHERE datname LIKE 'apptest_tpl_%'",
+            &[],
         )? {
-            let name: String = stale.get(0);
-            let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+            let name: String = candidate.get(0);
+            if is_stale_build(template, &name) {
+                let _ =
+                    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+            }
         }
         let building = format!("{template}_building");
         admin.batch_execute(&format!("DROP DATABASE IF EXISTS {building} WITH (FORCE)"))?;
@@ -569,9 +612,16 @@ fn wait_for_engine_health(
 ) -> Option<String> {
     let deadline = Instant::now() + ENGINE_HEALTH_DEADLINE;
     loop {
-        if engine_is_healthy(client, &proc.base_url) {
-            return None;
-        }
+        let healthy = engine_is_healthy(client, &proc.base_url);
+        // Asked after the probe, and whatever the probe said. A healthy
+        // answer on this port may be another process's: an engine that lost
+        // the bind exits, and one that has exited by now is caught here
+        // rather than believed. It is not a proof — an engine still on its
+        // way out passes — and it is not what keeps two engines off one
+        // port; the single allocator (`free_port`) is. This is what turns the
+        // case the allocator cannot see, a port taken by something else
+        // entirely, from a stand quietly using a stranger's engine into a
+        // failure that says so.
         match proc.child.try_wait() {
             Ok(Some(status)) => {
                 return Some(format!("exited before becoming healthy with {status}"));
@@ -581,6 +631,9 @@ fn wait_for_engine_health(
                 return Some(format!("could not check engine process status: {error}"));
             }
         }
+        if healthy {
+            return None;
+        }
         if Instant::now() >= deadline {
             return Some("did not become healthy before the startup deadline".to_string());
         }
@@ -588,7 +641,16 @@ fn wait_for_engine_health(
     }
 }
 
-fn free_port() -> Result<u16> {
+/// A port for an engine this process is about to start.
+///
+/// One allocator for the whole process, and public for that reason: the
+/// conformance harness starts engines too, and since its suites and the
+/// application stands share one test binary, two counters walking the same
+/// range from the same starting point handed the same port to two engines.
+/// One of them lost the bind, and its stand then mistook the other's
+/// `/healthz` for its own — until the other suite finished and took the
+/// listener away mid-case.
+pub fn free_port() -> Result<u16> {
     static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
     if NEXT_PORT.load(Ordering::Relaxed) == 0 {
         let _ = NEXT_PORT.compare_exchange(
@@ -610,7 +672,50 @@ fn free_port() -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::child_environment;
+    use super::{child_environment, is_stale_build};
+
+    /// The race this guards: two applications' suites share one Postgres, and
+    /// each used to reclaim the other's live template as "stale" — so the
+    /// other's next case failed copying a database that had just been dropped.
+    #[test]
+    fn only_the_same_applications_other_content_is_a_stale_build() {
+        let ours = "apptest_tpl_aaaa1111_c0ffee000001_p19740";
+        // The same application, built from other content: stale.
+        assert!(is_stale_build(
+            ours,
+            "apptest_tpl_aaaa1111_c0ffee000002_p19740"
+        ));
+        assert!(is_stale_build(
+            ours,
+            "apptest_tpl_aaaa1111_c0ffee000002_p19999"
+        ));
+        assert!(is_stale_build(
+            ours,
+            "apptest_tpl_aaaa1111_c0ffee000002_p19740_building"
+        ));
+        // Another application's template is somebody else's, whatever it holds.
+        assert!(!is_stale_build(
+            ours,
+            "apptest_tpl_bbbb2222_c0ffee000002_p19740"
+        ));
+        assert!(!is_stale_build(
+            ours,
+            "apptest_tpl_bbbb2222_c0ffee000001_p19740"
+        ));
+        // The same content under another worker's port is a sibling, and the
+        // template itself is not stale.
+        assert!(!is_stale_build(
+            ours,
+            "apptest_tpl_aaaa1111_c0ffee000001_p19787"
+        ));
+        assert!(!is_stale_build(ours, ours));
+        // A name in a shape this does not know is left alone: another
+        // checkout of this repository may still be naming templates that way,
+        // and be copying from one right now.
+        assert!(!is_stale_build(ours, "apptest_tpl_c0ffee000002_p19740"));
+        assert!(!is_stale_build(ours, "apptest_tpl_"));
+        assert!(!is_stale_build(ours, "conf_something"));
+    }
 
     fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items

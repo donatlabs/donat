@@ -50,6 +50,27 @@ fn text(claims: &Json, path: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// An address, lower-cased and trimmed — or nothing, when what was given is
+/// not shaped like one.
+///
+/// Not a test of deliverability: only enough that what is stored and compared
+/// is one address and not a sentence. The table holds the same shape as a
+/// constraint (`auth_user_email_is_an_address`), so everything that writes an
+/// address goes through here first and is refused with a sentence rather than
+/// by the database.
+pub fn email_address(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    let (local, domain) = email.split_once('@')?;
+    let well_formed = !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+        && email.len() <= 254
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control());
+    well_formed.then_some(email)
+}
+
 /// Who the provider says somebody is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -96,14 +117,18 @@ pub fn identity(claims: &Json, attributes: &Attributes) -> Result<Identity, NoId
         _ => (!full_name.is_empty()).then_some(full_name),
     };
     Ok(Identity {
+        // Something a provider calls an address and that is not shaped like
+        // one is no address: it is not recorded, not matched, and does not
+        // satisfy a domain restriction.
         email: text(claims, &attributes.email)
+            .and_then(|email| email_address(&email))
             .or_else(|| {
                 attributes
                     .email_fallback
                     .as_deref()
                     .and_then(|path| text(claims, path))
-            })
-            .map(|email| email.to_lowercase()),
+                    .and_then(|email| email_address(&email))
+            }),
         // Always the top-level standard claim: it is a statement about the
         // address the provider makes, not a fact a deployment relocates.
         email_verified: match claims.get("email_verified") {
@@ -396,6 +421,41 @@ mod tests {
             Some("ada@corp.example".to_string())
         );
         assert_eq!(email(json!({ "sub": "s" })), None);
+    }
+
+    #[test]
+    fn an_address_is_normalised_or_it_is_not_one() {
+        assert_eq!(
+            email_address("  Ada@Example.Test "),
+            Some("ada@example.test".to_string())
+        );
+        for not_an_address in [
+            "",
+            "ada",
+            "@example.test",
+            "ada@",
+            "ada@localhost",
+            "ada@.test",
+            "ada@example.",
+            "ada@@example.test",
+            "ada lovelace@example.test",
+            "ada@exa\nmple.test",
+        ] {
+            assert_eq!(email_address(not_an_address), None, "{not_an_address:?}");
+        }
+        let long = format!("{}@example.test", "a".repeat(250));
+        assert_eq!(email_address(&long), None);
+    }
+
+    #[test]
+    fn what_a_provider_calls_an_address_and_is_not_one_is_no_address() {
+        let email = |claims: Json| identity(&claims, &attributes()).expect("identified").email;
+        assert_eq!(email(json!({ "sub": "s", "email": "ada" })), None);
+        assert_eq!(email(json!({ "sub": "s", "email": "ada@corp" })), None);
+        assert_eq!(
+            email(json!({ "sub": "s", "email": "ada@corp.example" })),
+            Some("ada@corp.example".to_string())
+        );
     }
 
     #[test]

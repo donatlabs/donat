@@ -1244,21 +1244,53 @@ async fn main() -> anyhow::Result<()> {
             .route(
                 "/auth/logout",
                 bounded(get(auth::logout).post(auth::logout_post)),
+            )
+            .route(
+                "/auth/logout/everywhere",
+                small(post(auth::logout_everywhere)),
             );
         if auth.config.password.is_some() {
             app = app
-                .route("/auth/login", bounded(post(auth::login)))
-                .route("/auth/signup", bounded(post(auth::signup)))
+                .route("/auth/login", small(post(auth::login)))
+                .route("/auth/signup", small(post(auth::signup)))
+                .route("/auth/recovery", small(post(auth::recovery)))
                 .route(
                     "/auth/invitation/{id}",
-                    bounded(get(auth::invitation).post(auth::accept_invitation)),
+                    small(get(auth::invitation).post(auth::accept_invitation)),
                 )
-                .route("/auth/password", bounded(post(auth::change_password)));
+                .route("/auth/password", small(post(auth::change_password)));
         }
         if auth.config.sso.is_some() {
             app = app
                 .route("/sso/login", bounded(get(auth::sso::login)))
                 .route("/sso/callback", bounded(get(auth::sso::callback)));
+        }
+        // The authorization server exists for clients of `/mcp`: it is how an
+        // agent's client turns a `401` there into a session a person
+        // approved. A deployment that serves no MCP has nobody to hand a
+        // session to this way.
+        if enabled_apis.mcp {
+            use auth::oauth;
+            app = app
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    bounded(get(oauth::protected_resource)),
+                )
+                .route(
+                    "/.well-known/oauth-protected-resource/mcp",
+                    bounded(get(oauth::protected_resource)),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    bounded(get(oauth::authorization_server)),
+                )
+                .route("/oauth/register", small(post(oauth::register)))
+                .route(
+                    "/oauth/authorize",
+                    small(get(oauth::authorize).post(oauth::approve)),
+                )
+                .route("/oauth/client", bounded(get(oauth::describe)))
+                .route("/oauth/token", small(post(oauth::token)));
         }
     }
     // Data APIs are mounted only when enabled (deploy-time flag); a disabled
@@ -1578,6 +1610,22 @@ fn request_deadline() -> Option<std::time::Duration> {
             .ok()
             .as_deref(),
     )
+}
+
+/// The largest body a sign-in or authorization route reads.
+///
+/// What these routes take is an address and a password, a client's
+/// registration, or a form with a code in it — a few hundred bytes. They are
+/// also the routes anybody can reach before being anybody, so they do not
+/// read megabytes on a stranger's say-so.
+const SMALL_BODY: usize = 16 * 1024;
+
+/// The request deadline, and a body no larger than a sign-in needs.
+fn small<S>(router: axum::routing::MethodRouter<S>) -> axum::routing::MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    bounded(router.layer(axum::extract::DefaultBodyLimit::max(SMALL_BODY)))
 }
 
 /// Wrap the methods registered so far in the request deadline.

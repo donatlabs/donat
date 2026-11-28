@@ -46,3 +46,28 @@ tests:
                 path: $.selectionSet.donat_auth_invitation
                 code: validation-failed
               message: "field 'donat_auth_invitation' not found in type: 'query_root'"
+
+  # A recovery link is one the person asked for themselves (`POST
+  # /auth/recovery`). The operator sees it — where nothing delivers links,
+  # this is where somebody notices one was asked for — and cannot make one:
+  # what an operator makes is an invitation, said as an invitation.
+  - name: the operator sees a recovery link somebody asked for, and cannot make one
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'operator')
+      - sql: INSERT INTO donat.auth_invitation (user_id, purpose) VALUES ('user-ada', 'recovery')
+      - as: { role: operator, user: user-operator }
+      - graphql: '{ donat_auth_invitation { user_id purpose } }'
+        expect:
+          data:
+            donat_auth_invitation:
+              - user_id: user-ada
+                purpose: recovery
+      - graphql: 'mutation { insert_donat_auth_invitation_one(object: {user_id: "user-ada", purpose: "recovery"}) { id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.insert_donat_auth_invitation_one
+                code: validation-failed
+              message: "field 'purpose' not found in type: 'donat_auth_invitation_insert_input'"

@@ -1,0 +1,1492 @@
+//! An agent's MCP client signing a person in, end to end.
+//!
+//! The client is told `401` at `/mcp`, discovers who issues tokens for the
+//! endpoint, registers itself, sends the person to approve it, and exchanges
+//! the code it gets back — with the PKCE verifier only it holds — for a token.
+//! That token is a session of the person's: `/mcp` answers it under their one
+//! role, and it ends when their row says so.
+//!
+//! Every hop is asserted by hand, the way a client would walk them, because
+//! each is only worth anything if the last one works: a tool call answered as
+//! the person, and nothing answered to anybody who skipped a step.
+
+use base64::Engine as _;
+use donat_conformance::browser::{client, cookie_pair, location, query_of};
+use donat_conformance::{
+    FixtureColumn, FixtureColumnType, Running, Suite, TableFixture, engine_binary,
+};
+use serde_json::{Value as Json, json};
+
+const SESSION_KEY: &str = "conformance-session-signing-key-0123456789abcdef";
+const PUBLIC_URL: &str = "http://127.0.0.1:0";
+const COOKIE: &str = "donat_session";
+const PASSWORD: &str = "correct horse battery staple";
+const REDIRECT: &str = "http://localhost:33418/callback";
+
+/// RFC 7636 appendix B: a verifier and the S256 challenge made from it.
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+const NOTE_COLUMNS: &[FixtureColumn] = &[
+    FixtureColumn {
+        name: "id",
+        ty: FixtureColumnType::BigInt,
+        nullable: false,
+        primary_key: true,
+    },
+    FixtureColumn {
+        name: "body",
+        ty: FixtureColumnType::Text,
+        nullable: false,
+        primary_key: false,
+    },
+];
+
+fn suite(name: &str, env: &[(&str, &str)]) -> Running {
+    let mut suite = Suite::new(name)
+        .no_authentication()
+        .env("DONAT_AUTH_PUBLIC_URL", PUBLIC_URL)
+        .env("DONAT_AUTH_SESSION_KEY", SESSION_KEY);
+    for (key, value) in env {
+        suite = suite.env(key, value);
+    }
+    let running = suite.start();
+    running.install_table(&TableFixture {
+        name: "note",
+        columns: NOTE_COLUMNS,
+        rows: vec![vec![json!(1), json!("visible to the operator")]],
+        role: "operator",
+        allow_aggregations: false,
+        mutations: false,
+    });
+    running
+}
+
+fn database(suite: &Running) -> postgres::Client {
+    postgres::Client::connect(suite.db_url(), postgres::NoTls).expect("connect to suite db")
+}
+
+/// Create a person with a password from the command line, and sign them in:
+/// the session cookie a browser would hold.
+fn signed_in(suite: &Running, base: &str, email: &str) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let run = |args: &[&str], stdin: Option<&str>| {
+        let mut child = Command::new(engine_binary())
+            .arg("auth")
+            .args(args)
+            .env("DONAT_DATABASE_URL", suite.db_url())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("running donat auth");
+        if let Some(input) = stdin {
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(input.as_bytes())
+                .expect("writing stdin");
+        }
+        let output = child.wait_with_output().expect("donat auth exits");
+        assert!(
+            output.status.success(),
+            "donat auth {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["user", "--email", email, "--role", "operator"], None);
+    run(
+        &["set-password", "--email", email],
+        Some(&format!("{PASSWORD}\n")),
+    );
+    let response = client()
+        .post(format!("{base}/auth/login"))
+        .json(&json!({ "email": email, "password": PASSWORD }))
+        .send()
+        .expect("the engine responds");
+    assert_eq!(response.status().as_u16(), 200);
+    cookie_pair(&response, COOKIE).expect("a session")
+}
+
+/// One MCP request, as a client sends it.
+fn mcp(
+    base: &str,
+    bearer: Option<&str>,
+    method: &str,
+    params: Json,
+) -> reqwest::blocking::Response {
+    let mut request = client()
+        .post(format!("{base}/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }));
+    if let Some(bearer) = bearer {
+        request = request.bearer_auth(bearer);
+    }
+    request.send().expect("mcp responds")
+}
+
+fn body(response: reqwest::blocking::Response) -> Json {
+    response.json::<Json>().expect("a JSON body")
+}
+
+/// Register a client, the way one introduces itself.
+fn register(base: &str, redirect_uris: &[&str]) -> Json {
+    let response = client()
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({ "client_name": "Conformance Agent", "redirect_uris": redirect_uris }))
+        .send()
+        .expect("register responds");
+    assert_eq!(response.status().as_u16(), 201, "registered");
+    body(response)
+}
+
+fn authorization_query(client_id: &str, state: &str) -> String {
+    format!(
+        "response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={CHALLENGE}\
+         &code_challenge_method=S256&state={state}",
+        REDIRECT.replace(':', "%3A").replace('/', "%2F")
+    )
+}
+
+/// The person's answer on the consent screen, posted with their session.
+fn decide(
+    base: &str,
+    session: Option<&str>,
+    client_id: &str,
+    approve: bool,
+) -> reqwest::blocking::Response {
+    let mut request = client()
+        .post(format!("{base}/oauth/authorize"))
+        .json(&json!({
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": REDIRECT,
+            "code_challenge": CHALLENGE,
+            "code_challenge_method": "S256",
+            "state": "client-state",
+            "approve": approve
+        }));
+    if let Some(session) = session {
+        request = request.header(reqwest::header::COOKIE, session);
+    }
+    request.send().expect("authorize responds")
+}
+
+/// Approve, and return the code the client's address would receive.
+fn approved_code(base: &str, session: &str, client_id: &str) -> String {
+    let response = decide(base, Some(session), client_id, true);
+    assert_eq!(response.status().as_u16(), 200, "approved");
+    let redirect_to = body(response)["redirect_to"]
+        .as_str()
+        .expect("where to send the browser")
+        .to_string();
+    assert!(redirect_to.starts_with(REDIRECT), "{redirect_to}");
+    let answer = query_of(&redirect_to);
+    assert_eq!(
+        answer.get("state").map(String::as_str),
+        Some("client-state")
+    );
+    answer.get("code").expect("a code").clone()
+}
+
+fn exchange(base: &str, form: &[(&str, &str)]) -> reqwest::blocking::Response {
+    client()
+        .post(format!("{base}/oauth/token"))
+        .form(form)
+        .send()
+        .expect("token responds")
+}
+
+fn code_exchange(
+    base: &str,
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+) -> reqwest::blocking::Response {
+    exchange(
+        base,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", client_id),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", verifier),
+        ],
+    )
+}
+
+/// The whole path a client walks, from being refused to being answered.
+#[test]
+fn a_client_goes_from_a_challenge_to_a_tool_call_answered_as_the_person() {
+    let s = suite("mcp_oauth_flow", &[]);
+    let base = s.base_url();
+
+    // 1. Nothing authenticates the client: 401, and where to learn who does.
+    let refused = mcp(&base, None, "initialize", json!({}));
+    assert_eq!(refused.status().as_u16(), 401);
+    let challenge = refused
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|value| value.to_str().ok())
+        .expect("a challenge")
+        .to_string();
+    assert_eq!(
+        challenge,
+        format!("Bearer resource_metadata=\"{PUBLIC_URL}/.well-known/oauth-protected-resource\"")
+    );
+
+    // 2. Discovery: the endpoint names its authorization server, which says
+    //    where everything else is.
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let resource = body(
+            client()
+                .get(format!("{base}{path}"))
+                .send()
+                .expect("metadata"),
+        );
+        assert_eq!(
+            resource,
+            json!({
+                "resource": format!("{PUBLIC_URL}/mcp"),
+                "authorization_servers": [PUBLIC_URL],
+                "bearer_methods_supported": ["header"]
+            })
+        );
+    }
+    let server = body(
+        client()
+            .get(format!("{base}/.well-known/oauth-authorization-server"))
+            .send()
+            .expect("metadata"),
+    );
+    assert_eq!(
+        server,
+        json!({
+            "issuer": PUBLIC_URL,
+            "authorization_endpoint": format!("{PUBLIC_URL}/oauth/authorize"),
+            "token_endpoint": format!("{PUBLIC_URL}/oauth/token"),
+            "registration_endpoint": format!("{PUBLIC_URL}/oauth/register"),
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"]
+        })
+    );
+
+    // 3. The client introduces itself. It is given an id and no secret.
+    let registered = register(&base, &[REDIRECT]);
+    let client_id = registered["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    assert_eq!(registered["token_endpoint_auth_method"], json!("none"));
+    assert!(registered.get("client_secret").is_none());
+
+    // 4. It sends the person to approve it. That request issues nothing: it
+    //    hands the browser to the consent screen with the request intact.
+    let query = authorization_query(&client_id, "client-state");
+    let sent = client()
+        .get(format!("{base}/oauth/authorize?{query}"))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(sent.status().as_u16(), 302);
+    assert_eq!(location(&sent), format!("/connect?{query}"));
+    // The screen is told who is asking and where the answer would go.
+    let described = body(
+        client()
+            .get(format!("{base}/oauth/client?{query}"))
+            .send()
+            .expect("client responds"),
+    );
+    assert_eq!(
+        described,
+        json!({
+            "client_name": "Conformance Agent",
+            "redirect_address": "this computer (port 33418)"
+        })
+    );
+
+    // 5. The person, signed in, approves; the client's address gets a code.
+    let session = signed_in(&s, &base, "ada@example.test");
+    let code = approved_code(&base, &session, &client_id);
+
+    // 6. The code and the verifier become a token.
+    let issued = code_exchange(&base, &client_id, &code, VERIFIER);
+    assert_eq!(issued.status().as_u16(), 200);
+    assert_eq!(
+        issued
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let issued = body(issued);
+    assert_eq!(issued["token_type"], json!("Bearer"));
+    assert_eq!(issued["expires_in"], json!(24 * 60 * 60));
+    let access_token = issued["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    assert!(
+        issued["refresh_token"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
+
+    // 7. And the endpoint that refused the client now answers it — as the
+    //    person, under their role and no other.
+    let initialized = mcp(
+        &base,
+        Some(&access_token),
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "conformance", "version": "0" }
+        }),
+    );
+    assert_eq!(initialized.status().as_u16(), 200);
+    let rows = body(mcp(
+        &base,
+        Some(&access_token),
+        "tools/call",
+        json!({ "name": "query", "arguments": { "table": "note", "columns": ["id", "body"] } }),
+    ));
+    assert_eq!(
+        rows["result"]["structuredContent"]["rows"],
+        json!([{ "id": 1, "body": "visible to the operator" }]),
+        "{rows}"
+    );
+    // The same token is an ordinary session everywhere else too.
+    let graphql = body(
+        client()
+            .post(format!("{base}/v1/graphql"))
+            .bearer_auth(&access_token)
+            .header("X-Donat-Role", "auditor")
+            .json(&json!({ "query": "{ note { id } }" }))
+            .send()
+            .expect("graphql responds"),
+    );
+    assert_eq!(
+        graphql["errors"][0]["extensions"]["code"],
+        json!("access-denied"),
+        "an approved client holds the person's one role and no other: {graphql}"
+    );
+}
+
+/// A code works once, only with the verifier whose challenge was approved,
+/// only for the client it was issued to, and only at the address it was sent
+/// to. Every other attempt is refused the same way — and spends the code.
+#[test]
+fn a_code_is_redeemed_once_by_the_client_that_holds_its_verifier() {
+    let s = suite("mcp_oauth_code", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let other_client = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    let refused_as_invalid_grant = |response: reqwest::blocking::Response| {
+        assert_eq!(response.status().as_u16(), 400);
+        assert_eq!(body(response)["error"], json!("invalid_grant"));
+    };
+
+    // The wrong verifier — and the code is gone with the attempt.
+    let code = approved_code(&base, &session, &client_id);
+    refused_as_invalid_grant(code_exchange(
+        &base,
+        &client_id,
+        &code,
+        "another-verifier-of-a-perfectly-valid-length-000",
+    ));
+    refused_as_invalid_grant(code_exchange(&base, &client_id, &code, VERIFIER));
+
+    // Another client presenting it.
+    let code = approved_code(&base, &session, &client_id);
+    refused_as_invalid_grant(code_exchange(&base, &other_client, &code, VERIFIER));
+
+    // Another address.
+    let code = approved_code(&base, &session, &client_id);
+    refused_as_invalid_grant(exchange(
+        &base,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", &client_id),
+            ("redirect_uri", "http://localhost:33418/elsewhere"),
+            ("code_verifier", VERIFIER),
+        ],
+    ));
+
+    // Used properly, once — and never again.
+    let code = approved_code(&base, &session, &client_id);
+    assert_eq!(
+        code_exchange(&base, &client_id, &code, VERIFIER)
+            .status()
+            .as_u16(),
+        200
+    );
+    refused_as_invalid_grant(code_exchange(&base, &client_id, &code, VERIFIER));
+
+    // A code somebody made up.
+    refused_as_invalid_grant(code_exchange(&base, &client_id, "not-a-code", VERIFIER));
+    // Nothing is stored that could be redeemed by reading the table.
+    let stored: Vec<String> = database(&s)
+        .query("select code_hash from donat.auth_code", &[])
+        .expect("reading codes")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(stored.is_empty(), "every code was spent: {stored:?}");
+}
+
+/// A code is issued only by a person, signed in, saying yes. A client cannot
+/// approve itself, an unregistered one is not answered anywhere, and a code
+/// is never sent to an address the client did not register.
+#[test]
+fn only_a_signed_in_person_approving_a_registered_client_issues_a_code() {
+    let s = suite("mcp_oauth_consent", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let codes = |s: &Running| -> i64 {
+        database(s)
+            .query_one("select count(*) from donat.auth_code", &[])
+            .expect("count")
+            .get(0)
+    };
+
+    // Nobody signed in: no code, whatever the body says.
+    let anonymous = decide(&base, None, &client_id, true);
+    assert_eq!(anonymous.status().as_u16(), 401);
+    assert_eq!(body(anonymous)["error"], json!("login_required"));
+
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    // An application nobody registered is refused in place — sent nowhere.
+    let unknown = "0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11";
+    let sent = client()
+        .get(format!(
+            "{base}/oauth/authorize?{}",
+            authorization_query(unknown, "s")
+        ))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(sent.status().as_u16(), 400);
+    assert!(sent.headers().get(reqwest::header::LOCATION).is_none());
+    assert_eq!(
+        decide(&base, Some(&session), unknown, true)
+            .status()
+            .as_u16(),
+        400
+    );
+
+    // So is a registered one asking to be answered somewhere it did not name.
+    let elsewhere = client()
+        .get(format!(
+            "{base}/oauth/authorize?response_type=code&client_id={client_id}\
+             &redirect_uri=https%3A%2F%2Fevil.example%2Fcallback&code_challenge={CHALLENGE}\
+             &code_challenge_method=S256"
+        ))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(elsewhere.status().as_u16(), 400);
+    assert!(elsewhere.headers().get(reqwest::header::LOCATION).is_none());
+
+    // A request without PKCE is the client's mistake — and it is said here,
+    // in place. Registering is open to anybody, so "a registered client's
+    // address" is anybody's address: a browser is never sent to one before a
+    // person has answered.
+    let no_pkce = client()
+        .get(format!(
+            "{base}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}\
+             &state=s",
+            REDIRECT.replace(':', "%3A").replace('/', "%2F")
+        ))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(no_pkce.status().as_u16(), 400);
+    assert!(no_pkce.headers().get(reqwest::header::LOCATION).is_none());
+
+    // A request that says a thing twice says two things: the engine and the
+    // consent screen could each believe a different one, so neither is asked.
+    let twice = format!(
+        "{}&redirect_uri=https%3A%2F%2Fevil.example%2Fcallback",
+        authorization_query(&client_id, "s")
+    );
+    for path in ["/oauth/authorize", "/oauth/client"] {
+        let refused = client()
+            .get(format!("{base}{path}?{twice}"))
+            .send()
+            .expect("the engine responds");
+        assert_eq!(refused.status().as_u16(), 400, "{path}");
+        assert!(refused.headers().get(reqwest::header::LOCATION).is_none());
+    }
+    assert_eq!(codes(&s), 0, "nothing above issued a code");
+
+    // The person says no: the client is told, and still holds nothing.
+    let declined = decide(&base, Some(&session), &client_id, false);
+    assert_eq!(declined.status().as_u16(), 200);
+    assert_eq!(
+        body(declined)["redirect_to"],
+        json!(format!("{REDIRECT}?error=access_denied&state=client-state"))
+    );
+    assert_eq!(codes(&s), 0);
+
+    // A registration is refused an address a browser would run or leak a
+    // code through.
+    for refused in [
+        json!({ "redirect_uris": [] }),
+        json!({ "redirect_uris": ["http://example.com/callback"] }),
+        json!({ "redirect_uris": ["javascript:alert(1)"] }),
+        json!({ "redirect_uris": [REDIRECT, "https://example.com/cb#fragment"] }),
+        // A scheme the platform gives a meaning of its own is not an
+        // application's.
+        json!({ "redirect_uris": ["mailto:somebody@example.com"] }),
+        json!({ "redirect_uris": ["intent://callback"] }),
+        // More addresses than any client has.
+        json!({ "redirect_uris": [
+            "https://a.example/1", "https://a.example/2", "https://a.example/3",
+            "https://a.example/4", "https://a.example/5", "https://a.example/6"
+        ] }),
+    ] {
+        let response = client()
+            .post(format!("{base}/oauth/register"))
+            .json(&refused)
+            .send()
+            .expect("register responds");
+        assert_eq!(response.status().as_u16(), 400, "{refused}");
+        assert_eq!(body(response)["error"], json!("invalid_redirect_uri"));
+    }
+}
+
+/// An application's own scheme is somewhere a code may go: the reverse-domain
+/// form native applications use, and the editors that register a bare word.
+#[test]
+fn an_applications_own_scheme_may_be_registered() {
+    let s = suite("mcp_oauth_schemes", &[]);
+    let base = s.base_url();
+    let registered = register(
+        &base,
+        &[
+            "com.example.agent:/oauth/callback",
+            "cursor://anysphere.cursor-mcp/oauth/callback",
+        ],
+    );
+    assert_eq!(
+        registered["redirect_uris"],
+        json!([
+            "com.example.agent:/oauth/callback",
+            "cursor://anysphere.cursor-mcp/oauth/callback"
+        ])
+    );
+    // And the person is shown the whole of it.
+    let described = body(
+        client()
+            .get(format!(
+                "{base}/oauth/client?response_type=code&client_id={}\
+                 &redirect_uri=cursor%3A%2F%2Fanysphere.cursor-mcp%2Foauth%2Fcallback\
+                 &code_challenge={CHALLENGE}&code_challenge_method=S256",
+                registered["client_id"].as_str().expect("a client id")
+            ))
+            .send()
+            .expect("client responds"),
+    );
+    assert_eq!(
+        described["redirect_address"],
+        json!("cursor://anysphere.cursor-mcp/oauth/callback")
+    );
+}
+
+/// The approval is the person's, given from the consent screen in their own
+/// browser, and it cannot be given any other way: not by an application
+/// holding their session, not by a page on another site, not by a form a page
+/// could post without asking.
+#[test]
+fn an_approval_comes_from_the_persons_browser_on_the_consent_screen() {
+    let s = suite("mcp_oauth_approval", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let token = session
+        .split_once('=')
+        .expect("a cookie pair")
+        .1
+        .to_string();
+    let decision = json!({
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": REDIRECT,
+        "code_challenge": CHALLENGE,
+        "code_challenge_method": "S256",
+        "state": "client-state",
+        "approve": true
+    });
+    let authorize = format!("{base}/oauth/authorize");
+    let codes = || -> i64 {
+        database(&s)
+            .query_one("select count(*) from donat.auth_code", &[])
+            .expect("count")
+            .get(0)
+    };
+    let login_required = |response: reqwest::blocking::Response, what: &str| {
+        assert_eq!(response.status().as_u16(), 401, "{what}");
+        assert_eq!(body(response)["error"], json!("login_required"), "{what}");
+    };
+
+    // The person's session held as a bearer is what an application holds. An
+    // approved application approving the next one would need no person.
+    login_required(
+        client()
+            .post(&authorize)
+            .bearer_auth(&token)
+            .json(&decision)
+            .send()
+            .expect("authorize responds"),
+        "a bearer",
+    );
+    login_required(
+        client()
+            .post(&authorize)
+            .header(reqwest::header::COOKIE, &session)
+            .bearer_auth(&token)
+            .json(&decision)
+            .send()
+            .expect("authorize responds"),
+        "a bearer beside the cookie",
+    );
+    // A browser says where a request came from. Somewhere else is not the
+    // consent screen, even carrying the person's cookie.
+    login_required(
+        client()
+            .post(&authorize)
+            .header(reqwest::header::COOKIE, &session)
+            .header(reqwest::header::ORIGIN, "https://evil.example")
+            .json(&decision)
+            .send()
+            .expect("authorize responds"),
+        "another origin",
+    );
+    login_required(
+        client()
+            .post(&authorize)
+            .header(reqwest::header::COOKIE, &session)
+            .header("Sec-Fetch-Site", "cross-site")
+            .json(&decision)
+            .send()
+            .expect("authorize responds"),
+        "a cross-site request",
+    );
+    // What a page can post to another origin without asking — a form, or
+    // text — is not read as a decision at all.
+    let form = client()
+        .post(&authorize)
+        .header(reqwest::header::COOKIE, &session)
+        .form(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", REDIRECT),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256"),
+            ("approve", "true"),
+        ])
+        .send()
+        .expect("authorize responds");
+    assert_eq!(form.status().as_u16(), 415);
+    let text = client()
+        .post(&authorize)
+        .header(reqwest::header::COOKIE, &session)
+        .header(reqwest::header::CONTENT_TYPE, "text/plain")
+        .body(decision.to_string())
+        .send()
+        .expect("authorize responds");
+    assert_eq!(text.status().as_u16(), 415);
+    assert_eq!(codes(), 0, "nothing above issued a code");
+
+    // The consent screen itself, saying where it is.
+    let own = client()
+        .post(&authorize)
+        .header(reqwest::header::COOKIE, &session)
+        .header(reqwest::header::ORIGIN, PUBLIC_URL)
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&decision)
+        .send()
+        .expect("authorize responds");
+    assert_eq!(own.status().as_u16(), 200);
+    assert_eq!(codes(), 1);
+}
+
+/// The session an application was handed does everything the person's does,
+/// except what only the person may: it cannot allow another application —
+/// whichever way it is presented. Otherwise one approval would be a licence
+/// to approve, and a day's session a chain of them with no person in it.
+#[test]
+fn the_session_an_application_holds_cannot_approve_another_application() {
+    let s = suite("mcp_oauth_chain", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let next_client = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let code = approved_code(&base, &session, &client_id);
+    let connected = body(code_exchange(&base, &client_id, &code, VERIFIER));
+    let access = connected["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let as_a_cookie = format!("{COOKIE}={access}");
+
+    // It is the person's session for everything their role is granted —
+    // presented either way.
+    let reads = |request: reqwest::blocking::RequestBuilder| -> bool {
+        request
+            .json(&json!({ "query": "{ note { id } }" }))
+            .send()
+            .expect("graphql responds")
+            .json::<Json>()
+            .expect("a JSON body")
+            .get("errors")
+            .is_none()
+    };
+    let graphql = format!("{base}/v1/graphql");
+    assert!(reads(client().post(&graphql).bearer_auth(&access)));
+    assert!(reads(
+        client()
+            .post(&graphql)
+            .header(reqwest::header::COOKIE, &as_a_cookie)
+    ));
+
+    // And it is not the person at their browser. `decide` sends exactly what
+    // the consent screen sends — a cookie and a decision.
+    let refused = decide(&base, Some(&as_a_cookie), &next_client, true);
+    assert_eq!(refused.status().as_u16(), 401);
+    assert_eq!(body(refused)["error"], json!("login_required"));
+    // The session a refresh hands over is an application's as well.
+    let refreshed = body(exchange(
+        &base,
+        &[
+            ("grant_type", "refresh_token"),
+            (
+                "refresh_token",
+                connected["refresh_token"]
+                    .as_str()
+                    .expect("a refresh token"),
+            ),
+            ("client_id", &client_id),
+        ],
+    ));
+    let refreshed_cookie = format!(
+        "{COOKIE}={}",
+        refreshed["access_token"].as_str().expect("a token")
+    );
+    assert_eq!(
+        decide(&base, Some(&refreshed_cookie), &next_client, true)
+            .status()
+            .as_u16(),
+        401
+    );
+    let codes: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_code", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(codes, 0, "no approval was recorded");
+
+    // The person's own session, the same way, still approves.
+    assert_eq!(
+        decide(&base, Some(&session), &next_client, true)
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+/// What somebody approved, they approved as the person their row was then.
+/// When their sessions are ended — here, by changing a password — an approval
+/// still on its way and an application already connected end with them.
+#[test]
+fn ending_a_persons_sessions_ends_what_they_approved() {
+    let s = suite("mcp_oauth_ended", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    // One application connected, and another approval not yet redeemed.
+    let code = approved_code(&base, &session, &client_id);
+    let connected = body(code_exchange(&base, &client_id, &code, VERIFIER));
+    let access = connected["access_token"].as_str().expect("a token");
+    let refresh = connected["refresh_token"]
+        .as_str()
+        .expect("a refresh token");
+    assert_eq!(
+        mcp(&base, Some(access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        200
+    );
+    let pending = approved_code(&base, &session, &client_id);
+    let left = || -> i64 {
+        database(&s)
+            .query_one(
+                "select (select count(*) from donat.auth_code) \
+                      + (select count(*) from donat.auth_refresh_token)",
+                &[],
+            )
+            .expect("count")
+            .get(0)
+    };
+    assert_eq!(left(), 2);
+    // Kept aside, to be written back below as an exchange already under way
+    // would have written them: after the sessions were ended.
+    database(&s)
+        .batch_execute(
+            "create table public.kept_code as select * from donat.auth_code; \
+             create table public.kept_refresh as select * from donat.auth_refresh_token",
+        )
+        .expect("keeping the grants aside");
+
+    let changed = client()
+        .post(format!("{base}/auth/password"))
+        .header(reqwest::header::COOKIE, &session)
+        .json(&json!({
+            "current_password": PASSWORD,
+            "new_password": "a brand new long password"
+        }))
+        .send()
+        .expect("the engine responds");
+    assert_eq!(changed.status().as_u16(), 200);
+    let renewed = cookie_pair(&changed, COOKIE).expect("a new session");
+    // Gone, in the transaction that changed the row — counted before anything
+    // tries to redeem them, so it is the change that removed them.
+    assert_eq!(left(), 0);
+
+    // The other half of the rule. A grant written *after* the sessions ended
+    // — the successor an exchange already under way records a moment later —
+    // was never there for the change to remove. It is as new a row as any,
+    // and it still descends from a session that has ended.
+    database(&s)
+        .batch_execute(
+            "insert into donat.auth_code \
+               (code_hash, client_id, user_id, user_role, redirect_uri, code_challenge, \
+                session_issued_at) \
+             select code_hash, client_id, user_id, user_role, redirect_uri, code_challenge, \
+                    session_issued_at from public.kept_code; \
+             insert into donat.auth_refresh_token \
+               (token_hash, client_id, user_id, user_role, session_issued_at) \
+             select token_hash, client_id, user_id, user_role, session_issued_at \
+             from public.kept_refresh",
+        )
+        .expect("writing the grants back, newly dated");
+    assert_eq!(left(), 2);
+
+    let invalid_grant = |response: reqwest::blocking::Response, what: &str| {
+        assert_eq!(response.status().as_u16(), 400, "{what}");
+        assert_eq!(body(response)["error"], json!("invalid_grant"), "{what}");
+    };
+    invalid_grant(
+        code_exchange(&base, &client_id, &pending, VERIFIER),
+        "a code approved before the password changed",
+    );
+    invalid_grant(
+        exchange(
+            &base,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", &client_id),
+            ],
+        ),
+        "a refresh token issued before the password changed",
+    );
+    assert_eq!(
+        mcp(&base, Some(access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        401,
+        "the session the application held"
+    );
+    // And a refused grant leaves no successor behind to try next.
+    assert_eq!(left(), 0);
+
+    // The person, signed in again, connects again.
+    let code = approved_code(&base, &renewed, &client_id);
+    assert_eq!(
+        code_exchange(&base, &client_id, &code, VERIFIER)
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+/// Whoever writes the row — here nobody the engine knows about, a statement
+/// straight to the database, as a deployment's own operator role would do
+/// through its permissions — the applications connected for it end with the
+/// change. The rule is the table's, not any one writer's.
+#[test]
+fn a_changed_row_ends_its_applications_whoever_changed_it() {
+    let s = suite("mcp_oauth_row", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    signed_in(&s, &base, "ada@example.test");
+    let left = || -> i64 {
+        database(&s)
+            .query_one(
+                "select (select count(*) from donat.auth_code) \
+                      + (select count(*) from donat.auth_refresh_token)",
+                &[],
+            )
+            .expect("count")
+            .get(0)
+    };
+    // Sign in for the row as it stands, connect one application and leave one
+    // approval on its way.
+    let connect = || {
+        let response = client()
+            .post(format!("{base}/auth/login"))
+            .json(&json!({ "email": "ada@example.test", "password": PASSWORD }))
+            .send()
+            .expect("the engine responds");
+        assert_eq!(response.status().as_u16(), 200);
+        let session = cookie_pair(&response, COOKIE).expect("a session");
+        let code = approved_code(&base, &session, &client_id);
+        assert_eq!(
+            code_exchange(&base, &client_id, &code, VERIFIER)
+                .status()
+                .as_u16(),
+            200
+        );
+        approved_code(&base, &session, &client_id);
+        assert_eq!(left(), 2);
+    };
+    let change = |statement: &str| {
+        database(&s)
+            .batch_execute(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    };
+
+    connect();
+    // A change that is not about who the person is leaves them alone.
+    change("update donat.auth_user set user_alias = 'Ada'");
+    change("update donat.auth_user set updated_at = now(), blocked = blocked");
+    assert_eq!(left(), 2);
+    change("delete from donat.auth_code; delete from donat.auth_refresh_token");
+
+    for (ends_them, puts_it_back) in [
+        (
+            "update donat.auth_user set tenant_id = 'another'",
+            "update donat.auth_user set tenant_id = null",
+        ),
+        (
+            "update donat.auth_user set user_role = 'auditor'",
+            "update donat.auth_user set user_role = 'operator'",
+        ),
+        (
+            "update donat.auth_user set sessions_valid_after = clock_timestamp()",
+            "select 1",
+        ),
+        (
+            "update donat.auth_user set blocked = true",
+            "update donat.auth_user set blocked = false",
+        ),
+    ] {
+        connect();
+        change(ends_them);
+        assert_eq!(left(), 0, "{ends_them}");
+        change(puts_it_back);
+    }
+
+    // And a row that is deleted takes them with it.
+    connect();
+    change("delete from donat.auth_user");
+    assert_eq!(left(), 0);
+}
+
+/// Signing out forgets one browser's cookie. Signing out everywhere ends the
+/// account's sessions wherever they are held — every browser, and every
+/// application the person connected — and only the person can do it.
+#[test]
+fn signing_out_everywhere_ends_every_session_and_every_connected_application() {
+    let s = suite("mcp_oauth_everywhere", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let here = signed_in(&s, &base, "ada@example.test");
+    let sign_in = || {
+        let response = client()
+            .post(format!("{base}/auth/login"))
+            .json(&json!({ "email": "ada@example.test", "password": PASSWORD }))
+            .send()
+            .expect("the engine responds");
+        assert_eq!(response.status().as_u16(), 200);
+        cookie_pair(&response, COOKIE).expect("a session")
+    };
+    let elsewhere = sign_in();
+    let code = approved_code(&base, &here, &client_id);
+    let connected = body(code_exchange(&base, &client_id, &code, VERIFIER));
+    let access = connected["access_token"].as_str().expect("a token");
+    let refresh = connected["refresh_token"]
+        .as_str()
+        .expect("a refresh token");
+
+    let everywhere = format!("{base}/auth/logout/everywhere");
+    let answers = |cookie: &str| -> bool {
+        let response = client()
+            .post(format!("{base}/v1/graphql"))
+            .header(reqwest::header::COOKIE, cookie)
+            .json(&json!({ "query": "{ note { id } }" }))
+            .send()
+            .expect("graphql responds")
+            .json::<Json>()
+            .expect("a JSON body");
+        response.get("errors").is_none()
+    };
+
+    // Nobody, and an application holding the person's session, cannot.
+    let nobody = client().post(&everywhere).send().expect("responds");
+    assert_eq!(nobody.status().as_u16(), 401);
+    let application = client()
+        .post(&everywhere)
+        .bearer_auth(access)
+        .send()
+        .expect("responds");
+    assert_eq!(application.status().as_u16(), 401);
+    assert_eq!(body(application)["error"], json!("not_signed_in"));
+    // Nor by sending the same token the way a browser sends the person's: it
+    // is still the application's, and says so.
+    let dressed_as_a_browser = client()
+        .post(&everywhere)
+        .header(reqwest::header::COOKIE, format!("{COOKIE}={access}"))
+        .send()
+        .expect("responds");
+    assert_eq!(dressed_as_a_browser.status().as_u16(), 401);
+    // Nor can a page somewhere else do it with the person's own cookie — a
+    // form on a neighbouring site needs nothing but to be opened.
+    for elsewhere_says in [
+        ("Origin", "https://neighbour.example"),
+        ("Sec-Fetch-Site", "same-site"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ] {
+        let forged = client()
+            .post(&everywhere)
+            .header(reqwest::header::COOKIE, &here)
+            .header(elsewhere_says.0, elsewhere_says.1)
+            .send()
+            .expect("responds");
+        assert_eq!(forged.status().as_u16(), 401, "{elsewhere_says:?}");
+    }
+    assert!(answers(&here) && answers(&elsewhere));
+    assert_eq!(
+        mcp(&base, Some(access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // The person can.
+    let out = client()
+        .post(&everywhere)
+        .header(reqwest::header::COOKIE, &here)
+        .send()
+        .expect("responds");
+    assert_eq!(out.status().as_u16(), 204);
+    assert!(
+        out.headers()
+            .get(reqwest::header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(
+                |cookie| cookie.starts_with(&format!("{COOKIE}=;")) && cookie.contains("Max-Age=0")
+            ),
+        "this browser's cookie is cleared too"
+    );
+    assert!(!answers(&here), "this browser");
+    assert!(!answers(&elsewhere), "the other browser");
+    let challenged = mcp(&base, Some(access), "tools/list", json!({}));
+    assert_eq!(challenged.status().as_u16(), 401, "the application");
+    let refused = exchange(
+        &base,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", &client_id),
+        ],
+    );
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(body(refused)["error"], json!("invalid_grant"));
+
+    // It ended sessions, not the account.
+    assert!(answers(&sign_in()));
+}
+
+/// Registering and exchanging are open to anybody, so each is counted per
+/// client: one client does not get to fill a table or to guess without end.
+#[test]
+fn registrations_and_token_requests_are_bounded_per_client() {
+    let s = suite("mcp_oauth_bounded", &[]);
+    let base = s.base_url();
+    let too_many = |response: reqwest::blocking::Response, what: &str| {
+        assert_eq!(response.status().as_u16(), 429, "{what}");
+        assert!(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|seconds| seconds.parse::<u64>().ok())
+                .is_some_and(|seconds| seconds > 0),
+            "{what}: says when to come back"
+        );
+        assert_eq!(
+            body(response)["error"],
+            json!("too_many_requests"),
+            "{what}"
+        );
+    };
+
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    for _ in 1..100 {
+        register(&base, &[REDIRECT]);
+    }
+    too_many(
+        client()
+            .post(format!("{base}/oauth/register"))
+            .json(&json!({ "redirect_uris": [REDIRECT] }))
+            .send()
+            .expect("register responds"),
+        "the hundred-and-first registration",
+    );
+    let registered: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_client", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(registered, 100);
+
+    for _ in 0..100 {
+        assert_eq!(
+            code_exchange(&base, &client_id, "not-a-code", VERIFIER)
+                .status()
+                .as_u16(),
+            400
+        );
+    }
+    too_many(
+        code_exchange(&base, &client_id, "not-a-code", VERIFIER),
+        "the hundred-and-first guess",
+    );
+}
+
+/// A registration or a sign-in larger than any real one is not read, and an
+/// address longer than an address is answered as a wrong one.
+#[test]
+fn a_sign_in_route_does_not_read_a_body_larger_than_a_sign_in() {
+    let s = suite("mcp_oauth_body", &[]);
+    let base = s.base_url();
+    let large = "a".repeat(64 * 1024);
+    for (path, body) in [
+        (
+            "/oauth/register",
+            json!({ "client_name": large, "redirect_uris": [REDIRECT] }),
+        ),
+        ("/auth/login", json!({ "email": large, "password": "x" })),
+    ] {
+        let response = client()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .expect("the engine responds");
+        assert_eq!(response.status().as_u16(), 413, "{path}");
+    }
+    // Small enough to be read, and too long to be anybody's address.
+    let long = client()
+        .post(format!("{base}/auth/login"))
+        .json(&json!({ "email": "a".repeat(300), "password": "x" }))
+        .send()
+        .expect("the engine responds");
+    assert_eq!(long.status().as_u16(), 401);
+}
+
+/// A refresh token is a note that somebody approved, not a right of its own:
+/// it works once, hands over its successor, and redeems nothing once the
+/// person is blocked — at which point the session it last issued ends too,
+/// and the client is challenged again.
+#[test]
+fn a_refresh_token_rotates_and_ends_with_the_person() {
+    let s = suite("mcp_oauth_refresh", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let code = approved_code(&base, &session, &client_id);
+    let first = body(code_exchange(&base, &client_id, &code, VERIFIER));
+    let first_refresh = first["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+
+    let refresh = |token: &str, client: &str| {
+        exchange(
+            &base,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", token),
+                ("client_id", client),
+            ],
+        )
+    };
+
+    // Another client cannot use it — and trying spends it.
+    let other_client = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let code = approved_code(&base, &session, &client_id);
+    let spare = body(code_exchange(&base, &client_id, &code, VERIFIER));
+    let spare_refresh = spare["refresh_token"].as_str().expect("a refresh token");
+    assert_eq!(refresh(spare_refresh, &other_client).status().as_u16(), 400);
+    assert_eq!(refresh(spare_refresh, &client_id).status().as_u16(), 400);
+
+    // Used by its client, it yields a new session and its own successor.
+    let second = refresh(&first_refresh, &client_id);
+    assert_eq!(second.status().as_u16(), 200);
+    let second = body(second);
+    let second_access = second["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let second_refresh = second["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+    assert_ne!(second_refresh, first_refresh);
+    assert_eq!(
+        refresh(&first_refresh, &client_id).status().as_u16(),
+        400,
+        "a refresh token works once"
+    );
+    assert_eq!(
+        mcp(&base, Some(&second_access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        200
+    );
+    // Stored hashed: the table holds nothing that is the token.
+    let stored: Vec<String> = database(&s)
+        .query("select token_hash from donat.auth_refresh_token", &[])
+        .expect("reading refresh tokens")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(!stored.is_empty());
+    assert!(stored.iter().all(|hash| hash != &second_refresh));
+
+    // The person is blocked. The refresh token redeems nothing, and a client
+    // presenting the session it holds is told the token is no longer good.
+    database(&s)
+        .batch_execute("update donat.auth_user set blocked = true")
+        .expect("blocking the user");
+    let refused = refresh(&second_refresh, &client_id);
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(body(refused)["error"], json!("invalid_grant"));
+    // The sessions already issued end too — as soon as this replica looks at
+    // the row again, which it does within the few seconds it remembers one
+    // for. Waited for as the outcome, not as a length of time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let challenged = loop {
+        let response = mcp(
+            &base,
+            Some(first["access_token"].as_str().expect("a token")),
+            "tools/list",
+            json!({}),
+        );
+        if response.status().as_u16() == 401 {
+            break response;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a blocked person's session is still answered"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let challenge = challenged
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|value| value.to_str().ok())
+        .expect("a challenge")
+        .to_string();
+    assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
+}
+
+/// A deployment that serves MCP to the unauthorized role keeps doing so: a
+/// client nothing authenticates is answered as that role, not challenged.
+#[test]
+fn an_endpoint_open_to_the_unauthorized_role_is_not_challenged() {
+    let s = suite(
+        "mcp_oauth_public",
+        &[("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "operator")],
+    );
+    let base = s.base_url();
+    let answered = mcp(&base, None, "tools/list", json!({}));
+    assert_eq!(answered.status().as_u16(), 200);
+    assert!(
+        answered
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .is_none()
+    );
+}
+
+/// A deployment whose callers are recognised by an authentication hook keeps
+/// every answer it had: the hook is entitled to recognise a caller by
+/// whatever it likes, so the engine's login beside it challenges nobody the
+/// hook might have answered.
+#[test]
+fn a_deployment_with_an_authentication_hook_is_not_challenged() {
+    // No `no_authentication()`: the harness's own hook turns a role header
+    // into a session, as a deployment's hook would turn whatever it reads.
+    let s = Suite::new("mcp_oauth_hook")
+        .env("DONAT_AUTH_PUBLIC_URL", PUBLIC_URL)
+        .env("DONAT_AUTH_SESSION_KEY", SESSION_KEY)
+        .start();
+    s.install_table(&TableFixture {
+        name: "note",
+        columns: NOTE_COLUMNS,
+        rows: vec![vec![json!(1), json!("visible to the operator")]],
+        role: "operator",
+        allow_aggregations: false,
+        mutations: false,
+    });
+    let base = s.base_url();
+    let request = |headers: &[(&str, &str)]| {
+        let mut request = client()
+            .post(format!("{base}/mcp"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send().expect("mcp responds")
+    };
+    let unchallenged = |response: &reqwest::blocking::Response, what: &str| {
+        assert!(
+            response
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .is_none(),
+            "{what} is not challenged"
+        );
+    };
+
+    let recognised = request(&[("X-Donat-Role", "operator")]);
+    unchallenged(&recognised, "a caller the hook recognises");
+    assert_eq!(recognised.status().as_u16(), 200);
+    unchallenged(&request(&[]), "a caller presenting nothing");
+    unchallenged(
+        &request(&[("Authorization", "Bearer somebody-elses-token")]),
+        "a token this engine did not issue",
+    );
+}
+
+/// A deployment that also verifies another issuer's tokens: a caller bringing
+/// one is answered as before, with the response its clients already handle.
+/// A caller bringing nothing is told to sign in — a token verifier has no
+/// answer for a request that presents no token, and the login is on.
+#[test]
+fn a_caller_with_another_issuers_token_is_not_challenged() {
+    const OUTSIDE_KEY: &str = "conformance-outside-issuer-key-0123456789abcdef";
+    let jwt = json!({
+        "type": "HS256",
+        "key": OUTSIDE_KEY,
+        "claims_map": {
+            "x-donat-allowed-roles": { "path": "$.roles" },
+            "x-donat-default-role": { "path": "$.roles[0]" }
+        }
+    })
+    .to_string();
+    let s = suite("mcp_oauth_outside", &[("DONAT_GRAPHQL_JWT_SECRET", &jwt)]);
+    let base = s.base_url();
+    let sign = |claims: Json| {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(OUTSIDE_KEY.as_bytes()),
+        )
+        .expect("signing")
+    };
+    let exp = 4_102_444_800u64; // 2100-01-01
+
+    let good = mcp(
+        &base,
+        Some(&sign(json!({ "roles": ["operator"], "exp": exp }))),
+        "tools/list",
+        json!({}),
+    );
+    assert_eq!(good.status().as_u16(), 200);
+    // One the outside issuer's verifier refuses keeps the answer it had:
+    // whatever it is, it is not a challenge to sign in here.
+    let expired = mcp(
+        &base,
+        Some(&sign(json!({ "roles": ["operator"], "exp": 1_000 }))),
+        "tools/list",
+        json!({}),
+    );
+    assert!(
+        expired
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .is_none()
+    );
+    assert_ne!(expired.status().as_u16(), 401);
+
+    let nothing = mcp(&base, None, "tools/list", json!({}));
+    assert_eq!(nothing.status().as_u16(), 401);
+    assert!(
+        nothing
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .is_some()
+    );
+}
+
+/// The verifier constant really is the secret half of the challenge constant:
+/// the cases above are only meaningful if the pair is a pair.
+#[test]
+fn the_fixture_verifier_and_challenge_are_a_pair() {
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(VERIFIER.as_bytes())),
+        CHALLENGE
+    );
+}

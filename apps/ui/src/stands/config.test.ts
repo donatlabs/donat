@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { standFromConfig, standsFromEnv } from './config';
-import { invitationLink } from './people';
+import { invitationLink, looksLikeAnAddress } from './people';
 
 const DEFAULTS = { graphqlUrl: '/v1/graphql', role: 'admin' };
 
@@ -113,6 +113,7 @@ describe('stands from configuration', () => {
     expect(invitations.selectFields).toEqual([
       'id',
       'user_id',
+      'purpose',
       'expires_at',
       'accepted_at',
       'created_at',
@@ -161,5 +162,21 @@ describe('stands from configuration', () => {
   it('accepts a single object as well as an array', () => {
     const stands = standsFromEnv(JSON.stringify({ role: 'support' }), DEFAULTS);
     expect(stands.map((s) => s.role)).toEqual(['support']);
+  });
+});
+
+describe('an address a person form will send', () => {
+  it('is something, an at sign, and something with a dot in it', () => {
+    for (const address of ['ada@example.test', ' ada@example.test ', 'a.b+c@sub.example.co']) {
+      expect(looksLikeAnAddress(address), address).toBe(true);
+    }
+  });
+
+  it('is not a word, half an address, or a sentence', () => {
+    // The engine's table refuses each of these with a constraint's name; the
+    // form refuses them first, in words.
+    for (const notOne of ['dawdaw', '', 'ada@', '@example.test', 'ada@localhost', 'a b@example.test', 'a@b@example.test']) {
+      expect(looksLikeAnAddress(notOne), JSON.stringify(notOne)).toBe(false);
+    }
   });
 });

@@ -37,7 +37,7 @@ conformance harness (`crates/conformance`).
 | `crates/ir` | Intermediate representation — the SQL-free boundary |
 | `crates/sqlgen` | IR → one Postgres SQL statement (insta snapshot tests) |
 | `crates/storage` | File attachments: the resolved S3-compatible store and the URL signing shared by planner and server |
-| `crates/server` | axum server: `/v1/graphql` (+ws), relay, `/api/rest` (RESTified endpoints), `/mcp` (MCP server), the engine's own login (`/auth/*` password, registration, invitations; `/sso/*` single sign-on); `migrate`/`validate`/`auth`. No runtime admin/`run_sql` API (deleted) |
+| `crates/server` | axum server: `/v1/graphql` (+ws), relay, `/api/rest` (RESTified endpoints), `/mcp` (MCP server), the engine's own login (`/auth/*` password, registration, invitations, recovery; `/sso/*` single sign-on; `/oauth/*` the authorization server MCP clients sign in through); `migrate`/`validate`/`auth`. No runtime admin/`run_sql` API (deleted) |
 | `crates/testkit` | Test stand + the `*_test.yaml` runner behind `donat test`; the stubs and matching `crates/conformance` shares |
 | `crates/conformance` | Native conformance harness + fixtures (the conformance source of truth) |
 | `apps/ui` | Platform UI (`@refinest/*` + React) over the engine's GraphQL. Its own npm project, outside the Cargo workspace and `make test`. Not an admin surface — an ordinary role rendered; see `knowledgebase/platform/decisions/001-*` |

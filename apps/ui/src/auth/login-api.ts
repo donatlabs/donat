@@ -29,6 +29,8 @@ export interface LoginOptions {
   readonly password: boolean;
   /** Whether somebody may register themselves. */
   readonly signup: boolean;
+  /** Whether somebody who forgot their password may ask for a link. */
+  readonly recovery: boolean;
   /** The shortest password the deployment accepts, where it takes passwords. */
   readonly passwordMinLength: number | null;
   readonly sso: readonly SsoProvider[];
@@ -38,6 +40,8 @@ export interface LoginOptions {
 export interface Invitation {
   readonly email: string | null;
   readonly name: string | null;
+  /** A link the person asked for themselves, to replace a password they have. */
+  readonly recovery: boolean;
   readonly passwordMinLength: number | null;
 }
 
@@ -151,6 +155,7 @@ export async function loadLoginOptions(): Promise<LoginOptions | null> {
   return {
     password: body.password === true,
     signup: body.signup === true,
+    recovery: body.recovery === true,
     passwordMinLength: count(body.password_min_length),
     sso: sso.flatMap((entry: unknown) => {
       const provider = (entry ?? {}) as Record<string, unknown>;
@@ -180,8 +185,28 @@ export async function loadInvitation(id: string): Promise<Invitation> {
   return {
     email: text(body.email),
     name: text(body.name),
+    recovery: body.purpose === 'recovery',
     passwordMinLength: count(body.password_min_length),
   };
+}
+
+/**
+ * Ask for a link to choose a new password.
+ *
+ * The engine answers the same whoever the address belongs to — an account, no
+ * account, an account with no password — so this resolves the same way for
+ * all of them, and the screen can only say "if".
+ */
+export async function requestRecovery(email: string): Promise<void> {
+  await send('/recovery', { email });
+}
+
+/**
+ * End every session of the signed-in person's account: every browser, and
+ * every application they connected. This browser's cookie goes with them.
+ */
+export async function signOutEverywhere(): Promise<void> {
+  await send('/logout/everywhere', {});
 }
 
 export async function acceptInvitation(
@@ -221,12 +246,18 @@ export async function changePassword(change: {
  * `redirect` arrives in a URL anybody can write, and a sign-in screen that
  * forwards to whatever it says is an open redirect on the one page people
  * type a password into. The rule is the engine's own for the same parameter —
- * starts with one `/`, not two, carries no backslash and no control character
- * — and anything else is the start page.
+ * starts with one `/`, not two, carries no backslash and no control character,
+ * and is no longer than the engine will remember through a single sign-on —
+ * and anything else is the start page. The same rule on both sides, so that
+ * where somebody lands does not depend on how they signed in.
  */
+export const MAX_RETURN_PATH = 2000;
+
 export function safeRedirect(requested: string | null | undefined): string {
   if (
     typeof requested === 'string' &&
+    // Bytes, as the engine counts them.
+    new TextEncoder().encode(requested).length <= MAX_RETURN_PATH &&
     requested.startsWith('/') &&
     !requested.startsWith('//') &&
     !requested.includes('\\') &&
@@ -296,6 +327,8 @@ const SENTENCES: Record<string, string> = {
     'This account has no role on this deployment yet. Somebody who manages its people has to give it one.',
   password_disabled: 'This deployment does not sign anybody in with a password.',
   signup_disabled: 'This deployment does not let people register themselves.',
+  recovery_disabled:
+    'This deployment does not send password recovery links. Ask whoever manages its people for a new invitation.',
   invalid_email: 'That is not an email address.',
   email_not_allowed: 'This email address is not allowed to sign in here.',
   weak_password: 'That password is too short.',

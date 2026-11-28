@@ -113,6 +113,53 @@ address they typed, so nothing can restrict registration to a domain either —
 and an account somebody registered themselves is never linked to a single
 sign-on by its address, nor adopted by `donat auth user`.
 
+### Somebody forgot their password
+
+Without anything declared, somebody locked out is let back in the way they
+were let in: **a new invitation** for their row. Accepting it chooses a new
+password and ends every session they held.
+
+To let people do it themselves:
+
+```sh
+DONAT_AUTH_RECOVERY=true
+```
+
+opens `POST /auth/recovery` and puts "Forgot your password?" on the sign-in
+screen. The engine answers the same whatever the address is, and where an
+account signs in with a password at it, **records a link and sends nothing**:
+a row in `donat.auth_invitation` with `purpose = 'recovery'`, good for an
+hour, accepted at the same `/invitation/<id>` an invitation is. Asking does
+not sign anybody out; choosing the new password does. One account is recorded
+at most one link every five minutes and five a day, whoever asks.
+
+**Delivering the link is a declaration, not a service of the engine's.** The
+row carries everything the message needs — `id` (the link is
+`<public url>/invitation/<id>`), `email` (the address it is for, written by
+the table itself), `purpose`, `expires_at` — so an event trigger on the table
+hands it to whatever sends the deployment's mail:
+
+```yaml
+# metadata/databases/default/tables/donat_auth_invitation.yaml
+event_triggers:
+  - name: deliver_link
+    definition:
+      enable_manual: false
+      insert: { columns: "*" }
+    retry_conf: { num_retries: 3, interval_sec: 10, timeout_sec: 30 }
+    webhook: "{{MAIL_WEBHOOK_URL}}"
+```
+
+The same trigger delivers invitations (`purpose = 'invitation'`), so nobody
+copies a link by hand. **Turn `DONAT_AUTH_RECOVERY` on only together with
+that trigger**: without one, the screen promises a message that never comes.
+A role that may read `auth_invitation` sees the recovery links too — that is
+the fallback, and one more reason the table is granted as carefully as it is.
+
+Only a row that already has a password gets a recovery link. Somebody who
+signs in through a provider recovers at the provider, and is not handed a
+second way in by whoever can read their mail.
+
 ### Single sign-on
 
 Name a provider and people can sign in through it:
@@ -205,14 +252,49 @@ everything else.
 | `GET /auth/providers` | what a login page should offer: password, registration, which providers |
 | `POST /auth/login` `{email, password}` | sign in |
 | `POST /auth/signup` `{email, password, name?}` | register, when open |
-| `GET` / `POST /auth/invitation/{id}` | show an invitation / accept it with `{password, name?}` |
+| `GET` / `POST /auth/invitation/{id}` | show an invitation or recovery link / accept it with `{password, name?}` |
+| `POST /auth/recovery` `{email}` | ask for a recovery link, when `DONAT_AUTH_RECOVERY` is on; always `204` |
 | `POST /auth/password` `{current_password, new_password}` | change the caller's own password; ends their other sessions |
 | `GET /auth/session` | who this request is |
-| `GET` / `POST /auth/logout` | sign out |
+| `GET` / `POST /auth/logout` | sign out of this browser |
+| `POST /auth/logout/everywhere` | end every session of the caller's account — every browser, every connected application |
 | `GET /sso/login?provider=…&redirect=/path` | start single sign-on |
 
 A screen over these already exists: `apps/ui` — see `donat-platform-ui`. Do not
 build a login form by hand before checking it.
+
+### An agent signing in: MCP clients
+
+Where the login is on and MCP is served, an MCP client pointed at `/mcp` signs
+a person in **by itself**. There is nothing to configure and no token to paste:
+
+1. The client calls `/mcp` and is answered `401` with where to look.
+2. It discovers the engine as its authorization server, registers itself, and
+   opens a browser at `/oauth/authorize`.
+3. The person signs in (password or single sign-on) and sees who is asking and
+   where the answer goes — `/connect` in the panel — and allows it.
+4. The client exchanges the code it gets back for a token.
+
+That token **is a session of the person's**: the same one role, the same
+permissions, ended by the same things (blocked, role changed, password
+changed). So:
+
+- **There are no scopes.** An approved agent can do what the person can do. To
+  give an agent less, sign it in as an account whose role is granted less —
+  that is a role and its permissions, declared like any other.
+- **There is no list of connected applications to revoke one from.** Ending an
+  agent's access is ending the person's sessions — "Sign out everywhere" on
+  their account screen, or a changed password — or blocking the row. Each ends
+  every application they connected, at once.
+- **It needs the panel** — consent is a page — and the challenge is only sent
+  when nothing else could answer the request: a deployment that serves MCP to
+  `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` answers an unauthenticated client as that
+  role, and one with an authentication hook leaves the request to the hook.
+- **Behind a proxy, set `DONAT_AUTH_CLIENT_IP_HEADER`**, and have the proxy
+  *write* that header rather than pass a client's own through: registration
+  and the token endpoint are open to anybody and counted per client address.
+- A client that cannot do this flow still works the old way: send a session as
+  `Authorization: Bearer`.
 
 ## Somebody else's tokens
 
@@ -287,7 +369,11 @@ one more entry in the map.
 > anybody can create an account for themselves, or only people you invite.
 
 "Anybody can register" means `DONAT_AUTH_SIGNUP_ROLE`; "only people we invite"
-is the default and needs nothing.
+is the default and needs nothing. "What if somebody forgets their password?"
+is a fourth question only if the answer is "they sort it out themselves" —
+that is `DONAT_AUTH_RECOVERY` plus the trigger that delivers the link, and it
+needs something that sends mail. Otherwise whoever manages people sends them a
+new invitation.
 
 ## Checklist
 
@@ -301,7 +387,8 @@ is the default and needs nothing.
 5. `DONAT_AUTH_SIGNUP_ROLE` and `DONAT_SSO_DEFAULT_ROLE` are unset, or are
    roles a stranger may hold.
 6. `password_hash` is in no permission; `auth_invitation` is granted only to
-   roles trusted with every account.
+   roles trusted with every account. `DONAT_AUTH_RECOVERY` is on only where an
+   event trigger on `auth_invitation` delivers the link.
 7. Row filters compare `X-Donat-User-Id` against `donat.auth_user.user_id`, or
    the rows were created with the application's own ids.
 8. For each single sign-on provider, `<public url>/sso/callback` is registered

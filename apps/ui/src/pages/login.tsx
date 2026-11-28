@@ -86,9 +86,20 @@ export default function LoginPage(): ReactElement {
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="login-password" required>
-              Password
-            </Label>
+            <div className="flex items-baseline justify-between">
+              <Label htmlFor="login-password" required>
+                Password
+              </Label>
+              {options.recovery && (
+                <Link
+                  className="text-muted-foreground text-xs underline"
+                  data-testid="login-recover"
+                  to="/recover"
+                >
+                  Forgot your password?
+                </Link>
+              )}
+            </div>
             <Input
               id="login-password"
               type="password"

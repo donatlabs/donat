@@ -38,6 +38,30 @@ pub fn claims(
     tenancy_variable: Option<&str>,
     issued_at: u64,
 ) -> Json {
+    claims_for(config, user, role, tenancy_variable, issued_at, None)
+}
+
+/// The claim that says a session was handed to an application.
+///
+/// A session a person signed in for and one an application was handed are
+/// the same session for every permission — that is the point of them — and
+/// differ in exactly one respect: the things only the person may do. Allowing
+/// another application, and ending every session of the account, take a
+/// session that does not carry this claim. Without it, the token an
+/// application holds would do as well as the person's browser the moment it
+/// was sent as a cookie.
+const CLIENT_CLAIM: &str = "client_id";
+
+/// [`claims`], for a session handed to the application `client` when there is
+/// one.
+pub fn claims_for(
+    config: &AuthConfig,
+    user: &User,
+    role: &str,
+    tenancy_variable: Option<&str>,
+    issued_at: u64,
+    client: Option<&str>,
+) -> Json {
     let mut variables = json!({
         // One role, so there is nothing to select between and nothing a
         // header could pick that the sign-in did not resolve.
@@ -63,6 +87,9 @@ pub fn claims(
     if let Some(email) = &user.user_email {
         claims["email"] = json!(email);
     }
+    if let Some(client) = client {
+        claims[CLIENT_CLAIM] = json!(client);
+    }
     claims[CLAIMS_NAMESPACE] = variables;
     claims
 }
@@ -75,9 +102,22 @@ pub fn mint(
     tenancy_variable: Option<&str>,
     issued_at: u64,
 ) -> String {
+    mint_for(config, user, role, tenancy_variable, issued_at, None)
+}
+
+/// Sign a session for `user` under `role`, handed to the application `client`
+/// when there is one.
+pub fn mint_for(
+    config: &AuthConfig,
+    user: &User,
+    role: &str,
+    tenancy_variable: Option<&str>,
+    issued_at: u64,
+    client: Option<&str>,
+) -> String {
     jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-        &claims(config, user, role, tenancy_variable, issued_at),
+        &claims_for(config, user, role, tenancy_variable, issued_at, client),
         &jsonwebtoken::EncodingKey::from_secret(config.session_key()),
     )
     .expect("an HS256 token over a JSON object always encodes")
@@ -119,6 +159,9 @@ pub struct Issued {
     pub role: String,
     pub tenant: Option<String>,
     pub issued_at: i64,
+    /// The application this session was handed to, or `None` for one a
+    /// person signed in for themselves.
+    pub client: Option<String>,
 }
 
 impl Issued {
@@ -134,6 +177,12 @@ impl Issued {
                 .and_then(Json::as_str)
                 .map(str::to_string),
             issued_at: claims.get("iat")?.as_i64()?,
+            // Present in any form, it is an application's: a claim that is
+            // there and unreadable is not read as absent.
+            client: claims.get(CLIENT_CLAIM).map(|client| match client {
+                Json::String(client) => client.clone(),
+                other => other.to_string(),
+            }),
         })
     }
 }
@@ -398,7 +447,62 @@ mod tests {
             role: role.to_string(),
             tenant: tenant.map(str::to_string),
             issued_at: at,
+            client: None,
         }
+    }
+
+    /// A session handed to an application says so, in a claim this engine
+    /// signed — and one a person signed in for does not. It is the only
+    /// difference between them, and it is what the routes only a person may
+    /// use read: the same token sent as a cookie is still the application's.
+    #[test]
+    fn a_session_handed_to_an_application_says_whose_it_is() {
+        let config = config(URL, KEY);
+        let verifier = JwtConfig::from_env_value(&config.verifier()).expect("a usable verifier");
+
+        let theirs = mint(&config, &user(), "operator", None, now());
+        let own = Issued::from_verified(&theirs, "operator").expect("a session");
+        assert_eq!(own.client, None);
+
+        let handed = mint_for(
+            &config,
+            &user(),
+            "operator",
+            None,
+            now(),
+            Some("0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11"),
+        );
+        let application = Issued::from_verified(&handed, "operator").expect("a session");
+        assert_eq!(
+            application.client.as_deref(),
+            Some("0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11")
+        );
+        // Otherwise the same session: the same person, the same role, and the
+        // ordinary verifier takes it.
+        assert_eq!(application.user_id, own.user_id);
+        assert_eq!(
+            verifier
+                .session(&handed, None, false)
+                .expect("a verified session")
+                .role,
+            "operator"
+        );
+
+        // A claim that is there in a shape nobody expected is still there.
+        let mut odd = claims(&config, &user(), "operator", None, now());
+        odd["client_id"] = serde_json::json!(7);
+        let odd = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &odd,
+            &jsonwebtoken::EncodingKey::from_secret(config.session_key()),
+        )
+        .expect("a token");
+        assert!(
+            Issued::from_verified(&odd, "operator")
+                .expect("a session")
+                .client
+                .is_some()
+        );
     }
 
     fn standing(role: Option<&str>) -> Standing {

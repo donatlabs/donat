@@ -92,7 +92,7 @@ them (`src/stands/people.ts` is where they are declared):
 
 | | `donat_auth_user` | `donat_auth_invitation` |
 |---|---|---|
-| select | `user_id`, `user_email`, `user_alias`, `user_role`, `tenant_id`, `blocked`, `created_at` | `id`, `user_id`, `expires_at`, `accepted_at`, `created_at` |
+| select | `user_id`, `user_email`, `user_alias`, `user_role`, `tenant_id`, `blocked`, `created_at` | `id`, `user_id`, `purpose`, `expires_at`, `accepted_at`, `created_at` |
 | insert | `user_email`, `user_alias`, `user_role`, `tenant_id` — only the ones somebody typed | `user_id` |
 | update | `user_alias`, `user_role`, `tenant_id`, `blocked` | — |
 | delete | by `user_id` | by `id` |
@@ -150,15 +150,16 @@ root fields its mapping named.
 ## Signing in
 
 The engine keeps its own users and signs them in; the panel's screens are what
-that looks like. Four routes are hand-written for it, and everything about them
+that looks like. Five routes are hand-written for it, and everything about them
 comes from the engine at run time rather than from the build:
 
 | Route | What it does |
 |---|---|
 | `/login` | asks `GET /auth/providers` what this deployment offers, and shows exactly that: an email-and-password form, one **Continue with …** button per single sign-on provider, or both |
 | `/signup` | registers, where the deployment names a role for new accounts; says registration is closed where it does not |
-| `/invitation/<id>` | shows whose invitation it is and lets them choose a password, which also signs them in |
-| `/account` | inside the shell: who is signed in, changing the password, signing out |
+| `/invitation/<id>` | shows whose invitation it is and lets them choose a password, which also signs them in; the same page for a recovery link, worded as choosing a new one |
+| `/recover` | asks for a recovery link, where the deployment sends them (`DONAT_AUTH_RECOVERY`); says who can help where it does not |
+| `/account` | inside the shell: who is signed in, changing the password, signing out — of this browser, or everywhere |
 
 **A password** is posted to `/auth/login` and the engine answers with the
 session cookie. **Single sign-on** is a link, not a request: the button goes to
@@ -214,9 +215,40 @@ What it offers follows what the engine says about the account. Somebody who
 only ever signed in through a provider has no password to change and is told
 so, rather than shown a form the engine would refuse.
 
-There is no "forgot my password" screen, because the engine sends no mail.
-Somebody locked out is let back in by whoever manages the deployment's people:
-a new invitation for the same person sets a new password.
+**Sign out everywhere** ends every session of the account — other browsers,
+and every application the person allowed to act as them — and then signs this
+browser out too. It is what somebody with no password to change has instead,
+and what to press after connecting an application they regret.
+
+**A forgotten password.** Where the deployment sets `DONAT_AUTH_RECOVERY`, the
+sign-in screen links to `/recover`: the person gives an address, and the
+screen says a link is on its way *if* an account signs in with a password
+there — it cannot know, because the engine answers the same either way. The
+engine records the link and sends no mail; the deployment's event trigger on
+`donat.auth_invitation` delivers it, and the Invitations screen shows it
+(`Why: recovery`) to a role that may read the table. Where the deployment does
+not set it, there is no link on the sign-in screen and `/recover` says so:
+somebody locked out is let back in by whoever manages the deployment's people,
+with a new invitation for the same person.
+
+## Connecting an application
+
+`/connect` is where the engine sends a person whom an application asked to act
+for — an agent's MCP client that was told to sign in. The engine has already
+checked that the application registered itself and that its answer would go to
+an address it registered; the screen is the one decision left: it says who is
+asking, where the answer will be sent and which account and role the
+application would act as, and offers Allow and Deny.
+
+Allowing shares no password and not this browser's session. The application
+gets a session of its own for the same account — it can do what the person can
+do, under their role, until they are blocked or signed out of everything.
+Somebody who is not signed in is sent to sign in first and comes back to the
+same request. The page works on its own address, outside the shell, because
+the person arrives from another program.
+
+A deployment needs nothing configured for it beyond the engine's login and its
+MCP surface.
 
 ## Configuration
 
@@ -278,8 +310,26 @@ signing out, the session cookie being one no script can read, registration
 being closed where the deployment keeps it closed, both people screens, making
 and removing a person, an invitation accepted at its link and refused the
 second time, an account nobody gave a role, somebody blocked being signed out,
-and a password changed on the account screen being the only one that works
-afterwards.
+a password changed on the account screen being the only one that works
+afterwards, signing out everywhere signing the other browser out, a forgotten
+password replaced at a link asked for from the sign-in screen, and an
+application being connected — refused at `/mcp`, approved on `/connect`, and
+answered with the token it was handed.
+
+Without containers, against a debug build of the engine and the Postgres the
+conformance harness uses:
+
+```
+npm run build
+e2e/stack.sh up            # password only, registration closed
+PANEL_URL=http://localhost:5180 PANEL_PASSWORD=e2e-operator-passphrase-2026 npm run e2e
+e2e/stack.sh up open       # registration open, a provider named
+PANEL_URL=http://localhost:5180 PANEL_PASSWORD=e2e-operator-passphrase-2026 npx playwright test e2e/signing-in.spec.ts
+e2e/stack.sh down
+```
+
+A deployment either offers registration and a provider or it does not, and the
+cases about each skip on the other; the two runs together run every case.
 
 They are here because none of it can be asserted anywhere else. A session
 cookie is `HttpOnly`, an invitation is a row whose id is a link, and whether a

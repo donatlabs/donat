@@ -196,11 +196,35 @@ What we pay:
   engine now accepts passwords and mints tokens, so it owns what 010 listed as
   the cost of doing so. What exists: a salted, iterated hash; identical,
   constant-time-shaped answers for every failed login; throttling per address
-  and per peer; sessions that end with their row. What does not: a second
-  factor, passkeys, email verification, password recovery by email, lockout
-  that survives a restart, signing-key rotation without signing everybody out.
-  Each is its own decision. A deployment that needs them today signs people in
-  through a provider that has them.
+  and per peer; sessions that end with their row; "sign out everywhere"; and
+  a recovery link for a forgotten password (below). What does not, by
+  decision rather than by omission: a second factor, passkeys, lockout that
+  survives a restart, signing-key rotation without signing everybody out. The
+  behaviour this login was modelled on has no second factor either; a
+  deployment that needs one signs people in through a provider that has it,
+  and switches the password off (`DONAT_AUTH_PASSWORD=false`). Adding one here
+  is its own decision, with its own enrolment, recovery and lock-out story.
+- **Recovery is recorded, not sent.** `DONAT_AUTH_RECOVERY=true` opens
+  `POST /auth/recovery`, which answers `204` whatever the address is and, for
+  a row that signs in with a password, records an invitation with
+  `purpose = 'recovery'` that lasts an hour. The engine has no mailer and does
+  not grow one: the row — which carries the address, written by the table's
+  own trigger — is the event, and the deployment's event trigger on
+  `donat.auth_invitation` delivers it. Off by default, because an engine that
+  recorded links nobody sends would be promising mail that never comes.
+  Anybody can ask about anybody's address, so what a stranger can do with
+  that is bounded where every replica agrees, in the table: asking changes
+  nothing about the account (only accepting a link ends its sessions); nothing
+  is recorded within five minutes of the last link, nor past five in a day;
+  and a later request never withdraws a link already sent. The answer is
+  given before anything is looked up, so it takes as long, and fails as
+  rarely, for an account as for nobody. A link is good only while the row
+  still has the address it was made for. With recovery on, *reading*
+  `donat.auth_invitation` is enough to take any account with a password —
+  anybody can cause the link to be made — which is one more reason that table
+  is granted to nobody a deployment would not trust with all of its users.
+  Without recovery, somebody locked out is sent a new invitation by whoever
+  manages people, which is the same right by another hand.
 - **The throttle and the liveness cache are per replica and in memory.** Ten
   replicas admit ten times the guesses, and a block takes a few seconds to
   reach each. Both are bounded and stated; neither is a lockout. Behind a
@@ -208,8 +232,12 @@ What we pay:
   clients apart at all.
 - **Signing out forgets a cookie, not a token.** A session copied out as a
   bearer — or forwarded to an action's handler by `forward_client_headers` —
-  is honoured until it expires or its row changes. Ending it everywhere is a
-  password change today.
+  is honoured until it expires or its row changes. Ending it everywhere is
+  `POST /auth/logout/everywhere` ("Sign out everywhere" on the account
+  screen), which moves `sessions_valid_after` for the caller's own row — from
+  the person at their own browser only: not a bearer, not a session an
+  application was handed (016), not a page on another site — or a password
+  change.
 - **Registration tells a stranger whether an address has an account**
   (`email_taken`), which the login is careful not to. Without email
   verification there is nothing else to answer, and an open registration is

@@ -59,6 +59,8 @@ each.
 | `POST /auth/password` | `{current_password, new_password}` for the signed-in user; ends other sessions |
 | `GET /auth/session` | who this request is (unchanged shape: `authenticated`, `role`, `roles`, `tenant`) + `user` for an engine session |
 | `GET|POST /auth/logout` | clears the cookie |
+| `POST /auth/logout/everywhere` | ends every session of the caller's row — the person at their own browser only: no bearer, no session handed to an application, same origin |
+| `POST /auth/recovery` `{email}` | when `DONAT_AUTH_RECOVERY=true`: always `204`, answered before anything is looked up; records a `purpose='recovery'` invitation (1 hour) for a row with a password, at most one per five minutes and five a day |
 | `GET /sso/login?provider=&redirect=` | starts a run (state + PKCE, always) |
 | `GET /sso/callback` | provider → user row → session |
 
@@ -72,8 +74,11 @@ JSON POST routes require `Content-Type: application/json`.
 `blocked`, `sessions_valid_after`, `metadata`, timestamps. A refused single
 sign-on sends the browser to the panel's `/login?error=<code>`.
 
-`donat.auth_invitation`: `id` uuid pk, `user_id` fk, `expires_at`,
-`accepted_at`, `created_at`.
+`donat.auth_invitation`: `id` uuid pk, `user_id` fk, `purpose`
+(`invitation` | `recovery`), `email` (the row's address, written by a trigger
+so the row is the whole message for whatever delivers it), `expires_at`,
+`accepted_at`, `created_at`. The engine sends no mail: a deployment's event
+trigger on this table delivers the link.
 
 Neither has a management API. A deployment tracks them and grants a role
 permissions, or uses the deploy-time CLI:
@@ -115,11 +120,45 @@ throttled per address and per peer in memory (10 in 15 minutes).
 7. [x] Compose files, petshop example, skills, ADRs, CLAUDE.md.
 8. [x] Full verification + one independent review of the whole range.
 
+## MCP clients (ADR api-surfaces/016)
+
+Where the login is on and MCP is served, the engine is the OAuth 2.1
+authorization server for `/mcp` (`crates/server/src/auth/oauth.rs`):
+
+| Route | |
+|---|---|
+| `POST /mcp` with no session | `401` + `WWW-Authenticate: Bearer resource_metadata="…"` |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 |
+| `POST /oauth/register` | RFC 7591, public clients, open, throttled |
+| `GET /oauth/authorize` | checks client + redirect, hands the browser to the panel's `/connect`; issues nothing and never redirects to a client |
+| `GET /oauth/client` | who is asking and the whole address the answer goes to, for the consent screen |
+| `POST /oauth/authorize` | the person's answer (the person at their own browser: no bearer, no session handed to an application — those carry a signed `client_id` claim; JSON; same origin) → `{redirect_to}` |
+| `POST /oauth/token` | `authorization_code` (+PKCE S256) or `refresh_token` → the person's session |
+
+Tables: `donat.auth_client`, `donat.auth_code`, `donat.auth_refresh_token`
+(codes and refresh tokens stored hashed, single-use). A grant carries
+`session_issued_at`, the issue time of the session that approved it, down its
+whole line of refresh tokens, and redeems nothing once that session has been
+ended; a trigger on `donat.auth_user` also deletes a row's codes and refresh
+tokens when it is blocked, changes role or tenant, or has its sessions ended.
+
+9. [x] MCP authorization server, consent screen, second independent review
+   (redirects before consent, cookie-only approval, grants ended with
+   sessions, body and address bounds) with a regression case per finding.
+10. [x] Sign out everywhere; password recovery recorded by the engine and
+    delivered by a declared event trigger; panel `/recover`.
+11. [x] Third independent review (an application's session presented as a
+    cookie; a grant written after sessions ended; a forged sign-out; recovery
+    as a mailbox flood and as an account oracle) with a regression case per
+    finding.
+
 ## Not in this work
 
-- OAuth discovery for MCP clients (`401` + `WWW-Authenticate` +
-  `/.well-known/oauth-protected-resource` on `/mcp`, dynamic client
-  registration). An MCP client presents a session as a bearer today.
-- A second factor, passkeys, email verification, password recovery by email.
-- Several roles per person.
-- Signing-key rotation without signing everybody out.
+- A second factor and passkeys. This is a boundary, not a gap: the behaviour
+  this login follows has neither, and a deployment that needs one signs
+  people in through a provider that has it and turns the password off.
+- Sending mail. Recovery and invitation links are rows; delivery is the
+  deployment's event trigger.
+- Several roles per person; scopes or per-application revocation for MCP
+  clients; signing-key rotation without signing everybody out.

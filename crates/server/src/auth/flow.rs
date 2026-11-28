@@ -16,6 +16,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 /// consumes it.
 const FLOW_COOKIE: &str = "donat_auth_flow";
 
+/// The longest return path a run remembers. It travels in the flow cookie,
+/// and a cookie a browser refuses for its size is a sign-in that fails as
+/// "no run in progress" with nothing to say why; past this, the browser is
+/// returned to the start page instead.
+const MAX_RETURN_PATH: usize = 2_000;
+
 /// How long a browser may take to finish a sign-in before the run expires.
 pub const FLOW_TTL_SECONDS: u64 = 600;
 
@@ -81,7 +87,8 @@ pub fn begin(
 pub fn local_redirect(requested: Option<&str>) -> String {
     match requested {
         Some(path)
-            if path.starts_with('/')
+            if path.len() <= MAX_RETURN_PATH
+                && path.starts_with('/')
                 && !path.starts_with("//")
                 && !path.contains('\\')
                 && !path.chars().any(|c| c.is_control()) =>
@@ -371,6 +378,11 @@ mod tests {
         for smuggled in ["/\t/evil.example", "/\n/evil.example", "/\r/evil.example"] {
             assert_eq!(local_redirect(Some(smuggled)), "/", "{smuggled:?}");
         }
+        // Too long to travel in the run's cookie.
+        assert_eq!(
+            local_redirect(Some(&format!("/{}", "a".repeat(MAX_RETURN_PATH)))),
+            "/"
+        );
         assert_eq!(local_redirect(Some("/a\u{0}b")), "/");
         assert_eq!(local_redirect(Some("/a\u{7f}b")), "/");
     }

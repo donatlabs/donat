@@ -149,6 +149,20 @@ table_tools:
 
 Served at `/mcp` (streamable HTTP).
 
+### Who an MCP client is
+
+An MCP call runs as a session, like every other call. Where the engine signs
+people in itself, an MCP client obtains that session **on its own**: `/mcp`
+answers an unauthenticated call with `401`, the client discovers the engine as
+its authorization server, and a person approves it on a consent screen. The
+session it gets is the person's — one role, the same permissions — so what an
+agent may do is decided where everything else is: by the role's permissions and
+by which tools `mcp.yaml` publishes to that role. There are no scopes to
+declare. See `donat-authentication`, "An agent signing in".
+
+To give an agent less than a person has, do not look for a setting: declare a
+role that is granted less, and sign the agent in as an account that holds it.
+
 ## The publishing checklist
 
 1. The permission exists and is right — publication does not grant anything.

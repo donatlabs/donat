@@ -205,7 +205,12 @@ fn an_invited_person_chooses_a_password_and_signs_in_with_it() {
     assert_eq!(shown.status().as_u16(), 200);
     assert_eq!(
         body(shown),
-        json!({ "email": "ada@example.test", "name": null, "password_min_length": 8 })
+        json!({
+            "email": "ada@example.test",
+            "name": null,
+            "purpose": "invitation",
+            "password_min_length": 8
+        })
     );
 
     // A password the policy refuses does not spend the invitation.
@@ -416,7 +421,13 @@ fn registration_creates_one_account_per_address_in_the_declared_role() {
     );
     assert_eq!(
         offered,
-        json!({ "password": true, "signup": true, "password_min_length": 12, "sso": [] })
+        json!({
+            "password": true,
+            "signup": true,
+            "recovery": false,
+            "password_min_length": 12,
+            "sso": []
+        })
     );
 
     for (email, password, status, error) in [
@@ -1134,6 +1145,300 @@ fn accepting_an_invitation_ends_the_rows_sessions_and_its_other_invitations() {
     );
 }
 
+/// Somebody who forgot their password asks for a link, the deployment's own
+/// event trigger carries it to them, and choosing a new password at it ends
+/// whatever was signed in under the old one. The engine sends nothing: the
+/// row it records is the whole message, address included.
+#[test]
+fn a_forgotten_password_is_replaced_through_a_link_the_deployment_delivers() {
+    use std::time::{Duration, Instant};
+
+    let s = configured("auth_recovery", &[("DONAT_AUTH_RECOVERY", "true")])
+        .no_authentication()
+        .with_event_webhook()
+        .start();
+    // What a deployment declares to have links delivered: an event trigger on
+    // the invitations table, to whatever sends its mail.
+    s.add_event_trigger(
+        &serde_json::from_value(json!({ "schema": "donat", "name": "auth_invitation" }))
+            .expect("a table name"),
+        serde_json::from_value(json!({
+            "name": "deliver_link",
+            "definition": { "enable_manual": false, "insert": { "columns": "*" } },
+            "webhook": "{{EVENT_WEBHOOK_HANDLER}}",
+            "retry_conf": { "num_retries": 0 },
+        }))
+        .expect("an event trigger"),
+    );
+    install(&s);
+    let base = s.base_url();
+    let stub = s.event_webhook().clone();
+    // Every recovery link delivered for `email` so far, oldest first. Waited
+    // for: the engine answers before it records, and the trigger delivers
+    // after that.
+    let delivered = |email: &str, expected: usize| -> Vec<Json> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let links: Vec<Json> = stub
+                .received()
+                .iter()
+                .map(|received| received.body["event"]["data"]["new"].clone())
+                .filter(|row| row["purpose"] == json!("recovery") && row["email"] == json!(email))
+                .collect();
+            if links.len() >= expected {
+                return links;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {expected} recovery links for {email}; got {}",
+                links.len()
+            );
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    };
+    // Everything a caller can see of an answer.
+    let ask = |email: &str| -> (u16, Option<String>, String) {
+        let response = post(&base, "/auth/recovery", &json!({ "email": email }));
+        (
+            response.status().as_u16(),
+            response
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            response.text().expect("a body"),
+        )
+    };
+    let accepted_quietly = (204, Some("no-store".to_string()), String::new());
+    let links_for = |email: &str| -> i64 {
+        database(&s)
+            .query_one(
+                "select count(*) from donat.auth_invitation \
+                 where purpose = 'recovery' and email = $1",
+                &[&email],
+            )
+            .expect("count")
+            .get(0)
+    };
+    let sql = |statement: &str| {
+        database(&s)
+            .batch_execute(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    };
+
+    assert_eq!(
+        body(
+            client()
+                .get(format!("{base}/auth/providers"))
+                .send()
+                .expect("providers")
+        )["recovery"],
+        json!(true)
+    );
+    let before = invited_and_signed_in(&s, &base, "ada@example.test", "operator");
+    invited_and_signed_in(&s, &base, "carol@example.test", "operator");
+    // Somebody invited who has not chosen a password yet has an invitation,
+    // not a password to recover; and somebody blocked is not sent a way back.
+    invite(&s, "new@example.test", "operator");
+    invited_and_signed_in(&s, &base, "bob@example.test", "operator");
+    sql("update donat.auth_user set blocked = true where user_email = 'bob@example.test'");
+
+    // The answer is the same — status, headers, body — whoever the address
+    // is, because which it was is not the caller's to learn.
+    for nobody in [
+        "nobody@example.test",
+        "new@example.test",
+        "bob@example.test",
+        "not an address",
+    ] {
+        assert_eq!(ask(nobody), accepted_quietly, "{nobody}");
+    }
+    // The person, however they spell their address.
+    assert_eq!(ask("  Ada@Example.Test "), accepted_quietly);
+    let first = delivered("ada@example.test", 1).remove(0);
+    let first_id = first["id"].as_str().expect("the link's id").to_string();
+    // Hers is the only link there is: the others were answered and nothing
+    // was recorded for them.
+    let all: i64 = database(&s)
+        .query_one(
+            "select count(*) from donat.auth_invitation where purpose = 'recovery'",
+            &[],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(all, 1);
+
+    // Asking again at once records nothing: the link already sent is the
+    // answer, and a stranger asking does not get to fill her mailbox. Five
+    // minutes on, it records another — and does not cancel the first.
+    assert_eq!(ask("ada@example.test"), accepted_quietly);
+    sql(
+        "update donat.auth_invitation set created_at = created_at - interval '6 minutes' \
+         where purpose = 'recovery'",
+    );
+    assert_eq!(ask("ada@example.test"), accepted_quietly);
+    let second_id = delivered("ada@example.test", 2)[1]["id"]
+        .as_str()
+        .expect("the link's id")
+        .to_string();
+    // Two, not three: the one asked for at once was not recorded. (Its
+    // request came before the one that was, and has long been answered.)
+    assert_eq!(links_for("ada@example.test"), 2);
+
+    // The link says what it is, and lasts an hour rather than a week.
+    for id in [&first_id, &second_id] {
+        let shown = body(
+            client()
+                .get(format!("{base}/auth/invitation/{id}"))
+                .send()
+                .expect("the engine responds"),
+        );
+        assert_eq!(shown["email"], json!("ada@example.test"));
+        assert_eq!(shown["purpose"], json!("recovery"));
+    }
+    let minutes: f64 = database(&s)
+        .query_one(
+            "select (extract(epoch from expires_at - created_at) / 60)::float8 \
+             from donat.auth_invitation where id = $1::text::uuid",
+            &[&second_id],
+        )
+        .expect("the link")
+        .get(0);
+    assert!((59.0..=61.0).contains(&minutes), "{minutes} minutes");
+
+    // Asking did not sign anybody out: a stranger typing an address into a
+    // form must not be able to.
+    assert!(answered(&graphql(&base, Some(&before), None, None)));
+
+    // Choosing the new password does — at the older link, which still works.
+    let accepted = post(
+        &base,
+        &format!("/auth/invitation/{first_id}"),
+        &json!({ "password": "the password chosen again" }),
+    );
+    assert_eq!(accepted.status().as_u16(), 200);
+    let after = cookie_pair(&accepted, COOKIE).expect("a session");
+    assert!(answered(&graphql(&base, Some(&after), None, None)));
+    assert_eq!(
+        error_code(&graphql(&base, Some(&before), None, None)),
+        "invalid-jwt"
+    );
+    assert_eq!(
+        login(&base, "ada@example.test", PASSWORD).status().as_u16(),
+        401
+    );
+    assert_eq!(
+        login(&base, "ada@example.test", "the password chosen again")
+            .status()
+            .as_u16(),
+        200
+    );
+    // The link is spent, and using it withdrew the other.
+    for id in [&first_id, &second_id] {
+        let again = post(
+            &base,
+            &format!("/auth/invitation/{id}"),
+            &json!({ "password": "a third choice of password" }),
+        );
+        assert_eq!(again.status().as_u16(), 404);
+    }
+
+    // One address is asked about three times a window on one replica, and
+    // then the caller is told to wait — an address nobody has exactly like
+    // one somebody has.
+    let (status, _, _) = ask("ada@example.test");
+    assert_eq!(status, 429, "the fourth for an account");
+    assert_eq!(ask("nobody@example.test"), accepted_quietly);
+    assert_eq!(ask("nobody@example.test"), accepted_quietly);
+    let refused = post(
+        &base,
+        "/auth/recovery",
+        &json!({ "email": "nobody@example.test" }),
+    );
+    assert_eq!(refused.status().as_u16(), 429, "the fourth for nobody");
+    assert!(
+        refused
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .is_some()
+    );
+
+    // And one account is recorded five links a day, whoever asks and
+    // whichever replica they ask: the count is the table's. Bob has had five
+    // today; the request is answered like any other and records nothing.
+    sql(
+        "update donat.auth_user set blocked = false where user_email = 'bob@example.test'; \
+         insert into donat.auth_invitation (user_id, purpose, created_at, expires_at) \
+         select user_id, 'recovery', now() - interval '2 hours', now() - interval '1 hour' \
+         from donat.auth_user, generate_series(1, 5) \
+         where user_email = 'bob@example.test'",
+    );
+    assert_eq!(ask("bob@example.test"), accepted_quietly);
+    // Carol asks after him, and hers arrives — by which time his request has
+    // long been dealt with.
+    assert_eq!(ask("carol@example.test"), accepted_quietly);
+    let carols = delivered("carol@example.test", 1).remove(0);
+    let carols_id = carols["id"].as_str().expect("the link's id").to_string();
+    assert_eq!(links_for("bob@example.test"), 5);
+
+    // A link is for the address it was sent to. The table holds that address
+    // whatever a statement says, and a row whose own address has changed
+    // since is not the link's to set a password on.
+    sql("update donat.auth_invitation set email = 'attacker@example.test'");
+    assert_eq!(links_for("carol@example.test"), 1);
+    sql(
+        "update donat.auth_user set user_email = 'someone-else@example.test' \
+         where user_email = 'carol@example.test'",
+    );
+    let moved = post(
+        &base,
+        &format!("/auth/invitation/{carols_id}"),
+        &json!({ "password": "an attacker's choice of password" }),
+    );
+    assert_eq!(moved.status().as_u16(), 404);
+    assert_eq!(
+        login(&base, "someone-else@example.test", PASSWORD)
+            .status()
+            .as_u16(),
+        200,
+        "the password the row had is still its password"
+    );
+}
+
+/// Recovery is off until a deployment says it delivers the links: an engine
+/// that recorded links nobody sends would be promising people mail that
+/// never comes.
+#[test]
+fn recovery_is_closed_unless_a_deployment_turns_it_on() {
+    let s = suite("auth_recovery_closed", &[]);
+    let base = s.base_url();
+    invited_and_signed_in(&s, &base, "ada@example.test", "operator");
+    assert_eq!(
+        body(
+            client()
+                .get(format!("{base}/auth/providers"))
+                .send()
+                .expect("providers")
+        )["recovery"],
+        json!(false)
+    );
+    let refused = post(
+        &base,
+        "/auth/recovery",
+        &json!({ "email": "ada@example.test" }),
+    );
+    assert_eq!(refused.status().as_u16(), 404);
+    assert_eq!(body(refused)["error"], json!("recovery_disabled"));
+    let links: i64 = database(&s)
+        .query_one(
+            "select count(*) from donat.auth_invitation where purpose = 'recovery'",
+            &[],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(links, 0);
+}
+
 /// The deploy-time commands act on the person an operator means, and an
 /// address somebody typed into a registration form is not that: a
 /// self-registered account is never handed a role or a tenant by them.
@@ -1297,4 +1602,55 @@ fn an_open_subscription_ends_with_its_session() {
             Ok(_) => {}
         }
     }
+}
+
+/// An invitation's id is a secret, and guessing one is bounded per client. A
+/// guess is answered from a lookup alone — no password is hashed for an
+/// invitation that does not exist — so a hundred of them cost the engine a
+/// hundred small queries, after which that client waits; somebody holding a
+/// real link, elsewhere, is not held back.
+#[test]
+fn guessing_invitation_ids_is_bounded_for_the_client_guessing() {
+    let s = suite(
+        "auth_invitation_guessing",
+        &[("DONAT_AUTH_CLIENT_IP_HEADER", "x-test-client")],
+    );
+    let base = s.base_url();
+    let real = invite(&s, "ada@example.test", "operator");
+    let accept = |client_address: &str, id: &str| {
+        client()
+            .post(format!("{base}/auth/invitation/{id}"))
+            .header("x-test-client", client_address)
+            .json(&json!({ "password": PASSWORD }))
+            .send()
+            .expect("the engine responds")
+    };
+
+    for guess in 0..100 {
+        let refused = accept(
+            "203.0.113.9",
+            &format!("00000000-0000-4000-8000-{guess:012}"),
+        );
+        assert_eq!(refused.status().as_u16(), 404, "guess {guess}");
+    }
+    let throttled = accept("203.0.113.9", &real);
+    assert_eq!(
+        throttled.status().as_u16(),
+        429,
+        "even the right id, once that client has guessed enough"
+    );
+    assert!(
+        throttled
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .is_some()
+    );
+    let has_password: bool = database(&s)
+        .query_one("select password_hash is not null from donat.auth_user", &[])
+        .expect("the row")
+        .get(0);
+    assert!(!has_password, "nothing was set by a refused attempt");
+
+    // The person the link was sent to accepts it from their own address.
+    assert_eq!(accept("198.51.100.4", &real).status().as_u16(), 200);
 }

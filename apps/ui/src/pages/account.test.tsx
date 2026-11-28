@@ -192,6 +192,39 @@ describe('AccountScreen', () => {
     expect(screen.getByTestId('account-sign-out')).toBeTruthy();
   });
 
+  it('ends every session of the account, then leaves the way signing out does', async () => {
+    const { calls, signOut } = show(ADA, {
+      'POST /auth/logout/everywhere': new Response(null, { status: 204 }),
+    });
+    await waitFor(() => expect(screen.getByTestId('account-sign-out-everywhere')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('account-sign-out-everywhere'));
+
+    await waitFor(() => expect(signOut).toHaveBeenCalledTimes(1));
+    const call = calls.find((entry) => entry.path === '/auth/logout/everywhere');
+    // The caller's own account and nobody else's: the request names no one.
+    expect(call).toMatchObject({ method: 'POST', body: {}, credentials: 'include' });
+  });
+
+  it('stays signed in, and says why, when the engine would not end the sessions', async () => {
+    const { signOut } = show(ADA, {
+      'POST /auth/logout/everywhere': refused(401, 'not_signed_in'),
+    });
+    await waitFor(() => expect(screen.getByTestId('account-sign-out-everywhere')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('account-sign-out-everywhere'));
+
+    await waitFor(() => expect(screen.getByTestId('account-everywhere-error')).toBeTruthy());
+    expect(signOut).not.toHaveBeenCalled();
+  });
+
+  it('offers it to nobody whose session this deployment did not issue', async () => {
+    show({ authenticated: true, role: 'support', roles: ['support'], tenant: null });
+    await waitFor(() => expect(screen.getByTestId('account-external')).toBeTruthy());
+
+    expect(screen.queryByTestId('account-sign-out-everywhere')).toBeNull();
+  });
+
   it('signs out through the session, not by anything of its own', async () => {
     const { signOut } = show(ADA);
     await waitFor(() => expect(screen.getByTestId('account-sign-out')).toBeTruthy());

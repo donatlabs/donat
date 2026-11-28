@@ -84,7 +84,19 @@ create table if not exists donat.auth_user (
     metadata     jsonb       not null default '{}'::jsonb,
 
     created_at   timestamptz not null default now(),
-    updated_at   timestamptz not null default now()
+    updated_at   timestamptz not null default now(),
+
+    -- An address is what a password login finds a row by and what an
+    -- invitation is sent to, so a row never carries something that is not one.
+    -- Held here rather than in any one writer because there are several — the
+    -- sign-in routes, the deploy-time commands, and whatever role a deployment
+    -- grants an insert — and a rule each of them has to remember is a rule one
+    -- of them forgets. The shape only: something, an `@`, something with a dot
+    -- in it, and no spaces.
+    constraint auth_user_email_is_an_address check (
+        user_email is null
+        or user_email ~ '^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$'
+    )
 );
 
 -- One row per provider identity.
@@ -109,11 +121,30 @@ create unique index if not exists auth_user_password_email_key
 --
 -- The id is the secret. Whoever holds the link `<public url>/invitation/<id>`
 -- may choose the password of `user_id` until `expires_at`, and then never
--- again. It is created by `donat auth invite`, or by a role a deployment
--- granted an insert permission on this table.
+-- again. It is created by `donat auth invite`, by a role a deployment
+-- granted an insert permission on this table, or — a recovery link — by the
+-- person themselves.
+--
+-- The engine sends no mail. A row here is the event: a deployment that wants
+-- links delivered declares an event trigger on this table, and what receives
+-- it builds the link from `id` and addresses it from the row's user.
 create table if not exists donat.auth_invitation (
     id          uuid        primary key default gen_random_uuid(),
     user_id     text        not null references donat.auth_user (user_id) on delete cascade,
+    -- Why the link exists: somebody was invited, or somebody who already had
+    -- a password asked for a way to choose a new one (`POST /auth/recovery`,
+    -- where a deployment turned it on). The right is the same either way; the
+    -- difference is what the message that carries the link should say, and
+    -- that a recovery link lasts an hour.
+    purpose     text        not null default 'invitation'
+                            check (purpose in ('invitation', 'recovery')),
+    -- The address the link is for: the user's, as it was when the link was
+    -- made. Written by the trigger below on insert and held there on update,
+    -- whatever a statement says. It is here so that the row is the whole
+    -- message — whatever delivers the link has the address and the id in the
+    -- one event, and looks nothing up — and so that a link is good only while
+    -- the row still has the address it was sent to.
+    email       text,
     expires_at  timestamptz not null default now() + interval '7 days',
     accepted_at timestamptz,
     created_at  timestamptz not null default now()
@@ -121,3 +152,23 @@ create table if not exists donat.auth_invitation (
 
 create index if not exists auth_invitation_user_idx
     on donat.auth_invitation (user_id);
+
+create or replace function donat.auth_invitation_address() returns trigger
+language plpgsql as $$
+begin
+    if tg_op = 'INSERT' then
+        new.email := (
+            select u.user_email from donat.auth_user u where u.user_id = new.user_id
+        );
+    else
+        new.email := old.email;
+    end if;
+    return new;
+end
+$$;
+
+drop trigger if exists auth_invitation_address on donat.auth_invitation;
+create trigger auth_invitation_address
+    before insert or update on donat.auth_invitation
+    for each row
+    execute function donat.auth_invitation_address();

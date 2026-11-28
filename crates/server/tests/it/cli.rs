@@ -200,3 +200,119 @@ fn help_all_renders_every_connector_and_capability() {
         );
     }
 }
+
+/// Start the engine against a database that is never reached: every refusal
+/// asserted below happens while the configuration is read, before a
+/// connection is opened.
+fn refused_boot(environment: &[(&str, &str)]) -> String {
+    let mut command = donat();
+    // Whatever login configuration this machine has must not leak into the
+    // case: each one names exactly the variables it is about.
+    for (name, _) in std::env::vars() {
+        if name.starts_with("DONAT_AUTH_")
+            || name.starts_with("DONAT_SSO_")
+            || name.starts_with("DONAT_OIDC")
+            || name == "DONAT_GRAPHQL_JWT_SECRET"
+            || name == "DONAT_GRAPHQL_AUTH_HOOK"
+            || name == "DONAT_GRAPHQL_UNAUTHORIZED_ROLE"
+        {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .args([
+            "--database-url",
+            "postgresql://nobody@127.0.0.1:1/never-reached",
+        ])
+        .envs(environment.iter().copied())
+        .output()
+        .expect("donat binary starts");
+    assert!(
+        !output.status.success(),
+        "the engine started with {environment:?}"
+    );
+    stderr(&output)
+}
+
+const SESSION_KEY: &str = "cli-test-session-signing-key-0123456789abcdef";
+
+/// A deployment still configured for the login this engine no longer has is
+/// told so by name, and told what replaced it — not started without a login.
+#[test]
+fn variables_of_the_removed_login_stop_the_boot_by_name() {
+    let complaint = refused_boot(&[
+        ("DONAT_OIDC_CLIENT_ID", "panel"),
+        ("DONAT_OIDC", "{}"),
+        ("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous"),
+    ]);
+    assert!(
+        complaint.contains("DONAT_OIDC, DONAT_OIDC_CLIENT_ID are set"),
+        "{complaint}"
+    );
+    assert!(complaint.contains("DONAT_AUTH_SESSION_KEY"), "{complaint}");
+}
+
+/// One key, one issuer: the key that signs the engine's sessions is not
+/// accepted as an outside issuer's too, where a session would be verified
+/// without being checked against its row.
+#[test]
+fn the_session_key_configured_as_an_outside_issuers_stops_the_boot() {
+    let outside = format!(r#"{{"type":"HS256","key":"{SESSION_KEY}"}}"#);
+    let complaint = refused_boot(&[
+        ("DONAT_AUTH_PUBLIC_URL", "https://app.example.com"),
+        ("DONAT_AUTH_SESSION_KEY", SESSION_KEY),
+        ("DONAT_GRAPHQL_JWT_SECRET", &outside),
+    ]);
+    assert!(
+        complaint.contains("two issuers and need two keys"),
+        "{complaint}"
+    );
+    assert!(!complaint.contains(SESSION_KEY), "the key is never echoed");
+}
+
+/// A login configuration the engine cannot honour stops the boot, naming the
+/// variable and never its value.
+#[test]
+fn an_unusable_login_configuration_stops_the_boot_by_name() {
+    for (environment, named) in [
+        (
+            vec![
+                ("DONAT_AUTH_PUBLIC_URL", "https://app.example.com"),
+                ("DONAT_AUTH_SESSION_KEY", "too-short"),
+            ],
+            "DONAT_AUTH_SESSION_KEY",
+        ),
+        (
+            vec![("DONAT_AUTH_SESSION_KEY", SESSION_KEY)],
+            "DONAT_AUTH_PUBLIC_URL",
+        ),
+        (
+            vec![("DONAT_SSO_DEFAULT_ROLE", "viewer")],
+            "DONAT_SSO_DEFAULT_ROLE",
+        ),
+        (
+            vec![
+                ("DONAT_AUTH_PUBLIC_URL", "https://app.example.com"),
+                ("DONAT_AUTH_SESSION_KEY", SESSION_KEY),
+                ("DONAT_SSO_GENERIC_CLIENT_ID", "client"),
+                (
+                    "DONAT_SSO_GENERIC_AUTHORIZATION_ENDPOINT",
+                    "https://idp.example.com/authorize",
+                ),
+                (
+                    "DONAT_SSO_GENERIC_TOKEN_ENDPOINT",
+                    "http://idp.example.com/token",
+                ),
+                (
+                    "DONAT_SSO_GENERIC_USERINFO_ENDPOINT",
+                    "https://idp.example.com/userinfo",
+                ),
+            ],
+            "DONAT_SSO_GENERIC_TOKEN_ENDPOINT must be https",
+        ),
+    ] {
+        let complaint = refused_boot(&environment);
+        assert!(complaint.contains(named), "{environment:?}: {complaint}");
+        assert!(!complaint.contains("too-short"), "{complaint}");
+    }
+}
