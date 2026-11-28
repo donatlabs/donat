@@ -14,8 +14,8 @@ use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -544,12 +544,141 @@ fn with_db(admin_url: &str, db: &str) -> String {
     format!("{prefix}/{db}")
 }
 
+/// The database every Postgres suite is copied from.
+///
+/// A suite needs a database with PostGIS installed and the engine's own
+/// migrations applied. Preparing one from nothing costs about 1.8 s, and a
+/// third of that could not be done in parallel: concurrent `CREATE EXTENSION
+/// postgis` race inside Postgres, so it sat behind one lock for the whole
+/// process. With a database per test, the suites queued at that lock however
+/// many threads ran them — `mcp_tools` took 109 s on four threads and 74 s on
+/// twelve.
+///
+/// Postgres copies a database in about a quarter of a second, and copies of
+/// one template do not wait for each other. So the preparation happens once
+/// per test process, into this database, and every suite database is
+/// `CREATE DATABASE ... TEMPLATE` of it.
+///
+/// The template belongs to the process that made it. It is built with this
+/// run's engine binary from this checkout's migrations, so nothing has to
+/// decide whether an older one is still current. A process cannot drop it on
+/// the way out — a static is never dropped — so the next one to start removes
+/// the templates that are too old to belong to a run still going (see
+/// [`TEMPLATE_MAX_AGE`]).
+static POSTGRES_TEMPLATE: OnceLock<String> = OnceLock::new();
+
+/// Not under `conf_`: every suite database is `conf_<suite>_<pid>_<n>`, and a
+/// suite may be called anything — one named `template` would otherwise be
+/// `conf_template_<pid>_<n>`, which reads as a template made in 1970 and is
+/// dropped as expired while its test is running.
+const TEMPLATE_PREFIX: &str = "conftemplate_";
+
+/// Longer than any run: the full crate takes about ten minutes and the slowest
+/// CI job is cut off at forty-five. Age rather than "is that process alive",
+/// because two runs against one server need not share a process table — a
+/// container sees its neighbour's pid as dead.
+const TEMPLATE_MAX_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// When a template was made, read back from `conftemplate_<unix seconds>_<pid>`.
+/// Exactly two numbers after the prefix, and nothing else.
+fn template_created_at(database: &str) -> Option<u64> {
+    let mut parts = database.strip_prefix(TEMPLATE_PREFIX)?.split('_');
+    let created_at = parts.next()?.parse::<u64>().ok()?;
+    parts.next()?.parse::<u32>().ok()?;
+    parts.next().is_none().then_some(created_at)
+}
+
+fn drop_expired_templates(client: &mut postgres::Client, now: u64) {
+    let Ok(rows) = client.query(
+        "SELECT datname FROM pg_database WHERE datname LIKE 'conftemplate_%'",
+        &[],
+    ) else {
+        return;
+    };
+    for row in rows {
+        let name: String = row.get(0);
+        let expired = template_created_at(&name)
+            .is_some_and(|created_at| now.saturating_sub(created_at) > TEMPLATE_MAX_AGE.as_secs());
+        if expired {
+            let _ = client.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+        }
+    }
+}
+
+fn build_postgres_template(admin: &str) -> Result<String> {
+    let mut client = postgres::Client::connect(admin, postgres::NoTls)
+        .with_context(|| format!("connecting to {admin} (is the postgres container up?)"))?;
+    let now = unix_now();
+    drop_expired_templates(&mut client, now);
+
+    let name = format!("{TEMPLATE_PREFIX}{now}_{}", std::process::id());
+    client.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))?;
+    client.batch_execute(&format!("CREATE DATABASE {name}"))?;
+    let url = with_db(admin, &name);
+
+    // PostGIS is used pervasively by fixtures. Another test process may be
+    // installing it in its own template at this moment, and concurrent
+    // `CREATE EXTENSION` across databases race on shared library locks —
+    // hence the retry.
+    let mut installed = Err(anyhow!("postgis was never attempted"));
+    for _ in 0..10 {
+        installed = postgres::Client::connect(&url, postgres::NoTls)
+            .and_then(|mut database| {
+                database.batch_execute("create extension if not exists postgis")
+            })
+            .map_err(anyhow::Error::from);
+        if installed.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    installed.context("installing postgis in the template database")?;
+
+    // The migration-owned runtime contract every Postgres source must carry.
+    // Each suite still runs `donat migrate` against its own copy before it
+    // serves — with its own environment, and with its metadata when it asked
+    // for that — and finds these already applied.
+    let output = Command::new(engine_binary())
+        .arg("migrate")
+        .arg("--migrations-dir")
+        .arg(workspace_root().join("migrations"))
+        .env("DONAT_DATABASE_URL", &url)
+        .env("DONAT_GRAPHQL_DATABASE_URL", &url)
+        .output()
+        .context("running donat migrate against the template database")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "donat migrate failed for the template database:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+
+    // Postgres refuses to copy a database somebody is connected to. Nothing
+    // connects to this one again, and this makes sure of it.
+    client.batch_execute(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS false"))?;
+    Ok(name)
+}
+
+fn postgres_template(admin: &str) -> &'static str {
+    POSTGRES_TEMPLATE.get_or_init(|| {
+        build_postgres_template(admin).expect("preparing the Postgres template database")
+    })
+}
+
 fn create_suite_db(name: &str) -> Result<(String, String)> {
     let admin = pg_admin_url();
+    let template = postgres_template(&admin);
     let mut client = postgres::Client::connect(&admin, postgres::NoTls)
         .with_context(|| format!("connecting to {admin} (is the postgres container up?)"))?;
     client.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))?;
-    client.batch_execute(&format!("CREATE DATABASE {name}"))?;
+    client.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE {template}"))?;
     let database_url = with_db(&admin, name);
     Ok((admin, database_url))
 }
@@ -935,37 +1064,9 @@ impl Suite {
         let db_url = database.url.clone();
         let schema = database.schema.clone();
 
-        // Fresh database: postgis is used pervasively by fixtures. Concurrent
-        // CREATE EXTENSION across databases races inside Postgres (shared
-        // library/template locks) — serialize within this process and retry
-        // to cover other test processes.
-        static POSTGIS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        if backend == BackendId::Postgres {
-            let _guard = POSTGIS_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut last_err = None;
-            let mut ok = false;
-            for _ in 0..10 {
-                match postgres::Client::connect(&db_url, postgres::NoTls)
-                    .and_then(|mut c| c.batch_execute("create extension if not exists postgis"))
-                {
-                    Ok(()) => {
-                        ok = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                }
-            }
-            assert!(
-                ok,
-                "postgis init failed [{}] after retries: {:?}",
-                self.name, last_err
-            );
-        }
+        // A Postgres suite database is a copy of the process's template, so
+        // PostGIS and the engine's migrations are already in it (see
+        // `POSTGRES_TEMPLATE`).
 
         // A role reaches the engine through a verified JWT or an
         // authentication hook, and through nothing else — no header and no
@@ -3508,6 +3609,38 @@ mod tests {
                 .iter()
                 .any(|need| { need.as_str() == Some("mixed-backend-conformance") })
         );
+    }
+
+    #[test]
+    fn only_a_template_name_reads_as_a_template() {
+        assert_eq!(
+            template_created_at("conftemplate_1764360000_4242"),
+            Some(1_764_360_000)
+        );
+        assert_eq!(template_created_at("conftemplate_1764360000_4242_0"), None);
+        assert_eq!(template_created_at("conftemplate_1764360000"), None);
+        assert_eq!(template_created_at("conftemplate__4242"), None);
+        assert_eq!(template_created_at("conftemplate_checks_4242"), None);
+        assert_eq!(template_created_at("conf_template_1764360000_4242"), None);
+        assert_eq!(template_created_at("conf_mcp_tools_4242_7"), None);
+        assert_eq!(template_created_at("postgres"), None);
+    }
+
+    /// A suite database is `conf_<suite>_<pid>_<n>` and a suite may be called
+    /// anything. Whatever it is called, its database must not read as a
+    /// template: an expired "template" is dropped, and this one is in use.
+    #[test]
+    fn a_suite_database_never_reads_as_a_template() {
+        for suite in [
+            "template",
+            "template_1764360000",
+            "template_1764360000_1",
+            "conftemplate",
+            "conftemplate_1764360000",
+        ] {
+            let name = suite_database_name(suite);
+            assert_eq!(template_created_at(&name), None, "{name}");
+        }
     }
 
     #[test]

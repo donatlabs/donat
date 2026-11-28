@@ -76,12 +76,18 @@ loop-status:
 loop-off:
 	scripts/loop-setup.sh remove
 
+# How many suites run at once. Each one is an engine process and a database of
+# its own, so this is bounded by cores and by the server's connections (13 to
+# 18 per suite at the peak; `docker-compose.conformance.yml` allows 300). CI
+# passes 4, which is what its runners have.
+CONFORMANCE_THREADS ?= 8
+
 # Native Postgres reference conformance suite. Spawns its own engine
 # instances, one database per suite.
 conformance:
 	cargo build -p donat-server --bin donat
 	@PG_URL="$${CONFORMANCE_PG_URL}" S3_URL="$(CONFORMANCE_S3_URL)" \
-		cargo test -p donat-conformance -- --test-threads=4
+		cargo test -p donat-conformance -- --test-threads=$(CONFORMANCE_THREADS)
 
 # An application's own tests: every *_test.yaml beside its metadata, each on
 # a fresh database and engine. `APP_DIR` holds donat.test.yaml.
