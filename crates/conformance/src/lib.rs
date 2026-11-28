@@ -3554,12 +3554,24 @@ mod tests {
             "tenancy",
         ];
 
+        // A suite is a file: either a test binary of its own, directly under
+        // `tests/`, or a module of the one merged binary, under `tests/it/`.
+        // `tests/it/main.rs` only lists those modules and is not a suite.
         let test_dir = workspace_root().join("crates/conformance/tests");
-        let test_files = std::fs::read_dir(&test_dir)
-            .expect("reading conformance tests")
-            .map(|entry| entry.expect("test entry").path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
-            .collect::<Vec<_>>();
+        let rust_files = |dir: &std::path::Path| {
+            std::fs::read_dir(dir)
+                .expect("reading conformance tests")
+                .map(|entry| entry.expect("test entry").path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
+                .collect::<Vec<_>>()
+        };
+        let merged_dir = test_dir.join("it");
+        let mut test_files = rust_files(&test_dir);
+        test_files.extend(
+            rust_files(&merged_dir)
+                .into_iter()
+                .filter(|path| path != &merged_dir.join("main.rs")),
+        );
         for path in &test_files {
             let source = std::fs::read_to_string(path).expect("reading conformance test source");
             assert!(
@@ -3586,7 +3598,7 @@ mod tests {
             .map(|name| (*name).to_string())
             .collect::<Vec<_>>();
         classified.sort();
-        assert_eq!(actual, classified, "unclassified conformance test binary");
+        assert_eq!(actual, classified, "unclassified conformance suite");
         eprintln!(
             "conformance manifest: {} shared / {} backend-specific / {} postgres-reference",
             SHARED.len(),

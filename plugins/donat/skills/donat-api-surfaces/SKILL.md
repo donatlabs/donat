@@ -166,4 +166,4 @@ Served at `/mcp` (streamable HTTP).
   endpoints, migrations. The fastest complete example in the repository.
 - [`examples/petshop-mcp/metadata/mcp.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop-mcp/metadata/mcp.yaml) — the agent contract above
 - `examples/petshop/metadata/{query_collections,rest_endpoints}.yaml`
-- `crates/conformance/tests/{rest_endpoints,mcp_tools}.rs`
+- `crates/conformance/tests/it/{rest_endpoints,mcp_tools}.rs`

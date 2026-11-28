@@ -15,6 +15,15 @@
 # (~/.local/state/donat-loops): the journal runs.jsonl, one log per run, the
 # worktrees while they run, and a Cargo target directory shared across nights
 # so a build is incremental rather than cold. Nothing here is committed.
+#
+# Cargo never removes anything from a target directory, and this one is fed by
+# jobs whose work is to change dependencies. A crate's artifacts are named by a
+# hash that covers the versions of everything it depends on, so one bumped
+# dependency gives every crate downstream of it, and every test binary, a new
+# file name — and leaves the old set where it was. Unattended, that reached
+# 84 GB in five weeks on a disk of 150. $DONAT_LOOP_TARGET_MAX_GB is the
+# ceiling: over it the directory is emptied before the run, and that one build
+# is cold.
 set -euo pipefail
 
 job="${1:?usage: scripts/loop.sh <job>}"
@@ -23,6 +32,7 @@ state="${DONAT_LOOP_STATE:-$HOME/.local/state/donat-loops}"
 base="${DONAT_LOOP_BASE:-origin/main}"
 timeout_s="${DONAT_LOOP_TIMEOUT:-2700}"
 max_turns="${DONAT_LOOP_MAX_TURNS:-60}"
+target_max_gb="${DONAT_LOOP_TARGET_MAX_GB:-25}"
 mkdir -p "$state/worktrees" "$state/logs"
 
 # One loop at a time: two jobs rebuilding the same target directory at once
@@ -53,6 +63,15 @@ trap cleanup EXIT
 if [ "$base" = "origin/main" ]; then
   git -C "$repo" fetch -q origin main
 fi
+
+if [ -d "$state/target" ]; then
+  target_gb=$(( $(du -sk "$state/target" | cut -f1) / 1048576 ))
+  if [ "$target_gb" -ge "$target_max_gb" ]; then
+    echo "loop: target directory is ${target_gb} GB (ceiling ${target_max_gb}) — emptying it"
+    find "$state/target" -mindepth 1 -maxdepth 1 ! -name CACHEDIR.TAG -exec rm -rf {} +
+  fi
+fi
+
 git -C "$repo" worktree add -q -b "$branch" "$worktree" "$base"
 echo "loop: $job on $branch ($base) — log $log"
 

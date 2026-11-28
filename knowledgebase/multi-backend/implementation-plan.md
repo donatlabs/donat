@@ -113,7 +113,7 @@ capability auto-skips counted.
 - Gate operator/feature exposure in `crates/schema` on the source's
   capabilities (geo only if `geo`, jsonb ops only per `json_ops`,
   `distinct_on` only if supported, `on_conflict` per `upsert`).
-- **TDD:** DB-free planner tests (`crates/schema/tests/planner.rs` pattern)
+- **TDD:** DB-free planner tests (`crates/schema/tests/it/planner.rs` pattern)
   asserting a non-geo backend rejects `_st_*` with a field-not-found, and a
   no-distinct_on backend hides `distinct_on`.
 

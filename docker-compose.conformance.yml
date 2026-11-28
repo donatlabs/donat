@@ -44,8 +44,14 @@ services:
   # every attachment goes to an S3-compatible store, so the suite needs a real
   # one rather than a hand-written double — a stub can only prove our signatures
   # are canonical, not that an implementation accepts them.
+  #
+  # `minio/minio` and `minio/mc` are no longer published: the registry answers
+  # "repository does not exist", which had every job that needs a store failing
+  # before a test ran. `pgsty/minio` and `pgsty/mc` are the community-maintained
+  # fork of the same server and client, pinned to a release like the images
+  # they replace. The same pair is in the other three compose files.
   minio:
-    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: server /data
     environment:
       MINIO_ROOT_USER: donatconformance
@@ -70,7 +76,7 @@ services:
   # enables a service's own profile, so starting it by name still works — see
   # `make db-up` and the CI job, which both run it as an explicit step.
   minio-init:
-    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    image: pgsty/mc:RELEASE.2026-11-09T00-00-00Z
     profiles: ["init"]
     depends_on:
       minio:

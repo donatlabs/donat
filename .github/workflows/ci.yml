@@ -63,6 +63,13 @@ jobs:
           python3 scripts/check_app_tests.py --self-test
           python3 scripts/check_app_tests.py examples/petshop/metadata \
             --baseline examples/petshop/untested-tables.txt
+      # A test file that `tests/it/main.rs` does not declare compiles into
+      # nothing and passes by never running; a new file directly under
+      # `tests/` is one more executable to link. Both are refused here.
+      - name: Every integration test file is part of a test binary
+        run: |
+          python3 scripts/check_test_modules.py --self-test
+          python3 scripts/check_test_modules.py
       # The durable Process journals, the command claim ledger and catalog
       # introspection are all contracts against a real database, so their
       # tests need one. They live in the ordinary crates rather than in the

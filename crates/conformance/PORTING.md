@@ -1,7 +1,7 @@
 # Porting tests-py suites to the native harness
 
 Source of truth: `tests/donat/tests-py` (vendored, git-ignored). Target:
-one Rust `#[test]` per pytest class in `crates/conformance/tests/*.rs`,
+one Rust `#[test]` per pytest class in `crates/conformance/tests/it/*.rs`,
 fixtures copied under `crates/conformance/fixtures/` (same relative paths).
 
 ## Scope rules (CLAUDE.md governs)
@@ -70,8 +70,10 @@ Suite names must be unique across ALL modules (they become database names
 1. Copy the fixture dir: `cp -R tests/donat/tests-py/queries/<dir>
    crates/conformance/fixtures/queries/<dir>` (create parents). Copy ONLY
    dirs the ported class needs, but copy them whole.
-2. Write the module, run
-   `cargo test -p donat-conformance --test <module>` until green.
+2. Write the module as `tests/it/<module>.rs`, add `mod <module>;` to
+   `tests/it/main.rs` (a file that is not declared there compiles into
+   nothing; `scripts/check_test_modules.py` refuses it), and run
+   `cargo test -p donat-conformance --test it <module>::` until green.
 3. A mismatch means EITHER a porting mistake (wrong setup endpoint, wrong
    order, missed exclusion) OR a real engine bug previously masked by
    shared-database state — pytest ran suites against one long-lived

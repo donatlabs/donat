@@ -299,3 +299,11 @@ is the default and needs nothing.
 - [`examples/petshop/README.md`](https://github.com/donatlabs/donat/blob/main/examples/petshop/README.md)
   — "How the login works": sign in, and see four people land on four different
   permission sets
+- [`crates/conformance/tests/it/auth_login.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/auth_login.rs),
+  [`sso_login.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/sso_login.rs)
+  — the engine's own login as CI asserts it: invitations, registration,
+  sessions that end with their row, every single sign-on provider
+- [`crates/conformance/tests/it/jwt.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/jwt.rs),
+  [`jwk.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/jwk.rs),
+  [`jwt_claims_map.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/jwt_claims_map.rs)
+  — the verification contract for another issuer's tokens

@@ -112,6 +112,6 @@ own, so an input the module has not typed with `declared_input` admits any
 scalar in the published contract and fails at render rather than at
 compilation; tightening one is a one-line change in the module that owns it. And
 a module author who forgets `supplied_input` on a new operation publishes a
-field the module would refuse — which is why `crates/connectors/tests/projection.rs`
+field the module would refuse — which is why `crates/connectors/tests/it/projection.rs`
 asserts, for every executable operation of every module, that no projected input
 names a value the connector supplies.

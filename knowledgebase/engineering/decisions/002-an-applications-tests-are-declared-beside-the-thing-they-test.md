@@ -126,7 +126,7 @@ is the honest statement of what it checks.
 The petshop's 22 Rust tests are 23 YAML cases in 21 files beside their
 subjects, and `petshop.rs` / `petshop_process.rs` are gone; two assertions
 that were about the metadata rather than the running application moved to
-`crates/server/tests/petshop_candidate.rs`, which already loads both. A new
+`crates/server/tests/it/petshop_candidate.rs`, which already loads both. A new
 `_test.yaml` that nobody lists in `petshop_yaml.rs` fails a test rather than
 going unrun. `make app-test` and `donat test --app-dir examples/petshop` run
 the same files.
