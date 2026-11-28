@@ -17,8 +17,11 @@
 //! under `knowledge/` is one the engine reads, that it parses, and that it is
 //! within its bounds. A file that fails is a load error that names it — never a
 //! file skipped, because a skipped file is one somebody believes is served.
-//! Whether a role or a tool a file names exists is decided over the composed
-//! metadata, not here.
+//! Whether a role, a tool or a table a file names exists is decided once, over
+//! the composed metadata, by `validate_knowledge_references`: any of them may
+//! be declared by a base. What only a database can say — whether a column
+//! exists, and what a role can reach through the tools published to it — is
+//! left to the engine.
 //!
 //! Every size bound is in UTF-8 bytes.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
@@ -46,6 +49,18 @@ pub const MAX_TAGS: usize = 16;
 pub const MAX_TAG_CHARS: usize = 32;
 /// `context.instructions` in `mcp.yaml`.
 pub const MAX_CONTEXT_INSTRUCTIONS_BYTES: usize = 1_500;
+
+/// The tools the engine serves knowledge and the schema description through,
+/// in the order they are listed. A deployment publishes all of them with
+/// `context:` in `mcp.yaml`, and may not give one of its own tools any of
+/// these names.
+pub const CONTEXT_TOOL_NAMES: [&str; 5] = [
+    "get_instructions",
+    "recall_queries",
+    "list_stored_queries",
+    "describe_schema",
+    "get_context",
+];
 
 const RULES_DIR: &str = "rules";
 const EXAMPLES_DIR: &str = "examples";
@@ -279,6 +294,197 @@ pub(crate) fn validate_knowledge(metadata: &Metadata) -> Result<(), LoadError> {
     )
 }
 
+/// What a knowledge file names, checked against the composition that will
+/// serve it: its roles, the tool an example calls, and what a rule applies to.
+///
+/// Every refusal names the file. A file that passes names only roles the
+/// deployment declares and `context.permissions` admits, only tools `mcp.yaml`
+/// publishes to each of those roles, and only tables the deployment tracks.
+/// Whether a role can *reach* a table or a column through those tools, and
+/// whether an example's arguments are ones its tool accepts for each role,
+/// needs the database and is proven by the engine at boot and by `validate`.
+pub(crate) fn validate_knowledge_references(metadata: &Metadata) -> Result<(), LoadError> {
+    let knowledge = &metadata.knowledge;
+    if knowledge.rules.is_empty() && knowledge.examples.is_empty() {
+        return Ok(());
+    }
+    // `validate_knowledge` has already refused knowledge without a context.
+    let Some(context) = &metadata.mcp.context else {
+        return Ok(());
+    };
+    let references = References {
+        metadata,
+        context_roles: &context.permissions,
+        declared_roles: crate::roles::declared_roles(metadata),
+        tables: metadata
+            .sources
+            .iter()
+            .flat_map(|source| &source.tables)
+            .map(crate::types::TableEntry::base_name)
+            .collect(),
+    };
+    for rule in &knowledge.rules {
+        references
+            .rule(rule)
+            .map_err(|message| LoadError::Knowledge {
+                path: rule.path.clone(),
+                message,
+            })?;
+    }
+    for example in &knowledge.examples {
+        references
+            .example(example)
+            .map_err(|message| LoadError::Knowledge {
+                path: example.path.clone(),
+                message,
+            })?;
+    }
+    Ok(())
+}
+
+/// What the composed metadata declares that a knowledge file may name.
+struct References<'a> {
+    metadata: &'a Metadata,
+    context_roles: &'a [String],
+    declared_roles: std::collections::BTreeSet<String>,
+    /// Every tracked table, by the name an agent sees.
+    tables: std::collections::BTreeSet<String>,
+}
+
+/// A tool `mcp.yaml` publishes: who to, and — for a table tool — as which
+/// operation.
+struct PublishedTool<'a> {
+    permissions: &'a [String],
+    operation: Option<crate::types::McpTableOperationKind>,
+}
+
+impl References<'_> {
+    fn rule(&self, rule: &KnowledgeRule) -> Result<(), String> {
+        self.roles(&rule.roles)?;
+        for tool in &rule.applies_to.tools {
+            self.tool(tool, &rule.roles)?;
+        }
+        for table in &rule.applies_to.tables {
+            if !self.tables.contains(table) {
+                return Err(format!(
+                    "applies_to.tables names `{table}`, which is not a tracked table"
+                ));
+            }
+        }
+        for entry in &rule.applies_to.columns {
+            // The shape was checked when the file was read.
+            let table = split_column(entry).map_or(entry.as_str(), |(table, _)| table);
+            if !self.tables.contains(table) {
+                return Err(format!(
+                    "applies_to.columns names `{entry}`, but `{table}` is not a tracked table"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn example(&self, example: &KnowledgeExample) -> Result<(), String> {
+        self.roles(&example.roles)?;
+        let tool = self.tool(&example.tool, &example.roles)?;
+        // A table tool's arguments are a fixed list. A saved query's and an
+        // action's are their own variables, which the engine checks.
+        let Some(operation) = tool.operation else {
+            return Ok(());
+        };
+        let accepted = operation.accepted_arguments();
+        if let Some(argument) = example
+            .arguments
+            .keys()
+            .find(|key| !accepted.contains(&key.as_str()))
+        {
+            return Err(format!(
+                "argument `{argument}` is not accepted by tool `{}` (accepted: {})",
+                example.tool,
+                accepted.join(", ")
+            ));
+        }
+        if let Some(argument) = operation
+            .required_arguments()
+            .iter()
+            .find(|name| !example.arguments.contains_key(**name))
+        {
+            return Err(format!(
+                "tool `{}` requires argument `{argument}`",
+                example.tool
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every role a file names is one the deployment declares and one the
+    /// context tools are published to.
+    fn roles(&self, roles: &[String]) -> Result<(), String> {
+        for role in roles {
+            if !self.declared_roles.contains(role) {
+                return Err(format!(
+                    "role `{role}` holds no permission anywhere in this deployment"
+                ));
+            }
+            if !self.admits(self.context_roles, role) {
+                return Err(format!(
+                    "role `{role}` is not in mcp.yaml context.permissions, so this file would never be served to it"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A tool a file names is a published business tool, published to every
+    /// role the file names.
+    fn tool(&self, name: &str, roles: &[String]) -> Result<PublishedTool<'_>, String> {
+        if CONTEXT_TOOL_NAMES.contains(&name) {
+            return Err(format!(
+                "tool `{name}` is one of the engine's context tools; name a published business tool"
+            ));
+        }
+        let mcp = &self.metadata.mcp;
+        let saved = mcp
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| PublishedTool {
+                permissions: &tool.permissions,
+                operation: None,
+            });
+        let published = saved.or_else(|| {
+            mcp.table_tools
+                .iter()
+                .flat_map(|table_tool| &table_tool.operations)
+                .find(|operation| operation.name == name)
+                .map(|operation| PublishedTool {
+                    permissions: &operation.permissions,
+                    operation: Some(operation.operation),
+                })
+        });
+        let Some(published) = published else {
+            return Err(format!("tool `{name}` is not published in mcp.yaml"));
+        };
+        if let Some(role) = roles
+            .iter()
+            .find(|role| !self.admits(published.permissions, role))
+        {
+            return Err(format!("tool `{name}` is not published to role `{role}`"));
+        }
+        Ok(published)
+    }
+
+    fn admits(&self, permissions: &[String], role: &str) -> bool {
+        crate::roles::role_admitted(permissions, &self.metadata.inherited_roles, role)
+    }
+}
+
+/// `<table>.<column>` as its two names, or nothing when the entry is not one
+/// table and one column.
+pub fn split_column(entry: &str) -> Option<(&str, &str)> {
+    let (table, column) = entry.split_once('.')?;
+    (!table.is_empty() && !column.is_empty() && !column.contains('.')).then_some((table, column))
+}
+
 /// The shape of the `context:` section of `mcp.yaml`, as a message for the
 /// loader's own error.
 pub(crate) fn validate_context(context: &crate::types::McpContext) -> Result<(), String> {
@@ -439,6 +645,13 @@ fn parse_rule(id: String, path: &Path, text: &str) -> Result<KnowledgeRule, Stri
     ] {
         for name in names {
             visible(field, name)?;
+        }
+    }
+    for entry in &front.applies_to.columns {
+        if split_column(entry).is_none() {
+            return Err(format!(
+                "applies_to.columns entry `{entry}` must be <table>.<column>"
+            ));
         }
     }
     check_tags(&front.tags)?;
@@ -731,7 +944,7 @@ pub(crate) mod tests {
 description: A pet can be bought only while its status is \"available\".
 roles: [customer, staff]
 applies_to:
-  tools: [catalogue.search]
+  tools: [catalogue_search]
   tables: [pet]
   columns: [pet.status]
 tags: [catalogue, availability]
@@ -744,7 +957,7 @@ Answer from the status and nothing else.
     pub(crate) const EXAMPLE: &str = "\
 ---
 question: Which pets are for sale right now?
-tool: catalogue.search
+tool: catalogue_search
 arguments:
   limit: 10
 roles: [customer]
@@ -806,7 +1019,7 @@ source: analyst, interview with the shop manager
             "A pet can be bought only while its status is \"available\"."
         );
         assert_eq!(rule.roles, ["customer", "staff"]);
-        assert_eq!(rule.applies_to.tools, ["catalogue.search"]);
+        assert_eq!(rule.applies_to.tools, ["catalogue_search"]);
         assert_eq!(rule.applies_to.tables, ["pet"]);
         assert_eq!(rule.applies_to.columns, ["pet.status"]);
         assert_eq!(rule.tags, ["catalogue", "availability"]);
@@ -819,7 +1032,7 @@ source: analyst, interview with the shop manager
         let example = &knowledge.examples[0];
         assert_eq!(example.id, "example:for-sale");
         assert_eq!(example.question, "Which pets are for sale right now?");
-        assert_eq!(example.tool, "catalogue.search");
+        assert_eq!(example.tool, "catalogue_search");
         assert_eq!(
             serde_json::Value::Object(example.arguments.clone()),
             serde_json::json!({ "limit": 10 })
@@ -1043,6 +1256,26 @@ source: analyst, interview with the shop manager
         )
         .unwrap_err();
         assert_eq!(error, "roles must name at least one role");
+    }
+
+    #[test]
+    fn applies_to_columns_must_be_table_dot_column() {
+        for entry in ["status", "public.pet.status", ".status", "pet.", "."] {
+            let front = format!(
+                "description: A rule.\nroles: [staff]\napplies_to:\n  columns: [pet.status, \"{entry}\"]"
+            );
+            assert_eq!(
+                rule(&rule_with(&front, "Body.")).unwrap_err(),
+                format!("applies_to.columns entry `{entry}` must be <table>.<column>"),
+            );
+        }
+
+        let rule = rule(&rule_with(
+            "description: A rule.\nroles: [staff]\napplies_to:\n  columns: [pet.status, order_item.label]",
+            "Body.",
+        ))
+        .expect("both entries are a table and a column");
+        assert_eq!(rule.applies_to.columns, ["pet.status", "order_item.label"]);
     }
 
     #[test]

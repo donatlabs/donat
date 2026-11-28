@@ -2174,6 +2174,29 @@ pub enum McpTableOperationKind {
     Delete,
 }
 
+impl McpTableOperationKind {
+    /// The argument names a tool of this kind accepts, in the order its input
+    /// schema lists them. A call with any other key is refused.
+    pub fn accepted_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Query => &["columns", "where", "order_by", "limit", "offset"],
+            Self::Insert => &["objects", "returning"],
+            Self::Update => &["where", "set", "returning"],
+            Self::Delete => &["where", "returning"],
+        }
+    }
+
+    /// The arguments a call of this kind cannot do without.
+    pub fn required_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Query => &[],
+            Self::Insert => &["objects"],
+            Self::Update => &["where", "set"],
+            Self::Delete => &["where"],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct McpResources {
     #[serde(default)]
@@ -3004,6 +3027,15 @@ impl QualifiedTable {
             QualifiedTable::Parts(parts) => parts.last().map(String::as_str).unwrap_or(""),
         }
     }
+
+    /// The name a table goes by when nothing renames it: `<name>` in the
+    /// `public` schema and `<schema>_<name>` outside it.
+    pub fn default_base_name(&self) -> String {
+        match self.schema() {
+            "public" => self.name().to_string(),
+            schema => format!("{schema}_{}", self.name()),
+        }
+    }
 }
 
 impl fmt::Display for QualifiedTable {
@@ -3054,6 +3086,22 @@ pub struct TableEntry {
     /// signing, and collector windows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+}
+
+impl TableEntry {
+    /// The name the table goes by in every API surface — its GraphQL type and
+    /// root fields, a `table` argument, a knowledge file: `custom_name` when it
+    /// has one, otherwise [`QualifiedTable::default_base_name`].
+    pub fn base_name(&self) -> String {
+        match self
+            .configuration
+            .as_ref()
+            .and_then(|c| c.custom_name.as_ref())
+        {
+            Some(custom) => custom.clone(),
+            None => self.table.default_base_name(),
+        }
+    }
 }
 
 /// A table event trigger: a webhook called when rows change. Field names

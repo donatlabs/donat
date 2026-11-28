@@ -336,6 +336,7 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
     // Knowledge is served by `mcp.yaml`'s `context:` and either may come from
     // a base, so the pair is judged here and not while a directory is read.
     crate::knowledge::validate_knowledge(metadata)?;
+    crate::knowledge::validate_knowledge_references(metadata)?;
     validate_storage(metadata).map_err(|message| LoadError::Storage {
         path: dir.join("storage.yaml"),
         message,
@@ -660,6 +661,7 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
         if tool.name.is_empty() {
             return Err("tool name must not be empty".to_string());
         }
+        reserved_tool_name(&tool.name)?;
         if !names.insert(tool.name.as_str()) {
             return Err(format!("duplicate tool name '{}'", tool.name));
         }
@@ -683,6 +685,7 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
             if operation.name.is_empty() {
                 return Err("table tool name must not be empty".to_string());
             }
+            reserved_tool_name(&operation.name)?;
             if !names.insert(operation.name.as_str()) {
                 return Err(format!("duplicate tool name '{}'", operation.name));
             }
@@ -693,6 +696,19 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// The engine serves its context tools under fixed names, in the same list as
+/// the tools a deployment publishes. A published tool with one of those names
+/// would be two tools an agent cannot tell apart — and the names are the
+/// engine's whether or not this deployment has a `context:` section yet.
+fn reserved_tool_name(name: &str) -> Result<(), String> {
+    if crate::knowledge::CONTEXT_TOOL_NAMES.contains(&name) {
+        return Err(format!(
+            "tool name `{name}` is reserved for the engine's context tools"
+        ));
     }
     Ok(())
 }
@@ -758,6 +774,20 @@ fn validate_mcp_references(metadata: &Metadata) -> Result<(), String> {
                 "MCP table tool references untracked table '{}.{}'",
                 table_tool.table.schema(),
                 table_tool.table.name()
+            ));
+        }
+    }
+    // A role nothing grants anything to is, most often, a misspelling, and a
+    // context published to it is published to nobody.
+    if let Some(context) = &metadata.mcp.context {
+        let declared = crate::roles::declared_roles(metadata);
+        if let Some(role) = context
+            .permissions
+            .iter()
+            .find(|role| !declared.contains(*role))
+        {
+            return Err(format!(
+                "context role `{role}` holds no permission anywhere in this deployment"
             ));
         }
     }
@@ -1561,18 +1591,88 @@ mod tests {
         }
     }
 
+    /// One source with one table, `pet`, that `customer` and `staff` may read.
+    const DATABASES: &str = "\
+- name: default
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: DONAT_DATABASE_URL
+  tables:
+    - table: { schema: public, name: pet }
+      select_permissions:
+        - role: customer
+          permission: { columns: [id, name, status], filter: {} }
+        - role: staff
+          permission: { columns: '*', filter: {} }
+      insert_permissions:
+        - role: staff
+          permission: { columns: '*', check: {} }
+";
+
+    /// The tool the shared `RULE` and `EXAMPLE` name, published to both roles.
+    const PUBLISHED: &str = "\
+table_tools:
+  - table: { schema: public, name: pet }
+    operations:
+      - operation: query
+        name: catalogue_search
+        description: Search the catalogue.
+        permissions: [customer, staff]
+";
+
+    /// `mcp.yaml`: the published tool and a `context:` section.
+    fn mcp(context: &str) -> String {
+        format!("{PUBLISHED}{context}")
+    }
+
     const CONTEXT: &str = "context:\n  permissions: [customer, staff]\n";
+
+    /// A metadata directory that declares the roles, the table and the tool
+    /// the shared `RULE` and `EXAMPLE` name, with `context` as the `context:`
+    /// section of its `mcp.yaml`, plus `extra` files.
+    fn app_dir(root: &Path, context: &str, extra: &[(&str, &str)]) {
+        metadata_dir(
+            root,
+            &[
+                ("databases/databases.yaml", DATABASES),
+                ("mcp.yaml", &mcp(context)),
+            ],
+        );
+        for (rel, content) in extra {
+            write(root, rel, content);
+        }
+    }
+
+    /// What loading `root` is refused with, as the analyst reads it.
+    fn refusal(root: &Path) -> String {
+        load_metadata_dir(root)
+            .expect_err("the directory must be refused")
+            .to_string()
+    }
+
+    fn knowledge_refusal(root: &Path, rel: &str, message: &str) -> String {
+        format!(
+            "invalid knowledge file {}: {message}",
+            root.join(rel).display()
+        )
+    }
+
+    fn mcp_refusal(root: &Path, message: &str) -> String {
+        format!(
+            "invalid MCP metadata in {}: {message}",
+            root.join("mcp.yaml").display()
+        )
+    }
 
     #[test]
     fn knowledge_with_context_loads() {
         let root = tempdir("with_context");
-        metadata_dir(
+        app_dir(
             &root,
+            "context:\n  permissions: [customer, staff]\n  instructions: >-\n    Pet shop. Prices are US dollars\n    with two decimals.\n",
             &[
-                (
-                    "mcp.yaml",
-                    "context:\n  permissions: [customer, staff]\n  instructions: >-\n    Pet shop. Prices are US dollars\n    with two decimals.\n",
-                ),
                 ("knowledge/rules/buyable-pets.md", RULE),
                 ("knowledge/examples/for-sale.md", EXAMPLE),
                 ("knowledge/knowledge_test.yaml", "[]\n"),
@@ -1640,15 +1740,13 @@ mod tests {
     #[test]
     fn a_malformed_knowledge_file_stops_the_load() {
         let root = tempdir("malformed");
-        metadata_dir(
+        app_dir(
             &root,
-            &[
-                ("mcp.yaml", CONTEXT),
-                (
-                    "knowledge/rules/nobody.md",
-                    "---\ndescription: A rule.\nroles: []\n---\nBody.\n",
-                ),
-            ],
+            CONTEXT,
+            &[(
+                "knowledge/rules/nobody.md",
+                "---\ndescription: A rule.\nroles: []\n---\nBody.\n",
+            )],
         );
         let error = load_metadata_dir(&root).expect_err("the rule serves nobody");
         assert_eq!(
@@ -1667,13 +1765,7 @@ mod tests {
         let root = tempdir("extends");
         let base = root.join("base");
         let overlay = root.join("overlay");
-        metadata_dir(
-            &base,
-            &[
-                ("mcp.yaml", CONTEXT),
-                ("knowledge/rules/buyable-pets.md", RULE),
-            ],
-        );
+        app_dir(&base, CONTEXT, &[("knowledge/rules/buyable-pets.md", RULE)]);
         metadata_dir(
             &overlay,
             &[
@@ -1725,7 +1817,7 @@ mod tests {
         let root = tempdir("extends_context_in_base");
         let base = root.join("base");
         let overlay = root.join("overlay");
-        metadata_dir(&base, &[("mcp.yaml", CONTEXT)]);
+        app_dir(&base, CONTEXT, &[]);
         metadata_dir(
             &overlay,
             &[
@@ -1773,12 +1865,10 @@ mod tests {
     fn context_instructions_are_bounded() {
         let load = |instructions: &str| {
             let root = tempdir("context_instructions");
-            metadata_dir(
+            app_dir(
                 &root,
-                &[(
-                    "mcp.yaml",
-                    &format!("context:\n  permissions: [staff]\n  instructions: {instructions}\n"),
-                )],
+                &format!("context:\n  permissions: [staff]\n  instructions: {instructions}\n"),
+                &[],
             );
             load_metadata_dir(&root).map_err(|error| match error {
                 LoadError::Mcp { message, .. } => message,
@@ -1801,5 +1891,397 @@ mod tests {
                 "{hidden}"
             );
         }
+    }
+
+    /// A rule file naming `roles`, with optional `applies_to` lines.
+    fn rule_for(roles: &str, applies_to: &str) -> String {
+        format!("---\ndescription: A rule.\nroles: {roles}\n{applies_to}---\nBody.\n")
+    }
+
+    /// An example file calling `tool` with `arguments`, readable by `roles`.
+    fn example_for(roles: &str, tool: &str, arguments: &str) -> String {
+        format!(
+            "---\nquestion: Which pets are for sale?\ntool: {tool}\narguments: {arguments}\nroles: {roles}\n---\n"
+        )
+    }
+
+    #[test]
+    fn knowledge_role_must_be_declared() {
+        let message = "role `auditor` holds no permission anywhere in this deployment";
+        for rel in ["knowledge/rules/audit.md", "knowledge/examples/audit.md"] {
+            let root = tempdir("undeclared_role");
+            let file = if rel.contains("rules") {
+                rule_for("[customer, auditor]", "")
+            } else {
+                example_for("[customer, auditor]", "catalogue_search", "{}")
+            };
+            app_dir(&root, CONTEXT, &[(rel, &file)]);
+            assert_eq!(refusal(&root), knowledge_refusal(&root, rel, message));
+        }
+
+        // `context.permissions` is held to the same rule, and is read first:
+        // a file can only name a role the context admits.
+        let root = tempdir("undeclared_context_role");
+        app_dir(&root, "context:\n  permissions: [customer, auditor]\n", &[]);
+        assert_eq!(
+            refusal(&root),
+            mcp_refusal(
+                &root,
+                "context role `auditor` holds no permission anywhere in this deployment"
+            )
+        );
+
+        // A name `inherited_roles` declares is a role.
+        let root = tempdir("inherited_role");
+        app_dir(
+            &root,
+            "context:\n  permissions: [customer, manager]\n",
+            &[
+                (
+                    "inherited_roles.yaml",
+                    "- role_name: manager\n  role_set: [customer, staff]\n",
+                ),
+                ("knowledge/rules/managers.md", &rule_for("[manager]", "")),
+            ],
+        );
+        let metadata = load_metadata_dir(&root).expect("an inherited role is declared");
+        assert_eq!(metadata.knowledge.rules[0].roles, ["manager"]);
+    }
+
+    #[test]
+    fn knowledge_role_must_be_in_context() {
+        let message = "role `staff` is not in mcp.yaml context.permissions, so this file would never be served to it";
+        let context = "context:\n  permissions: [customer]\n";
+        let root = tempdir("role_outside_context");
+        app_dir(
+            &root,
+            context,
+            &[(
+                "knowledge/rules/staff-only.md",
+                &rule_for("[customer, staff]", ""),
+            )],
+        );
+        assert_eq!(
+            refusal(&root),
+            knowledge_refusal(&root, "knowledge/rules/staff-only.md", message)
+        );
+
+        let root = tempdir("example_role_outside_context");
+        app_dir(
+            &root,
+            context,
+            &[(
+                "knowledge/examples/staff-only.md",
+                &example_for("[staff]", "catalogue_search", "{}"),
+            )],
+        );
+        assert_eq!(
+            refusal(&root),
+            knowledge_refusal(&root, "knowledge/examples/staff-only.md", message)
+        );
+
+        // The matching is a published tool's: an inherited role is admitted
+        // when the list names a role it is composed of.
+        let root = tempdir("inherited_role_in_context");
+        app_dir(
+            &root,
+            context,
+            &[
+                (
+                    "inherited_roles.yaml",
+                    "- role_name: member\n  role_set: [customer]\n",
+                ),
+                (
+                    "knowledge/examples/members.md",
+                    &example_for("[member]", "catalogue_search", "{}"),
+                ),
+            ],
+        );
+        assert!(load_metadata_dir(&root).is_ok());
+    }
+
+    #[test]
+    fn reserved_tool_name_is_refused() {
+        let saved = |name: &str| {
+            format!(
+                "tools:\n  - name: {name}\n    description: A saved query.\n    source:\n      saved_query: {{ collection: agent, query: Pets }}\n    permissions: [staff]\n"
+            )
+        };
+        let table = |name: &str| {
+            format!(
+                "table_tools:\n  - table: {{ schema: public, name: pet }}\n    operations:\n      - {{ operation: query, name: {name}, description: Search pets., permissions: [staff] }}\n"
+            )
+        };
+        for name in crate::knowledge::CONTEXT_TOOL_NAMES {
+            for mcp in [saved(name), table(name)] {
+                // The names are the engine's whether or not this deployment
+                // publishes the context tools yet.
+                for context in ["", "context:\n  permissions: [staff]\n"] {
+                    let root = tempdir("reserved_tool_name");
+                    metadata_dir(
+                        &root,
+                        &[
+                            ("databases/databases.yaml", DATABASES),
+                            ("mcp.yaml", &format!("{mcp}{context}")),
+                        ],
+                    );
+                    assert_eq!(
+                        refusal(&root),
+                        mcp_refusal(
+                            &root,
+                            &format!(
+                                "tool name `{name}` is reserved for the engine's context tools"
+                            )
+                        )
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            crate::knowledge::CONTEXT_TOOL_NAMES,
+            [
+                "get_instructions",
+                "recall_queries",
+                "list_stored_queries",
+                "describe_schema",
+                "get_context"
+            ]
+        );
+    }
+
+    /// `catalogue_search` for both roles, and `inventory_add` for `staff` only.
+    const STAFF_TOOL: &str = "\
+table_tools:
+  - table: { schema: public, name: pet }
+    operations:
+      - operation: query
+        name: catalogue_search
+        description: Search the catalogue.
+        permissions: [customer, staff]
+      - operation: insert
+        name: inventory_add
+        description: Add a pet to the inventory.
+        permissions: [staff]
+context:
+  permissions: [customer, staff]
+";
+
+    fn staff_tool_dir(root: &Path, extra: &[(&str, &str)]) {
+        metadata_dir(
+            root,
+            &[
+                ("databases/databases.yaml", DATABASES),
+                ("mcp.yaml", STAFF_TOOL),
+            ],
+        );
+        for (rel, content) in extra {
+            write(root, rel, content);
+        }
+    }
+
+    #[test]
+    fn example_tool_must_be_published_to_each_role() {
+        let rel = "knowledge/examples/add-a-pet.md";
+        let objects = "{ objects: [{ name: Rex }] }";
+        let cases = [
+            (
+                example_for("[staff]", "inventory_lookup", "{}"),
+                "tool `inventory_lookup` is not published in mcp.yaml",
+            ),
+            (
+                example_for("[staff]", "get_instructions", "{}"),
+                "tool `get_instructions` is one of the engine's context tools; name a published business tool",
+            ),
+            (
+                example_for("[staff, customer]", "inventory_add", objects),
+                "tool `inventory_add` is not published to role `customer`",
+            ),
+        ];
+        for (file, message) in cases {
+            let root = tempdir("example_tool");
+            staff_tool_dir(&root, &[(rel, &file)]);
+            assert_eq!(refusal(&root), knowledge_refusal(&root, rel, message));
+        }
+
+        let root = tempdir("example_tool_published");
+        staff_tool_dir(
+            &root,
+            &[(rel, &example_for("[staff]", "inventory_add", objects))],
+        );
+        assert!(load_metadata_dir(&root).is_ok());
+
+        // A rule's `applies_to.tools` is held to the same three.
+        let rel = "knowledge/rules/adding-pets.md";
+        let cases = [
+            (
+                "applies_to:\n  tools: [inventory_lookup]\n",
+                "tool `inventory_lookup` is not published in mcp.yaml",
+            ),
+            (
+                "applies_to:\n  tools: [describe_schema]\n",
+                "tool `describe_schema` is one of the engine's context tools; name a published business tool",
+            ),
+            (
+                "applies_to:\n  tools: [catalogue_search, inventory_add]\n",
+                "tool `inventory_add` is not published to role `customer`",
+            ),
+        ];
+        for (applies_to, message) in cases {
+            let root = tempdir("rule_tool");
+            staff_tool_dir(&root, &[(rel, &rule_for("[customer, staff]", applies_to))]);
+            assert_eq!(refusal(&root), knowledge_refusal(&root, rel, message));
+        }
+    }
+
+    #[test]
+    fn table_tool_example_argument_keys_are_checked() {
+        let rel = "knowledge/examples/search.md";
+        let cases = [
+            (
+                example_for(
+                    "[customer]",
+                    "catalogue_search",
+                    "{ limit: 10, colums: [id] }",
+                ),
+                "argument `colums` is not accepted by tool `catalogue_search` (accepted: columns, where, order_by, limit, offset)",
+            ),
+            (
+                example_for(
+                    "[staff]",
+                    "inventory_add",
+                    "{ objects: [{ name: Rex }], where: {} }",
+                ),
+                "argument `where` is not accepted by tool `inventory_add` (accepted: objects, returning)",
+            ),
+            (
+                example_for("[staff]", "inventory_add", "{ returning: [id] }"),
+                "tool `inventory_add` requires argument `objects`",
+            ),
+        ];
+        for (file, message) in cases {
+            let root = tempdir("example_arguments");
+            staff_tool_dir(&root, &[(rel, &file)]);
+            assert_eq!(refusal(&root), knowledge_refusal(&root, rel, message));
+        }
+
+        let root = tempdir("example_arguments_accepted");
+        staff_tool_dir(
+            &root,
+            &[(
+                rel,
+                &example_for(
+                    "[customer]",
+                    "catalogue_search",
+                    "{ columns: [id, name], where: { status: { _eq: available } }, order_by: { id: asc }, limit: 10, offset: 0 }",
+                ),
+            )],
+        );
+        assert!(load_metadata_dir(&root).is_ok());
+    }
+
+    #[test]
+    fn applies_to_must_name_tracked_tables() {
+        let rel = "knowledge/rules/orders.md";
+        let cases = [
+            (
+                "applies_to:\n  tables: [pet, order]\n",
+                "applies_to.tables names `order`, which is not a tracked table",
+            ),
+            (
+                "applies_to:\n  columns: [pet.status, order.total]\n",
+                "applies_to.columns names `order.total`, but `order` is not a tracked table",
+            ),
+        ];
+        for (applies_to, message) in cases {
+            let root = tempdir("applies_to_table");
+            app_dir(&root, CONTEXT, &[(rel, &rule_for("[staff]", applies_to))]);
+            assert_eq!(refusal(&root), knowledge_refusal(&root, rel, message));
+        }
+
+        // A table is named the way an agent sees it: by its `custom_name`
+        // where it has one, and by `<schema>_<name>` outside `public`.
+        let root = tempdir("applies_to_custom_name");
+        metadata_dir(
+            &root,
+            &[
+                (
+                    "databases/databases.yaml",
+                    "\
+- name: default
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: DONAT_DATABASE_URL
+  tables:
+    - table: { schema: public, name: pet }
+      configuration:
+        custom_name: animal
+      select_permissions:
+        - role: staff
+          permission: { columns: '*', filter: {} }
+    - table: { schema: sales, name: order }
+      select_permissions:
+        - role: staff
+          permission: { columns: '*', filter: {} }
+",
+                ),
+                ("mcp.yaml", "context:\n  permissions: [staff]\n"),
+                (
+                    rel,
+                    &rule_for(
+                        "[staff]",
+                        "applies_to:\n  tables: [animal, sales_order]\n  columns: [animal.status]\n",
+                    ),
+                ),
+            ],
+        );
+        assert!(load_metadata_dir(&root).is_ok());
+        write(
+            &root,
+            rel,
+            &rule_for("[staff]", "applies_to:\n  tables: [pet]\n"),
+        );
+        assert_eq!(
+            refusal(&root),
+            knowledge_refusal(
+                &root,
+                rel,
+                "applies_to.tables names `pet`, which is not a tracked table"
+            )
+        );
+    }
+
+    #[test]
+    fn cross_references_are_checked_over_the_composition() {
+        // The base declares the roles, the table, the tool and the context;
+        // the overlay's knowledge names them.
+        let root = tempdir("extends_references");
+        let base = root.join("base");
+        let overlay = root.join("overlay");
+        app_dir(&base, CONTEXT, &[]);
+        metadata_dir(
+            &overlay,
+            &[
+                ("extends.yaml", "extends:\n  - path: ../base\n"),
+                ("knowledge/rules/buyable-pets.md", RULE),
+                ("knowledge/examples/for-sale.md", EXAMPLE),
+            ],
+        );
+        assert!(load_metadata_dir(&overlay).is_ok());
+
+        write(
+            &overlay,
+            "knowledge/rules/audit.md",
+            &rule_for("[auditor]", ""),
+        );
+        assert_eq!(
+            refusal(&overlay),
+            knowledge_refusal(
+                &overlay,
+                "knowledge/rules/audit.md",
+                "role `auditor` holds no permission anywhere in this deployment"
+            )
+        );
     }
 }

@@ -16,6 +16,7 @@ pub mod media;
 mod phone;
 pub mod quotas;
 pub mod recurrence;
+mod roles;
 pub mod tenancy;
 mod types;
 
@@ -65,6 +66,7 @@ pub use recurrence::{
     RECURRENCE_OPERATIONS, RecurrenceDeclarationError, RecurrenceMetadata, RecurrencePolicy,
     parse_window_seconds, validate_recurrence_declarations,
 };
+pub use roles::{declared_roles, role_admitted};
 pub use tenancy::{
     ColumnBinding, CrossTenantRead, SharedAccess, SubjectBinding, TableScope, TenancyBinding,
     TenancyDeclarationError, TenancyMetadata, TenancyTrust, TenantExemption, TenantKeyOverride,
