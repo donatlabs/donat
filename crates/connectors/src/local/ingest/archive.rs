@@ -90,8 +90,17 @@ pub fn admit_declared(
         })?;
         declared_total = declared_total.saturating_add(entry.size());
         compressed_total = compressed_total.saturating_add(entry.compressed_size());
+        // A member name is decoded when it is asked for, and the decoding can
+        // be refused; a directory whose names cannot be read is one that
+        // could not be read.
+        let name = entry.name().map_err(|_| {
+            refuse(
+                "ingest_not_an_archive",
+                "the stored archive's directory could not be read",
+            )
+        })?;
         entries.push(ArchiveEntry {
-            name: entry.name().to_owned(),
+            name: name.into_owned(),
             declared_uncompressed: entry.size(),
             compressed: entry.compressed_size(),
         });

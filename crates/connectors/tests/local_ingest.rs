@@ -954,6 +954,63 @@ fn ingest_refuses_a_serial_date_outside_the_representable_range() {
     assert_eq!(value["rows"][0]["valid_from"], json!("9999-12-31"));
 }
 
+/// Three readings that moved when the reader went from `calamine` 0.36.0 to
+/// 0.38.0, written down because no test noticed any of them move.
+///
+/// The reader is pinned exactly because what it decides is the product, and a
+/// pin is only as good as the test that fails when a decision changes. Each of
+/// these is the reading Excel itself gives; under 0.36.0 they were, in order,
+/// `2026-03-04`, the literal text `_x4E2D_`, and a boolean `true`.
+#[test]
+fn ingest_pins_the_readings_a_reader_release_has_moved() {
+    let value = read(
+        "spreadsheet.read",
+        price_list(),
+        stored(
+            "prices.xlsx",
+            XLSX,
+            workbook(WorkbookFixture {
+                rows: &[],
+                raw_rows: &[
+                    // A serial within half a millisecond of midnight is the
+                    // next day at 00:00:00, not hour 24 of the day before.
+                    r#"<row r="2"><c r="A2" t="inlineStr"><is><t>A-1</t></is></c><c r="B2" t="inlineStr"><is><t>12.50</t></is></c><c r="C2" s="1"><v>46085.999999999</v></c></row>"#,
+                    // `_xHHHH_` is how a workbook spells a UTF-16 unit it
+                    // cannot write directly, for every unit and not only
+                    // `_x00HH_`.
+                    r#"<row r="3"><c r="A3" t="inlineStr"><is><t>_x4E2D_</t></is></c><c r="B3" t="inlineStr"><is><t>12.50</t></is></c></row>"#,
+                ],
+                ..WorkbookFixture::default()
+            }),
+        ),
+    )
+    .expect("both rows read");
+    assert_eq!(value["rejected_count"], json!(0));
+    assert_eq!(value["rows"][0]["valid_from"], json!("2026-03-05"));
+    assert_eq!(value["rows"][1]["sku"], json!("\u{4e2d}"));
+
+    // A boolean cell holds `0`, `1`, `true` or `false`. Anything else is a
+    // sheet that cannot be read, not a cell that reads as true.
+    let failure = read(
+        "spreadsheet.read",
+        price_list(),
+        stored(
+            "prices.xlsx",
+            XLSX,
+            workbook(WorkbookFixture {
+                rows: &[],
+                raw_rows: &[
+                    r#"<row r="2"><c r="A2" t="b"><v>2</v></c><c r="B2" t="inlineStr"><is><t>12.50</t></is></c></row>"#,
+                ],
+                ..WorkbookFixture::default()
+            }),
+        ),
+    )
+    .expect_err("a boolean cell holding 2 is not a boolean");
+    assert_eq!(failure.class(), ConnectorErrorClass::Validation);
+    assert_eq!(failure.code(), "ingest_sheet_unreadable");
+}
+
 /// Bound 5: working memory and the cpu deadline, both reached through the
 /// declared bounds rather than by anything the file can widen.
 #[test]

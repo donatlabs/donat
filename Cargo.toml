@@ -112,8 +112,9 @@ typst-pdf = "=0.15.1"
 mrml = { version = "=6.0.1", default-features = false, features = ["parse", "render"] }
 # `.xlsx` writing. `zlib` is deliberately not enabled: the pure-Rust deflate
 # path is what makes one input produce one byte-identical archive on every
-# platform the engine is built for.
-rust_xlsxwriter = "=0.97.1"
+# platform the engine is built for. 0.100 is the first release on `zip` 9, so
+# this pin and the `zip` requirement below move together.
+rust_xlsxwriter = "=0.104.0"
 # iCalendar building. The `parser` default feature stays on — reading back what
 # we wrote is how the calendar tests assert on properties rather than on a
 # hand-rolled line splitter.
@@ -123,8 +124,10 @@ icalendar = "=0.17.13"
 # uploaded one, and opens it *before* a parser does — the entry count, the
 # declared uncompressed size of every member, and the bytes that actually come
 # out are all read here, because a compression ratio checked after
-# decompression has already paid for the decompression.
-zip = { version = "8", default-features = false, features = ["deflate"] }
+# decompression has already paid for the decompression. The floor is 9.0.5:
+# every 8.x release was yanked, and 9.0.5 is the first release clear of all
+# eight advisories filed against 8.6.0 (RUSTSEC-2026-0367 … -0548).
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # Spreadsheet ingest (spec 020). Pinned exactly for a reason the writing
 # direction shares: what a reader decides — that a serial is a date under *this*
 # workbook's epoch, that a formula cell yields its cached value, that a shared
@@ -133,7 +136,17 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 # `dates` and `chrono` features add a second date conversion beside the one this
 # workspace already reads its epochs through, and `picture` decodes embedded
 # images out of a file a stranger uploaded.
-calamine = { version = "=0.36.0", default-features = false }
+#
+# 0.38.0 is the first release without RUSTSEC-2026-0436, and the move from
+# 0.36.0 is exactly the kind of change this pin exists to make visible. Four
+# readings differ, each measured through `spreadsheet.read`: a serial within
+# half a millisecond of midnight is the next day at 00:00:00 rather than hour
+# 24 of the day before; a serial past 9999-12-31 under the 1904 epoch is read
+# as 9999-12-31 rather than as year 10000; `_xHHHH_` in a string is decoded
+# for every UTF-16 unit rather than only `_x00HH_`; and a boolean cell holding
+# anything but `0`, `1`, `true` or `false` makes the sheet unreadable rather
+# than reading as true.
+calamine = { version = "=0.38.0", default-features = false }
 # CSV reading, for the half of spec 020 that has no archive and no date system.
 csv = "1"
 
