@@ -112,6 +112,22 @@ only `content` to give its model. So `content` carries the result object as
 compact JSON, the same object `structuredContent` holds, under the same 1 MiB
 ceiling as every other tool result.
 
+**A comment is rendered as one line of visible text, and is not refused at
+load.** Table, column and relationship comments reach `content` through the
+schema text, and unlike a knowledge file they arrive in metadata the engine
+must keep loading as it was exported: an existing project may carry a comment
+of several lines, and refusing it would break the promise that v2 metadata
+loads without conversion. So the comment is made safe where it is rendered
+rather than where it is read. Every run of whitespace, line breaks included,
+becomes one space and the ends are trimmed, because the text is one line per
+model and per column and a line break in a comment would start a line the
+format does not have. C0 and C1 control characters and the bidirectional
+formatting characters a knowledge file is refused for are dropped, because
+either could show the reviewer of a metadata diff something other than what
+the model is given. A comment with nothing left is no description. The set of
+bidirectional characters has one definition, in the metadata crate, used by
+the knowledge loader, by the schema text and by the tool error messages.
+
 **What a knowledge file names is proven for every role it names, before the
 engine serves.** The loader refuses a role nothing declares, a role
 `context.permissions` does not admit, and a tool that is not published to each
@@ -188,6 +204,8 @@ pointing at the notices, which is the per-file statement of change Apache-2.0
 | Count characters for the bounds on declarations | Understates what a non-Latin text costs a model, in the unsafe direction. |
 | Count bytes for the schema-text threshold | The one number here that is the reference's own, and the rule for this work is to translate it rather than re-derive it. Nothing is refused by it either way. |
 | Keep the context tools' answers out of `content`, as business tools do | A client without `structuredContent` would hand its model the sentence "result data is available in structuredContent", and the tools would be useless in it. The reason business tools do it — untrusted rows — does not apply to deploy-time declarations. |
+| Refuse a comment with a line break or a hidden character at load, as a knowledge file is refused | Metadata exported from an existing project loads without conversion, and multi-line comments are ordinary there. A refusal would turn a description nobody thought of as a declaration into a deployment that does not start. |
+| Render a comment as it is written | A line break in one breaks the one-line-per-column shape of the text a model parses, and a bidirectional override in one shows a reviewer of the metadata a different sentence from the one the model reads. |
 | Print every relationship's join condition | Names a column of the other table whether or not a published tool lets the role see it. |
 | Per-tenant knowledge | Knowledge is files loaded at boot, and a tenant arrives at run time. Notes an agent keeps per tenant are rows under ordinary permissions, which is later work. |
 | Credit the upstream in a comment beside each translated function | The owner's rule keeps the reference's name out of source, identifiers, messages and keys. Three documents hold the record; scattering it over files makes it a thing that drifts. |
@@ -215,11 +233,15 @@ What we pay:
 - **`initialize.instructions` is public.** `initialize` is answered before a
   session is resolved, so whatever a deployment writes there is readable by an
   unauthenticated caller.
-- **A comment is trusted as a knowledge file is, and checked less.** Table,
-  column and relationship comments reach `content` through the schema text.
-  They are deploy-time declarations, but unlike knowledge files they are not
-  held to the control-character check at load, and a line break in one breaks
-  the one-line-per-column shape of the text.
+- **A comment is trusted as a knowledge file is, and cleaned rather than
+  checked.** Table, column and relationship comments reach `content` through
+  the schema text. They are deploy-time declarations, but unlike knowledge
+  files they are not refused at load for a control or bidirectional
+  formatting character: the schema text drops those and folds the comment to
+  one line when it renders it. What is served can therefore differ from what
+  is written — a comment laid out as a list reads as one sentence, and a
+  hidden character disappears without a message. `donat validate` does not
+  report either; the comment as GraphQL introspection shows it is unchanged.
 - **Strictness costs a deployment its boot.** One stray `notes.txt` under
   `knowledge/` refuses the whole metadata directory. That is the intended
   trade: the alternative is a file somebody believes is served.

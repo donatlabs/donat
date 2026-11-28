@@ -817,15 +817,22 @@ fn is_knowledge_id(id: &str) -> bool {
 /// character other than a tab or a newline, or one that changes the direction
 /// text is displayed in.
 fn is_hidden_character(ch: char) -> bool {
-    (ch.is_control() && ch != '\t' && ch != '\n')
-        || matches!(
-            ch,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
+    (ch.is_control() && ch != '\t' && ch != '\n') || is_bidi_control(ch)
+}
+
+/// A bidirectional formatting character: one that changes the direction the
+/// text after it is displayed in, so that what a reviewer reads is not what is
+/// there. The one definition of the set — a knowledge file is refused for one
+/// at load, and the engine keeps them out of every text it hands a model.
+pub fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Whether `ch` puts ink on the page: not whitespace, and not one of the

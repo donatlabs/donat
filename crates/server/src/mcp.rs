@@ -29,6 +29,7 @@ use axum::{
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
+use donat_metadata::knowledge::is_bidi_control;
 use donat_schema::Session;
 
 use crate::{gql, state::SharedState};
@@ -2554,17 +2555,6 @@ fn sanitize_tool_message(message: String) -> (String, bool) {
         })
         .collect();
     (message, sanitized)
-}
-
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 // ------------------------------------------------------------------ dispatch

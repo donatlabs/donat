@@ -14,6 +14,8 @@
 
 use std::collections::BTreeMap;
 
+use donat_metadata::knowledge::is_bidi_control;
+
 use super::ViewTable;
 use super::reach::Tables;
 use super::search::{self, Question};
@@ -141,7 +143,6 @@ pub(super) enum Context<'a> {
 
 /// The schema of one role's view.
 pub(super) fn build(tables: &Tables<'_>, view: &BTreeMap<String, ViewTable>) -> Schema {
-    let non_empty = |text: Option<&String>| text.filter(|text| !text.is_empty()).cloned();
     let mut schema = Schema::default();
     for table in view.values() {
         let name = &table.name;
@@ -168,11 +169,10 @@ pub(super) fn build(tables: &Tables<'_>, view: &BTreeMap<String, ViewTable>) -> 
                 Column {
                     name: column.name.clone(),
                     data_type: catalog.map(|catalog| catalog.pg_type.clone()),
-                    description: non_empty(
-                        configuration
-                            .and_then(|c| c.column_config.get(&column.name))
-                            .and_then(|c| c.comment.as_ref()),
-                    ),
+                    description: configuration
+                        .and_then(|c| c.column_config.get(&column.name))
+                        .and_then(|c| c.comment.as_deref())
+                        .and_then(one_line),
                     relationship: None,
                     not_null: catalog.is_some_and(|catalog| !catalog.nullable),
                     primary_key: primary_key.contains(&column.name),
@@ -201,10 +201,7 @@ pub(super) fn build(tables: &Tables<'_>, view: &BTreeMap<String, ViewTable>) -> 
                     }
                     .to_string(),
                 ),
-                description: relationship
-                    .comment
-                    .filter(|comment| !comment.is_empty())
-                    .map(str::to_string),
+                description: relationship.comment.and_then(one_line),
                 relationship: Some(qualified.clone()),
                 ..Column::default()
             });
@@ -240,7 +237,9 @@ pub(super) fn build(tables: &Tables<'_>, view: &BTreeMap<String, ViewTable>) -> 
 
         schema.models.push(Model {
             name: name.clone(),
-            description: non_empty(configuration.and_then(|c| c.comment.as_ref())),
+            description: configuration
+                .and_then(|c| c.comment.as_deref())
+                .and_then(one_line),
             primary_key,
             columns,
         });
@@ -249,6 +248,26 @@ pub(super) fn build(tables: &Tables<'_>, view: &BTreeMap<String, ViewTable>) -> 
         .relationships
         .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.from.cmp(&b.from)));
     schema
+}
+
+/// A table's, a column's or a relationship's comment as the schema text shows
+/// it: one line of visible text, or nothing when the comment has none.
+///
+/// A comment reaches a model through `content`, as a knowledge file does, and
+/// unlike one it is not refused at load for what it contains: metadata exported
+/// from an existing project may carry a comment of several lines, and it must
+/// keep loading. So the comment is made safe where it is rendered. Every run
+/// of whitespace, line breaks included, becomes one space, because the text is
+/// one line per model and per column; and a control character or a
+/// bidirectional formatting character is dropped, because it could show a
+/// reviewer of the metadata something other than what the model is given.
+fn one_line(comment: &str) -> Option<String> {
+    let visible: String = comment
+        .chars()
+        .filter(|&ch| ch.is_whitespace() || !(ch.is_control() || is_bidi_control(ch)))
+        .collect();
+    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then_some(line)
 }
 
 /// The whole schema as plain text: every model, then every relationship, each
@@ -588,6 +607,30 @@ mod tests {
 "
         );
         assert_eq!(describe_schema(&Schema::default()), "");
+    }
+
+    #[test]
+    fn a_comment_becomes_one_line_of_visible_text() {
+        let line = |comment: &str| one_line(comment);
+        // Every kind of line break and every run of whitespace is one space.
+        assert_eq!(
+            line("  a \n\n b\tc\r\nd\u{2028}e\u{85}f "),
+            Some("a b c d e f".to_string())
+        );
+        // A hidden character is dropped, not replaced: no space appears where
+        // the comment had none.
+        assert_eq!(
+            line("pay\u{202e}ee \u{2066}\u{0}x\u{9b}\u{200f}"),
+            Some("payee x".to_string())
+        );
+        // What is left of a comment with nothing to show is no description.
+        assert_eq!(line(" \n\u{200f}\u{7} "), None);
+        assert_eq!(line(""), None);
+        // An ordinary comment is untouched.
+        assert_eq!(
+            line("Sale price — in US dollars, e.g. 350.00"),
+            Some("Sale price — in US dollars, e.g. 350.00".to_string())
+        );
     }
 
     #[test]

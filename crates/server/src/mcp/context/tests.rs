@@ -1026,6 +1026,64 @@ fn schema_text_marks_a_column_the_role_writes_and_cannot_read() {
 }
 
 #[test]
+fn a_comment_is_rendered_as_one_line_of_visible_text() {
+    // A comment is not held to the check a knowledge file passes at load —
+    // exported metadata with a comment of several lines must keep loading —
+    // so what a comment may do to the text is decided where it is rendered: a
+    // line break, a tab and a right-to-left override in each kind of comment.
+    let mut metadata = described();
+    let pet = &mut metadata.sources[0].tables[1];
+    pet.configuration = serde_json::from_value(json!({
+        "comment": "A pet in the\nshop's\tinventory\u{202e}",
+        "column_config": {
+            "name": { "comment": "  The name\r\n\ton the \u{202e}tag\u{7}  " },
+            "status": { "comment": "\n\t\u{202e}" }
+        }
+    }))
+    .expect("configuration deserializes");
+    pet.object_relationships[0].comment = Some("The kind\n\tof \u{202e}pet".to_string());
+
+    let catalog = compile(&metadata, &typed_catalogs()).expect("the deployment compiles");
+    let view = catalog.view("user").expect("`user` has a view");
+    let text = &view.schema_text;
+    for line in [
+        "### Model: pet — A pet in the shop's inventory\n",
+        "    - name (text) — The name on the tag NOT NULL\n",
+        // A comment with nothing to show is no description.
+        "    - status (text)\n",
+        "    - category (object) — The kind of pet [relationship: pet_category]\n",
+    ] {
+        assert!(text.contains(line), "{line:?} is not in:\n{text}");
+    }
+    // The comments added no line and hid no character.
+    assert_eq!(
+        text.lines().count(),
+        schema_text(&described(), &typed_catalogs(), "user")
+            .lines()
+            .count(),
+        "{text}"
+    );
+    let hidden = |ch: char| ch != '\n' && (ch.is_control() || ch == '\u{202e}');
+    assert!(!text.chars().any(hidden), "{text:?}");
+
+    // The sentences `get_context` searches are cut from the same schema.
+    let sentences: Vec<String> = schema_text::schema_items(&view.schema)
+        .into_iter()
+        .map(|item| item.text)
+        .collect();
+    for sentence in [
+        "Column 'name' (text) in model 'pet': The name on the tag. Constraints: NOT NULL.",
+        "Column 'status' (text) in model 'pet'.",
+        "Column 'category' (object) in model 'pet': The kind of pet. Relationship: pet_category.",
+    ] {
+        assert!(
+            sentences.iter().any(|text| text == sentence),
+            "{sentence:?} is not in {sentences:#?}"
+        );
+    }
+}
+
+#[test]
 fn relationship_to_invisible_table_is_omitted() {
     // `pet` has a relationship to `category`, and no tool published to
     // `viewer` touches `category`: neither the field nor the relationship is
