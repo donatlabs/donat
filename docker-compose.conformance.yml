@@ -15,6 +15,10 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: postgres
+    # Every suite runs its own engine with its own pool. Four suites at a time
+    # peak at about 70 connections and eight at about 105, which is past the
+    # default of 100 — and a refused connection there reads as a failing test.
+    command: ["postgres", "-c", "max_connections=300"]
     ports:
       - "15432:5432"
     healthcheck:
