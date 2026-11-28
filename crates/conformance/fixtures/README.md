@@ -8,5 +8,5 @@ License 2.0 — see LICENSE.hasura. Local modifications are marked with
 the conformance notes; admin-only fixtures are excluded from execution by
 the test modules, not edited).
 
-Executed by `crates/conformance/tests/*` via the harness in
+Executed by `crates/conformance/tests/it/*` via the harness in
 `crates/conformance/src/lib.rs`. See ../PORTING.md for conventions.

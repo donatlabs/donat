@@ -5,7 +5,7 @@
 //! and `google_calendar_refresh_happens_once_under_concurrency` — live in
 //! `crates/server/tests/google_workspace.rs`.
 
-mod google_workspace_support;
+use crate::google_workspace_support;
 
 use std::time::Duration;
 

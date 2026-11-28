@@ -54,8 +54,8 @@ conformance harness (`crates/conformance`).
 | Run with fixture metadata | `make run` (serves :8080) |
 | Apply schema migrations (DDL) | `donat migrate --migrations-dir migrations` (refinery) |
 | Validate metadata vs DB | `donat validate --metadata-dir <dir>` (non-zero exit on inconsistency) |
-| Conformance suite | `make conformance` (or `cargo test -p donat-conformance [--test <module>]`) |
-| An application's own tests (`*_test.yaml` beside its metadata) | `make app-test` (`APP_DIR=examples/petshop`) or `donat test --app-dir <app>`; in cargo, `cargo test -p donat-conformance --test petshop_yaml` |
+| Conformance suite | `make conformance` (or `cargo test -p donat-conformance [--test it <module>::]`) |
+| An application's own tests (`*_test.yaml` beside its metadata) | `make app-test` (`APP_DIR=examples/petshop`) or `donat test --app-dir <app>`; in cargo, `cargo test -p donat-conformance --test it petshop_yaml::` |
 | Review snapshot changes | `cargo insta review` |
 | Format and lint gates (CI blocks on both) | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` |
 | What the change gate will ask this branch to declare | `make gate` (`GATE_BASE=<target branch>`, `GATE_BODY=<file holding the PR description>`) |
@@ -74,10 +74,10 @@ parallel-safe. Conventions: `crates/conformance/PORTING.md`.
 ## The TDD Loop (how all engine work is done)
 
 1. Engine-behavior changes start from a failing conformance case: a fixture
-   in `crates/conformance/fixtures` + a call in `crates/conformance/tests/`.
+   in `crates/conformance/fixtures` + a call in `crates/conformance/tests/it/`.
 2. Implement; add/adjust unit + insta tests in the touched crate.
 3. `cargo build -p donat-server --bin donat && cargo test -p
-   donat-conformance --test <module>` until green; then run the full
+   donat-conformance --test it <module>::` until green; then run the full
    conformance crate — suites share engine semantics and regress together.
 4. Fixtures are ground truth (exact bodies, error codes, paths, status).
    Local fixture edits are allowed ONLY for documented known-diffs and must

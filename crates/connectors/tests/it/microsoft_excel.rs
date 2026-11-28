@@ -6,7 +6,7 @@
 //! startup half of the permission check — live in
 //! `crates/server/tests/microsoft_365.rs`.
 
-mod microsoft_graph_support;
+use crate::microsoft_graph_support;
 
 use std::time::Duration;
 

@@ -5,7 +5,7 @@ use donat_metadata::RestEndpoint;
 
 #[test]
 fn the_spec_example_deserializes() {
-    let spec = include_str!("../../../specs/009-authenticated-endpoints-and-webhooks.md");
+    let spec = include_str!("../../../../specs/009-authenticated-endpoints-and-webhooks.md");
     let block = spec
         .split("```yaml\n")
         .nth(1)

@@ -185,3 +185,17 @@ rrule = { version = "=0.14.0", default-features = false }
 # session that needs them can pass `--config 'profile.dev.debug=true'`.
 [profile.dev]
 debug = "line-tables-only"
+# The line tables stay beside the object files instead of being copied into
+# every executable. A workspace test build links more than two hundred
+# executables against the same crates, and each one carried its own copy:
+# measured on a clean `cargo test --workspace --no-run`, this and the override
+# below took `target/` from 35 GB to 21 GB, the executables from 23.4 GB to
+# 9.9 GB, and the build from 115 s to 91 s. Panics and backtraces still name
+# file and line.
+split-debuginfo = "unpacked"
+
+# Crates that are not ours carry no debug information at all. A backtrace
+# through one still names the function, only not the line inside somebody
+# else's library.
+[profile.dev.package."*"]
+debug = false

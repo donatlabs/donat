@@ -332,12 +332,12 @@ cheaper to ask now.
   — a `deadline` + `on_timeout` replacing a scheduled job
 - [`examples/petshop/metadata/flows/checkout-payment.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/metadata/flows/checkout-payment.yaml)
   — timers and routed provider errors in one flow
-- [`crates/conformance/tests/process_inbound.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/process_inbound.rs)
+- [`crates/conformance/tests/it/process_inbound.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/process_inbound.rs)
   — signed provider delivery advancing a parked wait, end to end
-- [`crates/conformance/tests/cron_triggers.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/cron_triggers.rs)
-  and [`event_triggers.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/event_triggers.rs)
+- [`crates/conformance/tests/it/cron_triggers.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/cron_triggers.rs)
+  and [`event_triggers.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/event_triggers.rs)
   — the delivery contract CI asserts
-- [`crates/conformance/tests/invoke_triggers.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/invoke_triggers.rs)
+- [`crates/conformance/tests/it/invoke_triggers.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/invoke_triggers.rs)
   — a cron tick pulling per tenant with a write-only token, a `then` command
   running as that tenant, a schedule starting a command directly
 - [`examples/lending-golang/handlers.go`](https://github.com/donatlabs/donat/blob/main/examples/lending-golang/handlers.go)

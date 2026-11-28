@@ -118,7 +118,7 @@ and to the owner manifest in
 [[012-canonical-catalog-projections-and-persisted-header-capabilities]], and it
 is additive — every existing operation's canonical bytes and hashes are
 unchanged, which the fixed public pipeline hashes in
-`crates/connector-catalog/tests/canonical_hashes.rs` prove.
+`crates/connector-catalog/tests/it/canonical_hashes.rs` prove.
 
 **43 of the 75 inventory-only operations were reclassified**, plus two `aws_ses`
 sends and the standard-queue `aws_sqs.message.send`

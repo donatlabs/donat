@@ -7,7 +7,7 @@
 //! deployment properties rather than request-shape ones, and live in
 //! `crates/server/tests/microsoft_365.rs`.
 
-mod microsoft_graph_support;
+use crate::microsoft_graph_support;
 
 use donat_connectors::providers::{microsoft_graph, microsoft_outlook};
 use donat_connectors::sdk::testing::{Expectation, ProviderStub, SECRET_SENTINEL};

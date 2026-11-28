@@ -197,4 +197,4 @@ redaction:
   tracking, the same shape for a different domain
 - [`examples/petshop/provider-evidence/mock-providers-v1.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/provider-evidence/mock-providers-v1.yaml) — what the
   evidence ids resolve to
-- [`crates/conformance/tests/connectors.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/connectors.rs)
+- [`crates/conformance/tests/it/connectors.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/connectors.rs)

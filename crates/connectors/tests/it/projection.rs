@@ -21,7 +21,7 @@ use donat_connectors::providers::{
 };
 use donat_connectors::sdk::EffectClass;
 
-mod declarations_support;
+use crate::declarations_support;
 
 use declarations_support::executable_operations;
 
