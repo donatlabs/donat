@@ -1,0 +1,34 @@
+description: >
+  get_instructions returns every rule the caller's role may read, in id order,
+  each under a heading that names its file, then its description, then its
+  body, joined by one blank line. `user` may read both rules.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 10
+  method: tools/call
+  params:
+    name: get_instructions
+    arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 10
+  result:
+    isError: false
+    structuredContent:
+      instructions: |-
+        ## rules/pet-ids.md
+
+        Pets are identified by id, never by name.
+
+        Two pets may share a name. Ask for the id.
+
+        ## rules/status-meaning.md
+
+        A pet can be bought only while its status is available.
+
+        A pet's `status` is available, pending or sold.

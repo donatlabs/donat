@@ -1,11 +1,19 @@
-//! Deploy-time conformance for what a deployment declares for its agents to
-//! know: `knowledge/` beside the metadata and `context:` in `mcp.yaml`.
+//! Conformance for what a deployment declares for its agents to know —
+//! `knowledge/` beside the metadata and `context:` in `mcp.yaml` — and for the
+//! five engine-owned tools that serve it.
 //!
-//! These are Donat-owned cases. Each one is a small metadata directory and the
-//! sentence `donat validate` — or the engine at boot — refuses it with. A
-//! knowledge file is either served to every role it names, with every name in
-//! it one that role can reach through the tools published to it, or the
-//! deployment does not start.
+//! These are Donat-owned cases, in two halves. The first is deploy time: each
+//! case is a small metadata directory and the sentence `donat validate` — or
+//! the engine at boot — refuses it with. A knowledge file is either served to
+//! every role it names, with every name in it one that role can reach through
+//! the tools published to it, or the deployment does not start.
+//!
+//! The second is the tools themselves, called over `/mcp` as a role: the
+//! fixtures under `fixtures/mcp/context/` hold the exact structured results,
+//! and the tests here hold what a fixture cannot — the harness drops
+//! `result.content` before it compares, so the text a client without
+//! `structuredContent` gives its model, and every refusal's message, are
+//! asserted in Rust.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,7 +21,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use donat_conformance::{engine_binary, fixture_root, pg_admin_url};
+use donat_conformance::{Running, Suite, Transport, engine_binary, fixture_root, pg_admin_url};
+use donat_metadata::McpMetadata;
+use serde_json::{Value as Json, json};
 
 /// `user` reads everything, `viewer` reads a pet's id and name, and
 /// `status_viewer` reads a pet's status. `order_item` is readable by `user`
@@ -555,4 +565,696 @@ fn engine_refuses_to_boot_with_an_unprovable_example() {
     assert!(!status.success(), "the engine exited cleanly:\n{output}");
     let expected = "example:available-by-status: tool `pets_lookup_viewer` refuses these arguments for role `viewer`: 'where' contains non-selectable column";
     assert!(output.contains(expected), "{expected}\n---\n{output}");
+}
+
+// ------------------------------------------------------------ the five tools
+
+/// Where the context-tool fixtures live, under the fixture root.
+const CONTEXT: &str = "mcp/context";
+
+/// What the served deployment publishes: a saved query for both roles, a
+/// second saved query and a table tool for `user` alone, and the context tools
+/// for both. `status_viewer` holds a permission and is published nothing.
+const SERVED_MCP: &str = "\
+tools:
+  - name: pets_available
+    description: List available pets by id.
+    source: { saved_query: { collection: agent, query: AvailablePets } }
+    permissions: [user, viewer]
+    arguments: { limit: Maximum number of pets. }
+  - name: pets_by_category
+    description: List the pets of one category.
+    source: { saved_query: { collection: agent, query: PetsByCategory } }
+    permissions: [user]
+    arguments: { category: The category's name. }
+table_tools:
+  - table: { schema: public, name: pet }
+    operations:
+      - { operation: query, name: pets_lookup, description: Search pets with a filter., permissions: [user] }
+context:
+  permissions: [user, viewer]
+  instructions: Pets are identified by id.
+";
+
+const SERVED_AVAILABLE_PETS: &str = "\
+---
+question: Which pets are available?
+tool: pets_available
+arguments:
+  limit: 2
+roles: [user, viewer]
+tags: [catalogue]
+---
+";
+
+const SERVED_SOLD_PETS: &str = "\
+---
+question: Which pets have we sold?
+tool: pets_lookup
+arguments:
+  columns: [id, name]
+  where: { status: { _eq: sold } }
+  order_by: { id: asc }
+roles: [user]
+tags: [inventory, sales]
+source: analyst
+---
+Sold pets stay in the table; nothing is deleted.
+";
+
+/// The knowledge of the served deployment: two rules, of which `viewer` may
+/// read one, and three worked examples, of which `viewer` may read one.
+const SERVED_KNOWLEDGE: &[(&str, &str)] = &[
+    ("rules/status-meaning.md", STATUS_MEANING),
+    ("rules/pet-ids.md", PET_IDS),
+    ("examples/available-pets.md", SERVED_AVAILABLE_PETS),
+    ("examples/sold-pets.md", SERVED_SOLD_PETS),
+    ("examples/dogs.md", DOGS),
+];
+
+/// The deployment the context-tool fixtures run against, not yet started.
+fn served(suite: &str) -> Running {
+    let s = Suite::new(suite).start();
+    s.setup_v1q(&format!("{CONTEXT}/setup.yaml"));
+    s.set_mcp_metadata(serde_yaml::from_str::<McpMetadata>(SERVED_MCP).expect("mcp.yaml parses"));
+    for (rel, text) in SERVED_KNOWLEDGE {
+        s.add_knowledge_file(rel, text);
+    }
+    s
+}
+
+fn as_role(role: &str) -> Vec<(String, String)> {
+    vec![("X-Donat-Role".to_string(), role.to_string())]
+}
+
+/// Call one tool as `role` and return the JSON-RPC `result`.
+#[track_caller]
+fn call(s: &Running, role: &str, tool: &str, arguments: Json) -> Json {
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }),
+        &as_role(role),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert!(response.get("error").is_none(), "{response}");
+    response["result"].clone()
+}
+
+/// The structured result of a call that must succeed.
+#[track_caller]
+fn structured(s: &Running, role: &str, tool: &str, arguments: Json) -> Json {
+    let result = call(s, role, tool, arguments);
+    assert_eq!(result["isError"], json!(false), "{tool}: {result}");
+    result["structuredContent"].clone()
+}
+
+/// The message of a call that must be refused.
+#[track_caller]
+fn refusal(s: &Running, role: &str, tool: &str, arguments: Json) -> String {
+    let result = call(s, role, tool, arguments);
+    assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+    assert!(
+        result.get("structuredContent").is_none(),
+        "a refusal carries no structured result: {result}"
+    );
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a refusal carries its message as text: {result}"))
+        .to_string()
+}
+
+/// The names `tools/list` gives `role`, in order.
+#[track_caller]
+fn listed_tools(s: &Running, role: &str) -> Vec<String> {
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        &as_role(role),
+    );
+    assert_eq!(status, 200, "{response}");
+    response["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list returns a list: {response}"))
+        .iter()
+        .map(|tool| {
+            tool["name"]
+                .as_str()
+                .expect("a tool has a name")
+                .to_string()
+        })
+        .collect()
+}
+
+const CONTEXT_TOOLS: [&str; 5] = [
+    "get_instructions",
+    "recall_queries",
+    "list_stored_queries",
+    "describe_schema",
+    "get_context",
+];
+
+#[test]
+fn mcp_context_tools() {
+    let s = served("mcp_context_tools");
+
+    for fixture in [
+        "initialize_instructions.yaml",
+        "tools_list_with_context.yaml",
+        "tools_list_without_context_role.yaml",
+        "get_instructions_user.yaml",
+        "get_instructions_viewer.yaml",
+        "list_stored_queries_user.yaml",
+        "list_stored_queries_by_source.yaml",
+        "describe_schema_user.yaml",
+        "describe_schema_viewer.yaml",
+        "describe_schema_hides_unpublished_table.yaml",
+        "context_tool_unknown_argument_rejected.yaml",
+        "recall_queries_user.yaml",
+        "recall_queries_substring_bonus.yaml",
+        "recall_queries_viewer_empty.yaml",
+        "recall_queries_empty_question_rejected.yaml",
+        "recall_queries_limit_out_of_range_rejected.yaml",
+        "get_context_full.yaml",
+    ] {
+        s.check_query_f(&format!("{CONTEXT}/{fixture}"), Transport::Http);
+    }
+
+    s.teardown_v1q(&format!("{CONTEXT}/teardown.yaml"));
+}
+
+#[test]
+fn context_tools_are_listed_before_the_published_ones_for_an_admitted_role() {
+    let s = served("mcp_context_listing");
+    assert_eq!(
+        listed_tools(&s, "user"),
+        [
+            "get_instructions",
+            "recall_queries",
+            "list_stored_queries",
+            "describe_schema",
+            "get_context",
+            "pets_available",
+            "pets_by_category",
+            "pets_lookup",
+        ]
+    );
+    assert_eq!(
+        listed_tools(&s, "viewer"),
+        [
+            "get_instructions",
+            "recall_queries",
+            "list_stored_queries",
+            "describe_schema",
+            "get_context",
+            "pets_available",
+        ]
+    );
+    assert_eq!(listed_tools(&s, "status_viewer"), Vec::<String>::new());
+}
+
+#[test]
+fn context_tool_text_is_the_json_of_the_structured_result() {
+    let s = served("mcp_context_text");
+    let calls = [
+        ("get_instructions", json!({})),
+        ("recall_queries", json!({ "question": "which pets" })),
+        ("list_stored_queries", json!({})),
+        ("describe_schema", json!({})),
+        ("get_context", json!({ "question": "which pets are sold" })),
+    ];
+    for role in ["user", "viewer"] {
+        for (tool, arguments) in &calls {
+            let result = call(&s, role, tool, arguments.clone());
+            assert_eq!(
+                result["isError"],
+                json!(false),
+                "{tool} as {role}: {result}"
+            );
+            let content = result["content"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{tool} as {role} has content: {result}"));
+            assert_eq!(content.len(), 1, "{tool} as {role}: {result}");
+            assert_eq!(content[0]["type"], json!("text"), "{tool} as {role}");
+            let text = content[0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} as {role} has text: {result}"));
+            let parsed: Json = serde_json::from_str(text).unwrap_or_else(|error| {
+                panic!("{tool} as {role}: text is not JSON ({error}): {text}")
+            });
+            assert!(parsed.is_object(), "{tool} as {role}: {text}");
+            assert_eq!(
+                parsed, result["structuredContent"],
+                "{tool} as {role}: the text is the structured result"
+            );
+        }
+    }
+
+    // The text a model reads is the rule itself, not a pointer to it.
+    let result = call(&s, "viewer", "get_instructions", json!({}));
+    let text = result["content"][0]["text"].as_str().expect("text");
+    assert!(text.contains("Two pets may share a name."), "{text}");
+    assert!(!text.contains("status-meaning"), "{text}");
+}
+
+#[test]
+fn context_tools_refuse_bad_arguments_by_name() {
+    let s = served("mcp_context_arguments");
+    let cases = [
+        (
+            "get_instructions",
+            json!({ "role": "user" }),
+            "unknown argument",
+        ),
+        ("describe_schema", json!({ "page": 2 }), "unknown argument"),
+        (
+            "recall_queries",
+            json!({ "question": "pets", "source": "user" }),
+            "unknown argument",
+        ),
+        (
+            "recall_queries",
+            json!({}),
+            "question must be a non-empty string",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": "" }),
+            "question must be a non-empty string",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": " \t " }),
+            "question must be a non-empty string",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": 7 }),
+            "question must be a non-empty string",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": "x".repeat(513) }),
+            "question must be at most 512 bytes",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": "pets", "limit": 0 }),
+            "limit must be between 1 and 20",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": "pets", "limit": 21 }),
+            "limit must be between 1 and 20",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": "pets", "limit": "3" }),
+            "limit must be between 1 and 20",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": "pets", "limit": 2.5 }),
+            "limit must be between 1 and 20",
+        ),
+        (
+            "list_stored_queries",
+            json!({ "limit": 0 }),
+            "limit must be between 1 and 1000",
+        ),
+        (
+            "list_stored_queries",
+            json!({ "limit": 1001 }),
+            "limit must be between 1 and 1000",
+        ),
+        (
+            "list_stored_queries",
+            json!({ "source": 7 }),
+            "source must be a string",
+        ),
+        (
+            "get_context",
+            json!({}),
+            "question must be a non-empty string",
+        ),
+        (
+            "get_context",
+            json!({ "question": "pets", "limit": 21 }),
+            "limit must be between 1 and 20",
+        ),
+        (
+            "get_context",
+            json!({ "question": "pets", "item_type": "table" }),
+            "item_type must be one of model, column, relationship",
+        ),
+        (
+            "get_context",
+            json!({ "question": "pets", "item_type": 1 }),
+            "item_type must be one of model, column, relationship",
+        ),
+        (
+            "get_context",
+            json!({ "question": "pets", "model_name": 1 }),
+            "model_name must be a string",
+        ),
+    ];
+    for (tool, arguments, expected) in cases {
+        assert_eq!(
+            refusal(&s, "user", tool, arguments.clone()),
+            expected,
+            "{tool} {arguments}"
+        );
+    }
+
+    // The largest question and the widest limits are served.
+    let longest = "x".repeat(512);
+    structured(
+        &s,
+        "user",
+        "recall_queries",
+        json!({ "question": longest, "limit": 20 }),
+    );
+    structured(
+        &s,
+        "user",
+        "recall_queries",
+        json!({ "question": "pets", "limit": 1 }),
+    );
+    structured(&s, "user", "list_stored_queries", json!({ "limit": 1000 }));
+    // An optional argument given as null is one that was not given.
+    let all = structured(
+        &s,
+        "user",
+        "list_stored_queries",
+        json!({ "source": null, "limit": null }),
+    );
+    assert_eq!(all["queries"].as_array().map(Vec::len), Some(3), "{all}");
+}
+
+#[test]
+fn a_role_outside_context_permissions_cannot_call_a_context_tool() {
+    let s = served("mcp_context_outsider");
+    // `status_viewer` holds a permission; `stranger` is a role nothing in the
+    // deployment declares. Neither is told whether the tool has anything to
+    // say: both get what a published tool hidden from a role answers.
+    for role in ["status_viewer", "stranger"] {
+        for tool in CONTEXT_TOOLS {
+            let arguments = match tool {
+                "recall_queries" | "get_context" => json!({ "question": "which pets" }),
+                _ => json!({}),
+            };
+            assert_eq!(
+                refusal(&s, role, tool, arguments),
+                "tool is not available for this role",
+                "{tool} as {role}"
+            );
+        }
+        assert!(
+            !listed_tools(&s, role)
+                .iter()
+                .any(|name| CONTEXT_TOOLS.contains(&name.as_str())),
+            "{role} is listed no context tool"
+        );
+    }
+    // The same answer a business tool published to somebody else gives.
+    assert_eq!(
+        refusal(&s, "status_viewer", "pets_lookup", json!({})),
+        "tool is not available for this role"
+    );
+}
+
+#[test]
+fn context_tools_are_absent_without_a_context_section() {
+    // The same deployment with the `context:` section taken out of mcp.yaml,
+    // and so with no knowledge files: a `knowledge/` directory nothing serves
+    // is refused at load.
+    let s = Suite::new("mcp_context_absent").start();
+    s.setup_v1q(&format!("{CONTEXT}/setup.yaml"));
+    let (published, _) = SERVED_MCP
+        .split_once("context:")
+        .expect("the served mcp.yaml has a context section");
+    s.set_mcp_metadata(serde_yaml::from_str::<McpMetadata>(published).expect("mcp.yaml parses"));
+
+    assert_eq!(
+        listed_tools(&s, "user"),
+        ["pets_available", "pets_by_category", "pets_lookup"]
+    );
+    for tool in CONTEXT_TOOLS {
+        assert_eq!(
+            refusal(&s, "user", tool, json!({})),
+            "unknown tool",
+            "{tool} does not exist without a context section"
+        );
+    }
+
+    // `initialize` says what it said before there were context tools.
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "conformance", "version": "0" }
+            }
+        }),
+        &[],
+    );
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(
+        response["result"],
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "donat", "version": "0.1.0" }
+        })
+    );
+}
+
+/// How many tables the large deployment has. Each is described in about 1,100
+/// characters, so together they are well over what is served whole.
+const WIDE_TABLES: usize = 40;
+
+/// A deployment whose schema text is too long to serve whole: forty `stock_NN`
+/// tables that `user` searches through one table tool each, and `ledger`,
+/// which `user` may select and no tool is published for.
+fn wide(suite: &str) -> Running {
+    let s = Suite::new(suite).start();
+    let mut sql =
+        String::from("CREATE TABLE ledger (id INT PRIMARY KEY, payroll_total TEXT NOT NULL);\n");
+    let select = |role: &str, columns: Json| json!({ "role": role, "permission": { "filter": {}, "columns": columns } });
+    let mut tables = vec![json!({
+        "table": { "schema": "public", "name": "ledger" },
+        "select_permissions": [select("user", json!("*"))]
+    })];
+    let mut table_tools = Vec::new();
+    for n in 0..WIDE_TABLES {
+        let table = format!("stock_{n:02}");
+        sql.push_str(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, sku TEXT NOT NULL, quantity INT NOT NULL, \
+             warehouse TEXT, reorder_level INT, supplier TEXT, received_on DATE, notes TEXT);\n"
+        ));
+        let comment = |what: &str| {
+            json!({ "comment": format!(
+                "The {what} of one stock line in depot {n:02}, kept by the depot clerk and corrected at each stocktake"
+            ) })
+        };
+        // `auditor` holds a permission on one depot and is published its tool,
+        // so its schema is one table: small enough to be served whole.
+        let mut select_permissions = vec![select("user", json!("*"))];
+        let mut permissions = vec!["user"];
+        if n == 0 {
+            select_permissions.push(select("auditor", json!(["id", "sku"])));
+            permissions.push("auditor");
+        }
+        tables.push(json!({
+            "table": { "schema": "public", "name": table },
+            "configuration": {
+                "comment": format!("Stock lines of depot {n:02}"),
+                "column_config": {
+                    "sku": comment("article code"),
+                    "quantity": comment("counted quantity"),
+                    "warehouse": comment("shelf location"),
+                    "reorder_level": comment("reorder threshold"),
+                    "supplier": comment("usual supplier"),
+                    "received_on": comment("last delivery date"),
+                    "notes": comment("free remarks")
+                }
+            },
+            "select_permissions": select_permissions
+        }));
+        table_tools.push(json!({
+            "table": { "schema": "public", "name": table },
+            "operations": [{
+                "operation": "query",
+                "name": format!("search_{table}"),
+                "description": format!("Search the stock lines of depot {n:02}."),
+                "permissions": permissions
+            }]
+        }));
+    }
+
+    postgres::Client::connect(s.db_url(), postgres::NoTls)
+        .expect("connect to the suite database")
+        .batch_execute(&sql)
+        .expect("create the stock tables");
+    s.edit_metadata(|metadata| {
+        let source = metadata
+            .sources
+            .iter_mut()
+            .find(|source| source.name == "default")
+            .expect("default source");
+        for table in tables {
+            source
+                .tables
+                .push(serde_json::from_value(table).expect("a table entry parses"));
+        }
+    });
+    s.set_mcp_metadata(
+        serde_json::from_value::<McpMetadata>(json!({
+            "table_tools": table_tools,
+            "context": { "permissions": ["user", "auditor"] }
+        }))
+        .expect("mcp metadata parses"),
+    );
+    s
+}
+
+#[test]
+fn get_context_searches_a_large_schema() {
+    let s = wide("mcp_context_wide");
+
+    let schema = structured(&s, "user", "describe_schema", json!({}));
+    let text = schema["schema"].as_str().expect("the schema is text");
+    assert!(
+        text.chars().count() > 30_000,
+        "the deployment must be too large to serve whole: {} characters",
+        text.chars().count()
+    );
+    assert!(
+        !text.contains("ledger"),
+        "an unpublished table is described"
+    );
+
+    let search = |arguments: Json| -> Vec<Json> {
+        let result = structured(&s, "user", "get_context", arguments);
+        assert_eq!(result["strategy"], json!("search"), "{result}");
+        assert!(result.get("schema").is_none(), "{result}");
+        result["results"]
+            .as_array()
+            .expect("results are a list")
+            .clone()
+    };
+
+    // Five results unless asked otherwise, each a whole schema item.
+    let results = search(json!({ "question": "reorder threshold of a stock line" }));
+    assert_eq!(results.len(), 5, "{results:?}");
+    for item in &results {
+        let mut keys: Vec<&str> = item
+            .as_object()
+            .expect("an item is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "data_type",
+                "expression",
+                "is_calculated",
+                "item_name",
+                "item_type",
+                "model_name",
+                "text"
+            ],
+            "{item}"
+        );
+        // Every result is in the caller's view: a table published to it.
+        let model = item["model_name"].as_str().expect("model_name");
+        assert!(model.starts_with("stock_"), "{item}");
+        assert_eq!(item["is_calculated"], json!(false));
+    }
+    // The column the question describes outranks everything else, and equal
+    // scores are ordered by type, then model, then item.
+    assert_eq!(results[0]["item_type"], json!("column"));
+    assert_eq!(results[0]["item_name"], json!("reorder_level"));
+    assert_eq!(results[0]["model_name"], json!("stock_00"));
+    assert_eq!(results[0]["data_type"], json!("int4"));
+    assert_eq!(
+        results[0]["text"],
+        json!(
+            "Column 'reorder_level' (int4) in model 'stock_00': The reorder threshold of one stock line in depot 00, kept by the depot clerk and corrected at each stocktake."
+        )
+    );
+    assert_eq!(results[1]["model_name"], json!("stock_01"));
+
+    // `limit` bounds the answer.
+    assert_eq!(
+        search(json!({ "question": "stock line", "limit": 1 })).len(),
+        1
+    );
+    assert_eq!(
+        search(json!({ "question": "stock line", "limit": 20 })).len(),
+        20
+    );
+
+    // `item_type` and `model_name` are filters.
+    let models =
+        search(json!({ "question": "stock lines of a depot", "item_type": "model", "limit": 20 }));
+    assert_eq!(models.len(), 20);
+    assert!(
+        models
+            .iter()
+            .all(|item| item["item_type"] == json!("model")),
+        "{models:?}"
+    );
+    assert!(
+        models[0]["text"].as_str().expect("text").starts_with(
+            "Model 'stock_00': Stock lines of depot 00. Columns: id (int4), sku (text), "
+        ),
+        "{}",
+        models[0]
+    );
+    let one = search(json!({ "question": "stock line", "model_name": "stock_07", "limit": 20 }));
+    assert!(!one.is_empty());
+    assert!(
+        one.iter()
+            .all(|item| item["model_name"] == json!("stock_07")),
+        "{one:?}"
+    );
+    let both = search(json!({
+        "question": "supplier", "model_name": "stock_07", "item_type": "column"
+    }));
+    assert_eq!(both.len(), 1, "{both:?}");
+    assert_eq!(both[0]["item_name"], json!("supplier"));
+
+    // A table outside the view is a name that matches nothing — the answer an
+    // unknown name gets — whether it is asked for by name or by its content.
+    assert!(search(json!({ "question": "stock line", "model_name": "ledger" })).is_empty());
+    assert!(search(json!({ "question": "stock line", "model_name": "no_such_table" })).is_empty());
+    assert!(search(json!({ "question": "ledger payroll_total" })).is_empty());
+    // No relationship is declared, so the filter leaves nothing.
+    assert!(search(json!({ "question": "stock line", "item_type": "relationship" })).is_empty());
+
+    // The switch is per role: `auditor` reaches one table and is served it whole.
+    let small = structured(
+        &s,
+        "auditor",
+        "get_context",
+        json!({ "question": "stock line" }),
+    );
+    assert_eq!(small["strategy"], json!("full"), "{small}");
+    assert_eq!(
+        small["schema"],
+        json!(
+            "### Model: stock_00 — Stock lines of depot 00\n  Primary key: id\n  Columns:\n    - id (int4) NOT NULL PRIMARY KEY\n    - sku (text) — The article code of one stock line in depot 00, kept by the depot clerk and corrected at each stocktake NOT NULL\n"
+        )
+    );
 }

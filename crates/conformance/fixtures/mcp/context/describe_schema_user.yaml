@@ -1,0 +1,48 @@
+description: >
+  describe_schema returns the plain-text schema of the caller's published view:
+  every model in name order, then every relationship in name order, each block
+  followed by a blank line. `user` reaches `pet` through a table tool, so every
+  column it selects is listed, and `category` through a saved query that reads
+  its id and name.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 30
+  method: tools/call
+  params:
+    name: describe_schema
+    arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 30
+  result:
+    isError: false
+    structuredContent:
+      schema: |
+        ### Model: category — A kind of pet
+          Primary key: id
+          Columns:
+            - id (int4) NOT NULL PRIMARY KEY
+            - name (text) NOT NULL
+            - pets (array) [relationship: category_pets]
+
+        ### Model: pet — A pet in the shop's inventory
+          Primary key: id
+          Columns:
+            - id (int4) NOT NULL PRIMARY KEY
+            - name (text) — The name on the tag NOT NULL
+            - status (text) — available, pending or sold
+            - category_id (int4)
+            - category (object) [relationship: pet_category]
+
+        ### Relationship: category_pets
+          category → pet (one_to_many)
+          Condition: category.id = pet.category_id
+
+        ### Relationship: pet_category
+          pet → category (many_to_one)
+          Condition: pet.category_id = category.id

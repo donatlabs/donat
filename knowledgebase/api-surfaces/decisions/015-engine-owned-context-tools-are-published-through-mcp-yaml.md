@@ -92,6 +92,26 @@ permission on its table can only refuse, so it puts nothing about that table in
 the role's view. A column the role may write and not read is in the view, and
 is marked as write only.
 
+**A name is told whole or not at all.** The schema text never names a column
+outside the view, so three things follow from the view rather than from the
+table. A relationship is listed only when the table it leads to is in the
+view. Its join condition is printed only when the role sees every column on
+both sides of it; otherwise the relationship is named and what it joins on is
+not. A primary key is printed, and a column marked as part of one, only when
+the role sees every column of the key: half a key would read as a shorter key
+than the table has. A relationship is named `<table>_<field>`, because it is
+declared on a table and two tables may each call theirs `owner`.
+
+**A context tool's answer is in `content` as well as in `structuredContent`.**
+A business tool keeps its result out of `content`, because rows are untrusted
+and `content` is what a model reads. What the context tools return is not
+rows: it is what the deployment declared at deploy time — catalog names and
+types, comments, and knowledge files that passed the load-time
+control-character check — and a client that ignores `structuredContent` has
+only `content` to give its model. So `content` carries the result object as
+compact JSON, the same object `structuredContent` holds, under the same 1 MiB
+ceiling as every other tool result.
+
 **What a knowledge file names is proven for every role it names, before the
 engine serves.** The loader refuses a role nothing declares, a role
 `context.permissions` does not admit, and a tool that is not published to each
@@ -121,18 +141,30 @@ version, and a corpus of at most two thousand short files does not need it.
 What the deployment searches is what it committed, and the same question
 returns the same order for the life of the process.
 
-**Every size bound is in UTF-8 bytes.** A rule body is at most 16,384 bytes, a
-description 256, all knowledge files together 4 MiB, and the threshold under
-which the whole schema text is served is 30,000 bytes. A character outside
-ASCII is two bytes or more and costs a model more than an ASCII one, so
-counting bytes errs toward the smaller answer, which is the safe direction. One
-count is not a size and stays a count of characters: a tag is one to thirty-two
-letters.
+**Every bound on what a deployment declares is in UTF-8 bytes.** A rule body is
+at most 16,384 bytes, a description 256, all knowledge files together 4 MiB,
+and a question put to a search 512. A character outside ASCII is two bytes or
+more and costs a model more than an ASCII one, so counting bytes errs toward
+the smaller answer, which is the safe direction. Two counts are not sizes of a
+declaration and stay counts of characters: a tag is one to thirty-two letters,
+and the threshold up to which `get_context` serves the whole schema text is
+30,000 characters. That threshold is the reference's, kept as it is: it decides
+which of two correct answers a caller gets, not whether a declaration is
+accepted, and a schema with text outside ASCII is still searched sooner than
+its token count strictly requires.
+
+**Above the threshold, schema search is the same lexical search.** The
+reference ranks schema fragments by embedding similarity. Here each model,
+column and relationship of the caller's view is one sentence, scored by the
+words it shares with the question exactly as a worked example is, with ties
+broken by kind, then model, then name. A model that is not in the caller's view
+is a name that matches nothing, which is the answer an unknown name gets.
 
 **Where the behaviour came from is recorded in three places and nowhere else.**
-Parts of the knowledge loader are Rust translations of WrenAI functions at
-commit `7ec42c34e26ae883d7a8dbed8423a936463b592d`, and later slices translate
-more. The functions, line ranges, file hashes and every deliberate difference
+The knowledge loader, the lexical search, the schema text and its search items,
+and the switch between the whole text and search are Rust translations of
+WrenAI functions at commit `7ec42c34e26ae883d7a8dbed8423a936463b592d`. The
+functions, line ranges, file hashes and every deliberate difference
 are in [[declarative-saas/reference-porting-register]] under `WRENAI-CONTEXT`,
 and the notice is in the root `THIRD_PARTY_NOTICES.md`. No source file,
 identifier, comment, error message, tool name or configuration key names the
@@ -153,7 +185,10 @@ pointing at the notices, which is the per-file statement of change Apache-2.0
 | `roles: []` means "serve nobody" | The same defect, spelled deliberately. `mcp.yaml` already refuses an empty `permissions`. |
 | An example is SQL or a GraphQL document | An agent here calls published tools, and `sqlgen` owns the statement. A tool call is the thing the agent will actually send, and `validate` can prove it is admissible for each role the example names. |
 | Embedding search | A model to ship or call, a ranking that moves with its version, and nothing lexical search cannot find in a corpus this small. |
-| Count characters | Understates what a non-Latin text costs a model, in the unsafe direction. |
+| Count characters for the bounds on declarations | Understates what a non-Latin text costs a model, in the unsafe direction. |
+| Count bytes for the schema-text threshold | The one number here that is the reference's own, and the rule for this work is to translate it rather than re-derive it. Nothing is refused by it either way. |
+| Keep the context tools' answers out of `content`, as business tools do | A client without `structuredContent` would hand its model the sentence "result data is available in structuredContent", and the tools would be useless in it. The reason business tools do it — untrusted rows — does not apply to deploy-time declarations. |
+| Print every relationship's join condition | Names a column of the other table whether or not a published tool lets the role see it. |
 | Per-tenant knowledge | Knowledge is files loaded at boot, and a tenant arrives at run time. Notes an agent keeps per tenant are rows under ordinary permissions, which is later work. |
 | Credit the upstream in a comment beside each translated function | The owner's rule keeps the reference's name out of source, identifiers, messages and keys. Three documents hold the record; scattering it over files makes it a thing that drifts. |
 
@@ -180,6 +215,11 @@ What we pay:
 - **`initialize.instructions` is public.** `initialize` is answered before a
   session is resolved, so whatever a deployment writes there is readable by an
   unauthenticated caller.
+- **A comment is trusted as a knowledge file is, and checked less.** Table,
+  column and relationship comments reach `content` through the schema text.
+  They are deploy-time declarations, but unlike knowledge files they are not
+  held to the control-character check at load, and a line break in one breaks
+  the one-line-per-column shape of the text.
 - **Strictness costs a deployment its boot.** One stray `notes.txt` under
   `knowledge/` refuses the whole metadata directory. That is the intended
   trade: the alternative is a file somebody believes is served.

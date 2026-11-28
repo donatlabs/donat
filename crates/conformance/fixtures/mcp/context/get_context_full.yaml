@@ -1,0 +1,32 @@
+description: >
+  get_context returns the whole schema text while it is at most 30,000
+  characters: strategy `full`, the same text describe_schema returns for the
+  role, and the filters are ignored.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: viewer
+body:
+  jsonrpc: "2.0"
+  id: 60
+  method: tools/call
+  params:
+    name: get_context
+    arguments:
+      question: What is a pet called?
+      item_type: relationship
+      model_name: category
+response:
+  jsonrpc: "2.0"
+  id: 60
+  result:
+    isError: false
+    structuredContent:
+      strategy: full
+      schema: |
+        ### Model: pet — A pet in the shop's inventory
+          Primary key: id
+          Columns:
+            - id (int4) NOT NULL PRIMARY KEY
+            - name (text) — The name on the tag NOT NULL

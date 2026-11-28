@@ -1,0 +1,26 @@
+description: >
+  `viewer` sees fewer rules than `user`: the rule about `pet.status` names a
+  role list that does not admit it, and it is absent, not redacted.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: viewer
+body:
+  jsonrpc: "2.0"
+  id: 11
+  method: tools/call
+  params:
+    name: get_instructions
+response:
+  jsonrpc: "2.0"
+  id: 11
+  result:
+    isError: false
+    structuredContent:
+      instructions: |-
+        ## rules/pet-ids.md
+
+        Pets are identified by id, never by name.
+
+        Two pets may share a name. Ask for the id.

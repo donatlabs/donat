@@ -16,6 +16,10 @@
 //! role it names, and the rules one role may read fit in one answer. A
 //! deployment that fails any of these does not start, and `donat validate`
 //! says why. So a file is never silently withheld from a role it names.
+//!
+//! The five context tools ([`tools`]) answer from that view and from nothing
+//! else. They run no query and read no row: what a role is told was decided
+//! when the engine snapshot was built.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,9 +31,15 @@ use donat_metadata::{
 };
 
 use reach::{TableRef, Tables};
+use schema_text::Schema;
 
 mod examples;
 mod reach;
+mod schema_text;
+mod search;
+mod tools;
+
+pub(crate) use tools::{call, tool_defs};
 
 /// The most `get_instructions` returns: the rules one role may read, rendered.
 pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 262_144;
@@ -42,18 +52,32 @@ pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 262_144;
 #[derive(Debug, Default)]
 pub(crate) struct ContextCatalog {
     views: BTreeMap<String, RoleView>,
+    /// What `initialize` tells every client, authenticated or not, when the
+    /// deployment has a `context:` section: how to use the context tools, and
+    /// whatever the deployment added.
+    instructions: Option<String>,
 }
 
-// The context tools are served from these in the slices that follow; until
-// then only the deploy-time proof reads them.
-#[allow(dead_code)]
 impl ContextCatalog {
+    /// Whether `mcp.yaml` has a `context:` section: the context tools exist.
+    /// Whether one role may call them is [`view`](Self::view).
+    pub(crate) fn is_published(&self) -> bool {
+        self.instructions.is_some()
+    }
+
+    /// The `instructions` of the `initialize` result, when the context tools
+    /// exist.
+    pub(crate) fn initialize_instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
     /// The view of `role`, when the context tools are published to it.
     pub(crate) fn view(&self, role: &str) -> Option<&RoleView> {
         self.views.get(role)
     }
 
     /// Every view, in role order.
+    #[cfg(test)]
     pub(crate) fn views(&self) -> impl Iterator<Item = &RoleView> {
         self.views.values()
     }
@@ -62,7 +86,6 @@ impl ContextCatalog {
 /// What one role is told: the tools published to it, the tables and columns
 /// those tools let it use, and the knowledge it may read.
 #[derive(Debug)]
-#[allow(dead_code)] // Read by the context tools in the slices that follow.
 pub(crate) struct RoleView {
     pub(crate) role: String,
     /// The business tools `mcp.yaml` publishes to the role, in the order it
@@ -79,9 +102,14 @@ pub(crate) struct RoleView {
     /// What `get_instructions` answers this role: every rule in `rules`,
     /// rendered and joined. Empty when the role may read no rule.
     pub(crate) instructions: String,
+    /// The tables of the view and the relationships between them, as the
+    /// schema text names them.
+    pub(crate) schema: Schema,
+    /// What `describe_schema` answers this role: `schema`, in words. Empty
+    /// when no tool published to the role touches a table.
+    pub(crate) schema_text: String,
 }
 
-#[allow(dead_code)] // Read by the context tools in the slices that follow.
 impl RoleView {
     /// The rules the role may read, in id order.
     pub(crate) fn rules<'a>(
@@ -106,7 +134,6 @@ impl RoleView {
 
 /// One table of a role's view.
 #[derive(Debug)]
-#[allow(dead_code)] // `source` and `table` locate the entry for the schema text.
 pub(crate) struct ViewTable {
     /// The name an agent sees: `custom_name`, or the default base name.
     pub(crate) name: String,
@@ -196,7 +223,10 @@ pub(crate) fn compile(
     }
 
     if problems.is_empty() {
-        Ok(ContextCatalog { views })
+        Ok(ContextCatalog {
+            views,
+            instructions: Some(tools::initialize_instructions(context)),
+        })
     } else {
         Err(problems)
     }
@@ -317,13 +347,15 @@ impl<'a> Surface<'a> {
                 self.touch(role, *table, touch, &mut drafts);
             }
         }
-        let tables = drafts
+        let tables: BTreeMap<String, ViewTable> = drafts
             .into_iter()
             .map(|(name, draft)| {
                 let table = self.view_table(&name, draft);
                 (name, table)
             })
             .collect();
+        let schema = schema_text::build(&self.tables, &tables);
+        let schema_text = schema_text::describe_schema(&schema);
         RoleView {
             role: role.to_string(),
             tools,
@@ -331,6 +363,8 @@ impl<'a> Surface<'a> {
             rules: Vec::new(),
             examples: Vec::new(),
             instructions: String::new(),
+            schema,
+            schema_text,
         }
     }
 

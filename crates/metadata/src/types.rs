@@ -3188,6 +3188,10 @@ fn default_event_timeout_sec() -> u64 {
 pub struct TableConfiguration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_name: Option<String>,
+    /// What the table holds, in a sentence (Donat v2 `configuration.comment`).
+    /// It heads the table in the schema text the MCP context tools serve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_root_fields: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -1,0 +1,25 @@
+description: >
+  Only examples in the caller's view take part. The one example that mentions
+  anything sold names `user` alone, so for `viewer` the question matches
+  nothing: an empty list, the answer a question nobody wrote an example for
+  gets.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: viewer
+body:
+  jsonrpc: "2.0"
+  id: 52
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: anything sold recently
+response:
+  jsonrpc: "2.0"
+  id: 52
+  result:
+    isError: false
+    structuredContent:
+      matches: []

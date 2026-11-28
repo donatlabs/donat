@@ -944,3 +944,543 @@ fn a_published_table_tool_accepts_exactly_the_arguments_its_schema_lists() {
         assert_eq!(required, operation.required_arguments(), "{operation:?}");
     }
 }
+
+// ------------------------------------------------------------ the schema text
+
+/// The catalog with the types, nullability and keys a real database reports:
+/// integer ids, a pet's optional status, category and price.
+fn typed_catalogs() -> HashMap<String, Catalog> {
+    let mut catalogs = catalogs();
+    let catalog = catalogs.get_mut("default").expect("the default source");
+    for info in catalog.tables.values_mut() {
+        for column in &mut info.columns {
+            match column.name.as_str() {
+                "id" | "category_id" => column.pg_type = "int4".to_string(),
+                "price" => column.pg_type = "numeric".to_string(),
+                _ => {}
+            }
+            column.nullable = matches!(
+                column.name.as_str(),
+                "status" | "category_id" | "price" | "actor"
+            );
+        }
+    }
+    catalogs
+}
+
+/// The deployment with what an analyst writes for an agent to read: a comment
+/// on two tables and on two columns, and a saved query that reads a category's
+/// id as well as its name.
+fn described() -> Metadata {
+    let mut metadata = deployment();
+    let tables = &mut metadata.sources[0].tables;
+    tables[0].configuration = serde_json::from_value(json!({ "comment": "A kind of pet" }))
+        .expect("configuration deserializes");
+    tables[1].configuration = serde_json::from_value(json!({
+        "comment": "A pet in the shop's inventory",
+        "column_config": {
+            "name": { "comment": "The name on the tag" },
+            "status": { "comment": "available, pending or sold" }
+        }
+    }))
+    .expect("configuration deserializes");
+    metadata.query_collections[0].definition.queries[1].query =
+        "query ($category: String!) { pet(where: {category: {name: {_eq: $category}}}) { id category { id name } } }"
+            .to_string();
+    metadata
+}
+
+fn schema_text(metadata: &Metadata, catalogs: &HashMap<String, Catalog>, role: &str) -> String {
+    compile(metadata, catalogs)
+        .expect("the deployment compiles")
+        .view(role)
+        .unwrap_or_else(|| panic!("role `{role}` has a view"))
+        .schema_text
+        .clone()
+}
+
+#[test]
+fn schema_text_user() {
+    insta::assert_snapshot!(schema_text(&described(), &typed_catalogs(), "user"));
+}
+
+#[test]
+fn schema_text_viewer() {
+    insta::assert_snapshot!(schema_text(&described(), &typed_catalogs(), "viewer"));
+}
+
+#[test]
+fn schema_text_marks_a_column_the_role_writes_and_cannot_read() {
+    // `writer` appends to the audit log and reads back only ids. `actor` is a
+    // column it neither reads nor writes, and is absent.
+    assert_eq!(
+        schema_text(&described(), &typed_catalogs(), "writer"),
+        "\
+### Model: audit_log
+  Primary key: id
+  Columns:
+    - id (int4) NOT NULL PRIMARY KEY
+    - message (text) NOT NULL [write only]
+"
+    );
+}
+
+#[test]
+fn relationship_to_invisible_table_is_omitted() {
+    // `pet` has a relationship to `category`, and no tool published to
+    // `viewer` touches `category`: neither the field nor the relationship is
+    // told, so the table is not named.
+    let text = schema_text(&described(), &typed_catalogs(), "viewer");
+    assert!(!text.contains("category"), "{text}");
+    assert!(!text.contains("Relationship"), "{text}");
+
+    // `user` reaches both, and is told the relationship from each side.
+    let text = schema_text(&described(), &typed_catalogs(), "user");
+    assert!(
+        text.contains("    - category (object) [relationship: pet_category]\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    - pets (array) [relationship: category_pets]\n"),
+        "{text}"
+    );
+
+    // A table the role may select and no tool touches is in no relationship
+    // either: `order_item` gains one to `pet` and stays out of the text.
+    let mut metadata = described();
+    metadata.sources[0].tables[1].array_relationships = serde_json::from_value(json!([{
+        "name": "items",
+        "using": { "manual_configuration": {
+            "remote_table": { "schema": "public", "name": "order_item" },
+            "column_mapping": { "id": "id" }
+        } }
+    }]))
+    .expect("relationship deserializes");
+    let text = schema_text(&metadata, &typed_catalogs(), "user");
+    assert!(!text.contains("order_item"), "{text}");
+    assert!(!text.contains("items"), "{text}");
+}
+
+#[test]
+fn primary_key_line_needs_every_key_column_visible() {
+    // `user` reaches `category` through a saved query that reads its name:
+    // the key column is outside the view, so no key is named.
+    let text = schema_text(&deployment(), &typed_catalogs(), "user");
+    assert!(
+        text.starts_with("### Model: category\n  Columns:\n    - name (text) NOT NULL\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("### Model: pet\n  Primary key: id\n"),
+        "{text}"
+    );
+
+    // A key of two columns of which the role sees one is not half-told: no
+    // line, and the visible column is not marked as a key by itself.
+    let mut catalogs = typed_catalogs();
+    catalogs
+        .get_mut("default")
+        .expect("the default source")
+        .tables
+        .get_mut("public.pet")
+        .expect("pet")
+        .primary_key = vec!["id".to_string(), "status".to_string()];
+    assert_eq!(
+        schema_text(&deployment(), &catalogs, "viewer"),
+        "### Model: pet\n  Columns:\n    - id (int4) NOT NULL\n    - name (text) NOT NULL\n"
+    );
+    // The role that sees both columns is told the whole key.
+    let text = schema_text(&deployment(), &catalogs, "user");
+    assert!(
+        text.contains("### Model: pet\n  Primary key: id, status\n"),
+        "{text}"
+    );
+    assert!(text.contains("    - status (text) PRIMARY KEY\n"), "{text}");
+}
+
+#[test]
+fn a_join_is_told_only_when_the_role_sees_both_of_its_columns() {
+    // `category.id` is outside the view of `user` here, and a condition names
+    // its columns: the relationship is told, what it joins on is not.
+    let text = schema_text(&deployment(), &typed_catalogs(), "user");
+    assert!(
+        text.contains("### Relationship: pet_category\n  pet → category (many_to_one)\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Condition"), "{text}");
+    assert!(!text.contains("category.id"), "{text}");
+
+    // Once a published tool reads the column, the join is told from both
+    // sides, each with its own table first.
+    let text = schema_text(&described(), &typed_catalogs(), "user");
+    assert!(
+        text.contains(
+            "### Relationship: category_pets\n  category → pet (one_to_many)\n  Condition: category.id = pet.category_id\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "### Relationship: pet_category\n  pet → category (many_to_one)\n  Condition: pet.category_id = category.id\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_manual_relationship_joins_on_the_columns_it_maps() {
+    let mut metadata = described();
+    metadata.sources[0].tables[1].object_relationships.push(
+        serde_json::from_value(json!({
+            "name": "kind",
+            "comment": "The category the pet is filed under",
+            "using": { "manual_configuration": {
+                "remote_table": { "schema": "public", "name": "category" },
+                "column_mapping": { "category_id": "id", "name": "name" }
+            } }
+        }))
+        .expect("relationship deserializes"),
+    );
+    let text = schema_text(&metadata, &typed_catalogs(), "user");
+    assert!(
+        text.contains(
+            "    - kind (object) — The category the pet is filed under [relationship: pet_kind]\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "### Relationship: pet_kind\n  pet → category (many_to_one)\n  Condition: pet.category_id = category.id AND pet.name = category.name\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_table_whose_database_was_not_read_has_no_types_and_no_key() {
+    // `donat validate` reads one database; a table of any other source is
+    // known by what the metadata names.
+    assert_eq!(
+        schema_text(&described(), &HashMap::new(), "viewer"),
+        "\
+### Model: pet — A pet in the shop's inventory
+  Columns:
+    - id (?)
+    - name (?) — The name on the tag
+"
+    );
+}
+
+#[test]
+fn a_role_no_tool_reaches_a_table_for_has_an_empty_schema() {
+    let mut metadata = deployment();
+    metadata.mcp.tools.clear();
+    metadata.mcp.table_tools.clear();
+    let catalog = compiled(&metadata);
+    let view = catalog
+        .view("user")
+        .expect("the context is still published");
+    assert_eq!(view.schema_text, "");
+    assert!(view.schema.models.is_empty());
+}
+
+// ---------------------------------------------------------------- the tools
+
+/// Call a context tool as `role` against the compiled deployment.
+fn tool_call(metadata: &Metadata, role: &str, name: &str, arguments: Json) -> Option<Json> {
+    let catalog = compile(metadata, &typed_catalogs()).expect("the deployment compiles");
+    call(
+        metadata,
+        &catalog,
+        role,
+        name,
+        &json!({ "name": name, "arguments": arguments }),
+    )
+}
+
+/// The structured result of a context tool call that must succeed.
+fn answer(metadata: &Metadata, role: &str, name: &str, arguments: Json) -> Json {
+    let result = tool_call(metadata, role, name, arguments).expect("a context tool answers");
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let text = result["content"][0]["text"].as_str().expect("text");
+    assert_eq!(
+        serde_json::from_str::<Json>(text).expect("the text is JSON"),
+        result["structuredContent"]
+    );
+    result["structuredContent"].clone()
+}
+
+/// The message of a context tool call that must be refused.
+fn refused(metadata: &Metadata, role: &str, name: &str, arguments: Json) -> String {
+    let result = tool_call(metadata, role, name, arguments).expect("a context tool answers");
+    assert_eq!(result["isError"], json!(true), "{result}");
+    assert!(result.get("structuredContent").is_none(), "{result}");
+    result["content"][0]["text"]
+        .as_str()
+        .expect("a refusal is text")
+        .to_string()
+}
+
+/// The deployment with three worked examples, of which `viewer` may read one.
+fn with_examples() -> Metadata {
+    let mut metadata = described();
+    let mut available = example(
+        "available-pets",
+        &["user", "viewer"],
+        "pets_available",
+        json!({ "limit": 2 }),
+    );
+    available.question = "Which pets are available?".to_string();
+    available.tags = vec!["catalogue".to_string()];
+    let mut dogs = example(
+        "dogs",
+        &["user"],
+        "pets_by_category",
+        json!({ "category": "dog" }),
+    );
+    dogs.question = "Which dogs do we have?".to_string();
+    let mut sold = example(
+        "sold-pets",
+        &["user"],
+        "pets_lookup",
+        json!({ "where": { "status": { "_eq": "sold" } }, "order_by": { "id": "asc" } }),
+    );
+    sold.question = "Which pets have we sold?".to_string();
+    sold.tags = vec!["inventory".to_string(), "sales".to_string()];
+    sold.source = Some("analyst".to_string());
+    metadata.knowledge.examples = vec![available, dogs, sold];
+    metadata.knowledge.rules = vec![
+        rule(
+            "pet-ids",
+            &["user", "viewer"],
+            applies_to(&[], &["pet"], &[]),
+        ),
+        rule("status", &["user"], applies_to(&[], &[], &["pet.status"])),
+    ];
+    metadata
+}
+
+#[test]
+fn a_context_tool_is_nobodys_without_a_context_section() {
+    let mut metadata = with_examples();
+    metadata.mcp.context = None;
+    metadata.knowledge = Default::default();
+    for name in donat_metadata::knowledge::CONTEXT_TOOL_NAMES {
+        // Nothing answers: the call goes on to be an unknown tool.
+        assert!(
+            tool_call(&metadata, "user", name, json!({})).is_none(),
+            "{name}"
+        );
+    }
+    let catalog = compiled(&metadata);
+    assert!(!catalog.is_published());
+    assert_eq!(catalog.initialize_instructions(), None);
+}
+
+#[test]
+fn a_context_tool_refuses_a_role_the_context_is_not_published_to() {
+    let metadata = with_examples();
+    for name in donat_metadata::knowledge::CONTEXT_TOOL_NAMES {
+        for role in ["status_viewer", "nobody"] {
+            assert_eq!(
+                refused(&metadata, role, name, json!({ "question": "which pets" })),
+                "tool is not available for this role",
+                "{name} as {role}"
+            );
+        }
+    }
+    // A name that is not a context tool is not this module's to answer.
+    assert!(tool_call(&metadata, "user", "pets_lookup", json!({})).is_none());
+    assert!(tool_call(&metadata, "user", "describe_table", json!({})).is_none());
+}
+
+#[test]
+fn the_initialize_instructions_carry_what_the_deployment_added() {
+    let mut metadata = deployment();
+    let own = "Prices are in dollars.";
+    metadata
+        .mcp
+        .context
+        .as_mut()
+        .expect("the deployment has a context")
+        .instructions = Some(own.to_string());
+    let catalog = compiled(&metadata);
+    assert!(catalog.is_published());
+    let instructions = catalog.initialize_instructions().expect("instructions");
+    assert!(
+        instructions.starts_with("Follow this workflow to answer a question with this server's tools:\n1. Call `describe_schema`"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.ends_with(&format!("\n\n{own}")),
+        "{instructions}"
+    );
+}
+
+#[test]
+fn get_instructions_and_describe_schema_answer_from_the_callers_view() {
+    let metadata = with_examples();
+    assert_eq!(
+        answer(&metadata, "viewer", "get_instructions", json!({})),
+        json!({ "instructions": "## rules/pet-ids.md\n\nAbout pet-ids.\n\nThe pet-ids rule." })
+    );
+    assert_eq!(
+        answer(&metadata, "user", "get_instructions", json!({})),
+        json!({
+            "instructions": "## rules/pet-ids.md\n\nAbout pet-ids.\n\nThe pet-ids rule.\n\n## rules/status.md\n\nAbout status.\n\nThe status rule."
+        })
+    );
+    // A role with no rule is answered with an empty text, not refused.
+    assert_eq!(
+        answer(&metadata, "writer", "get_instructions", json!({})),
+        json!({ "instructions": "" })
+    );
+    assert_eq!(
+        answer(&metadata, "viewer", "describe_schema", json!({})),
+        json!({ "schema": schema_text(&metadata, &typed_catalogs(), "viewer") })
+    );
+    for name in ["get_instructions", "describe_schema"] {
+        assert_eq!(
+            refused(&metadata, "user", name, json!({ "page": 1 })),
+            "unknown argument"
+        );
+    }
+}
+
+#[test]
+fn list_stored_queries_lists_the_callers_examples_in_id_order() {
+    let metadata = with_examples();
+    assert_eq!(
+        answer(&metadata, "user", "list_stored_queries", json!({})),
+        json!({ "queries": [
+            {
+                "nl_query": "Which pets are available?",
+                "tool": "pets_available",
+                "arguments": { "limit": 2 },
+                "tags": "catalogue",
+                "source": "user",
+                "path": "knowledge/examples/available-pets.md"
+            },
+            {
+                "nl_query": "Which dogs do we have?",
+                "tool": "pets_by_category",
+                "arguments": { "category": "dog" },
+                "tags": "",
+                "source": "user",
+                "path": "knowledge/examples/dogs.md"
+            },
+            {
+                "nl_query": "Which pets have we sold?",
+                "tool": "pets_lookup",
+                "arguments": { "where": { "status": { "_eq": "sold" } }, "order_by": { "id": "asc" } },
+                "tags": "inventory,sales",
+                "source": "analyst",
+                "path": "knowledge/examples/sold-pets.md"
+            }
+        ] })
+    );
+    let questions = |role: &str, arguments: Json| -> Vec<String> {
+        answer(&metadata, role, "list_stored_queries", arguments)["queries"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|query| query["nl_query"].as_str().expect("a question").to_string())
+            .collect()
+    };
+    // Only the examples in the caller's view.
+    assert_eq!(
+        questions("viewer", json!({})),
+        ["Which pets are available?"]
+    );
+    assert!(questions("writer", json!({})).is_empty());
+    // By source: a file that names none is listed under `user`.
+    assert_eq!(
+        questions("user", json!({ "source": "analyst" })),
+        ["Which pets have we sold?"]
+    );
+    assert_eq!(
+        questions("user", json!({ "source": "user" })),
+        ["Which pets are available?", "Which dogs do we have?"]
+    );
+    assert!(questions("user", json!({ "source": "nobody" })).is_empty());
+    // An empty source filters nothing; a limit cuts the list after the filter.
+    assert_eq!(questions("user", json!({ "source": "" })).len(), 3);
+    assert_eq!(
+        questions("user", json!({ "source": "user", "limit": 1 })),
+        ["Which pets are available?"]
+    );
+    assert_eq!(questions("user", json!({ "limit": 2 })).len(), 2);
+}
+
+#[test]
+fn recall_queries_ranks_the_callers_examples() {
+    let metadata = with_examples();
+    assert_eq!(
+        answer(
+            &metadata,
+            "user",
+            "recall_queries",
+            json!({ "question": "sold dogs by category" })
+        ),
+        json!({ "matches": [
+            {
+                "nl_query": "Which dogs do we have?",
+                "tool": "pets_by_category",
+                "arguments": { "category": "dog" },
+                "tags": "",
+                "path": "knowledge/examples/dogs.md",
+                "score": 3
+            },
+            {
+                "nl_query": "Which pets have we sold?",
+                "tool": "pets_lookup",
+                "arguments": { "where": { "status": { "_eq": "sold" } }, "order_by": { "id": "asc" } },
+                "tags": "inventory,sales",
+                "path": "knowledge/examples/sold-pets.md",
+                "score": 2
+            }
+        ] })
+    );
+    let scores = |role: &str, arguments: Json| -> Vec<(u64, String)> {
+        answer(&metadata, role, "recall_queries", arguments)["matches"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|found| {
+                (
+                    found["score"].as_u64().expect("a score"),
+                    found["nl_query"].as_str().expect("a question").to_string(),
+                )
+            })
+            .collect()
+    };
+    // Three unless asked otherwise, and never more than asked.
+    assert_eq!(scores("user", json!({ "question": "which pets" })).len(), 3);
+    assert_eq!(
+        scores("user", json!({ "question": "which pets", "limit": 1 })),
+        [(7, "Which pets are available?".to_string())]
+    );
+    // An example outside the caller's view takes no part, whatever it shares
+    // with the question.
+    assert!(scores("viewer", json!({ "question": "anything sold recently" })).is_empty());
+    assert_eq!(
+        scores("viewer", json!({ "question": "which pets have we sold" })),
+        [(2, "Which pets are available?".to_string())]
+    );
+    assert!(scores("writer", json!({ "question": "which pets" })).is_empty());
+}
+
+#[test]
+fn get_context_serves_a_small_schema_whole_and_ignores_the_filters() {
+    let metadata = with_examples();
+    let whole = schema_text(&metadata, &typed_catalogs(), "user");
+    assert_eq!(
+        answer(
+            &metadata,
+            "user",
+            "get_context",
+            json!({ "question": "pets", "limit": 1, "item_type": "relationship", "model_name": "ledger" })
+        ),
+        json!({ "strategy": "full", "schema": whole })
+    );
+}

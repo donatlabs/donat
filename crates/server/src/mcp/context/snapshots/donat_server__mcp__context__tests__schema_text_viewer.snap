@@ -1,0 +1,9 @@
+---
+source: crates/server/src/mcp/context/tests.rs
+expression: "schema_text(&described(), &typed_catalogs(), \"viewer\")"
+---
+### Model: pet — A pet in the shop's inventory
+  Primary key: id
+  Columns:
+    - id (int4) NOT NULL PRIMARY KEY
+    - name (text) — The name on the tag NOT NULL

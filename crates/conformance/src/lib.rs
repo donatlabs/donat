@@ -1115,6 +1115,7 @@ impl Suite {
             schema,
             _database: database,
             metadata: RefCell::new(metadata),
+            knowledge_files: RefCell::new(Vec::new()),
             engine: RefCell::new(None),
             http: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -1162,6 +1163,10 @@ pub struct Running {
     _database: SuiteDatabase,
     /// Accumulated metadata, applied lazily when the engine is spawned.
     metadata: RefCell<Metadata>,
+    /// Knowledge files, as a path under `knowledge/` and the file's text. They
+    /// are not part of the metadata value — the loader reads them from the
+    /// directory — so they are written beside it when the engine is spawned.
+    knowledge_files: RefCell<Vec<(String, String)>>,
     /// The spawned engine, started on first request (`ensure_engine`).
     engine: RefCell<Option<EngineProc>>,
     http: reqwest::blocking::Client,
@@ -2144,7 +2149,14 @@ impl Running {
     /// Serialize the accumulated metadata to a temp `version: 3` directory.
     fn write_metadata_dir(&self) -> PathBuf {
         let md = self.metadata.borrow();
-        Self::write_metadata_snapshot(&self.name, &md)
+        let dir = Self::write_metadata_snapshot(&self.name, &md);
+        for (rel, text) in self.knowledge_files.borrow().iter() {
+            let path = dir.join("knowledge").join(rel);
+            std::fs::create_dir_all(path.parent().expect("a knowledge file has a directory"))
+                .expect("create the knowledge directory");
+            std::fs::write(path, text).expect("write the knowledge file");
+        }
+        dir
     }
 
     fn write_metadata_snapshot(name: &str, md: &Metadata) -> PathBuf {
@@ -2621,6 +2633,23 @@ impl Running {
         );
         mcp.mark_configured();
         self.metadata.borrow_mut().mcp = mcp;
+    }
+
+    /// Declare one knowledge file before the engine starts: `rel` is its path
+    /// under `knowledge/` (`rules/pet-ids.md`), `text` the whole file.
+    ///
+    /// The metadata value does not carry knowledge — the loader reads it from
+    /// the directory — so the file is written into the metadata directory the
+    /// engine is given, beside the `mcp.yaml` whose `context:` section serves
+    /// it.
+    pub fn add_knowledge_file(&self, rel: &str, text: &str) {
+        assert!(
+            self.engine.borrow().is_none(),
+            "add_knowledge_file must be called before the engine spawns"
+        );
+        self.knowledge_files
+            .borrow_mut()
+            .push((rel.to_string(), text.to_string()));
     }
 
     /// The recording event webhook stub (only present after

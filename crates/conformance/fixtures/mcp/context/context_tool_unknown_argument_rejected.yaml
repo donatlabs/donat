@@ -1,0 +1,24 @@
+description: >
+  A context tool refuses an argument it does not declare, as every other tool
+  does: describe_schema takes none.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 40
+  method: tools/call
+  params:
+    name: describe_schema
+    arguments:
+      page: 2
+response:
+  jsonrpc: "2.0"
+  id: 40
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "unknown argument"

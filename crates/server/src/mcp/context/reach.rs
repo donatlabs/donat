@@ -50,6 +50,37 @@ pub(super) struct Tables<'a> {
     by_base: BTreeMap<String, TableRef>,
 }
 
+/// One relationship of a table: where it leads and what it joins on.
+pub(super) struct Relationship<'a> {
+    pub(super) name: &'a str,
+    pub(super) comment: Option<&'a str>,
+    /// An array relationship: many rows of the target for one of this table.
+    pub(super) array: bool,
+    pub(super) target: TableRef,
+    /// The column pairs it joins on — this table's column, then the target's —
+    /// or nothing when the database that would say was not introspected.
+    pub(super) join: Option<Vec<(String, String)>>,
+}
+
+/// The key columns of an object relationship whose key is on its own table.
+fn local_columns(columns: &donat_metadata::ObjRelFkColumns) -> Vec<&str> {
+    match columns {
+        donat_metadata::ObjRelFkColumns::Single(column) => vec![column],
+        donat_metadata::ObjRelFkColumns::Multiple(columns) => {
+            columns.iter().map(String::as_str).collect()
+        }
+        donat_metadata::ObjRelFkColumns::Remote(_) => Vec::new(),
+    }
+}
+
+fn manual_join(manual: &donat_metadata::ManualConfiguration) -> Vec<(String, String)> {
+    manual
+        .column_mapping
+        .iter()
+        .map(|(here, there)| (here.clone(), there.clone()))
+        .collect()
+}
+
 impl<'a> Tables<'a> {
     pub(super) fn new(metadata: &'a Metadata, catalogs: &'a HashMap<String, Catalog>) -> Self {
         let mut query_roots = HashMap::new();
@@ -130,6 +161,18 @@ impl<'a> Tables<'a> {
         self.by_base.get(base).copied()
     }
 
+    /// The table `source` tracks as `table`.
+    pub(super) fn find(&self, source: &str, table: &QualifiedTable) -> Option<TableRef> {
+        let source = self
+            .metadata
+            .sources
+            .iter()
+            .position(|candidate| candidate.name == source)?;
+        self.by_qualified
+            .get(&(source, table.schema().to_string(), table.name().to_string()))
+            .copied()
+    }
+
     /// The tracked table `mcp.yaml` names as `schema.name`, in whichever
     /// source tracks it first.
     pub(super) fn by_qualified_name(&self, qualified: &QualifiedTable) -> Option<TableRef> {
@@ -151,42 +194,34 @@ impl<'a> Tables<'a> {
     /// The table's columns as the database reports them, or nothing when its
     /// source was not introspected.
     pub(super) fn catalog_columns(&self, table: TableRef) -> Option<Vec<&'a str>> {
-        let entry = self.entry(table);
-        self.catalogs
-            .get(&self.source(table).name)?
-            .table(entry.table.schema(), entry.table.name())
+        self.table_info(table)
             .map(|info| info.columns.iter().map(|c| c.name.as_str()).collect())
     }
 
     /// Where the relationship `name` of `table` leads, when it leads to a
     /// tracked table of the same source.
     fn relationship_target(&self, table: TableRef, name: &str) -> Option<TableRef> {
-        let source = self.source(table);
-        if !crate::mcp::source_capabilities(source.kind).relationships {
-            return None;
-        }
         let entry = self.entry(table);
-        let target = if let Some(relationship) = entry
+        if let Some(relationship) = entry
             .object_relationships
             .iter()
             .find(|relationship| relationship.name == name)
         {
-            self.object_target(table, relationship)?
-        } else {
-            let using = &entry
-                .array_relationships
-                .iter()
-                .find(|relationship| relationship.name == name)?
-                .using;
-            match (
-                &using.manual_configuration,
-                &using.foreign_key_constraint_on,
-            ) {
-                (Some(manual), _) => manual.remote_table.clone(),
-                (None, Some(foreign_key)) => foreign_key.table.clone(),
-                (None, None) => return None,
-            }
-        };
+            return self.object_target(table, relationship);
+        }
+        let relationship = entry
+            .array_relationships
+            .iter()
+            .find(|relationship| relationship.name == name)?;
+        self.array_target(table, relationship)
+    }
+
+    /// The tracked table `target` names in the source of `table`, when that
+    /// source has relationships at all.
+    fn same_source(&self, table: TableRef, target: &QualifiedTable) -> Option<TableRef> {
+        if !crate::mcp::source_capabilities(self.source(table).kind).relationships {
+            return None;
+        }
         self.by_qualified
             .get(&(
                 table.source,
@@ -196,37 +231,166 @@ impl<'a> Tables<'a> {
             .copied()
     }
 
+    /// The table as the database reports it, or nothing when its source was
+    /// not introspected.
+    pub(super) fn table_info(&self, table: TableRef) -> Option<&'a donat_catalog::TableInfo> {
+        let entry = self.entry(table);
+        self.catalogs
+            .get(&self.source(table).name)?
+            .table(entry.table.schema(), entry.table.name())
+    }
+
+    /// Where an object relationship of `table` leads.
     fn object_target(
         &self,
         table: TableRef,
         relationship: &donat_metadata::ObjectRelationship,
-    ) -> Option<QualifiedTable> {
-        if let Some(manual) = &relationship.using.manual_configuration {
-            return Some(manual.remote_table.clone());
+    ) -> Option<TableRef> {
+        let using = &relationship.using;
+        if let Some(manual) = &using.manual_configuration {
+            return self.same_source(table, &manual.remote_table);
         }
-        let columns: Vec<&str> = match relationship.using.foreign_key_constraint_on.as_ref()? {
-            donat_metadata::ObjRelFkColumns::Single(column) => vec![column],
-            donat_metadata::ObjRelFkColumns::Multiple(columns) => {
-                columns.iter().map(String::as_str).collect()
+        match using.foreign_key_constraint_on.as_ref()? {
+            donat_metadata::ObjRelFkColumns::Remote(remote) => {
+                self.same_source(table, &remote.table)
             }
-            donat_metadata::ObjRelFkColumns::Remote(remote) => return Some(remote.table.clone()),
-        };
-        // The key is on this table, so the database says where it points.
-        let entry = self.entry(table);
-        let info = self
-            .catalogs
-            .get(&self.source(table).name)?
-            .table(entry.table.schema(), entry.table.name())?;
-        let foreign_key = info.foreign_keys.iter().find(|foreign_key| {
-            foreign_key.column_mapping.len() == columns.len()
+            // The key is on this table, so the database says where it points.
+            local => {
+                let foreign_key = self.local_foreign_key(table, &local_columns(local))?;
+                self.same_source(
+                    table,
+                    &QualifiedTable::Qualified {
+                        schema: foreign_key.referenced_schema.clone(),
+                        name: foreign_key.referenced_table.clone(),
+                    },
+                )
+            }
+        }
+    }
+
+    /// Where an array relationship of `table` leads.
+    fn array_target(
+        &self,
+        table: TableRef,
+        relationship: &donat_metadata::ArrayRelationship,
+    ) -> Option<TableRef> {
+        let using = &relationship.using;
+        match (
+            &using.manual_configuration,
+            &using.foreign_key_constraint_on,
+        ) {
+            (Some(manual), _) => self.same_source(table, &manual.remote_table),
+            (None, Some(foreign_key)) => self.same_source(table, &foreign_key.table),
+            (None, None) => None,
+        }
+    }
+
+    /// The foreign key of `table` over exactly `columns`.
+    fn local_foreign_key(
+        &self,
+        table: TableRef,
+        columns: &[&str],
+    ) -> Option<&'a donat_catalog::ForeignKey> {
+        self.table_info(table)?.foreign_keys.iter().find(|key| {
+            key.column_mapping.len() == columns.len()
                 && columns
                     .iter()
-                    .all(|column| foreign_key.column_mapping.contains_key(*column))
-        })?;
-        Some(QualifiedTable::Qualified {
-            schema: foreign_key.referenced_schema.clone(),
-            name: foreign_key.referenced_table.clone(),
+                    .all(|column| key.column_mapping.contains_key(*column))
         })
+    }
+
+    /// Every relationship of `table` that leads to a tracked table of the same
+    /// source, object relationships first, each in the order the metadata
+    /// declares it.
+    pub(super) fn relationships(&self, table: TableRef) -> Vec<Relationship<'a>> {
+        let entry = self.entry(table);
+        let object = entry
+            .object_relationships
+            .iter()
+            .filter_map(|relationship| {
+                Some(Relationship {
+                    name: &relationship.name,
+                    comment: relationship.comment.as_deref(),
+                    array: false,
+                    target: self.object_target(table, relationship)?,
+                    join: self.object_join(table, relationship),
+                })
+            });
+        let array = entry.array_relationships.iter().filter_map(|relationship| {
+            let target = self.array_target(table, relationship)?;
+            let using = &relationship.using;
+            let join = match (
+                &using.manual_configuration,
+                &using.foreign_key_constraint_on,
+            ) {
+                (Some(manual), _) => Some(manual_join(manual)),
+                (None, Some(foreign_key)) => self.remote_join(table, target, foreign_key),
+                (None, None) => None,
+            };
+            Some(Relationship {
+                name: &relationship.name,
+                comment: relationship.comment.as_deref(),
+                array: true,
+                target,
+                join,
+            })
+        });
+        object.chain(array).collect()
+    }
+
+    /// The column pairs an object relationship joins on.
+    fn object_join(
+        &self,
+        table: TableRef,
+        relationship: &donat_metadata::ObjectRelationship,
+    ) -> Option<Vec<(String, String)>> {
+        let using = &relationship.using;
+        if let Some(manual) = &using.manual_configuration {
+            return Some(manual_join(manual));
+        }
+        match using.foreign_key_constraint_on.as_ref()? {
+            donat_metadata::ObjRelFkColumns::Remote(remote) => {
+                let target = self.same_source(table, &remote.table)?;
+                self.remote_join(table, target, remote)
+            }
+            local => {
+                let columns = local_columns(local);
+                let foreign_key = self.local_foreign_key(table, &columns)?;
+                columns
+                    .iter()
+                    .map(|column| {
+                        let referenced = foreign_key.column_mapping.get(*column)?;
+                        Some((column.to_string(), referenced.clone()))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The column pairs of a relationship whose key is on the table it leads
+    /// to: this table's column first, then the key column that references it.
+    fn remote_join(
+        &self,
+        table: TableRef,
+        target: TableRef,
+        constraint: &donat_metadata::ArrRelFkConstraint,
+    ) -> Option<Vec<(String, String)>> {
+        let columns: Vec<&str> = match (&constraint.columns, &constraint.column) {
+            (Some(columns), _) => columns.iter().map(String::as_str).collect(),
+            (None, Some(column)) => vec![column],
+            (None, None) => return None,
+        };
+        let here = &self.entry(table).table;
+        let foreign_key = self.local_foreign_key(target, &columns).filter(|key| {
+            key.referenced_schema == here.schema() && key.referenced_table == here.name()
+        })?;
+        columns
+            .iter()
+            .map(|column| {
+                let referenced = foreign_key.column_mapping.get(*column)?;
+                Some((referenced.clone(), column.to_string()))
+            })
+            .collect()
     }
 
     /// The catalog column a selected field is, when it is one.

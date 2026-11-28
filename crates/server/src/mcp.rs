@@ -572,7 +572,14 @@ pub async fn dispatch(
             if let Err(msg) = initialize_params_arg(req.get("params")) {
                 return mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &msg));
             }
-            mcp_json_response(StatusCode::OK, rpc_result(id, initialize_result()))
+            // With a `context:` section the result says how to use the
+            // context tools. It is answered before a session is resolved, so
+            // what it says is public.
+            let result = {
+                let engine = state.engine.read().await;
+                initialize_result(engine.mcp_context.initialize_instructions())
+            };
+            mcp_json_response(StatusCode::OK, rpc_result(id, result))
         }
         "tools/list" => {
             let params = req.get("params").unwrap_or(&Json::Null);
@@ -1992,13 +1999,18 @@ fn ping_result() -> Json {
     json!({})
 }
 
-/// The `initialize` result: protocol version, capabilities, server info.
-fn initialize_result() -> Json {
-    json!({
+/// The `initialize` result: protocol version, capabilities, server info, and
+/// — when the deployment publishes the context tools — how to use them.
+fn initialize_result(instructions: Option<&str>) -> Json {
+    let mut result = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "donat", "version": env!("CARGO_PKG_VERSION") },
-    })
+    });
+    if let Some(instructions) = instructions {
+        result["instructions"] = Json::String(instructions.to_string());
+    }
+    result
 }
 
 // ------------------------------------------------------------------ tool defs
@@ -2219,7 +2231,13 @@ fn table_tool_input_schema(
 async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     let engine = state.engine.read().await;
     let metadata = &engine.metadata;
-    let mut tools = Vec::new();
+    // The engine's own context tools come first, for a role the `context:`
+    // section admits; then what the deployment published, as it lists it.
+    let mut tools = if engine.mcp_context.view(&session.role).is_some() {
+        context::tool_defs()
+    } else {
+        Vec::new()
+    };
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
@@ -2643,6 +2661,13 @@ async fn call_configured_tool(
     let (saved, table_operation, inherited_roles) = {
         let engine = state.engine.read().await;
         let metadata = &engine.metadata;
+        // The engine's own context tools answer from what was computed when
+        // this snapshot was built; no published tool may take their names.
+        if let Some(result) =
+            context::call(metadata, &engine.mcp_context, &session.role, name, params)
+        {
+            return result;
+        }
         let saved = metadata
             .mcp
             .tools
@@ -6920,7 +6945,7 @@ mod tests {
 
     #[test]
     fn initialize_result_shape() {
-        let r = initialize_result();
+        let r = initialize_result(None);
         assert_eq!(r["protocolVersion"], json!(PROTOCOL_VERSION));
         assert_eq!(r["serverInfo"]["name"], json!("donat"));
         assert!(r["capabilities"]["tools"].is_object());
