@@ -167,6 +167,7 @@ async fn check_consistency_inner(
 
     validate_tracked_objects(&validation_metadata, &catalog, &mut problems);
     validate_invoke_targets(&validation_metadata, &catalog, &mut problems);
+    validate_knowledge(&metadata, selected_source, &catalog, &mut problems);
 
     // The tenant column a table is *assumed* to carry is the one thing the
     // metadata loader cannot check, and the one whose absence would be a 500
@@ -361,6 +362,41 @@ fn validate_tracked_objects(
                 }
             }
         }
+    }
+}
+
+/// The half of a knowledge declaration only the database can check: every
+/// table and column a rule applies to is one each role the rule names can
+/// reach through the tools published to it, every worked example is a call its
+/// tool accepts for each role it names, and the rules one role may read fit in
+/// one answer. It is the check the engine makes when it builds a snapshot, so
+/// a deployment that passes here starts.
+///
+/// The loader already refused unknown roles and unpublished tools. This is
+/// run over the whole deployment and not one source's view of it: `mcp.yaml`
+/// publishes tools across sources. A table of a source this run did not
+/// introspect is held to what the metadata alone says about it.
+fn validate_knowledge(
+    metadata: &Metadata,
+    selected_source: Option<&str>,
+    catalog: &donat_catalog::Catalog,
+    problems: &mut Vec<String>,
+) {
+    let catalogs: HashMap<String, donat_catalog::Catalog> = match selected_source {
+        Some(name) => HashMap::from([(name.to_string(), catalog.clone())]),
+        None => metadata
+            .sources
+            .iter()
+            .filter(|source| source.kind == SourceKind::Postgres)
+            .map(|source| (source.name.clone(), catalog.clone()))
+            .collect(),
+    };
+    if let Err(unprovable) = crate::mcp::compile_context(metadata, &catalogs) {
+        problems.extend(
+            unprovable
+                .into_iter()
+                .map(|problem| format!("$.knowledge: {problem}")),
+        );
     }
 }
 

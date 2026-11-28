@@ -86,6 +86,29 @@ them. A table the role may select but no published tool touches is absent. The
 text therefore discloses nothing that `tools/list` and calling the published
 tools would not, and publishing a tool stays the single decision.
 
+**A table is in a role's view only if the role holds a permission on it.** A
+tool published to a role that holds no select, insert, update or delete
+permission on its table can only refuse, so it puts nothing about that table in
+the role's view. A column the role may write and not read is in the view, and
+is marked as write only.
+
+**What a knowledge file names is proven for every role it names, before the
+engine serves.** The loader refuses a role nothing declares, a role
+`context.permissions` does not admit, and a tool that is not published to each
+named role. The engine, which has the catalog, refuses a rule that applies to a
+table or a column outside the view of a role it names, and a worked example its
+tool would refuse: a table tool's arguments go through the builder a live call
+runs, once per named role, and a saved query's or an action's are held to the
+variables it declares. It also refuses a role whose rules do not fit in one
+`get_instructions` answer (262,144 bytes). Each of these stops the boot and is
+reported by `donat validate`, so a file is withheld only from roles it does not
+name, never silently from one it does.
+
+**The five tool names are the engine's in every `mcp.yaml`.** A published tool
+may not take one of them whether or not the file has a `context:` section: a
+deployment that adds the section later must not find a tool of its own
+shadowed, and the check needs no knowledge of what a base composes.
+
 **Knowledge is deployment-wide, not per tenant.** It is deploy-time files, and
 `tenancy.yaml` scopes rows, not metadata. Every tenant is served the same text
 for a given role, and no context tool reads a tenant claim or a row, so there

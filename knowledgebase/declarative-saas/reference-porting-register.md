@@ -53,7 +53,7 @@ register does not waive upstream obligations.
 | CSV-1.4.0 | crates.io package `csv` 1.4.0 | compiled dependency; record reading only | Unlicense OR MIT; Donat selects MIT | compiled dependency only; no upstream source is copied; the header binding, the row bounds, and the coercion rules are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_is_deterministic` |
 | ZIP-8.6.0 | crates.io package `zip` 8.6.0 | compiled dependency; central-directory reading and deflate extraction, with `default-features = false` so `deflate` is the only compression method built | MIT | compiled dependency only; no upstream source is copied; the ordered bounds — entry count and declared expansion before extraction, real uncompressed bytes during it — are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_bounds_precede_decompression` |
 | RRULE-0.14.0 | crates.io package `rrule` 0.14.0 | compiled dependency; RFC 5545 `RRULE` parsing, validation, and occurrence iteration only, with `default-features = false` so neither the `cli-tool` binary nor the deprecated `exrule` handling is built | MIT OR Apache-2.0; Donat selects Apache-2.0 | compiled dependency only; no upstream source is copied. The expansion is driven over naive wall-clock time and the zone is resolved by Donat, so the library's own DST behaviour never runs; the pre-expansion boundedness arithmetic, the declared DST policy, and the refusal of anything that would read the machine's timezone are Donat-owned | `crates/connectors/src/local/recurrence.rs::recurrence_rejects_unbounded_rules` |
-| WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/markdown.py`; planned: `core/wren/src/wren/memory/{index_backend.py,schema_indexer.py,store.py}`; interface only: `core/wren/src/wren/mcp_server.py` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…003, with the further ports listed as planned under "Source-level ports"; interface reference for the context tools' names and result shapes; no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; later `crates/server/src/mcp/context` tests and `crates/conformance/tests/it/mcp_context.rs` |
+| WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/markdown.py`, `core/wren/src/wren/context_adapter.py`; planned: `core/wren/src/wren/memory/{index_backend.py,schema_indexer.py,store.py}`; interface only: `core/wren/src/wren/mcp_server.py` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…004, with the further ports listed as planned under "Source-level ports"; interface reference for the context tools' names and result shapes; no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; `crates/server/src/mcp/context` tests and `crates/conformance/tests/it/mcp_context.rs` |
 
 ## Verified behavior references
 
@@ -245,6 +245,39 @@ and nothing more specific.
   `rules_and_examples_load_in_file_name_order` failed before the
   implementation and pass. `cargo test -p donat-metadata` as a whole:
   66 unit and 191 integration tests passed, none failed.
+- Reviewer: pending — as PORT-2026-001
+
+### PORT-2026-004 — served form of the rules
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/context_adapter.py:1357-1360 (`rules_document`)
+  (SHA-256: 37178cb267f1b3664426527e395eb416011b429a5818abd432c54b17b0f64c0f).
+  Read as the behaviour the tool serves, not translated:
+  core/wren/src/wren/context.py:872-889 (`load_rules`)
+  (SHA-256: ebf1c4cf31ab442450c80fa150fc5275fdf2ff303624e4cdb50ac27caa5690d6).
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/mod.rs (`render_instructions`)
+- Adaptation: one expression — each rule under a `## <path>` heading, rules
+  joined by one blank line. Changed: the heading is `## rules/<stem>.md`, the
+  file's place under `knowledge/`, where upstream prints the path it stored;
+  the rule's `description` line stands between the heading and the body,
+  where upstream has only the file's content; no newline is appended to the
+  joined text; the rules are the ones in the caller's role view, in id order,
+  where upstream serves every rule to its one reader; a role whose text is
+  over 262,144 bytes stops the deployment, where upstream has no bound. Not
+  taken from `load_rules`: the legacy `instructions.md` and the `used_legacy`
+  flag.
+- Red test: donat-conformance
+  `mcp_context::validate_refuses_rules_that_exceed_what_get_instructions_returns`
+  — it computes the byte count from the served form and failed with "the
+  deployment unexpectedly validated" against an engine without it.
+- Green evidence: `cargo test -p donat-server --lib mcp::context` on
+  2026-11-28 — `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured;
+  512 filtered out`, among them
+  `instructions_render_each_rule_under_its_file_name` and
+  `instructions_at_the_ceiling_are_served_and_one_byte_more_is_refused`; and
+  `cargo test -p donat-conformance --test it mcp_context::` — `test result:
+  ok. 12 passed; 0 failed`.
 - Reviewer: pending — as PORT-2026-001
 
 ### Planned, not yet admitted

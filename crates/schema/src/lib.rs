@@ -38,7 +38,7 @@ pub use multi_source::{
     CompiledMultiSourceSchema, MultiSourcePlan, MultiSourcePlanner, QueryResponseSlot,
     SourceQueryPlan, execute_multi_source_introspection,
 };
-pub use naming::{CrudRoots, crud_roots, table_base_name};
+pub use naming::{CrudRoots, RootNames, column_db_name, crud_roots, root_names, table_base_name};
 pub use plan::{Plan, PlanError, Planner, Session};
 pub use process_effects::{
     FinalizedCommandCatalog, FinalizedCommandEffect, FinalizedCompiledCommand,

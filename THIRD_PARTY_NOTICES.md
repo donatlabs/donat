@@ -139,7 +139,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ### WrenAI (Apache-2.0)
 
-Parts of `crates/metadata/src/knowledge.rs` are Rust translations of functions
+Parts of `crates/metadata/src/knowledge.rs` and of
+`crates/server/src/mcp/context/mod.rs` are Rust translations of functions
 from WrenAI (<https://github.com/Canner/WrenAI>, commit
 `7ec42c34e26ae883d7a8dbed8423a936463b592d`), which is licensed under the
 Apache License, Version 2.0. The engine-owned context tools that the `context:`
@@ -153,7 +154,7 @@ landed.
   `LICENSE`. The upstream repository ships no `NOTICE` file.
 - What was taken, from which files and lines, each file's SHA-256, and what
   was changed: register entries `WRENAI-CONTEXT`, `WRENAI-CONTEXT-TOOLS` and
-  `PORT-2026-001` … `PORT-2026-003` in
+  `PORT-2026-001` … `PORT-2026-004` in
   `knowledgebase/declarative-saas/reference-porting-register.md`, which also
   lists the translations planned for `crates/server/src/mcp/context` and not
   yet in this repository.

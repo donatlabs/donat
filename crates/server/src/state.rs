@@ -697,6 +697,12 @@ pub struct Engine {
     pub(crate) rest_queries: crate::rest::CompiledRestQueries,
     /// Parsed role permission SDLs for remote schemas.
     pub(crate) remote_permission_schemas: crate::remote::CompiledRemoteSchemas,
+    /// What each role the context tools are published to is told: the tables
+    /// and columns the tools published to it reach, and the knowledge it may
+    /// read. Compiled, and proven, with the snapshot; empty without a
+    /// `context:` section in `mcp.yaml`.
+    #[allow(dead_code)] // The context tools serve from this in a later slice.
+    pub(crate) mcp_context: Arc<crate::mcp::ContextCatalog>,
 }
 
 /// Stages 1-7 of Process candidate construction. The value contains only
@@ -709,6 +715,7 @@ pub struct PureEngineCandidate {
     pub process_catalog: Arc<crate::processes::CompiledProcessCatalog>,
     pub process_effects: Arc<ProcessEffectContractCatalog>,
     pub compiled: Option<Arc<CompiledMultiSourceSchema>>,
+    mcp_context: Arc<crate::mcp::ContextCatalog>,
 }
 
 impl PureEngineCandidate {
@@ -744,6 +751,28 @@ fn tenancy_candidate_error(
             .collect::<Vec<_>>()
             .join("\n"),
     ))
+}
+
+/// Each role's published view, with the deployment's knowledge proven against
+/// it — or the first reason it cannot be served.
+///
+/// A knowledge file names roles, and the engine either serves it to every one
+/// of them or does not start: a rule about a table a named role cannot reach,
+/// or a worked example its tool would refuse, is a declaration the runtime
+/// would otherwise quietly drop. `donat validate` reports every such reason;
+/// a boot needs only one to stop.
+fn compile_mcp_context(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+) -> Result<Arc<crate::mcp::ContextCatalog>, PlanError> {
+    crate::mcp::compile_context(metadata, catalogs)
+        .map(Arc::new)
+        .map_err(|problems| {
+            PlanError::validation(
+                "$.knowledge",
+                problems.into_iter().next().unwrap_or_default(),
+            )
+        })
 }
 
 /// Compile one all-or-nothing serving candidate in dependency order without
@@ -795,6 +824,7 @@ pub fn compile_pure_engine_candidate(
             infer_function_permissions,
         )?,
     ));
+    let mcp_context = compile_mcp_context(metadata, catalogs)?;
 
     Ok(PureEngineCandidate {
         rule_catalog,
@@ -803,6 +833,7 @@ pub fn compile_pure_engine_candidate(
         process_catalog,
         process_effects,
         compiled,
+        mcp_context,
     })
 }
 
@@ -838,6 +869,7 @@ impl Engine {
             allowed_queries,
             rest_queries,
             remote_permission_schemas,
+            mcp_context: Arc::default(),
         }
     }
 
@@ -886,6 +918,7 @@ impl Engine {
             command_catalog.clone(),
             infer_function_permissions,
         )?);
+        let mcp_context = compile_mcp_context(&metadata, &catalogs)?;
         let allowed_queries = compile_allowed_queries(&metadata);
         let rest_queries = crate::rest::compile_saved_queries(&metadata);
         let remote_permission_schemas = crate::remote::compile_permission_schemas(&metadata);
@@ -902,6 +935,7 @@ impl Engine {
             allowed_queries,
             rest_queries,
             remote_permission_schemas,
+            mcp_context,
         })
     }
 
@@ -928,6 +962,7 @@ impl Engine {
             allowed_queries,
             rest_queries,
             remote_permission_schemas,
+            mcp_context: candidate.mcp_context,
         }
     }
 }
