@@ -43,7 +43,7 @@ changes your own default.
 | Never ask | Say instead |
 |---|---|
 | "Do you want an admin screen, or will you build it yourself?" | "You'll get a working platform out of this — same description, no extra design work." |
-| "Which identity provider should we use?" | "Logging in comes from a service built for it — I'd use Auth0 unless you have a reason to host it yourself." |
+| "Which identity provider should we use?" | "People sign in right here — with a password, or the Google or Microsoft account they already have. Nothing extra to run." |
 | "Should we store card numbers ourselves?" | Nothing. The provider holds them. This is not a topic. |
 | "Do you want the file uploads to go through a storage service?" | Nothing. |
 | "Should we add a time limit to that approval?" | "How long do you wait before it escalates?" |
@@ -61,10 +61,12 @@ Standing defaults, applied unless something overrides them:
   a client managing their own subscription, an operator reviewing every
   client — is an action within one platform, told apart by role. And "admin"
   already means something else here, something that does not exist.
-- **Login is a provider.** Auth0 by default. Never a users table with a
-  password column. The two things genuinely worth asking: does something
-  already handle their logins, and does anyone sign in with a company account
-  rather than an email and password.
+- **Login is the system's own.** People sign in right here, by password or
+  with a company account, and are rows the system keeps. Never a users table
+  with a password column of your own. The three things genuinely worth asking:
+  does something already handle their logins, does anyone sign in with a
+  company account rather than an email and password, and can anybody register
+  or only people they invite.
 - **Read-only until they ask otherwise.** If the ask is "see what's
   happening", build only that, and say why: a key that leaks cannot move money.
 - **Every wait has a deadline**; every charge is protected against a double

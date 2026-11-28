@@ -1,0 +1,973 @@
+//! The engine's own login.
+//!
+//! The engine keeps its users in `donat.auth_user`, lets them in by password
+//! (`/auth/login`, `/auth/signup`, `/auth/invitation/{id}`) or through single
+//! sign-on ([`sso`]), and issues a session **it signs** for the one role the
+//! row resolves to.
+//!
+//! That session is not a second way in. It is a JWT, verified by
+//! [`crate::jwt`] under a configuration derived from the signing key
+//! ([`AuthConfig::verifier`]) — the same code that verifies a token any other
+//! issuer signed. A role is still established by a verified token or an
+//! authentication hook and by nothing else; the engine has only become an
+//! issuer it knows. See `knowledgebase/api-surfaces/decisions/014-*`.
+//!
+//! What this does not have, on purpose: a built-in role, a role that bypasses
+//! a permission, a secret a request can present, or a management API. The
+//! roles somebody can end up with are the ones the deployment's metadata
+//! declares, and who may read or change `donat.auth_user` is an ordinary
+//! per-role permission on a table.
+
+pub mod claims;
+pub mod cli;
+pub mod config;
+pub mod flow;
+pub mod password;
+pub mod session;
+pub mod sso;
+pub mod throttle;
+pub mod users;
+
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+
+pub use config::{AuthConfig, AuthConfigError};
+
+use crate::jwt::{JwtConfig, JwtError};
+use crate::state::SharedState;
+use users::User;
+
+const LOG: &str = "donat::auth";
+
+/// The login, as a running deployment holds it.
+pub struct Auth {
+    pub config: AuthConfig,
+    /// Verifies the sessions this deployment issues.
+    verifier: JwtConfig,
+    throttle: throttle::Throttle,
+    standings: session::Standings,
+}
+
+impl Auth {
+    pub fn new(config: AuthConfig) -> Result<Self, crate::jwt::JwtConfigError> {
+        Ok(Auth {
+            verifier: JwtConfig::from_env_value(&config.verifier())?,
+            config,
+            throttle: throttle::Throttle::default(),
+            standings: session::Standings::default(),
+        })
+    }
+}
+
+pub(crate) fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ------------------------------------------------------- resolving a session
+
+/// The session a request carries, when it carries one this engine issued.
+#[derive(Debug)]
+pub struct OwnSession {
+    pub role: String,
+    pub vars: std::collections::HashMap<String, String>,
+    pub user_id: String,
+}
+
+/// The token a request presents: a bearer when there is one, else the session
+/// cookie. An explicit header outranks a cookie the browser attached by
+/// itself.
+fn presented_token(headers: &HeaderMap, cookie: &str) -> Option<String> {
+    if let Some(bearer) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    {
+        return Some(bearer.to_string());
+    }
+    headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookies| flow::cookie_value(cookies, cookie))
+        .filter(|token| !token.is_empty())
+}
+
+fn session_ended() -> JwtError {
+    JwtError {
+        code: "invalid-jwt",
+        message: "Could not verify JWT: SessionEnded".to_string(),
+    }
+}
+
+/// Resolve a request's session if it presents a token this deployment issued.
+///
+/// `None` means the request is not this module's to answer — it carries no
+/// token, or one from another issuer — and the caller goes on to whatever
+/// else the deployment configured. `Some(Err(_))` means it *is* ours and is
+/// refused: a forged, expired or ended session never falls through to become
+/// an anonymous one.
+pub async fn resolve(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+    requested_role: Option<&str>,
+    backend_request: bool,
+) -> Option<Result<OwnSession, JwtError>> {
+    let auth = state.auth.as_ref()?;
+    let token = presented_token(headers, &auth.config.cookie)?;
+    if !session::issued_here(&auth.config, &token) {
+        return None;
+    }
+    let verified = match auth
+        .verifier
+        .session(&token, requested_role, backend_request)
+    {
+        Ok(verified) => verified,
+        Err(error) => return Some(Err(error)),
+    };
+    let Some(issued) = session::Issued::from_verified(&token, &verified.role) else {
+        return Some(Err(session_ended()));
+    };
+    let standing = match auth.standings.recent(&issued.user_id) {
+        Some(standing) => standing,
+        None => {
+            let looked_up = match state.default_pool().await {
+                Some(pool) => match pool.get().await {
+                    Ok(client) => users::standing(&client, &issued.user_id)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                },
+                None => Err("no Postgres default source".to_string()),
+            };
+            match looked_up {
+                Ok(standing) => {
+                    auth.standings.remember(&issued.user_id, standing.clone());
+                    standing
+                }
+                Err(error) => {
+                    // A session that cannot be checked is not honoured: the
+                    // alternative is a blocked user getting in whenever the
+                    // database blinks.
+                    tracing::error!(target: LOG, "a session could not be checked: {error}");
+                    return Some(Err(session_ended()));
+                }
+            }
+        }
+    };
+    if !session::still_stands(&issued, standing.as_ref()) {
+        return Some(Err(session_ended()));
+    }
+    Some(Ok(OwnSession {
+        role: verified.role,
+        vars: verified.vars,
+        user_id: issued.user_id,
+    }))
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn not_configured() -> Response {
+    refusal(
+        StatusCode::NOT_FOUND,
+        "not_configured",
+        "the login is not configured on this deployment",
+    )
+}
+
+/// A refusal, as JSON a login page can act on: a stable `error` code and a
+/// sentence for a person.
+fn refusal(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({ "error": code, "message": message })),
+    )
+        .into_response()
+}
+
+fn unavailable() -> Response {
+    refusal(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unavailable",
+        "the sign-in could not be completed",
+    )
+}
+
+async fn database(state: &SharedState) -> Option<deadpool_postgres::Client> {
+    let Some(pool) = state.default_pool().await else {
+        tracing::error!(target: LOG, "the login needs a Postgres default source to keep users in");
+        return None;
+    };
+    match pool.get().await {
+        Ok(client) => Some(client),
+        Err(error) => {
+            tracing::error!(target: LOG, "no database connection for the login: {error}");
+            None
+        }
+    }
+}
+
+/// Every role the metadata serving right now declares.
+pub(crate) async fn declared_roles(state: &SharedState) -> std::collections::BTreeSet<String> {
+    donat_schema::metadata_roles(&state.engine_snapshot().await.metadata)
+}
+
+/// When a session for `user` issued now is issued at: now, or the first
+/// second the row accepts sessions from if that is later.
+///
+/// It is later for the one second after the row's sessions were ended — a
+/// password was just changed or reset. Without this, somebody signing in
+/// inside that second would be handed a session that is already refused.
+pub(crate) fn issue_time(user: &User) -> u64 {
+    now_seconds().max(u64::try_from(user.sessions_valid_from).unwrap_or(0))
+}
+
+/// Mint a session for `user` under `role` and build its `Set-Cookie`.
+pub(crate) async fn session_cookie(
+    state: &SharedState,
+    auth: &Auth,
+    user: &User,
+    role: &str,
+    issued_at: u64,
+) -> String {
+    let tenancy_variable = state
+        .engine_snapshot()
+        .await
+        .metadata
+        .tenancy
+        .as_ref()
+        .map(|tenancy| tenancy.variable_key());
+    let token = session::mint(
+        &auth.config,
+        user,
+        role,
+        tenancy_variable.as_deref(),
+        issued_at,
+    );
+    flow::session_cookie(
+        &auth.config.cookie,
+        &token,
+        Some(auth.config.session_seconds),
+        auth.config.cookie_secure,
+    )
+}
+
+fn user_json(user: &User) -> Json {
+    json!({
+        "id": user.user_id,
+        "email": user.user_email,
+        "name": user.user_alias,
+    })
+}
+
+/// Sign `user` in under `role`: mint the session and answer with it.
+async fn sign_in(state: &SharedState, auth: &Auth, user: &User, role: &str) -> Response {
+    // Whatever this replica remembered about the row predates the sign-in.
+    auth.standings.forget(&user.user_id);
+    let cookie = session_cookie(state, auth, user, role, issue_time(user)).await;
+    signed_in(cookie, user, role)
+}
+
+/// The answer to a successful sign-in: the session cookie, and who it is for.
+fn signed_in(cookie: String, user: &User, role: &str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::SET_COOKIE, cookie),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        axum::Json(json!({
+            "authenticated": true,
+            "role": role,
+            "user": user_json(user),
+        })),
+    )
+        .into_response()
+}
+
+/// Lower-case and trim an address, and check it is shaped like one.
+///
+/// Not a validation of deliverability — only enough that what is stored and
+/// compared is one address and not a sentence.
+fn normalized_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    let (local, domain) = email.split_once('@')?;
+    let well_formed = !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+        && email.len() <= 254
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control());
+    well_formed.then_some(email)
+}
+
+fn trimmed_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.chars().take(200).collect())
+}
+
+// ------------------------------------------------------------------- routes
+
+/// `GET /auth/providers` — what a login page should offer.
+///
+/// Public, because it is what somebody sees before they are anybody. It names
+/// the ways in and nothing about who uses them.
+pub async fn providers(State(state): State<SharedState>) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let sso: Vec<Json> = auth
+        .config
+        .sso
+        .iter()
+        .flat_map(|sso| &sso.providers)
+        .map(|provider| json!({ "id": provider.id, "name": provider.name }))
+        .collect();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({
+            "password": auth.config.password.is_some(),
+            "signup": auth.config.signup_role.is_some(),
+            "password_min_length": auth.config.password.as_ref().map(|policy| policy.min_length),
+            "sso": sso,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct Credentials {
+    email: String,
+    password: String,
+}
+
+/// `POST /auth/login` — sign in with an email address and a password.
+///
+/// Every refusal that is about the credentials says the same thing in the
+/// same time, whether the address has no account, the account has no
+/// password, or the password is wrong: which of those it was is not the
+/// caller's to learn.
+pub async fn login(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::Json(credentials): axum::Json<Credentials>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    if auth.config.password.is_none() {
+        return refusal(
+            StatusCode::NOT_FOUND,
+            "password_disabled",
+            "this deployment does not sign anybody in with a password",
+        );
+    }
+    let wrong = || {
+        refusal(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "the email address or the password is wrong",
+        )
+    };
+    let now = now_seconds();
+    let email = credentials.email.trim().to_lowercase();
+    let email_key = format!("email:{email}");
+    let peer_key = format!("peer:{}", peer.ip());
+    for (key, limit) in [
+        (&email_key, throttle::LIMIT),
+        (&peer_key, throttle::PEER_LIMIT),
+    ] {
+        if let Err(retry_after) = auth.throttle.admit(key, limit, now) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (header::RETRY_AFTER, retry_after.to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                ],
+                axum::Json(json!({
+                    "error": "too_many_attempts",
+                    "message": "too many failed sign-ins; try again later",
+                })),
+            )
+                .into_response();
+        }
+    }
+    let failed = || {
+        auth.throttle.failed(&email_key, now);
+        auth.throttle.failed(&peer_key, now);
+    };
+
+    let Some(client) = database(&state).await else {
+        return unavailable();
+    };
+    let found = match users::find_for_password(&client, &email).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(target: LOG, "the login could not read the user: {error}");
+            return unavailable();
+        }
+    };
+    let password = credentials.password;
+    let Some((user, stored)) = found else {
+        // Spend the time a real check would.
+        let _ = tokio::task::spawn_blocking(move || password::verify_nothing(&password)).await;
+        failed();
+        return wrong();
+    };
+    let matches = tokio::task::spawn_blocking(move || password::verify(&password, &stored))
+        .await
+        .unwrap_or(false);
+    if !matches {
+        failed();
+        return wrong();
+    }
+    auth.throttle.succeeded(&email_key);
+    // Said only to somebody who proved the password: by then it tells them
+    // nothing they could not see by trying to use the account.
+    if user.blocked {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "blocked",
+            "this account has been blocked",
+        );
+    }
+    let declared = declared_roles(&state).await;
+    let Some(role) = user
+        .user_role
+        .clone()
+        .filter(|role| declared.contains(role))
+    else {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "no_role",
+            "this account has no role on this deployment",
+        );
+    };
+    sign_in(&state, auth, &user, &role).await
+}
+
+#[derive(Deserialize)]
+pub struct Signup {
+    email: String,
+    password: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `POST /auth/signup` — register, when a deployment lets people register.
+pub async fn signup(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::Json(signup): axum::Json<Signup>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    // Registration is open to anybody, so it is counted per peer whatever it
+    // comes to: one address does not get to fill the table.
+    let peer_key = format!("signup:{}", peer.ip());
+    let now = now_seconds();
+    if auth
+        .throttle
+        .admit(&peer_key, throttle::PEER_LIMIT, now)
+        .is_err()
+    {
+        return refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "too many registrations from this address; try again later",
+        );
+    }
+    auth.throttle.failed(&peer_key, now);
+    let (Some(role), Some(policy)) = (&auth.config.signup_role, &auth.config.password) else {
+        return refusal(
+            StatusCode::NOT_FOUND,
+            "signup_disabled",
+            "this deployment does not let people register themselves",
+        );
+    };
+    let Some(email) = normalized_email(&signup.email) else {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "invalid_email",
+            "that is not an email address",
+        );
+    };
+    if claims::email_admitted(Some(&email), auth.config.allowed_email_domains.as_deref()).is_err() {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "email_not_allowed",
+            "this email address is not allowed to register here",
+        );
+    }
+    if let Err(reason) = password::acceptable(&signup.password, policy) {
+        return refusal(StatusCode::BAD_REQUEST, "weak_password", &reason.message());
+    }
+    // A role nothing declares would register people into nothing. That is a
+    // deployment's mistake, not the person's, and it is said in the log.
+    if !declared_roles(&state).await.contains(role) {
+        tracing::error!(
+            target: LOG,
+            "DONAT_AUTH_SIGNUP_ROLE names `{role}`, which the metadata does not declare"
+        );
+        return unavailable();
+    }
+    let password = signup.password;
+    let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&password)).await else {
+        return unavailable();
+    };
+    let Some(mut client) = database(&state).await else {
+        return unavailable();
+    };
+    let name = trimmed_name(signup.name.as_deref());
+    match users::register(&mut client, &email, name.as_deref(), role, &hash).await {
+        Ok(users::Registration::Registered(user)) => sign_in(&state, auth, &user, role).await,
+        Ok(users::Registration::EmailTaken) => refusal(
+            StatusCode::CONFLICT,
+            "email_taken",
+            "an account with this email address already exists",
+        ),
+        Err(error) => {
+            tracing::error!(target: LOG, "a registration could not be recorded: {error}");
+            unavailable()
+        }
+    }
+}
+
+fn no_such_invitation() -> Response {
+    refusal(
+        StatusCode::NOT_FOUND,
+        "invitation_not_found",
+        "this invitation does not exist, was already used, or has expired",
+    )
+}
+
+/// `GET /auth/invitation/{id}` — who an open invitation is for.
+///
+/// Answers only for an invitation that can still be accepted, and only with
+/// what the person holding the link needs to recognise it as theirs.
+pub async fn invitation(State(state): State<SharedState>, Path(id): Path<String>) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let Ok(id) = id.parse::<uuid::Uuid>() else {
+        return no_such_invitation();
+    };
+    let Some(client) = database(&state).await else {
+        return unavailable();
+    };
+    match users::invitation(&client, &id).await {
+        Ok(Some(invitation)) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::Json(json!({
+                "email": invitation.user.user_email,
+                "name": invitation.user.user_alias,
+                "password_min_length": auth.config.password.as_ref().map(|policy| policy.min_length),
+            })),
+        )
+            .into_response(),
+        Ok(None) => no_such_invitation(),
+        Err(error) => {
+            tracing::error!(target: LOG, "an invitation could not be read: {error}");
+            unavailable()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Acceptance {
+    password: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `POST /auth/invitation/{id}` — accept an invitation by choosing a password.
+pub async fn accept_invitation(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    axum::Json(acceptance): axum::Json<Acceptance>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let Some(policy) = &auth.config.password else {
+        return refusal(
+            StatusCode::NOT_FOUND,
+            "password_disabled",
+            "this deployment does not sign anybody in with a password",
+        );
+    };
+    let Ok(id) = id.parse::<uuid::Uuid>() else {
+        return no_such_invitation();
+    };
+    if let Err(reason) = password::acceptable(&acceptance.password, policy) {
+        return refusal(StatusCode::BAD_REQUEST, "weak_password", &reason.message());
+    }
+    let password = acceptance.password;
+    let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&password)).await else {
+        return unavailable();
+    };
+    let Some(mut client) = database(&state).await else {
+        return unavailable();
+    };
+    let name = trimmed_name(acceptance.name.as_deref());
+    let user = match users::accept_invitation(&mut client, &id, &hash, name.as_deref()).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return no_such_invitation(),
+        Err(error) => {
+            tracing::error!(target: LOG, "an invitation could not be accepted: {error}");
+            return unavailable();
+        }
+    };
+    let declared = declared_roles(&state).await;
+    match user
+        .user_role
+        .clone()
+        .filter(|role| declared.contains(role))
+    {
+        Some(role) => sign_in(&state, auth, &user, &role).await,
+        // The password is set and the invitation is spent; the account simply
+        // has nothing it may do yet. That is said, without a session.
+        None => refusal(
+            StatusCode::FORBIDDEN,
+            "no_role",
+            "the password is set, but this account has no role on this deployment yet",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasswordChange {
+    current_password: String,
+    new_password: String,
+}
+
+/// `POST /auth/password` — change the signed-in user's password.
+///
+/// Acts on the caller and on nobody else: the row is the one the session
+/// names, never an id from the request. Every session issued before the
+/// change ends with it, and the caller gets a new one.
+pub async fn change_password(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::Json(change): axum::Json<PasswordChange>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let Some(policy) = &auth.config.password else {
+        return refusal(
+            StatusCode::NOT_FOUND,
+            "password_disabled",
+            "this deployment does not sign anybody in with a password",
+        );
+    };
+    let Some(Ok(own)) = resolve(&state, &headers, None, false).await else {
+        return refusal(
+            StatusCode::UNAUTHORIZED,
+            "not_signed_in",
+            "sign in to change a password",
+        );
+    };
+    let now = now_seconds();
+    let key = format!("user:{}", own.user_id);
+    if auth.throttle.admit(&key, throttle::LIMIT, now).is_err() {
+        return refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "too many failed attempts; try again later",
+        );
+    }
+    if let Err(reason) = password::acceptable(&change.new_password, policy) {
+        return refusal(StatusCode::BAD_REQUEST, "weak_password", &reason.message());
+    }
+    let Some(client) = database(&state).await else {
+        return unavailable();
+    };
+    let (user, stored) = match users::find_by_id(&client, &own.user_id).await {
+        Ok(Some((user, Some(stored)))) => (user, stored),
+        // Somebody who only ever signed in through a provider has no password
+        // to prove, and a session alone is not enough to give them one.
+        Ok(Some((_, None))) => {
+            return refusal(
+                StatusCode::CONFLICT,
+                "no_password",
+                "this account signs in through a provider and has no password to change",
+            );
+        }
+        Ok(None) => {
+            return refusal(
+                StatusCode::UNAUTHORIZED,
+                "not_signed_in",
+                "sign in to change a password",
+            );
+        }
+        Err(error) => {
+            tracing::error!(target: LOG, "a password change could not read the user: {error}");
+            return unavailable();
+        }
+    };
+    let current = change.current_password;
+    let proven = tokio::task::spawn_blocking(move || password::verify(&current, &stored))
+        .await
+        .unwrap_or(false);
+    if !proven {
+        auth.throttle.failed(&key, now);
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "invalid_credentials",
+            "the current password is wrong",
+        );
+    }
+    auth.throttle.succeeded(&key);
+    let new_password = change.new_password;
+    let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&new_password)).await else {
+        return unavailable();
+    };
+    let valid_after = match users::set_password(&client, &user.user_id, &hash).await {
+        Ok(Some(valid_after)) => valid_after,
+        Ok(None) => return unavailable(),
+        Err(error) => {
+            tracing::error!(target: LOG, "a password change could not be recorded: {error}");
+            return unavailable();
+        }
+    };
+    auth.standings.forget(&user.user_id);
+    // Issued at the moment the database says sessions are valid from, so this
+    // one survives the change whatever the two clocks think of each other.
+    let issued_at = now_seconds().max(u64::try_from(valid_after).unwrap_or(0));
+    let cookie = session_cookie(&state, auth, &user, &own.role, issued_at).await;
+    signed_in(cookie, &user, &own.role)
+}
+
+/// `GET /auth/session` — who this request is, as far as the engine is
+/// concerned.
+///
+/// It reports the caller back to itself and nothing else: no data, no
+/// metadata, no permission list. That is not an administrative surface — it is
+/// the one question a browser cannot otherwise answer, because a deployment
+/// that sets `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` answers an unauthenticated
+/// request *successfully* as that role. Without this, a panel cannot tell
+/// "you are not signed in" from "your role may see nothing", and sits on an
+/// empty screen instead of sending the operator to sign in.
+///
+/// Mounted whether or not this engine serves the login, because the answer is
+/// just as true for a deployment whose clients bring their own tokens.
+pub async fn whoami(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let resolved = crate::gql::resolve_session_with_origin(&state, &headers).await;
+    let mut body = match &resolved {
+        Ok((session, crate::gql::SessionOrigin::Authenticated)) => json!({
+            "authenticated": true,
+            "role": session.role,
+            // Every role this token grants, so a caller can tell "you are not
+            // allowed to act as that" from "something went wrong".
+            "roles": granted_roles(session),
+        }),
+        Ok((session, crate::gql::SessionOrigin::Unauthenticated)) => json!({
+            "authenticated": false,
+            // Named anyway: this is the role the request WOULD run as, which
+            // is what a public surface wants to know.
+            "role": session.role,
+            "roles": granted_roles(session),
+        }),
+        Err(_) => json!({ "authenticated": false, "role": Json::Null }),
+    };
+    if let Ok((session, origin)) = &resolved {
+        // Which tenant this session is in, where a deployment has tenants.
+        // Present only where it means something: configure nothing and the
+        // field is absent, not empty.
+        let engine = state.engine_snapshot().await;
+        if let Some(tenancy) = engine.metadata.tenancy.as_ref() {
+            body["tenant"] = session
+                .var(&tenancy.variable_key())
+                .filter(|value| !value.is_empty())
+                .map(|value| Json::String(value.to_string()))
+                .unwrap_or(Json::Null);
+        }
+        // Who it is, when it is somebody this engine signed in. A token from
+        // another issuer names a role and no row here.
+        if *origin == crate::gql::SessionOrigin::Authenticated
+            && let Some(Ok(own)) = resolve(&state, &headers, None, false).await
+            && let Some(client) = database(&state).await
+            && let Ok(Some((user, password))) = users::find_by_id(&client, &own.user_id).await
+        {
+            let mut user_body = user_json(&user);
+            // Whether there is a password to change, so an account screen
+            // offers the form only to somebody it will work for.
+            user_body["password"] = json!(password.is_some());
+            body["user"] = user_body;
+        }
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(body),
+    )
+        .into_response()
+}
+
+/// The roles a session's token granted.
+///
+/// The session variable holds them the way the token did — a JSON array most
+/// of the time, and a bare string when a deployment's `claims_map` renders one
+/// role rather than a list. Both are answered as a list, because a caller
+/// asking "may I act as this?" should not have to know which.
+fn granted_roles(session: &donat_schema::Session) -> Vec<String> {
+    let raw = session
+        .var("x-donat-allowed-roles")
+        .or_else(|| session.var("x-hasura-allowed-roles"));
+    let Some(raw) = raw else {
+        // No list means the session came from somewhere that names one role —
+        // an authentication hook, or an unauthenticated default.
+        return vec![session.role.clone()]
+            .into_iter()
+            .filter(|role| !role.is_empty())
+            .collect();
+    };
+    let roles: Vec<String> = match serde_json::from_str::<Json>(raw) {
+        Ok(Json::Array(items)) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                Json::String(role) => Some(role),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![raw.to_string()],
+    };
+    // An account granted no roles at all produces an empty name here, and
+    // "you hold the role ``" is worse than "you hold none".
+    roles.into_iter().filter(|role| !role.is_empty()).collect()
+}
+
+/// `GET /auth/logout` — drop the session cookie and go back to the start.
+pub async fn logout(State(state): State<SharedState>) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, "/".to_string()),
+            (
+                header::SET_COOKIE,
+                flow::clearing_cookie(&auth.config.cookie, auth.config.cookie_secure),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+/// `POST /auth/logout` — the same, for a page that asks rather than navigates.
+pub async fn logout_post(State(state): State<SharedState>) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (
+                header::SET_COOKIE,
+                flow::clearing_cookie(&auth.config.cookie, auth.config.cookie_secure),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+                value.parse().expect("a header value"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn a_bearer_outranks_the_cookie_and_the_cookie_is_read_by_name() {
+        let both = headers(&[
+            ("authorization", "Bearer FROM_HEADER"),
+            ("cookie", "other=1; donat_session=FROM_COOKIE"),
+        ]);
+        assert_eq!(
+            presented_token(&both, "donat_session").as_deref(),
+            Some("FROM_HEADER")
+        );
+        let cookie = headers(&[("cookie", "other=1; donat_session=FROM_COOKIE")]);
+        assert_eq!(
+            presented_token(&cookie, "donat_session").as_deref(),
+            Some("FROM_COOKIE")
+        );
+        // A cleared cookie is no token, and neither is somebody else's cookie
+        // or a header that is not a bearer.
+        assert_eq!(
+            presented_token(&headers(&[("cookie", "donat_session=")]), "donat_session"),
+            None
+        );
+        assert_eq!(
+            presented_token(&headers(&[("cookie", "other=1")]), "donat_session"),
+            None
+        );
+        assert_eq!(
+            presented_token(
+                &headers(&[("authorization", "Basic dXNlcjpwYXNz")]),
+                "donat_session"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_address_is_normalised_or_refused() {
+        assert_eq!(
+            normalized_email("  Ada@Example.Test "),
+            Some("ada@example.test".to_string())
+        );
+        for not_an_address in [
+            "",
+            "ada",
+            "@example.test",
+            "ada@",
+            "ada@localhost",
+            "ada@.test",
+            "ada@example.",
+            "ada@@example.test",
+            "ada lovelace@example.test",
+            "ada@exa\nmple.test",
+        ] {
+            assert_eq!(normalized_email(not_an_address), None, "{not_an_address:?}");
+        }
+        let long = format!("{}@example.test", "a".repeat(250));
+        assert_eq!(normalized_email(&long), None);
+    }
+
+    #[test]
+    fn a_name_is_trimmed_bounded_and_absent_when_blank() {
+        assert_eq!(trimmed_name(Some("  Ada  ")), Some("Ada".to_string()));
+        assert_eq!(trimmed_name(Some("   ")), None);
+        assert_eq!(trimmed_name(None), None);
+        assert_eq!(
+            trimmed_name(Some(&"x".repeat(500))).map(|name| name.len()),
+            Some(200)
+        );
+    }
+}

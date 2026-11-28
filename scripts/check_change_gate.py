@@ -61,8 +61,9 @@ SERVER_SRC = "crates/server/src/"
 # Names the BLOCKING RULE "No Admin Role" retired. Engine sources may not
 # mention them again; tests that prove they are ignored, and the conformance
 # harness that applies `run_sql` setup fixtures to its own database, may.
-# `\b` keeps `DONAT_OIDC_ADMIN_ROLE` (the identity provider's own role, not
-# ours) from matching.
+# `\b` keeps a longer name that merely ends the same way — a third party's
+# `PROVIDER_ADMIN_ROLE`, say, which is their role and not ours — from
+# matching.
 FORBIDDEN_IN_ENGINE = (
     re.compile(r"\bADMIN_ROLE\b"),
     re.compile(r"DONAT_GRAPHQL_ADMIN_SECRET"),
@@ -334,7 +335,7 @@ def self_test() -> int:
         _write(repo, f"{TESTKIT_ROOT}src/runner.rs", "fn poll() { std::thread::sleep(d); }\n")  # timing
         _write(repo, f"{CONFORMANCE_ROOT}src/lib.rs", '// harness applies "run_sql" ops\n"run_sql" => {}\n')  # ignored: harness
         _write(repo, f"{SERVER_SRC}auth.rs", 'pub fn role() { let _ = ADMIN_ROLE; }\nfn h() { "run_sql" }\n')  # hard x2
-        _write(repo, f"{SERVER_SRC}config.rs", "pub const IDP: &str = \"DONAT_OIDC_ADMIN_ROLE\";\n")  # ignored: not our name
+        _write(repo, f"{SERVER_SRC}config.rs", "pub const THEIRS: &str = \"PROVIDER_ADMIN_ROLE\";\n")  # ignored: not our name
         _write(repo, f"{SKILLS_ROOT}add-table/SKILL.md", "# add-table\nmore\n")  # skills
         _write(repo, "crates/schema/src/lib.rs", "pub fn schema() { let _ = DONAT_GRAPHQL_ADMIN_SECRET; }\n")  # hard
         _commit(repo, "head")
@@ -380,7 +381,7 @@ def self_test() -> int:
         expect(len(by_kind.get("skills", [])) == 1, "skill edit not seen")
         expect(
             not any("conformance/src" in f.path or "config.rs" in f.path for f in by_kind.get("hard", [])),
-            "the harness's run_sql or the IdP's DONAT_OIDC_ADMIN_ROLE was flagged",
+            "the harness's run_sql or a third party's PROVIDER_ADMIN_ROLE was flagged",
         )
 
         # Every excusable kind excused: only the hard findings remain.

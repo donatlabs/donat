@@ -40,8 +40,9 @@ import { standMappings, type Stand } from '../stands';
  *
  * Ported from the Solar UI's `components/providers.tsx` and trimmed
  * of what it needed and this does not: the current-event scope provider, the
- * file-storage plugin, and the token-refresh plumbing (donat issues no
- * tokens, so there is nothing to refresh here — see `auth/session.ts`).
+ * file-storage plugin, and the token-refresh plumbing (the session is a
+ * cookie the engine sets and this code never sees, so there is nothing to
+ * refresh here — see `auth/session.ts`).
  */
 
 /** React Router's Link behind the framework's router-agnostic contract. */

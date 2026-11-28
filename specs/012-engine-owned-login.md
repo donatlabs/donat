@@ -1,0 +1,124 @@
+# 012 — The engine's own login: users, password, single sign-on, sessions
+
+Status: implemented on branch `feature/mcp-first`. Decision:
+`knowledgebase/api-surfaces/decisions/014-*`. Reference behaviour:
+`knowledgebase/api-surfaces/research-sso-reference-behaviour.md`.
+
+Goal (owner, 2026-11-28): finish single sign-on and the engine's own login,
+including the panel's screens, and remove the previous login machinery (the
+external identity provider integration and the provider-token login).
+
+## Target state
+
+One module, `crates/server/src/auth/`, owns sign-in. The engine keeps users in
+`donat.auth_user`, lets them in by password or single sign-on, and issues its
+own session (HS256 JWT in an `HttpOnly` cookie, also accepted as a bearer).
+
+What stays untouched: `DONAT_GRAPHQL_JWT_SECRET` (an outside issuer's tokens),
+`DONAT_GRAPHQL_AUTH_HOOK`, `DONAT_GRAPHQL_UNAUTHORIZED_ROLE`. They coexist with
+the engine's login: a token whose `iss` is this deployment is verified as the
+engine's own; anything else goes to the hook / outside-issuer path as before.
+
+What is removed: `DONAT_OIDC*` and `/auth/login` + `/auth/callback` (provider
+token into the cookie), `/auth/v1/*` proxy (`idp_proxy.rs`), the built-in
+identity admin fields (`idp_admin.rs`, `idp_admin.yaml`), the panel's
+provider-protocol screens (`apps/ui/src/idp`, `pages/idp-*`, `pages/account`),
+the Rauthy service in the compose files and its bootstrap.
+
+## Configuration
+
+| Variable | Meaning |
+|---|---|
+| `DONAT_AUTH_PUBLIC_URL` | origin a browser uses; issuer of sessions; `<url>/sso/callback` is the redirect URI |
+| `DONAT_AUTH_SESSION_KEY` | ≥32 bytes; signs sessions; **setting it is what turns the login on** |
+| `DONAT_AUTH_SESSION_DURATION` | `24h` default; `60s`..`30d` |
+| `DONAT_AUTH_PASSWORD` | `true`/`false`; password login. Default: on when no SSO provider is configured, off otherwise |
+| `DONAT_AUTH_PASSWORD_MIN_LENGTH` | default 8 |
+| `DONAT_AUTH_SIGNUP_ROLE` | set → `/auth/signup` is open and new accounts get this role |
+| `DONAT_AUTH_ALLOWED_EMAIL_DOMAINS` | comma list; applies to SSO and to signup |
+| `DONAT_SSO_DEFAULT_ROLE` | role for an SSO user nothing else names a role for |
+| `DONAT_SSO_ROLE_MAPPINGS` | JSON `{group_claim, default_role?, roles:{role:[groups]}}` |
+| `DONAT_SSO_REQUIRED_GROUP` | only members of this group (read from `group_claim`) may sign in |
+| `DONAT_SSO_GENERIC_*` | `CLIENT_ID`, `CLIENT_SECRET`, `AUTHORIZATION_ENDPOINT`, `TOKEN_ENDPOINT`, `USERINFO_ENDPOINT`, `SCOPE`, `INCLUDE_CLIENT_ID`, `DISPLAY_NAME` (button label), `USER_{ID,EMAIL,DISPLAY_NAME,FIRST_NAME,LAST_NAME,ROLE}_ATTRIBUTE` |
+| `DONAT_SSO_GOOGLE_*` | `CLIENT_ID`, `CLIENT_SECRET` (+ endpoint overrides for a stand) |
+| `DONAT_SSO_MICROSOFT_*` | `CLIENT_ID`, `CLIENT_SECRET`, `TENANT` (+ endpoint overrides) |
+
+Several providers may be configured at once; the login page shows a button for
+each.
+
+## HTTP surface
+
+| Route | |
+|---|---|
+| `GET /auth/providers` | `{password, signup, sso:[{id,name}]}` — what a login page offers |
+| `POST /auth/login` | `{email, password}` → 204 + session cookie; 401 otherwise; 429 when throttled |
+| `POST /auth/signup` | `{email, password, name?}` → 204 + cookie; 404 when signup is off |
+| `GET /auth/invitation/{id}` | `{email}` for an open invitation; 404 otherwise |
+| `POST /auth/invitation/{id}` | `{password, name?}` → sets the password, accepts, signs in |
+| `POST /auth/password` | `{current_password, new_password}` for the signed-in user; ends other sessions |
+| `GET /auth/session` | who this request is (unchanged shape: `authenticated`, `role`, `roles`, `tenant`) + `user` for an engine session |
+| `GET|POST /auth/logout` | clears the cookie |
+| `GET /sso/login?provider=&redirect=` | starts a run (state + PKCE, always) |
+| `GET /sso/callback` | provider → user row → session |
+
+JSON POST routes require `Content-Type: application/json`.
+
+## Data
+
+`donat.auth_user`: `user_id` pk, `sso_user_id` unique, `user_email`,
+`user_alias`, `user_role`, `tenant_id`, `password_hash`, `email_verified`
+(false for a self-registered row: never linked to an SSO identity by email),
+`blocked`, `sessions_valid_after`, `metadata`, timestamps. A refused single
+sign-on sends the browser to the panel's `/login?error=<code>`.
+
+`donat.auth_invitation`: `id` uuid pk, `user_id` fk, `expires_at`,
+`accepted_at`, `created_at`.
+
+Neither has a management API. A deployment tracks them and grants a role
+permissions, or uses the deploy-time CLI:
+
+- `donat auth user --email … --role … [--user-id …] [--tenant …]` → creates or finds the row (idempotent)
+- `donat auth invite --email … --role … [--user-id …] [--tenant …]` → the same, plus a one-time invitation link
+- `donat auth set-password --email …` (password on stdin)
+
+## Sessions
+
+Claims: `iss` (public URL), `sub` (user_id), `iat`, `exp`, `email`, and under
+`https://donat.io/jwt/claims`: allowed roles `[role]`, default role, user id,
+and the tenancy variable when the row has a tenant.
+
+Every request carrying an engine session is checked against the row (cached a
+few seconds): the row exists, is not blocked, still holds the role (and
+tenant) the session names, and `iat >= sessions_valid_after`. Otherwise the
+token is refused like any invalid token.
+
+## Passwords
+
+PBKDF2-HMAC-SHA256 via `ring`, 600 000 iterations, 16-byte salt, stored as
+`pbkdf2-sha256$<iterations>$<salt b64>$<hash b64>`. Failed logins are
+throttled per address and per peer in memory (10 in 15 minutes).
+
+## Slices
+
+1. [x] Generic OIDC SSO → user row → session (`sso_login` conformance).
+2. [x] `auth` module: configuration, several providers, sessions verified by
+   issuer with a liveness check, tenant on the row.
+3. [x] Password login, signup, invitations, change password, throttle, CLI
+   (`auth_login` conformance).
+4. [x] Google and Microsoft providers; roles from the access token; required
+   group.
+5. [x] Removed `oidc.rs` login, `idp_proxy`, `idp_admin`; `DONAT_OIDC*` refused
+   at boot by name.
+6. [ ] Panel: login, signup, invitation, account, people screens; provider
+   screens removed.
+7. [x] Compose files, petshop example, skills, ADRs, CLAUDE.md.
+8. [ ] Full verification + one independent review of the whole range.
+
+## Not in this work
+
+- OAuth discovery for MCP clients (`401` + `WWW-Authenticate` +
+  `/.well-known/oauth-protected-resource` on `/mcp`, dynamic client
+  registration). An MCP client presents a session as a bearer today.
+- A second factor, passkeys, email verification, password recovery by email.
+- Several roles per person.
+- Signing-key rotation without signing everybody out.

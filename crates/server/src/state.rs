@@ -391,10 +391,10 @@ pub struct AppState {
     /// DONAT_GRAPHQL_UNAUTHORIZED_ROLE: the role a request runs as when
     /// nothing authenticated it — no token, or a hook that refused it.
     pub unauthorized_role: Option<String>,
-    /// DONAT_OIDC: the provider `/auth/login` sends a browser to. Absent means
-    /// those routes are not mounted at all — a deployment whose clients bring
-    /// their own tokens needs no login route here.
-    pub oidc: Option<crate::oidc::OidcConfig>,
+    /// DONAT_AUTH_*: the engine's own login. Absent means its routes are not
+    /// mounted and the engine issues no session — a deployment whose clients
+    /// bring their own tokens needs neither.
+    pub auth: Option<crate::auth::Auth>,
     /// --stringify-numeric-types
     pub stringify_numerics: bool,
     /// DONAT_GRAPHQL_INFER_FUNCTION_PERMISSIONS (default true).
@@ -2067,7 +2067,7 @@ mod snapshot_tests {
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: "sqlite::memory:".to_string(),
             unauthorized_role: None,
-            oidc: None,
+            auth: None,
             stringify_numerics: false,
             infer_function_permissions: true,
             jwt: None,

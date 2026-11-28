@@ -8,6 +8,14 @@ features:
 
 # A role is established by a verified token or a hook, and by nothing else
 
+> **Amended 2026-11-28** by
+> [[decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]].
+> The rule in the title is unchanged. What this decision says about the
+> engine serving a login as a relying party (`DONAT_OIDC`, `/auth/login`,
+> `/auth/callback`, `session_token`, `client_auth`) describes a mechanism that
+> was removed: the engine now signs people in itself and issues its own
+> session, which is still a verified token.
+
 ## Context
 
 Until now the engine accepted a role three ways: from a verified JWT, from an

@@ -5,21 +5,22 @@ import { generateRouteDescriptors, useApp, type RouteDescriptor } from '@refines
 import { Providers } from './components/providers';
 import AppShell from './layout/app-shell';
 import { AccountScreen } from './pages/account';
-import IdpAuthorizePage from './pages/idp-authorize';
-import IdpResetPage from './pages/idp-reset';
+import InvitationPage from './pages/invitation';
 import LoginPage from './pages/login';
+import SignupPage from './pages/signup';
 import { ResourceCreateBody } from './pages/resources/create';
 import { ResourceEditBody } from './pages/resources/edit';
 import { ResourceListBody } from './pages/resources/list';
 import { ResourceShowBody } from './pages/resources/show';
 
 /**
- * Routing. There is one hand-written route — the login page — and everything
- * else is generated from the resource registry: `generateRouteDescriptors`
- * yields a `list` / `show` / `edit` / `create` descriptor per registered
- * resource, and `pages/resources/` supplies the four connected bodies. Adding
- * a resource to `refinest-app.ts` adds its routes and its sidebar entry; there
- * is nothing to register here.
+ * Routing. The hand-written routes are the ones about a session — signing in,
+ * registering, accepting an invitation, and the signed-in person's own
+ * account — and everything else is generated from the resource registry:
+ * `generateRouteDescriptors` yields a `list` / `show` / `edit` / `create`
+ * descriptor per registered resource, and `pages/resources/` supplies the four
+ * connected bodies. Adding a resource to `refinest-app.ts` adds its routes and
+ * its sidebar entry; there is nothing to register here.
  */
 
 // `Extract<RouteDescriptor, { action: 'list' | 'edit' }>` would resolve to
@@ -69,26 +70,12 @@ export function AppRoutes(): ReactElement {
     <Routes>
       <Route path="/login" element={<LoginPage />} />
       {/*
-        Where the engine's authorization redirect lands when a deployment
-        points `DONAT_OIDC.authorization_endpoint` here. Outside the guarded
-        shell, like `/login`: nobody is signed in yet.
+        Outside the guarded shell, like `/login`: nobody is signed in yet on
+        either. The invitation's address is the one the engine prints and a
+        deployment sends, `<origin>/invitation/<id>`.
       */}
-      <Route path="/idp/authorize" element={<IdpAuthorizePage />} />
-      {/*
-        The account, replacing the provider's own page. Outside the guarded
-        shell on purpose: the provider sends people here mid-login — when an
-        application wants a second factor, or the account has to be updated
-        before it may sign in — and at that moment there is a provider session
-        but no engine one. The screen needs only the first, and answers "that
-        session is no longer signed in" when there is not even that.
-      */}
-      <Route path="/account" element={<AccountScreen />} />
-      {/*
-        Where the reset link in an email lands, once the engine has turned that
-        link into this route. Outside the shell for the plainest of reasons:
-        somebody who needs this cannot sign in.
-      */}
-      <Route path="/idp/reset/:userId/:resetId" element={<IdpResetPage />} />
+      <Route path="/signup" element={<SignupPage />} />
+      <Route path="/invitation/:id" element={<InvitationPage />} />
       <Route element={<AdminFrame />}>
         <Route
           index
@@ -100,6 +87,9 @@ export function AppRoutes(): ReactElement {
             )
           }
         />
+        {/* Inside the shell: it is about a session, and the shell is what
+            establishes that there is one. */}
+        <Route path="/account" element={<AccountScreen />} />
         {resourceRoutes.map((descriptor) => (
           <Route
             key={`${descriptor.resource}:${descriptor.action}`}

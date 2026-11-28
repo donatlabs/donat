@@ -36,7 +36,7 @@ pub use commands::{
 pub use introspection::execute_introspection;
 pub use multi_source::{
     CompiledMultiSourceSchema, MultiSourcePlan, MultiSourcePlanner, QueryResponseSlot,
-    SourceQueryPlan, execute_multi_source_introspection,
+    SourceQueryPlan, execute_multi_source_introspection, metadata_roles,
 };
 pub use naming::{CrudRoots, crud_roots, table_base_name};
 pub use plan::{Plan, PlanError, Planner, Session};

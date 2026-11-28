@@ -13,17 +13,15 @@
 //! about *power*, and none is granted here; that rule stands and is restated in
 //! the amendment to that decision. The second, that this binary should not be
 //! in the business of serving static assets, is what changed: the engine
-//! already serves `/auth/login`, `/auth/callback` and the provider proxy, and
-//! since the reset link it redirects a browser to a panel path. It already
-//! assumes a panel at a known address. Serving it is a smaller assumption than
-//! pointing at it.
+//! serves the login (`/auth/*`, `/sso/*`), and that login sends a browser to
+//! panel paths — `/login` when a sign-in is refused, `/invitation/<id>` from an
+//! invitation link. It already assumes a panel at a known address. Serving it
+//! is a smaller assumption than pointing at it.
 //!
-//! What it buys is the one thing the login work depends on: **one origin**. The
-//! provider's session cookie is `__Host-`-prefixed and it compares `Origin`
-//! against its own public URL, so the panel, the proxy and the engine have to
-//! look like one address to a browser. Today that is a reverse proxy's job and
-//! a deployment's `DONAT_UPSTREAM` to get right. Served from here, there is
-//! nothing to get right.
+//! What it buys is **one origin**. The session cookie only comes back to the
+//! origin that set it, and the engine delegates CORS to whatever fronts it.
+//! Served from here, the panel and the engine are one address to a browser by
+//! construction, with nothing for a reverse proxy to get right.
 //!
 //! Unset `DONAT_UI_DIR` and none of this is mounted, which is the default.
 
@@ -64,6 +62,7 @@ const ENGINE_ROOTS: &[&str] = &[
     "/api",
     "/mcp",
     "/auth",
+    "/sso",
     "/healthz",
     "/readyz",
 ];
@@ -164,7 +163,9 @@ mod tests {
             "/api/rest/anything",
             "/mcp",
             "/auth/login",
-            "/auth/v1/oidc/authorize",
+            "/auth/session",
+            "/sso/login",
+            "/sso/callback",
             "/healthz",
             "/readyz",
         ] {
@@ -173,16 +174,17 @@ mod tests {
     }
 
     /// And the panel's are the panel's, including the ones it reaches by a
-    /// whole page load: an emailed reset link and the account screen the login
-    /// hands over to are both navigations, not route changes.
+    /// whole page load: the login page a refused sign-in lands on and the page
+    /// an invitation link opens are both navigations, not route changes.
     #[test]
     fn the_panels_own_paths_reach_the_panel() {
         for path in [
             "/",
             "/index.html",
             "/assets/index-abc123.js",
-            "/idp/authorize",
-            "/idp/reset/u-1/link-1",
+            "/login",
+            "/signup",
+            "/invitation/0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11",
             "/account",
             "/clients",
             "/users/42",

@@ -22,6 +22,7 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value as Json, json};
 
 mod action_webhook;
+pub mod browser;
 pub mod cron_webhook;
 pub mod idp_stub;
 pub mod object_store;
@@ -3522,6 +3523,7 @@ mod tests {
             "actions",
             "agg_relay_introspection",
             "auth_env",
+            "auth_login",
             "commands",
             "connectors",
             "cron_triggers",
@@ -3537,7 +3539,6 @@ mod tests {
             "jwt_claims_map",
             "mcp_tools",
             "migrate",
-            "oidc_login",
             "petshop_yaml",
             "pethub",
             "process_activity",
@@ -3548,6 +3549,7 @@ mod tests {
             "roles_inheritance",
             "rules",
             "security",
+            "sso_login",
             "subscriptions",
             "tenancy",
         ];

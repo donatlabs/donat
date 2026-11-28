@@ -13,21 +13,25 @@ export default defineConfig({
     // hook call"). Forcing one resolution is React's own monorepo advice.
     dedupe: ['react', 'react-dom'],
   },
-  // `npm run dev` in front of a running stack. The container build proxies the
-  // same three prefixes in nginx (nginx.conf.template) — the panel, the engine
-  // and the identity provider have to share one origin, or neither the
-  // engine's session cookie nor the provider's comes back.
+  // `npm run dev` in front of a running engine. The panel and the engine have
+  // to share one origin: the session cookie the engine sets when somebody
+  // signs in is only ever sent back to the origin that set it.
   //
-  //   DONAT_UPSTREAM=http://localhost:8090 npm run dev
+  //   DONAT_UPSTREAM=http://localhost:8080 npm run dev
   //
-  // `/auth/v1` needs no entry of its own: the engine serves the provider's
-  // login API there itself (DONAT_OIDC.login_api).
+  // Three prefixes are the engine's and go to it: `/v1` (GraphQL, and its
+  // subscriptions over a WebSocket), `/auth` (the login's JSON routes and
+  // `/auth/session`) and `/sso` (where single sign-on starts and where the
+  // provider sends the browser back). Everything else is the panel's own
+  // route — `/login`, `/signup`, `/invitation/<id>` included. The container
+  // build proxies the same three in nginx (nginx.conf.template).
   server: {
     port: 5174,
     proxy: {
       ...(process.env.DONAT_UPSTREAM
         ? {
             '/auth': { target: process.env.DONAT_UPSTREAM, changeOrigin: false },
+            '/sso': { target: process.env.DONAT_UPSTREAM, changeOrigin: false },
             '/v1': { target: process.env.DONAT_UPSTREAM, changeOrigin: false, ws: true },
           }
         : {}),

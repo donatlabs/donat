@@ -1,0 +1,60 @@
+# The people table is the whole of user management here, so what it refuses
+# matters as much as what it grants: nobody but the operator sees it, and even
+# the operator never sees — or writes — a password hash.
+tests:
+  - name: the operator lists people, and blocks one
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role, password_hash)
+          VALUES ('user-ada', 'ada@example.test', 'operator', 'a-hash-nobody-may-read')
+      - as: { role: operator, user: user-operator }
+      - graphql: '{ donat_auth_user { user_id user_email user_role blocked } }'
+        expect:
+          data:
+            donat_auth_user:
+              - { user_id: user-ada, user_email: ada@example.test, user_role: operator, blocked: false }
+      - graphql: 'mutation { update_donat_auth_user_by_pk(pk_columns: {user_id: "user-ada"}, _set: {blocked: true}) { blocked } }'
+        expect:
+          data: { update_donat_auth_user_by_pk: { blocked: true } }
+
+  - name: a password hash is not a field, even for the operator
+    steps:
+      - as: { role: operator, user: user-operator }
+      - graphql: '{ donat_auth_user { password_hash } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_user.selectionSet.password_hash
+                code: validation-failed
+              message: "field 'password_hash' not found in type: 'donat_auth_user'"
+
+  - name: the operator cannot write somebody's password or provider identity
+    steps:
+      - as: { role: operator, user: user-operator }
+      - graphql: 'mutation { insert_donat_auth_user_one(object: {user_email: "eve@example.test", password_hash: "chosen"}) { user_id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.insert_donat_auth_user_one
+                code: validation-failed
+              message: "field 'password_hash' not found in type: 'donat_auth_user_insert_input'"
+      - graphql: 'mutation { insert_donat_auth_user_one(object: {user_email: "eve@example.test", sso_user_id: "somebody-elses"}) { user_id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.insert_donat_auth_user_one
+                code: validation-failed
+              message: "field 'sso_user_id' not found in type: 'donat_auth_user_insert_input'"
+      - sql: SELECT count(*)::int AS people FROM donat.auth_user
+        expect: [{ people: 0 }]
+
+  - name: nobody else sees the people at all
+    steps:
+      - as: { role: visitor, user: user-visitor }
+      - graphql: '{ donat_auth_user { user_email } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_user
+                code: validation-failed
+              message: "field 'donat_auth_user' not found in type: 'query_root'"

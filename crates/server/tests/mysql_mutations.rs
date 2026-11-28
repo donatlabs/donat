@@ -133,7 +133,7 @@ fn app_state(db_url: &str) -> Arc<AppState> {
         connectors: Arc::new(donat_server::connectors::ConnectorRegistry::empty()),
         default_url: "postgres://unused".to_string(),
         unauthorized_role: None,
-        oidc: None,
+        auth: None,
         stringify_numerics: false,
         infer_function_permissions: true,
         jwt: None,

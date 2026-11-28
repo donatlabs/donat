@@ -1,0 +1,67 @@
+# The people this deployment lets in.
+#
+# The engine keeps them in `donat.auth_user` and has no API for managing them:
+# they are a table, and who may read or change it is the permission below. That
+# is the whole of user management here — the panel's People screen is this
+# table under this role, and any other client holding `operator` can do exactly
+# what the panel can.
+#
+# `operator` is this deployment's own name for whoever runs it. It is not a
+# built-in role and it bypasses nothing: it is declared by these permissions,
+# and it sees these tables because they say so.
+table:
+  name: auth_user
+  schema: donat
+select_permissions:
+  - role: operator
+    permission:
+      # Everything worth a column — and never `password_hash`. A hash is not a
+      # password, but it is what an offline guess is checked against, and no
+      # screen has a use for it.
+      columns:
+        - user_id
+        - user_email
+        - email_verified
+        - user_alias
+        - user_role
+        - tenant_id
+        - blocked
+        - created_at
+        - updated_at
+      filter: {}
+insert_permissions:
+  - role: operator
+    permission:
+      # Creating a row is the first half of inviting somebody; the second is a
+      # row in `auth_invitation`, whose id is the link they choose a password
+      # at. `user_id` is left to its default unless an application's own tables
+      # already key on one.
+      #
+      # Not insertable: `password_hash` (a person chooses their own, at the
+      # link), `sso_user_id` (set by the first single sign-on that resolves to
+      # the row) and `email_verified` (true by default — an operator vouching
+      # for an address is what an invitation is).
+      columns:
+        - user_id
+        - user_email
+        - user_alias
+        - user_role
+        - tenant_id
+      check: {}
+update_permissions:
+  - role: operator
+    permission:
+      # A name, a role, a tenant, and whether they may sign in at all. Changing
+      # a role or blocking somebody ends the sessions they hold: a session is
+      # checked against its row on every request.
+      columns:
+        - user_alias
+        - user_role
+        - tenant_id
+        - blocked
+      filter: {}
+      check: {}
+delete_permissions:
+  - role: operator
+    permission:
+      filter: {}

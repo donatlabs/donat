@@ -4784,7 +4784,7 @@ mod tests {
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: url,
             unauthorized_role: None,
-            oidc: None,
+            auth: None,
             stringify_numerics: false,
             infer_function_permissions: true,
             jwt: None,

@@ -1,14 +1,16 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { expect, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, type Browser, type Page } from '@playwright/test';
 
 /**
  * The two things every end-to-end test needs: a way in, and a way to arrange
  * the world before it looks at one.
  *
- * Setup goes through the panel's **own** GraphQL rather than round the back to
- * the identity provider directly. It is slower and it is the point: a fixture
- * that reaches past the thing under test can leave it broken and still pass.
+ * Setup goes through the panel's **own** GraphQL, as the signed-in operator,
+ * rather than round the back to the database. It is slower and it is the
+ * point: the people a deployment lets in are rows of a tracked table under an
+ * ordinary permission, so a fixture that can only be made by reaching past
+ * that permission would be describing a deployment nobody can run.
  */
 
 /**
@@ -39,52 +41,54 @@ export const OPERATOR = {
   password: operatorPassword(),
 };
 
-/** The role the panel acts as, which is also the role a fixture must grant. */
-export const OPERATOR_ROLE = process.env.PANEL_ROLE ?? 'rauthy_admin';
+/**
+ * The role the operator holds, which is also the role a fixture needs to be
+ * let into the panel: the deployment grants it the two people tables.
+ */
+export const OPERATOR_ROLE = process.env.PANEL_ROLE ?? 'operator';
+
+/** A password no fixture shares with the operator, and long enough for any policy here. */
+export const SCRATCH_PASSWORD = 'e2e-fixture-passphrase-2026';
 
 /**
- * Sign in through the real screen.
+ * Sign in through the real screen: the panel's own form, posting to the
+ * engine's `/auth/login`, which answers with the session cookie.
  *
- * Two steps, because that is what the provider asks for: an email, then — once
- * it has answered that it wants one — a password. The wait before the password
- * field is the proof of work being solved in a worker, and, after this suite's
- * own wrong-password cases, the delay the provider imposes on an address that
- * has been failing. Waiting it out is the point: a login that got faster after
- * repeated failures would be the bug.
+ * The wait at the end is for the page the form loads afterwards, not for the
+ * request: a sign-in that answered 200 and left the browser on the form would
+ * be the bug.
  */
 export async function signIn(
   page: Page,
   email = OPERATOR.email,
   password = OPERATOR.password,
 ): Promise<void> {
-  await page.goto('/auth/login');
-  await page.getByTestId('idp-email').fill(email);
-  await page.getByTestId('idp-submit').click();
-
-  await expect(page.getByTestId('idp-password')).toBeVisible({ timeout: 90_000 });
-  await page.getByTestId('idp-password').fill(password);
-  await page.getByTestId('idp-submit').click();
-
-  await page.waitForURL((url) => !String(url).includes('/idp/authorize'), { timeout: 90_000 });
+  await page.goto('/login');
+  await page.getByTestId('login-email').fill(email);
+  await page.getByTestId('login-password').fill(password);
+  await page.getByTestId('login-submit').click();
+  await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 30_000 });
 }
 
-/** One GraphQL document, as the signed-in operator. */
+/** One GraphQL document, as whoever this page is signed in as. */
 export async function gql<T = unknown>(
   page: Page,
   query: string,
   variables: Record<string, unknown> = {},
 ): Promise<T> {
   const answer = await page.evaluate(
-    async ([document, args, role]) => {
+    async ([document, args]) => {
+      // No role header: a session the engine issued carries exactly one role,
+      // and the engine acts as it.
       const response = await fetch('/v1/graphql', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'content-type': 'application/json', 'X-Donat-Role': role as string },
+        headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ query: document, variables: args }),
       });
       return response.json();
     },
-    [query, variables, OPERATOR_ROLE] as const,
+    [query, variables] as const,
   );
   const body = answer as { data?: T; errors?: Array<{ message: string }> };
   if (body.errors?.length) {
@@ -99,63 +103,104 @@ export function scratchEmail(what: string): string {
 }
 
 /**
- * Create an account and hand back its id, along with the way to remove it.
+ * Make a person and hand back their id, along with the way to remove them.
  *
- * `roles` is deliberately explicit: a test about somebody who may use the
- * panel and a test about somebody who may not differ by exactly this.
+ * `role` is deliberately explicit, and may be left out: a test about somebody
+ * who may use the panel and a test about somebody nobody gave a role yet
+ * differ by exactly this.
  */
-export async function createAccount(
+export async function createPerson(
   page: Page,
-  options: { email: string; givenName?: string; roles: string[] },
+  options: { email: string; role?: string; name?: string },
 ): Promise<{ id: string; remove: () => Promise<void> }> {
-  const created = await gql<{ item: { id: string } }>(
+  const created = await gql<{ item: { user_id: string } }>(
     page,
-    `mutation ($input: IdpUserCreateInput!) {
-       item: idp_user_create(input: $input) { id email }
+    `mutation ($object: donat_auth_user_insert_input!) {
+       item: insert_donat_auth_user_one(object: $object) { user_id }
      }`,
     {
-      input: {
-        email: options.email,
-        given_name: options.givenName ?? 'E2E',
-        family_name: 'Fixture',
-        roles: options.roles,
+      object: {
+        user_email: options.email,
+        ...(options.name ? { user_alias: options.name } : {}),
+        ...(options.role ? { user_role: options.role } : {}),
       },
     },
   );
-  const id = created.item.id;
+  const id = created.item.user_id;
   return {
     id,
+    // Their invitations go with them: the table cascades.
     remove: async () => {
-      await gql(page, `mutation ($id: ID!) { idp_user_delete(id: $id) }`, { id });
+      await gql(
+        page,
+        `mutation ($id: String!) { delete_donat_auth_user_by_pk(user_id: $id) { user_id } }`,
+        { id },
+      );
     },
   };
 }
 
-/** Give an account a password, which is the only way a fixture can sign in as it. */
-export async function setPassword(
-  page: Page,
-  account: { id: string; email: string; roles: string[] },
-  password: string,
-): Promise<void> {
+/** Remove whoever holds an address, if anybody does. For cleaning up after a form. */
+export async function removePersonByEmail(page: Page, email: string): Promise<void> {
   await gql(
     page,
-    `mutation ($id: ID!, $input: IdpUserInput!) {
-       item: idp_user_update(id: $id, input: $input) { id }
+    `mutation ($email: String!) {
+       delete_donat_auth_user(where: { user_email: { _eq: $email } }) { affected_rows }
      }`,
-    {
-      id: account.id,
-      input: {
-        email: account.email,
-        given_name: 'E2E',
-        family_name: 'Fixture',
-        roles: account.roles,
-        enabled: true,
-        email_verified: true,
-        password,
-      },
-    },
+    { email },
   );
 }
 
-/** Unused here, but the shape a request-context fixture would take. */
-export type Api = APIRequestContext;
+/**
+ * Invite a person: the second half of letting somebody in. The id that comes
+ * back is the secret half of the link they are sent.
+ */
+export async function invite(page: Page, userId: string): Promise<{ id: string; path: string }> {
+  const created = await gql<{ item: { id: string } }>(
+    page,
+    `mutation ($object: donat_auth_invitation_insert_input!) {
+       item: insert_donat_auth_invitation_one(object: $object) { id }
+     }`,
+    { object: { user_id: userId } },
+  );
+  return { id: created.item.id, path: `/invitation/${created.item.id}` };
+}
+
+/** Follow an invitation link and choose a password, as the person it was sent to. */
+export async function acceptInvitation(
+  page: Page,
+  path: string,
+  password = SCRATCH_PASSWORD,
+): Promise<void> {
+  await page.goto(path);
+  await expect(page.getByTestId('invitation-email')).toBeVisible({ timeout: 30_000 });
+  await page.getByTestId('invitation-password').fill(password);
+  await page.getByTestId('invitation-submit').click();
+}
+
+/**
+ * Somebody who can sign in: made, invited, and through the link — in a browser
+ * of their own, which is handed back still signed in as them.
+ */
+export async function personWhoCanSignIn(
+  operator: Page,
+  browser: Browser,
+  what: string,
+): Promise<{ email: string; id: string; theirs: Page; remove: () => Promise<void> }> {
+  const email = scratchEmail(what);
+  const person = await createPerson(operator, { email, role: OPERATOR_ROLE });
+  const invitation = await invite(operator, person.id);
+  const context = await browser.newContext();
+  const theirs = await context.newPage();
+  await acceptInvitation(theirs, invitation.path);
+  await theirs.waitForURL((url) => !url.pathname.startsWith('/invitation'), { timeout: 30_000 });
+  return {
+    email,
+    id: person.id,
+    theirs,
+    remove: async () => {
+      await context.close();
+      await person.remove();
+    },
+  };
+}

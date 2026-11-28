@@ -88,7 +88,7 @@ fn state() -> SharedState {
         connectors,
         default_url: "postgres://unused".to_owned(),
         unauthorized_role: None,
-        oidc: None,
+        auth: None,
         stringify_numerics: false,
         infer_function_permissions: true,
         jwt: None,

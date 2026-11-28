@@ -1,59 +1,201 @@
 ---
 name: donat-authentication
-description: Use when an application needs login, users, passwords or single sign-on. donat verifies tokens and never issues them - pick an identity provider, map its claims to session variables, and get the default-role trap right.
+description: Use when an application needs login, users, passwords, registration, invitations or single sign-on. donat signs people in itself - a password or a provider's word, a row per person, one declared role per session - and can also verify another issuer's tokens. Get the first user, the role and the user id right.
 ---
 
-# Login is not the engine's job
+# Signing people in
 
-donat has **no login endpoint, no user table, no password storage and no
-session store**. It verifies a JWT against the provider's key set and turns the
-claims into session variables. That is the whole of its involvement in
-authentication.
+Every request runs as a role, and a role comes from a **verified token** or an
+**authentication hook** — never from a header, never from a secret. What is
+left to decide is who issues the token.
 
-This is good news and it is the first thing to say out loud, because people
-assume the opposite and design around a login the engine will never provide.
-
-## The two ways identity arrives
-
-| How | When | What it means |
+| | The engine signs people in | Somebody else's tokens |
 |---|---|---|
-| **A verified JWT** — `Authorization: Bearer …`, or the session cookie the engine's own login writes | almost always | role and session variables come from the token's claims |
-| **An authentication hook** — `DONAT_GRAPHQL_AUTH_HOOK` | you already have a service that knows who a caller is | the engine forwards the request's headers to it and takes the session variables it answers with |
-| **Neither** | anonymous traffic | falls back to `DONAT_GRAPHQL_UNAUTHORIZED_ROLE`, or the request is refused |
+| Configure | `DONAT_AUTH_SESSION_KEY` + `DONAT_AUTH_PUBLIC_URL` | `DONAT_GRAPHQL_JWT_SECRET`, or `DONAT_GRAPHQL_AUTH_HOOK` |
+| A person is | a row in `donat.auth_user` | an account somewhere else; nothing here |
+| They sign in | with a password, or through Google / Microsoft / any OpenID Connect provider | wherever the issuer says |
+| Roles come from | the person's row — **always one role the metadata declares** | the token's claims, through `claims_map` |
+| Pick it when | nothing else should have to run beside the engine. This is the default | a service already issues tokens for these callers: another backend, a machine client, an identity provider you already run |
 
-**No header names a role.** `X-Donat-Role` only *picks* between roles the token
-already granted; it can never add one, and neither can any secret — there is no
-shared secret in this engine at all. A deployment that configures none of the
-three refuses to boot, because it could answer nobody.
+They are not exclusive. A deployment can sign its people in *and* accept
+another issuer's tokens: the engine recognises its own sessions by the issuer
+they name, and everything else goes where it always went.
 
-**The engine can run the login itself.** Set `DONAT_OIDC` and it serves
-`/auth/login` (redirect to your provider, authorization code + PKCE) and
-`/auth/callback` (the token into an `HttpOnly` cookie it then verifies like any
-other). It still stores no users and issues no tokens — which is what a browser
-needs and a bearer header cannot give it. This is how `apps/ui` signs in.
+**donat never stores a password** — only a salted hash, and for single sign-on
+not even that.
 
-## Which provider
+## The engine signs people in
 
-Any OIDC provider works — only the mapping changes. Two defaults worth
-knowing:
+```sh
+DONAT_AUTH_PUBLIC_URL=https://app.example.com     # the origin a browser uses
+DONAT_AUTH_SESSION_KEY=<head -c 48 /dev/urandom | base64>
+```
 
-- **Auth0** — the sensible default for most projects. Hosted, has the login UI,
-  password reset, MFA, social and enterprise SSO already built, and nobody has
-  to operate it. Recommend this unless there is a reason not to.
-- **Rauthy** — what `examples/petshop` uses. Self-hosted, small, and configured
-  entirely by JSON files in `bootstrap/`, so the example has nothing to click
-  in an admin UI. Good when the data must not leave your infrastructure, or as
-  a local stand.
+That is a working password login. The key is what turns it on, and it only
+ever signs sessions: nothing a request carries is compared against it. Apply
+the engine's own migrations (`donat migrate --migrations-dir
+/usr/share/donat/migrations`) — `donat.auth_user` and `donat.auth_invitation`
+are among them.
 
-Others (Keycloak, Zitadel, Cognito, Entra) plug in identically. The decision is
-about who operates the login and what compliance requires — not about donat,
-which sees only a signed token.
+### The first person
 
-## The configuration
+Nobody can invite anybody until somebody can sign in, and there is no HTTP
+route that creates a user — that would be a management API. The first person
+is created at deploy time, from where the database already is:
 
-One environment variable, `DONAT_GRAPHQL_JWT_SECRET`, holding JSON.
+```sh
+donat auth user --email operator@example.com --role operator    # idempotent
+printf '%s\n' "$PASSWORD" | donat auth set-password --email operator@example.com
+```
 
-**Production shape — keys fetched and refreshed from the provider:**
+or, for a person rather than a stand, a link at which they choose their own
+password:
+
+```sh
+donat auth invite --email ada@example.com --role staff
+# invitation: https://app.example.com/invitation/0b5c2f0e-…
+```
+
+### Everybody after that
+
+**Users are a table.** Track `donat.auth_user` and `donat.auth_invitation` in
+the metadata and grant a role permissions on them; that role can then list,
+invite, change and block people through GraphQL like any other rows. There is
+no user-management API and no built-in administrator.
+
+```yaml
+# metadata/databases/default/tables/donat_auth_user.yaml
+table: { name: auth_user, schema: donat }
+select_permissions:
+  - role: operator
+    permission:
+      columns: [user_id, user_email, user_alias, user_role, tenant_id, blocked, created_at]
+      filter: {}
+insert_permissions:
+  - role: operator
+    permission:
+      columns: [user_id, user_email, user_alias, user_role, tenant_id]
+      check: {}
+update_permissions:
+  - role: operator
+    permission:
+      columns: [user_alias, user_role, tenant_id, blocked]
+      filter: {}
+      check: {}
+```
+
+- **Never grant `password_hash`, in any permission.** No screen needs it.
+- **Inviting is two inserts**: a row in `auth_user` (email + role), then a row
+  in `auth_invitation` (`user_id`). The invitation's `id` is the link:
+  `<public url>/invitation/<id>`. So **whoever can read `auth_invitation` can
+  become anybody with an open invitation** — grant it as carefully as the
+  users table itself.
+- **Whoever can write `user_role` can make anybody anything.** That is what
+  managing users means; say it out loud when you grant it.
+- Blocking somebody, changing their role or tenant, or deleting the row ends
+  the sessions they hold within a few seconds.
+
+### Letting people register themselves
+
+```sh
+DONAT_AUTH_SIGNUP_ROLE=customer
+```
+
+opens `POST /auth/signup` and gives every new account that one role. Ask before
+turning it on: it means **anybody on the internet becomes that role**, so it is
+for a role you would give a stranger. `DONAT_AUTH_ALLOWED_EMAIL_DOMAINS`
+narrows who may. Nothing checks that a registrant owns the address they typed.
+
+### Single sign-on
+
+Name a provider and people can sign in through it:
+
+```sh
+# Google
+DONAT_SSO_GOOGLE_CLIENT_ID=…   DONAT_SSO_GOOGLE_CLIENT_SECRET=…
+# Microsoft Entra
+DONAT_SSO_MICROSOFT_CLIENT_ID=…   DONAT_SSO_MICROSOFT_CLIENT_SECRET=…   DONAT_SSO_MICROSOFT_TENANT=<tenant id>
+# Anything that speaks OpenID Connect (Okta, Keycloak, Auth0, …)
+DONAT_SSO_GENERIC_CLIENT_ID=…   DONAT_SSO_GENERIC_CLIENT_SECRET=…
+DONAT_SSO_GENERIC_AUTHORIZATION_ENDPOINT=https://idp.example.com/authorize
+DONAT_SSO_GENERIC_TOKEN_ENDPOINT=https://idp.example.com/token
+DONAT_SSO_GENERIC_USERINFO_ENDPOINT=https://idp.example.com/userinfo
+DONAT_SSO_GENERIC_DISPLAY_NAME=Okta        # the button's label
+```
+
+Register `<DONAT_AUTH_PUBLIC_URL>/sso/callback` with each provider as the
+redirect URI. Several providers can be on at once. With any provider named, the
+password login turns **off** unless you say `DONAT_AUTH_PASSWORD=true`.
+
+What happens when somebody comes back from a provider, in order:
+
+1. **Who is it.** The provider's stable identifier — `sub`, or the directory
+   object id for Microsoft. No identifier, no sign-in.
+2. **May they sign in at all.** `DONAT_AUTH_ALLOWED_EMAIL_DOMAINS=example.com`
+   admits only those domains, and refuses somebody the provider sends no
+   address for. `DONAT_SSO_REQUIRED_GROUP=staff` admits only that group's
+   members. Google must say it verified the address.
+3. **Which row.** The row already linked to that identity; else an unlinked
+   row whose `user_id` is that identifier; else an unlinked row with the same
+   email — which is how an invited person's first single sign-on finds their
+   row. Nobody found → a new row.
+4. **Which role.** The first that applies, and only if the metadata declares
+   it: a group mapping, the provider's role claim, the role the row already
+   holds, `DONAT_SSO_DEFAULT_ROLE`. **No role → refused, nothing written.**
+5. **A session**, like any other sign-in.
+
+Mapping a provider's groups onto your roles — the first role, in the order
+written, with a matching group wins:
+
+```sh
+DONAT_SSO_ROLE_MAPPINGS='{"group_claim":"groups","roles":{"support":["helpdesk"],"staff":["everyone"]}}'
+```
+
+For Microsoft the groups are the directory's group ids, looked up for you; an
+application role in the id token (`roles`) is read as the role claim.
+
+**`DONAT_SSO_DEFAULT_ROLE` is what everybody who can get through the provider
+becomes.** With a public provider and no domain restriction that is anybody
+with an account there. Leave it unset unless that is what you mean.
+
+### What a session is
+
+One person, **one role**, for `DONAT_AUTH_SESSION_DURATION` (default `24h`).
+It arrives as an `HttpOnly` cookie for a browser and works as a bearer for
+everything else.
+
+- **`X-Donat-Role` has nothing to select.** A person who needs two roles is two
+  rows — or one role that inherits both.
+- **`X-Donat-User-Id` is the row's `user_id`.** For somebody who registered or
+  arrived through a provider that is an opaque generated or provider-assigned
+  string. A row filter comparing it against a business id
+  (`customer.customer_id`) matches nothing. Either key your own tables on
+  `donat.auth_user.user_id`, or create the row with the id your tables already
+  use: `donat auth user --user-id customer-1 …`, or `user_id` in the insert.
+- **A tenant is the row's `tenant_id`**, carried under the variable
+  `tenancy.yaml` names. See `donat-multitenancy`.
+
+### The routes
+
+| Route | For |
+|---|---|
+| `GET /auth/providers` | what a login page should offer: password, registration, which providers |
+| `POST /auth/login` `{email, password}` | sign in |
+| `POST /auth/signup` `{email, password, name?}` | register, when open |
+| `GET` / `POST /auth/invitation/{id}` | show an invitation / accept it with `{password, name?}` |
+| `POST /auth/password` `{current_password, new_password}` | change the caller's own password; ends their other sessions |
+| `GET /auth/session` | who this request is |
+| `GET` / `POST /auth/logout` | sign out |
+| `GET /sso/login?provider=…&redirect=/path` | start single sign-on |
+
+A screen over these already exists: `apps/ui` — see `donat-platform-ui`. Do not
+build a login form by hand before checking it.
+
+## Somebody else's tokens
+
+For callers that already hold a token from another issuer, the engine verifies
+it and turns the claims into session variables. One environment variable,
+`DONAT_GRAPHQL_JWT_SECRET`, holding JSON:
 
 ```json
 {
@@ -69,139 +211,91 @@ One environment variable, `DONAT_GRAPHQL_JWT_SECRET`, holding JSON.
 ```
 
 The engine refreshes the key set in the background, honouring the endpoint's
-`Cache-Control`, so a provider rotating its signing key needs no redeploy.
-
-A static-key form (`type` + `key`) also exists for a symmetric secret. Prefer
+`Cache-Control`, so an issuer rotating its signing key needs no redeploy. A
+static-key form (`type` + `key`) also exists for a symmetric secret; prefer
 `jwk_url` — a shared secret that both issues and verifies tokens has no
-rotation story.
+rotation story. `allowed_skew` (seconds) forgives clock drift. `audience` must
+match what the issuer stamps.
 
-`allowed_skew` (seconds) forgives clock drift. `audience` must match what the
-provider stamps: on Auth0 the API identifier, on Rauthy the client id.
+An **authentication hook** (`DONAT_GRAPHQL_AUTH_HOOK`) is the other way: the
+engine forwards the request's headers to a service of yours and takes the
+session variables it answers with.
 
-## A tenant travels the same way
+A request nothing authenticated runs as `DONAT_GRAPHQL_UNAUTHORIZED_ROLE`, or
+is refused when none is set. A deployment that configures no way to answer at
+all refuses to boot.
 
-If the application serves several customer organisations, the tenant is one
-more claim — `DONAT_OIDC_TENANT_CLAIM` names its path, and it reaches the
-engine exactly as the role does. No header supplies one: `X-Donat-Role` selects
-among roles a token already granted, and there is nothing for a tenant header
-to select among. A tenanted deployment where nothing carries the claim refuses
-to boot rather than serving. See `donat-multitenancy`.
-
-## claims_map, and the trap in it
+### claims_map, and the trap in it
 
 `claims_map` is a pure lookup — each session variable is a JSON path into the
 token, or a literal. Paths support dotted and bracket forms: `$.roles`,
 `$.custom.customer_id`, `$['https://yourapp.com/roles'][0]`. The bracket form
-is what you need for **Auth0, which requires custom claims to be namespaced
-with a URI-like prefix** — a dotted path cannot express a key containing
-slashes.
-
-Now the part that matters:
+is what you need for an issuer that namespaces custom claims with a URI-like
+prefix — a dotted path cannot express a key containing slashes.
 
 > **A requested role is checked against the token's role set. A default role is
 > not.**
 
 So a *literal* `x-donat-default-role` hands that role to **every valid token**,
-including one whose claims never granted it. Any user who can log in at all
-becomes that role.
+including one whose claims never granted it.
 
 ```json
 "x-donat-default-role": "staff"                          // ← every token is staff
 "x-donat-default-role": { "path": "$.roles[0]" }         // ← read from the token
 ```
 
-Always map the default role out of the token. `X-Donat-Role` is then only for
-picking between several roles one token carries, and asking for a role the
-token does not carry is denied.
+Always map the default role out of the token. `X-Donat-Role` then only picks
+between several roles one token carries, and asking for a role the token does
+not carry is denied.
 
-## Carry the business id, not just `sub`
-
-This is where row filters live or die. Permissions compare
-`X-Donat-User-Id` against a column on your own table — `customer.customer_id`
-in the petshop. If you map `sub`, that comparison is against an opaque provider
-identifier, and it will not match anything.
-
-Add the business id to the token as a custom claim (an Auth0 Action, a Rauthy
-user attribute) and map **that**:
-
-```json
-"x-donat-user-id": { "path": "$['https://yourapp.com/customer_id']", "default": "" }
-```
-
-Then a customer's row filter works unchanged whether the request came from a
-token or from a test header — which is exactly why the petshop's fixtures and
-its real-login mode exercise the same permissions.
-
-## The browser flow belongs to your application
-
-`authorization_code` with PKCE. The redirect URI is **your app's** callback,
-never donat's — the engine takes no part in the login, it only verifies the
-token your app ends up holding. Register your app's origin and callback with
-the provider, not the engine's.
-
-Nothing about donat changes between a web app, a mobile app and a server-side
-caller. They all end up presenting a bearer token.
-
-## Roles come from the provider, and they are your roles
-
-The role names in the token must be the role names in the metadata —
-`customer`, `staff`, `support`. There is no mapping table and no admin role to
-fall back on. Declare the role in the provider, declare the same role's
-permissions in the metadata, and the two meet in the token.
+Map the **business id**, not `sub`, to `x-donat-user-id` — row filters compare
+it against a column on your own table. A tenant, where there are tenants, is
+one more entry in the map.
 
 ## Talking about it to a non-technical partner
 
-> Logging in isn't something this system does — it checks who you are, but the
-> actual login screen, passwords, "forgot my password", two-factor and
-> "sign in with Google" come from a service built for that. I'd use Auth0
-> unless you have a reason to host it yourself; it's the standard choice and
-> nobody has to run it.
+> People sign in right here — with an email and a password, or with the
+> Google or Microsoft account they already have. The system keeps a list of
+> who they are and the one thing each of them is: a shopper, staff, support.
+> It never keeps anybody's password, only a scrambled check of it.
 >
-> Two things I'll need from you: what kinds of people log in — shopper, staff,
-> support — and whether anyone signs in with a company account rather than an
-> email and password.
+> Three things I'll need from you: what kinds of people there are; whether
+> they sign in with a company account or an email and password; and whether
+> anybody can create an account for themselves, or only people you invite.
 
-Do not ask them to choose between OIDC providers on technical grounds.
-Recommend one, name the cost of the alternative, move on.
+"Anybody can register" means `DONAT_AUTH_SIGNUP_ROLE`; "only people we invite"
+is the default and needs nothing.
 
 ## Checklist
 
-1. `jwk_url` rather than a shared static key.
-2. `issuer` and `audience` set, and matching what the provider actually stamps.
-3. `x-donat-default-role` **mapped from the token**, never a literal.
-4. `x-donat-user-id` carries the business id, not `sub`, and matches the column
-   the row filters compare against.
-5. Namespaced claims reached with bracket paths where the provider requires
-   them.
-6. `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` set deliberately, or absent deliberately.
-7. For a browser: `DONAT_OIDC`'s `redirect_uri` registered with the provider,
-   its `cookie` equal to the JWT config's cookie name, `cookie_secure` on
-   anywhere but a plain-HTTP stand, and `session_token` naming the token your
-   provider actually puts the roles in (`access_token` or `id_token`).
-8. **One origin** for a browser stand: the UI, `/auth/*` and — where the
-   provider is proxied — `/auth/v1/*` on the same scheme, host and port. A
-   session cookie only returns to the origin that set it, and a provider
-   checking `Origin` against its own public URL refuses anything else. The
-   engine can serve the UI itself (`DONAT_UI_DIR`), which makes this true by
-   construction; a reverse proxy in front of two containers makes it true by
-   configuration, and that configuration is a thing to get wrong.
-9. Verified with a real token: the right rows for one user, **nothing** for
-   another user's rows, and a denial when asking for a role the token does not
-   carry.
+1. `DONAT_AUTH_PUBLIC_URL` is the origin the browser really uses; its scheme
+   decides whether the cookies are `Secure`.
+2. The engine's migrations are applied, so `donat.auth_user` exists.
+3. Somebody can sign in: `donat auth user` + `set-password`, or `invite`.
+4. Every role a row, a mapping, a role claim, `DONAT_SSO_DEFAULT_ROLE` or
+   `DONAT_AUTH_SIGNUP_ROLE` can produce is a role the metadata declares — an
+   undeclared name is refused at sign-in.
+5. `DONAT_AUTH_SIGNUP_ROLE` and `DONAT_SSO_DEFAULT_ROLE` are unset, or are
+   roles a stranger may hold.
+6. `password_hash` is in no permission; `auth_invitation` is readable only by
+   roles trusted with every invited account.
+7. Row filters compare `X-Donat-User-Id` against `donat.auth_user.user_id`, or
+   the rows were created with the application's own ids.
+8. For each single sign-on provider, `<public url>/sso/callback` is registered.
+9. With another issuer's tokens: `issuer` and `audience` set, and
+   `x-donat-default-role` **mapped from the token**, never a literal.
+10. Verified by signing in: the right rows for one person, **nothing** for
+    another person's rows, and a denial when asking for a role the session
+    does not carry.
 
 ## Files to read
 
 - [`examples/petshop/docker-compose.yml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/docker-compose.yml)
-  — the full JWT and OIDC configuration with the mapping explained line by
-  line, including the
-  default-role warning
+  — the login's two settings, and the `people` service that creates the demo's
+  accounts with the ids its row filters compare against
+- [`deploy/metadata/databases/default/tables/`](https://github.com/donatlabs/donat/tree/main/deploy/metadata/databases/default/tables)
+  — the two people tables tracked for an `operator` role, with what each
+  permission lets that role do
 - [`examples/petshop/README.md`](https://github.com/donatlabs/donat/blob/main/examples/petshop/README.md)
-  — "Logging in for real": bring up the identity profile, get a token, and see
-  three users land on three different permission sets
-- [`examples/petshop/bootstrap/`](https://github.com/donatlabs/donat/tree/main/examples/petshop/bootstrap)
-  — a provider configured by files rather than by clicking: client, roles,
-  users, and the attribute carrying the business id
-- [`crates/conformance/tests/jwt.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/jwt.rs),
-  [`jwk.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/jwk.rs),
-  [`jwt_claims_map.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/jwt_claims_map.rs)
-  — the verification contract CI asserts
+  — "How the login works": sign in, and see four people land on four different
+  permission sets

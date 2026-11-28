@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { standFromConfig, standsFromEnv } from './config';
+import { invitationLink } from './people';
 
 const DEFAULTS = { graphqlUrl: '/v1/graphql', role: 'admin' };
 
@@ -8,19 +9,9 @@ describe('stands from configuration', () => {
     const [stand] = standsFromEnv(undefined, DEFAULTS);
     expect(stand.graphqlUrl).toBe('/v1/graphql');
     expect(stand.role).toBe('admin');
-    // One resource, and it is the platform's question: who can get in.
-    // The platform's screens: the people, and the three things the provider
-    // decides about them, and the applications that may ask.
-    expect(stand.resources.map((r) => r.name)).toEqual([
-      'users',
-      'roles',
-      'groups',
-      'scopes',
-      'clients',
-      'attributes',
-      'blocked-ips',
-      'sessions',
-    ]);
+    // The platform's question is who can get in, and by default the answer
+    // is the engine's own: its users, and the invitations that let one in.
+    expect(stand.resources.map((r) => r.name)).toEqual(['users', 'invitations']);
   });
 
   it('takes whatever the deployment calls its operator role', () => {
@@ -77,37 +68,73 @@ describe('stands from configuration', () => {
     expect(users.mapping.pkType).toBe('uuid');
   });
 
-  it('manages the identity provider\'s accounts when a stand declares no people of its own', () => {
-    const [stand] = standsFromEnv(JSON.stringify([{ role: 'admin' }]), DEFAULTS);
-    const mapping = stand.resources[0].mapping;
-    // The fields the engine itself serves for a configured provider — not a
-    // guess at a `users` table, which is what this used to be.
-    expect(mapping.fields?.list).toBe('idp_users');
-    expect(mapping.fields?.update).toBe('idp_user_update');
-    expect(mapping.updatableFields).toEqual([
-      'email',
-      'given_name',
-      'family_name',
-      'roles',
-      'enabled',
-      'email_verified',
-      // Written, never read: the provider treats an absent password as "leave
-      // it alone", which is what an empty field in the form means.
-      'password',
+  it('shows the engine\'s own users when a stand declares no people of its own', () => {
+    const [stand] = standsFromEnv(JSON.stringify([{ role: 'operator' }]), DEFAULTS);
+    const users = stand.resources[0].mapping;
+    // A tracked table like any other, read and written through its ordinary
+    // roots — and keyed by `user_id`, which is what a session carries.
+    expect(users.table).toBe('donat_auth_user');
+    expect(users.fields).toBeUndefined();
+    expect(users.pkField).toBe('user_id');
+    expect(users.pkType).toBe('String');
+    expect(users.selectFields).toEqual([
+      // The key twice: once as the column, once under the name a list links
+      // a row by.
+      'id: user_id',
+      'user_id',
+      'user_email',
+      'user_alias',
+      'user_role',
+      'tenant_id',
+      'blocked',
+      'created_at',
     ]);
-    expect(mapping.selectFields).not.toContain('password');
+    // The address is chosen when the row is made and not changed after: it
+    // is what a password login finds the row by.
+    expect(users.updatableFields).toEqual(['user_alias', 'user_role', 'tenant_id', 'blocked']);
   });
 
-  it('leaves the identity screens out of a stand that has its own people', () => {
+  it('never reads or writes a password hash', () => {
+    const [stand] = standsFromEnv(undefined, DEFAULTS);
+    // Neither selected nor writable on either screen: a permission that
+    // exposed the column would hand out every verifier, and the panel must not
+    // be the reason somebody writes one.
+    for (const resource of stand.resources) {
+      expect(resource.mapping.selectFields).not.toContain('password_hash');
+      expect(resource.mapping.updatableFields ?? []).not.toContain('password_hash');
+    }
+  });
+
+  it('lists invitations, and builds the link somebody is sent from one', () => {
+    const [stand] = standsFromEnv(undefined, DEFAULTS);
+    const invitations = stand.resources[1].mapping;
+    expect(invitations.table).toBe('donat_auth_invitation');
+    expect(invitations.pkType).toBe('uuid');
+    expect(invitations.selectFields).toEqual([
+      'id',
+      'user_id',
+      'expires_at',
+      'accepted_at',
+      'created_at',
+    ]);
+    // Made, used or deleted — never edited.
+    expect(invitations.updatableFields).toEqual([]);
+    // The link is this panel's own route on the origin it is being used from.
+    expect(invitationLink('3f0c9a52-0d0e-4a57-9d6e-6f3b1f2a7c11', 'https://app.example')).toBe(
+      'https://app.example/invitation/3f0c9a52-0d0e-4a57-9d6e-6f3b1f2a7c11',
+    );
+  });
+
+  it('replaces the engine\'s users with a stand\'s own, and adds nothing beside them', () => {
     const [stand] = standsFromEnv(
       JSON.stringify([{ role: 'admin', users: { table: 'customer', nameField: 'name' } }]),
       DEFAULTS,
     );
-    // Roles, groups, scopes and applications are fields the engine serves for
-    // a configured identity provider. A deployment whose people are rows has
-    // not said it has one, and screens pointing at absent fields would fail on
-    // opening rather than on configuration.
+    // A deployment whose people are rows of its own table has said where they
+    // are. The invitations screen belongs to the engine's users, so it goes
+    // with them rather than pointing at a table this stand never mentioned.
     expect(stand.resources.map((r) => r.name)).toEqual(['users']);
+    expect(stand.resources[0].mapping.table).toBe('customer');
   });
 
   it('writes nothing unless a declared stand said which columns it may write', () => {

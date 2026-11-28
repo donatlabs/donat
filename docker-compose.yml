@@ -12,37 +12,35 @@
 # values: a file in the repository holding a working secret is a secret
 # everyone who clones it shares, which is a default password by another name.
 #
-# This is the default deployment: a database, an identity provider, object
-# storage, and the engine — which carries the UI inside it. It has no application in it — no
-# tables, no metadata beyond a source and a store — because an application is
-# what you add on top. What it does have is everything you would otherwise
-# have to assemble before adding one: a way to sign in, a way to say who may
-# do what, and somewhere for files to go.
+# This is the default deployment: a database, object storage, and the engine —
+# which carries the UI and the login inside it. It has no application in it —
+# no tables of its own — because an application is what you add on top. What it
+# does have is everything you would otherwise have to assemble before adding
+# one: a way to sign in, a way to say who may do what, and somewhere for files
+# to go.
 #
-# Signing in is the part worth reading about before changing anything. The
-# engine issues no tokens and honours no role header: a role reaches it from a
-# verified JWT or an authentication hook and from nowhere else. The provider
-# below mints those tokens, the engine verifies them, and the panel is an
-# ordinary client holding none of it — see
-# knowledgebase/api-surfaces/decisions/013-*.
+# Signing in is the engine's own. It keeps the people it lets in in
+# `donat.auth_user`, checks a password or takes a single sign-on provider's
+# word for who somebody is, and issues a session it signs — which is then
+# verified like any other token, for exactly one role this deployment's
+# metadata declares. There is no admin role and no secret a request can
+# present: the first person is created by the `operator` service below, from
+# where the database already is, and everybody after that is a row they were
+# permitted to insert. See knowledgebase/api-surfaces/decisions/014-*.
 #
 # Everything a browser touches is on one origin (`:5180`), and it is one
-# server: the engine serves the panel's files, answers `/v1/` and `/auth/`
-# itself, and proxies `/auth/v1/` to the identity provider. That is not
-# tidiness. The provider's session cookie is `__Host-`-prefixed and it compares
-# the `Origin` header against its own public URL, so a login page anywhere else
-# is refused — and the way that used to be arranged was a reverse proxy in
-# front of two containers, with a `DONAT_UPSTREAM` for somebody to get wrong.
-# There is nothing left to get wrong; see
-# knowledgebase/platform/decisions/001-*, amended.
+# server: the engine serves the panel's files and answers `/v1/`, `/auth/` and
+# `/sso/` itself. A session cookie only comes back to the origin that set it,
+# so one origin is what makes the panel signed in at all — and with one server
+# there is no reverse proxy to keep in step.
 #
 # The engine is built from this working tree, not pulled: this repository is
 # the engine, and a stack that ran a published image would be demonstrating
 # somebody else's build. The first `up` compiles it in release, which takes a
 # few minutes; after that the layer is cached.
 #
-# `deploy/metadata` and `deploy/bootstrap` are what this stack mounts; both are
-# small enough to read in a sitting.
+# `deploy/metadata` is what this stack mounts; it is small enough to read in a
+# sitting.
 services:
   postgres:
     image: postgres:16
@@ -107,108 +105,47 @@ services:
       "
     restart: "no"
 
-  # The identity provider.
-  #
-  # Not optional: this engine has no admin role and no shared secret, so
-  # somebody has to say who a caller is. It keeps its accounts in its own
-  # embedded storage — identity never shares a database with the data plane.
-  #
-  # Swap it for your own by pointing DONAT_GRAPHQL_JWT_SECRET's
-  # `jwk_url`/`issuer`/`audience` and DONAT_OIDC's endpoints at it. The engine
-  # has no opinion about which provider it is. What is Rauthy-shaped is the
-  # identity section's own requests (`crates/server/src/idp_admin.yaml`), and
-  # they run on the caller's provider session rather than on a credential this
-  # deployment holds — so there is nothing here to hand over with the swap.
-  #
-  # ./deploy/bootstrap is applied only while initialising an empty database.
-  # Editing it later does nothing until the volume is recreated.
-  rauthy:
-    image: ghcr.io/sebadob/rauthy:0.36.1
-    environment:
-      # Plain HTTP on localhost; a real deployment terminates TLS in front.
-      LISTEN_SCHEME: http
-      COOKIE_MODE: danger-insecure
-      HQL_INSECURE_COOKIE: "true"
-      HQL_NODE_ID: "1"
-      HQL_SECRET_RAFT: ${DONAT_IDP_RAFT_SECRET:?see .env.example}
-      HQL_SECRET_API: ${DONAT_IDP_API_SECRET:?see .env.example}
-      # The address a BROWSER reaches it on — the panel's, because the panel
-      # fronts it. This is the setting everything else here follows.
-      PUB_URL: localhost:${DONAT_ADMIN_PORT:-5180}
-      RP_ID: localhost
-      RP_ORIGIN: http://localhost:${DONAT_ADMIN_PORT:-5180}
-      RP_NAME: donat
-      # Whose address to count a login against. The engine sets this header
-      # from what it actually saw and refuses to forward one a caller sent, so
-      # the provider's rate limiting and its blacklist are about the person in
-      # front of the browser rather than about the engine — see
-      # crates/server/src/idp_proxy.rs.
-      #
-      # TRUSTED_PROXIES is not optional with it: the provider blocks any
-      # request carrying that header from an address it was not told to trust,
-      # which is the whole reason the header is worth anything. This range is
-      # the compose network — nothing outside it can reach the provider at all,
-      # because it publishes no port.
-      PEER_IP_HEADER_NAME: X-Donat-Peer-Ip
-      TRUSTED_PROXIES: ${DONAT_NETWORK_CIDR:-172.16.0.0/12}
-      # What the provider encrypts its own stored secrets with.
-      ENC_KEYS: donat/${DONAT_IDP_ENC_KEY:?see .env.example}
-      ENC_KEY_ACTIVE: donat
-      # Administering the provider normally needs a second factor, and it is
-      # right that it does: managing other people's identities with only a
-      # password is what that requirement exists to prevent. Off here so the
-      # example works on the first run — a passkey cannot be provisioned by a
-      # container, only created by a person in a browser, and the panel's
-      # account screen is where they would do it.
-      ADMIN_FORCE_MFA: "false"
-      # Load-bearing, and the least obvious line in this file.
-      #
-      # The provider issues its session cookie with `Path=/auth` by default,
-      # which is correct when it serves its own pages and wrong here: the panel
-      # asks the engine at `/v1/graphql`, and a cookie scoped to `/auth` is one
-      # the browser would not send there. The identity screens run on that
-      # cookie — the engine holds no key for the provider and forwards the
-      # caller's own session — so with the default path every one of them
-      # answers 401 and nothing says why.
-      #
-      # The cost is stated plainly: the provider's session cookie is now sent
-      # with every request to this origin, not only to `/auth/*`. That is
-      # acceptable because this origin is one server — the panel, the engine's
-      # API and the proxied provider — and it is the engine that decides which
-      # headers may go on to the provider (crates/server/src/action.rs).
-      COOKIE_SET_PATH: "false"
-      BOOTSTRAP_DIR: /bootstrap
-      # The provider's own administrator, which is not the operator: this
-      # account carries the provider's roles (`admin`, `rauthy_admin`), and
-      # the first of them is what `x-donat-default-role` would read. The
-      # operator is created below with exactly the role this deployment
-      # declares.
-      BOOTSTRAP_ADMIN_EMAIL: operator@example.com
-      BOOTSTRAP_ADMIN_PASSWORD_PLAIN: ${DONAT_ADMIN_PASSWORD:?see .env.example}
-    volumes:
-      - ./deploy/bootstrap:/bootstrap:ro
-      - rauthy:/app/data
-
   # Applies the engine's own schema — cron state, the event log, durable
   # process journals. Runs once and exits; the serving engine runs no DDL.
   migrate:
     image: donat:local
     build:
       context: .
-      args:
-        # The image carries the panel, so these are its settings — see the
-        # `engine` service, which serves it. Repeated here because both
-        # services name the same image and compose builds whichever it reaches
-        # first; different arguments would mean a different image depending on
-        # the order, which is the kind of thing that is only ever discovered
-        # once.
-        VITE_DONAT_IDP_REGISTRATION: ${DONAT_IDP_REGISTRATION:-false}
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       DONAT_DATABASE_URL: postgresql://postgres:${DONAT_DB_PASSWORD:?see .env.example}@postgres:5432/donat
     command: ["migrate", "--migrations-dir", "/usr/share/donat/migrations"]
+    restart: "no"
+
+  # The first person.
+  #
+  # Somebody has to be able to sign in before anybody can invite anybody, and
+  # the engine has no route that creates a user — that would be a management
+  # API. So the operator is created here, by a one-shot container holding the
+  # same database access the migration above needed: `donat auth user` makes
+  # the row (once — it finds the row on every later start) and
+  # `donat auth set-password` gives it the password from `.env`.
+  #
+  # The password is piped rather than passed: an argument is in a process list.
+  # It is re-applied on every start, which is what makes editing `.env` and
+  # restarting the way to reset it; change it in the panel and it is changed
+  # until the next `up`.
+  operator:
+    image: donat:local
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DONAT_DATABASE_URL: postgresql://postgres:${DONAT_DB_PASSWORD:?see .env.example}@postgres:5432/donat
+      DONAT_ADMIN_PASSWORD: ${DONAT_ADMIN_PASSWORD:?see .env.example}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        donat auth user --email operator@example.com --role operator > /dev/null
+        printf '%s\n' "$$DONAT_ADMIN_PASSWORD" | donat auth set-password --email operator@example.com > /dev/null
     restart: "no"
 
   engine:
@@ -219,18 +156,12 @@ services:
     image: donat:local
     build:
       context: .
-      args:
-        # Offering "create an account" is a second decision: the provider
-        # decides whether anyone may (`OPEN_USER_REG`, off by default) and
-        # announces it nowhere, so this only says whether to show the form.
-        VITE_DONAT_IDP_REGISTRATION: ${DONAT_IDP_REGISTRATION:-false}
-    # The one address a browser uses, and the reason every URL below can name
-    # it: the panel, the engine's API and — proxied through the engine — the
-    # identity provider are now literally one server.
+    # The one address a browser uses: the panel, the login and the engine's API
+    # are one server.
     ports:
       - "${DONAT_ADMIN_PORT:-5180}:8080"
     depends_on:
-      migrate:
+      operator:
         condition: service_completed_successfully
       minio-init:
         condition: service_completed_successfully
@@ -241,52 +172,27 @@ services:
       # back to this one, so naming both said the same thing twice.
       DONAT_GRAPHQL_DATABASE_URL: postgresql://postgres:${DONAT_DB_PASSWORD:?see .env.example}@postgres:5432/donat
 
-      # The two addresses everything else follows from, and the distinction
-      # this configuration exists to keep straight: what a **browser** reaches,
-      # and what the **engine** reaches. Confusing them is the one mistake here
-      # that produces a login refusing everything without saying why.
-      DONAT_OIDC_PUBLIC_URL: http://localhost:${DONAT_ADMIN_PORT:-5180}
-      DONAT_OIDC_LOGIN_API: http://rauthy:8080
-
-      # From the public URL: this engine's own sign-in screen at
-      # /idp/authorize and its callback at /auth/callback. From the login API:
-      # the provider's admin API, and the fact that a browser can reach the
-      # provider on this origin at /auth/v1/… at all.
-      DONAT_OIDC_TOKEN_ENDPOINT: http://rauthy:8080/auth/v1/oidc/token
-      DONAT_OIDC_CLIENT_ID: donat-admin
-      DONAT_OIDC_SCOPES: openid,profile,email
-      # Off only because this stand is plain HTTP.
-      DONAT_OIDC_COOKIE_SECURE: "false"
-      # Which of the provider's own roles may reach its admin API through the
-      # engine — what the panel's Identity section runs on.
+      # The engine's own login. The key is what turns it on, and it only ever
+      # signs: nothing a request carries is compared against it. The public
+      # URL is the address a browser uses — it is the issuer of every session,
+      # and its scheme decides whether the cookies are `Secure` (not here: this
+      # stand is plain HTTP on localhost).
       #
-      # Naming a role is the whole configuration: there is no key here, and
-      # that is the point. The engine forwards the caller's own provider
-      # session and CSRF token, so what a person may do to accounts is the
-      # provider's decision about *them* rather than a shared credential's
-      # decision about everyone. It is `COOKIE_SET_PATH: "false"` above that
-      # makes it possible — with the provider's default `Path=/auth` the
-      # browser would never send that cookie to `/v1/graphql`, and the engine
-      # would have nothing to forward.
+      # With no single sign-on provider named, a password is the way in. Add
+      # one and both work — see plugins/donat/skills/donat-authentication:
       #
-      # A deployment that would rather hold a credential still can:
-      # `DONAT_OIDC_ADMIN_KEY` is read when it is set, and then every caller in
-      # this role acts with the key's rights instead of their own.
-      DONAT_OIDC_ADMIN_ROLE: rauthy_admin
+      #   DONAT_SSO_GOOGLE_CLIENT_ID / _CLIENT_SECRET
+      #   DONAT_SSO_MICROSOFT_CLIENT_ID / _CLIENT_SECRET / _TENANT
+      #   DONAT_SSO_GENERIC_CLIENT_ID / … (any OpenID Connect provider)
+      #   DONAT_AUTH_PASSWORD: "true"     # keep the password beside it
+      #
+      # and register http://localhost:5180/sso/callback with the provider.
+      DONAT_AUTH_PUBLIC_URL: http://localhost:${DONAT_ADMIN_PORT:-5180}
+      DONAT_AUTH_SESSION_KEY: ${DONAT_AUTH_SESSION_KEY:?see .env.example}
 
       # A role comes from a verified token and from nothing else. No
       # unauthorized role is set, so a request with no session is refused
       # outright — this deployment has nothing public to show.
-      #
-      # There is no `DONAT_GRAPHQL_JWT_SECRET` here on purpose. Naming a
-      # provider above says everything verification needs — where its keys
-      # are, which client this is, which cookie the session lands in — and the
-      # engine derives the rest rather than asking for it twice. Two halves
-      # that can disagree produce a login that succeeds and a request that is
-      # then refused, which reads like a permission problem and is not one.
-      #
-      # A provider shaped differently, or a deployment that wants different
-      # claim paths, sets that variable and this derivation steps aside.
 
       # The store in deploy/metadata/storage.yaml, and the secret its signed
       # URLs are minted with.
@@ -299,4 +205,3 @@ services:
 volumes:
   postgres:
   files:
-  rauthy:

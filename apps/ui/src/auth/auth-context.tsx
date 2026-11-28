@@ -1,6 +1,5 @@
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import { DONAT_ROLE } from '../env';
-import { loadCsrfToken } from './csrf';
 import {
   createTransport,
   signIn,
@@ -14,8 +13,8 @@ import {
  *
  * It holds no token, no user record and no state at all — the session lives
  * in a cookie this code cannot read, by design. What the tree needs from here
- * is the role it runs as, a way to attach that role to a request, and the two
- * navigations that start and end a session.
+ * is the role it runs as, a way to attach that role to a request, the question
+ * "who is this browser", and the two navigations that start and end a session.
  */
 export interface AuthState {
   /** The default role, for a panel that declares no stand of its own. */
@@ -41,14 +40,7 @@ export function AuthProvider({
     return {
       role: DONAT_ROLE,
       authorize: (role?: string) => active.authorize(role ?? DONAT_ROLE),
-      // The provider's CSRF token comes with the session check, because the
-      // two answer the same question — is this browser still signed in — and
-      // because every write after it needs the token. A deployment whose
-      // identity fields carry a key of their own simply never gets one.
-      session: async () => {
-        const [session] = await Promise.all([active.session(), loadCsrfToken()]);
-        return session;
-      },
+      session: () => active.session(),
       recover: () => active.recover(),
       signIn,
       signOut: () => active.signOut(),

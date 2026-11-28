@@ -2,202 +2,202 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { AccountScreen } from './account';
-import { AccountClient } from '../idp/account';
+import { AuthProvider } from '../auth/auth-context';
+import type { AuthTransport, SessionState } from '../auth/session';
+import { json, refused, signedInAs, stubEngine, type Answer } from '../test-engine';
 
 /**
- * The account screen against a stubbed provider.
+ * The account screen, for whoever the session says is signed in.
  *
- * Every case here is one the provider's own page has, and the reason to pin
- * them is that this screen is reached in two very different states: signed in
- * with the panel around it, and mid-login with only a provider session. What
- * it may do has to come from the provider's answers either way.
+ * What it offers follows the engine's answer about the account: a password
+ * form where there is a password, a sentence where the account signs in
+ * through a provider, and neither where the session was issued somewhere else
+ * and names no person at all.
  */
 
-const account = {
-  id: 'u-1',
-  email: 'operator@example.test',
-  given_name: 'Olive',
-  family_name: 'Operator',
+const ADA: SessionState = {
+  authenticated: true,
+  role: 'support',
   roles: ['support'],
+  tenant: null,
+  user: { id: 'u-1', email: 'ada@example.test', name: 'Ada Lovelace', password: true },
 };
 
-const policy = { length_min: 8, length_max: 128, include_upper_case: 1, include_digits: 1 };
+const OFFERS = json({ password: true, signup: false, password_min_length: 12, sso: [] });
 
-function stub(over: Record<string, () => Response> = {}) {
-  const calls: { url: string; init: RequestInit | undefined }[] = [];
-  const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-
-  let keys = [{ name: 'This laptop', registered: 1_700_000_000, last_used: 1_700_000_100 }];
-  const client = new AccountClient('/auth/v1', (input, init) => {
-    const url = String(input);
-    calls.push({ url, init });
-    for (const [suffix, responder] of Object.entries(over)) {
-      if (url.endsWith(suffix)) return Promise.resolve(responder());
-    }
-    if (url.endsWith('/oidc/sessioninfo')) return Promise.resolve(json({ id: 's', user_id: 'u-1', exp: 1, timeout: 1 }));
-    if (url.endsWith('/xsrf')) return Promise.resolve(json({ csrf_token: 'csrf-1' }));
-    if (url.endsWith('/password_policy')) return Promise.resolve(json(policy));
-    if (url.endsWith('/webauthn')) return Promise.resolve(json(keys));
-    if (url.endsWith('/register/start')) return Promise.resolve(json({ publicKey: { challenge: 'AQ', user: { id: 'AQ', name: 'a', displayName: 'A' } } }));
-    if (url.endsWith('/register/finish')) {
-      keys = [...keys, { name: 'Phone', registered: 1_700_000_200, last_used: 0 }];
-      return Promise.resolve(new Response(null, { status: 201 }));
-    }
-    if (url.includes('/webauthn/delete/')) {
-      keys = [];
-      return Promise.resolve(new Response(null, { status: 200 }));
-    }
-    if (url.endsWith('/self')) return Promise.resolve(json({ ...account, given_name: 'Olivia' }));
-    if (url.endsWith('/users/u-1')) return Promise.resolve(json(account));
-    return Promise.resolve(new Response(null, { status: 200 }));
-  });
-  return { client, calls };
+function show(session: SessionState, routes: Record<string, Answer> = {}) {
+  const engine = stubEngine({ 'GET /auth/providers': () => OFFERS.clone(), ...routes });
+  const signOut = vi.fn();
+  const transport: AuthTransport = {
+    authorize: () => ({ headers: {}, credentials: 'include' }),
+    session: async () => session,
+    recover: async () => false,
+    signOut,
+  };
+  render(
+    <AuthProvider transport={transport}>
+      <AccountScreen />
+    </AuthProvider>,
+  );
+  return { ...engine, signOut };
 }
 
-const show = (over?: Record<string, () => Response>) => {
-  const { client, calls } = stub(over);
-  render(<AccountScreen client={client} />);
-  return { calls };
-};
+const type = (testId: string, value: string) =>
+  fireEvent.change(screen.getByTestId(testId), { target: { value } });
 
-describe('AccountScreen', () => {
-  it('shows the account the provider says is signed in', async () => {
-    show();
+async function change(current: string, next: string, repeat = next) {
+  await waitFor(() => expect(screen.getByTestId('account-save-password')).toBeTruthy());
+  type('account-current-password', current);
+  type('account-new-password', next);
+  type('account-repeat-password', repeat);
+  fireEvent.click(screen.getByTestId('account-save-password'));
+}
 
-    await waitFor(() => expect(screen.getByTestId('account')).toBeTruthy());
-    expect(screen.getByText('operator@example.test')).toBeTruthy();
-    expect(screen.getByText('support')).toBeTruthy();
-  });
-
-  it('sends the whole record on a profile change, because the provider replaces it', async () => {
-    const { calls } = show();
-    await waitFor(() => expect(screen.getByTestId('account')).toBeTruthy());
-
-    fireEvent.change(screen.getByTestId('account-given-name'), { target: { value: 'Olivia' } });
-    fireEvent.click(screen.getByTestId('account-save-profile'));
-
-    await waitFor(() => expect(screen.getByTestId('account-notice')).toBeTruthy());
-    const sent = JSON.parse(String(calls.find((c) => c.url.endsWith('/self'))?.init?.body));
-    expect(sent).toEqual({
-      email: 'operator@example.test',
-      given_name: 'Olivia',
-      family_name: 'Operator',
-    });
-  });
-
-  it('states every unmet rule at once and refuses to send until they are met', async () => {
-    show();
-    await waitFor(() => expect(screen.getByTestId('account')).toBeTruthy());
-
-    fireEvent.change(screen.getByTestId('account-password'), { target: { value: 'short' } });
-
-    await waitFor(() =>
-      expect(screen.getByTestId('account-policy').textContent).toBe(
-        'Needs at least 8 characters, an upper-case letter, a digit.',
-      ),
-    );
-    expect(screen.getByTestId('account-save-password')).toBeDisabled();
-  });
-
-  it('will not send two passwords that differ', async () => {
-    show();
-    await waitFor(() => expect(screen.getByTestId('account')).toBeTruthy());
-
-    fireEvent.change(screen.getByTestId('account-password'), { target: { value: 'Password1' } });
-    fireEvent.change(screen.getByTestId('account-password-repeat'), { target: { value: 'Password2' } });
-
-    await waitFor(() => expect(screen.getByTestId('account-mismatch')).toBeTruthy());
-    expect(screen.getByTestId('account-save-password')).toBeDisabled();
-  });
-
-  it('changes a password that satisfies the policy', async () => {
-    const { calls } = show();
-    await waitFor(() => expect(screen.getByTestId('account')).toBeTruthy());
-
-    fireEvent.change(screen.getByTestId('account-password'), { target: { value: 'Password1' } });
-    fireEvent.change(screen.getByTestId('account-password-repeat'), { target: { value: 'Password1' } });
-    fireEvent.click(screen.getByTestId('account-save-password'));
-
-    await waitFor(() => expect(screen.getByTestId('account-notice')).toBeTruthy());
-    const sent = JSON.parse(String(calls.filter((c) => c.url.endsWith('/self')).pop()?.init?.body));
-    expect(sent.password).toBe('Password1');
-  });
-
-  it('lists the keys already enrolled, and enrols another', async () => {
-    Object.defineProperty(navigator, 'credentials', {
-      configurable: true,
-      value: {
-        get: () => Promise.resolve(null),
-        create: () =>
-          Promise.resolve({
-            id: 'new-key',
-            rawId: new Uint8Array([1]).buffer,
-            type: 'public-key',
-            response: {
-              attestationObject: new Uint8Array([2]).buffer,
-              clientDataJSON: new Uint8Array([3]).buffer,
-            },
-            getClientExtensionResults: () => ({}),
-          }),
-      },
-    });
-
-    const { calls } = show();
-    await waitFor(() => expect(screen.getByTestId('account-passkey-This laptop')).toBeTruthy());
-
-    fireEvent.change(screen.getByTestId('account-key-name'), { target: { value: 'Phone' } });
-    fireEvent.click(screen.getByTestId('account-enrol'));
-
-    await waitFor(() => expect(screen.getByTestId('account-passkey-Phone')).toBeTruthy());
-    // The name is the provider's key for it, so it travels on both calls.
-    const start = calls.find((c) => c.url.endsWith('/register/start'));
-    expect(JSON.parse(String(start?.init?.body))).toEqual({ passkey_name: 'Phone' });
-  });
-
-  it('removes a key by name', async () => {
-    const { calls } = show();
-    await waitFor(() => expect(screen.getByTestId('account-passkey-This laptop')).toBeTruthy());
-
-    fireEvent.click(screen.getByTestId('account-forget-This laptop'));
-
-    await waitFor(() => expect(screen.getByTestId('account-no-passkeys')).toBeTruthy());
-    expect(calls.some((c) => c.url.endsWith('/webauthn/delete/This%20laptop'))).toBe(true);
-  });
-
-  it('says the session is gone rather than showing an empty account', async () => {
-    show({ '/oidc/sessioninfo': () => new Response(null, { status: 401 }) });
-
-    await waitFor(() =>
-      expect(screen.getByTestId('account-error').textContent).toMatch(/no longer signed in/),
-    );
-  });
-
-  it('keeps the provider\'s own words when it refuses a password', async () => {
-    show({ '/self': () => new Response(JSON.stringify({ message: 'used too recently' }), { status: 400, headers: { 'content-type': 'application/json' } }) });
-    await waitFor(() => expect(screen.getByTestId('account')).toBeTruthy());
-
-    fireEvent.change(screen.getByTestId('account-password'), { target: { value: 'Password1' } });
-    fireEvent.change(screen.getByTestId('account-password-repeat'), { target: { value: 'Password1' } });
-    fireEvent.click(screen.getByTestId('account-save-password'));
-
-    await waitFor(() =>
-      expect(screen.getByTestId('account-error').textContent).toMatch(/used too recently/),
-    );
-  });
-
-  it('says so when the browser cannot hold a passkey at all', async () => {
-    Object.defineProperty(navigator, 'credentials', { configurable: true, value: undefined });
-
-    show();
-
-    await waitFor(() =>
-      expect(screen.getByText('This browser cannot hold a passkey.')).toBeTruthy(),
-    );
-  });
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
-// Restore, so the order these run in cannot decide what they see.
-afterEach(() => {
-  vi.restoreAllMocks();
+describe('AccountScreen', () => {
+  it('shows who the engine says is signed in, and as which role', async () => {
+    show(ADA);
+
+    await waitFor(() => expect(screen.getByTestId('account')).toBeTruthy());
+    expect(screen.getByTestId('account-name').textContent).toBe('Ada Lovelace');
+    expect(screen.getByTestId('account-email').textContent).toBe('ada@example.test');
+    expect(screen.getByTestId('account-role').textContent).toBe('support');
+  });
+
+  it('changes the password, and says every other session has ended', async () => {
+    const { calls } = show(ADA, { 'POST /auth/password': signedInAs('ada@example.test') });
+
+    await change('the old passphrase', 'a new, longer passphrase');
+
+    await waitFor(() =>
+      expect(screen.getByTestId('account-notice').textContent).toMatch(
+        /password is changed\. every other session of this account has ended/i,
+      ),
+    );
+    const sent = calls.find((call) => call.path === '/auth/password');
+    // The account is whichever one the session cookie names: no id is sent,
+    // so nothing typed here can reach anybody else's.
+    expect(sent?.body).toEqual({
+      current_password: 'the old passphrase',
+      new_password: 'a new, longer passphrase',
+    });
+    expect(sent?.credentials).toBe('include');
+    // Neither password outlives the request that carried it.
+    for (const field of ['account-current-password', 'account-new-password', 'account-repeat-password']) {
+      expect((screen.getByTestId(field) as HTMLInputElement).value).toBe('');
+    }
+  });
+
+  it('says the current password is wrong, and changes nothing', async () => {
+    show(ADA, {
+      'POST /auth/password': refused(403, 'invalid_credentials', 'the current password is wrong'),
+    });
+
+    await change('not the old one', 'a new, longer passphrase');
+
+    await waitFor(() =>
+      expect(screen.getByTestId('account-error').textContent).toBe('The current password is wrong.'),
+    );
+    expect(screen.queryByTestId('account-notice')).toBeNull();
+  });
+
+  it('repeats the minimum the engine enforces when the new one is too short', async () => {
+    show(ADA, {
+      'POST /auth/password': refused(
+        400,
+        'weak_password',
+        'the password must be at least 12 characters long',
+      ),
+    });
+
+    await change('the old passphrase', 'short');
+
+    await waitFor(() =>
+      expect(screen.getByTestId('account-error').textContent).toBe(
+        'The password must be at least 12 characters long.',
+      ),
+    );
+  });
+
+  it('says to try again later after too many wrong attempts', async () => {
+    show(ADA, { 'POST /auth/password': refused(429, 'too_many_attempts') });
+
+    await change('guess', 'a new, longer passphrase');
+
+    await waitFor(() =>
+      expect(screen.getByTestId('account-error').textContent).toBe(
+        'Too many attempts. Try again later.',
+      ),
+    );
+  });
+
+  it('says the session has ended when the engine no longer knows the caller', async () => {
+    show(ADA, { 'POST /auth/password': refused(401, 'not_signed_in') });
+
+    await change('the old passphrase', 'a new, longer passphrase');
+
+    await waitFor(() =>
+      expect(screen.getByTestId('account-error').textContent).toMatch(/no longer signed in/i),
+    );
+  });
+
+  /** There is no reset link to fall back on, so a typo here would lock somebody out. */
+  it('will not send two new passwords that differ', async () => {
+    const { calls } = show(ADA);
+    await waitFor(() => expect(screen.getByTestId('account-save-password')).toBeTruthy());
+
+    type('account-current-password', 'the old passphrase');
+    type('account-new-password', 'a new, longer passphrase');
+    type('account-repeat-password', 'a new, longer passphrasf');
+
+    expect(screen.getByTestId('account-mismatch')).toBeTruthy();
+    expect(screen.getByTestId('account-save-password')).toBeDisabled();
+    expect(calls.some((call) => call.path === '/auth/password')).toBe(false);
+  });
+
+  it('states the shortest password the deployment accepts', async () => {
+    show(ADA);
+
+    await waitFor(() => expect(screen.getByText('At least 12 characters.')).toBeTruthy());
+  });
+
+  /**
+   * Somebody who only ever signed in through a provider has no password to
+   * prove, and the engine refuses to give them one on the strength of a
+   * session alone. The form would only ever fail, so it is not offered.
+   */
+  it('offers no password form to an account that signs in through a provider', async () => {
+    show({
+      ...ADA,
+      user: { id: 'sso|42', email: 'grace@example.test', name: null, password: false },
+    });
+
+    await waitFor(() => expect(screen.getByTestId('account-no-password')).toBeTruthy());
+    expect(screen.getByTestId('account').textContent).toMatch(/signs in through a provider/i);
+    expect(screen.queryByTestId('account-save-password')).toBeNull();
+    expect(screen.queryByTestId('account-current-password')).toBeNull();
+  });
+
+  /** A token from another issuer names a role and no row here. */
+  it('says there is no account here for a session issued somewhere else', async () => {
+    show({ authenticated: true, role: 'support', roles: ['support'], tenant: null });
+
+    await waitFor(() => expect(screen.getByTestId('account-external')).toBeTruthy());
+    expect(screen.queryByTestId('account-save-password')).toBeNull();
+    expect(screen.queryByTestId('account-no-password')).toBeNull();
+    // Signing out is still theirs to do.
+    expect(screen.getByTestId('account-sign-out')).toBeTruthy();
+  });
+
+  it('signs out through the session, not by anything of its own', async () => {
+    const { signOut } = show(ADA);
+    await waitFor(() => expect(screen.getByTestId('account-sign-out')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('account-sign-out'));
+
+    expect(signOut).toHaveBeenCalledTimes(1);
+  });
 });

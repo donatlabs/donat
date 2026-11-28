@@ -8,6 +8,7 @@
 //! binary's side, which buried real dead code in a dozen false positives.
 
 pub mod action;
+pub mod auth;
 pub mod codegen;
 pub mod commands;
 pub mod connector_webhook;
@@ -19,14 +20,11 @@ pub mod events;
 pub mod files;
 pub mod gql;
 pub mod help;
-pub mod idp_admin;
-pub mod idp_proxy;
 pub mod invoke;
 pub mod jwt;
 pub mod local;
 pub mod mcp;
 pub mod migrate;
-pub mod oidc;
 pub mod panel;
 pub mod pgtls;
 pub mod processes;

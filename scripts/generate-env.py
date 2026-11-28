@@ -24,7 +24,8 @@ def b64(size: int) -> str:
     return base64.b64encode(secrets.token_bytes(size)).decode()
 
 
-# The provider's policy wants an upper, a lower and a digit; the rest is length.
+# Long enough to be a passphrase rather than a password, and shaped so a person
+# can read it off a terminal and type it once.
 def password() -> str:
     return f"Donat-{alnum(12)}-{secrets.randbelow(9000) + 1000}"
 
@@ -32,9 +33,7 @@ def password() -> str:
 VALUES = {
     "DONAT_ADMIN_PASSWORD": password,
     "DONAT_DB_PASSWORD": lambda: alnum(32),
-    "DONAT_IDP_ENC_KEY": lambda: b64(32),
-    "DONAT_IDP_RAFT_SECRET": lambda: alnum(32),
-    "DONAT_IDP_API_SECRET": lambda: alnum(32),
+    "DONAT_AUTH_SESSION_KEY": lambda: b64(48),
     "DONAT_S3_KEY": lambda: alnum(20),
     "DONAT_S3_SECRET": lambda: alnum(40),
     "DONAT_FILE_SIGNING_SECRET": lambda: b64(32),

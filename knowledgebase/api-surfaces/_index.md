@@ -36,8 +36,8 @@ separate branches and merge independently).
   fails validation until discovery and read dispatch are implemented together
 - [[decisions/009-defer-mcp-action-output-relationships]] — why action tools
   reject output relationships until MCP has a role-scoped target selection
-- [[decisions/010-donat-does-not-own-identity]] — why the engine ships no
-  authentication of its own and the petshop example runs Rauthy instead, and
+- [[decisions/010-donat-does-not-own-identity]] — *superseded by 014.* Why the
+  engine shipped no authentication of its own and the petshop example runs Rauthy instead, and
   why an external IdP is not an admin-role bypass
 - [[decisions/011-share-rendered-schema-documents-across-slots]] — why a
   compiled snapshot shares, serializes and indexes what it keeps, halving the
@@ -46,9 +46,16 @@ separate branches and merge independently).
   more than fifty fields is built from an ordered row set instead of one
   `json_build_object`, and why field order ruled `jsonb` out
 - [[decisions/013-a-role-is-established-by-a-verified-token-or-a-hook-and-by-nothing-else]]
-  — why the admin secret was deleted, why a deployment that can answer nobody
-  refuses to boot, and why the engine now serves the OIDC login itself while
-  still owning no identity
+  — why the admin secret was deleted and why a deployment that can answer
+  nobody refuses to boot. *Its relying-party login was replaced by 014.*
+- [[decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]]
+  — why 010 was reversed: the engine keeps users, signs them in by password
+  or single sign-on and issues its own session; why that session is verified
+  like any other token and ends with its row; why the provider-token login
+  and everything built around it were removed; and which parts of the
+  reference behaviour were deliberately not reproduced
+- [[research-sso-reference-behaviour]] — the reference sign-in read from
+  source, including the list of where it is weak
 
 ## Cross-cutting
 

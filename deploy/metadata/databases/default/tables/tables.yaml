@@ -1,1 +1,2 @@
-[]
+- "!include donat_auth_user.yaml"
+- "!include donat_auth_invitation.yaml"

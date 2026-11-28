@@ -16,13 +16,6 @@ ARG VITE_DONAT_GRAPHQL_URL=/v1/graphql
 ARG VITE_DONAT_ROLE=
 # The deployments this build serves; see .env.example.
 ARG VITE_DONAT_STANDS=
-# Where /idp/authorize reaches the identity provider's API. Relative, because
-# nginx proxies it to the provider on this same origin — which is what lets a
-# browser call it at all. Empty switches that screen off. See README.md.
-ARG VITE_DONAT_IDP_BASE=/auth/v1
-# Offer "create an account" on the sign-in screen. Whether anyone actually may
-# is the provider's decision; this only says whether to show the form.
-ARG VITE_DONAT_IDP_REGISTRATION=false
 RUN npm run build
 
 FROM nginx:alpine

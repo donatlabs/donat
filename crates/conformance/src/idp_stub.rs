@@ -1,7 +1,7 @@
-//! A minimal OpenID Connect provider, for exercising the engine's relying
-//! party end to end.
+//! A minimal OpenID Connect provider, for exercising the engine's single
+//! sign-on end to end.
 //!
-//! It does the two things the flow needs and nothing else:
+//! It does what the flow needs and nothing else:
 //!
 //! - `/authorize` — redirects straight back to the `redirect_uri` with a code
 //!   and the `state` it was given. A real provider would show a login form
@@ -11,15 +11,18 @@
 //!   suite asked for, recording the form AND the `Authorization` header it
 //!   received so a test can assert the PKCE verifier arrived and the client
 //!   authenticated the way its configuration says.
+//! - `/userinfo` — answers with whatever a suite set through
+//!   [`IdpStub::set_userinfo`], and records the `Authorization` header it was
+//!   asked with. Until a suite sets something it answers 404, which is how a
+//!   provider without the endpoint looks.
+//! - `/graph/me/memberOf` — a directory's group memberships, one page per
+//!   entry of [`IdpStub::set_group_pages`], each linking to the next. Until a
+//!   suite sets any it answers 500, which is how a directory that cannot be
+//!   read looks.
 //!
-//! It answers with an `access_token` and an `id_token` carrying *different*
-//! claims on purpose: providers disagree about which one a deployment's roles
-//! live in, and a test can only prove the engine picked the configured one if
-//! the two differ.
-//!
-//! The token is signed with the same key the suite puts in
-//! `DONAT_GRAPHQL_JWT_SECRET`, so the cookie the engine sets is a token the
-//! engine itself then verifies — which is the whole point of the exercise.
+//! The tokens are signed with a key of the stub's own. Nothing verifies them:
+//! the engine reads what a provider says over the connection it opened to the
+//! provider, and then issues a session of its own.
 //!
 //! Raw HTTP/1.1, one request per connection, like the rest of the harness.
 
@@ -47,21 +50,50 @@ pub struct IdpStub {
     base: String,
     key: String,
     exchanges: Arc<Mutex<Vec<Exchange>>>,
+    userinfo: Arc<Mutex<Option<Json>>>,
+    userinfo_requests: Arc<Mutex<Vec<Option<String>>>>,
+    group_pages: Arc<Mutex<Option<Vec<Vec<String>>>>>,
 }
 
 impl IdpStub {
+    pub fn userinfo_endpoint(&self) -> String {
+        format!("{}/userinfo", self.base)
+    }
+
+    /// What `/userinfo` answers from now on. It can be changed between two
+    /// sign-ins, which is how a suite shows the provider saying something new
+    /// about the same person.
+    pub fn set_userinfo(&self, claims: Json) {
+        *self.userinfo.lock().unwrap() = Some(claims);
+    }
+
+    /// Where the directory is, for a provider whose groups are looked up
+    /// rather than claimed.
+    pub fn graph_endpoint(&self) -> String {
+        format!("{}/graph", self.base)
+    }
+
+    /// What `/graph/me/memberOf` answers from now on: the ids on each page.
+    pub fn set_group_pages(&self, pages: Vec<Vec<&str>>) {
+        *self.group_pages.lock().unwrap() = Some(
+            pages
+                .into_iter()
+                .map(|page| page.into_iter().map(str::to_string).collect())
+                .collect(),
+        );
+    }
+
+    /// The `Authorization` header of every `/userinfo` request, in order.
+    pub fn userinfo_requests(&self) -> Vec<Option<String>> {
+        self.userinfo_requests.lock().unwrap().clone()
+    }
+
     pub fn authorization_endpoint(&self) -> String {
         format!("{}/authorize", self.base)
     }
 
     pub fn token_endpoint(&self) -> String {
         format!("{}/token", self.base)
-    }
-
-    /// The stub's own origin, for a deployment that asks the engine to serve
-    /// the provider's login API on its own address.
-    pub fn base_url(&self) -> String {
-        self.base.clone()
     }
 
     /// Every code exchange this stub answered.
@@ -89,6 +121,13 @@ pub fn spawn_with_id_token(
     let base = format!("http://127.0.0.1:{port}");
     let exchanges = Arc::new(Mutex::new(Vec::new()));
     let recorded = exchanges.clone();
+    let userinfo = Arc::new(Mutex::new(None::<Json>));
+    let userinfo_requests = Arc::new(Mutex::new(Vec::new()));
+    let served_userinfo = userinfo.clone();
+    let recorded_userinfo = userinfo_requests.clone();
+    let group_pages = Arc::new(Mutex::new(None::<Vec<Vec<String>>>));
+    let served_groups = group_pages.clone();
+    let graph_base = format!("{base}/graph");
     let signing_key = key.to_string();
     let key = key.to_string();
 
@@ -99,6 +138,10 @@ pub fn spawn_with_id_token(
             let claims = claims.clone();
             let id_claims = id_claims.clone();
             let recorded = recorded.clone();
+            let served_userinfo = served_userinfo.clone();
+            let recorded_userinfo = recorded_userinfo.clone();
+            let served_groups = served_groups.clone();
+            let graph_base = graph_base.clone();
             std::thread::spawn(move || {
                 let Some((path, query, body, headers)) = read_request(&mut stream) else {
                     return;
@@ -132,59 +175,41 @@ pub fn spawn_with_id_token(
                             "expires_in": 1800
                         }),
                     );
-                } else if let Some(rest) = path.strip_prefix("/auth/v1/") {
-                    // The provider's own login API, which a deployment may ask
-                    // the engine to serve on its own origin. What a proxy has
-                    // to get right is that the request arrives unchanged and
-                    // the answer comes back whole, so the stub describes what
-                    // it received and answers with the two headers a login
-                    // reads.
-                    let header = |name: &str| {
+                } else if path.starts_with("/userinfo") {
+                    recorded_userinfo.lock().unwrap().push(
                         headers
                             .iter()
-                            .find(|(key, _)| key == name)
-                            .map(|(_, value)| value.clone())
-                            .unwrap_or_default()
-                    };
-                    if rest.starts_with("users") {
-                        // The provider's admin API, enough of it to answer a
-                        // list and to prove what reached it.
+                            .find(|(name, _)| name == "authorization")
+                            .map(|(_, value)| value.clone()),
+                    );
+                    match served_userinfo.lock().unwrap().clone() {
+                        Some(claims) => write_json(&mut stream, 200, &claims),
+                        None => write_json(&mut stream, 404, &json!({ "error": "not_found" })),
+                    }
+                } else if path.starts_with("/graph/me/memberOf") {
+                    let Some(pages) = served_groups.lock().unwrap().clone() else {
                         write_json(
                             &mut stream,
-                            200,
-                            &json!([
-                                {
-                                    "id": "u-1",
-                                    "email": "one@example.test",
-                                    "given_name": "One",
-                                    "family_name": "Account",
-                                    "authorization": header("authorization")
-                                },
-                                {
-                                    "id": "u-2",
-                                    "email": "two@example.test",
-                                    "given_name": "Two",
-                                    "family_name": "Account",
-                                    "authorization": header("authorization")
-                                }
-                            ]),
+                            500,
+                            &json!({ "error": { "code": "ServiceNotAvailable" } }),
                         );
                         return;
+                    };
+                    let index: usize = query
+                        .get("page")
+                        .and_then(|page| page.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = json!({
+                        "value": pages
+                            .get(index)
+                            .map(|ids| ids.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                    });
+                    if index + 1 < pages.len() {
+                        body["@odata.nextLink"] =
+                            json!(format!("{graph_base}/me/memberOf?page={}", index + 1));
                     }
-                    write_json_with_location(
-                        &mut stream,
-                        202,
-                        &json!({
-                            "path": rest,
-                            "query": query,
-                            "body": body,
-                            "cookie": header("cookie"),
-                            "csrf": header("x-csrf-token"),
-                            "origin": header("origin"),
-                            "host": header("host"),
-                        }),
-                        "https://provider.invalid/done?code=proxied",
-                    );
+                    write_json(&mut stream, 200, &body);
                 } else {
                     write_json(&mut stream, 404, &json!({ "error": "not_found" }));
                 }
@@ -196,6 +221,9 @@ pub fn spawn_with_id_token(
         base,
         key: signing_key,
         exchanges,
+        userinfo,
+        userinfo_requests,
+        group_pages,
     }
 }
 
@@ -335,24 +363,12 @@ fn write_redirect(stream: &mut TcpStream, location: &str) {
     let _ = stream.flush();
 }
 
-/// A JSON answer that also carries a `Location`, the way the provider's own
-/// `POST /oidc/authorize` answers a successful login (202, not a redirect).
-fn write_json_with_location(stream: &mut TcpStream, status: u16, body: &Json, location: &str) {
-    let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    let header = format!(
-        "HTTP/1.1 {status} Accepted\r\nContent-Type: application/json\r\nLocation: {location}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(&body);
-    let _ = stream.flush();
-}
-
 fn write_json(stream: &mut TcpStream, status: u16, body: &Json) {
     let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        500 => "Internal Server Error",
         _ => "Not Found",
     };
     let header = format!(

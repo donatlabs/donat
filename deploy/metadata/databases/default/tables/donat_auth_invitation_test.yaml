@@ -1,0 +1,48 @@
+# An invitation's id is the link somebody chooses their password at, so
+# reading this table is as good as holding every invited account. Only the
+# operator does.
+tests:
+  - name: the operator invites somebody and reads the link's id
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'operator')
+      - as: { role: operator, user: user-operator }
+      - graphql: 'mutation { insert_donat_auth_invitation_one(object: {user_id: "user-ada"}) { id user_id accepted_at } }'
+        expect:
+          data:
+            insert_donat_auth_invitation_one:
+              id: "@uuid"
+              user_id: user-ada
+              accepted_at: null
+
+  - name: an invitation cannot be created already accepted, or for longer
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'operator')
+      - as: { role: operator, user: user-operator }
+      - graphql: 'mutation { insert_donat_auth_invitation_one(object: {user_id: "user-ada", expires_at: "2100-01-01T00:00:00Z"}) { id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.insert_donat_auth_invitation_one
+                code: validation-failed
+              message: "field 'expires_at' not found in type: 'donat_auth_invitation_insert_input'"
+      - sql: SELECT count(*)::int AS invitations FROM donat.auth_invitation
+        expect: [{ invitations: 0 }]
+
+  - name: nobody else can read an invitation's id
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'operator')
+      - sql: INSERT INTO donat.auth_invitation (user_id) VALUES ('user-ada')
+      - as: { role: visitor, user: user-visitor }
+      - graphql: '{ donat_auth_invitation { id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_invitation
+                code: validation-failed
+              message: "field 'donat_auth_invitation' not found in type: 'query_root'"

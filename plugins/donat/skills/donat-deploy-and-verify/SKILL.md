@@ -60,8 +60,9 @@ The ones that shape behaviour rather than merely point at things:
 | `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` | the role an unauthenticated request runs as; unset means such a request is rejected |
 | `DONAT_GRAPHQL_JWT_SECRET` | JWT verification config — how role and session variables are established |
 | `DONAT_GRAPHQL_AUTH_HOOK` | a service that resolves the session instead, given the request's headers |
-| `DONAT_OIDC` | the engine's own browser login: `/auth/login`, `/auth/callback`, `/auth/logout` — one JSON object |
-| `DONAT_OIDC_*` | the same fields, one variable each: `..._PUBLIC_URL`, `..._LOGIN_API`, `..._TOKEN_ENDPOINT`, `..._CLIENT_ID`, `..._CLIENT_SECRET`, `..._SCOPES`, `..._COOKIE_SECURE`, `..._ADMIN_KEY`, `..._ADMIN_ROLE` |
+| `DONAT_AUTH_SESSION_KEY`, `DONAT_AUTH_PUBLIC_URL` | the engine's own login: the key turns it on and signs sessions; the URL is the origin a browser uses |
+| `DONAT_AUTH_PASSWORD`, `DONAT_AUTH_SIGNUP_ROLE`, `DONAT_AUTH_ALLOWED_EMAIL_DOMAINS`, `DONAT_AUTH_SESSION_DURATION` | password sign-in, open registration into one role, who may sign in, how long a session lasts |
+| `DONAT_SSO_*` | single sign-on providers (`GOOGLE`, `MICROSOFT`, `GENERIC`) and how their claims become roles — see `donat-authentication` |
 | `DONAT_UI_DIR` | a directory of built platform-UI files the engine serves itself; unset or empty serves none |
 | `DONAT_GRAPHQL_ENABLED_APIS` | restrict the mounted surfaces, e.g. `graphql` |
 | `DONAT_GRAPHQL_ENABLE_ALLOWLIST` | serve only saved operations |
@@ -76,32 +77,19 @@ The ones that shape behaviour rather than merely point at things:
 Secrets referenced from metadata (`value_from_env:`) are read from the same
 environment. Never put a credential in a metadata file.
 
-Prefer the flat `DONAT_OIDC_*` variables to the JSON object. Two of them are
-not fields but the facts the rest follow from — `..._PUBLIC_URL` is the address
-a **browser** uses, and this engine's sign-in screen and callback are at known
-paths on it; `..._LOGIN_API` is the address the **engine** reaches the provider
-on. Confusing those two is the mistake that produces a login refusing
-everything without saying why, and naming each once is what stops it. A secret
-also gets to be its own variable rather than a substring inside a JSON string,
-which is what lets it come from a file or a secret mount.
+The first person of a deployment that uses the engine's login is created at
+deploy time, beside `migrate`, not over HTTP:
 
-Setting the same field both ways is refused at boot, by name. `token_endpoint`
-stays explicit whichever form you use: it differs per provider, and a default
-would be a guess about somebody else's software.
+```sh
+donat auth user --email operator@example.com --role operator     # idempotent
+printf '%s\n' "$PASSWORD" | donat auth set-password --email operator@example.com
+donat auth invite --email someone@example.com --role staff       # prints a one-time link
+```
 
-`DONAT_GRAPHQL_JWT_SECRET` stays one object. Its `claims_map` says where in
-*that* provider's token the roles are, and no default can supply it — a wrong
-guess does not fail loudly, it hands somebody a session with no role.
-
-`DONAT_UI_DIR` is why a stand can be one container. The engine serves those
-files as a router fallback — after every one of its own paths, never in front
-of one — so the platform UI, the API and the identity provider proxy are one
-origin without a reverse proxy in front of anything. That matters for signing
-in rather than for tidiness: the provider's session cookie is `__Host-`-prefixed
-and it compares `Origin` against its own public URL, so a login page served
-from a second origin is refused. Serving the UI elsewhere is still supported —
-leave the variable unset and put a proxy in front — but then the origin is
-yours to keep consistent.
+`DONAT_AUTH_PUBLIC_URL` is the address a **browser** uses: sessions are issued
+in its name, `/sso/callback` on it is what a provider must have registered,
+and its scheme decides whether the cookies are `Secure`. A wrong one is a
+login that succeeds and a session nothing accepts.
 
 ## Authentication and roles
 

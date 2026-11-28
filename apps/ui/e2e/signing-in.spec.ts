@@ -1,126 +1,178 @@
 import { expect, test } from '@playwright/test';
-import { OPERATOR, signIn } from './panel';
+import { OPERATOR, scratchEmail, signIn } from './panel';
 
 /**
  * Everything that happens around a login.
  *
- * The screen is this panel's and the protocol is the provider's, so these are
- * the cases where the two have to agree: which field appears when, what a
- * refusal means, and what is handed back to the provider rather than
- * half-implemented here.
+ * The screen is this panel's and the login is the engine's, so these are the
+ * cases where the two have to agree: what the engine offers and the screen
+ * shows, what a refusal means, where the browser goes afterwards — and that
+ * the session is a cookie the page never sees.
  */
 
-test('an operator signs in and lands in the panel', async ({ page }) => {
+test('an operator signs in with a password and lands in the panel', async ({ page }) => {
   await signIn(page);
 
   await expect(page).toHaveURL(/\/users/);
   await expect(page.getByRole('heading', { name: /users/i }).first()).toBeVisible();
 });
 
-test('the engine sends the browser to this panel\'s own screen, carrying the request', async ({
+test('the session is a cookie no script on the page can read', async ({ page, context }) => {
+  await signIn(page);
+
+  const session = (await context.cookies()).find((cookie) => cookie.name === 'donat_session');
+  expect(session, 'the engine set its session cookie').toBeTruthy();
+  expect(session?.httpOnly).toBe(true);
+  // …and nothing was put anywhere a script could: the panel holds no credential.
+  expect(await page.evaluate(() => document.cookie)).not.toContain('donat_session');
+  expect(await page.evaluate(() => JSON.stringify(window.localStorage))).not.toMatch(/eyJ/);
+});
+
+test('somebody not signed in is sent to the sign-in screen, and brought back afterwards', async ({
   page,
 }) => {
-  await page.goto('/auth/login');
+  // The shell redirects out of this page while it is still loading, and
+  // Playwright calls an interrupted navigation an error. The interruption is
+  // the behaviour under test, so it is the destination that matters.
+  await page.goto('/invitations').catch(() => undefined);
+  await page.waitForURL(/\/login\?redirect=%2Finvitations/, { timeout: 30_000 });
 
-  // The engine mints `state` and the PKCE challenge and redirects here with
-  // them; losing either would turn a protected login into an unprotected one.
-  await expect(page).toHaveURL(/\/idp\/authorize\?/);
-  const url = new URL(page.url());
-  expect(url.searchParams.get('client_id')).toBeTruthy();
-  expect(url.searchParams.get('state')).toBeTruthy();
-  expect(url.searchParams.get('code_challenge')).toBeTruthy();
-  expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+  await page.getByTestId('login-email').fill(OPERATOR.email);
+  await page.getByTestId('login-password').fill(OPERATOR.password);
+  await page.getByTestId('login-submit').click();
+
+  await expect(page).toHaveURL(/\/invitations$/, { timeout: 30_000 });
+  await expect(page.getByRole('heading', { name: /invitations/i }).first()).toBeVisible();
 });
 
-test('the password is asked for only after the provider says it wants one', async ({ page }) => {
-  await page.goto('/auth/login');
+test('a link that asks to come back to another origin is not followed there', async ({ page }) => {
+  await page.goto(`/login?redirect=${encodeURIComponent('https://example.org/')}`);
+  await page.getByTestId('login-email').fill(OPERATOR.email);
+  await page.getByTestId('login-password').fill(OPERATOR.password);
+  await page.getByTestId('login-submit').click();
 
-  await expect(page.getByTestId('idp-password')).toHaveCount(0);
-  await page.getByTestId('idp-email').fill(OPERATOR.email);
-  await page.getByTestId('idp-submit').click();
-
-  await expect(page.getByTestId('idp-password')).toBeVisible({ timeout: 90_000 });
-  // A first refusal is not a wrong password — the provider answers an unknown
-  // account the same way — so nothing is claimed about it.
-  await expect(page.getByTestId('idp-error')).toHaveCount(0);
+  await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 30_000 });
+  expect(new URL(page.url()).origin).toBe(new URL(test.info().project.use.baseURL!).origin);
 });
 
-test('a wrong password says so, and offers a reset', async ({ page }) => {
-  await page.goto('/auth/login');
-  await page.getByTestId('idp-email').fill(OPERATOR.email);
-  await page.getByTestId('idp-submit').click();
-  await expect(page.getByTestId('idp-password')).toBeVisible({ timeout: 90_000 });
+test('a wrong password says so, and signs nobody in', async ({ page }) => {
+  await page.goto('/login');
+  await page.getByTestId('login-email').fill(OPERATOR.email);
+  await page.getByTestId('login-password').fill('not the password');
+  await page.getByTestId('login-submit').click();
 
-  await page.getByTestId('idp-password').fill('not the password');
-  await page.getByTestId('idp-submit').click();
-
-  await expect(page.getByTestId('idp-error')).toContainText(/did not match/i, { timeout: 90_000 });
-  await expect(page.getByTestId('idp-reset')).toBeVisible();
+  await expect(page.getByTestId('login-error')).toContainText(
+    /email address or the password is wrong/i,
+  );
+  await expect(page).toHaveURL(/\/login/);
+  // The password it was given is not kept on the page it failed on.
+  await expect(page.getByTestId('login-password')).toHaveValue('');
 });
 
-test('a reset link can be asked for, and the answer never says who exists', async ({ page }) => {
-  await page.goto('/auth/login');
-  await page.getByTestId('idp-email').fill(OPERATOR.email);
-  await page.getByTestId('idp-submit').click();
-  await expect(page.getByTestId('idp-password')).toBeVisible({ timeout: 90_000 });
-  await page.getByTestId('idp-password').fill('not the password');
-  await page.getByTestId('idp-submit').click();
-  await expect(page.getByTestId('idp-reset')).toBeVisible({ timeout: 90_000 });
+test('an address nobody has is answered with the same sentence as a wrong password', async ({
+  page,
+}) => {
+  await page.goto('/login');
+  await page.getByTestId('login-email').fill(scratchEmail('nobody'));
+  await page.getByTestId('login-password').fill('not the password');
+  await page.getByTestId('login-submit').click();
 
-  await page.getByTestId('idp-reset').click();
+  // Deliberately the same: which of the two it was is not the caller's to
+  // learn, and the engine answers both alike.
+  await expect(page.getByTestId('login-error')).toContainText(
+    /email address or the password is wrong/i,
+  );
+});
 
-  // Deliberately the same sentence whether or not the account is real: the
-  // provider answers identically, and so should the page.
-  await expect(page.getByTestId('idp-notice')).toContainText(/if that account exists/i, {
-    timeout: 90_000,
-  });
+test('a refused single sign-on is explained where the engine sends the browser back to', async ({
+  page,
+}) => {
+  // What `/sso/callback` does with a refusal: a redirect here, carrying a code.
+  await page.goto('/login?error=not_in_group');
+
+  await expect(page.getByTestId('login-error')).toContainText(/not in the group/i);
+  // And the ways in are still on the page to try again with.
+  await expect(page.getByTestId('login-submit')).toBeVisible();
+});
+
+test('a provider the deployment names is one button, leading to the engine', async ({ page }) => {
+  await page.goto('/login');
+  await expect(page.getByTestId('login')).toBeVisible();
+
+  const buttons = page.locator('[data-testid^="login-sso-"]');
+  test.skip(
+    (await buttons.count()) === 0,
+    'this deployment names no single sign-on provider, which is how the default stack starts',
+  );
+
+  const href = await buttons.first().getAttribute('href');
+  expect(href).toMatch(/^\/sso\/login\?provider=[a-z]+&redirect=%2F$/);
 });
 
 test('signing out ends the session and the panel asks for one again', async ({ page }) => {
   await signIn(page);
-  await expect(page).toHaveURL(/\/users/);
+  await page.goto('/account');
+  await expect(page.getByTestId('account-email')).toHaveText(OPERATOR.email);
 
-  await page.goto('/auth/logout');
-  // The shell redirects out of this page while it is still loading, and
-  // Playwright calls an interrupted navigation an error. The interruption is
-  // the behaviour under test, so it is the destination that matters.
+  await page.getByTestId('account-sign-out').click();
+
+  // No session, so the shell sends the browser to the sign-in screen rather
+  // than rendering a page whose every request would be refused.
+  await page.waitForURL(/\/login/, { timeout: 30_000 });
   await page.goto('/users').catch(() => undefined);
-
-  // No session, so the shell sends the browser back to the sign-in screen
-  // rather than rendering a page whose every request would be refused.
-  await page.waitForURL(/\/(login|idp\/authorize)/, { timeout: 90_000 });
+  await page.waitForURL(/\/login\?redirect=%2Fusers/, { timeout: 30_000 });
 });
 
 /**
- * Creating an account from the sign-in screen.
- *
- * Whether anyone may is the provider's decision and it announces it nowhere,
- * so the panel is told by configuration and the provider is asked anyway. Both
- * answers are worth a test: this deployment keeps registration closed, and
- * "closed" has to arrive as a sentence rather than as a stack trace.
+ * Registering is open only where a deployment names the role a new account
+ * gets. The default stack does not, and "closed" has to arrive as a sentence
+ * rather than as a form that can only fail.
  */
-test('creating an account is offered only when this build says so', async ({ page }) => {
-  await page.goto('/auth/login');
+test('registration is closed unless the deployment opens it, and the screen says so', async ({
+  page,
+}) => {
+  await page.goto('/login');
+  await expect(page.getByTestId('login')).toBeVisible();
+  test.skip(
+    (await page.getByTestId('login-signup').count()) > 0,
+    'this deployment sets DONAT_AUTH_SIGNUP_ROLE, so registration is open',
+  );
 
-  const open = page.getByTestId('idp-signup-open');
+  await page.goto('/signup');
+
+  await expect(page.getByTestId('signup-closed')).toContainText(
+    /does not let people register themselves/i,
+  );
+  await expect(page.getByTestId('signup-email')).toHaveCount(0);
+});
+
+test('where registration is open, a new account is signed in by the answer that creates it', async ({
+  page,
+}) => {
+  await page.goto('/login');
+  await expect(page.getByTestId('login')).toBeVisible();
+  const open = page.getByTestId('login-signup');
   test.skip(
     (await open.count()) === 0,
-    'this build has VITE_DONAT_IDP_REGISTRATION off, which is the default',
+    'this deployment sets no DONAT_AUTH_SIGNUP_ROLE, which is the default',
   );
 
   await open.click();
-  await page.getByTestId('idp-signup-email').fill(`e2e-signup-${Date.now()}@example.test`);
-  await page.getByTestId('idp-signup-given').fill('New');
-  await page.getByTestId('idp-signup-submit').click();
+  const email = scratchEmail('signup');
+  await page.getByTestId('signup-email').fill(email);
+  await page.getByTestId('signup-name').fill('E2E Signup');
+  await page.getByTestId('signup-password').fill('e2e-signup-passphrase-2026');
+  await page.getByTestId('signup-submit').click();
 
-  // Either the provider took it, or it refuses self-registration — and both
-  // are said in a sentence rather than left to the console.
-  const notice = page.getByTestId('idp-notice');
-  const error = page.getByTestId('idp-error');
-  await expect(notice.or(error)).toBeVisible({ timeout: 90_000 });
-  if (await error.count()) {
-    await expect(error).toContainText(/does not let people|refused|too many/i);
-  } else {
-    await expect(notice).toContainText(/email/i);
-  }
+  await page.waitForURL((url) => !url.pathname.startsWith('/signup'), { timeout: 30_000 });
+
+  // The same address again is refused, in a sentence.
+  const second = await page.context().browser()!.newContext();
+  const again = await second.newPage();
+  await again.goto('/signup');
+  await again.getByTestId('signup-email').fill(email);
+  await again.getByTestId('signup-password').fill('e2e-signup-passphrase-2026');
+  await again.getByTestId('signup-submit').click();
+  await expect(again.getByTestId('signup-error')).toContainText(/already exists/i);
+  await second.close();
 });
