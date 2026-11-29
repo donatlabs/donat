@@ -47,8 +47,12 @@ and answers, for each expensive job, whether the change can reach it:
   A normal or build dependency carries a change onwards; a dev-dependency
   reaches the dependent's tests and stops;
 - a file a crate reads from outside its own directory (an `include_str!` of an
-  ADR, `workspace_root().join("migrations")`) is that crate too, found by
-  scanning the sources on every run rather than by a list kept by hand;
+  ADR, `workspace_root().join("migrations")`, a check script a test runs) is
+  that crate too, found by scanning the sources on every run rather than by a
+  list kept by hand — including a file the change deletes, which the source
+  still names;
+- a moved file counts at both ends (`git diff --no-renames`): a migration
+  moved under `docs/` is a migration removed;
 - a few top-level directories are named with the jobs they feed (`apps/ui/` →
   the panel job; `migrations/`, `examples/` → every crate's tests and every
   engine tier; `knowledgebase/`, `docs/` → nothing);
@@ -69,7 +73,9 @@ uploaded as an artifact) and run in four shards that need no toolchain.
 shard *i* every *n*-th name, so the shards agree without coordination, each
 test runs exactly once, and every suite is spread over all shards. The
 Petshop suite runs in three shards, each with stands of its own, selected by
-`PETSHOP_SHARD` in `tests-system/conftest.py`. Those shards build their own
+`PETSHOP_SHARD` in `tests-system/conftest.py`; the store-integrity tests, which
+check everything a stand accumulated, run in every shard over that shard's
+stand rather than being split. Those shards build their own
 engine instead of waiting for `conformance-build`: with a warm cache that is
 quicker than the queue.
 

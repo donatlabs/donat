@@ -96,9 +96,11 @@ ENGINE_INPUTS = {
     "scripts/check_": {"checks"},
     "scripts/vendor/": {"checks"},
     "Makefile": {"checks", "wasm", "lending"},
-    # The other workflows run themselves, on their own triggers; the chart and
-    # the Terraform module are deploy.yml's. (`deploy/metadata/` above is the
-    # engine's and comes first.)
+    # The other workflows run themselves, on their own triggers, but two of
+    # the workspace job's checks read every workflow (`--test` names, lint
+    # caps). The chart and the Terraform module are deploy.yml's.
+    # (`deploy/metadata/` above is the engine's and comes first.)
+    ".github/workflows/": {"checks"},
     ".github/": set(),
     "deploy/": set(),
     # The local stand (`make run`) and the variables it is generated from.
@@ -138,9 +140,13 @@ class Workspace:
     reads: dict[str, set[str]] = field(default_factory=dict)
 
 
-def _dep_names(table: dict) -> set[str]:
+def _dep_names(table: dict, inherited: dict) -> set[str]:
+    """Package names a dependency table names, through renames — its own
+    `package =` or, for `workspace = true`, the workspace's."""
     names = set()
     for key, value in table.items():
+        if isinstance(value, dict) and value.get("workspace") is True:
+            value = inherited.get(key, {})
         if isinstance(value, dict) and "package" in value:
             names.add(value["package"])
         else:
@@ -151,6 +157,7 @@ def _dep_names(table: dict) -> set[str]:
 def load_workspace(repo: Path) -> Workspace:
     root = tomllib.loads((repo / "Cargo.toml").read_text())
     members = root["workspace"]["members"]
+    inherited = root["workspace"].get("dependencies", {})
     names: dict[str, str] = {}
     manifests: dict[str, dict] = {}
     for member in members:
@@ -165,9 +172,9 @@ def load_workspace(repo: Path) -> Workspace:
         normal: set[str] = set()
         dev: set[str] = set()
         for table in tables:
-            normal |= _dep_names(table.get("dependencies", {}))
-            normal |= _dep_names(table.get("build-dependencies", {}))
-            dev |= _dep_names(table.get("dev-dependencies", {}))
+            normal |= _dep_names(table.get("dependencies", {}), inherited)
+            normal |= _dep_names(table.get("build-dependencies", {}), inherited)
+            dev |= _dep_names(table.get("dev-dependencies", {}), inherited)
         ws.normal[member] = {by_name[n] for n in normal if n in by_name}
         ws.dev[member] = {by_name[n] for n in dev if n in by_name} - ws.normal[member]
     ws.reads = scan_external_reads(repo, list(names))
@@ -175,9 +182,11 @@ def load_workspace(repo: Path) -> Workspace:
 
 
 # A string literal that climbs out of the directory it is written in, and the
-# argument of a `workspace_root().join(...)`.
+# argument of any `.join("...")` — a test that builds the repository root in a
+# variable of its own and joins `scripts/check_….py` onto it reads that script
+# as surely as one that calls `workspace_root()`.
 _CLIMBING = re.compile(r'"((?:\.\./)+[A-Za-z0-9_.][^"\\]*)"')
-_ROOT_JOIN = re.compile(r'(?:workspace_root|repo_root)\(\)\s*\.join\(\s*"([A-Za-z0-9_.][^"\\]*)"')
+_JOIN = re.compile(r'\.join\(\s*"([A-Za-z0-9_.][^"\\]*)"')
 
 
 def scan_external_reads(repo: Path, members: list[str]) -> dict[str, set[str]]:
@@ -194,8 +203,12 @@ def scan_external_reads(repo: Path, members: list[str]) -> dict[str, set[str]]:
                 # `CARGO_MANIFEST_DIR` join against the crate: try both.
                 candidates.append(source.parent / literal)
                 candidates.append(crate / literal)
-            for literal in _ROOT_JOIN.findall(text):
-                candidates.append(repo / literal)
+            for literal in _JOIN.findall(text):
+                # Only when it names something at the top of the repository:
+                # `.join("fixtures")` is the crate's own directory.
+                top = literal.split("/", 1)[0]
+                if top not in ("crates", "target") and (repo / top).exists():
+                    candidates.append(repo / literal)
             for candidate in candidates:
                 resolved = Path(os.path.normpath(candidate))
                 try:
@@ -208,7 +221,14 @@ def scan_external_reads(repo: Path, members: list[str]) -> dict[str, set[str]]:
                 # holds crates is not a file anybody reads.
                 if any((repo / m).resolve().is_relative_to(resolved) for m in members):
                     continue
-                if not resolved.exists():
+                # A path that does not exist is kept when its top directory
+                # does: the change being classified may be the one that
+                # deleted it, and the source that still reads it is what will
+                # fail. One under a top directory that does not exist is test
+                # data (`../../etc/passwd`), and keeping it would narrow a new
+                # directory of that name from "everything" to one crate.
+                top = relative.parts[0]
+                if top == "target" or not (resolved.exists() or (repo / top).exists()):
                     continue
                 reads.setdefault(relative.as_posix(), set()).add(member)
     return reads
@@ -330,9 +350,12 @@ def changed_paths(base: str, head: str, worktree: bool) -> list[str]:
     """What `head` changed since it left `base`; with `worktree`, also what
     is not committed yet — locally the question is about the work, not only
     the commits."""
-    paths = _git("diff", "--name-only", f"{base}...{head}")
+    # `--no-renames`: a moved file is both a deletion and an addition, and
+    # the place it left can matter more than the place it went —
+    # `migrations/V1.sql` moved under `docs/` is a migration removed.
+    paths = _git("diff", "--name-only", "--no-renames", f"{base}...{head}")
     if worktree:
-        paths += _git("diff", "--name-only", "HEAD")
+        paths += _git("diff", "--name-only", "--no-renames", "HEAD")
         paths += _git("ls-files", "--others", "--exclude-standard")
     return sorted(set(paths))
 
@@ -386,6 +409,7 @@ def self_test() -> int:
         reads={
             "knowledgebase/x/decisions/012-a.md": {"crates/lib"},
             "assets/fonts": {"crates/lonely"},
+            "specs/gone.md": {"crates/lonely"},
         },
     )
     cases = [
@@ -414,7 +438,10 @@ def self_test() -> int:
         ("the engine's own metadata is not the chart's", ["deploy/metadata/tables.yaml"],
          {"lint", "checks", "conformance", "petshop", "lending"},
          "--workspace --exclude x-conformance"),
-        ("another workflow runs itself", [".github/workflows/deploy.yml"], set(), ""),
+        ("another workflow is read by the checks", [".github/workflows/deploy.yml"], {"checks"}, ""),
+        ("release notes run nothing", [".github/release-notes/a.md"], set(), ""),
+        ("a deleted file a crate read is that crate", ["specs/gone.md"],
+         {"lint", "checks"}, "-p x-lonely"),
         ("a check script is the checks", ["scripts/check_app_tests.py"], {"checks"}, ""),
         ("the Makefile builds the wasm core", ["Makefile"], {"checks", "wasm", "lending"}, ""),
         ("an unknown script is everything", ["scripts/new.sh"], set(FLAGS),
@@ -446,6 +473,8 @@ def self_test() -> int:
          "crates/connector-catalog"),
         ("migrations/V20261129170000__donat_auth_event.sql", "crates/server"),
         ("migrations", "crates/conformance"),
+        # Joined onto a root the test computed itself.
+        ("scripts/check_connector_source_identity.py", "crates/connector-catalog"),
     ]:
         if crate not in real.reads.get(path, set()):
             failures += 1

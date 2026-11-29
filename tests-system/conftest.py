@@ -25,14 +25,25 @@ def pytest_report_header(config):  # pragma: no cover - reporting only
     return f"petshop: {resolved.base_url} (providers: {providers}{suffix})"
 
 
+#: Files whose tests are statements about everything the stand accumulated,
+#: not about one scenario. Each shard has a stand of its own, so these run in
+#: every shard, over what that shard's tests left behind; split, each
+#: invariant would be checked against one stand and could pass over a third
+#: of the rows.
+WHOLE_STAND = ("tests/test_store_integrity.py",)
+
+
 def shard_of(nodeids: list[str], index: int, count: int) -> set[str]:
     """The tests shard `index` (1-based) of `count` runs.
 
-    Every n-th test of the sorted list, so each test lands in exactly one
+    Every n-th test of the sorted list, so each scenario lands in exactly one
     shard, the shards agree without talking to each other, and one file's
-    tests are spread over all of them instead of piled into one.
+    tests are spread over all of them instead of piled into one. The
+    `WHOLE_STAND` files run in all of them.
     """
-    return {nodeid for position, nodeid in enumerate(sorted(nodeids)) if position % count == index - 1}
+    whole = {nodeid for nodeid in nodeids if nodeid.split("::", 1)[0] in WHOLE_STAND}
+    split = sorted(set(nodeids) - whole)
+    return whole | {nodeid for position, nodeid in enumerate(split) if position % count == index - 1}
 
 
 def pytest_collection_modifyitems(config, items):
