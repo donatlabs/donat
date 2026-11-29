@@ -1490,6 +1490,7 @@ fn recall_queries_ranks_the_callers_examples() {
                 "tool": "pets_by_category",
                 "arguments": { "category": "dog" },
                 "tags": "",
+                "source": "user",
                 "path": "knowledge/examples/dogs.md",
                 "score": 3
             },
@@ -1498,6 +1499,7 @@ fn recall_queries_ranks_the_callers_examples() {
                 "tool": "pets_lookup",
                 "arguments": { "where": { "status": { "_eq": "sold" } }, "order_by": { "id": "asc" } },
                 "tags": "inventory,sales",
+                "source": "analyst",
                 "path": "knowledge/examples/sold-pets.md",
                 "score": 2
             }
@@ -1872,7 +1874,7 @@ fn an_examples_notes_are_returned_when_it_has_any() {
         ("recall_queries", "matches"),
         ("list_stored_queries", "queries"),
     ] {
-        let def = tool_defs()
+        let def = tool_defs(false)
             .into_iter()
             .find(|def| def["name"] == json!(tool))
             .expect("the tool is defined");
@@ -2477,4 +2479,1026 @@ fn two_tables_of_one_name_are_one_model_the_first_sources() {
     assert_eq!(archivist.tools, ["pets_lookup"]);
     assert!(archivist.tables.is_empty());
     assert_eq!(archivist.schema_text, "");
+}
+
+// ------------------------------------------------------------ stored queries
+
+/// The deployment with `store_query` published to `roles`.
+fn storing(roles: &[&str]) -> Metadata {
+    let mut metadata = deployment();
+    metadata.mcp.context.as_mut().expect("context").store_query = Some(
+        serde_json::from_value(json!({ "permissions": roles })).expect("store_query deserializes"),
+    );
+    metadata
+}
+
+/// `catalogs()` with the engine's own table in `source`.
+fn migrated(source: &str) -> HashMap<String, Catalog> {
+    let mut catalogs = catalogs();
+    let catalog = catalogs.entry(source.to_string()).or_insert(Catalog {
+        tables: BTreeMap::new(),
+        functions: BTreeMap::new(),
+    });
+    catalog.tables.insert(
+        "donat.stored_query".to_string(),
+        TableInfo {
+            schema: "donat".to_string(),
+            name: "stored_query".to_string(),
+            relation_kind: RelationKind::Table,
+            columns: vec![column("id", "uuid")],
+            primary_key: vec!["id".to_string()],
+            unique_keys: vec![],
+            foreign_keys: vec![],
+        },
+    );
+    catalogs
+}
+
+#[test]
+fn store_query_needs_its_table_in_the_store_source() {
+    let metadata = storing(&["user"]);
+    assert_eq!(
+        memory::store_problem(&metadata, &catalogs()).as_deref(),
+        Some(
+            "context.store_query needs donat.stored_query in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
+        )
+    );
+    assert_eq!(memory::store_problem(&metadata, &migrated("default")), None);
+
+    // The table is looked for where the pairs are kept, and nowhere else.
+    let mut elsewhere = storing(&["user"]);
+    elsewhere.sources.push(
+        serde_json::from_value(json!({
+            "name": "archive", "kind": "postgres", "configuration": {}, "tables": []
+        }))
+        .expect("source deserializes"),
+    );
+    elsewhere
+        .mcp
+        .context
+        .as_mut()
+        .and_then(|context| context.store_query.as_mut())
+        .expect("store_query")
+        .source = Some("archive".to_string());
+    let mut both = migrated("default");
+    both.insert(
+        "archive".to_string(),
+        Catalog {
+            tables: BTreeMap::new(),
+            functions: BTreeMap::new(),
+        },
+    );
+    assert_eq!(
+        memory::store_problem(&elsewhere, &both).as_deref(),
+        Some(
+            "context.store_query needs donat.stored_query in source `archive`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
+        )
+    );
+    assert_eq!(
+        memory::store_problem(&elsewhere, &migrated("archive")),
+        None
+    );
+
+    // `donat validate` reads one database. A store source it did not read is
+    // not held to anything here: the boot, which reads every source, is.
+    assert_eq!(
+        memory::store_problem(&elsewhere, &migrated("default")),
+        None
+    );
+
+    // A deployment that stores nothing needs no table.
+    assert_eq!(memory::store_problem(&deployment(), &catalogs()), None);
+}
+
+#[test]
+fn store_query_may_not_be_published_to_the_unauthorized_role() {
+    let metadata = storing(&["user"]);
+    let refusal = "context.store_query is published to `user`, the role an unauthenticated request runs as; a stored query belongs to a person";
+    assert_eq!(
+        memory::unauthorized_store_role(&metadata, Some("user")).as_deref(),
+        Some(refusal)
+    );
+    // Another role is the unauthenticated one, or there is none.
+    assert_eq!(
+        memory::unauthorized_store_role(&metadata, Some("viewer")),
+        None
+    );
+    assert_eq!(memory::unauthorized_store_role(&metadata, None), None);
+    // Nothing to refuse where nobody stores.
+    assert_eq!(
+        memory::unauthorized_store_role(&deployment(), Some("user")),
+        None
+    );
+
+    // The matching is a published tool's: an inherited role over a store role
+    // would be handed the tool, so it may not be the unauthenticated one.
+    let mut inherited = storing(&["user"]);
+    inherited.inherited_roles.push(
+        serde_json::from_value(json!({ "role_name": "guest", "role_set": ["user"] }))
+            .expect("inherited role deserializes"),
+    );
+    assert_eq!(
+        memory::unauthorized_store_role(&inherited, Some("guest")).as_deref(),
+        Some(
+            "context.store_query is published to `guest`, the role an unauthenticated request runs as; a stored query belongs to a person"
+        )
+    );
+}
+
+#[test]
+fn prove_call_matches_prove_without_the_id() {
+    // Every kind of refusal an example can meet, and calls that meet none:
+    // what `store_query` tells a caller is what `donat validate` tells an
+    // analyst about the same call, without the file's id in front.
+    let cases: Vec<(&[&str], &str, Json)> = vec![
+        (&["user"], "pets_lookup", json!({})),
+        (
+            &["viewer"],
+            "pets_lookup_viewer",
+            json!({ "where": { "status": { "_eq": "available" } } }),
+        ),
+        (&["viewer"], "pets_lookup_viewer", json!({ "limit": 6 })),
+        (&["user"], "pets_lookup", json!({ "columns": ["colour"] })),
+        (&["user"], "pets_lookup", json!({ "page": 2 })),
+        (
+            &["writer", "viewer", "writer"],
+            "audit_append",
+            json!({ "objects": [{ "id": 1, "message": "created" }], "returning": ["id"] }),
+        ),
+        (&["user", "viewer"], "pets_available", json!({ "limit": 2 })),
+        (
+            &["user", "viewer"],
+            "pets_available",
+            json!({ "limit": "two", "status": "sold" }),
+        ),
+        (&["user"], "pets_by_category", json!({})),
+        (
+            &["user"],
+            "pets_by_category",
+            json!({ "category": 7, "ids": [1, "two"], "page": null }),
+        ),
+        // A tool nothing publishes is not this proof's to refuse.
+        (&["user"], "pets_archive", json!({})),
+    ];
+    let metadata = deployment();
+    let catalogs = catalogs();
+    let mut refused = 0;
+    for (roles, tool, arguments) in cases {
+        let example = example("case", roles, tool, arguments.clone());
+        let mut expected = Vec::new();
+        examples::prove(&metadata, &catalogs, &example, &mut expected);
+
+        // A saved query's variables are the same for every role, and are
+        // reported once; a table tool is asked once for each role named.
+        let saved = metadata.mcp.tools.iter().any(|saved| saved.name == tool);
+        let mut asked: Vec<&str> = Vec::new();
+        for role in roles {
+            if !asked.contains(role) && !(saved && !asked.is_empty()) {
+                asked.push(role);
+            }
+        }
+        let actual: Vec<String> = asked
+            .iter()
+            .flat_map(|role| {
+                examples::prove_call(&metadata, &catalogs, tool, &example.arguments, role)
+            })
+            .map(|problem| format!("example:case: {problem}"))
+            .collect();
+        assert_eq!(actual, expected, "{tool} {arguments}");
+        refused += usize::from(!expected.is_empty());
+    }
+    assert_eq!(refused, 8, "the cases cover refusals and acceptances");
+
+    // The words a caller is sent.
+    assert_eq!(
+        examples::prove_call(
+            &metadata,
+            &catalogs,
+            "pets_lookup_viewer",
+            json!({ "where": { "status": { "_eq": "available" } } })
+                .as_object()
+                .expect("an object"),
+            "viewer"
+        ),
+        [
+            "tool `pets_lookup_viewer` refuses these arguments for role `viewer`: 'where' contains non-selectable column"
+        ]
+    );
+}
+
+/// `storing(["user"])`, tenanted: `store` is the registry, keyed by a uuid.
+fn tenanted_storing() -> (Metadata, HashMap<String, Catalog>) {
+    let mut metadata = storing(&["user"]);
+    metadata.tenancy = Some(
+        serde_json::from_value(json!({
+            "source": "default",
+            "variable": "X-Donat-Tenant-Id",
+            "key": "tenant_id",
+            "registry": {
+                "table": { "schema": "public", "name": "store" },
+                "key": "id",
+                "status": { "column": "state", "serving": ["active", "trial"] }
+            }
+        }))
+        .expect("tenancy deserializes"),
+    );
+    let mut catalogs = migrated("default");
+    let catalog = catalogs.get_mut("default").expect("the default source");
+    let (key, mut registry) = table("store", &["id", "state"], vec![]);
+    registry.columns[0].pg_type = "uuid".to_string();
+    catalog.tables.insert(key, registry);
+    (metadata, catalogs)
+}
+
+#[test]
+fn a_store_role_is_one_the_block_admits() {
+    let catalog = compile(&storing(&["user"]), &migrated("default")).expect("compiles");
+    assert!(catalog.may_store("user"));
+    // In the context, and not in the block.
+    assert!(!catalog.may_store("viewer"));
+    assert!(!catalog.may_store("writer"));
+    // Outside the context, and a role nothing declares.
+    assert!(!catalog.may_store("status_viewer"));
+    assert!(!catalog.may_store("stranger"));
+
+    // Without the block nobody stores.
+    let catalog = compile(&deployment(), &catalogs()).expect("compiles");
+    assert!(!catalog.may_store("user"));
+    assert!(catalog.store().is_none());
+
+    // The matching is a published tool's: an inherited role over a store role
+    // stores too.
+    let mut inherited = storing(&["user"]);
+    inherited.inherited_roles.push(
+        serde_json::from_value(json!({ "role_name": "lead", "role_set": ["user", "viewer"] }))
+            .expect("inherited role deserializes"),
+    );
+    let catalog = compile(&inherited, &migrated("default")).expect("compiles");
+    assert!(catalog.may_store("lead"));
+
+    // What a call needs is fixed here, once: where the pairs are kept and
+    // which session variable says whose they are, as a session spells it.
+    let mut named = storing(&["user"]);
+    named
+        .mcp
+        .context
+        .as_mut()
+        .and_then(|context| context.store_query.as_mut())
+        .expect("store_query")
+        .subject = "X-Donat-Employee-Id".to_string();
+    let catalog = compile(&named, &migrated("default")).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    assert_eq!(store.source(), "default");
+    assert_eq!(store.subject(), "x-donat-employee-id");
+}
+
+#[test]
+fn the_store_statement_untenanted() {
+    let catalog = compile(&storing(&["user"]), &migrated("default")).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    assert!(store.serving_statuses().is_none());
+    insta::assert_snapshot!(store.statement());
+}
+
+#[test]
+fn the_store_statement_tenanted() {
+    let (metadata, catalogs) = tenanted_storing();
+    let catalog = compile(&metadata, &catalogs).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    assert_eq!(
+        store.serving_statuses(),
+        Some(&["active".to_string(), "trial".to_string()][..])
+    );
+    insta::assert_snapshot!(store.statement());
+}
+
+#[test]
+fn a_tenanted_store_needs_the_registry_it_is_gated_by() {
+    let (metadata, mut catalogs) = tenanted_storing();
+    let catalog = catalogs.get_mut("default").expect("the default source");
+    let registry = catalog
+        .tables
+        .get_mut("public.store")
+        .expect("the registry");
+    registry.columns.retain(|column| column.name != "state");
+    assert_eq!(
+        compile(&metadata, &catalogs).expect_err("the status column is gone"),
+        ["the registry `public.store` has no column `state`"]
+    );
+    catalog_without(&mut catalogs, "public.store");
+    assert_eq!(
+        compile(&metadata, &catalogs).expect_err("the registry is gone"),
+        ["the tenant registry `public.store` does not exist"]
+    );
+}
+
+fn catalog_without(catalogs: &mut HashMap<String, Catalog>, table: &str) {
+    catalogs
+        .get_mut("default")
+        .expect("the default source")
+        .tables
+        .remove(table);
+}
+
+#[test]
+fn only_a_tool_that_reads_answers_a_question() {
+    // What `store_query` accepts, and what a read serves, is a tool whose
+    // call only reads — the answer `tools/list` gives in `readOnlyHint`.
+    let reads =
+        |metadata: &Metadata, tool: &str| crate::mcp::published_tool_reads_only(metadata, tool);
+    let mut metadata = deployment();
+    // A table tool's query, and a saved query.
+    assert!(reads(&metadata, "pets_lookup"));
+    assert!(reads(&metadata, "pets_available"));
+    assert!(reads(&metadata, "pets_by_category"));
+    // A table tool that inserts, and a name nothing publishes.
+    assert!(!reads(&metadata, "audit_append"));
+    assert!(!reads(&metadata, "nobody_publishes_this"));
+    // A saved operation that is a mutation, a subscription, or no document.
+    for document in [
+        "mutation ($limit: Int) { delete_pet(where: {id: {_gt: $limit}}) { affected_rows } }",
+        "subscription { pet { id } }",
+        "query {",
+        "",
+    ] {
+        metadata.query_collections[0].definition.queries[0].query = document.to_string();
+        assert!(!reads(&metadata, "pets_available"), "{document}");
+    }
+    // An action, whatever its handler does.
+    metadata.mcp.tools[1].source = serde_json::from_value(json!({ "action": "reserve_pet" }))
+        .expect("tool source deserializes");
+    assert!(!reads(&metadata, "pets_by_category"));
+}
+
+#[test]
+fn tags_are_split_on_commas_and_the_empty_ones_dropped() {
+    assert_eq!(memory::split_tags(" a, ,b "), ["a", "b"]);
+    assert_eq!(memory::split_tags("sales"), ["sales"]);
+    assert_eq!(
+        memory::split_tags("inventory, sales,"),
+        ["inventory", "sales"]
+    );
+    assert_eq!(memory::split_tags(""), Vec::<String>::new());
+    assert_eq!(memory::split_tags(" , ,"), Vec::<String>::new());
+    // Only a comma separates: a space inside a tag is the tag's, and is what
+    // the tag rule then refuses.
+    assert_eq!(memory::split_tags("two words,x"), ["two words", "x"]);
+}
+
+#[test]
+fn the_write_tool_says_what_it_does() {
+    let def = memory::store_query_def();
+    assert_eq!(def["name"], json!("store_query"));
+    // Not read-only, and nothing is destroyed: the call a store replaces is
+    // kept. Storing the same pair twice is storing it once.
+    assert_eq!(
+        def["annotations"],
+        json!({
+            "title": "Store Query",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(
+        def["inputSchema"]["required"],
+        json!(["nl_query", "tool", "arguments"])
+    );
+    assert_eq!(def["inputSchema"]["additionalProperties"], json!(false));
+    // No argument names whose the pair is.
+    let arguments: Vec<&String> = def["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties")
+        .keys()
+        .collect();
+    assert_eq!(arguments, ["nl_query", "tool", "arguments", "tags"]);
+    assert_eq!(
+        def["outputSchema"],
+        json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"],
+            "additionalProperties": false
+        })
+    );
+    // The ceilings it states are the ones it applies.
+    assert_eq!(
+        def["inputSchema"]["properties"]["nl_query"]["maxLength"],
+        json!(512)
+    );
+    let description = def["description"].as_str().expect("description");
+    assert!(description.contains("expires 90 days"), "{description}");
+    // It is not one of the five read tools, and is never listed among them.
+    for stores in [false, true] {
+        assert!(
+            tool_defs(stores)
+                .iter()
+                .all(|def| def["name"] != json!("store_query"))
+        );
+    }
+}
+
+// ------------------------------------------- recall and list, both sources
+
+/// A pair the caller's agent stored, as it is read back: its path ends in
+/// `handle`.
+fn stored(
+    handle: &str,
+    question: &str,
+    tool: &str,
+    arguments: Json,
+    tags: &[&str],
+) -> tools::StoredPair {
+    tools::StoredPair::new(
+        format!("stored_queries/{handle}"),
+        question.to_string(),
+        tool,
+        arguments.as_object().expect("an object"),
+        &tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>(),
+    )
+}
+
+/// What `recall_queries` answers `role` over the deployment's examples and
+/// `stored`, as (score, source, question) — the best `limit`.
+fn recalled_over(
+    metadata: &Metadata,
+    role: &str,
+    stored: &[tools::StoredPair],
+    question: &str,
+    limit: u64,
+) -> Vec<(u64, String, String)> {
+    let catalog = compile(metadata, &typed_catalogs()).expect("compiles");
+    let view = catalog.view(role).expect("a view");
+    let asked =
+        tools::Recall::parse(&json!({ "arguments": { "question": question, "limit": limit } }))
+            .expect("the arguments are accepted");
+    tools::recall_result(&catalog.examples, view, stored, &asked)["matches"]
+        .as_array()
+        .expect("matches")
+        .iter()
+        .map(|found| {
+            (
+                found["score"].as_u64().expect("a score"),
+                found["source"].as_str().expect("a source").to_string(),
+                found["nl_query"].as_str().expect("a question").to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn recall_ranks_hand_written_first_on_a_tie() {
+    let metadata = with_examples();
+    // "sold dogs by category" shares three words with the dogs example, and
+    // three with this pair: `sold`, `dogs`, and `by` from `order_by`.
+    let pairs = [stored(
+        "1",
+        "Which dogs have we sold?",
+        "pets_lookup",
+        json!({ "where": { "status": { "_eq": "sold" } }, "order_by": { "name": "asc" } }),
+        &[],
+    )];
+    assert_eq!(
+        recalled_over(&metadata, "user", &pairs, "sold dogs by category", 3),
+        [
+            (3, "user".to_string(), "Which dogs do we have?".to_string()),
+            (
+                3,
+                "agent".to_string(),
+                "Which dogs have we sold?".to_string()
+            ),
+            (
+                2,
+                "analyst".to_string(),
+                "Which pets have we sold?".to_string()
+            ),
+        ]
+    );
+    // The tie is broken by who wrote it before it is broken by the question:
+    // a stored pair whose question sorts first still comes second.
+    let pairs = [stored(
+        "1",
+        "A dogs question",
+        "pets_by_category",
+        json!({ "category": "dog" }),
+        &[],
+    )];
+    assert_eq!(
+        recalled_over(&metadata, "user", &pairs, "dogs by category", 2),
+        [
+            (3, "user".to_string(), "Which dogs do we have?".to_string()),
+            (3, "agent".to_string(), "A dogs question".to_string()),
+        ]
+    );
+    // Two stored pairs that tie are ordered by question, then by path.
+    let pairs = [
+        stored("b", "Zebra pets", "zoo", json!({}), &[]),
+        stored("a", "Zebra pets", "zoo", json!({}), &[]),
+        stored("c", "Aardvark pets", "zoo", json!({}), &[]),
+    ];
+    let answer = {
+        let catalog = compile(&metadata, &typed_catalogs()).expect("compiles");
+        let view = catalog.view("writer").expect("a view");
+        let asked = tools::Recall::parse(&json!({ "arguments": { "question": "zoo" } }))
+            .expect("the arguments are accepted");
+        tools::recall_result(&catalog.examples, view, &pairs, &asked)
+    };
+    let paths: Vec<&str> = answer["matches"]
+        .as_array()
+        .expect("matches")
+        .iter()
+        .map(|found| found["path"].as_str().expect("a path"))
+        .collect();
+    assert_eq!(
+        paths,
+        ["stored_queries/c", "stored_queries/a", "stored_queries/b"]
+    );
+}
+
+#[test]
+fn a_stored_pair_can_outrank_a_hand_written_one() {
+    let metadata = with_examples();
+    // The question the user asked before, word for word: five shared words
+    // and the whole question. No example an analyst wrote scores as much.
+    let pairs = [stored(
+        "1",
+        "Which dogs have we sold?",
+        "pets_lookup",
+        json!({ "where": { "status": { "_eq": "sold" } } }),
+        &["sales"],
+    )];
+    assert_eq!(
+        recalled_over(&metadata, "user", &pairs, "Which dogs have we sold?", 2),
+        [
+            (
+                10,
+                "agent".to_string(),
+                "Which dogs have we sold?".to_string()
+            ),
+            (4, "user".to_string(), "Which dogs do we have?".to_string()),
+        ]
+    );
+    // What scores nothing is dropped, whoever wrote it.
+    assert!(recalled_over(&metadata, "user", &pairs, "invoices overdue", 20).is_empty());
+}
+
+#[test]
+fn a_stored_pair_is_served_as_the_agents_with_its_handle_for_a_path() {
+    let metadata = with_examples();
+    let catalog = compile(&metadata, &typed_catalogs()).expect("compiles");
+    let view = catalog.view("user").expect("a view");
+    let pairs = [
+        stored(
+            "2",
+            "How many cats are pending?",
+            "pets_by_category",
+            json!({ "category": "cat" }),
+            &[],
+        ),
+        stored(
+            "1",
+            "Which dogs have we sold?",
+            "pets_lookup",
+            json!({ "where": { "status": { "_eq": "sold" } } }),
+            &["sales", "dogs"],
+        ),
+    ];
+    let list = |source: Option<&str>, limit: usize| -> Vec<String> {
+        tools::stored_queries_result(&catalog.examples, view, &pairs, source, limit)["queries"]
+            .as_array()
+            .expect("queries")
+            .iter()
+            .map(|query| query["path"].as_str().expect("a path").to_string())
+            .collect()
+    };
+    // The examples in id order, then the stored pairs in the order they were
+    // read in: the most recently stored first.
+    assert_eq!(
+        list(None, usize::MAX),
+        [
+            "knowledge/examples/available-pets.md",
+            "knowledge/examples/dogs.md",
+            "knowledge/examples/sold-pets.md",
+            "stored_queries/2",
+            "stored_queries/1",
+        ]
+    );
+    // The limit cuts the whole list, the hand-written examples first.
+    assert_eq!(list(None, 4).len(), 4);
+    assert_eq!(list(None, 4)[3], "stored_queries/2");
+    // `agent` is the stored pairs and nothing else; `user` is never one.
+    assert_eq!(
+        list(Some("agent"), usize::MAX),
+        ["stored_queries/2", "stored_queries/1"]
+    );
+    assert_eq!(list(Some("agent"), 1), ["stored_queries/2"]);
+    assert_eq!(
+        list(Some("user"), usize::MAX),
+        [
+            "knowledge/examples/available-pets.md",
+            "knowledge/examples/dogs.md"
+        ]
+    );
+    assert_eq!(
+        list(Some("analyst"), usize::MAX),
+        ["knowledge/examples/sold-pets.md"]
+    );
+
+    // The row: the tags joined by commas, no notes, the reserved source.
+    assert_eq!(
+        tools::stored_queries_result(&catalog.examples, view, &pairs, Some("agent"), 2)["queries"]
+            [1],
+        json!({
+            "nl_query": "Which dogs have we sold?",
+            "tool": "pets_lookup",
+            "arguments": { "where": { "status": { "_eq": "sold" } } },
+            "tags": "sales,dogs",
+            "source": "agent",
+            "path": "stored_queries/1"
+        })
+    );
+
+    // Whether a list could hold a stored pair decides whether the table is
+    // read at all.
+    let wants = |arguments: Json| {
+        tools::Listing::parse(&json!({ "arguments": arguments }))
+            .expect("the arguments are accepted")
+            .wants_stored()
+    };
+    assert!(wants(json!({})));
+    assert!(wants(json!({ "source": "" })));
+    assert!(wants(json!({ "source": "agent" })));
+    assert!(!wants(json!({ "source": "user" })));
+    assert!(!wants(json!({ "source": "Agent" })));
+}
+
+#[test]
+fn every_row_has_a_source_and_only_a_storing_role_is_told_of_the_agents() {
+    let find = |defs: &[Json], name: &str| -> Json {
+        defs.iter()
+            .find(|def| def["name"] == json!(name))
+            .expect("the tool is defined")
+            .clone()
+    };
+    let (plain, storing) = (tool_defs(false), tool_defs(true));
+    for defs in [&plain, &storing] {
+        // What a match looks like does not depend on who may store.
+        let recall = find(defs, "recall_queries");
+        let row = &recall["outputSchema"]["properties"]["matches"]["items"];
+        assert_eq!(row["properties"]["source"], json!({ "type": "string" }));
+        assert_eq!(
+            row["required"],
+            json!([
+                "nl_query",
+                "tool",
+                "arguments",
+                "tags",
+                "source",
+                "path",
+                "score"
+            ])
+        );
+        let list = find(defs, "list_stored_queries");
+        let row = &list["outputSchema"]["properties"]["queries"]["items"];
+        assert_eq!(
+            row["required"],
+            json!(["nl_query", "tool", "arguments", "tags", "source", "path"])
+        );
+    }
+    let description = |defs: &[Json]| -> String {
+        find(defs, "recall_queries")["description"]
+            .as_str()
+            .expect("a description")
+            .to_string()
+    };
+    let source = |defs: &[Json]| -> String {
+        find(defs, "list_stored_queries")["inputSchema"]["properties"]["source"]["description"]
+            .as_str()
+            .expect("a description")
+            .to_string()
+    };
+    assert_eq!(
+        description(&storing),
+        format!(
+            "{} Examples written for this deployment have the source their file names, or \"user\"; queries you stored have the source \"agent\".",
+            description(&plain)
+        )
+    );
+    assert!(!description(&plain).contains("agent"));
+    assert_eq!(
+        source(&plain),
+        "Only the examples from this source. An example that names none has the source \"user\"."
+    );
+    assert_eq!(
+        source(&storing),
+        "Only the examples from this source. An example that names none has the source \"user\"; a query you stored has the source \"agent\"."
+    );
+    // Nothing else differs between the two listings.
+    for (a, b) in plain.iter().zip(&storing) {
+        if a["name"] != json!("recall_queries") && a["name"] != json!("list_stored_queries") {
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[test]
+fn the_read_statement_untenanted() {
+    let catalog = compile(&storing(&["user"]), &migrated("default")).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    insta::assert_snapshot!(store.read_statement());
+}
+
+#[test]
+fn the_read_statement_tenanted() {
+    let (metadata, catalogs) = tenanted_storing();
+    let catalog = compile(&metadata, &catalogs).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    insta::assert_snapshot!(store.read_statement());
+}
+
+// ------------------------------------------------------------------ expiry
+
+/// An engine state serving `metadata` over `catalogs`, connected to nothing:
+/// enough to ask what a request would be listed and told before any
+/// statement runs.
+fn state_of(
+    metadata: Metadata,
+    catalogs: HashMap<String, Catalog>,
+    unauthorized_role: Option<&str>,
+) -> crate::state::SharedState {
+    // A pool connects when it is first asked for a connection; nothing here
+    // listens, so a statement that did run would fail rather than hang.
+    let url = "postgres://nobody@127.0.0.1:1/unused";
+    let runtimes = metadata
+        .sources
+        .iter()
+        .map(|source| {
+            (
+                source.name.clone(),
+                crate::state::SourceRuntime::Postgres {
+                    url: url.to_string(),
+                    pool: crate::state::make_pool(url).expect("a lazy pool"),
+                    settings: Default::default(),
+                },
+            )
+        })
+        .collect();
+    let engine = crate::state::Engine::compiled(metadata, catalogs, runtimes, true)
+        .expect("the engine snapshot compiles");
+    std::sync::Arc::new(crate::state::AppState {
+        rate_limiter: Default::default(),
+        engine: tokio::sync::RwLock::new(std::sync::Arc::new(engine)),
+        connectors: std::sync::Arc::new(crate::connectors::ConnectorRegistry::empty()),
+        default_url: "postgres://unused".to_string(),
+        unauthorized_role: unauthorized_role.map(str::to_string),
+        oidc: None,
+        stringify_numerics: false,
+        infer_function_permissions: true,
+        jwt: None,
+        auth_hook: None,
+        http: reqwest::Client::new(),
+        allowlist_enabled: false,
+        subscription_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1_000)),
+        subscription_poll_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
+        storage: std::sync::Arc::new(donat_storage::StorageRegistry::default()),
+        external_base_url: String::new(),
+    })
+}
+
+#[test]
+fn the_sweep_waits_an_hour_unless_told_otherwise() {
+    use std::time::Duration;
+    assert_eq!(memory::sweep_interval(None), Duration::from_secs(3_600));
+    assert_eq!(memory::sweep_interval(Some("5")), Duration::from_secs(5));
+    assert_eq!(
+        memory::sweep_interval(Some(" 90 ")),
+        Duration::from_secs(90)
+    );
+    // Never a loop that does not wait.
+    assert_eq!(memory::sweep_interval(Some("0")), Duration::from_secs(1));
+    // What is not a number of seconds is not an instruction.
+    for raw in ["", "soon", "-1", "1.5"] {
+        assert_eq!(
+            memory::sweep_interval(Some(raw)),
+            Duration::from_secs(3_600),
+            "{raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_runs_only_where_a_role_may_store() {
+    let spawned = |metadata: Metadata, catalogs: HashMap<String, Catalog>| async move {
+        let tasks = tokio_util::task::TaskTracker::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        memory::spawn(state_of(metadata, catalogs, None), shutdown.clone(), &tasks).await;
+        let spawned = tasks.len();
+        // Whatever was started stops when it is told to: the loop waits on
+        // the token, and a drain does not wait out an hour.
+        shutdown.cancel();
+        tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(10), tasks.wait())
+            .await
+            .expect("the sweep stops when the deployment is stopping");
+        spawned
+    };
+    // The context tools are published and nobody may store: no loop.
+    assert_eq!(spawned(deployment(), catalogs()).await, 0);
+    // No `context:` section at all: no loop.
+    let mut bare = deployment();
+    bare.mcp.context = None;
+    bare.knowledge = Default::default();
+    assert_eq!(spawned(bare, catalogs()).await, 0);
+    // A role may store: one loop, and it is drainable.
+    assert_eq!(spawned(storing(&["user"]), migrated("default")).await, 1);
+}
+
+// --------------------------------------------------------------- hardening
+
+/// A session of `role`, as `subject` when there is one.
+fn session(role: &str, subject: Option<&str>) -> donat_schema::Session {
+    donat_schema::Session {
+        role: role.to_string(),
+        vars: subject
+            .map(|subject| ("x-donat-user-id".to_string(), subject.to_string()))
+            .into_iter()
+            .collect(),
+        backend_request: false,
+    }
+}
+
+/// The names `tools/list` gives a session, in order.
+async fn listed(state: &crate::state::SharedState, session: &donat_schema::Session) -> Vec<String> {
+    crate::mcp::configured_tool_defs(state, session)
+        .await
+        .as_array()
+        .expect("a list of tools")
+        .iter()
+        .map(|def| def["name"].as_str().expect("a name").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_role_an_unauthenticated_request_runs_as_never_stores_at_request_time() {
+    // The server refuses to boot on this declaration. A host that builds its
+    // engine another way gets the same rule where a request is answered:
+    // `user` is the role nobody-in-particular runs as, and the block names
+    // it. Nothing here is connected, so a statement that ran would fail.
+    let params = |arguments: Json| json!({ "arguments": arguments });
+    let sold = json!({
+        "nl_query": "Which pets have we sold?",
+        "tool": "pets_lookup",
+        "arguments": {}
+    });
+    let public = state_of(storing(&["user"]), migrated("default"), Some("user"));
+    let user = session("user", Some("alice"));
+
+    // It is not listed the write tool, nor told of a source it is never
+    // served.
+    let tools = listed(&public, &user).await;
+    assert!(!tools.contains(&"store_query".to_string()), "{tools:?}");
+    assert!(tools.contains(&"recall_queries".to_string()), "{tools:?}");
+    let defs = crate::mcp::configured_tool_defs(&public, &user).await;
+    assert!(!defs.to_string().contains("\\\"agent\\\""), "{defs}");
+
+    // Calling it anyway is refused as a tool hidden from the role is,
+    // before the arguments are looked at and before anything is written.
+    let refused = memory::call(&public, &user, "store_query", &params(sold.clone()))
+        .await
+        .expect("the name is the engine's");
+    assert_eq!(refused["isError"], json!(true));
+    assert_eq!(
+        refused["content"][0]["text"],
+        json!("tool is not available for this role")
+    );
+    let refused = memory::call(&public, &user, "store_query", &params(json!({ "x": 1 })))
+        .await
+        .expect("the name is the engine's");
+    assert_eq!(
+        refused["content"][0]["text"],
+        json!("tool is not available for this role")
+    );
+
+    // And the two read tools are not answered from the table: they are left
+    // to the tools that read nothing.
+    for name in ["recall_queries", "list_stored_queries"] {
+        let arguments = json!({ "question": "pets" });
+        assert!(
+            memory::call(&public, &user, name, &params(arguments))
+                .await
+                .is_none(),
+            "{name}"
+        );
+    }
+
+    // The same declaration where `user` is a role a token grants: it is
+    // listed the tool, and a call gets as far as the statement — which here
+    // has nothing to run on, and says so without saying what.
+    let private = state_of(storing(&["user"]), migrated("default"), Some("anonymous"));
+    let tools = listed(&private, &user).await;
+    assert_eq!(
+        tools.iter().position(|name| name == "store_query"),
+        Some(5),
+        "{tools:?}"
+    );
+    let failed = memory::call(&private, &user, "store_query", &params(sold))
+        .await
+        .expect("the name is the engine's");
+    assert_eq!(
+        failed["content"][0]["text"],
+        json!("the query could not be stored")
+    );
+    let failed = memory::call(
+        &private,
+        &user,
+        "recall_queries",
+        &params(json!({ "question": "pets" })),
+    )
+    .await
+    .expect("a role that may store is answered where the pairs are read");
+    assert_eq!(
+        failed["content"][0]["text"],
+        json!("stored queries could not be read")
+    );
+    // A role that may not store is not answered there, whoever it is.
+    assert!(
+        memory::call(
+            &private,
+            &session("viewer", Some("alice")),
+            "recall_queries",
+            &params(json!({ "question": "pets" })),
+        )
+        .await
+        .is_none()
+    );
+    // Nor is any other tool, for anyone.
+    assert!(
+        memory::call(&private, &user, "describe_schema", &params(json!({})))
+            .await
+            .is_none()
+    );
+}
+
+#[test]
+fn a_full_memory_of_the_largest_pairs_is_refused_whole_and_fits_with_a_limit() {
+    let metadata = with_examples();
+    let catalog = compile(&metadata, &typed_catalogs()).expect("compiles");
+    let view = catalog.view("user").expect("a view");
+    // Two hundred pairs, each with arguments at the ceiling a store accepts.
+    let filler = "x".repeat(4_000);
+    let pairs: Vec<tools::StoredPair> = (0..200)
+        .map(|n| {
+            stored(
+                &n.to_string(),
+                &format!("Question {n}?"),
+                "pets_lookup",
+                json!({ "where": { "name": { "_eq": filler } } }),
+                &[],
+            )
+        })
+        .collect();
+    let list = |source: Option<&str>, limit: usize| {
+        tools::tool_result(tools::stored_queries_result(
+            &catalog.examples,
+            view,
+            &pairs,
+            source,
+            limit,
+        ))
+    };
+    // Everything at once is more than a tool result may be, and is refused
+    // in the words every oversized result is: nothing is cut silently.
+    let whole = list(None, usize::MAX);
+    assert_eq!(whole["isError"], json!(true));
+    assert_eq!(
+        whole["content"][0]["text"],
+        json!("tool result omitted because it exceeded 1048576 bytes")
+    );
+    // A limit lists the most recently stored, and fits.
+    let recent = list(Some("agent"), 100);
+    assert_eq!(recent["isError"], json!(false));
+    assert_eq!(
+        recent["structuredContent"]["queries"]
+            .as_array()
+            .map(Vec::len),
+        Some(100)
+    );
+    // What recall returns is bounded by its own limit, and always fits.
+    let asked =
+        tools::Recall::parse(&json!({ "arguments": { "question": "question", "limit": 20 } }))
+            .expect("the arguments are accepted");
+    let recalled = tools::tool_result(tools::recall_result(
+        &catalog.examples,
+        view,
+        &pairs,
+        &asked,
+    ));
+    assert_eq!(recalled["isError"], json!(false));
+    assert_eq!(
+        recalled["structuredContent"]["matches"]
+            .as_array()
+            .map(Vec::len),
+        Some(20)
+    );
 }

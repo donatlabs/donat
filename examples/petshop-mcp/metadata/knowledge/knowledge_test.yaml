@@ -237,6 +237,7 @@ tests:
                     where: { status: { _eq: sold } }
                     order_by: { id: asc }
                   tags: inventory,sales
+                  source: analyst
                   path: knowledge/examples/sold-pets.md
                   score: 10
                 - nl_query: Mark pet 4 as sold.
@@ -249,6 +250,7 @@ tests:
                   notes: >-
                     Name the pet by its id. Two pets may share a name, and a
                     `where` on the name would mark every one of them sold.
+                  source: user
                   path: knowledge/examples/mark-pet-sold.md
                   score: 1
       - description: >-
@@ -280,6 +282,7 @@ tests:
                   tool: catalogue_search
                   arguments: { limit: 10 }
                   tags: catalogue
+                  source: analyst, 2026-11 interview with the shop manager
                   path: knowledge/examples/available-pets.md
                   score: 2
 

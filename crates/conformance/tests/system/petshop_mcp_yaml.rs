@@ -1,7 +1,8 @@
 //! The MCP Petshop example's own tests: `*_test.yaml` files beside the
 //! metadata they exercise, run through `donat-testkit` — the runner behind
 //! `donat test`. The example is what an agent is told before it calls a tool:
-//! `knowledge/knowledge_test.yaml` asks the five context tools as each role.
+//! `knowledge/knowledge_test.yaml` asks the five context tools as each role,
+//! and `mcp_test.yaml` stores a pair and asks who is handed it back.
 //! One `#[test]` per file keeps cargo's filtering and parallelism; the last
 //! test refuses a file nobody listed, so a new `_test.yaml` cannot silently go
 //! unrun.
@@ -80,6 +81,7 @@ macro_rules! yaml_files {
 
 yaml_files! {
     knowledge => "knowledge/knowledge_test.yaml",
+    mcp => "mcp_test.yaml",
     public_pet => "databases/default/tables/public_pet_test.yaml",
 }
 

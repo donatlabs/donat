@@ -62,6 +62,32 @@ pub const CONTEXT_TOOL_NAMES: [&str; 5] = [
     "get_context",
 ];
 
+/// The one context tool that writes: it stores a question with the published
+/// tool call that answered it. Published by `context.store_query`, to the
+/// roles that block names. Reserved like the five above, and kept out of
+/// their list, whose length and order are how the read tools are listed.
+pub const STORE_QUERY_TOOL: &str = "store_query";
+/// The source every pair an agent stored is served under. No knowledge file
+/// may claim it: the label is how a reader tells what a person wrote from what
+/// an agent did.
+pub const AGENT_SOURCE: &str = "agent";
+/// The source `donat memory dump` gives every example file it writes. It is a
+/// marker, not a label: a file that still carries it is an agent's call nobody
+/// has read, and it does not load. The person who reviews the file replaces it
+/// with a source of their own, and that edit is the review.
+pub const DUMPED_SOURCE: &str = "stored query";
+/// The schema and the name of the table stored pairs are kept in. The engine's
+/// migrations create it, the engine alone reads and writes it, and no
+/// deployment may track it.
+pub const STORE_TABLE_SCHEMA: &str = "donat";
+pub const STORE_TABLE_NAME: &str = "stored_query";
+/// The session variable that names the person a stored pair belongs to, unless
+/// `context.store_query.subject` names another.
+pub const DEFAULT_STORE_SUBJECT: &str = "X-Donat-User-Id";
+/// The source that holds stored pairs when neither `context.store_query.source`
+/// nor a tenancy declaration names one.
+pub const DEFAULT_STORE_SOURCE: &str = "default";
+
 const RULES_DIR: &str = "rules";
 const EXAMPLES_DIR: &str = "examples";
 const TEST_FILE_SUFFIX: &str = "_test.yaml";
@@ -438,7 +464,7 @@ impl References<'_> {
     /// A tool a file names is a published business tool, published to every
     /// role the file names.
     fn tool(&self, name: &str, roles: &[String]) -> Result<PublishedTool<'_>, String> {
-        if CONTEXT_TOOL_NAMES.contains(&name) {
+        if is_context_tool_name(name) {
             return Err(format!(
                 "tool `{name}` is one of the engine's context tools; name a published business tool"
             ));
@@ -479,6 +505,13 @@ impl References<'_> {
     }
 }
 
+/// Whether `name` is one the engine serves a context tool under: the five
+/// that read, or the one that writes. None of them is a business tool, and no
+/// published tool may take one.
+pub fn is_context_tool_name(name: &str) -> bool {
+    CONTEXT_TOOL_NAMES.contains(&name) || name == STORE_QUERY_TOOL
+}
+
 /// `<table>.<column>` as its two names, or nothing when the entry is not one
 /// table and one column.
 pub fn split_column(entry: &str) -> Option<(&str, &str)> {
@@ -507,7 +540,215 @@ pub(crate) fn validate_context(context: &crate::types::McpContext) -> Result<(),
             return Err(hidden_in("context.instructions", ch));
         }
     }
+    if let Some(store) = &context.store_query {
+        if store.permissions.is_empty() {
+            return Err("context.store_query must declare at least one role".to_string());
+        }
+        if !is_session_variable(&store.subject) {
+            return Err(format!(
+                "context.store_query.subject `{}` must be a session variable (X-Donat-…)",
+                store.subject
+            ));
+        }
+        // A stored pair belongs to a person. Keyed by a role it would belong
+        // to everyone acting in that role: the shared memory this tool does
+        // not have.
+        if ROLE_VARIABLES.contains(&session_variable_name(&store.subject).as_str()) {
+            return Err(format!(
+                "context.store_query.subject `{}` names a role, not a person: everyone acting in the role would share one memory",
+                store.subject
+            ));
+        }
+    }
     Ok(())
+}
+
+/// The session variables that say which role a request acts in, or may act
+/// in, without their prefix.
+const ROLE_VARIABLES: [&str; 3] = ["role", "default-role", "allowed-roles"];
+
+/// A session variable's name without its prefix, in lower case: the same
+/// variable under `X-Donat-` and under `X-Hasura-`.
+fn session_variable_name(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    ["x-donat-", "x-hasura-"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(&name)
+        .to_string()
+}
+
+/// Why a deployment may not track the table stored pairs are kept in, when
+/// one of its sources does.
+///
+/// A tracked table is a resource: a select permission on it would read what
+/// the tools prove before they serve, and an insert permission would be a
+/// second way to write a pair — one that proves nothing and takes whose it is
+/// from the caller. The table is the engine's whether or not this deployment
+/// lets anyone store yet.
+pub(crate) fn tracked_store_table(metadata: &Metadata) -> Option<String> {
+    let source = metadata.sources.iter().find(|source| {
+        source.tables.iter().any(|entry| {
+            entry.table.schema() == STORE_TABLE_SCHEMA && entry.table.name() == STORE_TABLE_NAME
+        })
+    })?;
+    Some(format!(
+        "table `{STORE_TABLE_SCHEMA}.{STORE_TABLE_NAME}` is tracked in source `{}`; it holds what agents stored through {STORE_QUERY_TOOL}, and only the engine reads or writes it: remove it from the source's tables",
+        source.name
+    ))
+}
+
+/// The source whose database holds what `store_query` records, or nothing
+/// when the deployment publishes no such tool: the one
+/// `context.store_query.source` names, else the tenanted source, else
+/// `default`.
+///
+/// The tenanted source comes first among the defaults because a stored pair
+/// carries the tenant it was stored for, and erasing a tenant is one
+/// connection to one database.
+pub fn stored_query_source(metadata: &Metadata) -> Option<&str> {
+    let store = metadata.mcp.context.as_ref()?.store_query.as_ref()?;
+    Some(match (&store.source, &metadata.tenancy) {
+        (Some(source), _) => source,
+        (None, Some(tenancy)) => &tenancy.source,
+        (None, None) => DEFAULT_STORE_SOURCE,
+    })
+}
+
+/// What `context.store_query` names, checked against the composition that
+/// will serve it: its roles, and the source the pairs are kept in.
+pub(crate) fn validate_store_query_references(metadata: &Metadata) -> Result<(), String> {
+    let Some(context) = &metadata.mcp.context else {
+        return Ok(());
+    };
+    let Some(store) = &context.store_query else {
+        return Ok(());
+    };
+    let declared = crate::roles::declared_roles(metadata);
+    for role in &store.permissions {
+        // A role nothing grants anything to is, most often, a misspelling:
+        // said first, because "not in context.permissions" would send the
+        // analyst to add the misspelling there.
+        if !declared.contains(role) {
+            return Err(format!(
+                "context.store_query role `{role}` holds no permission anywhere in this deployment"
+            ));
+        }
+        if !crate::roles::role_admitted(&context.permissions, &metadata.inherited_roles, role) {
+            return Err(format!(
+                "context.store_query role `{role}` is not in context.permissions, so it could store queries it could never recall"
+            ));
+        }
+    }
+    // Nor to a tenant: keyed by the tenant's own variable, a pair would be
+    // everybody's in the tenant.
+    if let Some(tenancy) = &metadata.tenancy
+        && session_variable_name(&tenancy.variable) == session_variable_name(&store.subject)
+    {
+        return Err(format!(
+            "context.store_query.subject `{}` is the tenant of tenancy.yaml, not a person: everyone in the tenant would share one memory",
+            store.subject
+        ));
+    }
+    let Some(name) = stored_query_source(metadata) else {
+        return Ok(());
+    };
+    let Some(source) = metadata.sources.iter().find(|source| source.name == name) else {
+        return Err(format!(
+            "context.store_query.source `{name}` is not a source of this deployment"
+        ));
+    };
+    if source.kind != crate::types::SourceKind::Postgres {
+        return Err(format!(
+            "context.store_query.source `{name}` is not a Postgres source; stored queries are kept in Postgres"
+        ));
+    }
+    if let Some(tenancy) = &metadata.tenancy
+        && tenancy.source != name
+    {
+        return Err(format!(
+            "context.store_query.source must be the tenanted source `{}`, so that erasing a tenant erases what it stored",
+            tenancy.source
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `name` is a session variable: what a verified token or an
+/// authentication hook puts in a session, under either prefix.
+fn is_session_variable(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["x-donat-", "x-hasura-"]
+        .iter()
+        .any(|prefix| name.len() > prefix.len() && name.starts_with(prefix))
+}
+
+/// The question of a pair an agent stores, without the space around it: one
+/// line of at most [`MAX_QUESTION_BYTES`] that holds nothing a reader cannot
+/// see.
+///
+/// What an agent stores is text another call will hand to a model, and nobody
+/// reviewed it. It is held to what a knowledge file's question is held to,
+/// and to one thing more: a question is one line, so a tab is refused with
+/// every other control character.
+pub fn check_stored_question(question: &str) -> Result<&str, String> {
+    const FIELD: &str = "nl_query";
+    let question = question.trim();
+    if question.is_empty() {
+        return Err(format!("{FIELD} must be a non-empty string"));
+    }
+    if question.chars().any(is_line_ending) {
+        return Err(format!("{FIELD} must be one line"));
+    }
+    if question.len() > MAX_QUESTION_BYTES {
+        return Err(format!(
+            "{FIELD} must be at most {MAX_QUESTION_BYTES} bytes"
+        ));
+    }
+    match question
+        .chars()
+        .find(|&ch| ch.is_control() || is_hidden_format_character(ch))
+    {
+        Some(ch) => Err(hidden_in(FIELD, ch)),
+        None => Ok(question),
+    }
+}
+
+/// The tool name of a pair an agent stores: nothing in it a reader cannot
+/// see. Whether it is a tool at all is the engine's to say, and it says so by
+/// repeating the name.
+pub fn check_stored_tool(tool: &str) -> Result<(), String> {
+    visible("tool", tool)
+}
+
+/// The arguments of a pair an agent stores, held to what an example's are: at
+/// most [`MAX_ARGUMENTS_BYTES`] encoded, and no key or string in them that
+/// holds a character a reader cannot see.
+pub fn check_stored_arguments(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    check_arguments(arguments)
+}
+
+/// The tags of a pair an agent stores, held to what an example's are.
+pub fn check_stored_tags(tags: &[String]) -> Result<(), String> {
+    check_tags(tags)
+}
+
+/// The arguments of a tool call that is kept: within their ceiling once
+/// encoded, and visible throughout.
+fn check_arguments(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let encoded = serde_json::to_string(arguments).map_err(|error| error.to_string())?;
+    ceiling("arguments", encoded.len(), MAX_ARGUMENTS_BYTES)?;
+    // Keys and string values alike: the encoded form escapes a control
+    // character but writes a direction override as it is.
+    match arguments
+        .iter()
+        .find_map(|(key, value)| first_hidden(key).or_else(|| hidden_text(value)))
+    {
+        Some(ch) => Err(hidden_in("arguments", ch)),
+        None => Ok(()),
+    }
 }
 
 /// The ceilings on a whole `knowledge/` directory, or on a whole composition.
@@ -668,21 +909,25 @@ fn parse_example(id: String, path: &Path, text: &str) -> Result<KnowledgeExample
     let (front, notes): (ExampleFrontMatter, String) = parse_file(text)?;
     one_line("question", &front.question, MAX_QUESTION_BYTES)?;
     visible("tool", &front.tool)?;
-    let encoded = serde_json::Value::Object(front.arguments.clone()).to_string();
-    ceiling("arguments", encoded.len(), MAX_ARGUMENTS_BYTES)?;
-    // Keys and string values alike: the encoded form escapes a control
-    // character but writes a direction override as it is.
-    if let Some(ch) = front
-        .arguments
-        .iter()
-        .find_map(|(key, value)| first_hidden(key).or_else(|| hidden_text(value)))
-    {
-        return Err(hidden_in("arguments", ch));
-    }
+    check_arguments(&front.arguments)?;
     check_roles(&front.roles)?;
     check_tags(&front.tags)?;
     if let Some(source) = &front.source {
         one_line("source", source, MAX_SOURCE_BYTES)?;
+        // A file is written by a person. The label an agent's own pairs are
+        // served under is not one it may borrow.
+        if source.trim() == AGENT_SOURCE {
+            return Err(format!(
+                "source `{AGENT_SOURCE}` is reserved for queries an agent stored"
+            ));
+        }
+        // What a dump wrote is an agent's call until a person has read it.
+        // The marker is how the loader knows nobody has.
+        if source.trim() == DUMPED_SOURCE {
+            return Err(format!(
+                "source `{DUMPED_SOURCE}` marks a file `donat memory dump` wrote from what an agent stored, and nobody has reviewed it: read the question and the call, and when they are what you would have written, set a source of your own"
+            ));
+        }
     }
     ceiling("body", notes.len(), MAX_EXAMPLE_BODY_BYTES)?;
     Ok(KnowledgeExample {
@@ -695,6 +940,59 @@ fn parse_example(id: String, path: &Path, text: &str) -> Result<KnowledgeExample
         tags: front.tags,
         source: front.source,
         notes,
+    })
+}
+
+/// What an example file on disk says of itself, as the loader reads it: the
+/// question it asks, the call it pairs with it where the file names one, who
+/// it says wrote it, and the notes below its front matter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExampleOnDisk {
+    pub question: String,
+    pub tool: Option<String>,
+    pub arguments: Option<serde_json::Map<String, serde_json::Value>>,
+    pub source: Option<String>,
+    pub notes: String,
+}
+
+impl ExampleOnDisk {
+    /// Whether `donat memory dump` wrote this file and nobody has reviewed it
+    /// since: its source is still the dump's marker.
+    pub fn is_unreviewed_dump(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|source| source.trim() == DUMPED_SOURCE)
+    }
+}
+
+/// An example file as [`ExampleOnDisk`] — or nothing when `text` is not a file
+/// the loader could read a question from.
+///
+/// For a writer that must not clobber a file: `donat memory dump` rewrites an
+/// example only where the file asks the same question and was itself written
+/// by a dump, and keeps the notes added to it. The split is the loader's own,
+/// so "the same file" means the same thing to both. Only the question is
+/// required: a file with keys an example does not have still says what it
+/// asks.
+pub fn example_on_disk(text: &str) -> Option<ExampleOnDisk> {
+    #[derive(Deserialize)]
+    struct Asked {
+        question: String,
+        #[serde(default)]
+        tool: Option<String>,
+        #[serde(default)]
+        arguments: Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(default)]
+        source: Option<String>,
+    }
+    let FrontMatter { yaml, body, .. } = split_front_matter(text).ok()?;
+    let asked: Asked = serde_yaml::from_str(&yaml).ok()?;
+    Some(ExampleOnDisk {
+        question: asked.question,
+        tool: asked.tool,
+        arguments: asked.arguments,
+        source: asked.source,
+        notes: body,
     })
 }
 
@@ -1091,6 +1389,66 @@ source: analyst, interview with the shop manager
         let knowledge = load_knowledge(&root).expect("nothing to load");
         assert!(!knowledge.is_declared());
         assert!(knowledge.rules.is_empty() && knowledge.examples.is_empty());
+    }
+
+    #[test]
+    fn an_example_file_on_disk_is_read_as_the_loader_reads_it() {
+        let asked = |text: &str| example_on_disk(text).map(|file| (file.question, file.notes));
+        let file = "---\nquestion: Which pets have we sold?\ntool: inventory_lookup\narguments: { limit: 5 }\nroles: [staff]\nsource: analyst\n---\n\nCount refunds as sold.\n";
+        assert_eq!(
+            example_on_disk(file),
+            Some(ExampleOnDisk {
+                question: "Which pets have we sold?".to_string(),
+                tool: Some("inventory_lookup".to_string()),
+                arguments: serde_json::json!({ "limit": 5 }).as_object().cloned(),
+                source: Some("analyst".to_string()),
+                notes: "Count refunds as sold.".to_string(),
+            })
+        );
+        // The split is the loader's: a byte-order mark and blank lines before
+        // the fence, CRLF line endings, a quoted question.
+        assert_eq!(
+            asked("\u{feff}\r\n---\r\nquestion: \"yes: or #no?\"\r\ntool: t\r\n---\r\n"),
+            Some(("yes: or #no?".to_string(), String::new()))
+        );
+        // Only the question is asked for: a file with keys an example does
+        // not have still says what it asks.
+        assert_eq!(
+            example_on_disk("---\nquestion: q\nowner: somebody\n---\nnotes"),
+            Some(ExampleOnDisk {
+                question: "q".to_string(),
+                tool: None,
+                arguments: None,
+                source: None,
+                notes: "notes".to_string(),
+            })
+        );
+        // What is not a file with a question says nothing.
+        for text in [
+            "",
+            "Notes, with no front matter.\n",
+            "---\nquestion: never closed\n",
+            "---\ndescription: a rule\nroles: [staff]\n---\nbody\n",
+            "---\nquestion: [not, text]\n---\n",
+            "---\n: : :\n---\n",
+        ] {
+            assert_eq!(example_on_disk(text), None, "{text:?}");
+        }
+        // A file a dump wrote says so until a person changes its source.
+        let dumped = |source: &str| {
+            example_on_disk(&format!("---\nquestion: q\nsource: {source}\n---\n"))
+                .expect("a file with a question")
+                .is_unreviewed_dump()
+        };
+        assert!(dumped("stored query"));
+        assert!(dumped("\" stored query \""));
+        assert!(!dumped("analyst"));
+        assert!(
+            !example_on_disk("---\nquestion: q\n---\n")
+                .expect("a file with a question")
+                .is_unreviewed_dump()
+        );
+        assert_eq!(DUMPED_SOURCE, "stored query");
     }
 
     #[test]
@@ -1691,6 +2049,7 @@ source: analyst, interview with the shop manager
         let context = |instructions: &str| crate::types::McpContext {
             permissions: vec!["staff".to_string()],
             instructions: Some(instructions.to_string()),
+            store_query: None,
         };
         assert!(validate_context(&context("Prices are in dollars.")).is_ok());
         assert_eq!(
@@ -1777,11 +2136,214 @@ source: analyst, interview with the shop manager
         let context = |instructions: String| crate::types::McpContext {
             permissions: vec!["staff".to_string()],
             instructions: Some(instructions),
+            store_query: None,
         };
         assert!(validate_context(&context(e(750))).is_ok());
         assert_eq!(
             validate_context(&context(e(751))).unwrap_err(),
             "context.instructions is 1502 bytes; at most 1500 are allowed"
+        );
+    }
+
+    #[test]
+    fn agent_source_is_reserved_in_an_example() {
+        let with_source = |source: &str| {
+            example(&format!(
+                "---\nquestion: Which pets are for sale?\ntool: catalogue_search\narguments: {{}}\nroles: [customer]\nsource: {source}\n---\n"
+            ))
+        };
+        // The label says an agent stored the pair, and a file is not an agent.
+        for claimed in ["agent", "\" agent \""] {
+            assert_eq!(
+                with_source(claimed).unwrap_err(),
+                "source `agent` is reserved for queries an agent stored",
+                "{claimed}"
+            );
+        }
+        assert_eq!(AGENT_SOURCE, "agent");
+        // Any other source is the file's to choose, the word included.
+        for own in ["analyst", "agents", "Agent", "stored queries", "an agent"] {
+            assert_eq!(
+                with_source(own)
+                    .expect("the source is free")
+                    .source
+                    .as_deref(),
+                Some(own)
+            );
+        }
+    }
+
+    #[test]
+    fn a_dumped_example_is_refused_until_a_person_sets_its_source() {
+        let with_source = |source: &str| {
+            example(&format!(
+                "---\nquestion: Which pets are for sale?\ntool: catalogue_search\narguments: {{}}\nroles: [customer]\nsource: {source}\n---\n"
+            ))
+        };
+        // What `donat memory dump` writes is an agent's call nobody has read
+        // yet. It does not load as it is: review is the step that refuses.
+        for dumped in ["stored query", "\" stored query \""] {
+            assert_eq!(
+                with_source(dumped).unwrap_err(),
+                "source `stored query` marks a file `donat memory dump` wrote from what an agent stored, and nobody has reviewed it: read the question and the call, and when they are what you would have written, set a source of your own",
+                "{dumped}"
+            );
+        }
+        // Any source the reviewer writes instead is theirs.
+        for reviewed in ["analyst", "reviewed stored query", "Stored Query"] {
+            assert_eq!(
+                with_source(reviewed)
+                    .expect("a reviewed file loads")
+                    .source
+                    .as_deref(),
+                Some(reviewed)
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_question_is_one_visible_line_within_its_ceiling() {
+        // What is kept is the question without the space around it.
+        assert_eq!(
+            check_stored_question("  Which pets have we sold?\n"),
+            Ok("Which pets have we sold?")
+        );
+        for empty in ["", "   ", "\n", " \t "] {
+            assert_eq!(
+                check_stored_question(empty),
+                Err("nl_query must be a non-empty string".to_string()),
+                "{empty:?}"
+            );
+        }
+        for ending in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            assert_eq!(
+                check_stored_question(&format!("Which pets{ending}have we sold?")),
+                Err("nl_query must be one line".to_string()),
+                "{ending:?}"
+            );
+        }
+        // 512 bytes, counted after trimming: 256 two-byte letters fit, one
+        // more does not.
+        let widest = "é".repeat(256);
+        assert_eq!(
+            check_stored_question(&format!(" {widest} ")),
+            Ok(widest.as_str())
+        );
+        assert_eq!(
+            check_stored_question(&"é".repeat(257)),
+            Err("nl_query must be at most 512 bytes".to_string())
+        );
+        // A question is one line, so a tab has no more business in it than
+        // any other control character.
+        for hidden in ["\t", "\u{7}", "\u{1b}", "\u{85}", "\u{202e}", "\u{2066}"] {
+            assert_eq!(
+                check_stored_question(&format!("Which pets{hidden}have we sold?")),
+                Err(
+                    "nl_query contains a control or bidirectional formatting character".to_string()
+                ),
+                "{hidden:?}"
+            );
+        }
+        // What nobody can see is named by its code point, as in a file.
+        assert_eq!(
+            check_stored_question("Which pets\u{200b} have we sold?"),
+            Err("nl_query contains an invisible character (U+200B)".to_string())
+        );
+        assert_eq!(
+            check_stored_question("Which pets have we sold?\u{e0041}"),
+            Err("nl_query contains an invisible character (U+E0041)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_stored_tool_name_is_visible_text() {
+        assert_eq!(check_stored_tool("pets_lookup"), Ok(()));
+        assert_eq!(
+            check_stored_tool("pets\u{202e}lookup"),
+            Err("tool contains a control or bidirectional formatting character".to_string())
+        );
+        assert_eq!(
+            check_stored_tool("pets\u{200d}lookup"),
+            Err("tool contains an invisible character (U+200D)".to_string())
+        );
+    }
+
+    #[test]
+    fn stored_arguments_are_bounded_and_visible() {
+        let arguments = |value: serde_json::Value| match value {
+            serde_json::Value::Object(map) => map,
+            other => panic!("not an object: {other}"),
+        };
+        assert_eq!(
+            check_stored_arguments(&arguments(serde_json::json!({}))),
+            Ok(())
+        );
+        assert_eq!(
+            check_stored_arguments(&arguments(serde_json::json!({
+                "where": { "status": { "_eq": "sold" } },
+                "limit": 5
+            }))),
+            Ok(())
+        );
+        // `{"q":"…"}` is eight bytes around the value: the ceiling is an
+        // example's, on the encoded form.
+        assert_eq!(
+            check_stored_arguments(&arguments(serde_json::json!({ "q": "x".repeat(4_088) }))),
+            Ok(())
+        );
+        assert_eq!(
+            check_stored_arguments(&arguments(serde_json::json!({ "q": "x".repeat(4_089) }))),
+            Err("arguments is 4097 bytes; at most 4096 are allowed".to_string())
+        );
+        // A key or a string value, at any depth.
+        for hidden in [
+            serde_json::json!({ "q": "a\u{202e}b" }),
+            serde_json::json!({ "a\u{7}b": 1 }),
+            serde_json::json!({ "where": { "name": { "_in": ["Rex", "a\u{2067}b"] } } }),
+        ] {
+            assert_eq!(
+                check_stored_arguments(&arguments(hidden.clone())),
+                Err(
+                    "arguments contains a control or bidirectional formatting character"
+                        .to_string()
+                ),
+                "{hidden}"
+            );
+        }
+        assert_eq!(
+            check_stored_arguments(&arguments(serde_json::json!({ "q": "a\u{2060}b" }))),
+            Err("arguments contains an invisible character (U+2060)".to_string())
+        );
+    }
+
+    #[test]
+    fn stored_tags_are_held_to_an_examples_rule() {
+        let tags = |tags: &[&str]| tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
+        assert_eq!(check_stored_tags(&[]), Ok(()));
+        assert_eq!(
+            check_stored_tags(&tags(&["sales", "q3_2026", "pet-shop"])),
+            Ok(())
+        );
+        let many: Vec<String> = (0..17).map(|n| format!("t{n}")).collect();
+        assert_eq!(check_stored_tags(&many[..16]), Ok(()));
+        assert_eq!(
+            check_stored_tags(&many),
+            Err("tags holds 17 tags; at most 16 are allowed".to_string())
+        );
+        assert_eq!(
+            check_stored_tags(&tags(&["two words"])),
+            Err("tag `two words` must be 1 to 32 letters, digits, `-` or `_`".to_string())
+        );
+        assert_eq!(
+            check_stored_tags(&tags(&[&"x".repeat(33)])),
+            Err(format!(
+                "tag `{}` must be 1 to 32 letters, digits, `-` or `_`",
+                "x".repeat(33)
+            ))
+        );
+        assert_eq!(
+            check_stored_tags(&tags(&["a\u{202e}b"])),
+            Err("tags contains a control or bidirectional formatting character".to_string())
         );
     }
 }

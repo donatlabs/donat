@@ -45,6 +45,7 @@ engine serves them to the agent, cut to its role:
 ```
 metadata/
   mcp.yaml                        # gains a `context:` section
+  mcp_test.yaml                   # who is handed back what the assistant stored
   knowledge/
     rules/
       pet-status.md               # customer, staff
@@ -71,14 +72,15 @@ context:
 ```
 
 With it, `customer` and `staff` are listed five read-only tools the engine
-owns, ahead of the published ones. None runs SQL or a model: each answers from
+owns, ahead of the published ones (`staff` gets a sixth, which writes:
+[What the assistant remembers](#what-the-assistant-remembers)). None runs SQL or a model: each answers from
 what was loaded at boot.
 
 | Tool | What the agent gets |
 |---|---|
 | `get_instructions` | Every rule its role may read, as one Markdown text |
-| `recall_queries` | The worked examples most like a question, best first |
-| `list_stored_queries` | Every worked example its role may read |
+| `recall_queries` | The worked examples most like a question, best first — for `staff`, with what the caller's own assistant stored |
+| `list_stored_queries` | Every worked example its role may read — for `staff`, then what the caller's own assistant stored |
 | `describe_schema` | The tables and columns its tools reach, as plain text |
 | `get_context` | That text whole while it is small; the best-matching parts of a large one |
 
@@ -179,6 +181,102 @@ donat test --app-dir . --database-url postgresql://postgres:postgres@localhost:5
 
 (From the repository root, `make app-test APP_DIR=examples/petshop-mcp`.)
 
+## What the assistant remembers
+
+The examples above were written before the shop opened. An assistant that
+answers a question nobody wrote an example for has to work the call out again
+the next time. One block in [`metadata/mcp.yaml`](metadata/mcp.yaml) lets the
+staff assistant keep it:
+
+```yaml
+context:
+  permissions: [customer, staff]
+  store_query:
+    permissions: [staff]
+```
+
+`staff` is now listed a sixth engine tool, `store_query`, and the only one
+that writes. Once a call has answered a question, the assistant stores the
+question — in the user's own words — with the published tool and the arguments
+it used. `recall_queries` and `list_stored_queries` hand the pair back the
+next time, labelled `source: agent`; what an analyst wrote keeps its own
+source, and comes first when the two score alike.
+
+What that block does, and what it cannot be made to do:
+
+- **A pair belongs to the person who stored it.** It is kept for the role, the
+  person and — in a deployment with tenants — the tenant the verified token
+  names, and nothing the call says can name another. Another member of staff
+  asking the same question is not shown it. `X-Donat-User-Id` says who the
+  person is; a request that does not say stores nothing.
+- **Only a call the role could make.** The call is checked as if the assistant
+  made it now: a tool not published to `staff`, or arguments that tool would
+  refuse from `staff`, is refused and nothing is written. It is checked again
+  every time it is read, so a redeploy that takes a tool or a column away from
+  `staff` takes the pairs that used it out of every answer at once — and a
+  redeploy back returns them.
+- **Only a call that reads.** What is stored is the answer to a question, so
+  the tool has to be one that only reads: `inventory_lookup` or
+  `catalogue_search`. `inventory_create` and `inventory_update` are published
+  to `staff` and are refused all the same — a remembered "show the sold pets"
+  must never come back as the call that marks them sold. An analyst may still
+  write an example that names such a tool, as
+  [`mark-pet-sold.md`](metadata/knowledge/examples/mark-pet-sold.md) does: a
+  person reviewed it.
+- **It expires.** Ninety days after it was last stored, a pair is gone.
+- **`customer` remembers nothing**, because the block does not name it, and
+  `anonymous` could not be named at all: a pair belongs to a person, and the
+  engine refuses to start when the role an unauthenticated request runs as
+  may store.
+- **Nothing is shared at run time.** There is no setting that shows one
+  person's pair to a role or to everyone.
+
+The pairs are kept in a table the engine owns, `donat.stored_query`, which
+its migrations create — `docker-compose.yml` already applies them — and which
+no role reads. The person who operates the shop reads it from the command
+line:
+
+```bash
+donat memory list   --source default --metadata-dir metadata
+donat memory forget --source default --metadata-dir metadata --subject alice --confirm alice
+donat memory forget --source default --metadata-dir metadata --expired
+donat memory dump   --source default --metadata-dir metadata --out review/
+```
+
+`forget --expired` removes what has expired. The engine does that itself,
+hourly, while the block above is declared; the command is for a shop that has
+taken the block out, where nothing sweeps any more.
+
+`dump` is how a good pair becomes everybody's: it writes each one as an
+example file like [`sold-pets.md`](metadata/knowledge/examples/sold-pets.md),
+naming the role and nothing about the person. What it writes is an agent's
+call that nobody has read yet, and the engine holds it to that:
+
+- Every dumped file carries `source: stored query`, and **a file that still
+  says so does not load** — `donat validate` and the engine at start both
+  refuse the directory and name the file. Read the question and the call, and
+  when they are what you would have written, replace that line with a source
+  of your own (`source: reviewed by Dana`, or no line at all). That edit is
+  the review.
+- **A file a person wrote or reviewed is never rewritten.** Dumped into
+  `metadata/knowledge/examples`, a pair that asks what
+  [`sold-pets.md`](metadata/knowledge/examples/sold-pets.md) already asks is
+  written beside it under the next free name, and the command says which file
+  it left alone; a pair that repeats an example's call exactly adds nothing
+  and is not written. Only a file an earlier dump wrote, still unreviewed, is
+  rewritten in place, keeping any notes below its front matter.
+
+Dump into a directory of its own, as above, and move in what you keep; or
+dump straight into `metadata/knowledge/examples` and review before anything
+else — until then the directory does not load, for any command. Then commit
+and redeploy: from then on each file is an example the analyst wrote, checked
+for the roles it names like every other. Promotion is a pull request.
+
+[`mcp_test.yaml`](metadata/mcp_test.yaml), beside the declaration, proves the
+refusals: another person does not see a stored pair, a call the role's tool
+refuses — or a call that writes — is not stored, and a role the block does not
+name cannot store.
+
 ## Auth
 
 The MCP request carries the same auth as the rest of the engine: a verified
@@ -264,7 +362,8 @@ curl -s localhost:8080/mcp \
 # result.structuredContent.matches[0]:
 #   {"nl_query":"Which pets have we sold?","tool":"inventory_lookup",
 #    "arguments":{"columns":["id","name","price"],"where":{"status":{"_eq":"sold"}},"order_by":{"id":"asc"}},
-#    "tags":"inventory,sales","path":"knowledge/examples/sold-pets.md","score":10}
+#    "tags":"inventory,sales","source":"analyst",
+#    "path":"knowledge/examples/sold-pets.md","score":10}
 ```
 
 Call the curated inventory lookup tool:

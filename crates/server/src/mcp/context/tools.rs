@@ -9,14 +9,24 @@
 //! rule, an example, a table or a column outside it is not redacted, it is
 //! absent.
 //!
+//! The two that return worked examples return two kinds on one scale: what an
+//! analyst wrote in a knowledge file, and — for a role whose agent may store
+//! ([`super::memory`]) — what the caller's own agent stored. Every row says
+//! which it is, in `source`; the two are scored alike, and on an equal score
+//! the hand-written one comes first.
+//!
 //! The readable result is in `content` as well as in `structuredContent`.
 //! A business tool keeps database values out of `content`, because rows are
 //! untrusted; what these tools return is what the deployment declared at
-//! deploy time, and a client that ignores `structuredContent` has only
-//! `content` to give its model.
+//! deploy time — or what the caller's own agent stored, served to nobody
+//! else — and a client that ignores `structuredContent` has only `content` to
+//! give its model.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
-use donat_metadata::{KnowledgeExample, McpContext, knowledge::CONTEXT_TOOL_NAMES};
+use donat_metadata::{
+    KnowledgeExample, McpContext,
+    knowledge::{AGENT_SOURCE, CONTEXT_TOOL_NAMES},
+};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
 use super::schema_text::{self, Context, ItemType, SchemaItem};
@@ -37,6 +47,21 @@ const MAX_SEARCH_LIMIT: usize = 20;
 const MAX_LIST_LIMIT: usize = 1000;
 /// The source of a worked example whose file names none.
 const DEFAULT_SOURCE: &str = "user";
+
+/// The two tools that return worked examples, and so the two that read what
+/// an agent stored.
+pub(super) const RECALL_QUERIES: &str = "recall_queries";
+pub(super) const LIST_STORED_QUERIES: &str = "list_stored_queries";
+
+/// What `recall_queries` says of itself to every role.
+const RECALL_DESCRIPTION: &str = "Recall worked examples similar to a question. Each match pairs a question with the tool call that answers it: call `tool` with `arguments`, adjusted to the question at hand, and read its `notes` when it has any. Matches are ranked by the words they share with the question. Returns {\"matches\": [...]}.";
+/// And what it adds for a role whose agent may store.
+const RECALL_STORED: &str = " Examples written for this deployment have the source their file names, or \"user\"; queries you stored have the source \"agent\".";
+/// What the `source` of `list_stored_queries` filters by, for every role.
+const SOURCE_DESCRIPTION: &str =
+    "Only the examples from this source. An example that names none has the source \"user\".";
+/// And for a role whose agent may store.
+const SOURCE_DESCRIPTION_STORED: &str = "Only the examples from this source. An example that names none has the source \"user\"; a query you stored has the source \"agent\".";
 
 /// What `initialize` tells a client about the context tools: the order to call
 /// them in.
@@ -89,14 +114,15 @@ fn question_schema(description: &str) -> Json {
 }
 
 /// The properties a worked example is returned with, by both tools that
-/// return one. `notes` is there when the example's file has a body.
+/// return one. `notes` is there when the example's file has a body; `source`
+/// and `path` say where the example came from, whichever tool returns it.
 fn example_properties() -> JsonMap<String, Json> {
     let mut properties = JsonMap::new();
     for name in ["nl_query", "tool"] {
         properties.insert(name.to_string(), json!({ "type": "string" }));
     }
     properties.insert("arguments".to_string(), json!({ "type": "object" }));
-    for name in ["tags", "notes", "path"] {
+    for name in ["tags", "notes", "source", "path"] {
         properties.insert(name.to_string(), json!({ "type": "string" }));
     }
     properties
@@ -104,11 +130,25 @@ fn example_properties() -> JsonMap<String, Json> {
 
 /// The definitions of the five tools as `tools/list` gives them, in the order
 /// they are listed: before every tool the deployment published.
-pub(crate) fn tool_defs() -> Vec<Json> {
+///
+/// `stores` is whether the role's agent may store. What a row looks like does
+/// not depend on it — every match and every listed query has a `source` —
+/// but only such a role is told of the source `agent`: a role that cannot
+/// store is never served a row that has it.
+pub(crate) fn tool_defs(stores: bool) -> Vec<Json> {
     let mut recalled = example_properties();
     recalled.insert("score".to_string(), json!({ "type": "integer" }));
-    let mut stored = example_properties();
-    stored.insert("source".to_string(), json!({ "type": "string" }));
+    let stored = example_properties();
+    let recall_description = if stores {
+        format!("{RECALL_DESCRIPTION}{RECALL_STORED}")
+    } else {
+        RECALL_DESCRIPTION.to_string()
+    };
+    let source_description = if stores {
+        SOURCE_DESCRIPTION_STORED
+    } else {
+        SOURCE_DESCRIPTION
+    };
 
     let defs = vec![
         json!({
@@ -122,8 +162,8 @@ pub(crate) fn tool_defs() -> Vec<Json> {
             )
         }),
         json!({
-            "name": "recall_queries",
-            "description": "Recall worked examples similar to a question. Each match pairs a question with the tool call that answers it: call `tool` with `arguments`, adjusted to the question at hand, and read its `notes` when it has any. Matches are ranked by the words they share with the question. Returns {\"matches\": [...]}.",
+            "name": RECALL_QUERIES,
+            "description": recall_description,
             "annotations": annotations("Recall Queries"),
             "inputSchema": object_schema(
                 json!({
@@ -144,7 +184,7 @@ pub(crate) fn tool_defs() -> Vec<Json> {
                         "type": "array",
                         "items": object_schema(
                             Json::Object(recalled),
-                            &["nl_query", "tool", "arguments", "tags", "path", "score"],
+                            &["nl_query", "tool", "arguments", "tags", "source", "path", "score"],
                         )
                     }
                 }),
@@ -152,14 +192,14 @@ pub(crate) fn tool_defs() -> Vec<Json> {
             )
         }),
         json!({
-            "name": "list_stored_queries",
+            "name": LIST_STORED_QUERIES,
             "description": "List every worked example your role may read, each a question paired with the tool call that answers it and the `notes` its author left, optionally only those from one `source`. Unlike recall_queries, which returns the few most similar to a question, this lists them all. Returns {\"queries\": [...]}.",
             "annotations": annotations("List Stored Queries"),
             "inputSchema": object_schema(
                 json!({
                     "source": {
                         "type": "string",
-                        "description": "Only the examples from this source. An example that names none has the source \"user\"."
+                        "description": source_description
                     },
                     "limit": {
                         "type": "integer",
@@ -265,8 +305,8 @@ pub(crate) struct StoredExample {
     /// The example's question: what equal scores are ordered by.
     question: String,
     document: Document,
-    /// The question, the call that answers it, its tags joined by commas, and
-    /// its notes when it has any.
+    /// The question, the call that answers it, its tags joined by commas, its
+    /// notes when it has any, and where it came from: its `source` and `path`.
     row: JsonMap<String, Json>,
     /// The file's `source`, or `user` when it names none.
     source: String,
@@ -277,45 +317,117 @@ pub(crate) struct StoredExample {
 
 impl StoredExample {
     pub(super) fn new(example: &KnowledgeExample) -> Self {
-        let mut row = JsonMap::new();
-        row.insert("nl_query".to_string(), json!(example.question));
-        row.insert("tool".to_string(), json!(example.tool));
-        row.insert(
-            "arguments".to_string(),
-            Json::Object(example.arguments.clone()),
-        );
-        row.insert("tags".to_string(), json!(example.tags.join(",")));
+        let stem = example.id.strip_prefix("example:").unwrap_or(&example.id);
+        let source = example
+            .source
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SOURCE.to_string());
+        let path = format!("knowledge/examples/{stem}.md");
         // The body of the file is notes for the agent. An example without
         // any has no `notes`, rather than an empty one.
-        if !example.notes.is_empty() {
-            row.insert("notes".to_string(), json!(example.notes));
-        }
-        let stem = example.id.strip_prefix("example:").unwrap_or(&example.id);
+        let notes = (!example.notes.is_empty()).then_some(example.notes.as_str());
         Self {
             question: example.question.clone(),
             document: Document::of_example(example),
-            row,
-            source: example
-                .source
-                .clone()
-                .unwrap_or_else(|| DEFAULT_SOURCE.to_string()),
-            path: format!("knowledge/examples/{stem}.md"),
+            row: pair_row(
+                &example.question,
+                &example.tool,
+                &example.arguments,
+                &example.tags,
+                notes,
+                &source,
+                &path,
+            ),
+            source,
+            path,
+        }
+    }
+}
+
+/// The row both tools say of a pair, whoever wrote it.
+fn pair_row(
+    question: &str,
+    tool: &str,
+    arguments: &JsonMap<String, Json>,
+    tags: &[String],
+    notes: Option<&str>,
+    source: &str,
+    path: &str,
+) -> JsonMap<String, Json> {
+    let mut row = JsonMap::new();
+    row.insert("nl_query".to_string(), json!(question));
+    row.insert("tool".to_string(), json!(tool));
+    row.insert("arguments".to_string(), Json::Object(arguments.clone()));
+    row.insert("tags".to_string(), json!(tags.join(",")));
+    if let Some(notes) = notes {
+        row.insert("notes".to_string(), json!(notes));
+    }
+    row.insert("source".to_string(), json!(source));
+    row.insert("path".to_string(), json!(path));
+    row
+}
+
+/// One pair the caller's own agent stored, as the tools return it: read for
+/// this call, and already proven to be a call the caller's role could make
+/// now ([`super::memory`]). Its source is `agent`, which no knowledge file
+/// may claim, and its path is its handle — there is no file behind it.
+#[derive(Debug)]
+pub(super) struct StoredPair {
+    question: String,
+    document: Document,
+    row: JsonMap<String, Json>,
+    path: String,
+}
+
+impl StoredPair {
+    pub(super) fn new(
+        path: String,
+        question: String,
+        tool: &str,
+        arguments: &JsonMap<String, Json>,
+        tags: &[String],
+    ) -> Self {
+        Self {
+            document: Document::of_call(&question, tool, arguments),
+            row: pair_row(&question, tool, arguments, tags, None, AGENT_SOURCE, &path),
+            question,
+            path,
+        }
+    }
+}
+
+/// Something `recall_queries` may return: an example an analyst wrote, or a
+/// pair the caller's agent stored. Both are matched by the same words.
+#[derive(Clone, Copy)]
+enum Candidate<'a> {
+    Written(&'a StoredExample),
+    Stored(&'a StoredPair),
+}
+
+impl<'a> Candidate<'a> {
+    fn document(self) -> &'a Document {
+        match self {
+            Self::Written(example) => &example.document,
+            Self::Stored(pair) => &pair.document,
         }
     }
 
-    /// The example as `recall_queries` returns it.
-    fn recalled(&self, score: usize) -> Json {
-        let mut row = self.row.clone();
-        row.insert("path".to_string(), json!(self.path));
-        row.insert("score".to_string(), json!(score));
-        Json::Object(row)
+    /// What equal scores are ordered by: a hand-written example before a
+    /// stored pair, then the question, then the path.
+    fn order(self) -> (bool, &'a str, &'a str) {
+        match self {
+            Self::Written(example) => (false, &example.question, &example.path),
+            Self::Stored(pair) => (true, &pair.question, &pair.path),
+        }
     }
 
-    /// The example as `list_stored_queries` returns it.
-    fn listed(&self) -> Json {
-        let mut row = self.row.clone();
-        row.insert("source".to_string(), json!(self.source));
-        row.insert("path".to_string(), json!(self.path));
+    /// The candidate as `recall_queries` returns it.
+    fn recalled(self, score: usize) -> Json {
+        let mut row = match self {
+            Self::Written(example) => example.row.clone(),
+            Self::Stored(pair) => pair.row.clone(),
+        };
+        row.insert("score".to_string(), json!(score));
         Json::Object(row)
     }
 }
@@ -366,7 +478,7 @@ pub(super) fn sent_bytes(result: Json) -> usize {
 
 /// A successful result, or a refusal when both copies of it together are
 /// over the ceiling every tool result is under.
-fn tool_result(result: Json) -> Json {
+pub(super) fn tool_result(result: Json) -> Json {
     let envelope = envelope(result);
     if json_encoded_len(&envelope) > MCP_MAX_TOOL_RESULT_BYTES {
         return tool_err(
@@ -387,23 +499,111 @@ pub(super) fn schema_result(view: &RoleView) -> Json {
     json!({ "schema": view.schema_text })
 }
 
-/// What `list_stored_queries` answers a role: every example in its view, in
-/// id order, or those of one source, cut to `limit`.
+/// What `list_stored_queries` answers a caller: every example in its role's
+/// view, in id order, then `stored` — the pairs the caller's own agent
+/// stored — in the order given, which is the most recently stored first; or
+/// those of one source; cut to `limit`.
 pub(super) fn stored_queries_result(
     examples: &[StoredExample],
     view: &RoleView,
+    stored: &[StoredPair],
     source: Option<&str>,
     limit: usize,
 ) -> Json {
-    let queries: Vec<Json> = view
+    let written = view
         .examples
         .iter()
         .filter_map(|index| examples.get(*index))
         .filter(|example| source.is_none_or(|wanted| example.source == wanted))
+        .map(|example| &example.row);
+    let stored = stored
+        .iter()
+        .filter(|_| source.is_none_or(|wanted| wanted == AGENT_SOURCE))
+        .map(|pair| &pair.row);
+    let queries: Vec<Json> = written
+        .chain(stored)
         .take(limit)
-        .map(StoredExample::listed)
+        .map(|row| Json::Object(row.clone()))
         .collect();
     json!({ "queries": queries })
+}
+
+/// What `recall_queries` answers a caller: the examples in its role's view
+/// and the pairs its own agent stored, ranked together by the words they
+/// share with the question, the best `limit` of them.
+pub(super) fn recall_result(
+    examples: &[StoredExample],
+    view: &RoleView,
+    stored: &[StoredPair],
+    asked: &Recall,
+) -> Json {
+    let question = Question::new(&asked.question);
+    let written = view
+        .examples
+        .iter()
+        .filter_map(|index| examples.get(*index))
+        .map(Candidate::Written);
+    let scored = written
+        .chain(stored.iter().map(Candidate::Stored))
+        .map(|candidate| (question.score(candidate.document()), candidate));
+    let matches: Vec<Json> = search::rank(scored, asked.limit, |candidate| candidate.order())
+        .into_iter()
+        .map(|(score, candidate)| candidate.recalled(score))
+        .collect();
+    json!({ "matches": matches })
+}
+
+/// What a `recall_queries` call asks for, once its arguments are accepted.
+pub(super) struct Recall {
+    question: String,
+    limit: usize,
+}
+
+impl Recall {
+    pub(super) fn parse(params: &Json) -> Result<Self, String> {
+        let args = tool_arguments(params, &["question", "limit"])?;
+        Ok(Self {
+            question: question_arg(&args)?.to_string(),
+            limit: limit_arg(&args, MAX_SEARCH_LIMIT)?.unwrap_or(DEFAULT_RECALL_LIMIT),
+        })
+    }
+}
+
+/// What a `list_stored_queries` call asks for, once its arguments are
+/// accepted.
+pub(super) struct Listing {
+    source: Option<String>,
+    limit: usize,
+}
+
+impl Listing {
+    pub(super) fn parse(params: &Json) -> Result<Self, String> {
+        let args = tool_arguments(params, &["source", "limit"])?;
+        Ok(Self {
+            // An empty source is no filter, as an absent one is.
+            source: optional_string_arg(&args, "source")?
+                .filter(|source| !source.is_empty())
+                .map(str::to_string),
+            limit: limit_arg(&args, MAX_LIST_LIMIT)?.unwrap_or(usize::MAX),
+        })
+    }
+
+    /// Whether the list could hold a pair an agent stored: it is not narrowed
+    /// to a source only a knowledge file has.
+    pub(super) fn wants_stored(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_none_or(|wanted| wanted == AGENT_SOURCE)
+    }
+
+    pub(super) fn result(
+        &self,
+        examples: &[StoredExample],
+        view: &RoleView,
+        stored: &[StoredPair],
+    ) -> Json {
+        stored_queries_result(examples, view, stored, self.source.as_deref(), self.limit)
+    }
 }
 
 fn answer(
@@ -417,35 +617,15 @@ fn answer(
             tool_arguments(params, &[])?;
             Ok(instructions_result(view))
         }
-        "recall_queries" => {
-            let args = tool_arguments(params, &["question", "limit"])?;
-            let question = Question::new(question_arg(&args)?);
-            let limit = limit_arg(&args, MAX_SEARCH_LIMIT)?.unwrap_or(DEFAULT_RECALL_LIMIT);
-            let scored = view
-                .examples
-                .iter()
-                .filter_map(|index| catalog.examples.get(*index))
-                .map(|example| (question.score(&example.document), example));
-            // Equal scores are ordered by the example's question.
-            let matches: Vec<Json> =
-                search::rank(scored, limit, |example| example.question.as_str())
-                    .into_iter()
-                    .map(|(score, example)| example.recalled(score))
-                    .collect();
-            Ok(json!({ "matches": matches }))
-        }
-        "list_stored_queries" => {
-            let args = tool_arguments(params, &["source", "limit"])?;
-            // An empty source is no filter, as an absent one is.
-            let source = optional_string_arg(&args, "source")?.filter(|source| !source.is_empty());
-            let limit = limit_arg(&args, MAX_LIST_LIMIT)?.unwrap_or(usize::MAX);
-            Ok(stored_queries_result(
-                &catalog.examples,
-                view,
-                source,
-                limit,
-            ))
-        }
+        // For a role whose agent stores, these two are answered where the
+        // stored pairs are read ([`super::memory`]); here nothing is stored.
+        RECALL_QUERIES => Ok(recall_result(
+            &catalog.examples,
+            view,
+            &[],
+            &Recall::parse(params)?,
+        )),
+        LIST_STORED_QUERIES => Ok(Listing::parse(params)?.result(&catalog.examples, view, &[])),
         "describe_schema" => {
             tool_arguments(params, &[])?;
             Ok(schema_result(view))
@@ -547,7 +727,7 @@ mod tests {
 
     #[test]
     fn the_five_tools_are_defined_in_the_order_their_names_are_reserved_in() {
-        let defs = tool_defs();
+        let defs = tool_defs(false);
         let names: Vec<&str> = defs
             .iter()
             .map(|def| def["name"].as_str().expect("a tool has a name"))
@@ -577,6 +757,7 @@ mod tests {
         let context = |instructions: Option<&str>| McpContext {
             permissions: vec!["user".to_string()],
             instructions: instructions.map(str::to_string),
+            store_query: None,
         };
         assert_eq!(initialize_instructions(&context(None)), WORKFLOW);
         assert_eq!(initialize_instructions(&context(Some(""))), WORKFLOW);
@@ -598,6 +779,7 @@ mod tests {
         let context = McpContext {
             permissions: vec!["user".to_string()],
             instructions: Some(longest),
+            store_query: None,
         };
         let bytes = initialize_instructions(&context).len();
         assert!(bytes <= 2_000, "initialize.instructions is {bytes} bytes");

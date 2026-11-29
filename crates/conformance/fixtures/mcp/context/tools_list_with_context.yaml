@@ -88,11 +88,13 @@ response:
                   type: string
                 notes:
                   type: string
+                source:
+                  type: string
                 path:
                   type: string
                 score:
                   type: integer
-              required: [nl_query, tool, arguments, tags, path, score]
+              required: [nl_query, tool, arguments, tags, source, path, score]
               additionalProperties: false
         required: [matches]
         additionalProperties: false

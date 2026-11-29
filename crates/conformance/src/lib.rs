@@ -2533,6 +2533,28 @@ impl Running {
         *self.metadata.get_mut() = metadata;
     }
 
+    /// Stop the current child, if one is running, and redeploy what it served
+    /// with one change: `edit` is applied to the metadata the engine was
+    /// started with, and the knowledge files beside it are kept. The next
+    /// request serves the result against the same suite database.
+    pub fn restart_with(&mut self, edit: impl FnOnce(&mut Metadata)) {
+        drop(self.engine.get_mut().take());
+        edit(self.metadata.get_mut());
+    }
+
+    /// The metadata directory the running engine serves, started if it was
+    /// not: what a deploy-time command (`donat memory`, `donat tenancy`) is
+    /// pointed at with `--metadata-dir`.
+    pub fn metadata_dir(&self) -> PathBuf {
+        self.ensure_engine();
+        self.engine
+            .borrow()
+            .as_ref()
+            .expect("the engine is running")
+            ._metadata_dir
+            .clone()
+    }
+
     /// The recording cron webhook stub (only present after
     /// [`Suite::with_cron_webhook`]).
     pub fn cron_webhook(&self) -> &cron_webhook::CronWebhook {
@@ -2668,6 +2690,18 @@ impl Running {
         self.knowledge_files
             .borrow_mut()
             .push((rel.to_string(), text.to_string()));
+    }
+
+    /// Write, rewrite or (with `None`) remove one knowledge file of the next
+    /// deployment: `rel` is its path under `knowledge/`. For a suite that
+    /// redeploys with [`Running::restart_with`]; the running engine, if any,
+    /// keeps serving the directory it was started on.
+    pub fn replace_knowledge_file(&self, rel: &str, text: Option<&str>) {
+        let mut files = self.knowledge_files.borrow_mut();
+        files.retain(|(existing, _)| existing != rel);
+        if let Some(text) = text {
+            files.push((rel.to_string(), text.to_string()));
+        }
     }
 
     /// The recording event webhook stub (only present after
@@ -3738,6 +3772,7 @@ mod tests {
             "jwt",
             "jwt_claims_map",
             "mcp_context",
+            "mcp_stored_queries",
             "mcp_tools",
             "migrate",
             "oidc_login",

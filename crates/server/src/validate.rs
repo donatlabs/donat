@@ -369,8 +369,10 @@ fn validate_tracked_objects(
 /// table and column a rule applies to is one each role the rule names can
 /// reach through the tools published to it, every worked example is a call its
 /// tool accepts for each role it names, and the rules one role may read fit in
-/// one answer. It is the check the engine makes when it builds a snapshot, so
-/// a deployment that passes here starts.
+/// one answer. And the half of `context.store_query`: the source the stored
+/// pairs are kept in holds the table the engine's migrations create. It is
+/// the check the engine makes when it builds a snapshot, so a deployment that
+/// passes here starts.
 ///
 /// The loader already refused unknown roles and unpublished tools. This is
 /// run over the whole deployment and not one source's view of it: `mcp.yaml`
@@ -401,6 +403,9 @@ fn validate_knowledge(
             (None, [only]) => HashMap::from([(only.to_string(), catalog.clone())]),
             (None, _) => HashMap::new(),
         };
+    if let Some(problem) = crate::mcp::store_problem(metadata, &catalogs) {
+        problems.push(format!("$.mcp.context.store_query: {problem}"));
+    }
     if let Err(unprovable) = crate::mcp::compile_context(metadata, &catalogs) {
         problems.extend(
             unprovable

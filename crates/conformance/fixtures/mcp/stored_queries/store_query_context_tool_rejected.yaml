@@ -1,0 +1,29 @@
+description: >
+  A stored pair names a business tool. The engine's own context tools answer
+  about the deployment, not about its data, and a call to one is nothing to
+  remember.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 64
+  method: tools/call
+  params:
+    name: store_query
+    arguments:
+      nl_query: Which examples mention sold pets?
+      tool: recall_queries
+      arguments:
+        question: sold pets
+response:
+  jsonrpc: "2.0"
+  id: 64
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "tool `recall_queries` is one of the engine's context tools; name a published business tool"
