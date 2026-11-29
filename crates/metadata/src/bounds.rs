@@ -188,47 +188,107 @@ pub(crate) fn is_session_variable(name: &str) -> bool {
 /// admits every row of that tenant — every seller's order in one marketplace —
 /// which is precisely the case this whole file exists to make visible.
 pub fn binds_caller(expr: &BoolExp, tenant_variable: Option<&str>) -> bool {
-    fn session_value(value: &serde_json::Value, tenant: Option<&str>) -> bool {
-        match value {
-            serde_json::Value::String(s) => {
-                is_session_variable(s)
-                    && !tenant.is_some_and(|tenant| tenant.eq_ignore_ascii_case(s))
+    walk_binds(expr, tenant_variable, true)
+}
+
+/// Whether an operand is, or holds, a session variable that is not the
+/// tenant's.
+fn session_value(value: &serde_json::Value, tenant: Option<&str>) -> bool {
+    match value {
+        serde_json::Value::String(s) => {
+            is_session_variable(s) && !tenant.is_some_and(|tenant| tenant.eq_ignore_ascii_case(s))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|item| session_value(item, tenant)),
+        _ => false,
+    }
+}
+
+/// The walk behind [`binds_caller`]. `exists_binds` is whether an `_exists`
+/// whose `_where` binds counts as a bound: it does for the question "does
+/// reaching TRUE need a fact about the caller", and it does not for the
+/// question "is every admitted row the caller's", because `_exists` is not
+/// correlated with the row — it is a gate that is open or shut for all of them.
+fn walk_binds(expr: &serde_json::Value, tenant: Option<&str>, exists_binds: bool) -> bool {
+    let serde_json::Value::Object(map) = expr else {
+        return false;
+    };
+    // Several keys in one object are an implicit AND, so any bound arm
+    // bounds the whole — the same rule `_and` gets below.
+    map.iter().any(|(key, value)| match key.as_str() {
+        "_and" | "$and" => match value {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .any(|item| walk_binds(item, tenant, exists_binds)),
+            other => walk_binds(other, tenant, exists_binds),
+        },
+        "_or" | "$or" => match value {
+            serde_json::Value::Array(items) => {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| walk_binds(item, tenant, exists_binds))
             }
-            serde_json::Value::Array(items) => items.iter().any(|item| session_value(item, tenant)),
-            _ => false,
+            other => walk_binds(other, tenant, exists_binds),
+        },
+        // A bound inside a negation is not a bound: `_not` over
+        // `owner = me` admits everybody else's rows.
+        "_not" | "$not" => false,
+        "_exists" => {
+            exists_binds
+                && value
+                    .get("_where")
+                    .is_some_and(|inner| walk_binds(inner, tenant, exists_binds))
+        }
+        // A comparison operator: bound iff the operand names the session.
+        // Anything else is a column or a relationship, and the answer is
+        // whatever its own expression gives.
+        key if key.starts_with('_') || key.starts_with('$') => session_value(value, tenant),
+        _ => walk_binds(value, tenant, exists_binds),
+    })
+}
+
+/// What the shape of a filter proves about whose rows it admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallerDependence {
+    /// Every admitted row is tied to the caller: each arm compares a column
+    /// of the row, or of a row related to it, with a session variable.
+    Bound,
+    /// The filter names no session variable at all: every caller is admitted
+    /// the same rows.
+    Free,
+    /// The filter names the caller and does not bind every row to them — an
+    /// `_or` with an unbound arm, a negated bound, an `_exists` gate. Whether
+    /// two callers read the same rows is not something its shape decides.
+    Undecided,
+}
+
+/// [`binds_caller`] answers conservatively in one direction: "no" may mean
+/// "not provably". A check that refuses in both directions needs both proofs,
+/// and this is them.
+///
+/// `Bound` is stricter than `binds_caller` in one place — an `_exists` is a
+/// gate on the caller, not a bound on the row — and `Free` is the absence of
+/// any session variable, at any depth, under any operator. The tenant variable
+/// is not the caller in either: a number scoped only by tenant is the same
+/// number for every caller in it.
+pub(crate) fn caller_dependence(expr: &BoolExp, tenant_variable: Option<&str>) -> CallerDependence {
+    fn names_session(value: &serde_json::Value, tenant: Option<&str>) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.values().any(|value| names_session(value, tenant))
+            }
+            serde_json::Value::Array(items) => items.iter().any(|item| names_session(item, tenant)),
+            other => session_value(other, tenant),
         }
     }
 
-    fn walk(expr: &serde_json::Value, tenant: Option<&str>) -> bool {
-        let serde_json::Value::Object(map) = expr else {
-            return false;
-        };
-        // Several keys in one object are an implicit AND, so any bound arm
-        // bounds the whole — the same rule `_and` gets below.
-        map.iter().any(|(key, value)| match key.as_str() {
-            "_and" | "$and" => match value {
-                serde_json::Value::Array(items) => items.iter().any(|item| walk(item, tenant)),
-                other => walk(other, tenant),
-            },
-            "_or" | "$or" => match value {
-                serde_json::Value::Array(items) => {
-                    !items.is_empty() && items.iter().all(|item| walk(item, tenant))
-                }
-                other => walk(other, tenant),
-            },
-            // A bound inside a negation is not a bound: `_not` over
-            // `owner = me` admits everybody else's rows.
-            "_not" | "$not" => false,
-            "_exists" => value.get("_where").is_some_and(|inner| walk(inner, tenant)),
-            // A comparison operator: bound iff the operand names the session.
-            // Anything else is a column or a relationship, and the answer is
-            // whatever its own expression gives.
-            key if key.starts_with('_') || key.starts_with('$') => session_value(value, tenant),
-            _ => walk(value, tenant),
-        })
+    if walk_binds(expr, tenant_variable, false) {
+        CallerDependence::Bound
+    } else if names_session(expr, tenant_variable) {
+        CallerDependence::Undecided
+    } else {
+        CallerDependence::Free
     }
-
-    walk(expr, tenant_variable)
 }
 
 /// One permission's worth of what this file checks.

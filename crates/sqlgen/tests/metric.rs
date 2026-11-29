@@ -90,11 +90,13 @@ fn asc(output: usize) -> MetricOrder {
     }
 }
 
+/// Descending as the planner writes it: nulls last, so that a group with no
+/// value for a measure is never the top of a top-N.
 fn desc(output: usize) -> MetricOrder {
     MetricOrder {
         output,
         direction: OrderDirection::Desc,
-        nulls: NullsOrder::First,
+        nulls: NullsOrder::Last,
     }
 }
 
@@ -196,9 +198,11 @@ fn metric_time_bucket_date_cast() {
         order_by: vec![asc(0)],
         ..sale("public")
     });
-    // A date is bucketed as the timestamp of its midnight, with no zone.
+    // A date is bucketed as the timestamp of its midnight, with no zone. It
+    // is projected as itself and cast where it is grouped.
+    assert!(sql.contains(r#""_t0"."sold_on" AS "v0""#), "{sql}");
     assert!(
-        sql.contains(r#"("_t0"."sold_on")::timestamp AS "v0""#),
+        sql.contains(r#"date_trunc('month', ("_t1"."v0")::timestamp) AS "o0""#),
         "{sql}"
     );
     assert!(!sql.contains("AT TIME ZONE"), "{sql}");
@@ -441,12 +445,12 @@ fn metric_order_ties_and_probe() {
     assert!(sql.contains("'truncated', count(*) > 1"), "{sql}");
     // The same order three times: the page, the numbering, the aggregation.
     assert!(
-        sql.contains("ORDER BY 2 DESC NULLS FIRST, 1 ASC NULLS LAST LIMIT"),
+        sql.contains("ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST LIMIT"),
         "{sql}"
     );
     assert!(
         sql.contains(
-            r#"row_number() OVER (ORDER BY "_t2"."o1" DESC NULLS FIRST, "_t2"."o0" ASC NULLS LAST) AS "n""#
+            r#"row_number() OVER (ORDER BY "_t2"."o1" DESC NULLS LAST, "_t2"."o0" ASC NULLS LAST) AS "n""#
         ),
         "{sql}"
     );
@@ -505,10 +509,14 @@ fn metric_like_is_escaped() {
 }
 
 #[test]
-fn metric_request_filters_after_predicate() {
+fn metric_request_filters_are_written_outside_the_predicate() {
     // The role's filter and the tenant are the innermost WHERE; what the
-    // request asked to filter by sits outside it, over projected values, and
-    // can only narrow.
+    // request asked to filter by is written outside it, over projected
+    // values, and can only narrow. This proves where the text is, not where
+    // Postgres evaluates it — the selects are flattened, and a filter on the
+    // base table runs as the table is scanned. That a filter never runs on a
+    // row the predicate hides is proved by executing statements:
+    // `a_request_filter_never_runs_on_a_row_the_predicate_hides`.
     let sql = sql(MetricQuery {
         predicate: Some(BoolExp::And(vec![
             eq("customer_id", "text", json!("c1")),
@@ -559,8 +567,11 @@ fn metric_request_filters_after_predicate() {
         ..sale("public")
     });
     let inner = sql
-        .find(r#"FROM "public"."sale" AS "_t0" WHERE ("_t0"."customer_id" = ('c1')::"text" AND "_t0"."tenant_id" = ('7b0a5c8e-0000-4000-8000-000000000001')::"uuid")) AS "_t1""#)
+        .find(r#"FROM "public"."sale" AS "_t0" WHERE ("_t0"."customer_id" = ('c1')::"text" AND "_t0"."tenant_id" = ('7b0a5c8e-0000-4000-8000-000000000001')::"uuid") OFFSET 0) AS "_t1""#)
         .unwrap_or_else(|| panic!("the permission predicate is the innermost WHERE: {sql}"));
+    // A range on a zoned value converts it, and a conversion can raise: under
+    // a predicate the innermost select is fenced, so the filters run on the
+    // rows it admitted and on no other.
     let outer = sql
         .find(r#"WHERE ("_t1"."v0" IN (('delivered')::"text", ('placed')::"text") AND "_t1"."v1" >= ('2024-02-01')::"timestamp" AND "_t1"."v1" < ('2024-02-10')::"timestamp") GROUP BY 1"#)
         .unwrap_or_else(|| panic!("the request filters sit outside it: {sql}"));
@@ -743,12 +754,25 @@ INSERT INTO sale VALUES
   (5, 'c3', 2,    'placed',     70.50, 1, '2024-03-20T18:00:00Z', '2024-03-20');
 ";
 
+/// The database's own message, which `postgres::Error`'s display hides.
+fn db_message(error: &postgres::Error) -> String {
+    error
+        .as_db_error()
+        .map_or_else(|| error.to_string(), |db| db.message().to_string())
+}
+
 /// Run metric queries over the sales, under a session zone that is neither of
 /// the zones a cube declares, and return each one's result.
 fn run(queries: Vec<MetricQuery>) -> Vec<Json> {
+    run_over("", queries)
+}
+
+/// As [`run`], after `more` has been executed over the sales.
+fn run_over(more: &str, queries: Vec<MetricQuery>) -> Vec<Json> {
     let mut client = postgres_client();
     let mut tx = client.transaction().expect("begin");
     tx.batch_execute(SALES).expect("create the sales");
+    tx.batch_execute(more).expect("change the sales");
     // If a bucket or a rendered value depended on the session's zone, this
     // would move it.
     tx.batch_execute("SET LOCAL TimeZone = 'Asia/Tokyo'")
@@ -759,7 +783,9 @@ fn run(queries: Vec<MetricQuery>) -> Vec<Json> {
             let sql = sql(query);
             let row = tx
                 .query_one(&format!("SELECT ({sql})::text"), &[])
-                .unwrap_or_else(|error| panic!("the statement must run: {error}\n{sql}"));
+                .unwrap_or_else(|error| {
+                    panic!("the statement must run: {}\n{sql}", db_message(&error))
+                });
             let text: String = row.get(0);
             let root: Json = serde_json::from_str(&text).expect("the root is JSON");
             root["metric"].clone()
@@ -990,6 +1016,167 @@ fn a_date_range_is_half_open_in_the_declared_zone() {
     );
 }
 
+/// A sale the role below may not see, in the southern region, whose date no
+/// timestamp can hold and whose instant has no wall-clock time in Tokyo.
+const A_HIDDEN_SALE_OUT_OF_RANGE: &str = "
+INSERT INTO sale VALUES
+  (6, 'c9', 2, 'delivered', 1.00, 1, '294276-12-31T20:00:00Z', '300000-01-01');
+";
+
+/// The role's filter as a relationship: sales of the northern region. A
+/// relationship filter is a semi-join, and a filter on one table is applied
+/// when that table is scanned — before the join — unless something stops it.
+fn northern_sales() -> BoolExp {
+    BoolExp::Relationship {
+        table: table(TEMP, "region"),
+        join: vec![("region_id".into(), "id".into())],
+        predicate: Box::new(eq("code", "text", json!("N-7"))),
+    }
+}
+
+fn wall_clock_compare(slot: usize, op: CompareOp) -> BoolExp {
+    BoolExp::Compare {
+        column: MetricQuery::slot(slot),
+        pg_type: "timestamp".into(),
+        op,
+    }
+}
+
+fn first_quarter(slot: usize) -> BoolExp {
+    BoolExp::And(vec![
+        wall_clock_compare(slot, CompareOp::Gte(Scalar::Json(json!("2024-01-01")))),
+        wall_clock_compare(slot, CompareOp::Lt(Scalar::Json(json!("2024-04-01")))),
+    ])
+}
+
+/// Revenue by month of a time dimension, for the northern sales, under
+/// `row_filter`.
+fn northern_by_month(time: MetricValue, row_filter: BoolExp) -> MetricQuery {
+    MetricQuery {
+        predicate: Some(northern_sales()),
+        values: vec![time, column("amount", "numeric")],
+        row_filter: Some(row_filter),
+        groups: vec![bucket("month", 0, TimeGrain::Month)],
+        measures: vec![aggregate(
+            "revenue",
+            MetricFunction::Sum,
+            Some(1),
+            "numeric",
+        )],
+        order_by: vec![asc(0)],
+        ..sale(TEMP)
+    }
+}
+
+fn sold_on() -> MetricValue {
+    time("sold_on", "date", WallClock::Date)
+}
+
+fn sold_at_in_tokyo() -> MetricValue {
+    time(
+        "sold_at",
+        "timestamptz",
+        WallClock::TimestampTz {
+            zone: "Asia/Tokyo".into(),
+        },
+    )
+}
+
+#[test]
+fn a_request_filter_never_runs_on_a_row_the_predicate_hides() {
+    // A request's filter is written outside the select that holds the role's
+    // predicate, and where it is written is not where it runs: Postgres
+    // flattens the selects and applies a filter on `sale` as it scans `sale`,
+    // before the join that is the predicate. A cast that fails on a hidden
+    // row then fails the caller's statement — an answer about a row the
+    // caller may not see. Each statement here runs over such a row.
+    let northern_months = json!({
+        "rows": [
+            { "month": "2024-01-01T00:00:00", "revenue": 100.0 },
+            { "month": "2024-02-01T00:00:00", "revenue": 30.0 }
+        ],
+        "truncated": false
+    });
+    let january = json!({
+        "rows": [{ "month": "2024-01-01T00:00:00", "revenue": 100.0 }],
+        "truncated": false
+    });
+    let on_the_15th = |op: fn(Vec<Scalar>) -> CompareOp| {
+        wall_clock_compare(0, op(vec![Scalar::Json(json!("2024-01-15"))]))
+    };
+    let results = run_over(
+        A_HIDDEN_SALE_OUT_OF_RANGE,
+        vec![
+            // A `date` is compared as a date and never cast for a filter.
+            northern_by_month(sold_on(), first_quarter(0)),
+            northern_by_month(sold_on(), on_the_15th(CompareOp::In)),
+            northern_by_month(
+                sold_on(),
+                wall_clock_compare(0, CompareOp::Eq(Scalar::Json(json!("2024-01-15")))),
+            ),
+            northern_by_month(
+                sold_on(),
+                wall_clock_compare(0, CompareOp::Lt(Scalar::Json(json!("2024-01-15T00:00:01")))),
+            ),
+            // A `timestamptz` has to be converted to be compared, and the
+            // conversion can fail: the predicate is fenced first.
+            northern_by_month(sold_at_in_tokyo(), first_quarter(0)),
+        ],
+    );
+    assert_eq!(
+        results,
+        [
+            northern_months.clone(),
+            january.clone(),
+            january.clone(),
+            january,
+            northern_months
+        ]
+    );
+}
+
+#[test]
+fn a_date_filter_is_not_fenced_and_a_zoned_one_is() {
+    // The fence is what a zoned filter costs under a row-bounded role: the
+    // request's filters are applied after every visible row is projected, so
+    // no index serves them. A `date` needs no fence, and keeps its index.
+    // The grouped select pages with `LIMIT .. OFFSET 0`; the fence is an
+    // `OFFSET 0` with no `LIMIT` before it, closing the innermost select.
+    let fenced = |sql: &str| {
+        sql.replace(" LIMIT 1001 OFFSET 0)", "")
+            .contains(" OFFSET 0)")
+    };
+    let by_date = sql(northern_by_month(sold_on(), first_quarter(0)));
+    assert!(!fenced(&by_date), "{by_date}");
+    // The raw column is what is compared; the cast is in the select list,
+    // which is computed only for rows every filter admitted.
+    assert!(
+        by_date.contains(r#""_t0"."sold_on" AS "v0""#)
+            && by_date.contains(r#""_t2"."v0" >= ('2024-01-01')::"timestamp""#)
+            && by_date.contains(r#"date_trunc('month', ("_t2"."v0")::timestamp) AS "o0""#),
+        "{by_date}"
+    );
+
+    let zoned = sql(northern_by_month(sold_at_in_tokyo(), first_quarter(0)));
+    assert!(fenced(&zoned), "{zoned}");
+    // No predicate, nothing hidden, no fence.
+    let unbounded = sql(MetricQuery {
+        predicate: None,
+        ..northern_by_month(sold_at_in_tokyo(), first_quarter(0))
+    });
+    assert!(!fenced(&unbounded), "{unbounded}");
+    // A filter that converts nothing needs none either, zoned bucket or not.
+    let by_status = sql(MetricQuery {
+        values: vec![
+            sold_at_in_tokyo(),
+            column("amount", "numeric"),
+            column("status", "text"),
+        ],
+        ..northern_by_month(sold_at_in_tokyo(), eq("v2", "text", json!("delivered")))
+    });
+    assert!(!fenced(&by_status), "{by_status}");
+}
+
 #[test]
 fn every_grain_truncates_to_its_start() {
     let at = |grain: TimeGrain| MetricQuery {
@@ -1118,6 +1305,7 @@ mod planned {
             },
         );
         Catalog {
+            enums: Default::default(),
             tables,
             functions: BTreeMap::new(),
         }
@@ -1172,6 +1360,7 @@ mod planned {
                     { "name": "sale_count", "aggregate": "count" },
                     { "name": "customers", "aggregate": "count_distinct", "column": "customer_id" },
                     { "name": "big_sales", "aggregate": "count", "filter": { "quantity": { "_gt": 1 } } },
+                    { "name": "refunded", "aggregate": "sum", "column": "amount", "filter": { "status": { "_eq": "cancelled" } } },
                     { "name": "average_sale", "ratio": { "numerator": "revenue", "denominator": "sale_count" } }
                 ],
                 "dimensions": [
@@ -1254,7 +1443,12 @@ mod planned {
                 assert_eq!(sql.matches(';').count(), 0, "{sql}");
                 let row = tx
                     .query_one(&format!("SELECT ({sql})::text"), &[])
-                    .unwrap_or_else(|error| panic!("the statement must run: {error}\n{sql}"));
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "the statement must run: {}\n{sql}",
+                            super::db_message(&error)
+                        )
+                    });
                 let text: String = row.get(0);
                 let value: Json = serde_json::from_str(&text).expect("the root is JSON");
                 let metric = &value["metric"];
@@ -1506,6 +1700,57 @@ mod planned {
                 (json!([{ "status": "cancelled", "sale_count": 1 }]), true),
                 (json!([{ "status": "placed", "sale_count": 1 }]), false),
                 (json!([]), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_top_n_by_a_measure_is_not_the_groups_with_no_value() {
+        // `refunded` sums the cancelled sales, and only the northern region
+        // has one: for the southern region and for the sale with no region it
+        // is null. Postgres sorts nulls first when descending, which would
+        // hand back the two empty groups and cut off the one real maximum.
+        let top = |direction: SortDirection, limit: u64| MetricRequest {
+            dimensions: names(&["region"]),
+            order_by: vec![MetricOrderBy {
+                member: "refunded".to_string(),
+                direction,
+            }],
+            limit: Some(limit),
+            ..request(&["refunded"])
+        };
+        let manager = || session("manager", None);
+        let results: Vec<(Json, bool)> = run(vec![
+            (top(SortDirection::Desc, 1), manager()),
+            (top(SortDirection::Desc, 2), manager()),
+            (top(SortDirection::Asc, 1), manager()),
+            (top(SortDirection::Desc, 3), manager()),
+        ])
+        .into_iter()
+        .map(|(_, rows, truncated)| (rows, truncated))
+        .collect();
+        assert_eq!(
+            results,
+            [
+                (json!([{ "region": "North", "refunded": 30.0 }]), true),
+                // The empty groups follow, in the order of the tie-break.
+                (
+                    json!([
+                        { "region": "North", "refunded": 30.0 },
+                        { "region": "South", "refunded": null }
+                    ]),
+                    true
+                ),
+                // Ascending, a null is not the smallest either.
+                (json!([{ "region": "North", "refunded": 30.0 }]), true),
+                (
+                    json!([
+                        { "region": "North", "refunded": 30.0 },
+                        { "region": "South", "refunded": null },
+                        { "region": null, "refunded": null }
+                    ]),
+                    false
+                ),
             ]
         );
     }

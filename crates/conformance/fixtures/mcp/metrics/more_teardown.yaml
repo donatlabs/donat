@@ -1,0 +1,11 @@
+type: bulk
+args:
+- type: run_sql
+  args:
+    sql: |
+      DROP TABLE IF EXISTS label_sale;
+      DROP TABLE IF EXISTS reading;
+      DROP DOMAIN IF EXISTS address;
+      DROP TYPE IF EXISTS mood;
+      DROP TABLE IF EXISTS sale;
+      DROP TABLE IF EXISTS region;

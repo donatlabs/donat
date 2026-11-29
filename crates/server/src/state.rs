@@ -776,6 +776,28 @@ fn metric_candidate_error(
     ))
 }
 
+/// Every time dimension of a cube over `source` whose zone that source's
+/// database does not know, joined into the one error a failed publication
+/// carries — the sentences `donat validate` reports them with.
+fn metric_zone_error(
+    metadata: &Metadata,
+    source: &str,
+    known: &std::collections::HashSet<String>,
+) -> Option<PlanError> {
+    let unknown = crate::validate::unknown_cube_zones(metadata, source, known);
+    if unknown.is_empty() {
+        return None;
+    }
+    Some(PlanError::validation(
+        "cubes",
+        unknown
+            .iter()
+            .map(|problem| problem.strip_prefix("cubes: ").unwrap_or(problem))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
+}
+
 /// Each role's published view, with the deployment's knowledge proven against
 /// it — or the first reason it cannot be served.
 ///
@@ -1816,7 +1838,19 @@ impl AppState {
                         unreachable!("PostgreSQL staging returned a non-PostgreSQL runtime")
                     };
                     let client = pool.get().await?;
-                    (donat_catalog::introspect(&client).await?, runtime)
+                    let catalog = donat_catalog::introspect(&client).await?;
+                    // The loader knows the zones compiled into the engine; a
+                    // statement reads this database's own copy. A zone only the
+                    // engine knows would boot and then fail every request.
+                    let known = crate::validate::database_zones(
+                        &client,
+                        &crate::validate::cube_time_zones(&metadata),
+                    )
+                    .await?;
+                    if let Some(error) = metric_zone_error(&metadata, name, &known) {
+                        return Err(error.into());
+                    }
+                    (catalog, runtime)
                 }
                 SourceKind::Sqlite => {
                     let runtime =
@@ -2090,6 +2124,7 @@ mod snapshot_tests {
         }))
         .expect("metadata deserializes");
         let catalog = Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([(
                 "public.item".to_string(),
                 TableInfo {

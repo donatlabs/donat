@@ -301,6 +301,7 @@ mod tests {
     /// `order_item` references `orders`.
     fn catalogs() -> HashMap<String, Catalog> {
         let catalog = Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([
                 table(
                     "orders",

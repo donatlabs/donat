@@ -81,6 +81,9 @@ pub(crate) struct ContextCatalog {
     /// Every worked example of the deployment as the tools return it, in the
     /// order of `Metadata.knowledge.examples`: a view names its own by index.
     examples: Vec<StoredExample>,
+    /// Whether the deployment publishes the metric tools, so that a schema
+    /// item may be a cube or one of its members.
+    cubes: bool,
 }
 
 impl ContextCatalog {
@@ -88,6 +91,12 @@ impl ContextCatalog {
     /// Whether one role may call them is [`view`](Self::view).
     pub(crate) fn is_published(&self) -> bool {
         self.instructions.is_some()
+    }
+
+    /// The kinds a schema item of this deployment can be: what `get_context`
+    /// accepts as an `item_type`, and lists when it refuses one.
+    pub(crate) fn item_types(&self) -> &'static [&'static str] {
+        schema_text::ItemType::names(self.cubes)
     }
 
     /// The `instructions` of the `initialize` result, when the context tools
@@ -299,6 +308,7 @@ pub(crate) fn compile(
                 metadata.mcp.metrics.is_some(),
             )),
             examples,
+            cubes: metadata.mcp.metrics.is_some(),
         })
     } else {
         Err(problems)

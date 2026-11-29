@@ -45,6 +45,7 @@ fn foreign_key(column: &str, referenced_table: &str) -> ForeignKey {
 /// `pet` references `category`; `order_item` and `audit_log` stand alone.
 fn catalogs() -> HashMap<String, Catalog> {
     let catalog = Catalog {
+        enums: Default::default(),
         tables: BTreeMap::from([
             table("category", &["id", "name"], vec![]),
             table(
@@ -2447,6 +2448,7 @@ fn two_tables_of_one_name_are_one_model_the_first_sources() {
     catalogs.insert(
         "archive".to_string(),
         Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([table("pet", &["id", "archived_on"], vec![])]),
             functions: BTreeMap::new(),
         },

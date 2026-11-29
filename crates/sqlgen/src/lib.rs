@@ -539,8 +539,26 @@ impl Ctx {
             Some(predicate) => format!(" WHERE {}", self.bool_exp(predicate, &base, &base)),
             None => String::new(),
         };
+        // Where a request filter is written is not where it runs: Postgres
+        // flattens these selects and applies a filter on the base table as it
+        // scans it — before a relationship or `_exists` in the predicate has
+        // excluded anything. A filter that can only compare is harmless there.
+        // One that converts a value can raise on a row the caller may not see,
+        // and the error would be an answer about that row; so then the inner
+        // select is fenced (`OFFSET 0`), and nothing outside it runs on a row
+        // the predicate did not admit. The cost: the request's filters are
+        // applied to every visible row after projection, with no index.
+        let fence = if q.predicate.is_some()
+            && q.row_filter
+                .as_ref()
+                .is_some_and(|filter| metric_filter_may_raise(filter, &q.values))
+        {
+            " OFFSET 0"
+        } else {
+            ""
+        };
         let rows = format!(
-            "SELECT {} FROM {}.{} AS {}{predicate}",
+            "SELECT {} FROM {}.{} AS {}{predicate}{fence}",
             projected.join(", "),
             quote_ident(&q.table.schema),
             quote_ident(&q.table.name),
@@ -554,7 +572,15 @@ impl Ctx {
         let mut output_types: Vec<&str> = Vec::new();
         let mut keys: Vec<&str> = Vec::new();
         for group in &q.groups {
-            let value = slot(group.value);
+            let mut value = slot(group.value);
+            if q.values
+                .get(group.value)
+                .is_some_and(|value| matches!(metric_wall_clock(value), Some(WallClock::Date)))
+            {
+                // A cast that can raise, in a select list: computed only for
+                // rows every `WHERE` of the statement has admitted.
+                value = format!("({value})::timestamp");
+            }
             outputs.push(match group.bucket {
                 Some(grain) => format!("date_trunc({}, {value})", quote_lit(grain.as_str())),
                 None => value,
@@ -746,8 +772,11 @@ impl Ctx {
             }
         };
         match wall_clock {
-            None | Some(WallClock::Timestamp) => expression,
-            Some(WallClock::Date) => format!("({expression})::timestamp"),
+            // A date is projected as itself: a request's range compares it
+            // with timestamp bounds through the cross-type operators, which do
+            // not raise and keep the column's index, and it is cast to its
+            // midnight only where it is grouped (`metric_group`).
+            None | Some(WallClock::Timestamp) | Some(WallClock::Date) => expression,
             // The zone is in the statement, so neither the session's nor the
             // server's decides which day a row falls on.
             Some(WallClock::TimestampTz { zone }) => {
@@ -1362,6 +1391,58 @@ impl Ctx {
                 )
             }
         }
+    }
+}
+
+/// The wall-clock reading of a projected metric value, if it is a time
+/// dimension.
+fn metric_wall_clock(value: &MetricValue) -> Option<&WallClock> {
+    match value {
+        MetricValue::Column { wall_clock, .. } | MetricValue::Related { wall_clock, .. } => {
+            wall_clock.as_ref()
+        }
+        MetricValue::Condition(_) => None,
+    }
+}
+
+/// Whether a metric's request filter can raise on the data of a row it is
+/// evaluated on.
+///
+/// A comparison of a projected value with a typed constant cannot: the
+/// constant is cast once, and a `date` slot meets a `timestamp` bound through
+/// the cross-type operators, which do not raise. A slot read in a declared
+/// zone can: `AT TIME ZONE` overflows on an instant whose wall-clock time no
+/// timestamp holds. Anything the planner does not write into a request filter
+/// is answered "yes", so that a new shape is fenced until it is argued for.
+fn metric_filter_may_raise(filter: &BoolExp, values: &[MetricValue]) -> bool {
+    match filter {
+        BoolExp::And(items) | BoolExp::Or(items) => items
+            .iter()
+            .any(|item| metric_filter_may_raise(item, values)),
+        BoolExp::Not(inner) => metric_filter_may_raise(inner, values),
+        BoolExp::Compare { column, op, .. } => {
+            let converts = values
+                .iter()
+                .enumerate()
+                .find(|(index, _)| MetricQuery::slot(*index) == *column)
+                .is_none_or(|(_, value)| {
+                    matches!(
+                        metric_wall_clock(value),
+                        Some(WallClock::TimestampTz { .. })
+                    )
+                });
+            converts
+                || matches!(
+                    op,
+                    CompareOp::CompareColumn { .. }
+                        | CompareOp::CompareColumnRel { .. }
+                        | CompareOp::CompareStepColumn { .. }
+                )
+        }
+        BoolExp::Relationship { .. }
+        | BoolExp::ComputedCompare { .. }
+        | BoolExp::RowFunctionExists { .. }
+        | BoolExp::Exists { .. } => true,
     }
 }
 

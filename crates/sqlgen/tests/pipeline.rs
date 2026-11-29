@@ -70,6 +70,7 @@ fn fixture_catalog() -> Catalog {
         },
     );
     Catalog {
+        enums: Default::default(),
         tables,
         functions: BTreeMap::new(),
     }

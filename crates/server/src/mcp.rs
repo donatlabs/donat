@@ -4841,6 +4841,7 @@ mod tests {
         }))
         .expect("metadata deserializes");
         let catalog = donat_catalog::Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([(
                 "analytics.events".to_string(),
                 donat_catalog::TableInfo {

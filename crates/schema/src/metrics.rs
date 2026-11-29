@@ -663,13 +663,25 @@ enum ValueKind {
         min: i64,
         max: i64,
     },
-    Number,
+    /// A decimal, written out; for a floating-point column also one the
+    /// column can hold, since the database would refuse an overflow in words
+    /// of its own.
+    Number {
+        float: Option<FloatWidth>,
+    },
     Boolean,
     Uuid,
     Date,
     Timestamp,
     /// The text as written; the database casts it to the column's type.
     Text,
+}
+
+/// The width of a floating-point column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatWidth {
+    Single,
+    Double,
 }
 
 impl ValueKind {
@@ -692,7 +704,13 @@ impl ValueKind {
                 min: i64::MIN,
                 max: i64::MAX,
             },
-            "numeric" | "float4" | "float8" => ValueKind::Number,
+            "numeric" => ValueKind::Number { float: None },
+            "float4" => ValueKind::Number {
+                float: Some(FloatWidth::Single),
+            },
+            "float8" => ValueKind::Number {
+                float: Some(FloatWidth::Double),
+            },
             "bool" => ValueKind::Boolean,
             "uuid" => ValueKind::Uuid,
             "date" => ValueKind::Date,
@@ -705,7 +723,7 @@ impl ValueKind {
     fn as_str(self) -> &'static str {
         match self {
             ValueKind::Integer { .. } => "integer",
-            ValueKind::Number => "number",
+            ValueKind::Number { .. } => "number",
             ValueKind::Boolean => "boolean",
             ValueKind::Uuid => "uuid",
             ValueKind::Date => "date",
@@ -730,7 +748,7 @@ impl ValueKind {
                 }
                 Json::from(value)
             }
-            ValueKind::Number => {
+            ValueKind::Number { float } => {
                 let digits = text.strip_prefix('-').unwrap_or(text);
                 let (whole, fraction) = match digits.split_once('.') {
                     Some((whole, fraction)) => (whole, Some(fraction)),
@@ -739,6 +757,16 @@ impl ValueKind {
                 let all_digits =
                     |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
                 if !all_digits(whole) || !fraction.is_none_or(all_digits) {
+                    return None;
+                }
+                // A decimal Rust reads as infinite at the column's width is
+                // one the database would refuse as out of range.
+                let finite = match float {
+                    None => true,
+                    Some(FloatWidth::Single) => text.parse::<f32>().is_ok_and(f32::is_finite),
+                    Some(FloatWidth::Double) => text.parse::<f64>().is_ok_and(f64::is_finite),
+                };
+                if !finite {
                     return None;
                 }
                 Json::from(text)
@@ -778,6 +806,11 @@ impl ValueKind {
     }
 }
 
+/// The character types: a literal cast to one of them cannot fail.
+fn is_text(pg_type: &str) -> bool {
+    matches!(pg_type, "text" | "varchar" | "bpchar" | "citext")
+}
+
 /// `YYYY-MM-DD`, and a day that month has.
 fn is_date(text: &str) -> bool {
     let bytes = text.as_bytes();
@@ -793,6 +826,10 @@ fn is_date(text: &str) -> bool {
     }
     let number = |range: std::ops::Range<usize>| text[range].parse::<u32>().unwrap_or(0);
     let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    // There is no year 0 in the calendar Postgres reads a date in.
+    if year == 0 {
+        return false;
+    }
     let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     let days = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -949,13 +986,19 @@ impl<'a> Planner<'a> {
         } else {
             value.pg_type.as_str()
         };
+        // An enum's labels are in the catalog, so a value that is none of them
+        // is refused here, in this sentence, and not by the database in its.
+        let labels = (kind == ValueKind::Text)
+            .then(|| self.catalog.enums.get(&value.pg_type))
+            .flatten();
         let typed = |text: &str| {
-            kind.scalar(text).ok_or_else(|| {
-                format!(
-                    "Filter value '{text}' for dimension '{dimension}' is not a valid {}",
-                    kind.as_str()
-                )
-            })
+            let invalid = |word: &str| {
+                format!("Filter value '{text}' for dimension '{dimension}' is not a valid {word}")
+            };
+            if labels.is_some_and(|labels| !labels.iter().any(|label| label == text)) {
+                return Err(invalid(&value.pg_type));
+            }
+            kind.scalar(text).ok_or_else(|| invalid(kind.as_str()))
         };
         let one = || match &filter.value {
             None => Err(format!("'{op}' filter requires a value")),
@@ -977,11 +1020,7 @@ impl<'a> Planner<'a> {
         };
         let pattern = |prefix: &str| -> Result<BoolExp, String> {
             let text = one()?;
-            if !matches!(
-                value.pg_type.as_str(),
-                "text" | "varchar" | "bpchar" | "citext"
-            ) || value.wall_clock.is_some()
-            {
+            if !is_text(&value.pg_type) || value.wall_clock.is_some() {
                 return Err(format!(
                     "'{op}' filter requires a text dimension; '{dimension}' is {}",
                     value.pg_type
@@ -1010,6 +1049,66 @@ impl<'a> Planner<'a> {
             FilterOperator::Contains => pattern("%")?,
             FilterOperator::StartsWith => pattern("")?,
         })
+    }
+
+    /// The sentence a request is refused with when the database refused its
+    /// statement as a data exception (SQLSTATE class 22) or a domain's check
+    /// (23514), and a filter value of the request is one the database was
+    /// left to cast: a value for a column of a type this planner does not
+    /// parse — `interval`, `inet`, `time`, `jsonb`, an enum whose labels the
+    /// catalog could not name — is a literal of that type in the statement,
+    /// and a literal that is not one fails the statement before a row is read.
+    ///
+    /// Which value failed is the one the database quotes in `message`, as its
+    /// input-syntax errors do; failing that, the first such value. `None` when
+    /// the request handed the database nothing to cast, and the failure is
+    /// not about the request.
+    pub fn metric_value_refusal(
+        &self,
+        cube: &Cube,
+        request: &MetricRequest,
+        message: &str,
+    ) -> Option<String> {
+        let mut cast: Vec<(&str, &str, String)> = Vec::new();
+        for filter in &request.filters {
+            if matches!(
+                filter.operator,
+                FilterOperator::IsNull
+                    | FilterOperator::IsNotNull
+                    | FilterOperator::Contains
+                    | FilterOperator::StartsWith
+            ) {
+                continue;
+            }
+            let Ok(value) = self.dimension_value(cube, &filter.dimension) else {
+                continue;
+            };
+            // A time, a number, a uuid or a boolean was parsed, a character
+            // type takes any text, and an enum the catalog names was held to
+            // its labels: none of those can fail as a literal.
+            if value.wall_clock.is_some()
+                || ValueKind::of(&value.pg_type, false) != ValueKind::Text
+                || is_text(&value.pg_type)
+                || self.catalog.enums.contains_key(&value.pg_type)
+            {
+                continue;
+            }
+            let texts: Vec<&str> = match &filter.value {
+                Some(FilterValue::One(text)) => vec![text.as_str()],
+                Some(FilterValue::Many(items)) => items.iter().map(String::as_str).collect(),
+                None => Vec::new(),
+            };
+            for text in texts {
+                cast.push((text, filter.dimension.as_str(), value.pg_type.clone()));
+            }
+        }
+        let (text, dimension, pg_type) = cast
+            .iter()
+            .find(|(text, ..)| message.contains(&format!("\"{text}\"")))
+            .or_else(|| cast.first())?;
+        Some(format!(
+            "Filter value '{text}' for dimension '{dimension}' is not a valid {pg_type}"
+        ))
     }
 
     /// Hold a request to its cube: every name it uses is a member of the right
@@ -1261,26 +1360,34 @@ impl<'a> Planner<'a> {
         // The order asked for — or, with none, the first time dimension — and
         // then every remaining group, ascending, so that a tie is never left
         // to the database and a page is the same page twice.
-        let ascending = |output: usize| MetricOrder {
+        //
+        // Nulls sort last in both directions, for every key. A measure is
+        // null for a group it has no value for — a filtered sum over no
+        // matching row, a ratio over zero — and Postgres's default puts nulls
+        // first when descending: a top-N by such a measure would be the empty
+        // groups, with the real maximum cut off behind `truncated`. The
+        // tie-break still decides among them: the grouped outputs are the
+        // statement's `GROUP BY`, so no two rows agree on all of them, null
+        // or not, and the order is total.
+        let ordered = |output: usize, direction: OrderDirection| MetricOrder {
             output,
-            direction: OrderDirection::Asc,
+            direction,
             nulls: NullsOrder::Last,
         };
         let mut order_by: Vec<MetricOrder> = Vec::new();
         for item in &request.order_by {
             let output = position(&item.member).ok_or_else(not_found)?;
-            order_by.push(match item.direction {
-                SortDirection::Asc => ascending(output),
-                SortDirection::Desc => MetricOrder {
-                    output,
-                    direction: OrderDirection::Desc,
-                    nulls: NullsOrder::First,
+            order_by.push(ordered(
+                output,
+                match item.direction {
+                    SortDirection::Asc => OrderDirection::Asc,
+                    SortDirection::Desc => OrderDirection::Desc,
                 },
-            });
+            ));
         }
         for output in 0..groups.len() {
             if !order_by.iter().any(|order| order.output == output) {
-                order_by.push(ascending(output));
+                order_by.push(ordered(output, OrderDirection::Asc));
             }
         }
 
@@ -1551,6 +1658,10 @@ mod tests {
                     col("payload", "bytea"),
                     col("reference", "uuid"),
                     col("tenant_id", "uuid"),
+                    col("mood", "mood"),
+                    col("shade", "shade"),
+                    col("address", "inet"),
+                    col("ratio", "float8"),
                 ],
                 vec![fk("region_id", "region")],
             ),
@@ -1595,6 +1706,12 @@ mod tests {
         HashMap::from([(
             "default".to_string(),
             Catalog {
+                // `shade` is an enum too, of a name two schemas use, so the
+                // catalog does not say which labels it has.
+                enums: BTreeMap::from([(
+                    "mood".to_string(),
+                    vec!["sad".to_string(), "ok".to_string(), "happy".to_string()],
+                )]),
                 tables,
                 functions: BTreeMap::new(),
             },
@@ -2239,7 +2356,9 @@ mod tests {
     }
 
     const ASC: (OrderDirection, NullsOrder) = (OrderDirection::Asc, NullsOrder::Last);
-    const DESC: (OrderDirection, NullsOrder) = (OrderDirection::Desc, NullsOrder::First);
+    // A group whose measure is null — a filtered sum over no matching row, a
+    // ratio over zero — is not the largest: it sorts last in both directions.
+    const DESC: (OrderDirection, NullsOrder) = (OrderDirection::Desc, NullsOrder::Last);
 
     #[test]
     fn the_request_vocabulary_is_spelled_one_way() {
@@ -2599,6 +2718,146 @@ mod tests {
             assert!(matches!(op, CompareOp::IsNull(true)), "{op:?}");
             let (_, op) = comparison(filter("region", FilterOperator::IsNotNull, value)).unwrap();
             assert!(matches!(op, CompareOp::IsNull(false)), "{op:?}");
+        }
+    }
+
+    /// `sales()` with a dimension over each column whose filter values the
+    /// database, not this planner, has the last word on.
+    fn sales_with_cast_dimensions() -> Metadata {
+        let mut cubes = sales();
+        let dimensions = cubes[0]["dimensions"]
+            .as_array_mut()
+            .expect("the cube has dimensions");
+        for (name, column) in [
+            ("mood", "mood"),
+            ("shade", "shade"),
+            ("address", "address"),
+            ("weight", "weight"),
+            ("ratio", "ratio"),
+        ] {
+            dimensions.push(json!({ "name": name, "column": column }));
+        }
+        metadata(cubes)
+    }
+
+    #[test]
+    fn a_value_is_refused_before_the_database_would_refuse_it() {
+        let metadata = sales_with_cast_dimensions();
+        let catalogs = catalogs();
+        let planner = Planner::for_source(&metadata, &metadata.sources[0], &catalogs["default"]);
+        let typed = |dimension: &str, value: &str| {
+            planner
+                .filter_comparison(
+                    &metadata.cubes[0],
+                    &filter(dimension, FilterOperator::Eq, Some(value)),
+                    0,
+                )
+                .map(|_| ())
+        };
+        let invalid = |dimension: &str, value: &str, kind: &str| {
+            Err(format!(
+                "Filter value '{value}' for dimension '{dimension}' is not a valid {kind}"
+            ))
+        };
+        // There is no year 0: Postgres would refuse the literal.
+        assert_eq!(
+            typed("day", "0000-01-01"),
+            invalid("day", "0000-01-01", "date")
+        );
+        assert_eq!(typed("day", "0001-01-01"), Ok(()));
+        for dimension in ["sold_on", "sold_at"] {
+            for value in ["0000-12-31", "0000-12-31T23:00:00"] {
+                assert_eq!(
+                    typed(dimension, value),
+                    invalid(dimension, value, "timestamp")
+                );
+            }
+        }
+        // An enum's labels are the catalog's to name.
+        assert_eq!(typed("mood", "happy"), Ok(()));
+        assert_eq!(typed("mood", "Happy"), invalid("mood", "Happy", "mood"));
+        let many = planner.filter_comparison(
+            &metadata.cubes[0],
+            &MetricFilter {
+                dimension: "mood".to_string(),
+                operator: FilterOperator::In,
+                value: Some(FilterValue::Many(names(&["ok", "elated"]))),
+            },
+            0,
+        );
+        assert_eq!(many.map(|_| ()), invalid("mood", "elated", "mood"));
+        // A float holds what its width holds; `numeric` holds any decimal.
+        let huge = format!("1{}", "0".repeat(400));
+        assert_eq!(typed("ratio", &huge), invalid("ratio", &huge, "number"));
+        assert_eq!(typed("ratio", &"9".repeat(300)), Ok(()));
+        let past_f32 = format!("1{}", "0".repeat(39));
+        assert_eq!(
+            typed("weight", &past_f32),
+            invalid("weight", &past_f32, "number")
+        );
+        assert_eq!(typed("weight", "3.5"), Ok(()));
+        assert_eq!(typed("amount", &huge), Ok(()));
+        // What this planner does not parse it hands on as text.
+        assert_eq!(typed("address", "not an address"), Ok(()));
+        assert_eq!(typed("shade", "anything"), Ok(()));
+    }
+
+    #[test]
+    fn a_value_the_database_refused_is_named_in_the_typed_sentence() {
+        let metadata = sales_with_cast_dimensions();
+        let catalogs = catalogs();
+        let planner = Planner::for_source(&metadata, &metadata.sources[0], &catalogs["default"]);
+        let cube = &metadata.cubes[0];
+        let asking = |filters: Vec<MetricFilter>| MetricRequest {
+            filters,
+            ..request(&["revenue"])
+        };
+        let address = |value: &str| filter("address", FilterOperator::Eq, Some(value));
+        // The value the database quotes is the one named.
+        let request = asking(vec![
+            address("10.0.0.1"),
+            filter("shade", FilterOperator::Eq, Some("teal")),
+            filter("status", FilterOperator::Eq, Some("placed")),
+        ]);
+        assert_eq!(
+            planner.metric_value_refusal(
+                cube,
+                &request,
+                "invalid input value for enum shade: \"teal\""
+            ),
+            Some("Filter value 'teal' for dimension 'shade' is not a valid shade".to_string())
+        );
+        // A message that quotes none of them names the first one cast.
+        assert_eq!(
+            planner.metric_value_refusal(cube, &request, "value for domain violates check"),
+            Some("Filter value '10.0.0.1' for dimension 'address' is not a valid inet".to_string())
+        );
+        // A list is several values, each of them cast.
+        let listed = asking(vec![MetricFilter {
+            dimension: "address".to_string(),
+            operator: FilterOperator::NotIn,
+            value: Some(FilterValue::Many(names(&["10.0.0.1", "nope"]))),
+        }]);
+        assert_eq!(
+            planner.metric_value_refusal(
+                cube,
+                &listed,
+                "invalid input syntax for type inet: \"nope\""
+            ),
+            Some("Filter value 'nope' for dimension 'address' is not a valid inet".to_string())
+        );
+        // Nothing handed over to cast: the failure is not the request's.
+        for filters in [
+            vec![],
+            vec![filter("status", FilterOperator::Eq, Some("placed"))],
+            vec![filter("mood", FilterOperator::Eq, Some("ok"))],
+            vec![filter("sold_on", FilterOperator::Gte, Some("2024-01-01"))],
+            vec![filter("address", FilterOperator::IsNull, Some("anything"))],
+        ] {
+            assert_eq!(
+                planner.metric_value_refusal(cube, &asking(filters), "timestamp out of range"),
+                None
+            );
         }
     }
 

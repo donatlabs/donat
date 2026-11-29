@@ -153,7 +153,8 @@ response:
         contains, starts_with, is_null, is_not_null); `order_by` uses
         `member:direction` where direction is `asc` or `desc` and the member
         must be selected by the query. Pair it with `limit` to get a genuine
-        top-N rather than an arbitrary one. Returns at most `limit` rows
+        top-N rather than an arbitrary one; a group with no value for the
+        measure sorts last in either direction. Returns at most `limit` rows
         (default 1000, at most 10000); `truncated` says whether more exist.
       annotations:
         title: Query Cube
@@ -190,6 +191,7 @@ response:
             type: array
             items:
               type: string
+              maxLength: 512
             maxItems: 16
           limit:
             type: integer
@@ -197,6 +199,7 @@ response:
           offset:
             type: integer
             minimum: 0
+            maximum: 9223372036854775807
         required: [cube, measures]
         additionalProperties: false
       outputSchema:

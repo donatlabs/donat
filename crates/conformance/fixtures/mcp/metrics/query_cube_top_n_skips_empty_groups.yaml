@@ -1,0 +1,35 @@
+description: >
+  A top-N by a filtered sum is the groups with the most, not the groups with
+  none. Only the northern region has a cancelled sale; for the southern region
+  and for the sale with no region `refunded` sums no row and is null. A null
+  sorts last whichever way the order runs, so the one real maximum is the
+  first row and the empty groups are what `truncated` says were cut.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 80
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["refunded"]
+      dimensions: ["region"]
+      order_by: ["refunded:desc"]
+      limit: 1
+response:
+  jsonrpc: "2.0"
+  id: 80
+  result:
+    isError: false
+    structuredContent:
+      columns: ["region", "refunded"]
+      rows:
+        - region: "North"
+          refunded: 30.0
+      row_count: 1
+      truncated: true

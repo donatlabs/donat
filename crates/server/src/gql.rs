@@ -2779,6 +2779,7 @@ mod tests {
         }))
         .expect("metadata deserializes");
         let catalog = Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([(
                 "public.item".to_string(),
                 TableInfo {
@@ -3440,6 +3441,7 @@ mod tests {
         }))
         .expect("metadata deserializes");
         let catalog = Catalog {
+            enums: Default::default(),
             tables: ROOTS
                 .iter()
                 .map(|(_, table, _)| {
@@ -3800,6 +3802,7 @@ mod tests {
         }))
         .expect("action metadata deserializes");
         let catalog = Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([(
                 "public.user".to_string(),
                 TableInfo {

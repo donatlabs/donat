@@ -47,9 +47,14 @@ use super::{
 use crate::gql;
 use crate::state::{Engine, SharedState};
 
-/// The longest `time_dimension`, and the longest entry of `filters`, in bytes.
-/// Either is reflected in the refusal of one that does not parse.
+/// The longest `time_dimension`, and the longest entry of `filters` and of
+/// `order_by`, in bytes. Each is reflected in the refusal of one that does
+/// not parse.
 const MAX_SPEC_BYTES: usize = 512;
+
+/// The largest offset: Postgres reads `OFFSET` as a `bigint`, and a larger one
+/// would be refused by the database in its own words.
+const MAX_OFFSET: u64 = i64::MAX as u64;
 
 /// What `initialize` tells a client about the metric tools: one step of the
 /// workflow, numbered after whatever steps come before it.
@@ -210,11 +215,11 @@ pub(super) fn tool_defs() -> Vec<Json> {
                     },
                     "order_by": {
                         "type": "array",
-                        "items": { "type": "string" },
+                        "items": { "type": "string", "maxLength": MAX_SPEC_BYTES },
                         "maxItems": MCP_MAX_ORDER_BY_TERMS
                     },
                     "limit": { "type": "integer", "minimum": 0 },
-                    "offset": { "type": "integer", "minimum": 0 }
+                    "offset": { "type": "integer", "minimum": 0, "maximum": MAX_OFFSET }
                 }),
                 &["cube", "measures"],
             ),
@@ -265,7 +270,7 @@ fn query_cube_description() -> String {
     );
     let operators = operator_names();
     format!(
-        "Run a structured cube (metric) query and return aggregated rows. `time_dimension` uses the format `name:granularity[:start,end]` (granularity: {grains}; the range is start-inclusive, end-exclusive, in the time dimension's zone); `filters` use `dim:op[:value]` (comma-separated values for `in`/`not_in`; operators: {operators}); `order_by` uses `member:direction` where direction is `asc` or `desc` and the member must be selected by the query. Pair it with `limit` to get a genuine top-N rather than an arbitrary one. Returns at most `limit` rows (default {DEFAULT_ROW_LIMIT}, at most {MAX_ROW_LIMIT}); `truncated` says whether more exist."
+        "Run a structured cube (metric) query and return aggregated rows. `time_dimension` uses the format `name:granularity[:start,end]` (granularity: {grains}; the range is start-inclusive, end-exclusive, in the time dimension's zone); `filters` use `dim:op[:value]` (comma-separated values for `in`/`not_in`; operators: {operators}); `order_by` uses `member:direction` where direction is `asc` or `desc` and the member must be selected by the query. Pair it with `limit` to get a genuine top-N rather than an arbitrary one; a group with no value for the measure sorts last in either direction. Returns at most `limit` rows (default {DEFAULT_ROW_LIMIT}, at most {MAX_ROW_LIMIT}); `truncated` says whether more exist."
     )
 }
 
@@ -662,6 +667,11 @@ pub(super) fn parse_request(args: &Json) -> Result<MetricRequest, String> {
     }
     refuse_duplicates("filters", &filters)?;
     let order_by = string_list(args, "order_by", MCP_MAX_ORDER_BY_TERMS)?;
+    if order_by.iter().any(|spec| spec.len() > MAX_SPEC_BYTES) {
+        return Err(format!(
+            "'order_by' entries must be at most {MAX_SPEC_BYTES} bytes"
+        ));
+    }
     let ordered = order_by
         .iter()
         .flat_map(|spec| spec.split(','))
@@ -690,6 +700,13 @@ pub(super) fn parse_request(args: &Json) -> Result<MetricRequest, String> {
     };
     let limit = non_negative("limit", limit)?;
     let offset = non_negative("offset", offset)?;
+    // A limit is capped by the planner; an offset is skipped as asked, so it
+    // is held to what the statement can say.
+    if let Some(offset) = offset.filter(|offset| *offset > MAX_OFFSET) {
+        return Err(format!(
+            "query_cube offset must be at most {MAX_OFFSET}, got {offset}."
+        ));
+    }
 
     // Grammar.
     let time_dimension = time_dimension.map(parse_time_dimension).transpose()?;
@@ -904,8 +921,31 @@ async fn query_cube(
                 .unwrap_or_default();
             tool_ok(query_cube_result(columns, metric))
         }
-        Err(error) => tool_err("query failed", Some(gql::query_error_json(error))),
+        Err(error) => {
+            // A literal the database could not cast fails the statement before
+            // a row is read. It is the request's value that was wrong, and the
+            // caller is told so in the sentence a value this tool parses gets.
+            let value_refusal = match &error {
+                crate::state::QueryError::Postgres(error) => error
+                    .as_db_error()
+                    .filter(|db| refuses_a_value(db.code().code()))
+                    .and_then(|db| planner.metric_value_refusal(cube, &request, db.message())),
+                _ => None,
+            };
+            match value_refusal {
+                Some(message) => refused(message),
+                None => tool_err("query failed", Some(gql::query_error_json(error))),
+            }
+        }
     }
+}
+
+/// Whether a SQLSTATE is the database refusing a value: a data exception
+/// (class 22 — invalid input syntax, a value out of range) or a domain's check
+/// (23514), which is what casting a literal to a domain raises. A read
+/// violates no other check.
+fn refuses_a_value(sqlstate: &str) -> bool {
+    sqlstate.starts_with("22") || sqlstate == "23514"
 }
 
 /// Answer a call to one of the metric tools, or nothing when `name` is not
@@ -986,6 +1026,7 @@ mod tests {
     /// `order_item` references `orders`.
     fn catalogs() -> HashMap<String, Catalog> {
         let catalog = Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([
                 table(
                     "orders",
@@ -1380,7 +1421,8 @@ mod tests {
             "order-lines",
             "order.lines",
             "x' OR '1'='1",
-            "заказы",
+            // A letter outside ASCII is not a letter of a name.
+            "caf\u{e9}",
             "a\nb",
             &"a".repeat(65),
         ] {
@@ -1502,6 +1544,13 @@ mod tests {
         assert_eq!(
             refused(json!({ "time_dimension": format!("t:day:{long}xxx") })),
             "'time_dimension' must be at most 512 bytes"
+        );
+        // An order entry is reflected too, and held to the same bound.
+        let member = "m".repeat(508);
+        assert!(parsed(request(json!({ "order_by": [format!("{member}:asc")] }))).is_ok());
+        assert_eq!(
+            refused(json!({ "order_by": [format!("{member}x:asc")] })),
+            "'order_by' entries must be at most 512 bytes"
         );
         let names = (0..64)
             .map(|n| format!("measure_{n:02}"))
@@ -1750,6 +1799,8 @@ mod tests {
         assert!(description.contains("year, quarter, month, week, day, hour or minute"));
         assert!(description.contains(&operator_names()));
         assert!(description.contains("default 1000, at most 10000"));
+        // A top-N is never the groups that have no value for the measure.
+        assert!(description.contains("sorts last in either direction"));
     }
 
     #[test]
@@ -1827,13 +1878,20 @@ mod tests {
             refused(json!({ "limit": i64::MIN })),
             format!("query_cube limit must be non-negative, got {}.", i64::MIN)
         );
-        // There is no ceiling on an offset, and none on a limit as it is
-        // asked for: the planner caps what is returned.
+        // There is no ceiling on a limit as it is asked for — the planner
+        // caps what is returned — and an offset is held only to what the
+        // statement can say: Postgres reads it as a `bigint`.
         assert_eq!(
-            parsed(request(json!({ "limit": u64::MAX, "offset": u64::MAX })))
+            parsed(request(json!({ "limit": u64::MAX, "offset": i64::MAX })))
                 .map(|r| (r.limit, r.offset)),
-            Ok((Some(u64::MAX), Some(u64::MAX)))
+            Ok((Some(u64::MAX), Some(i64::MAX as u64)))
         );
+        for offset in [i64::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(
+                refused(json!({ "offset": offset })),
+                format!("query_cube offset must be at most 9223372036854775807, got {offset}.")
+            );
+        }
     }
 
     fn session(role: &str) -> Session {
@@ -1981,6 +2039,17 @@ mod tests {
                 }] }
             })
         );
+    }
+
+    #[test]
+    fn a_value_refusal_is_a_data_exception_or_a_domain_check() {
+        for sqlstate in ["22P02", "22003", "22007", "22008", "22023", "23514"] {
+            assert!(refuses_a_value(sqlstate), "{sqlstate}");
+        }
+        // Anything else is not about a value, and stays `query failed`.
+        for sqlstate in ["42P01", "42883", "57014", "53300", "23505", "XX000"] {
+            assert!(!refuses_a_value(sqlstate), "{sqlstate}");
+        }
     }
 
     #[test]

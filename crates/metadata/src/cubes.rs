@@ -33,6 +33,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bounds::CallerDependence;
 use crate::types::{BoolExp, Metadata, QualifiedTable, Source, SourceKind, TableEntry};
 
 /// How many cubes one deployment may declare.
@@ -743,7 +744,9 @@ impl CubeCheck<'_> {
                         "cube '{name}': role '{role}' declares rows: own, but its select permission on {table} admits every caller's rows; declare rows: shared"
                     ));
                 }
-                (CallerBound::Grants | CallerBound::Permission, CubeRows::Own)
+                // What the filter's shape does not decide, the author does.
+                (CallerBound::Undecided, _)
+                | (CallerBound::Grants | CallerBound::Permission, CubeRows::Own)
                 | (CallerBound::None, CubeRows::Shared) => {}
             }
         }
@@ -751,7 +754,13 @@ impl CubeCheck<'_> {
     }
 
     /// Whether the rows `role` reads from the cube's table depend on who is
-    /// asking, and what makes them.
+    /// asking, as far as the declaration proves it either way.
+    ///
+    /// The check that uses this refuses in both directions, so each direction
+    /// needs its own proof: `Permission` and `Grants` are "provably the
+    /// caller's", `None` is "provably the same for every caller", and anything
+    /// the analysis cannot prove is `Undecided`, where the author's word
+    /// stands.
     fn caller_bound(
         &self,
         source: &Source,
@@ -788,27 +797,79 @@ impl CubeCheck<'_> {
             .tenancy
             .as_ref()
             .map(|tenancy| tenancy.variable.as_str());
-        // An inherited role sees the union of its parents' rows, so it is
-        // bound only when every parent's filter is.
+        // An inherited role sees the union of its parents' rows — and, on
+        // each row, the columns of the parents that admit it — so it is
+        // provably bound only when every parent's filter is, and provably the
+        // same for every caller only when none of them names the caller.
+        let dependence = |permission: &&crate::types::SelectPermission| {
+            match crate::bounds::caller_dependence(&permission.filter, tenant_variable) {
+                // A computed field that is handed the session may answer per
+                // caller without the filter naming a variable.
+                CallerDependence::Free if self.reads_session_function(&permission.filter) => {
+                    CallerDependence::Undecided
+                }
+                dependence => dependence,
+            }
+        };
         if select
             .iter()
-            .all(|permission| crate::bounds::binds_caller(&permission.filter, tenant_variable))
+            .all(|permission| dependence(permission) == CallerDependence::Bound)
         {
             CallerBound::Permission
-        } else {
+        } else if select
+            .iter()
+            .all(|permission| dependence(permission) == CallerDependence::Free)
+        {
             CallerBound::None
+        } else {
+            CallerBound::Undecided
         }
+    }
+
+    /// Whether a filter names, at any depth, a computed field some tracked
+    /// table declares with a `session_argument`. Which table a nested key
+    /// belongs to needs a catalog; a name any table gives such a field is
+    /// enough to stop calling the filter caller-free.
+    fn reads_session_function(&self, filter: &BoolExp) -> bool {
+        fn keys<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for (key, value) in fields {
+                        out.push(key);
+                        keys(value, out);
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|item| keys(item, out)),
+                _ => {}
+            }
+        }
+        let mut named = Vec::new();
+        keys(filter, &mut named);
+        self.metadata
+            .sources
+            .iter()
+            .flat_map(|source| &source.tables)
+            .flat_map(|entry| &entry.computed_fields)
+            .any(|field| {
+                field.definition.session_argument.is_some() && named.contains(&field.name.as_str())
+            })
     }
 }
 
-/// What, if anything, makes a role's rows depend on the caller.
+/// What the declaration proves about whether a role's rows depend on the
+/// caller.
 enum CallerBound {
-    /// Nothing: every caller holding the role reads the same rows.
+    /// Provably nothing: no select filter of the role names the caller, so
+    /// every caller holding it reads the same rows.
     None,
-    /// The role's select permission, or a declared cross-tenant read.
+    /// The role's select permission binds every row to the caller, or a
+    /// declared cross-tenant read does.
     Permission,
     /// In-tenant grants, which narrow a governed role per caller at run time.
     Grants,
+    /// The filter names the caller without binding every row to them, or an
+    /// inherited role's parents disagree: either word may be the true one.
+    Undecided,
 }
 
 /// A description is shown on one line to a model, so it is held to what a
@@ -826,11 +887,12 @@ fn description(subject: &str, description: Option<&str>) -> Result<(), String> {
         .map_err(|message| format!("{subject}: {message}"))
 }
 
-/// A measure's filter compares the table's own columns with literals.
+/// A measure's filter compares the table's own columns with constants.
 ///
 /// A session variable would make the measure's meaning depend on the caller,
 /// which is the select permission's job; a relationship would read a related
-/// table outside the role's row filter for it.
+/// table outside the role's row filter for it; and a comparison with another
+/// column would read a column no role was proven able to select.
 fn measure_filter(subject: &str, entry: &TableEntry, filter: &BoolExp) -> Result<(), String> {
     let serde_json::Value::Object(fields) = filter else {
         return Err(format!("{subject}: filter must be an object"));
@@ -866,6 +928,11 @@ fn measure_filter(subject: &str, entry: &TableEntry, filter: &BoolExp) -> Result
                 ));
             }
             _ => {
+                if let Some(operator) = column_comparison(value) {
+                    return Err(format!(
+                        "{subject}: a measure filter compares a column with a constant; '{operator}' compares it with another column"
+                    ));
+                }
                 if names_session_variable(value) {
                     return Err(format!(
                         "{subject}: a measure filter may not read a session variable; who sees which rows is the select permission's job"
@@ -875,6 +942,27 @@ fn measure_filter(subject: &str, entry: &TableEntry, filter: &BoolExp) -> Result
         }
     }
     Ok(())
+}
+
+/// The operator of a column's operand that compares it with another column,
+/// as it was written: `_ceq` and its five siblings, in either spelling.
+///
+/// Their operand is a column name, or a relationship and a column. Nothing
+/// proves a role may select that column, and the second form reads a related
+/// table under no row filter at all — so a measure filter has neither.
+fn column_comparison(operand: &serde_json::Value) -> Option<&str> {
+    let serde_json::Value::Object(operators) = operand else {
+        return None;
+    };
+    operators.keys().map(String::as_str).find(|operator| {
+        let name = operator
+            .strip_prefix('_')
+            .or_else(|| operator.strip_prefix('$'));
+        matches!(
+            name,
+            Some("ceq" | "cne" | "cneq" | "cgt" | "clt" | "cgte" | "clte")
+        )
+    })
 }
 
 /// Whether an operand, at any depth, is a session variable.
@@ -1523,6 +1611,58 @@ mod tests {
     }
 
     #[test]
+    fn measure_filter_with_a_column_comparison_is_refused() {
+        // The operand of these six is another column, which nothing proves a
+        // role may select: `count(*) where amount < cost`, grouped by a
+        // visible dimension, says how each row's hidden `cost` compares.
+        for operator in ["_ceq", "_cne", "_cgt", "_clt", "_cgte", "_clte"] {
+            let message = format!(
+                "cube 'order_lines' measure 'big_lines': a measure filter compares a column with a constant; '{operator}' compares it with another column"
+            );
+            for operand in [
+                // A column of the same table, bare and as a path of one.
+                "unit_cost",
+                "[unit_cost]",
+                "[$, unit_cost]",
+                // A column of a related table: a subquery under no row filter.
+                "[order, total]",
+            ] {
+                assert_refused(
+                    load(&cube_with(
+                        "{ quantity: { _gt: 1 } }",
+                        &format!("{{ quantity: {{ {operator}: {operand} }} }}"),
+                    )),
+                    &message,
+                );
+            }
+        }
+        // The legacy spellings are the same operators.
+        for operator in ["$ceq", "$clt", "_cneq", "$cneq"] {
+            assert_refused(
+                load(&cube_with(
+                    "{ quantity: { _gt: 1 } }",
+                    &format!("{{ quantity: {{ {operator}: unit_cost }} }}"),
+                )),
+                &format!(
+                    "cube 'order_lines' measure 'big_lines': a measure filter compares a column with a constant; '{operator}' compares it with another column"
+                ),
+            );
+        }
+        // Beside a comparison with a constant, and under a logical operator.
+        for filter in [
+            "{ quantity: { _gt: 1, _clt: unit_cost } }",
+            "{ _and: [{ quantity: { _gt: 1 } }, { quantity: { _clt: unit_cost } }] }",
+            "{ _not: { quantity: { _clt: unit_cost } } }",
+            "{ _or: [{ quantity: { _clt: [order, total] } }] }",
+        ] {
+            assert_refused(
+                load(&cube_with("{ quantity: { _gt: 1 } }", filter)),
+                "cube 'order_lines' measure 'big_lines': a measure filter compares a column with a constant; '_clt' compares it with another column",
+            );
+        }
+    }
+
+    #[test]
     fn measure_filter_must_be_an_object() {
         assert_refused(
             load(&cube_with("{ quantity: { _gt: 1 } }", "quantity > 1")),
@@ -1797,13 +1937,123 @@ mod tests {
         assert!(load_with(&paid, METRICS, CUBE, &[]).is_ok());
     }
 
+    /// The shop with `customer`'s filter on order lines replaced.
+    fn customer_filtered_by(filter: &str) -> String {
+        let old = "filter: { order: { customer_id: { _eq: X-Donat-User-Id } } }";
+        assert!(DATABASES.contains(old));
+        DATABASES.replacen(old, &format!("filter: {filter}"), 1)
+    }
+
+    /// `CUBE` with `customer` declaring `rows`.
+    fn customer_rows(rows: &str) -> String {
+        cube_with(
+            "{ role: customer, rows: own }",
+            &format!("{{ role: customer, rows: {rows} }}"),
+        )
+    }
+
     #[test]
-    fn inherited_role_rows_need_every_parent_bound() {
+    fn a_filter_the_analysis_cannot_decide_takes_the_authors_word() {
+        // What the shape of a filter proves runs one way only. These three
+        // name the caller and are not a bound on every row, so neither word
+        // is refused, and the truthful one is the author's to choose.
+        for (filter, truthful) in [
+            // A gate, not a bound: a caller who is on the staff list reads
+            // every row, and the number is the same for each of them.
+            (
+                "{ _exists: { _table: { schema: public, name: orders }, _where: { customer_id: { _eq: X-Donat-User-Id } } } }",
+                "shared",
+            ),
+            // The caller's own rows and the public ones: a different number
+            // for each caller.
+            (
+                "{ _or: [{ buyer_id: { _eq: X-Donat-User-Id } }, { public: { _eq: true } } ] }",
+                "own",
+            ),
+            // Everybody's rows but the caller's: a different number for each.
+            ("{ _not: { buyer_id: { _eq: X-Donat-User-Id } } }", "own"),
+        ] {
+            let databases = customer_filtered_by(filter);
+            for rows in ["own", "shared"] {
+                let loaded = load_with(&databases, METRICS, &customer_rows(rows), &[]);
+                assert!(
+                    loaded.is_ok(),
+                    "{filter} is truthfully `{truthful}` and must load as `{rows}`: {:?}",
+                    loaded.err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_analysis_can_prove_is_still_refused() {
+        // Bound to the caller on every arm: `own`, whatever is written.
+        for filter in [
+            "{ buyer_id: { _eq: X-Donat-User-Id } }",
+            "{ order: { customer_id: { _eq: X-Donat-User-Id } } }",
+            "{ _and: [{ quantity: { _gt: 0 } }, { buyer_id: { _eq: X-Donat-User-Id } }] }",
+            "{ _or: [{ buyer_id: { _eq: X-Donat-User-Id } }, { order: { customer_id: { _eq: X-Donat-User-Id } } }] }",
+            // A gate beside a bound is still a bound.
+            "{ _exists: { _table: { schema: public, name: orders }, _where: { customer_id: { _eq: X-Donat-User-Id } } }, buyer_id: { _eq: X-Donat-User-Id } }",
+        ] {
+            let databases = customer_filtered_by(filter);
+            assert!(load_with(&databases, METRICS, &customer_rows("own"), &[]).is_ok());
+            assert_refused(
+                load_with(&databases, METRICS, &customer_rows("shared"), &[]),
+                "cube 'order_lines': role 'customer' declares rows: shared, but its select permission on public.order_item bounds rows to the caller; declare rows: own",
+            );
+        }
+        // No session variable anywhere: `shared`, whatever is written.
+        for filter in [
+            "{}",
+            "{ quantity: { _gt: 0 } }",
+            "{ _or: [{ quantity: { _gt: 0 } }, { order: { status: { _eq: paid } } }] }",
+            "{ _not: { quantity: { _gt: 0 } } }",
+            "{ _exists: { _table: { schema: public, name: orders }, _where: { status: { _eq: paid } } } }",
+        ] {
+            let databases = customer_filtered_by(filter);
+            assert!(load_with(&databases, METRICS, &customer_rows("shared"), &[]).is_ok());
+            assert_refused(
+                load_with(&databases, METRICS, &customer_rows("own"), &[]),
+                "cube 'order_lines': role 'customer' declares rows: own, but its select permission on public.order_item admits every caller's rows; declare rows: shared",
+            );
+        }
+    }
+
+    #[test]
+    fn a_computed_field_that_takes_the_session_is_not_proof_of_shared() {
+        // The filter names no session variable, and the function it calls is
+        // handed the session: what it answers may depend on the caller.
+        let computed = "      computed_fields:
+        - name: mine
+          definition:
+            function: { schema: public, name: order_item_mine }
+            session_argument: session
+      select_permissions:";
+        let databases = customer_filtered_by("{ mine: { _eq: true } }").replacen(
+            "      select_permissions:",
+            computed,
+            1,
+        );
+        for rows in ["own", "shared"] {
+            let loaded = load_with(&databases, METRICS, &customer_rows(rows), &[]);
+            assert!(loaded.is_ok(), "{rows}: {:?}", loaded.err());
+        }
+    }
+
+    #[test]
+    fn inherited_role_rows_are_refused_only_where_every_parent_agrees() {
         let inherited = [(
             "inherited_roles.yaml",
-            "- role_name: member\n  role_set: [customer]\n- role_name: manager\n  role_set: [customer, staff]\n",
+            "- role_name: member\n  role_set: [customer]\n- role_name: manager\n  role_set: [customer, staff]\n- role_name: desk\n  role_set: [staff, auditor]\n",
         )];
-        let metrics = "metrics:\n  permissions: [staff, customer, member, manager]\n";
+        let metrics =
+            "metrics:\n  permissions: [staff, customer, auditor, member, manager, desk]\n";
+        let databases = DATABASES.replacen(
+            "permission: { columns: '*', filter: {} }",
+            "permission: { columns: '*', filter: {}, allow_aggregations: true }",
+            1,
+        );
         let with_role = |role: &str, rows: &str| {
             cube_with(
                 "    - { role: customer, rows: own }",
@@ -1812,31 +2062,26 @@ mod tests {
                 ),
             )
         };
+        let load = |role: &str, rows: &str| {
+            load_with(&databases, metrics, &with_role(role, rows), &inherited)
+        };
         // Every parent bounds its rows to the caller.
-        assert!(load_with(DATABASES, metrics, &with_role("member", "own"), &inherited).is_ok());
+        assert!(load("member", "own").is_ok());
         assert_refused(
-            load_with(
-                DATABASES,
-                metrics,
-                &with_role("member", "shared"),
-                &inherited,
-            ),
+            load("member", "shared"),
             "cube 'order_lines': role 'member' declares rows: shared, but its select permission on public.order_item bounds rows to the caller; declare rows: own",
         );
-        // One parent reads every row, so the union does too.
-        assert!(
-            load_with(
-                DATABASES,
-                metrics,
-                &with_role("manager", "shared"),
-                &inherited
-            )
-            .is_ok()
-        );
+        // No parent names the caller.
+        assert!(load("desk", "shared").is_ok());
         assert_refused(
-            load_with(DATABASES, metrics, &with_role("manager", "own"), &inherited),
-            "cube 'order_lines': role 'manager' declares rows: own, but its select permission on public.order_item admits every caller's rows; declare rows: shared",
+            load("desk", "own"),
+            "cube 'order_lines': role 'desk' declares rows: own, but its select permission on public.order_item admits every caller's rows; declare rows: shared",
         );
+        // One parent is bound and one is not. Which rows the union holds is
+        // the unbound parent's to say, and which cells of them are visible
+        // can still depend on the caller: either word loads.
+        assert!(load("manager", "shared").is_ok());
+        assert!(load("manager", "own").is_ok());
     }
 
     #[test]

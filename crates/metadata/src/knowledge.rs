@@ -49,6 +49,10 @@ pub const MAX_TAGS: usize = 16;
 pub const MAX_TAG_CHARS: usize = 32;
 /// `context.instructions` in `mcp.yaml`.
 pub const MAX_CONTEXT_INSTRUCTIONS_BYTES: usize = 1_500;
+/// `context.instructions` in an `mcp.yaml` that also has a `metrics:` section:
+/// the engine's workflow gains a step about the metric tools, and the whole of
+/// `initialize.instructions` stays within 2,000 bytes.
+pub const MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES: usize = 1_400;
 
 /// The tools the engine serves knowledge and the schema description through,
 /// in the order they are listed. A deployment publishes all of them with
@@ -534,11 +538,24 @@ pub fn split_column(entry: &str) -> Option<(&str, &str)> {
 
 /// The shape of the `context:` section of `mcp.yaml`, as a message for the
 /// loader's own error.
-pub(crate) fn validate_context(context: &crate::types::McpContext) -> Result<(), String> {
+///
+/// `metrics` is whether the same file has a `metrics:` section, which leaves
+/// the deployment's own text less room.
+pub(crate) fn validate_context(
+    context: &crate::types::McpContext,
+    metrics: bool,
+) -> Result<(), String> {
     if context.permissions.is_empty() {
         return Err("context must declare at least one role".to_string());
     }
     if let Some(instructions) = &context.instructions {
+        if metrics {
+            ceiling(
+                "context.instructions beside metrics:",
+                instructions.len(),
+                MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES,
+            )?;
+        }
         ceiling(
             "context.instructions",
             instructions.len(),
@@ -1738,13 +1755,13 @@ source: analyst, interview with the shop manager
             permissions: vec!["staff".to_string()],
             instructions: Some(instructions.to_string()),
         };
-        assert!(validate_context(&context("Prices are in dollars.")).is_ok());
+        assert!(validate_context(&context("Prices are in dollars."), false).is_ok());
         assert_eq!(
-            validate_context(&context("Prices are in\u{2060} dollars.")).unwrap_err(),
+            validate_context(&context("Prices are in\u{2060} dollars."), false).unwrap_err(),
             "context.instructions contains an invisible character (U+2060)"
         );
         assert_eq!(
-            validate_context(&context("Prices are in\u{202e} dollars.")).unwrap_err(),
+            validate_context(&context("Prices are in\u{202e} dollars."), false).unwrap_err(),
             "context.instructions contains a control or bidirectional formatting character"
         );
     }
@@ -1824,9 +1841,9 @@ source: analyst, interview with the shop manager
             permissions: vec!["staff".to_string()],
             instructions: Some(instructions),
         };
-        assert!(validate_context(&context(e(750))).is_ok());
+        assert!(validate_context(&context(e(750)), false).is_ok());
         assert_eq!(
-            validate_context(&context(e(751))).unwrap_err(),
+            validate_context(&context(e(751)), false).unwrap_err(),
             "context.instructions is 1502 bytes; at most 1500 are allowed"
         );
     }

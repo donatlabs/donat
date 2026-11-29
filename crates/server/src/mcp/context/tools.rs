@@ -467,11 +467,18 @@ fn answer(
             let args = tool_arguments(params, &["question", "limit", "item_type", "model_name"])?;
             let question = question_arg(&args)?;
             let limit = limit_arg(&args, MAX_SEARCH_LIMIT)?.unwrap_or(DEFAULT_CONTEXT_LIMIT);
+            // A kind the deployment has no item of is not one to narrow by:
+            // without the metric tools there is no cube to find.
+            let kinds = catalog.item_types();
             let item_type = match args.get("item_type").filter(|value| !value.is_null()) {
                 None => None,
-                Some(value) => Some(value.as_str().and_then(ItemType::parse).ok_or_else(|| {
-                    format!("item_type must be one of {}", ItemType::NAMES.join(", "))
-                })?),
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .filter(|name| kinds.contains(name))
+                        .and_then(ItemType::parse)
+                        .ok_or_else(|| format!("item_type must be one of {}", kinds.join(", ")))?,
+                ),
             };
             let model_name = optional_string_arg(&args, "model_name")?;
             Ok(
@@ -551,7 +558,9 @@ fn item_row(item: &SchemaItem) -> Json {
 
 #[cfg(test)]
 mod tests {
-    use donat_metadata::knowledge::MAX_CONTEXT_INSTRUCTIONS_BYTES;
+    use donat_metadata::knowledge::{
+        MAX_CONTEXT_INSTRUCTIONS_BYTES, MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES,
+    };
 
     use super::*;
 
@@ -672,17 +681,16 @@ mod tests {
             initialize_instructions(&context(Some("Pets are identified by id.")), true),
             format!("{WORKFLOW}\n{step}\n\nPets are identified by id.")
         );
-        // The step is 125 bytes with its line break. A deployment that
-        // publishes both sections and writes the longest text of its own
-        // sends 2,098 bytes: over the 2,000 the context tools alone stay
-        // under.
-        let longest = "x".repeat(MAX_CONTEXT_INSTRUCTIONS_BYTES);
+        // The step is 125 bytes with its line break. Beside `metrics:` the
+        // loader holds a deployment's own text to less, so the longest it
+        // allows still leaves the whole within 2,000 bytes.
+        let longest = "x".repeat(MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES);
         let bytes = initialize_instructions(&context(Some(&longest)), true).len();
         assert_eq!(
             bytes,
-            WORKFLOW.len() + 125 + 2 + MAX_CONTEXT_INSTRUCTIONS_BYTES
+            WORKFLOW.len() + 125 + 2 + MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES
         );
-        assert_eq!(bytes, 2_098);
+        assert!(bytes <= 2_000, "initialize.instructions is {bytes} bytes");
     }
 
     #[test]

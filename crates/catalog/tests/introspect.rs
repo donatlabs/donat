@@ -270,3 +270,61 @@ async fn introspection_preserves_domain_view_nullability_and_base_logical_type()
         .expect("domain-backed test objects must be dropped");
     connection_task.abort();
 }
+
+#[tokio::test]
+async fn introspection_reads_enum_labels_by_the_name_a_column_reports() {
+    let pg_url = env::var("PG_URL")
+        .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:15432/postgres".to_string());
+    let (client, connection) = tokio_postgres::connect(&pg_url, NoTls)
+        .await
+        .expect("Postgres must be available for catalog introspection tests");
+    let connection_task = tokio::spawn(connection);
+
+    let id = std::process::id();
+    let mood = format!("catalog_mood_{id}");
+    let shared = format!("catalog_shared_{id}");
+    let other = format!("catalog_other_{id}");
+    let table = format!("catalog_enum_{id}");
+    client
+        .batch_execute(&format!(
+            "CREATE TYPE public.{mood} AS ENUM ('sad', 'ok', 'happy'); \
+             CREATE TYPE public.{shared} AS ENUM ('a'); \
+             CREATE SCHEMA {other}; \
+             CREATE TYPE {other}.{shared} AS ENUM ('b'); \
+             CREATE TABLE public.{table} (id int PRIMARY KEY, mood public.{mood});"
+        ))
+        .await
+        .expect("enum test objects must be created");
+
+    let catalog = introspect(&client)
+        .await
+        .expect("enums must be introspected");
+    let column = catalog
+        .table("public", &table)
+        .and_then(|table| table.column("mood"))
+        .expect("the enum column is introspected");
+    // The labels are found under the name the column reports, in the order
+    // they were declared.
+    assert_eq!(
+        catalog.enums.get(&column.pg_type),
+        Some(&vec![
+            "sad".to_string(),
+            "ok".to_string(),
+            "happy".to_string()
+        ])
+    );
+    // Two schemas give an enum one name: which labels a column of it takes
+    // is not something the name says.
+    assert_eq!(catalog.enums.get(&shared), None);
+
+    client
+        .batch_execute(&format!(
+            "DROP TABLE public.{table}; \
+             DROP TYPE public.{mood}; \
+             DROP TYPE public.{shared}; \
+             DROP SCHEMA {other} CASCADE;"
+        ))
+        .await
+        .expect("enum test objects must be dropped");
+    connection_task.abort();
+}

@@ -1,0 +1,5 @@
+---
+source: crates/sqlgen/tests/metric.rs
+expression: sql
+---
+SELECT json_build_object('metric', (SELECT json_build_object('rows', coalesce(json_agg("_t3"."j" ORDER BY "_t3"."n") FILTER (WHERE "_t3"."n" <= 1000), '[]'::json), 'truncated', count(*) > 1000) FROM (SELECT json_build_object('sold_at_utc__day', "_t2"."o0", 'revenue', "_t2"."o1") AS "j", row_number() OVER (ORDER BY "_t2"."o0" ASC NULLS LAST) AS "n" FROM (SELECT date_trunc('day', "_t1"."v1") AS "o0", sum("_t1"."v2") AS "o1" FROM (SELECT "_t0"."status" AS "v0", ("_t0"."sold_at" AT TIME ZONE 'UTC') AS "v1", "_t0"."amount" AS "v2" FROM "public"."sale" AS "_t0" WHERE ("_t0"."customer_id" = ('c1')::"text" AND "_t0"."tenant_id" = ('7b0a5c8e-0000-4000-8000-000000000001')::"uuid") OFFSET 0) AS "_t1" WHERE ("_t1"."v0" IN (('delivered')::"text", ('placed')::"text") AND "_t1"."v1" >= ('2024-02-01')::"timestamp" AND "_t1"."v1" < ('2024-02-10')::"timestamp") GROUP BY 1 ORDER BY 1 ASC NULLS LAST LIMIT 1001 OFFSET 0) AS "_t2") AS "_t3")) AS root

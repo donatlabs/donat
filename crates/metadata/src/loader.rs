@@ -667,7 +667,7 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
         return Err("MCP schema resources are not supported".to_string());
     }
     if let Some(context) = &mcp.context {
-        crate::knowledge::validate_context(context)?;
+        crate::knowledge::validate_context(context, mcp.metrics.is_some())?;
     }
     if let Some(metrics) = &mcp.metrics {
         crate::cubes::validate_metrics(metrics)?;
@@ -1958,6 +1958,33 @@ table_tools:
             load(&"a".repeat(1_501)).unwrap_err(),
             "context.instructions is 1501 bytes; at most 1500 are allowed"
         );
+        // Beside `metrics:` the engine's workflow is a step longer, and the
+        // deployment's text is held to less so the whole stays within 2,000.
+        let beside_metrics = |instructions: &str| {
+            let root = tempdir("context_instructions_metrics");
+            app_dir(
+                &root,
+                &format!(
+                    "context:\n  permissions: [staff]\n  instructions: {instructions}\nmetrics:\n  permissions: [staff]\n"
+                ),
+                &[],
+            );
+            match load_metadata_dir(&root) {
+                Err(LoadError::Mcp { message, .. }) => Err(message),
+                Err(other) => Ok(other.to_string()),
+                Ok(_) => Ok(String::new()),
+            }
+        };
+        assert_eq!(
+            beside_metrics(&"a".repeat(1_401)),
+            Err(
+                "context.instructions beside metrics: is 1401 bytes; at most 1400 are allowed"
+                    .to_string()
+            )
+        );
+        // At the bound `mcp.yaml` loads; what refuses the directory is a
+        // later check — a metrics section with no cube — not the text.
+        assert!(beside_metrics(&"a".repeat(1_400)).is_ok());
         // Several lines are fine; a tab, another control character or a
         // direction override is not.
         assert!(load("\"Pet shop.\\nPrices are US dollars.\"").is_ok());

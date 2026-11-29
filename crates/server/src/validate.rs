@@ -138,21 +138,9 @@ async fn check_consistency_inner(
     // The loader checked each cube's zone against the names compiled into the
     // engine; the statement will run against this database's own copy, and
     // the two can differ. Asked while the connection is still open.
-    let declared_zones = cube_time_zones(&metadata);
-    let known_zones: HashSet<String> = if declared_zones.is_empty() {
-        HashSet::new()
-    } else {
-        client
-            .query(
-                "SELECT name FROM pg_timezone_names WHERE name = ANY($1)",
-                &[&declared_zones],
-            )
-            .await
-            .context("reading the database's time zone names")?
-            .iter()
-            .map(|row| row.get::<_, String>(0))
-            .collect()
-    };
+    let known_zones = database_zones(&client, &cube_time_zones(&metadata))
+        .await
+        .context("reading the database's time zone names")?;
     connection.abort();
 
     if let Some(rule_catalog) = rule_catalog.as_ref() {
@@ -269,8 +257,29 @@ async fn check_consistency_inner(
     Ok(problems)
 }
 
+/// Which of `zones` the database knows by name. Asked of `pg_timezone_names`,
+/// which is the copy a statement's `AT TIME ZONE` reads; nothing is asked when
+/// there is nothing to ask about.
+pub(crate) async fn database_zones(
+    client: &tokio_postgres::Client,
+    zones: &[String],
+) -> Result<HashSet<String>, tokio_postgres::Error> {
+    if zones.is_empty() {
+        return Ok(HashSet::new());
+    }
+    Ok(client
+        .query(
+            "SELECT name FROM pg_timezone_names WHERE name = ANY($1)",
+            &[&zones],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect())
+}
+
 /// Every zone a cube declares, once each.
-fn cube_time_zones(metadata: &Metadata) -> Vec<String> {
+pub(crate) fn cube_time_zones(metadata: &Metadata) -> Vec<String> {
     let mut zones: Vec<String> = metadata
         .cubes
         .iter()
@@ -300,7 +309,7 @@ fn validate_cubes(
 }
 
 /// One problem per time dimension whose zone the database does not know.
-fn unknown_cube_zones(
+pub(crate) fn unknown_cube_zones(
     metadata: &Metadata,
     source_name: &str,
     known_zones: &HashSet<String>,

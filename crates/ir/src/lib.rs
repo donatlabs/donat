@@ -447,7 +447,11 @@ pub struct MetricHop {
 /// taken on and a range is compared with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum WallClock {
-    /// A `date`: the timestamp of its midnight.
+    /// A `date`: the timestamp of its midnight. The value is projected as the
+    /// date itself and compared with `timestamp` bounds through Postgres's
+    /// cross-type operators, which neither raise on a date no timestamp can
+    /// hold nor stop an index on the column serving the range; it is cast to
+    /// its midnight only where it is grouped, after every row bound.
     Date,
     /// A `timestamp`: already wall-clock.
     Timestamp,
