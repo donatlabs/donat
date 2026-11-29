@@ -16,6 +16,38 @@ tools:
     arguments:
       limit: Maximum number of catalogue items to return.
 
+  # Selling a pet. `inventory_update` cannot set `status` — staff's ordinary
+  # update permission on `pet` leaves it out — and cannot move a price across
+  # 400 dollars either way, so this tool is the only way an agent marks a pet
+  # sold, and a pet cannot be re-priced under the threshold to be sold without
+  # a manager. The engine serves only MCP here (DONAT_GRAPHQL_ENABLED_APIS=mcp):
+  # with GraphQL served, staff could call the command mark_pet_sold there, and
+  # `donat validate` would warn.
+  - name: mark_pet_sold
+    title: Mark a pet sold
+    description: >-
+      Mark one pet sold, at the price it is listed at. Look the pet up first:
+      a sale that names another price is refused and nothing changes.
+    source:
+      saved_query:
+        collection: agent
+        query: MarkPetSold
+    permissions: [staff]
+    arguments:
+      pet_id: The pet's number.
+      price: The price the pet is listed at, in US dollars, such as 350.00.
+    # "Marking a pet sold at 400 dollars or more needs a manager." Staff's
+    # assistant asks; the sale is not made until a manager approves it, and
+    # is then made once, as the member of staff who asked. A manager is told
+    # what waits through the engine's own tools (list_pending_calls,
+    # approve_call, reject_call) and needs no tool of its own here.
+    approval:
+      by: [manager]
+      when:
+        rule: sale_needs_a_manager
+        with:
+          price: { arg: price }
+
 table_tools:
   - table: { schema: public, name: pet }
     description: Staff inventory operations.
@@ -74,3 +106,9 @@ context:
 # number about the shop's orders.
 metrics:
   permissions: [staff, customer]
+
+# "Staff's assistant may show what a change would do before making it." This
+# section publishes the engine's `preview_call` to the roles it names: the
+# call runs as the caller, under the caller's permissions, and is undone.
+preview:
+  permissions: [staff]

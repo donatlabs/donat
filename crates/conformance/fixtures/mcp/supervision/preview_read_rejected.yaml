@@ -1,0 +1,22 @@
+description: >
+  A tool that only reads is called, not previewed.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 13
+  method: tools/call
+  params:
+    name: preview_call
+    arguments:
+      tool: pets_lookup
+      arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 13
+  result:
+    isError: true

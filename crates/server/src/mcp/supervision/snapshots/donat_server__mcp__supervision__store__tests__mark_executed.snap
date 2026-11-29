@@ -1,0 +1,9 @@
+---
+source: crates/server/src/mcp/supervision/store.rs
+assertion_line: 390
+expression: MARK_EXECUTED
+---
+update donat.approval_request
+   set status = 'executed', decided_at = now(), decider_role = $2::text,
+       decider_subject = $3::text, result = $4::jsonb, result_omitted = $5::bool
+ where id = $1::uuid and status = 'pending'

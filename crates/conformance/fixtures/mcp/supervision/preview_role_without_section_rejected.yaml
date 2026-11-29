@@ -1,0 +1,23 @@
+description: >
+  preview: names the clerk only. The auditor may call pets_search, and may
+  not preview anything.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: auditor
+  X-Donat-User-Id: dave
+body:
+  jsonrpc: "2.0"
+  id: 17
+  method: tools/call
+  params:
+    name: preview_call
+    arguments:
+      tool: pets_search
+      arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 17
+  result:
+    isError: true

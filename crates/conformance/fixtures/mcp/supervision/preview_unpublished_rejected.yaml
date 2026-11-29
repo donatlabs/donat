@@ -1,0 +1,23 @@
+description: >
+  A tool published to another role is refused in the sentence a tool nobody
+  published gets: pets_audit_lookup is the auditor's.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 15
+  method: tools/call
+  params:
+    name: preview_call
+    arguments:
+      tool: pets_audit_lookup
+      arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 15
+  result:
+    isError: true

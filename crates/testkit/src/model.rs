@@ -20,7 +20,7 @@
 //! file is loaded through the fixture loader (`!include` works) and each
 //! step's shape is checked when it runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow};
 use serde::Deserialize;
@@ -63,6 +63,9 @@ pub enum Step {
     /// A request in the conformance fixture shape: `url`, `method` (POST),
     /// `status` (200), `headers`, `query` | `body`, `response` |
     /// `allowed_responses`. The response is compared exactly, as a fixture is.
+    /// `capture: { name: <JSON pointer> }` binds a value the engine chose —
+    /// an id, a time — for later steps; inside the same step's `response`,
+    /// a member written as exactly `${name}` matches whatever is there.
     Http(Json),
     /// SQL on the stand database. Without `expect` or `error` it is a seed
     /// that must succeed.
@@ -344,28 +347,182 @@ impl Step {
 /// provider body. Inside a longer string a captured string is spliced as is
 /// and anything else as its JSON text.
 pub fn substitute(value: &Json, vars: &BTreeMap<String, Json>) -> Result<Json> {
+    substitute_except(value, vars, &BTreeSet::new())
+}
+
+/// The members of an HTTP step that describe its response. A reference in
+/// them to a name the step itself captures is bound from that response.
+const HTTP_RESPONSE_KEYS: &[&str] = &["response", "allowed_responses"];
+
+/// An HTTP step's `capture:` — a name for each JSON pointer into the
+/// response body whose value later steps may use as `${name}`.
+pub fn http_capture(raw: &Json) -> Result<BTreeMap<String, String>> {
+    match raw.get("capture") {
+        None => Ok(BTreeMap::new()),
+        Some(value) => serde_json::from_value::<BTreeMap<String, String>>(value.clone())
+            .map_err(|_| anyhow!("`capture` maps a name to a JSON pointer into the response"))
+            .and_then(|capture| {
+                match capture.iter().find(|(_, pointer)| !pointer.starts_with('/')) {
+                    Some((name, pointer)) => Err(anyhow!(
+                        "capture `{name}`: `{pointer}` is not a JSON pointer; one starts with `/`, as /result/structuredContent/approval/id"
+                    )),
+                    None => Ok(capture),
+                }
+            }),
+    }
+}
+
+/// Substitute an HTTP step before it runs. Every member is substituted as
+/// [`substitute`] does, except that inside `response` and
+/// `allowed_responses` a reference to a name the step itself captures is
+/// left as written: the engine chooses that value — an id, a time — and the
+/// runner binds it from the response before comparing (see
+/// [`bind_captured`]). A reference to any other unknown name is still an
+/// error.
+pub fn substitute_http_step(raw: &Json, vars: &BTreeMap<String, Json>) -> Result<Json> {
+    let captured: BTreeSet<String> = http_capture(raw)?.into_keys().collect();
+    let Json::Object(map) = raw else {
+        return substitute(raw, vars);
+    };
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        let value = if HTTP_RESPONSE_KEYS.contains(&key.as_str()) {
+            no_placeholder_on_an_outcome(value, &captured)?;
+            substitute_except(value, vars, &captured)?
+        } else {
+            substitute(value, vars)?
+        };
+        out.insert(key.clone(), value);
+    }
+    Ok(Json::Object(out))
+}
+
+/// Bind every name an HTTP step captures from the response it got, then
+/// substitute the expected response with them: a member written as exactly
+/// `${name}` becomes the value the engine chose, so it matches whatever is
+/// there, and every other member is compared exactly as before.
+///
+/// A captured value is a string or a number — an id, a time, a count the
+/// engine chose. A boolean, a null, an object or a list is refused: bound at
+/// its own place it would match whatever the engine answered there, which is
+/// how a refusal step comes to pass whatever happened.
+pub fn bind_captured(
+    expected: &Json,
+    actual: &Json,
+    capture: &BTreeMap<String, String>,
+    vars: &mut BTreeMap<String, Json>,
+) -> Result<Json> {
+    for (name, pointer) in capture {
+        let found = actual.pointer(pointer).ok_or_else(|| {
+            anyhow!(
+                "capture `{name}`: no value at {pointer} in the response:\n{}",
+                serde_json::to_string_pretty(actual).unwrap_or_else(|_| actual.to_string())
+            )
+        })?;
+        let kind = match found {
+            Json::String(_) | Json::Number(_) => None,
+            Json::Bool(_) => Some("a boolean"),
+            Json::Null => Some("null"),
+            Json::Array(_) => Some("a list"),
+            Json::Object(_) => Some("an object"),
+        };
+        if let Some(kind) = kind {
+            return Err(anyhow!(
+                "capture `{name}`: the value at {pointer} is {kind}; a capture holds a string or a number the engine chose, such as an id or a time"
+            ));
+        }
+        vars.insert(name.clone(), found.clone());
+    }
+    substitute(expected, vars)
+}
+
+/// The members of a response that say what happened rather than what the
+/// engine chose: an MCP result's `isError`, a status, an error and its code.
+/// A placeholder for a name the step itself captures matches anything, so it
+/// may not stand on one of these — the step would pass whatever happened.
+const OUTCOME_KEYS: &[&str] = &["isError", "status", "code", "error", "errors"];
+
+/// Refuse a reference to a name the step itself captures that sits on an
+/// [`OUTCOME_KEYS`] member, at any depth of `value`.
+fn no_placeholder_on_an_outcome(value: &Json, captured: &BTreeSet<String>) -> Result<()> {
+    match value {
+        Json::Object(map) => {
+            for (key, member) in map {
+                if OUTCOME_KEYS.contains(&key.as_str())
+                    && let Json::String(text) = member
+                    && let Some(name) = deferred_reference(text, captured)
+                {
+                    return Err(anyhow!(
+                        "`{key}: ${{{name}}}`: a captured name matches whatever the engine put there, and `{key}` says what happened; write the value it must be"
+                    ));
+                }
+                no_placeholder_on_an_outcome(member, captured)?;
+            }
+            Ok(())
+        }
+        Json::Array(items) => items
+            .iter()
+            .try_for_each(|item| no_placeholder_on_an_outcome(item, captured)),
+        _ => Ok(()),
+    }
+}
+
+/// The first name `text` refers to as `${name}` that the step captures.
+fn deferred_reference<'a>(text: &'a str, captured: &BTreeSet<String>) -> Option<&'a str> {
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let end = after.find('}')?;
+        let path = &after[..end];
+        if is_deferred(path, captured) {
+            return Some(path);
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
+fn substitute_except(
+    value: &Json,
+    vars: &BTreeMap<String, Json>,
+    deferred: &BTreeSet<String>,
+) -> Result<Json> {
     Ok(match value {
         Json::String(s)
             if s.starts_with("${") && s.ends_with('}') && s.matches("${").count() == 1 =>
         {
-            lookup(&s[2..s.len() - 1], vars)?.clone()
+            let path = &s[2..s.len() - 1];
+            if is_deferred(path, deferred) {
+                value.clone()
+            } else {
+                lookup(path, vars)?.clone()
+            }
         }
-        Json::String(s) if s.contains("${") => Json::String(substitute_str(s, vars)?),
+        Json::String(s) if s.contains("${") => Json::String(substitute_str(s, vars, deferred)?),
         Json::Array(xs) => Json::Array(
             xs.iter()
-                .map(|x| substitute(x, vars))
+                .map(|x| substitute_except(x, vars, deferred))
                 .collect::<Result<_>>()?,
         ),
         Json::Object(m) => Json::Object(
             m.iter()
-                .map(|(k, v)| substitute(v, vars).map(|v| (k.clone(), v)))
+                .map(|(k, v)| substitute_except(v, vars, deferred).map(|v| (k.clone(), v)))
                 .collect::<Result<_>>()?,
         ),
         other => other.clone(),
     })
 }
 
-fn substitute_str(s: &str, vars: &BTreeMap<String, Json>) -> Result<String> {
+fn is_deferred(path: &str, deferred: &BTreeSet<String>) -> bool {
+    let name = path.split_once('.').map_or(path, |(name, _)| name);
+    deferred.contains(name)
+}
+
+fn substitute_str(
+    s: &str,
+    vars: &BTreeMap<String, Json>,
+    deferred: &BTreeSet<String>,
+) -> Result<String> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(start) = rest.find("${") {
@@ -375,10 +532,13 @@ fn substitute_str(s: &str, vars: &BTreeMap<String, Json>) -> Result<String> {
             .find('}')
             .ok_or_else(|| anyhow!("unterminated `${{` in {s:?}"))?;
         let name = &after[..end];
-        let value = lookup(name, vars)?;
-        match value {
-            Json::String(v) => out.push_str(v),
-            other => out.push_str(&other.to_string()),
+        if is_deferred(name, deferred) {
+            out.push_str(&rest[start..start + 2 + end + 1]);
+        } else {
+            match lookup(name, vars)? {
+                Json::String(v) => out.push_str(v),
+                other => out.push_str(&other.to_string()),
+            }
         }
         rest = &after[end + 1..];
     }

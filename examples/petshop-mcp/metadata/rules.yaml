@@ -1,0 +1,17 @@
+# The shop's definitions, each a named expression a declaration can use.
+rules:
+  # A sale names the price the pet is listed at, so a condition over the
+  # price argument is a condition over the pet. `mark_pet_sold` asserts it.
+  - name: can_sell_pet
+    description: the pet is not sold yet and is listed at the price the sale names
+    parameters: { status: string!, listed: decimal!, stated: decimal! }
+    result: bool!
+    expression: 'status != "sold" && listed == stated'
+
+  # Which sales wait for a manager. The description is what the assistant
+  # and the manager are told about why a sale waits.
+  - name: sale_needs_a_manager
+    description: the pet is sold at 400 dollars or more
+    parameters: { price: decimal! }
+    result: bool!
+    expression: "price >= 400.00"

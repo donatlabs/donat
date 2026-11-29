@@ -1,0 +1,23 @@
+description: >
+  An action calls a handler outside the database: a call of it cannot be run
+  and undone, so it is not previewed.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 14
+  method: tools/call
+  params:
+    name: preview_call
+    arguments:
+      tool: notify_vendor
+      arguments: { pet_id: 1 }
+response:
+  jsonrpc: "2.0"
+  id: 14
+  result:
+    isError: true

@@ -1,0 +1,305 @@
+description: >
+  preview: names the clerk, so the clerk is listed preview_call — after the
+  context and metric tools, of which it has none — and, because calls of two
+  of its tools can wait for a manager, list_my_calls, before its own business
+  tools. Its `tool` argument names
+  the tools the clerk may preview, in the order they are listed: the writes
+  of one Postgres source. The two reads and the action are not among them.
+  The business tools are listed as they were before preview: and approval:
+  existed, except that a supervised tool's description ends in one engine
+  sentence saying which of its calls wait for a manager.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: '2.0'
+  id: 21
+  method: tools/list
+  params: {}
+response:
+  jsonrpc: '2.0'
+  id: 21
+  result:
+    tools:
+    - name: preview_call
+      description: >-
+        Show what a call of one of your tools would do, without doing it. The call
+        runs exactly as it would - as you, with your permissions - and is then undone:
+        nothing it changed is kept, nothing it would start is started, nothing is
+        sent anywhere. Returns {"result": ..., "changes": [...], "approval": ...}:
+        `result` is what the call would have returned, `changes` counts the rows
+        it would have inserted, updated and deleted in each table you may read,
+        and `approval` says whether the call would wait for a person's approval -
+        a call that would wait is not run, and its preview has no result and no
+        changes. Ids, numbers drawn from a sequence and times in a preview are not the ones
+        the call will get, and a preview reserves nothing: the call can still fail
+        or do something else if the data changes before you make it. Only the tools
+        listed in `tool` can be previewed.
+      annotations:
+        title: Preview Call
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          tool:
+            type: string
+            enum:
+            - sell_pet_tool
+            - sell_pet_command
+            - pets_update
+            - pets_insert
+            - pets_delete
+            description: The tool to preview.
+          arguments:
+            type: object
+            description: The arguments you would call it with.
+        required:
+        - tool
+        additionalProperties: false
+    - name: list_my_calls
+      description: >-
+        List the calls you made that had to wait for a person's approval, newest
+        first, with what became of each: pending (waiting), executed (approved and
+        made; `result` is what it returned), rejected (`rejection` says why), failed
+        (approved, and refused when it ran; `error` says why) or expired (nobody
+        decided within 7 days; it was not made). Give `id` to see one call. Only
+        your own calls are listed. Returns {"calls": [...]}.
+      annotations:
+        title: List My Calls
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          id:
+            type: string
+            format: uuid
+            description: One call's id.
+          status:
+            type: string
+            enum:
+            - pending
+            - executed
+            - rejected
+            - failed
+            - expired
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 200
+            description: At most this many; 50 when left out.
+        additionalProperties: false
+    - name: sell_pet_tool
+      description: Sell one pet at a price. A call waits for approval by manager
+        when the pet is sold at 400 dollars or more; it then returns a request id
+        instead of a result.
+      annotations:
+        readOnlyHint: false
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          id:
+            description: The pet's number.
+          price:
+            description: The price it is sold at.
+        additionalProperties: true
+    - name: sell_pet_command
+      description: Sell one pet by command.
+      annotations:
+        readOnlyHint: false
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties: {}
+        additionalProperties: true
+    - name: pets_search
+      description: List the pets.
+      annotations:
+        readOnlyHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties: {}
+        additionalProperties: true
+    - name: notify_vendor
+      description: Tell the vendor about a pet.
+      annotations:
+        readOnlyHint: false
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties: {}
+        additionalProperties: true
+    - name: pets_update
+      description: Change pets. Every call waits for approval by manager; it returns
+        a request id instead of a result.
+      annotations:
+        readOnlyHint: false
+        destructiveHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          where:
+            type: object
+            minProperties: 1
+            maxProperties: 100
+            propertyNames:
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+          set:
+            type: object
+            minProperties: 1
+            maxProperties: 64
+            propertyNames:
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+          returning:
+            type: array
+            items:
+              type: string
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+            minItems: 1
+            maxItems: 64
+        additionalProperties: false
+        required:
+        - where
+        - set
+    - name: pets_insert
+      description: Add a pet.
+      annotations:
+        readOnlyHint: false
+        destructiveHint: false
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          objects:
+            type: array
+            items:
+              type: object
+              minProperties: 1
+              maxProperties: 64
+              propertyNames:
+                maxLength: 64
+                pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+            minItems: 1
+            maxItems: 100
+          returning:
+            type: array
+            items:
+              type: string
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+            minItems: 1
+            maxItems: 64
+        additionalProperties: false
+        required:
+        - objects
+    - name: pets_delete
+      description: Remove pets.
+      annotations:
+        readOnlyHint: false
+        destructiveHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          where:
+            type: object
+            minProperties: 1
+            maxProperties: 100
+            propertyNames:
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+          returning:
+            type: array
+            items:
+              type: string
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+            minItems: 1
+            maxItems: 64
+        additionalProperties: false
+        required:
+        - where
+    - name: pets_lookup
+      description: Search pets.
+      annotations:
+        readOnlyHint: true
+        destructiveHint: false
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          columns:
+            type: array
+            items:
+              type: string
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+            minItems: 1
+            maxItems: 64
+          where:
+            type: object
+            maxProperties: 100
+            propertyNames:
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+          order_by:
+            description: A column order_by object or array of column order_by objects.
+            oneOf:
+            - type: object
+              minProperties: 1
+              maxProperties: 16
+              propertyNames:
+                maxLength: 64
+                pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+              additionalProperties:
+                type: string
+                enum:
+                - asc
+                - asc_nulls_first
+                - asc_nulls_last
+                - desc
+                - desc_nulls_first
+                - desc_nulls_last
+            - type: array
+              minItems: 1
+              maxItems: 16
+              items:
+                type: object
+                minProperties: 1
+                maxProperties: 16
+                propertyNames:
+                  maxLength: 64
+                  pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+                additionalProperties:
+                  type: string
+                  enum:
+                  - asc
+                  - asc_nulls_first
+                  - asc_nulls_last
+                  - desc
+                  - desc_nulls_first
+                  - desc_nulls_last
+          limit:
+            type: integer
+            minimum: 0
+            maximum: 1000
+            default: 100
+          offset:
+            type: integer
+            minimum: 0
+            maximum: 10000
+        additionalProperties: false
