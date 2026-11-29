@@ -54,6 +54,7 @@ register does not waive upstream obligations.
 | ZIP-8.6.0 | crates.io package `zip` 8.6.0 | compiled dependency; central-directory reading and deflate extraction, with `default-features = false` so `deflate` is the only compression method built | MIT | compiled dependency only; no upstream source is copied; the ordered bounds — entry count and declared expansion before extraction, real uncompressed bytes during it — are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_bounds_precede_decompression` |
 | RRULE-0.14.0 | crates.io package `rrule` 0.14.0 | compiled dependency; RFC 5545 `RRULE` parsing, validation, and occurrence iteration only, with `default-features = false` so neither the `cli-tool` binary nor the deprecated `exrule` handling is built | MIT OR Apache-2.0; Donat selects Apache-2.0 | compiled dependency only; no upstream source is copied. The expansion is driven over naive wall-clock time and the zone is resolved by Donat, so the library's own DST behaviour never runs; the pre-expansion boundedness arithmetic, the declared DST policy, and the refusal of anything that would read the machine's timezone are Donat-owned | `crates/connectors/src/local/recurrence.rs::recurrence_rejects_unbounded_rules` |
 | WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/{markdown.py,index_backend.py,schema_indexer.py,store.py}`, `core/wren/src/wren/context_adapter.py`, `core/wren/src/wren/mcp_server.py` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…009; interface reference for the context tools' names, arguments and result keys (`WRENAI-CONTEXT-TOOLS`); no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; `crates/server/src/mcp/context` tests and `crates/conformance/tests/it/mcp_context.rs` |
+| WRENAI-METRICS | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-core/core/src/mdl/{cube.rs,lineage.rs}`, `core/wren-core-base/manifest-macro/src/lib.rs`, `core/wren/src/wren/{mcp_server.py,cube_cli.py}`, `core/wren/src/wren/memory/schema_indexer.py` (cube blocks); behaviour only: `core/wren-core-base/src/mdl/builder.rs`, `core/wren/src/wren/{context.py,_json_values.py}`, `core/wren-mdl/mdl.schema.json` | Apache-2.0 (root `LICENSE` path map) | source-level translation of the functions in PORT-2026-010…016; SQL generation and filter rendering re-implemented against donat's IR with the reference as behaviour only (`WRENAI-METRICS-SQL`); no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/cubes.rs`, `crates/schema/src/metrics.rs`, `crates/server/src/mcp/metrics.rs` tests; `crates/conformance/tests/it/mcp_metrics.rs` |
 
 ## Verified behavior references
 
@@ -154,6 +155,44 @@ register does not waive upstream obligations.
   `mcp_context::context_tools_are_listed_before_the_published_ones_for_an_admitted_role`,
   which failed listing only the three published tools, and the fixture
   `fixtures/mcp/context/tools_list_with_context.yaml`.
+
+### WRENAI-METRICS-SQL — behavior-only
+
+- Upstream: [Canner/WrenAI](https://github.com/Canner/WrenAI) @
+  `7ec42c34e26ae883d7a8dbed8423a936463b592d`
+- Source: `core/wren-core/core/src/mdl/cube.rs:410-506` (`build_sql`) and
+  `520-639` (`filter_to_sql`, `scalar_filter_value`, `quote_value`,
+  `quote_string`, `format_number`, `raw_string_value`)
+  (SHA-256: `9109fc28d996c630abbb1866f34e940a9e8be64a0f4d469cec5b679ec377fae8`)
+- License: Apache-2.0.
+- Selected behavior: the contract of the statement a metric request becomes —
+  the select order (time dimensions, then dimensions, then measures); a time
+  dimension's output name `<name>__<grain>`; grouping by every output that is
+  not a measure; ordering by the first time dimension when no order is asked
+  for, and by output position when one is; a date range that includes its
+  start and excludes its end; limit and offset. From the filter rendering: the
+  twelve operators and what each compares.
+- Not taken: the source. Upstream writes the base name unquoted and
+  interpolates every declared expression and every request value into the
+  statement as text. No upstream source is copied; the SQL is planned through
+  donat's IR (`RootField::Metric`, `MetricQuery`) and rendered by
+  `crates/sqlgen` with its identifier and literal helpers.
+- Deliberate differences: ties are broken by the remaining grouped outputs,
+  ascending, and null ordering is written out (D5); the row cap plus one, the
+  trimming and `truncated` are computed inside the statement; filter and range
+  values are typed against the dimension (D4); `LIKE` wildcards in `contains`
+  and `starts_with` are escaped (D3); `contains` and `starts_with` are refused
+  on a column that is not text (D4); a `timestamptz` time dimension declares
+  its zone and buckets are wall-clock (D9); a ratio casts to `numeric` and
+  divides by `NULLIF(…, 0)` (D10). The one message taken from the filter
+  rendering, `'<op>' filter requires a value`, is recorded under
+  PORT-2026-010.
+- Destination: `crates/ir/src/lib.rs` (`MetricQuery` and its types),
+  `crates/sqlgen/src/lib.rs` (`Ctx::metric_expr`), `crates/schema/src/metrics.rs`
+  (`plan_metric`).
+- First Donat test: donat-sqlgen `metric_order_ties_and_probe`
+  (`crates/sqlgen/tests/metric.rs`), which fails to compile before
+  `RootField::Metric` exists.
 
 No source-level port is made by the records of this section; the translations
 are under "Source-level ports" below, and `THIRD_PARTY_NOTICES.md` carries
@@ -545,6 +584,166 @@ they test, not before it, and are green evidence only.
   and the whole contract binary, `cargo test -p donat-conformance --test it -- --test-threads=8` — `test result: ok. 362 passed; 0 failed`.
 - Reviewer: pending — as PORT-2026-001
 
+### The metric ports, PORT-2026-010 … 016
+
+`WRENAI-METRICS` in "Active references" is the reference these seven share,
+and `WRENAI-METRICS-SQL` above is what was read for behaviour only. Each record
+was written, with its source, hash, destination and red test, before its code.
+The deliberate differences they cite by number are these, and
+[[api-surfaces/decisions/016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]
+argues each: **D1** not-found lists no cubes and is identical for a forbidden
+cube; **D2** measures and dimensions are typed, with no SQL expression; **D3**
+`LIKE` wildcards in `contains`/`starts_with` are escaped; **D4** filter and
+range values are typed against the dimension, and `contains` is for text only;
+**D5** ties are broken by the remaining groups, ascending; **D6** duplicate
+list entries are refused and no output is renamed; **D7** no `sql_only`; **D8**
+rows are returned in `structuredContent` only; **D9** a time dimension on
+`timestamptz` declares its zone and buckets are wall-clock; **D10** a ratio
+casts to `numeric` and divides by `NULLIF(…, 0)`. Line ranges are against the
+commit named and were re-read at the source on 2026-11-29, when every file hash
+was re-taken from that checkout. The checkout was read and hashed only, never
+executed.
+
+### PORT-2026-010 — metric request vocabulary and validation
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren-core/core/src/mdl/cube.rs:25-153 (`CubeQuery`,
+  `CubeOrderBy`, `SortDirection`, `TimeDimensionFilter`, `Granularity`,
+  `CubeFilter`, `FilterOperator`, `FilterValue`, `deserialize_date_range`),
+  184-263 (`find_cube`, `validate_query`), 508-518 (`resolve_dim_expr`),
+  591-600 (the message of `scalar_filter_value`)
+  (SHA-256: 9109fc28d996c630abbb1866f34e940a9e8be64a0f4d469cec5b679ec377fae8)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/schema/src/metrics.rs (`MetricRequest`, `TimeGrain`,
+  `FilterOperator`, `SortDirection`, `validate_request`, and the part of
+  `plan_metric` that resolves a dimension name)
+- Adaptation: D1, D4. The request is built by the MCP argument parser, never
+  deserialized from a client, so the serde attributes and
+  `deserialize_date_range` become plain types and a pair. `validate_query`
+  keeps its order and its messages; its first check, the empty projection, is
+  not ported, because a measure is always required here. `find_cube`'s message
+  is not ported: an unknown cube and one outside the caller's view get one
+  answer that lists nothing. `resolve_dim_expr` — a time-dimension name among
+  the dimensions is the raw value — is kept, the raw value being the wall-clock
+  value in the declared zone. Filter values are typed against the dimension
+  instead of carried as an untagged JSON value.
+- Red test: donat-schema `metrics::tests::validate_request_follows_the_reference_order`
+- Green evidence: pending — recorded when the planner slice lands
+- Reviewer: pending — the independent review of the whole feature range
+  (CLAUDE.md, "Quality Review at Feature Completion")
+
+### PORT-2026-011 — cube load checks
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren-core/core/src/mdl/lineage.rs:303-371 (`validate_cubes`,
+  `validate_measure_cycles`)
+  (SHA-256: d2c12d3e419a17e02e9bada65a80f40b126383b7f1a47c8f9cfc25214d09d008)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/metadata/src/cubes.rs (`validate_cubes`)
+- Adaptation: translated for intent, D2. "The base object is a defined model
+  or view" becomes "the table is tracked in exactly one Postgres source".
+  The measure-dependency graph and its cycle check become two refusals — a
+  ratio names two measures of its own cube, and neither is a ratio — after
+  which no cycle can be declared, so no graph is built. The hierarchy check is
+  not ported: hierarchies are not accepted. Everything else `validate_cubes`
+  refuses here — names, ceilings, roles, `rows` — is donat's own.
+- Red test: donat-metadata `cubes::tests::ratio_naming_a_ratio_is_refused`
+- Green evidence: pending — recorded when the load slice lands
+- Reviewer: pending — as PORT-2026-010
+
+### PORT-2026-012 — cube declaration shape
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren-core-base/manifest-macro/src/lib.rs:269-389 (the
+  `measure`, `cube_dimension`, `time_dimension` and `cube` macros)
+  (SHA-256: 9213d8d6bc1eb85c26fa0bbc6a2009acd200ae44959fe1652c5f50b578442b1e)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/metadata/src/cubes.rs (`Cube`, `Measure`, `Dimension`,
+  `TimeDimension`)
+- Adaptation: translated for shape, D2, D9. `base_object` becomes `table`
+  (and an optional `source`); `expression` becomes `aggregate` with `column`
+  and `filter`, or `ratio`, on a measure, and `column` on a dimension; `type`
+  is not declared, it is computed from the catalog; `hierarchies` is dropped;
+  `description`, `time_zone` and `permissions` with `rows` are added; unknown
+  keys are refused, where upstream ignores them.
+- Red test: donat-metadata `cubes::tests::unknown_key_is_refused`
+- Green evidence: pending — recorded when the load slice lands
+- Reviewer: pending — as PORT-2026-010
+
+### PORT-2026-013 — metric tool interface and the row-cap probe
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/mcp_server.py:22-23 (row limits), 41-54
+  (`_table_to_result`), 74-91 (`_query_cube_with_limit_probe`), 122-179
+  (`query_cube`), 272-319 (`list_cubes`, `describe_cube`), 647-649 (the
+  workflow sentence)
+  (SHA-256: dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/metrics.rs — **planned, not landed**. The
+  half of the probe that is arithmetic, the default of 1,000 and the maximum of
+  10,000 applied to a requested limit, lands earlier in
+  crates/schema/src/metrics.rs (`plan_metric`), and the cap plus one in
+  crates/sqlgen/src/lib.rs (`Ctx::metric_expr`).
+- Adaptation: D7, D8; translated for the probe and the argument checks, taken
+  as interface for the tool names, arguments and result keys. To be completed
+  when the tools land.
+- Red test: donat-conformance fixture `mcp/metrics/query_cube_order_and_truncated.yaml`
+- Green evidence: pending
+- Reviewer: pending — as PORT-2026-010
+
+### PORT-2026-014 — metric request string grammars
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/cube_cli.py:40-152 (`_parse_filter`,
+  `_parse_time_dimension`, `_parse_order_by`, `_parse_order_by_specs`,
+  `_build_cube_query`)
+  (SHA-256: 116e6bce3733f273bb712810ed60b779db7ed0e7c0bc65b8e086b7ae5ce5da2e)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/metrics.rs (`parse_*`) — **planned, not
+  landed**
+- Adaptation: D6; to be completed when the tools land.
+- Red test: donat-server `mcp::metrics::tests::filter_value_may_contain_colons`
+- Green evidence: pending
+- Reviewer: pending — as PORT-2026-010
+
+### PORT-2026-015 — schema text and search items for cubes
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/schema_indexer.py:230-292
+  (`_describe_cube`), 337-358 and 497-608 (the cube records)
+  (SHA-256: d2bc99e486bcd89e02a582f0944240ec821a3a22860c2e5fcd3c7ea1d08f4f01)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/ (schema text, search items) —
+  **planned, not landed**
+- Adaptation: to be completed when the cubes reach the context tools.
+- Red test: donat-server insta `schema_text_with_cube`
+- Green evidence: pending
+- Reviewer: pending — as PORT-2026-010
+
+### PORT-2026-016 — selected metric test cases
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren-core/core/src/mdl/cube.rs:641-1585 (the test module)
+  (SHA-256: 9109fc28d996c630abbb1866f34e940a9e8be64a0f4d469cec5b679ec377fae8)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/sqlgen/tests/metric.rs, crates/sqlgen/src/lib.rs
+  (unit tests), crates/schema/src/metrics.rs (unit tests); later
+  crates/conformance/fixtures/mcp/metrics/
+- Adaptation: cases are translated as behaviour, not as source: each asserts
+  donat's statement or donat's plan, never the upstream's SQL text. Translated:
+  the select order with time dimensions first; the default order by the first
+  time dimension and an explicit order replacing it; order by an unselected or
+  a repeated member refused; a time-dimension name among the dimensions; a
+  date range's two bounds, and a bound carrying a quote
+  (`test_date_range_bounds_escaped`); a scalar operator without a value; the
+  unknown-measure, -dimension, -time-dimension and -filter-dimension refusals.
+  Not translated: every `derived_*` case (the function they test is not
+  ported), the dialect-comment cases, the JSON deserialization cases (no
+  request is deserialized), and `test_quote_value`.
+- Red test: donat-sqlgen `metric_literals_go_through_quote_lit`
+- Green evidence: pending — recorded when the statement slice lands
+- Reviewer: pending — as PORT-2026-010
+
 ### Not ported
 
 Recorded so that nobody ports them by assuming they were missed:
@@ -556,6 +755,28 @@ writes no knowledge file at run time; and the paged schema index and the
 id-resolving reader of `core/wren/src/wren/context_adapter.py` (619-629,
 1047-1180), which an earlier design planned to translate and the accepted one
 does not use.
+
+From the metric work (`WRENAI-METRICS`), for the same reason:
+`core/wren-core/core/src/mdl/cube.rs:271-408` (`resolve_measures`,
+`find_measure_refs`, `sql_offset`; SHA-256:
+`9109fc28d996c630abbb1866f34e940a9e8be64a0f4d469cec5b679ec377fae8`), which
+inlines a derived measure by substituting SQL text and is replaced by a typed
+`ratio`; `core/wren/src/wren/_json_values.py:16-61` (`unique_column_names`,
+`normalize_value`; SHA-256:
+`b640324a596e087cb0416bb2ff18d9f0186067de6a30832988ce85f3b8c13463`), because
+duplicate outputs are refused, member names are unique per cube and values are
+Postgres's own JSON rendering; `core/wren/src/wren/context.py:704-821`
+(SHA-256: `ebf1c4cf31ab442450c80fa150fc5275fdf2ff303624e4cdb50ac27caa5690d6`),
+the cube file layout and loader, read as a behaviour reference only — a cube
+here is a section read by the ordinary loader, and a malformed one refuses the
+load where upstream skips it; `core/wren-core-base/src/mdl/builder.rs:358-462`
+(SHA-256: `6ce5e351c55d3615fc959d200e1376fee88cb69114e34e49ea64bd8e4c263bb6`),
+test builders, behaviour only; and `core/wren-mdl/mdl.schema.json:124-229`,
+`481-535` (SHA-256:
+`8109f34e80a06ec384cd5b86d41f46f9c541e12a7c77d60f5e983d6c0667ee6e`) with
+`docs/core/guides/cubes.md` (SHA-256:
+`91cf243e261b0db37a4441867bdeee0aa6351612180f7978f6ccac57d1de0a1f`; CC BY 4.0),
+the field reference and its prose, read for behaviour with no text copied.
 
 ## Per-port record template
 

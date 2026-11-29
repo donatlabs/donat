@@ -55,6 +55,12 @@ separate branches and merge independently).
   knowledge file loads or the deployment does not, why the schema description
   covers the published surface and never the role's whole schema, and where
   the translated behaviour is recorded
+- [[decisions/016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]
+  — why a number an agent can ask for is a cube declared in `cubes.yaml` and
+  published by a `metrics:` section of `mcp.yaml`, why a measure is typed and
+  never SQL, why a role must be able to select every column a cube reaches,
+  why each role says whether a number counts its own rows or everybody's, and
+  why `query_cube` is planned into the IR instead of written as GraphQL
 
 ## Cross-cutting
 

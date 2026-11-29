@@ -115,6 +115,23 @@ is not refused at load for a line break or a hidden character, it is folded
 and cleaned where it is served. See
 [[decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]].
 
+**What the agent can count.** A deployment may declare *cubes* in
+`cubes.yaml` — measures over one tracked table, grouped by dimensions and by
+time dimensions at a grain — and publish them with a `metrics:` section of
+`mcp.yaml`, which names the roles that get `list_cubes`, `describe_cube` and
+`query_cube`. A measure is typed (one of six aggregate functions over a
+column, an optional filter, or a ratio of two measures) and never SQL. Every
+role a cube lists must be allowed to aggregate the table and to select every
+column the cube reaches, and says whether a number counts the caller's own
+rows or everybody's; the load and the boot check both. `query_cube` is the one
+MCP tool that does not execute a GraphQL document: it is planned into the IR
+as a `Metric` root and rendered as one Postgres statement, under the same
+`permission_predicate` — role filter, tenant, grants — every other read
+passes. See
+[[decisions/016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]].
+The declaration, its proof and the planner are in; the three tools land after
+them.
+
 **Tool names.** The engine accepts any unique tool name, a dot included. The
 examples and the skills use only letters, digits and underscores, at most 64
 characters (`catalogue_search`), because at least one widely used client
