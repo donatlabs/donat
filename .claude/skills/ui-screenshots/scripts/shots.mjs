@@ -73,7 +73,7 @@ const SCREENS = [
   ['41-journal-totals', 'Call journal: totals per tool (manager)', 'The usage block (workspace-2): tiles from the totals by outcome, then each tool’s calls and share.', 'agent'],
   ['42-journal-settings', 'Call journal: settings (manager)', 'The description-list block (description-list-1): what mcp.yaml declares about the journal, read-only.', 'agent'],
   ['43-journal-own', 'Call journal: own calls only (staff)', 'A role that reads `rows: own`: only the person’s own calls, and the badge says so.', 'agent'],
-  ['44-mobile-journal', 'Phone: Call journal', 'The calls table at phone width: who moves under the call.', 'agent'],
+  ['44-mobile-journal', 'Phone: Call journal', 'At phone width each call is a list row: the call, how long, who and when, the outcome.', 'agent'],
 ];
 
 const browser = await chromium.launch();
@@ -375,7 +375,7 @@ for (const theme of ['light', 'dark']) {
     await qp.getByTestId('approvals-inbox-list').waitFor();
     await shot(qp, `${theme}-38-mobile-approvals`, { fullPage: true });
     await qp.goto(`${BASE}/agent/calls`);
-    await qp.getByTestId('journal-call').first().waitFor();
+    await qp.getByTestId('journal-call-item').first().waitFor();
     await shot(qp, `${theme}-44-mobile-journal`, { fullPage: true });
     await qc.close();
   }

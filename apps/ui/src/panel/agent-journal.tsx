@@ -269,13 +269,13 @@ function Calls(): ReactElement {
         />
       ) : (
         <>
-          <div className="overflow-hidden rounded-lg border">
+          <div className="hidden overflow-hidden rounded-lg border md:block">
             <Table data-testid="journal-calls">
               <TableHeader className="bg-muted/40">
                 <TableRow className="hover:bg-transparent">
                   <TableHead className="w-40 pl-3">When</TableHead>
                   <TableHead>Call</TableHead>
-                  <TableHead className="hidden md:table-cell">Who</TableHead>
+                  <TableHead>Who</TableHead>
                   <TableHead className="w-36">Outcome</TableHead>
                   <TableHead className="w-24 pr-3 text-right">Took</TableHead>
                 </TableRow>
@@ -297,10 +297,9 @@ function Calls(): ReactElement {
                           </Badge>
                         </span>
                         {call.operation_name ? <span className="text-xs text-muted-foreground">{call.operation_name}</span> : null}
-                        <span className="text-xs text-muted-foreground md:hidden">{who(call)}</span>
                       </div>
                     </TableCell>
-                    <TableCell className="hidden whitespace-normal md:table-cell">
+                    <TableCell className="whitespace-normal">
                       <div className="flex min-w-0 flex-col gap-0.5">
                         <span className="text-sm font-medium">{call.role}</span>
                         <span className="truncate text-xs text-muted-foreground" title={call.subject ?? undefined}>
@@ -330,6 +329,34 @@ function Calls(): ReactElement {
               </TableBody>
             </Table>
           </div>
+          {/* At phone width a call is a list row, as the Approvals inbox does: a
+              five-column table would run off the screen. */}
+          <ul className="divide-y rounded-lg border md:hidden" data-testid="journal-calls-list">
+            {page.data.calls.map((call) => (
+              <li key={call.id} className="flex flex-col gap-2 p-3" data-testid="journal-call-item">
+                <div className="flex items-start justify-between gap-3">
+                  <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    {call.surface === 'mcp' ? (
+                      <ToolName name={call.operation ?? 'unknown'} />
+                    ) : (
+                      <span className="font-mono text-sm break-all">{call.operation ?? '–'}</span>
+                    )}
+                    <Badge variant="secondary" className="font-normal uppercase">
+                      {call.surface}
+                    </Badge>
+                  </span>
+                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatDuration(call.duration_ms)}</span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="min-w-0 truncate text-xs text-muted-foreground">
+                    {who(call)} · {formatWhen(call.started_at)}
+                  </span>
+                  <StatusBadge label={STATUS[call.status].label} tone={STATUS[call.status].tone} />
+                </div>
+                {call.error_code ? <span className="font-mono text-xs text-muted-foreground">{call.error_code}</span> : null}
+              </li>
+            ))}
+          </ul>
           <Pager
             label={`${page.data.calls.length} ${page.data.calls.length === 1 ? 'call' : 'calls'} ${cursors.length ? `on page ${cursors.length + 1}` : 'on this page'}`}
             back={cursors.length > 0 ? () => setCursors((list) => list.slice(0, -1)) : null}

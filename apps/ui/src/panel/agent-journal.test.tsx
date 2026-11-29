@@ -76,6 +76,11 @@ describe('JournalScreen', () => {
     expect(rows[0]!.textContent).toContain('floor');
     expect(rows[1]!.textContent).toContain('Refused');
     expect(rows[1]!.textContent).toContain('permission-error');
+    // The same calls as list rows, for a phone.
+    expect(screen.getAllByTestId('journal-call-item').map((item) => item.textContent)).toEqual([
+      expect.stringContaining('Answered'),
+      expect.stringContaining('permission-error'),
+    ]);
     const asked = callsOf(sent, 'list_calls')[0]!.arguments!;
     expect(asked.limit).toBe(25);
     expect(typeof asked.from).toBe('string');
