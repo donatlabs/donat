@@ -13,7 +13,7 @@ use donat_schema::{
     MultiSourcePlan, MultiSourcePlanner, PlanError, QueryResponseSlot, Session, SourceQueryPlan,
 };
 
-use crate::state::{AppState, Engine, QueryError, SharedState, SourceRuntime};
+use crate::state::{AppState, Engine, EngineSnapshot, QueryError, SharedState, SourceRuntime};
 
 struct ParsedRequest<'a> {
     body: &'a Json,
@@ -735,6 +735,230 @@ pub(crate) async fn execute_preparsed_full(
     .await
 }
 
+/// What planning one GraphQL operation decided, before any of it ran.
+///
+/// [`execute_parsed_full`] runs every kind the ordinary way. A caller that
+/// must run a mutation inside a transaction it holds — a preview that rolls
+/// back, an approval that runs the call behind a savepoint — looks at the
+/// kind first and runs a planned Postgres mutation with
+/// [`run_postgres_mutation`].
+pub(crate) enum PlannedOperation {
+    /// Every top-level field is a remote schema's: forwarded, never planned.
+    /// `variables` are the request's, with what the remote's presets inject.
+    Remote {
+        engine: EngineSnapshot,
+        target: Result<crate::remote::RemoteTarget, GqlError>,
+        variables: JsonMap<String, Json>,
+    },
+    /// Every top-level field is an action, resolved by calling its handler.
+    Action {
+        engine: EngineSnapshot,
+        context: donat_action::ActionContext,
+    },
+    /// Answered without reaching a source: the allowlist's refusal, a
+    /// planner's refusal, or an introspection result.
+    Answered(Json),
+    /// Planned for the sources, against the snapshot it was planned with.
+    Planned {
+        engine: EngineSnapshot,
+        plan: MultiSourcePlan,
+    },
+}
+
+/// Route and plan one operation exactly as a request is: remote schemas,
+/// then actions, then the allowlist gate, then the planner. Nothing runs.
+pub(crate) async fn plan_operation(
+    state: &SharedState,
+    session: &Session,
+    relay: bool,
+    doc: &graphql_parser::query::Document<'static, String>,
+    variables: &JsonMap<String, Json>,
+    operation_name: Option<&str>,
+) -> PlannedOperation {
+    let routing_started = std::time::Instant::now();
+    let engine = state.engine_snapshot().await;
+    // Remote schema routing: operations aimed entirely at a permitted
+    // remote schema are validated against the role's SDL and forwarded.
+    let mut remote_variables = variables.clone();
+    if let Some(target) = crate::remote::match_remote(&engine, session, doc, &mut remote_variables)
+    {
+        trace_perf_phase("graphql.route", routing_started);
+        return PlannedOperation::Remote {
+            engine,
+            target,
+            variables: remote_variables,
+        };
+    }
+    // Action routing: an operation whose top-level fields are actions is
+    // resolved by calling the action's HTTP handler, not by SQL planning.
+    if let Some(context) = crate::action::match_action(&engine.metadata, doc, operation_name) {
+        trace_perf_phase("graphql.route", routing_started);
+        return PlannedOperation::Action { engine, context };
+    }
+    trace_perf_phase("graphql.route", routing_started);
+    // Allowlist gate: the query must structurally match a listed one
+    // (__typename selections are ignored, like Donat).
+    if state.allowlist_enabled {
+        let allowlist_started = std::time::Instant::now();
+        let normalized = normalize_for_allowlist(doc);
+        if !engine.allowed_queries.contains(&normalized) {
+            return PlannedOperation::Answered(error_json(
+                "validation-failed",
+                "query is not allowed",
+            ));
+        }
+        trace_perf_phase("graphql.allowlist", allowlist_started);
+    }
+    tracing::trace!(role = %session.role, sources = engine.metadata.sources.len(),
+        tables = engine.metadata.sources.iter().map(|source| source.tables.len()).sum::<usize>(),
+        catalog_tables = engine.catalogs.values().map(|catalog| catalog.tables.len()).sum::<usize>(),
+        "graphql request");
+    let planning_started = std::time::Instant::now();
+    let planned = {
+        let mut planner = match planner_from_snapshot(&engine) {
+            Ok(planner) => planner,
+            Err(error) => return PlannedOperation::Answered(error.to_graphql()),
+        };
+        if let Err(error) = planner.set_relay(relay) {
+            return PlannedOperation::Answered(error.to_graphql());
+        }
+        // File attachments: the request's clock and signing material. Every
+        // URL in this response is signed against them, so they are resolved
+        // once here and never per row.
+        let storage_context = state.storage_request_context(session_tenant(&engine, session));
+        if let Some(storage) = storage_context.as_ref() {
+            planner.set_storage(storage);
+        }
+        // Introspection operations are answered from the type system directly.
+        if let Some(result) = donat_schema::execute_multi_source_introspection(
+            &planner,
+            session,
+            doc,
+            operation_name,
+            variables,
+        ) {
+            return PlannedOperation::Answered(match result {
+                Ok(data) => json!({ "data": data }),
+                Err(e) => e.to_graphql(),
+            });
+        }
+        planner.plan(doc, operation_name, variables, session)
+    };
+    let plan = match planned {
+        Ok(plan) => plan,
+        Err(e) => return PlannedOperation::Answered(e.to_graphql()),
+    };
+    trace_perf_phase("graphql.plan", planning_started);
+    PlannedOperation::Planned { engine, plan }
+}
+
+/// A planned Postgres mutation rendered to its statements: one per root, in
+/// the order the operation names them, each with the response key its value
+/// is returned under.
+pub(crate) struct PostgresMutation<'a> {
+    fields: Vec<(&'a donat_ir::MutationRoot, String, String)>,
+    has_command_root: bool,
+}
+
+impl<'a> PostgresMutation<'a> {
+    pub(crate) fn render(roots: &'a [donat_ir::MutationRoot], stringify_numerics: bool) -> Self {
+        let has_command_root = roots
+            .iter()
+            .any(|root| matches!(root, donat_ir::MutationRoot::Command { .. }));
+        let fields = roots
+            .iter()
+            .map(|root| {
+                let alias = match root {
+                    donat_ir::MutationRoot::FunctionCall { alias, .. }
+                    | donat_ir::MutationRoot::Insert { alias, .. }
+                    | donat_ir::MutationRoot::Update { alias, .. }
+                    | donat_ir::MutationRoot::Delete { alias, .. }
+                    | donat_ir::MutationRoot::Command { alias, .. }
+                    | donat_ir::MutationRoot::RequestFileUpload { alias, .. }
+                    | donat_ir::MutationRoot::Typename { alias, .. } => alias.clone(),
+                };
+                (
+                    root,
+                    alias,
+                    donat_sqlgen::mutation_to_sql_opts(root, stringify_numerics),
+                )
+            })
+            .collect();
+        Self {
+            fields,
+            has_command_root,
+        }
+    }
+
+    /// The GraphQL error body a database error outside any one root —
+    /// beginning or committing the transaction — is reported with: a
+    /// command's when the operation runs one.
+    pub(crate) fn transaction_error_json(&self, error: &tokio_postgres::Error) -> Json {
+        if self.has_command_root {
+            command_db_error_json(error)
+        } else {
+            db_error_json(error)
+        }
+    }
+}
+
+/// Run a rendered Postgres mutation inside `tx`, a transaction the caller
+/// holds, and return the `data` object its roots build — or the GraphQL error
+/// body of the first root that failed. Nothing here begins, commits or rolls
+/// back: the caller decides whether what ran is kept.
+pub(crate) async fn run_postgres_mutation(
+    tx: &tokio_postgres::Transaction<'_>,
+    mutation: &PostgresMutation<'_>,
+) -> Result<JsonMap<String, Json>, Json> {
+    let mut data = serde_json::Map::new();
+    for (root, alias, sql) in &mutation.fields {
+        trace_mutation_sql(root, sql);
+        match tx.query_one(sql.as_str(), &[]).await {
+            Ok(row) => {
+                // Typename roots produce text, everything else json.
+                // A by-pk mutation that matches no row (e.g. blocked by
+                // the update/delete permission filter) yields a SQL
+                // NULL in column 0 — decode as Option so it becomes a
+                // JSON null, not a decode error.
+                let value = match root {
+                    donat_ir::MutationRoot::Command { command, .. }
+                        if command.idempotency.is_some() =>
+                    {
+                        crate::commands::decode_command_execution_result(&row)
+                            .map(|result| result.result_json)
+                    }
+                    _ => row
+                        .try_get::<_, Option<Json>>(0)
+                        .map(|o| o.unwrap_or(Json::Null))
+                        .or_else(|_| {
+                            row.try_get::<_, Option<String>>(0)
+                                .map(|o| o.map(Json::String).unwrap_or(Json::Null))
+                        }),
+                };
+                match value {
+                    Ok(v) => {
+                        data.insert(alias.clone(), v);
+                    }
+                    Err(e) => {
+                        return Err(error_json(
+                            "unexpected",
+                            format!("cannot decode result: {e}"),
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(if matches!(root, donat_ir::MutationRoot::Command { .. }) {
+                    command_db_error_json(&e)
+                } else {
+                    db_error_json(&e)
+                });
+            }
+        }
+    }
+    Ok(data)
+}
+
 async fn execute_parsed_full(
     state: &SharedState,
     session: &Session,
@@ -748,149 +972,101 @@ async fn execute_parsed_full(
         variables,
         operation_name,
     } = request;
-    let routing_started = std::time::Instant::now();
-    let engine = state.engine_snapshot().await;
-    // Remote schema routing: operations aimed entirely at a permitted
-    // remote schema are validated against the role's SDL and forwarded.
-    let mut remote_variables = variables.clone();
-    if let Some(result) = crate::remote::match_remote(&engine, session, doc, &mut remote_variables)
-    {
-        trace_perf_phase("graphql.route", routing_started);
-        return match result {
-            Ok(target) => {
-                if target.has_introspection {
-                    // Answer introspection locally, forward the rest,
-                    // merge in the original selection order.
-                    let order: Vec<(String, bool)> = top_level_fields(doc);
-                    let mut intro_doc = doc.clone();
-                    crate::remote::keep_introspection_roots(&mut intro_doc);
-                    let planner = match planner_from_snapshot(&engine) {
-                        Ok(planner) => planner,
-                        Err(error) => return ok(error.to_graphql()),
-                    };
-                    let intro_data = match donat_schema::execute_multi_source_introspection(
-                        &planner,
-                        session,
-                        &intro_doc,
-                        operation_name,
-                        &variables,
-                    ) {
-                        Some(Ok(data)) => data,
-                        Some(Err(e)) => return ok(e.to_graphql()),
-                        None => Json::Object(JsonMap::new()),
-                    };
+    let planned = plan_operation(state, session, relay, doc, &variables, operation_name).await;
+    let (engine, plan) = match planned {
+        PlannedOperation::Remote {
+            engine,
+            target,
+            variables: remote_variables,
+        } => {
+            return match target {
+                Ok(target) => {
+                    if target.has_introspection {
+                        // Answer introspection locally, forward the rest,
+                        // merge in the original selection order.
+                        let order: Vec<(String, bool)> = top_level_fields(doc);
+                        let mut intro_doc = doc.clone();
+                        crate::remote::keep_introspection_roots(&mut intro_doc);
+                        let planner = match planner_from_snapshot(&engine) {
+                            Ok(planner) => planner,
+                            Err(error) => return ok(error.to_graphql()),
+                        };
+                        let intro_data = match donat_schema::execute_multi_source_introspection(
+                            &planner,
+                            session,
+                            &intro_doc,
+                            operation_name,
+                            &variables,
+                        ) {
+                            Some(Ok(data)) => data,
+                            Some(Err(e)) => return ok(e.to_graphql()),
+                            None => Json::Object(JsonMap::new()),
+                        };
+                        drop(planner);
+                        drop(engine);
+                        let mut remote_body = body.clone();
+                        remote_body["variables"] = Json::Object(remote_variables.clone());
+                        let (status, remote_resp) =
+                            crate::remote::forward(state, &target, &remote_body, headers).await;
+                        if remote_resp.get("errors").is_some() {
+                            return (status, remote_resp);
+                        }
+                        let remote_data = remote_resp
+                            .get("data")
+                            .and_then(Json::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        let intro_map = intro_data.as_object().cloned().unwrap_or_default();
+                        let mut data = JsonMap::new();
+                        for (alias, is_intro) in order {
+                            let value = if is_intro {
+                                intro_map.get(&alias).cloned()
+                            } else {
+                                remote_data.get(&alias).cloned()
+                            };
+                            data.insert(alias, value.unwrap_or(Json::Null));
+                        }
+                        return ok(json!({ "data": data }));
+                    }
                     drop(engine);
                     let mut remote_body = body.clone();
-                    remote_body["variables"] = Json::Object(remote_variables.clone());
-                    let (status, remote_resp) =
+                    remote_body["variables"] = Json::Object(remote_variables);
+                    let (status, mut resp) =
                         crate::remote::forward(state, &target, &remote_body, headers).await;
-                    if remote_resp.get("errors").is_some() {
-                        return (status, remote_resp);
+                    if let Some(ns) = &target.namespace
+                        && resp.get("errors").is_none()
+                    {
+                        let data = resp.get("data").cloned().unwrap_or(Json::Null);
+                        resp["data"] = json!({ ns: data });
                     }
-                    let remote_data = remote_resp
-                        .get("data")
-                        .and_then(Json::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    let intro_map = intro_data.as_object().cloned().unwrap_or_default();
-                    let mut data = JsonMap::new();
-                    for (alias, is_intro) in order {
-                        let value = if is_intro {
-                            intro_map.get(&alias).cloned()
-                        } else {
-                            remote_data.get(&alias).cloned()
-                        };
-                        data.insert(alias, value.unwrap_or(Json::Null));
-                    }
-                    return ok(json!({ "data": data }));
+                    (status, resp)
                 }
-                drop(engine);
-                let mut remote_body = body.clone();
-                remote_body["variables"] = Json::Object(remote_variables);
-                let (status, mut resp) =
-                    crate::remote::forward(state, &target, &remote_body, headers).await;
-                if let Some(ns) = &target.namespace
-                    && resp.get("errors").is_none()
-                {
-                    let data = resp.get("data").cloned().unwrap_or(Json::Null);
-                    resp["data"] = json!({ ns: data });
-                }
-                (status, resp)
-            }
-            Err(e) => ok(json!({
-                "errors": [{
-                    "extensions": { "path": e.path, "code": e.code },
-                    "message": e.message,
-                }]
-            })),
-        };
-    }
-    // Action routing: an operation whose top-level fields are actions is
-    // resolved by calling the action's HTTP handler, not by SQL planning.
-    if let Some(ctx) = crate::action::match_action(&engine.metadata, doc, operation_name) {
-        trace_perf_phase("graphql.route", routing_started);
-        return crate::action::resolve(
-            state,
-            engine,
-            session,
-            &ctx,
-            crate::action::ActionRequest {
-                doc,
-                variables: &variables,
-                operation_name,
-                headers,
-            },
-        )
-        .await;
-    }
-    trace_perf_phase("graphql.route", routing_started);
-    // Allowlist gate: the query must structurally match a listed one
-    // (__typename selections are ignored, like Donat).
-    if state.allowlist_enabled {
-        let allowlist_started = std::time::Instant::now();
-        let normalized = normalize_for_allowlist(doc);
-        if !engine.allowed_queries.contains(&normalized) {
-            return ok(error_json("validation-failed", "query is not allowed"));
+                Err(e) => ok(json!({
+                    "errors": [{
+                        "extensions": { "path": e.path, "code": e.code },
+                        "message": e.message,
+                    }]
+                })),
+            };
         }
-        trace_perf_phase("graphql.allowlist", allowlist_started);
-    }
-    tracing::trace!(role = %session.role, sources = engine.metadata.sources.len(),
-        tables = engine.metadata.sources.iter().map(|source| source.tables.len()).sum::<usize>(),
-        catalog_tables = engine.catalogs.values().map(|catalog| catalog.tables.len()).sum::<usize>(),
-        "graphql request");
-    let planning_started = std::time::Instant::now();
-    let mut planner = match planner_from_snapshot(&engine) {
-        Ok(planner) => planner,
-        Err(error) => return ok(error.to_graphql()),
+        PlannedOperation::Action { engine, context } => {
+            return crate::action::resolve(
+                state,
+                engine,
+                session,
+                &context,
+                crate::action::ActionRequest {
+                    doc,
+                    variables: &variables,
+                    operation_name,
+                    headers,
+                },
+            )
+            .await;
+        }
+        PlannedOperation::Answered(body) => return ok(body),
+        PlannedOperation::Planned { engine, plan } => (engine, plan),
     };
-    if let Err(error) = planner.set_relay(relay) {
-        return ok(error.to_graphql());
-    }
-    // File attachments: the request's clock and signing material. Every URL in
-    // this response is signed against them, so they are resolved once here and
-    // never per row.
-    let storage_context = state.storage_request_context(session_tenant(&engine, session));
-    if let Some(storage) = storage_context.as_ref() {
-        planner.set_storage(storage);
-    }
-    // Introspection operations are answered from the type system directly.
-    if let Some(result) = donat_schema::execute_multi_source_introspection(
-        &planner,
-        session,
-        doc,
-        operation_name,
-        &variables,
-    ) {
-        return match result {
-            Ok(data) => ok(json!({ "data": data })),
-            Err(e) => ok(e.to_graphql()),
-        };
-    }
-    let plan = match planner.plan(doc, operation_name, &variables, session) {
-        Ok(plan) => plan,
-        Err(e) => return ok(e.to_graphql()),
-    };
-    trace_perf_phase("graphql.plan", planning_started);
 
     match plan {
         MultiSourcePlan::Query { sources, response } => {
@@ -1062,30 +1238,9 @@ async fn execute_parsed_full(
                 }
                 SourceRuntime::Postgres { pool, .. } => pool,
             };
-            // Pre-compute the per-field SQL and response keys, then run
+            // Render the per-field SQL and response keys, then run
             // everything inside one transaction.
-            let has_command_root = roots
-                .iter()
-                .any(|root| matches!(root, donat_ir::MutationRoot::Command { .. }));
-            let fields: Vec<(&donat_ir::MutationRoot, String, String)> = roots
-                .iter()
-                .map(|root| {
-                    let alias = match root {
-                        donat_ir::MutationRoot::FunctionCall { alias, .. }
-                        | donat_ir::MutationRoot::Insert { alias, .. }
-                        | donat_ir::MutationRoot::Update { alias, .. }
-                        | donat_ir::MutationRoot::Delete { alias, .. }
-                        | donat_ir::MutationRoot::Command { alias, .. }
-                        | donat_ir::MutationRoot::RequestFileUpload { alias, .. }
-                        | donat_ir::MutationRoot::Typename { alias, .. } => alias.clone(),
-                    };
-                    (
-                        root,
-                        alias,
-                        donat_sqlgen::mutation_to_sql_opts(root, state.stringify_numerics),
-                    )
-                })
-                .collect();
+            let mutation = PostgresMutation::render(&roots, state.stringify_numerics);
             drop(engine);
             let mut client = match pool.get().await {
                 Ok(c) => c,
@@ -1098,66 +1253,14 @@ async fn execute_parsed_full(
             };
             let tx = match client.transaction().await {
                 Ok(tx) => tx,
-                Err(e) => {
-                    return ok(if has_command_root {
-                        command_db_error_json(&e)
-                    } else {
-                        db_error_json(&e)
-                    });
-                }
+                Err(e) => return ok(mutation.transaction_error_json(&e)),
             };
-            let mut data = serde_json::Map::new();
-            for (root, alias, sql) in fields {
-                trace_mutation_sql(root, &sql);
-                match tx.query_one(&sql, &[]).await {
-                    Ok(row) => {
-                        // Typename roots produce text, everything else json.
-                        // A by-pk mutation that matches no row (e.g. blocked by
-                        // the update/delete permission filter) yields a SQL
-                        // NULL in column 0 — decode as Option so it becomes a
-                        // JSON null, not a decode error.
-                        let value = match root {
-                            donat_ir::MutationRoot::Command { command, .. }
-                                if command.idempotency.is_some() =>
-                            {
-                                crate::commands::decode_command_execution_result(&row)
-                                    .map(|result| result.result_json)
-                            }
-                            _ => row
-                                .try_get::<_, Option<Json>>(0)
-                                .map(|o| o.unwrap_or(Json::Null))
-                                .or_else(|_| {
-                                    row.try_get::<_, Option<String>>(0)
-                                        .map(|o| o.map(Json::String).unwrap_or(Json::Null))
-                                }),
-                        };
-                        match value {
-                            Ok(v) => {
-                                data.insert(alias, v);
-                            }
-                            Err(e) => {
-                                return ok(error_json(
-                                    "unexpected",
-                                    format!("cannot decode result: {e}"),
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return ok(if matches!(root, donat_ir::MutationRoot::Command { .. }) {
-                            command_db_error_json(&e)
-                        } else {
-                            db_error_json(&e)
-                        });
-                    }
-                }
-            }
+            let data = match run_postgres_mutation(&tx, &mutation).await {
+                Ok(data) => data,
+                Err(body) => return ok(body),
+            };
             if let Err(e) = tx.commit().await {
-                return ok(if has_command_root {
-                    command_db_error_json(&e)
-                } else {
-                    db_error_json(&e)
-                });
+                return ok(mutation.transaction_error_json(&e));
             }
             let data = assemble_multi_source_response(&response, [Json::Object(data)]);
             ok(json!({ "data": data }))
@@ -2619,6 +2722,169 @@ mod tests {
             .expect_err("the SQL must raise a database error");
         connection.abort();
         error
+    }
+
+    /// A database of its own, holding one table, for a test that writes.
+    async fn scratch_database(label: &str) -> (tokio_postgres::Client, String, String) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let admin = std::env::var("PG_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:postgres@127.0.0.1:15433/postgres".to_string()
+        });
+        let name = format!(
+            "donat_gql_{label}_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let (client, connection) = tokio_postgres::connect(&admin, NoTls)
+            .await
+            .expect("isolated Postgres is available");
+        let connection = tokio::spawn(connection);
+        client
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+            .await
+            .expect("drop a stale scratch database");
+        client
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .await
+            .expect("create the scratch database");
+        connection.abort();
+        let url = format!("{}/{name}", admin.rsplit_once('/').expect("a db path").0);
+        let (client, connection) = tokio_postgres::connect(&url, NoTls)
+            .await
+            .expect("connect to the scratch database");
+        tokio::spawn(connection);
+        client
+            .batch_execute("CREATE TABLE pet (id INT PRIMARY KEY, name TEXT NOT NULL);")
+            .await
+            .expect("create the table");
+        (client, admin, name)
+    }
+
+    async fn drop_scratch_database(admin: &str, name: &str) {
+        let (client, connection) = tokio_postgres::connect(admin, NoTls)
+            .await
+            .expect("isolated Postgres is available");
+        let connection = tokio::spawn(connection);
+        client
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE);"))
+            .await
+            .expect("drop the scratch database");
+        connection.abort();
+    }
+
+    /// `insert_pet(objects: [{id, name}]) { affected_rows }`, as planned.
+    fn insert_pet(id: i64, name: &str) -> donat_ir::MutationRoot {
+        use donat_ir::{InsertMutation, MutationOutput, MutationResponseField, Scalar, Table};
+        donat_ir::MutationRoot::Insert {
+            alias: "insert_pet".into(),
+            insert: InsertMutation {
+                quota: None,
+                table: Table {
+                    schema: "public".into(),
+                    name: "pet".into(),
+                },
+                columns: vec![("id".into(), "int4".into()), ("name".into(), "text".into())],
+                rows: vec![vec![
+                    Some(Scalar::Json(json!(id))),
+                    Some(Scalar::Json(json!(name))),
+                ]],
+                nested_object_inserts: vec![],
+                on_conflict: None,
+                check: None,
+                check_path: "$".into(),
+                validators: vec![],
+                file_claims: vec![],
+                output: MutationOutput::Response(vec![MutationResponseField::AffectedRows {
+                    alias: "affected_rows".into(),
+                }]),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mutation_run_in_a_callers_transaction_is_kept_only_if_the_caller_commits() {
+        let (mut client, admin, name) = scratch_database("caller_tx").await;
+        let roots = vec![insert_pet(7, "Kit")];
+        let mutation = PostgresMutation::render(&roots, false);
+
+        // Rolled back by its caller: what it returned is the call's answer,
+        // and nothing of it is in the table.
+        let tx = client.transaction().await.expect("begin");
+        let data = run_postgres_mutation(&tx, &mutation)
+            .await
+            .expect("the insert runs");
+        assert_eq!(
+            Json::Object(data),
+            json!({ "insert_pet": { "affected_rows": 1 } })
+        );
+        let inside: i64 = tx
+            .query_one("SELECT count(*) FROM pet", &[])
+            .await
+            .expect("count inside")
+            .get(0);
+        assert_eq!(inside, 1, "the caller's transaction sees the row");
+        tx.rollback().await.expect("roll back");
+        let kept: i64 = client
+            .query_one("SELECT count(*) FROM pet", &[])
+            .await
+            .expect("count after rollback")
+            .get(0);
+        assert_eq!(kept, 0, "running the mutation committed nothing");
+
+        // Dropped without a decision: the same.
+        let tx = client.transaction().await.expect("begin");
+        run_postgres_mutation(&tx, &mutation)
+            .await
+            .expect("the insert runs");
+        drop(tx);
+        let kept: i64 = client
+            .query_one("SELECT count(*) FROM pet", &[])
+            .await
+            .expect("count after drop")
+            .get(0);
+        assert_eq!(kept, 0, "an undecided transaction keeps nothing");
+
+        // Behind a savepoint the caller rolls back to, as an approval does
+        // when the call fails: the caller's own work is kept.
+        let mut tx = client.transaction().await.expect("begin");
+        tx.batch_execute("INSERT INTO pet VALUES (1, 'Rex')")
+            .await
+            .expect("the caller's own write");
+        let savepoint = tx.savepoint("donat_test_call").await.expect("savepoint");
+        run_postgres_mutation(&savepoint, &mutation)
+            .await
+            .expect("the insert runs");
+        savepoint
+            .rollback()
+            .await
+            .expect("roll back to the savepoint");
+        // A failing root reports its error body and leaves the transaction to
+        // its caller.
+        let failing = vec![insert_pet(1, "Rex again")];
+        let error = run_postgres_mutation(&tx, &PostgresMutation::render(&failing, false))
+            .await
+            .expect_err("a duplicate key is refused");
+        assert_eq!(
+            error["errors"][0]["extensions"]["code"],
+            json!("constraint-violation")
+        );
+        tx.rollback().await.expect("roll back");
+
+        // Committed by its caller: kept.
+        let tx = client.transaction().await.expect("begin");
+        run_postgres_mutation(&tx, &mutation)
+            .await
+            .expect("the insert runs");
+        tx.commit().await.expect("commit");
+        let rows = client
+            .query("SELECT id, name FROM pet ORDER BY id", &[])
+            .await
+            .expect("read the table");
+        let rows: Vec<(i32, String)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        assert_eq!(rows, vec![(7, "Kit".to_string())]);
+
+        drop(client);
+        drop_scratch_database(&admin, &name).await;
     }
 
     #[tokio::test]

@@ -36,6 +36,7 @@ use crate::{gql, state::SharedState};
 
 mod context;
 mod metrics;
+pub(crate) mod tenant_gate;
 
 pub(crate) use context::{
     ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
