@@ -213,6 +213,11 @@ table, its timed flush and its retention follow the same project's spend logs
 as behaviour, with no code translated; what was taken and what was only read
 is register entry `LITELLM-SPEND-LOGS`.
 
+Reading a credential from HashiCorp Vault in `crates/server/src/secrets.rs` —
+the KV v2 URL layout, the namespace header and the AppRole login — follows the
+same commit's Vault secret manager, from a file outside `litellm/enterprise/`;
+register entry `PORT-2026-033`.
+
 - Copyright (c) 2023 Berri AI
 - License: MIT —
 
