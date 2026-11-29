@@ -571,8 +571,8 @@ fn migrations_before_approval_requests() -> &'static Path {
             std::fs::copy(&path, dir.join(name)).expect("copy a migration");
         }
         assert_eq!(
-            left_out, 3,
-            "one migration creates donat.approval_request and two extend it"
+            left_out, 4,
+            "one migration creates donat.approval_request and three extend it"
         );
         dir
     })
@@ -607,6 +607,44 @@ fn validate_refuses_supervision_without_engine_migrations() {
     let dir = metadata_dir(&[("mcp.yaml", &unsupervised_mcp())]);
     let (ok, output) = validate_against(&dir, &db);
     assert!(ok, "the deployment must validate:\n{output}");
+}
+
+/// Every engine migration but the one that adds the reason a person gives
+/// (spec 017): a database migrated before it.
+fn migrations_before_the_reason() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "donat_migrations_before_the_reason_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the migrations directory");
+        for entry in std::fs::read_dir(engine_migrations()).expect("read the engine's migrations") {
+            let path = entry.expect("a migration file").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("a migration has a name")
+                .to_string();
+            if !name.contains("__donat_approval_request_reason") {
+                std::fs::copy(&path, dir.join(name)).expect("copy a migration");
+            }
+        }
+        dir
+    })
+}
+
+#[test]
+fn validate_refuses_supervision_on_a_table_without_the_reason() {
+    let db = fresh_db(
+        "conf_mcp_supervision_before_reason",
+        Some(migrations_before_the_reason()),
+    );
+    let (ok, output) = validate_against(&metadata_dir(&[]), &db);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = "$.mcp.approval: approval on tool `sell_pet_tool` needs the column reason of donat.approval_request in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations";
+    assert!(output.contains(expected), "{expected}\n---\n{output}");
 }
 
 /// A port nothing is listening on at the moment it is returned.
