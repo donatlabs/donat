@@ -1993,6 +1993,31 @@ table_tools:
         // At the bound `mcp.yaml` loads; what refuses the directory is a
         // later check — a metrics section with no cube — not the text.
         assert!(beside_metrics(&"a".repeat(1_400)).is_ok());
+        // `context.store_query` gives a role a tool and adds no text to
+        // `initialize`, so the bound beside `metrics:` is the same with it.
+        let storing_beside_metrics = |instructions: &str| {
+            let root = tempdir("context_instructions_store_metrics");
+            app_dir(
+                &root,
+                &format!(
+                    "context:\n  permissions: [staff]\n  instructions: {instructions}\n  store_query:\n    permissions: [staff]\nmetrics:\n  permissions: [staff]\n"
+                ),
+                &[],
+            );
+            match load_metadata_dir(&root) {
+                Err(LoadError::Mcp { message, .. }) => Err(message),
+                Err(other) => Ok(other.to_string()),
+                Ok(_) => Ok(String::new()),
+            }
+        };
+        assert_eq!(
+            storing_beside_metrics(&"a".repeat(1_401)),
+            Err(
+                "context.instructions beside metrics: is 1401 bytes; at most 1400 are allowed"
+                    .to_string()
+            )
+        );
+        assert!(storing_beside_metrics(&"a".repeat(1_400)).is_ok());
         // Several lines are fine; a tab, another control character or a
         // direction override is not.
         assert!(load("\"Pet shop.\\nPrices are US dollars.\"").is_ok());

@@ -255,6 +255,15 @@ def self_test() -> int:
     named = "tools:\n  - name: store_query_report\n    description: Not store_query, a report.\n"
     case("a name or a sentence that mentions store_query declares nothing", {"mcp.yaml": named}, None, 0)
 
+    # Cubes and a role that stores are two declarations, each with its own
+    # test beside it: one file of tests does not excuse the other.
+    both = "context:\n  permissions: [r]\n  store_query:\n    permissions: [r]\nmetrics:\n  permissions: [r]\n"
+    case("cubes and a store with neither test fail twice", {"mcp.yaml": both, "cubes.yaml": cube}, None, 2)
+    case("a cube test does not excuse a store", {"mcp.yaml": both, "cubes.yaml": cube, "cubes_test.yaml": tests}, None, 1)
+    case("an mcp test does not excuse cubes", {"mcp.yaml": both, "cubes.yaml": cube, "mcp_test.yaml": tests}, None, 1)
+    case("cubes and a store each with its test pass", {"mcp.yaml": both, "cubes.yaml": cube, "cubes_test.yaml": tests, "mcp_test.yaml": tests}, None, 0)
+    case("a metrics section alone needs no mcp test", {"mcp.yaml": "metrics:\n  permissions: [r]\n"}, None, 0)
+
     for line in failures:
         print(f"self-test FAILED: {line}", file=sys.stderr)
     if not failures:

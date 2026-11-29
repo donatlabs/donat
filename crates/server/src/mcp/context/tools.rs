@@ -811,6 +811,44 @@ mod tests {
     }
 
     #[test]
+    fn the_metric_tools_and_a_storing_role_change_different_definitions() {
+        // Whether the deployment publishes the metric tools decides what
+        // `get_context` lists; whether the role's agent stores decides what
+        // `recall_queries` and `list_stored_queries` say of the source
+        // `agent`. Neither reaches the other's definitions, in any of the
+        // four combinations.
+        let by_name = |defs: Vec<Json>| -> std::collections::BTreeMap<String, Json> {
+            defs.into_iter()
+                .map(|def| (def["name"].as_str().expect("a name").to_string(), def))
+                .collect()
+        };
+        for stores in [false, true] {
+            let (with, without) = (
+                by_name(tool_defs(true, stores)),
+                by_name(tool_defs(false, stores)),
+            );
+            for name in CONTEXT_TOOL_NAMES {
+                assert_eq!(with[name] == without[name], name != "get_context", "{name}");
+            }
+        }
+        for cubes in [false, true] {
+            let (storing, plain) = (
+                by_name(tool_defs(cubes, true)),
+                by_name(tool_defs(cubes, false)),
+            );
+            for name in CONTEXT_TOOL_NAMES {
+                let told_of_agent = name == RECALL_QUERIES || name == LIST_STORED_QUERIES;
+                assert_eq!(storing[name] == plain[name], !told_of_agent, "{name}");
+            }
+            // The kinds a storing role may narrow by are the deployment's.
+            assert_eq!(
+                storing["get_context"]["inputSchema"]["properties"]["item_type"]["enum"],
+                json!(ItemType::names(cubes))
+            );
+        }
+    }
+
+    #[test]
     fn initialize_instructions_are_the_workflow_then_the_deployments_own() {
         let context = |instructions: Option<&str>| McpContext {
             permissions: vec!["user".to_string()],
@@ -874,6 +912,30 @@ mod tests {
             WORKFLOW.len() + 125 + 2 + MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES
         );
         assert!(bytes <= 2_000, "initialize.instructions is {bytes} bytes");
+    }
+
+    #[test]
+    fn a_storing_role_adds_nothing_to_initialize_beside_the_metric_step() {
+        // `context.store_query` gives a role one more tool and the
+        // `initialize` text nothing: with it, beside `metrics:` and with the
+        // longest text the loader allows there, the whole is what it is
+        // without it, and within 2,000 bytes.
+        let longest = "x".repeat(MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES);
+        let context = |store_query: Option<donat_metadata::McpStoreQuery>| McpContext {
+            permissions: vec!["user".to_string()],
+            instructions: Some(longest.clone()),
+            store_query,
+        };
+        let storing = serde_json::from_value(json!({ "permissions": ["user"] }))
+            .expect("store_query deserializes");
+        let with = initialize_instructions(&context(Some(storing)), true);
+        assert_eq!(with, initialize_instructions(&context(None), true));
+        assert!(!with.contains("store_query"), "{with}");
+        assert!(
+            with.len() <= 2_000,
+            "initialize.instructions is {} bytes",
+            with.len()
+        );
     }
 
     #[test]

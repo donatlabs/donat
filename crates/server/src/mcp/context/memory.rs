@@ -493,7 +493,8 @@ pub(super) fn split_tags(tags: &str) -> Vec<String> {
 }
 
 /// The definition of `store_query` as `tools/list` gives it to a role that may
-/// store: after the five context tools that read, before the published ones.
+/// store: after the five context tools that read, before the metric tools and
+/// the published ones.
 pub(crate) fn store_query_def() -> Json {
     json!({
         "name": STORE_QUERY_TOOL,
@@ -695,12 +696,22 @@ async fn stored_pairs(
 /// tool is published to the role and still only reads, and the proof it
 /// passed when it was stored passes again. Asked on every read, of every row.
 fn serves(engine: &Engine, view: &RoleView, row: &StoredRow) -> bool {
-    storable(engine, view, &row.tool)
+    serves_call(engine, view, &row.tool, &row.arguments)
+}
+
+/// [`serves`], asked of a call rather than of a row read back.
+pub(super) fn serves_call(
+    engine: &Engine,
+    view: &RoleView,
+    tool: &str,
+    arguments: &JsonMap<String, Json>,
+) -> bool {
+    storable(engine, view, tool)
         && examples::prove_call(
             &engine.metadata,
             &engine.catalogs,
-            &row.tool,
-            &row.arguments,
+            tool,
+            arguments,
             &view.role,
         )
         .is_empty()
