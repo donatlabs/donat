@@ -58,6 +58,11 @@ import { ErrorState, RetryButton } from './states';
  * (workspace-4): the business rules from `get_instructions`, and what the data
  * is from `describe_schema`.
  *
+ * Between them, a skills card of the same pattern: the playbooks the role is
+ * served (`list_skills`), each opening in the dialog block (dialog-1) with its
+ * SKILL.md from `read_skill_file` and its other files one click away. Shown
+ * only when the role is listed `list_skills`.
+ *
  * Nothing here writes. A rule or an example is a file beside the deployment's
  * metadata and changes with a deploy; this screen reads what that deploy
  * serves, through the same three tools an agent calls.
@@ -125,6 +130,7 @@ function Knowledge({ tools }: { tools: ReadonlySet<string> }): ReactElement {
     tools.has('list_stored_queries') ? {} : null,
   );
   const stores = tools.has('store_query');
+  const skills = useToolCall<{ skills: SkillEntry[] }>('list_skills', tools.has('list_skills') ? {} : null);
 
   const rules = instructions.status === 'ready' ? rulesOf(instructions.data.instructions) : [];
   const items = schema.status === 'ready' ? schemaItemsOf(schema.data.schema) : [];
@@ -135,12 +141,16 @@ function Knowledge({ tools }: { tools: ReadonlySet<string> }): ReactElement {
     instructions.reload();
     schema.reload();
     examples.reload();
+    skills.reload();
   };
 
   const stats = [
     { label: 'Rules', value: instructions.status === 'ready' ? rules.length : null },
     { label: 'Examples', value: examples.status === 'ready' ? written.length : null },
     ...(stores ? [{ label: 'Stored by your agent', value: examples.status === 'ready' ? remembered.length : null }] : []),
+    ...(tools.has('list_skills')
+      ? [{ label: 'Skills', value: skills.status === 'ready' ? skills.data.skills.length : null }]
+      : []),
     { label: 'Tables and cubes', value: schema.status === 'ready' ? items.length : null },
   ];
 
@@ -174,6 +184,7 @@ function Knowledge({ tools }: { tools: ReadonlySet<string> }): ReactElement {
         <Examples state={examples} queries={queries} stores={stores} written={written.length} remembered={remembered.length} />
         <aside className="flex min-w-0 flex-col gap-4">
           <InstructionsCard state={instructions} rules={rules} />
+          {tools.has('list_skills') ? <SkillsCard state={skills} /> : null}
           <SchemaCard state={schema} items={items} />
         </aside>
       </div>
@@ -479,6 +490,135 @@ function InstructionsCard({
         </DialogContent>
       </Dialog>
     </section>
+  );
+}
+
+/* ------------------------------------------------------------------ skills */
+
+/** One skill as `list_skills` lists it. */
+export interface SkillEntry {
+  uri: string;
+  name: string;
+  description: string;
+  files: number;
+  bytes: number;
+}
+
+/** One file as `read_skill_file` answers it. */
+interface SkillFileRead {
+  uri: string;
+  mimeType: string;
+  size: number;
+  text: string;
+  files?: { uri: string; size: number }[];
+}
+
+/** A skill file's text without its front matter: what a person reads. */
+export function skillBody(text: string): string {
+  const match = /^\uFEFF?---\r?\n[\s\S]*?\r?\n---[ \t]*(\r?\n|$)/.exec(text);
+  return (match ? text.slice(match[0].length) : text).trim();
+}
+
+/** The path of a file within its skill: `references/x.md`. */
+function fileLabel(uri: string): string {
+  return uri.replace(/^skill:\/\/[^/]+\//, '');
+}
+
+function SkillsCard({ state }: { state: ToolCall<{ skills: SkillEntry[] }> }): ReactElement {
+  const [open, setOpen] = useState<SkillEntry | null>(null);
+  const skills = state.status === 'ready' ? state.data.skills : [];
+  return (
+    <section aria-labelledby="knowledge-skills" className="flex flex-col gap-3 rounded-xl border p-4" data-testid="knowledge-skills-card">
+      <div className="flex items-center gap-2">
+        <h2 id="knowledge-skills" className="mb-0 text-sm font-medium">
+          Skills
+        </h2>
+        {state.status === 'ready' ? <span className="text-xs text-muted-foreground tabular-nums">{skills.length}</span> : null}
+      </div>
+      {state.status === 'loading' ? (
+        <div className="flex flex-col gap-2" aria-busy="true">
+          <Skeleton className="h-4 w-2/3" />
+          <Skeleton className="h-4 w-full" />
+        </div>
+      ) : state.status === 'failed' ? (
+        <p role="alert" className="text-sm text-destructive">
+          {state.message}
+        </p>
+      ) : skills.length === 0 ? (
+        <p className="text-sm text-pretty text-muted-foreground">
+          No skill is written for your role. A skill is a directory under knowledge/skills beside the metadata.
+        </p>
+      ) : (
+        <ul className="-mx-2 flex flex-col" data-testid="knowledge-skills">
+          {skills.map((skill) => (
+            <li key={skill.uri}>
+              <button
+                type="button"
+                className="flex w-full flex-col gap-0.5 rounded-md px-2 py-1.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                onClick={() => setOpen(skill)}
+                data-testid="knowledge-skill"
+              >
+                <span className="font-mono text-xs text-muted-foreground">{skill.name}</span>
+                <span className="line-clamp-2 text-sm text-pretty">{skill.description}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <SkillDialog skill={open} onClose={() => setOpen(null)} />
+    </section>
+  );
+}
+
+function SkillDialog({ skill, onClose }: { skill: SkillEntry | null; onClose: () => void }): ReactElement {
+  const [uri, setUri] = useState<string | null>(null);
+  const reading = uri ?? skill?.uri ?? null;
+  const file = useToolCall<SkillFileRead>('read_skill_file', reading ? { uri: reading } : null);
+  const main = useToolCall<SkillFileRead>('read_skill_file', skill ? { uri: skill.uri } : null);
+  const files = main.status === 'ready' ? (main.data.files ?? []) : [];
+  const close = () => {
+    setUri(null);
+    onClose();
+  };
+  return (
+    <Dialog open={skill !== null} onOpenChange={(next) => !next && close()}>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl" data-testid="skill-dialog">
+        <DialogHeader className="gap-2">
+          <DialogTitle className="mb-0 pr-8 font-mono leading-none heading-xs">{skill?.name}</DialogTitle>
+          <DialogDescription>{skill?.description}</DialogDescription>
+        </DialogHeader>
+        {files.length > 1 ? (
+          <div className="flex flex-wrap gap-1.5" data-testid="skill-files">
+            {files.map((entry) => (
+              <Button
+                key={entry.uri}
+                size="xs"
+                variant={entry.uri === reading ? 'secondary' : 'outline'}
+                className="font-mono"
+                onClick={() => setUri(entry.uri)}
+              >
+                {fileLabel(entry.uri)}
+              </Button>
+            ))}
+          </div>
+        ) : null}
+        {file.status === 'ready' ? (
+          file.data.mimeType === 'text/markdown' ? (
+            <Markdown source={skillBody(file.data.text)} />
+          ) : (
+            <CodeBlock>
+              <CodeBlockContent>{file.data.text}</CodeBlockContent>
+            </CodeBlock>
+          )
+        ) : file.status === 'failed' ? (
+          <p role="alert" className="text-sm text-destructive">
+            {file.message}
+          </p>
+        ) : (
+          <Skeleton className="h-24 w-full" />
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 

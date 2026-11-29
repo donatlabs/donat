@@ -19,6 +19,7 @@ mod phone;
 pub mod quotas;
 pub mod recurrence;
 mod roles;
+pub mod skills;
 pub mod supervision;
 pub mod tenancy;
 mod types;

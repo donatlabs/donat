@@ -94,14 +94,14 @@ pub const DEFAULT_STORE_SOURCE: &str = "default";
 
 const RULES_DIR: &str = "rules";
 const EXAMPLES_DIR: &str = "examples";
+const SKILLS_DIR: &str = "skills";
 const TEST_FILE_SUFFIX: &str = "_test.yaml";
 const FILE_SUFFIX: &str = ".md";
 
 const FRONT_MATTER_FENCE: &str = "---";
 const MISSING_FRONT_MATTER: &str = "front matter is missing: the file must open with a '---' line";
 const UNCLOSED_FRONT_MATTER: &str = "front matter is not closed by a '---' line";
-const UNEXPECTED_FILE: &str =
-    "unexpected file: only rules/*.md, examples/*.md and *_test.yaml belong under knowledge/";
+const UNEXPECTED_FILE: &str = "unexpected file: only rules/*.md, examples/*.md, skills/<name>/… and *_test.yaml belong under knowledge/";
 const BAD_FILE_NAME: &str = "file name must be [a-z0-9][a-z0-9_-]{0,63} followed by .md";
 
 /// What a deployment declared for its agents to know.
@@ -118,6 +118,9 @@ pub struct Knowledge {
     pub rules: Vec<KnowledgeRule>,
     /// Ordered by id.
     pub examples: Vec<KnowledgeExample>,
+    /// Playbooks, one directory each under `knowledge/skills/`, ordered by
+    /// name (spec 016).
+    pub skills: Vec<crate::skills::KnowledgeSkill>,
     /// The size of every rule and example file together.
     pub bytes: u64,
 }
@@ -195,6 +198,7 @@ impl Knowledge {
             mut directories,
             mut rules,
             mut examples,
+            mut skills,
             bytes,
         } = base;
         directories.append(&mut self.directories);
@@ -205,6 +209,9 @@ impl Knowledge {
         examples.append(&mut self.examples);
         examples.sort_by(|a, b| a.id.cmp(&b.id));
         self.examples = examples;
+        skills.append(&mut self.skills);
+        skills.sort_by(|a, b| a.name.cmp(&b.name));
+        self.skills = skills;
         self.bytes += bytes;
     }
 }
@@ -224,6 +231,7 @@ pub(crate) fn load_knowledge(metadata_dir: &Path) -> Result<Knowledge, LoadError
 
     let mut rule_files = Vec::new();
     let mut example_files = Vec::new();
+    let mut skills = Vec::new();
     for path in sorted_entries(&root)? {
         let name = file_name(&path);
         if name.starts_with('.') {
@@ -233,6 +241,7 @@ pub(crate) fn load_knowledge(metadata_dir: &Path) -> Result<Knowledge, LoadError
             match name.as_str() {
                 RULES_DIR => rule_files = knowledge_files(&path)?,
                 EXAMPLES_DIR => example_files = knowledge_files(&path)?,
+                SKILLS_DIR => skills = crate::skills::load_skills(&path)?,
                 _ => return Err(refused(&first_file_in(&path)?, UNEXPECTED_FILE)),
             }
         } else if !name.ends_with(TEST_FILE_SUFFIX) {
@@ -275,6 +284,7 @@ pub(crate) fn load_knowledge(metadata_dir: &Path) -> Result<Knowledge, LoadError
         directories: vec![root],
         rules,
         examples,
+        skills,
         bytes,
     })
 }
@@ -317,6 +327,21 @@ pub(crate) fn validate_knowledge(metadata: &Metadata) -> Result<(), LoadError> {
     {
         return Err(twice(&pair[0].id, &pair[0].path, &pair[1].path));
     }
+    if let Some(pair) = knowledge
+        .skills
+        .windows(2)
+        .find(|pair| pair[0].name == pair[1].name)
+    {
+        return Err(LoadError::Knowledge {
+            path: pair[1].path.clone(),
+            message: format!(
+                "skill `{}` is declared twice: {} and {}",
+                pair[0].name,
+                pair[0].path.display(),
+                pair[1].path.display()
+            ),
+        });
+    }
     check_totals(
         root,
         knowledge.rules.len(),
@@ -336,7 +361,7 @@ pub(crate) fn validate_knowledge(metadata: &Metadata) -> Result<(), LoadError> {
 /// needs the database and is proven by the engine at boot and by `validate`.
 pub(crate) fn validate_knowledge_references(metadata: &Metadata) -> Result<(), LoadError> {
     let knowledge = &metadata.knowledge;
-    if knowledge.rules.is_empty() && knowledge.examples.is_empty() {
+    if knowledge.rules.is_empty() && knowledge.examples.is_empty() && knowledge.skills.is_empty() {
         return Ok(());
     }
     // `validate_knowledge` has already refused knowledge without a context.
@@ -370,6 +395,9 @@ pub(crate) fn validate_knowledge_references(metadata: &Metadata) -> Result<(), L
                 message,
             })?;
     }
+    for skill in &knowledge.skills {
+        references.skill(skill)?;
+    }
     Ok(())
 }
 
@@ -390,6 +418,70 @@ struct PublishedTool<'a> {
 }
 
 impl References<'_> {
+    /// A skill's roles are declared and served context; every tool it names —
+    /// in `metadata.donat-tools`, or in a code span of its Markdown that is a
+    /// tool this deployment has — is published to every one of them.
+    fn skill(&self, skill: &crate::skills::KnowledgeSkill) -> Result<(), LoadError> {
+        let at = |path: PathBuf, message: String| LoadError::Knowledge { path, message };
+        let skill_md = skill.path.join(crate::skills::SKILL_FILE);
+        self.roles(&skill.roles)
+            .map_err(|message| at(skill_md.clone(), message))?;
+        for tool in &skill.tools {
+            self.skill_tool(tool, &skill.roles)
+                .map_err(|message| at(skill_md.clone(), message))?;
+        }
+        for file in skill.files.iter().filter(|file| file.rel.ends_with(".md")) {
+            for (line, name) in crate::skills::code_span_names(&file.text) {
+                if !self.is_known_tool(&name) {
+                    continue;
+                }
+                if let Err(message) = self.skill_tool(&name, &skill.roles) {
+                    let reason = message
+                        .strip_prefix(&format!("tool `{name}` "))
+                        .unwrap_or(&message)
+                        .to_string();
+                    return Err(at(
+                        skill.path.join(&file.rel),
+                        format!(
+                            "invalid knowledge file {}/{}: line {line} names tool `{name}`, which {reason}",
+                            skill.name, file.rel
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A tool a skill may name: a published business tool, or an engine tool
+    /// whose section publishes it, judged against that section's roles.
+    fn skill_tool(&self, name: &str, roles: &[String]) -> Result<(), String> {
+        if let Some(permissions) = self.engine_tool_roles(name) {
+            if let Some(role) = roles.iter().find(|role| !self.admits(&permissions, role)) {
+                return Err(format!("tool `{name}` is not published to role `{role}`"));
+            }
+            return Ok(());
+        }
+        self.tool(name, roles).map(|_| ())
+    }
+
+    /// The roles an engine-owned tool is published to, when `name` is one.
+    fn engine_tool_roles(&self, name: &str) -> Option<Vec<String>> {
+        crate::skills::engine_tool_roles(self.metadata, name)
+    }
+
+    /// Whether `name` is a tool this deployment publishes or the engine owns.
+    fn is_known_tool(&self, name: &str) -> bool {
+        let mcp = &self.metadata.mcp;
+        self.engine_tool_roles(name).is_some()
+            || mcp.tools.iter().any(|tool| tool.name == name)
+            || mcp
+                .table_tools
+                .iter()
+                .flat_map(|table_tool| &table_tool.operations)
+                .any(|operation| operation.name == name)
+    }
+
     fn rule(&self, rule: &KnowledgeRule) -> Result<(), String> {
         self.roles(&rule.roles)?;
         for tool in &rule.applies_to.tools {
@@ -559,7 +651,9 @@ impl References<'_> {
 /// that read, or the one that writes. None of them is a business tool, and no
 /// published tool may take one.
 pub fn is_context_tool_name(name: &str) -> bool {
-    CONTEXT_TOOL_NAMES.contains(&name) || name == STORE_QUERY_TOOL
+    CONTEXT_TOOL_NAMES.contains(&name)
+        || name == STORE_QUERY_TOOL
+        || crate::skills::SKILL_TOOL_NAMES.contains(&name)
 }
 
 /// `<table>.<column>` as its two names, or nothing when the entry is not one
@@ -901,7 +995,7 @@ fn first_file_in(dir: &Path) -> Result<PathBuf, LoadError> {
     Ok(dir.to_path_buf())
 }
 
-fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, LoadError> {
+pub(crate) fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, LoadError> {
     let io = |source| LoadError::Io {
         path: dir.to_path_buf(),
         source,
@@ -914,7 +1008,7 @@ fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, LoadError> {
     Ok(entries)
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -927,7 +1021,7 @@ fn read(path: &Path) -> Result<String, LoadError> {
     })
 }
 
-fn refused(path: &Path, message: &str) -> LoadError {
+pub(crate) fn refused(path: &Path, message: &str) -> LoadError {
     LoadError::Knowledge {
         path: path.to_path_buf(),
         message: message.to_string(),
@@ -1108,12 +1202,12 @@ fn parse_file<T: serde::de::DeserializeOwned>(text: &str) -> Result<(T, String),
 }
 
 /// A leading `---` block and what follows it.
-struct FrontMatter {
+pub(crate) struct FrontMatter {
     /// The lines between the fences, joined with `\n`.
-    yaml: String,
+    pub(crate) yaml: String,
     /// Everything after the closing fence, with `\n` line endings and no
     /// surrounding whitespace.
-    body: String,
+    pub(crate) body: String,
     /// The 1-based line of the file the block's first line is on.
     first_line: usize,
 }
@@ -1124,7 +1218,7 @@ struct FrontMatter {
 /// the next line that is `---` once its trailing whitespace is trimmed, so an
 /// indented `---` inside a block scalar does not close it. A text that does not
 /// open with a fence, or whose fence never closes, is an error.
-fn split_front_matter(text: &str) -> Result<FrontMatter, &'static str> {
+pub(crate) fn split_front_matter(text: &str) -> Result<FrontMatter, &'static str> {
     let opening = text.trim_start_matches('\u{feff}').trim_start();
     let skipped = &text[..text.len() - opening.len()];
     let mut lines = split_lines(opening);
@@ -1177,7 +1271,7 @@ fn split_lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn is_line_ending(ch: char) -> bool {
+pub(crate) fn is_line_ending(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
@@ -1196,7 +1290,7 @@ fn is_knowledge_id(id: &str) -> bool {
 /// A character that can hide text from the person reviewing a file: a control
 /// character other than a tab or a newline, one that changes the direction
 /// text is displayed in, or one that is not displayed at all.
-fn is_hidden_character(ch: char) -> bool {
+pub(crate) fn is_hidden_character(ch: char) -> bool {
     (ch.is_control() && ch != '\t' && ch != '\n') || is_hidden_format_character(ch)
 }
 
@@ -1240,7 +1334,7 @@ pub fn is_invisible_character(ch: char) -> bool {
 
 /// Whether `ch` puts ink on the page: not whitespace, and not one of the
 /// characters that are text without being visible.
-fn is_visible_character(ch: char) -> bool {
+pub(crate) fn is_visible_character(ch: char) -> bool {
     !ch.is_whitespace() && !is_invisible_character(ch)
 }
 
@@ -1263,7 +1357,7 @@ fn hidden_text(value: &serde_json::Value) -> Option<char> {
 
 /// The refusal for a hidden character. One nobody can see is named by its
 /// code point, because the analyst cannot find it by looking.
-fn hidden_in(subject: &str, ch: char) -> String {
+pub(crate) fn hidden_in(subject: &str, ch: char) -> String {
     if is_invisible_character(ch) {
         format!(
             "{subject} contains an invisible character (U+{:04X})",
@@ -1283,7 +1377,7 @@ fn visible(field: &str, value: &str) -> Result<(), String> {
     }
 }
 
-fn ceiling(field: &str, bytes: usize, max: usize) -> Result<(), String> {
+pub(crate) fn ceiling(field: &str, bytes: usize, max: usize) -> Result<(), String> {
     if bytes > max {
         return Err(format!(
             "{field} is {bytes} bytes; at most {max} are allowed"
@@ -1859,7 +1953,7 @@ source: analyst, interview with the shop manager
 
     #[test]
     fn unexpected_file_under_knowledge_is_refused() {
-        let message = "unexpected file: only rules/*.md, examples/*.md and *_test.yaml belong under knowledge/";
+        let message = "unexpected file: only rules/*.md, examples/*.md, skills/<name>/… and *_test.yaml belong under knowledge/";
         for rel in [
             "knowledge/notes.txt",
             "knowledge/rule.md",

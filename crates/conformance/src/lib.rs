@@ -3959,6 +3959,7 @@ mod tests {
             "mcp_metrics",
             "mcp_oauth",
             "mcp_protocol",
+            "mcp_skills",
             "mcp_stored_queries",
             "mcp_supervision",
             "mcp_tools",
