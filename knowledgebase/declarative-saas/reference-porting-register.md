@@ -410,6 +410,20 @@ they test, not before it, and are green evidence only.
   engine compiles its state, where upstream tokenises every file on every
   search. The scores and the order are the same. The row a match is returned
   as is PORT-2026-009.
+- Extended on 2026-11-29 (decision 016, the read side of PORT-2026-010): the
+  corpus `recall_queries` ranks is the examples in the caller's role view
+  **and** the caller's own stored pairs, read by one statement for that call
+  and proven again for the reader (`memory::stored_pairs`). Both are scored by
+  the same `Document` (`Document::of_call`, which `of_example` now delegates
+  to), so the rule above is unchanged. Added, with no counterpart upstream:
+  the order of equal scores is hand-written before stored, then question, then
+  path; and every match carries `source`. Destination of the merge:
+  `recall_result` in `crates/server/src/mcp/context/tools.rs`. Red test:
+  donat-conformance `mcp_stored_queries::mcp_stored_queries_recall_and_list`
+  at the fixture `fixtures/mcp/stored_queries/recall_queries_merges_stored.yaml`
+  (run against the engine before the change: the matches had no `source` and
+  none was a stored pair), and `mcp_context::mcp_context_tools` at
+  `fixtures/mcp/context/recall_queries_user.yaml` once it expected `source`.
 - Red test: donat-conformance `mcp_context::mcp_context_tools`, at the fixture
   `fixtures/mcp/context/recall_queries_user.yaml` (run B: the expected two
   matches against `unknown tool`).

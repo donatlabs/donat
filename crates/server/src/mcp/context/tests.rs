@@ -1490,6 +1490,7 @@ fn recall_queries_ranks_the_callers_examples() {
                 "tool": "pets_by_category",
                 "arguments": { "category": "dog" },
                 "tags": "",
+                "source": "user",
                 "path": "knowledge/examples/dogs.md",
                 "score": 3
             },
@@ -1498,6 +1499,7 @@ fn recall_queries_ranks_the_callers_examples() {
                 "tool": "pets_lookup",
                 "arguments": { "where": { "status": { "_eq": "sold" } }, "order_by": { "id": "asc" } },
                 "tags": "inventory,sales",
+                "source": "analyst",
                 "path": "knowledge/examples/sold-pets.md",
                 "score": 2
             }
@@ -1872,7 +1874,7 @@ fn an_examples_notes_are_returned_when_it_has_any() {
         ("recall_queries", "matches"),
         ("list_stored_queries", "queries"),
     ] {
-        let def = tool_defs()
+        let def = tool_defs(false)
             .into_iter()
             .find(|def| def["name"] == json!(tool))
             .expect("the tool is defined");
@@ -2901,9 +2903,329 @@ fn the_write_tool_says_what_it_does() {
     let description = def["description"].as_str().expect("description");
     assert!(description.contains("expires 90 days"), "{description}");
     // It is not one of the five read tools, and is never listed among them.
-    assert!(
-        tool_defs()
-            .iter()
-            .all(|def| def["name"] != json!("store_query"))
+    for stores in [false, true] {
+        assert!(
+            tool_defs(stores)
+                .iter()
+                .all(|def| def["name"] != json!("store_query"))
+        );
+    }
+}
+
+// ------------------------------------------- recall and list, both sources
+
+/// A pair the caller's agent stored, as it is read back: its path ends in
+/// `handle`.
+fn stored(
+    handle: &str,
+    question: &str,
+    tool: &str,
+    arguments: Json,
+    tags: &[&str],
+) -> tools::StoredPair {
+    tools::StoredPair::new(
+        format!("stored_queries/{handle}"),
+        question.to_string(),
+        tool,
+        arguments.as_object().expect("an object"),
+        &tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>(),
+    )
+}
+
+/// What `recall_queries` answers `role` over the deployment's examples and
+/// `stored`, as (score, source, question) — the best `limit`.
+fn recalled_over(
+    metadata: &Metadata,
+    role: &str,
+    stored: &[tools::StoredPair],
+    question: &str,
+    limit: u64,
+) -> Vec<(u64, String, String)> {
+    let catalog = compile(metadata, &typed_catalogs()).expect("compiles");
+    let view = catalog.view(role).expect("a view");
+    let asked =
+        tools::Recall::parse(&json!({ "arguments": { "question": question, "limit": limit } }))
+            .expect("the arguments are accepted");
+    tools::recall_result(&catalog.examples, view, stored, &asked)["matches"]
+        .as_array()
+        .expect("matches")
+        .iter()
+        .map(|found| {
+            (
+                found["score"].as_u64().expect("a score"),
+                found["source"].as_str().expect("a source").to_string(),
+                found["nl_query"].as_str().expect("a question").to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn recall_ranks_hand_written_first_on_a_tie() {
+    let metadata = with_examples();
+    // "sold dogs by category" shares three words with the dogs example, and
+    // three with this pair: `sold`, `dogs`, and `by` from `order_by`.
+    let pairs = [stored(
+        "1",
+        "Which dogs have we sold?",
+        "pets_lookup",
+        json!({ "where": { "status": { "_eq": "sold" } }, "order_by": { "name": "asc" } }),
+        &[],
+    )];
+    assert_eq!(
+        recalled_over(&metadata, "user", &pairs, "sold dogs by category", 3),
+        [
+            (3, "user".to_string(), "Which dogs do we have?".to_string()),
+            (
+                3,
+                "agent".to_string(),
+                "Which dogs have we sold?".to_string()
+            ),
+            (
+                2,
+                "analyst".to_string(),
+                "Which pets have we sold?".to_string()
+            ),
+        ]
     );
+    // The tie is broken by who wrote it before it is broken by the question:
+    // a stored pair whose question sorts first still comes second.
+    let pairs = [stored(
+        "1",
+        "A dogs question",
+        "pets_by_category",
+        json!({ "category": "dog" }),
+        &[],
+    )];
+    assert_eq!(
+        recalled_over(&metadata, "user", &pairs, "dogs by category", 2),
+        [
+            (3, "user".to_string(), "Which dogs do we have?".to_string()),
+            (3, "agent".to_string(), "A dogs question".to_string()),
+        ]
+    );
+    // Two stored pairs that tie are ordered by question, then by path.
+    let pairs = [
+        stored("b", "Zebra pets", "zoo", json!({}), &[]),
+        stored("a", "Zebra pets", "zoo", json!({}), &[]),
+        stored("c", "Aardvark pets", "zoo", json!({}), &[]),
+    ];
+    let answer = {
+        let catalog = compile(&metadata, &typed_catalogs()).expect("compiles");
+        let view = catalog.view("writer").expect("a view");
+        let asked = tools::Recall::parse(&json!({ "arguments": { "question": "zoo" } }))
+            .expect("the arguments are accepted");
+        tools::recall_result(&catalog.examples, view, &pairs, &asked)
+    };
+    let paths: Vec<&str> = answer["matches"]
+        .as_array()
+        .expect("matches")
+        .iter()
+        .map(|found| found["path"].as_str().expect("a path"))
+        .collect();
+    assert_eq!(
+        paths,
+        ["stored_queries/c", "stored_queries/a", "stored_queries/b"]
+    );
+}
+
+#[test]
+fn a_stored_pair_can_outrank_a_hand_written_one() {
+    let metadata = with_examples();
+    // The question the user asked before, word for word: five shared words
+    // and the whole question. No example an analyst wrote scores as much.
+    let pairs = [stored(
+        "1",
+        "Which dogs have we sold?",
+        "pets_lookup",
+        json!({ "where": { "status": { "_eq": "sold" } } }),
+        &["sales"],
+    )];
+    assert_eq!(
+        recalled_over(&metadata, "user", &pairs, "Which dogs have we sold?", 2),
+        [
+            (
+                10,
+                "agent".to_string(),
+                "Which dogs have we sold?".to_string()
+            ),
+            (4, "user".to_string(), "Which dogs do we have?".to_string()),
+        ]
+    );
+    // What scores nothing is dropped, whoever wrote it.
+    assert!(recalled_over(&metadata, "user", &pairs, "invoices overdue", 20).is_empty());
+}
+
+#[test]
+fn a_stored_pair_is_served_as_the_agents_with_its_handle_for_a_path() {
+    let metadata = with_examples();
+    let catalog = compile(&metadata, &typed_catalogs()).expect("compiles");
+    let view = catalog.view("user").expect("a view");
+    let pairs = [
+        stored(
+            "2",
+            "How many cats are pending?",
+            "pets_by_category",
+            json!({ "category": "cat" }),
+            &[],
+        ),
+        stored(
+            "1",
+            "Which dogs have we sold?",
+            "pets_lookup",
+            json!({ "where": { "status": { "_eq": "sold" } } }),
+            &["sales", "dogs"],
+        ),
+    ];
+    let list = |source: Option<&str>, limit: usize| -> Vec<String> {
+        tools::stored_queries_result(&catalog.examples, view, &pairs, source, limit)["queries"]
+            .as_array()
+            .expect("queries")
+            .iter()
+            .map(|query| query["path"].as_str().expect("a path").to_string())
+            .collect()
+    };
+    // The examples in id order, then the stored pairs in the order they were
+    // read in: the most recently stored first.
+    assert_eq!(
+        list(None, usize::MAX),
+        [
+            "knowledge/examples/available-pets.md",
+            "knowledge/examples/dogs.md",
+            "knowledge/examples/sold-pets.md",
+            "stored_queries/2",
+            "stored_queries/1",
+        ]
+    );
+    // The limit cuts the whole list, the hand-written examples first.
+    assert_eq!(list(None, 4).len(), 4);
+    assert_eq!(list(None, 4)[3], "stored_queries/2");
+    // `agent` is the stored pairs and nothing else; `user` is never one.
+    assert_eq!(
+        list(Some("agent"), usize::MAX),
+        ["stored_queries/2", "stored_queries/1"]
+    );
+    assert_eq!(list(Some("agent"), 1), ["stored_queries/2"]);
+    assert_eq!(
+        list(Some("user"), usize::MAX),
+        [
+            "knowledge/examples/available-pets.md",
+            "knowledge/examples/dogs.md"
+        ]
+    );
+    assert_eq!(
+        list(Some("analyst"), usize::MAX),
+        ["knowledge/examples/sold-pets.md"]
+    );
+
+    // The row: the tags joined by commas, no notes, the reserved source.
+    assert_eq!(
+        tools::stored_queries_result(&catalog.examples, view, &pairs, Some("agent"), 2)["queries"]
+            [1],
+        json!({
+            "nl_query": "Which dogs have we sold?",
+            "tool": "pets_lookup",
+            "arguments": { "where": { "status": { "_eq": "sold" } } },
+            "tags": "sales,dogs",
+            "source": "agent",
+            "path": "stored_queries/1"
+        })
+    );
+
+    // Whether a list could hold a stored pair decides whether the table is
+    // read at all.
+    let wants = |arguments: Json| {
+        tools::Listing::parse(&json!({ "arguments": arguments }))
+            .expect("the arguments are accepted")
+            .wants_stored()
+    };
+    assert!(wants(json!({})));
+    assert!(wants(json!({ "source": "" })));
+    assert!(wants(json!({ "source": "agent" })));
+    assert!(!wants(json!({ "source": "user" })));
+    assert!(!wants(json!({ "source": "Agent" })));
+}
+
+#[test]
+fn every_row_has_a_source_and_only_a_storing_role_is_told_of_the_agents() {
+    let find = |defs: &[Json], name: &str| -> Json {
+        defs.iter()
+            .find(|def| def["name"] == json!(name))
+            .expect("the tool is defined")
+            .clone()
+    };
+    let (plain, storing) = (tool_defs(false), tool_defs(true));
+    for defs in [&plain, &storing] {
+        // What a match looks like does not depend on who may store.
+        let recall = find(defs, "recall_queries");
+        let row = &recall["outputSchema"]["properties"]["matches"]["items"];
+        assert_eq!(row["properties"]["source"], json!({ "type": "string" }));
+        assert_eq!(
+            row["required"],
+            json!([
+                "nl_query",
+                "tool",
+                "arguments",
+                "tags",
+                "source",
+                "path",
+                "score"
+            ])
+        );
+        let list = find(defs, "list_stored_queries");
+        let row = &list["outputSchema"]["properties"]["queries"]["items"];
+        assert_eq!(
+            row["required"],
+            json!(["nl_query", "tool", "arguments", "tags", "source", "path"])
+        );
+    }
+    let description = |defs: &[Json]| -> String {
+        find(defs, "recall_queries")["description"]
+            .as_str()
+            .expect("a description")
+            .to_string()
+    };
+    let source = |defs: &[Json]| -> String {
+        find(defs, "list_stored_queries")["inputSchema"]["properties"]["source"]["description"]
+            .as_str()
+            .expect("a description")
+            .to_string()
+    };
+    assert_eq!(
+        description(&storing),
+        format!(
+            "{} Examples written for this deployment have the source their file names, or \"user\"; queries you stored have the source \"agent\".",
+            description(&plain)
+        )
+    );
+    assert!(!description(&plain).contains("agent"));
+    assert_eq!(
+        source(&plain),
+        "Only the examples from this source. An example that names none has the source \"user\"."
+    );
+    assert_eq!(
+        source(&storing),
+        "Only the examples from this source. An example that names none has the source \"user\"; a query you stored has the source \"agent\"."
+    );
+    // Nothing else differs between the two listings.
+    for (a, b) in plain.iter().zip(&storing) {
+        if a["name"] != json!("recall_queries") && a["name"] != json!("list_stored_queries") {
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[test]
+fn the_read_statement_untenanted() {
+    let catalog = compile(&storing(&["user"]), &migrated("default")).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    insta::assert_snapshot!(store.read_statement());
+}
+
+#[test]
+fn the_read_statement_tenanted() {
+    let (metadata, catalogs) = tenanted_storing();
+    let catalog = compile(&metadata, &catalogs).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    insta::assert_snapshot!(store.read_statement());
 }

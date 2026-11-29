@@ -30,6 +30,7 @@ response:
         arguments:
           limit: 2
         tags: catalogue
+        source: user
         path: knowledge/examples/available-pets.md
         score: 7
       - nl_query: Which pets have we sold?
@@ -43,6 +44,7 @@ response:
             id: asc
         tags: inventory,sales
         notes: Sold pets stay in the table; nothing is deleted.
+        source: analyst
         path: knowledge/examples/sold-pets.md
         score: 7
       - nl_query: Which dogs do we have?
@@ -50,5 +52,6 @@ response:
         arguments:
           category: dog
         tags: ""
+        source: user
         path: knowledge/examples/dogs.md
         score: 2

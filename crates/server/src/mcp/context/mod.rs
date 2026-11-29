@@ -34,6 +34,10 @@
 //! may store a question with the published tool call that answered it
 //! ([`memory`]); what that call needs — who may store, and the one statement
 //! that keeps a pair — is compiled here with the views it is checked against.
+//! For such a role, and for no other, the two tools that return worked
+//! examples also read: one statement for the caller's own stored pairs, each
+//! proven against the caller's view again before it is ranked or listed
+//! beside what the deployment declared.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -57,7 +61,7 @@ mod search;
 mod tools;
 
 pub use memory::unauthorized_store_role;
-pub(crate) use memory::{call as call_store_query, store_problem, store_query_def, stores};
+pub(crate) use memory::{call as call_memory, store_problem, store_query_def, stores};
 pub(crate) use tools::{call, tool_defs};
 
 /// The most `get_instructions` returns: the rules one role may read, rendered.
@@ -300,6 +304,7 @@ pub(crate) fn compile(
         let sent = tools::sent_bytes(tools::stored_queries_result(
             &examples,
             view,
+            &[],
             None,
             usize::MAX,
         ));

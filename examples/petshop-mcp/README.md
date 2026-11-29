@@ -264,7 +264,8 @@ curl -s localhost:8080/mcp \
 # result.structuredContent.matches[0]:
 #   {"nl_query":"Which pets have we sold?","tool":"inventory_lookup",
 #    "arguments":{"columns":["id","name","price"],"where":{"status":{"_eq":"sold"}},"order_by":{"id":"asc"}},
-#    "tags":"inventory,sales","path":"knowledge/examples/sold-pets.md","score":10}
+#    "tags":"inventory,sales","source":"analyst",
+#    "path":"knowledge/examples/sold-pets.md","score":10}
 ```
 
 Call the curated inventory lookup tool:

@@ -28,6 +28,16 @@
 //! never served; an identical store keeps no copy; and at the caller's
 //! ceiling the pair stored longest ago makes room.
 //!
+//! The read is one statement too, and it is the caller's own pairs and
+//! nobody else's: `recall_queries` and `list_stored_queries`, for a role that
+//! may store, are answered here, from the same three values of the session.
+//! What was true when a pair was stored is not taken on trust when it is
+//! read. A redeploy may have unpublished the tool or narrowed what the role
+//! may read, so every pair is **proven again** for the reader before it is
+//! served, and one that no longer proves is left out without a word — the
+//! reader is not told of a call its role may no longer make. Nothing is
+//! deleted for failing: a redeploy back serves the pair again.
+//!
 //! This module also holds what only the engine can check about the
 //! declaration: that the table is there, and that the role an unauthenticated
 //! request runs as is not among the roles that store.
@@ -118,6 +128,8 @@ pub(crate) struct StoreConfig {
     /// They are the statement's last parameter; without tenancy it has none.
     serving: Option<Vec<String>>,
     statement: String,
+    /// The one statement that reads a caller's pairs back.
+    read_statement: String,
 }
 
 impl StoreConfig {
@@ -171,6 +183,7 @@ impl StoreConfig {
                 .as_ref()
                 .map(|tenancy| tenancy.registry.status.serving.clone()),
             statement: store_statement(gate.as_ref()),
+            read_statement: read_statement(gate.as_ref()),
         }))
     }
 
@@ -197,10 +210,15 @@ impl StoreConfig {
     pub(super) fn statement(&self) -> &str {
         &self.statement
     }
+
+    #[cfg(test)]
+    pub(super) fn read_statement(&self) -> &str {
+        &self.read_statement
+    }
 }
 
-/// The tenant registry as the store statement names it: where a tenant's row
-/// is, and the type its key is compared in.
+/// The tenant registry as the statements name it: where a tenant's row is,
+/// and the type its key is compared in.
 struct ServingGate {
     /// `"schema"."table"`.
     registry: String,
@@ -243,6 +261,21 @@ impl ServingGate {
             status: dialect.quote_ident(&registry.status.column),
         })
     }
+
+    /// `exists (…)`: whether the registry holds the tenant of parameter
+    /// `tenant` in one of the statuses of parameter `statuses` — the gate
+    /// every tenanted read and write passes, for the one table the planner's
+    /// choke point does not reach. `indent` is what the lines of the
+    /// surrounding statement start with.
+    fn serves(&self, tenant: u8, statuses: u8, indent: &str) -> String {
+        format!(
+            "exists (\n{indent}    select 1 from {registry} r\n{indent}    where r.{key} = (${tenant}::text)::{key_type}\n{indent}      and r.{status}::text = any (${statuses}::text[])\n{indent})",
+            registry = self.registry,
+            key = self.key,
+            key_type = self.key_type,
+            status = self.status,
+        )
+    }
 }
 
 /// The one statement a store is.
@@ -273,13 +306,7 @@ impl ServingGate {
 /// `evicted` a live row of another question.
 fn store_statement(gate: Option<&ServingGate>) -> String {
     let serving = match gate {
-        Some(gate) => format!(
-            "select exists (\n        select 1 from {registry} r\n        where r.{key} = ($4::text)::{key_type}\n          and r.{status}::text = any ($11::text[])\n    ) as ok",
-            registry = gate.registry,
-            key = gate.key,
-            key_type = gate.key_type,
-            status = gate.status,
-        ),
+        Some(gate) => format!("select {} as ok", gate.serves(4, 11, "    ")),
         None => "select true as ok".to_string(),
     };
     format!(
@@ -351,6 +378,33 @@ evicted as (
 )
 select exists (select 1 from written) as stored,
        (select ok from serving) as serving"
+    )
+}
+
+/// The one statement a read is: the pairs of one caller that are live, in
+/// the order `list_stored_queries` gives them — the most recently stored
+/// first.
+///
+/// Parameters: `$1` role, `$2` subject, `$3` tenant, `$4` the most pairs a
+/// caller holds and, with a serving gate, `$5` the statuses a tenant is
+/// served in. Every value is a parameter.
+///
+/// A superseded copy and an expired pair are never read, whether or not the
+/// sweep has reached them; and a tenant the registry is not serving is read
+/// nothing, as it is everywhere else.
+fn read_statement(gate: Option<&ServingGate>) -> String {
+    let serving = match gate {
+        Some(gate) => format!("\n  and {}", gate.serves(3, 5, "  ")),
+        None => String::new(),
+    };
+    format!(
+        "\
+select id, question, tool, arguments, tags
+from donat.stored_query
+where role = $1::text and subject = $2::text and tenant = $3::text
+  and superseded_at is null and expires_at > now(){serving}
+order by stored_at desc, id
+limit $4::bigint"
     )
 }
 
@@ -444,31 +498,220 @@ pub(crate) fn stores(state: &SharedState, engine: &Engine, role: &str) -> bool {
     engine.mcp_context.may_store(role) && state.unauthorized_role.as_deref() != Some(role)
 }
 
-/// Answer a call to `store_query`, or nothing when `name` is another tool —
-/// or when the deployment lets nobody store, in which case the name is
-/// nobody's and the call is an unknown tool like any other.
+/// Answer a call to `store_query` — and, for a role whose agent may store, to
+/// the two tools that read what was stored — or nothing when the call is
+/// somebody else's to answer.
 ///
-/// A role the declaration does not admit is told what a business tool hidden
-/// from it says: the role is looked at before the arguments are.
+/// That is every other tool; every tool when the deployment lets nobody
+/// store, in which case `store_query` is nobody's name and the call is an
+/// unknown tool like any other; and the two read tools for a role that may
+/// not store, which are answered as they were before anything could be
+/// stored: from the deployment's own examples, without a statement.
+///
+/// A role the declaration does not admit is told by `store_query` what a
+/// business tool hidden from it says: the role is looked at before the
+/// arguments are.
 pub(crate) async fn call(
     state: &SharedState,
     session: &Session,
     name: &str,
     params: &Json,
 ) -> Option<Json> {
-    if name != STORE_QUERY_TOOL {
+    let reads = name == tools::RECALL_QUERIES || name == tools::LIST_STORED_QUERIES;
+    if name != STORE_QUERY_TOOL && !reads {
         return None;
     }
     // A snapshot, not the lock: nothing below holds the engine while the
     // database is waited on, and a redeploy does not wait for a store.
     let engine = state.engine_snapshot().await;
     let store = engine.mcp_context.store()?;
-    Some(
-        match store_pair(state, &engine, store, session, params).await {
-            Ok(result) => tools::tool_result(result),
-            Err(message) => tool_err(message, None),
-        },
-    )
+    let answer = if reads {
+        let role = session.role.as_str();
+        let view = engine
+            .mcp_context
+            .view(role)
+            .filter(|_| stores(state, &engine, role))?;
+        read_answer(&engine, store, view, session, name, params).await
+    } else {
+        store_pair(state, &engine, store, session, params).await
+    };
+    Some(match answer {
+        Ok(result) => tools::tool_result(result),
+        Err(message) => tool_err(message, None),
+    })
+}
+
+/// The person a request speaks for, when it says: the non-empty value of the
+/// session variable the declaration names.
+fn subject_of<'a>(store: &StoreConfig, session: &'a Session) -> Option<&'a str> {
+    session
+        .var(&store.subject)
+        .filter(|subject| !subject.is_empty())
+}
+
+/// The tenant a request speaks for: the claim `tenancy.yaml` declares, read
+/// by the one helper every other use reads it through, and `''` in a
+/// deployment without tenancy — which no tenant can be, because an empty
+/// claim is no claim. Nothing when the deployment is tenanted and the request
+/// carries none.
+fn tenant_of(engine: &Engine, session: &Session) -> Option<String> {
+    match &engine.metadata.tenancy {
+        Some(_) => crate::gql::session_tenant(engine, session),
+        None => Some(String::new()),
+    }
+}
+
+/// Answer `recall_queries` or `list_stored_queries` for a role that may
+/// store: the arguments first, in the words the tools always refused them
+/// with, then the caller's pairs, then the one answer over both sources.
+async fn read_answer(
+    engine: &Engine,
+    store: &StoreConfig,
+    view: &RoleView,
+    session: &Session,
+    name: &str,
+    params: &Json,
+) -> Result<Json, String> {
+    let examples = &engine.mcp_context.examples;
+    if name == tools::RECALL_QUERIES {
+        let asked = tools::Recall::parse(params)?;
+        let stored = stored_pairs(engine, store, view, session).await?;
+        return Ok(tools::recall_result(examples, view, &stored, &asked));
+    }
+    let asked = tools::Listing::parse(params)?;
+    // A list narrowed to a source only a file has needs no statement.
+    let stored = if asked.wants_stored() {
+        stored_pairs(engine, store, view, session).await?
+    } else {
+        Vec::new()
+    };
+    Ok(asked.result(examples, view, &stored))
+}
+
+/// The caller's own pairs that may be served now, the most recently stored
+/// first.
+///
+/// Whose they are is the session's word, as it was when they were stored:
+/// the same role, the same person, the same tenant. A request that names no
+/// person, or no tenant where the deployment has tenants, could have stored
+/// nothing and is read nothing — it is answered from the deployment's own
+/// examples, as a role that does not store is.
+///
+/// A failure to read is said, and is not an empty memory: an agent told that
+/// nothing is stored would conclude there is nothing to recall.
+async fn stored_pairs(
+    engine: &Engine,
+    store: &StoreConfig,
+    view: &RoleView,
+    session: &Session,
+) -> Result<Vec<tools::StoredPair>, String> {
+    let (Some(subject), Some(tenant)) = (subject_of(store, session), tenant_of(engine, session))
+    else {
+        return Ok(Vec::new());
+    };
+    let rows = read(engine, store, &view.role, subject, &tenant)
+        .await
+        .map_err(|error| {
+            tracing::warn!(target: "donat::mcp", %error, "stored queries could not be read");
+            "stored queries could not be read".to_string()
+        })?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| serves(engine, view, row))
+        .map(|row| {
+            tools::StoredPair::new(
+                format!("{PATH_PREFIX}{}", row.id),
+                row.question,
+                &row.tool,
+                &row.arguments,
+                &row.tags,
+            )
+        })
+        .collect())
+}
+
+/// Whether a stored pair is a call the reader's role could make now: its
+/// tool is published to the role, and the proof it passed when it was stored
+/// passes again. Asked on every read, of every row.
+fn serves(engine: &Engine, view: &RoleView, row: &StoredRow) -> bool {
+    view.tools.contains(&row.tool)
+        && examples::prove_call(
+            &engine.metadata,
+            &engine.catalogs,
+            &row.tool,
+            &row.arguments,
+            &view.role,
+        )
+        .is_empty()
+}
+
+/// One live row of `donat.stored_query`, as the read statement returns it.
+struct StoredRow {
+    id: Uuid,
+    question: String,
+    tool: String,
+    arguments: JsonMap<String, Json>,
+    tags: Vec<String>,
+}
+
+/// The pool of the store source.
+fn store_pool<'a>(
+    engine: &'a Engine,
+    store: &StoreConfig,
+) -> Result<&'a deadpool_postgres::Pool, String> {
+    match engine.runtimes.get(&store.source) {
+        Some(SourceRuntime::Postgres { pool, .. }) => Ok(pool),
+        _ => Err(format!("source `{}` has no Postgres pool", store.source)),
+    }
+}
+
+/// What the database said, for the log: its code and message when it is the
+/// database's own error.
+fn database_error(error: tokio_postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(database) => format!("{}: {}", database.code().code(), database.message()),
+        None => error.to_string(),
+    }
+}
+
+/// Run the read statement on the store source.
+async fn read(
+    engine: &Engine,
+    store: &StoreConfig,
+    role: &str,
+    subject: &str,
+    tenant: &str,
+) -> Result<Vec<StoredRow>, String> {
+    let client = store_pool(engine, store)?
+        .get()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut values: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        vec![&role, &subject, &tenant, &MAX_PAIRS_PER_CALLER];
+    if let Some(serving) = &store.serving {
+        values.push(serving);
+    }
+    let rows = client
+        .query(store.read_statement.as_str(), &values)
+        .await
+        .map_err(database_error)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            // The table holds objects only; a row that somehow is not one is
+            // not a call anybody could make.
+            let Json::Object(arguments) = row.get::<_, Json>("arguments") else {
+                return None;
+            };
+            Some(StoredRow {
+                id: row.get("id"),
+                question: row.get("question"),
+                tool: row.get("tool"),
+                arguments,
+                tags: row.get("tags"),
+            })
+        })
+        .collect())
 }
 
 /// A pair as it will be kept, once everything about it has been checked.
@@ -560,26 +803,25 @@ async fn store_pair(
     let pair = Pair::check(engine, view, &args)?;
 
     // Whose it is: the session's word, and nothing the call said.
-    let subject = session
-        .var(&store.subject)
-        .filter(|subject| !subject.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "store_query needs to know who is storing: the request carries no {}",
-                store.subject
-            )
-        })?;
-    let tenant = match &engine.metadata.tenancy {
-        // The planner's sentence for the same request: one refusal for a
-        // tenanted deployment asked by nobody's tenant.
-        Some(tenancy) => crate::gql::session_tenant(engine, session).ok_or_else(|| {
-            format!(
-                "this deployment is tenanted and the request carries no {}. A tenant is read from a verified token and from nothing else.",
-                tenancy.variable_key()
-            )
-        })?,
-        None => String::new(),
-    };
+    let subject = subject_of(store, session).ok_or_else(|| {
+        format!(
+            "store_query needs to know who is storing: the request carries no {}",
+            store.subject
+        )
+    })?;
+    // The planner's sentence for the same request: one refusal for a
+    // tenanted deployment asked by nobody's tenant.
+    let tenant = tenant_of(engine, session).ok_or_else(|| {
+        format!(
+            "this deployment is tenanted and the request carries no {}. A tenant is read from a verified token and from nothing else.",
+            engine
+                .metadata
+                .tenancy
+                .as_ref()
+                .map(|tenancy| tenancy.variable_key())
+                .unwrap_or_default()
+        )
+    })?;
 
     let id = stored_query_id(role, subject, &tenant, pair.question);
     let outcome = write(engine, store, id, role, subject, &tenant, &pair)
@@ -614,10 +856,10 @@ async fn write(
     tenant: &str,
     pair: &Pair<'_>,
 ) -> Result<Outcome, String> {
-    let Some(SourceRuntime::Postgres { pool, .. }) = engine.runtimes.get(&store.source) else {
-        return Err(format!("source `{}` has no Postgres pool", store.source));
-    };
-    let client = pool.get().await.map_err(|error| error.to_string())?;
+    let client = store_pool(engine, store)?
+        .get()
+        .await
+        .map_err(|error| error.to_string())?;
     let arguments = Json::Object(pair.arguments.clone());
     let mut values: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
         &id,
@@ -637,10 +879,7 @@ async fn write(
     let row = client
         .query_one(store.statement.as_str(), &values)
         .await
-        .map_err(|error| match error.as_db_error() {
-            Some(database) => format!("{}: {}", database.code().code(), database.message()),
-            None => error.to_string(),
-        })?;
+        .map_err(database_error)?;
     let stored: bool = row.get("stored");
     let serving: bool = row.get("serving");
     match (stored, serving) {

@@ -1,0 +1,74 @@
+# What `donat.stored_query` holds before the recall and list fixtures run.
+#
+# The table is the engine's own: only `store_query` writes it. These rows are
+# written here so that the fixtures can pin what a read serves and, row by
+# row, what it does not. Every id ends in the number the comment gives it.
+#
+# `user`, as `alice`:
+#   1  a live pair                                  -> served
+#   2  a live pair, stored later                    -> served, listed first
+#   3  a pair that expired yesterday                -> not served
+#   4  the call pair 1 replaced, superseded         -> not served
+#   5  a call `pets_lookup` refuses from `user`     -> not served
+#   6  a tool published to `viewer` only            -> not served
+#   7  a tool nobody publishes                      -> not served
+# `user`, as `bob`:
+#   11 a live pair                                  -> served to bob alone
+# `viewer`, as `alice`:
+#   21 a live pair of a role that may not store     -> not served
+type: bulk
+args:
+
+- type: run_sql
+  args:
+    sql: |
+      INSERT INTO donat.stored_query
+        (id, role, subject, tenant, question, tool, arguments, tags,
+         created_at, stored_at, expires_at, superseded_at)
+      VALUES
+        ('00000000-0000-8000-8000-000000000001', 'user', 'alice', '',
+         'Which dogs have we sold?', 'pets_lookup',
+         '{"where": {"status": {"_eq": "sold"}}, "order_by": {"name": "asc"}}',
+         '{sales,dogs}',
+         now() - interval '3 days', now() - interval '2 days', now() + interval '88 days', NULL),
+        ('00000000-0000-8000-8000-000000000002', 'user', 'alice', '',
+         'How many cats are pending?', 'pets_by_category',
+         '{"category": "cat"}',
+         '{}',
+         now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL),
+        ('00000000-0000-8000-8000-000000000003', 'user', 'alice', '',
+         'Which sold dogs came back?', 'pets_lookup',
+         '{}',
+         '{}',
+         now() - interval '91 days', now() - interval '91 days', now() - interval '1 day', NULL),
+        ('00000000-0000-8000-8000-000000000004', 'user', 'alice', '',
+         'Which dogs have we sold?', 'pets_lookup',
+         '{"where": {"status": {"_eq": "pending"}}}',
+         '{}',
+         now() - interval '3 days', now() - interval '3 days', now() + interval '87 days',
+         now() - interval '2 days'),
+        ('00000000-0000-8000-8000-000000000005', 'user', 'alice', '',
+         'Which sold dogs are on an order?', 'pets_lookup',
+         '{"where": {"order_item_id": {"_eq": 1}}}',
+         '{}',
+         now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL),
+        ('00000000-0000-8000-8000-000000000006', 'user', 'alice', '',
+         'Which sold dogs does a viewer see?', 'pets_lookup_viewer',
+         '{}',
+         '{}',
+         now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL),
+        ('00000000-0000-8000-8000-000000000007', 'user', 'alice', '',
+         'Which sold dogs were archived?', 'pets_archive',
+         '{}',
+         '{}',
+         now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL),
+        ('00000000-0000-8000-8000-000000000011', 'user', 'bob', '',
+         'Which dogs did we sell last?', 'pets_lookup',
+         '{"order_by": {"id": "desc"}, "limit": 1}',
+         '{}',
+         now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL),
+        ('00000000-0000-8000-8000-000000000021', 'viewer', 'alice', '',
+         'Which sold dogs are available?', 'pets_available',
+         '{"limit": 1}',
+         '{}',
+         now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL);

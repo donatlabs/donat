@@ -1,0 +1,10 @@
+---
+source: crates/server/src/mcp/context/tests.rs
+expression: store.read_statement()
+---
+select id, question, tool, arguments, tags
+from donat.stored_query
+where role = $1::text and subject = $2::text and tenant = $3::text
+  and superseded_at is null and expires_at > now()
+order by stored_at desc, id
+limit $4::bigint

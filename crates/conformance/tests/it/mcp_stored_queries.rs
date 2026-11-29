@@ -12,6 +12,12 @@
 //! `result.content` before it compares, so every refusal's message is asserted
 //! in Rust — and what only the table can say: that a refusal wrote nothing,
 //! that the same question is one row, that the call it replaces is kept once.
+//!
+//! The third half is the read: `recall_queries` and `list_stored_queries`
+//! over what an analyst wrote and what the caller's own agent stored. The
+//! table is seeded with rows that must not be served — expired, superseded,
+//! no longer provable, another person's, another role's — beside the ones
+//! that must, so each fixture pins an absence as exactly as a presence.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1311,6 +1317,510 @@ fn the_two_hundred_and_first_question_evicts_the_oldest() {
     assert_eq!(bobs, 1);
 }
 
+// ------------------------------------------------------- recall and list
+
+const AVAILABLE_PETS: &str = "\
+---
+question: Which pets are available?
+tool: pets_available
+arguments:
+  limit: 2
+roles: [user, viewer]
+tags: [catalogue]
+---
+";
+
+const SOLD_PETS_WITH_NOTES: &str = "\
+---
+question: Which pets have we sold?
+tool: pets_lookup
+arguments:
+  columns: [id, name]
+  where: { status: { _eq: sold } }
+  order_by: { id: asc }
+roles: [user]
+tags: [inventory, sales]
+source: analyst
+---
+Sold pets stay in the table; nothing is deleted.
+";
+
+const DOGS: &str = "\
+---
+question: Which dogs do we have?
+tool: pets_by_category
+arguments:
+  category: dog
+roles: [user]
+---
+";
+
+/// The served deployment with three examples an analyst wrote — `viewer` may
+/// read the first — not yet started.
+fn with_examples(suite: &str) -> Running {
+    let s = served(suite);
+    for (rel, text) in [
+        ("examples/available-pets.md", AVAILABLE_PETS),
+        ("examples/sold-pets.md", SOLD_PETS_WITH_NOTES),
+        ("examples/dogs.md", DOGS),
+    ] {
+        s.add_knowledge_file(rel, text);
+    }
+    s
+}
+
+/// That deployment over a table that already holds pairs: the rows of
+/// `seed_stored_queries.yaml`, most of which must not be served.
+fn remembering(suite: &str) -> Running {
+    let s = with_examples(suite);
+    s.setup_v1q(&format!("{STORED}/seed_stored_queries.yaml"));
+    s
+}
+
+/// Call a tool with `headers` and return the JSON-RPC `result`.
+#[track_caller]
+fn call_with(s: &Running, headers: &[(String, String)], tool: &str, arguments: Json) -> Json {
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }),
+        headers,
+    );
+    assert_eq!(status, 200, "{response}");
+    assert!(response.get("error").is_none(), "{response}");
+    response["result"].clone()
+}
+
+/// The structured result of a call that must succeed.
+#[track_caller]
+fn structured(s: &Running, headers: &[(String, String)], tool: &str, arguments: Json) -> Json {
+    let result = call_with(s, headers, tool, arguments);
+    assert_eq!(result["isError"], json!(false), "{result}");
+    result["structuredContent"].clone()
+}
+
+/// The questions `list_stored_queries` gives the caller, in order.
+#[track_caller]
+fn listed_questions(s: &Running, headers: &[(String, String)], arguments: Json) -> Vec<String> {
+    structured(s, headers, "list_stored_queries", arguments)["queries"]
+        .as_array()
+        .expect("a list of queries")
+        .iter()
+        .map(|query| query["nl_query"].as_str().expect("a question").to_string())
+        .collect()
+}
+
+/// The questions of the pairs the caller's agent stored, as the caller is
+/// listed them: most recently stored first.
+#[track_caller]
+fn stored_questions(s: &Running, headers: &[(String, String)]) -> Vec<String> {
+    listed_questions(s, headers, json!({ "source": "agent" }))
+}
+
+/// The questions `recall_queries` matches for the caller, best first, each
+/// with its source.
+#[track_caller]
+fn recalled(s: &Running, headers: &[(String, String)], question: &str) -> Vec<(String, String)> {
+    structured(
+        s,
+        headers,
+        "recall_queries",
+        json!({ "question": question, "limit": 20 }),
+    )["matches"]
+        .as_array()
+        .expect("a list of matches")
+        .iter()
+        .map(|found| {
+            (
+                found["nl_query"].as_str().expect("a question").to_string(),
+                found["source"].as_str().expect("a source").to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn mcp_stored_queries_recall_and_list() {
+    let s = remembering("mcp_stored_queries_recall");
+    for fixture in [
+        "recall_queries_merges_stored.yaml",
+        "recall_queries_stored_outranks.yaml",
+        "recall_queries_other_subject.yaml",
+        "recall_queries_viewer_sees_no_stored.yaml",
+        "list_stored_queries_all.yaml",
+        "list_stored_queries_agent_source.yaml",
+    ] {
+        s.check_query_f(&format!("{STORED}/{fixture}"), Transport::Http);
+    }
+    // Reading wrote nothing and removed nothing: what is not served is not
+    // swept by being asked for.
+    assert_eq!(rows(&s), 9);
+    s.teardown_v1q(&format!("{STORED}/teardown.yaml"));
+}
+
+#[test]
+fn a_stored_pair_is_recalled_and_listed_by_its_writer() {
+    // What `store_query` says of itself: recall_queries and
+    // list_stored_queries return the pair to the caller next time.
+    let s = with_examples("mcp_stored_queries_round_trip");
+    let alice = as_person("user", Some("alice"));
+    let question = "Which pets were sold this week?";
+    let mut call = sold(question);
+    call["tags"] = json!("weekly, sales");
+    let path = stored_path(&s, "user", "alice", call);
+
+    let expected = json!({
+        "nl_query": question,
+        "tool": "pets_lookup",
+        "arguments": { "where": { "status": { "_eq": "sold" } } },
+        "tags": "weekly,sales",
+        "source": "agent",
+        "path": path,
+    });
+    let listed = structured(
+        &s,
+        &alice,
+        "list_stored_queries",
+        json!({ "source": "agent" }),
+    );
+    assert_eq!(listed, json!({ "queries": [expected] }));
+
+    let found = structured(
+        &s,
+        &alice,
+        "recall_queries",
+        json!({ "question": question, "limit": 1 }),
+    );
+    let mut scored = expected.clone();
+    // The six words of the question, and five more for the whole of it.
+    scored["score"] = json!(11);
+    assert_eq!(found, json!({ "matches": [scored] }));
+
+    // Storing the question again with another call is what is recalled next:
+    // the call it replaced is kept in the table and never served.
+    let mut newer = sold(question);
+    newer["arguments"] = json!({ "where": { "status": { "_eq": "sold" } }, "limit": 5 });
+    assert_eq!(stored_path(&s, "user", "alice", newer), path);
+    assert_eq!(rows(&s), 2);
+    let listed = structured(
+        &s,
+        &alice,
+        "list_stored_queries",
+        json!({ "source": "agent" }),
+    );
+    assert_eq!(
+        listed["queries"],
+        json!([{
+            "nl_query": question,
+            "tool": "pets_lookup",
+            "arguments": { "where": { "status": { "_eq": "sold" } }, "limit": 5 },
+            "tags": "",
+            "source": "agent",
+            "path": path,
+        }])
+    );
+}
+
+#[test]
+fn recall_text_is_the_json_of_the_structured_result_with_stored_pairs() {
+    // A stored pair is in `content` too: it is served to nobody but the
+    // person whose agent wrote it, and a client that ignores
+    // `structuredContent` would otherwise have a memory it cannot read.
+    let s = remembering("mcp_stored_queries_recall_text");
+    let alice = as_person("user", Some("alice"));
+    for (tool, arguments) in [
+        (
+            "recall_queries",
+            json!({ "question": "Which dogs have we sold?" }),
+        ),
+        ("list_stored_queries", json!({})),
+    ] {
+        let result = call_with(&s, &alice, tool, arguments);
+        assert_eq!(result["isError"], json!(false), "{result}");
+        let content = result["content"].as_array().expect("content");
+        assert_eq!(content.len(), 1, "{result}");
+        assert_eq!(content[0]["type"], json!("text"));
+        let text = content[0]["text"].as_str().expect("text");
+        assert!(
+            text.contains("stored_queries/00000000-0000-8000-8000-000000000001"),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Json>(text).expect("the text is JSON"),
+            result["structuredContent"]
+        );
+    }
+}
+
+#[test]
+fn a_caller_without_a_subject_is_served_hand_written_examples_only() {
+    let s = remembering("mcp_stored_queries_no_subject");
+    // `user` may store, and this request says who nobody is: there is no
+    // person whose pairs these could be.
+    let nobody = as_person("user", None);
+    assert_eq!(
+        listed_questions(&s, &nobody, json!({})),
+        [
+            "Which pets are available?",
+            "Which dogs do we have?",
+            "Which pets have we sold?",
+        ]
+    );
+    assert_eq!(stored_questions(&s, &nobody), Vec::<String>::new());
+    assert!(
+        recalled(&s, &nobody, "Which dogs have we sold?")
+            .iter()
+            .all(|(_, source)| source != "agent")
+    );
+    // An empty subject is no subject.
+    let empty = vec![
+        ("X-Donat-Role".to_string(), "user".to_string()),
+        ("X-Donat-User-Id".to_string(), String::new()),
+    ];
+    assert_eq!(stored_questions(&s, &empty), Vec::<String>::new());
+}
+
+#[test]
+fn list_stored_queries_filters_and_cuts_across_both_sources() {
+    let s = remembering("mcp_stored_queries_list");
+    let alice = as_person("user", Some("alice"));
+    // The limit counts the hand-written examples first.
+    assert_eq!(
+        listed_questions(&s, &alice, json!({ "limit": 4 })),
+        [
+            "Which pets are available?",
+            "Which dogs do we have?",
+            "Which pets have we sold?",
+            "How many cats are pending?",
+        ]
+    );
+    assert_eq!(listed_questions(&s, &alice, json!({ "limit": 2 })).len(), 2);
+    // A source filters before the limit cuts.
+    assert_eq!(
+        listed_questions(&s, &alice, json!({ "source": "agent", "limit": 1 })),
+        ["How many cats are pending?"]
+    );
+    // `user` is the source of a file that names none — never of a stored
+    // pair — and a file's own source is its own.
+    assert_eq!(
+        listed_questions(&s, &alice, json!({ "source": "user" })),
+        ["Which pets are available?", "Which dogs do we have?"]
+    );
+    assert_eq!(
+        listed_questions(&s, &alice, json!({ "source": "analyst" })),
+        ["Which pets have we sold?"]
+    );
+    assert_eq!(
+        listed_questions(&s, &alice, json!({ "source": "nobody" })),
+        Vec::<String>::new()
+    );
+    // Bob's memory is Bob's.
+    assert_eq!(
+        stored_questions(&s, &as_person("user", Some("bob"))),
+        ["Which dogs did we sell last?"]
+    );
+    // Someone who stored nothing is listed nothing stored.
+    assert_eq!(
+        stored_questions(&s, &as_person("user", Some("carol"))),
+        Vec::<String>::new()
+    );
+    // A role that may not store is listed what an analyst wrote for it, and
+    // asking for the agent's is asking for a source nothing of its has.
+    let viewer = as_person("viewer", Some("alice"));
+    assert_eq!(
+        listed_questions(&s, &viewer, json!({})),
+        ["Which pets are available?"]
+    );
+    assert_eq!(stored_questions(&s, &viewer), Vec::<String>::new());
+
+    // The arguments are refused before anything is read, in the words the
+    // tools used before there was anything to read.
+    for (tool, arguments, message) in [
+        (
+            "recall_queries",
+            json!({}),
+            "question must be a non-empty string",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": "pets", "limit": 21 }),
+            "limit must be between 1 and 20",
+        ),
+        (
+            "recall_queries",
+            json!({ "question": "pets", "subject": "bob" }),
+            "unknown argument",
+        ),
+        (
+            "list_stored_queries",
+            json!({ "limit": 1001 }),
+            "limit must be between 1 and 1000",
+        ),
+        (
+            "list_stored_queries",
+            json!({ "source": 7 }),
+            "source must be a string",
+        ),
+        (
+            "list_stored_queries",
+            json!({ "role": "viewer" }),
+            "unknown argument",
+        ),
+    ] {
+        assert_eq!(
+            message_of(&call_with(&s, &alice, tool, arguments.clone())),
+            message,
+            "{tool} {arguments}"
+        );
+    }
+}
+
+#[test]
+fn a_pair_whose_tool_is_unpublished_after_a_redeploy_is_not_served_and_returns() {
+    let mut s = with_examples("mcp_stored_queries_redeploy");
+    let alice = as_person("user", Some("alice"));
+    let lookup = "Which pets were sold this week?";
+    let category = "Which cats do we have?";
+    stored_path(&s, "user", "alice", sold(lookup));
+    stored_path(
+        &s,
+        "user",
+        "alice",
+        json!({
+            "nl_query": category,
+            "tool": "pets_by_category",
+            "arguments": { "category": "cat" }
+        }),
+    );
+    assert_eq!(stored_questions(&s, &alice), [category, lookup]);
+
+    // A redeploy that no longer publishes `pets_lookup` to `user`: the pair
+    // that calls it is not served — at once, without a sweep — and nothing
+    // says it is there. The other pair is.
+    let unpublished = SERVED_MCP.replace(
+        "      - { operation: query, name: pets_lookup, description: Search pets with a filter., permissions: [user] }\n",
+        "",
+    );
+    assert_ne!(unpublished, SERVED_MCP);
+    // The hand-written example of that tool has to go with it, or the
+    // deployment would not start.
+    let redeploy = |s: &mut Running, mcp: &str| {
+        let mut mcp = serde_yaml::from_str::<McpMetadata>(mcp).expect("mcp.yaml parses");
+        mcp.mark_configured();
+        s.restart_with(|metadata| metadata.mcp = mcp);
+    };
+    s.replace_knowledge_file("examples/sold-pets.md", None);
+    redeploy(&mut s, &unpublished);
+    assert_eq!(stored_questions(&s, &alice), [category]);
+    // Asked word for word, it is not recalled either; the pair that still
+    // proves is, for the one word it shares.
+    assert_eq!(
+        recalled(&s, &alice, lookup)
+            .into_iter()
+            .filter(|(_, source)| source == "agent")
+            .collect::<Vec<_>>(),
+        [(category.to_string(), "agent".to_string())]
+    );
+    // The row was not removed: a rollback needs it.
+    assert_eq!(rows(&s), 2);
+
+    // A redeploy that narrows what the role may read, with the tool still
+    // published: the call is one the tool now refuses, and is not served.
+    s.replace_knowledge_file("examples/sold-pets.md", Some(SOLD_PETS_WITH_NOTES));
+    redeploy(&mut s, SERVED_MCP);
+    assert_eq!(stored_questions(&s, &alice), [category, lookup]);
+    s.replace_knowledge_file("examples/sold-pets.md", None);
+    s.restart_with(|metadata| {
+        let pet = metadata.sources[0]
+            .tables
+            .iter_mut()
+            .find(|table| table.table.name() == "pet")
+            .expect("the pet table");
+        let user = pet
+            .select_permissions
+            .iter_mut()
+            .find(|permission| permission.role == "user")
+            .expect("user's select permission");
+        user.permission.columns =
+            serde_json::from_value(json!(["id", "name"])).expect("a column list");
+    });
+    assert_eq!(stored_questions(&s, &alice), [category]);
+
+    // A redeploy in which `user` may no longer store: it is served none of
+    // its pairs, and is answered as a role that never could.
+    let no_store = SERVED_MCP.replace("  store_query:\n    permissions: [user]\n", "");
+    assert_ne!(no_store, SERVED_MCP);
+    s.restart_with(|metadata| {
+        let pet = metadata.sources[0]
+            .tables
+            .iter_mut()
+            .find(|table| table.table.name() == "pet")
+            .expect("the pet table");
+        let user = pet
+            .select_permissions
+            .iter_mut()
+            .find(|permission| permission.role == "user")
+            .expect("user's select permission");
+        user.permission.columns = serde_json::from_value(json!("*")).expect("every column");
+    });
+    s.replace_knowledge_file("examples/sold-pets.md", Some(SOLD_PETS_WITH_NOTES));
+    redeploy(&mut s, &no_store);
+    assert_eq!(stored_questions(&s, &alice), Vec::<String>::new());
+    assert_eq!(listed_questions(&s, &alice, json!({})).len(), 3);
+
+    // Rolled back, everything it stored is served again.
+    redeploy(&mut s, SERVED_MCP);
+    assert_eq!(stored_questions(&s, &alice), [category, lookup]);
+    assert_eq!(rows(&s), 2);
+}
+
+#[test]
+fn a_read_that_fails_is_an_error_and_not_an_empty_memory() {
+    let s = remembering("mcp_stored_queries_read_fails");
+    let alice = as_person("user", Some("alice"));
+    assert_eq!(stored_questions(&s, &alice).len(), 2);
+    // The table goes away under a serving engine. An agent that was told
+    // "nothing stored" would conclude there is nothing to recall.
+    database(&s)
+        .batch_execute("ALTER TABLE donat.stored_query RENAME TO stored_query_gone")
+        .expect("take the table away");
+    for (tool, arguments) in [
+        (
+            "recall_queries",
+            json!({ "question": "Which dogs have we sold?" }),
+        ),
+        ("list_stored_queries", json!({})),
+        ("list_stored_queries", json!({ "source": "agent" })),
+    ] {
+        assert_eq!(
+            message_of(&call_with(&s, &alice, tool, arguments)),
+            "stored queries could not be read"
+        );
+    }
+    // What needs no read is still answered: a role that does not store, a
+    // caller nobody named, and a source no stored pair has.
+    assert_eq!(
+        listed_questions(&s, &as_person("viewer", Some("alice")), json!({})),
+        ["Which pets are available?"]
+    );
+    assert_eq!(
+        listed_questions(&s, &as_person("user", None), json!({})).len(),
+        3
+    );
+    assert_eq!(
+        listed_questions(&s, &alice, json!({ "source": "analyst" })),
+        ["Which pets have we sold?"]
+    );
+    database(&s)
+        .batch_execute("ALTER TABLE donat.stored_query_gone RENAME TO stored_query")
+        .expect("put the table back");
+    assert_eq!(stored_questions(&s, &alice).len(), 2);
+}
+
 // ---------------------------------------------------------------- tenancy
 
 const SECRET: &str = "stored-queries-conformance-secret-32b+";
@@ -1520,7 +2030,7 @@ fn a_tenanted_store_without_a_tenant_claim_is_refused() {
 }
 
 #[test]
-fn a_suspended_tenant_stores_nothing() {
+fn a_suspended_tenant_stores_nothing_and_recalls_no_pair() {
     let s = tenanted("mcp_stored_queries_suspended");
     let question = "Which products do we sell?";
     // While it is served, the tenant stores.
@@ -1576,6 +2086,13 @@ fn a_suspended_tenant_stores_nothing() {
     );
     assert!(!kept[0].superseded);
 
+    // Nor is it read what it stored while it was served: a suspended
+    // tenant's pairs go quiet, as every read of a suspended tenant does.
+    assert_eq!(
+        stored_questions(&s, &token_for("staff", Some(BETA), "person-b")),
+        Vec::<String>::new()
+    );
+
     // The other tenant is unaffected.
     let result = store_with(
         &s,
@@ -1583,4 +2100,66 @@ fn a_suspended_tenant_stores_nothing() {
         products(question),
     );
     assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(
+        stored_questions(&s, &token_for("staff", Some(ALPHA), "person-a")),
+        [question]
+    );
+
+    // Served again, the tenant is read what it stored before.
+    database(&s)
+        .execute(
+            &format!(
+                "UPDATE {}.store SET status = 'active' WHERE id = $1",
+                s.schema
+            ),
+            &[&BETA],
+        )
+        .expect("serve the tenant again");
+    assert_eq!(
+        stored_questions(&s, &token_for("staff", Some(BETA), "person-b")),
+        [question]
+    );
+}
+
+#[test]
+fn another_tenant_does_not_see_my_pair() {
+    let s = tenanted("mcp_stored_queries_other_tenant");
+    let question = "Which products do we sell?";
+    let result = store_with(
+        &s,
+        &token_for("staff", Some(ALPHA), "person-a"),
+        products(question),
+    );
+    assert_eq!(result["isError"], json!(false), "{result}");
+
+    // The same person, in the same role, with the same question — in the
+    // other tenant. The pair is not theirs there.
+    let elsewhere = token_for("staff", Some(BETA), "person-a");
+    assert_eq!(stored_questions(&s, &elsewhere), Vec::<String>::new());
+    let recalled = structured(
+        &s,
+        &elsewhere,
+        "recall_queries",
+        json!({ "question": question }),
+    );
+    assert_eq!(recalled, json!({ "matches": [] }));
+
+    // Where it was stored, it is recalled, and says whose kind it is.
+    let here = token_for("staff", Some(ALPHA), "person-a");
+    let recalled = structured(&s, &here, "recall_queries", json!({ "question": question }));
+    let matches = recalled["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 1, "{recalled}");
+    assert_eq!(matches[0]["nl_query"], json!(question));
+    assert_eq!(matches[0]["source"], json!("agent"));
+    assert_eq!(matches[0]["tool"], json!("products_lookup"));
+
+    // A token with no tenant claim has no pair to be read: it could not have
+    // stored one. It is answered from what the deployment declared — here,
+    // nothing — and never from another tenant's rows.
+    let nowhere = token_for("staff", None, "person-a");
+    assert_eq!(stored_questions(&s, &nowhere), Vec::<String>::new());
+    // Nor does a header stand in for the claim.
+    let mut claimed = token_for("staff", None, "person-a");
+    claimed.push(("X-Donat-Tenant-Id".to_string(), ALPHA.to_string()));
+    assert_eq!(stored_questions(&s, &claimed), Vec::<String>::new());
 }

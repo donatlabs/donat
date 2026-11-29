@@ -1,0 +1,36 @@
+description: >
+  The role is part of whose a stored pair is, and `viewer` is not a role that
+  stores. The table holds a pair for this very person as `viewer`, with this
+  very question, and the pairs the same person stored as `user`; none is
+  served. `viewer` is answered from the examples an analyst wrote for it, as
+  it was before anyone could store.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: viewer
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 73
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: Which sold dogs are available?
+      limit: 20
+response:
+  jsonrpc: "2.0"
+  id: 73
+  result:
+    isError: false
+    structuredContent:
+      matches:
+      - nl_query: Which pets are available?
+        tool: pets_available
+        arguments:
+          limit: 2
+        tags: catalogue
+        source: user
+        path: knowledge/examples/available-pets.md
+        score: 3

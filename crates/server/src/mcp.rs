@@ -2235,14 +2235,17 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     let metadata = &engine.metadata;
     // The engine's own context tools come first, for a role the `context:`
     // section admits; then what the deployment published, as it lists it.
+    //
+    // A role `context.store_query` admits is told, in two of the five, that
+    // what they return may be its own agent's — and is listed the one context
+    // tool that writes, after the five that read.
+    let stores = context::stores(state, &engine, &session.role);
     let mut tools = if engine.mcp_context.view(&session.role).is_some() {
-        context::tool_defs()
+        context::tool_defs(stores)
     } else {
         Vec::new()
     };
-    // The one context tool that writes, for a role `context.store_query`
-    // admits: after the five that read, before what the deployment published.
-    if context::stores(state, &engine, &session.role) {
+    if stores {
         tools.push(context::store_query_def());
     }
     for tool in &metadata.mcp.tools {
@@ -2654,9 +2657,11 @@ async fn call_configured_tool(
     name: &str,
     params: &Json,
 ) -> Json {
-    // The one context tool that writes waits on the database, so it takes its
-    // own snapshot of the engine and is answered before the lock below is.
-    if let Some(result) = context::call_store_query(state, session, name, params).await {
+    // What an agent stores is kept in the database. The context tool that
+    // writes it, and — for a role whose agent may store — the two that read it
+    // back, wait on a statement, so they take their own snapshot of the engine
+    // and are answered before the lock below is.
+    if let Some(result) = context::call_memory(state, session, name, params).await {
         return result;
     }
     let (saved, table_operation, inherited_roles) = {
