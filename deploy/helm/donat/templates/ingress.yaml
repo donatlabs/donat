@@ -1,0 +1,43 @@
+{{- /* Contains adapted third-party material; see THIRD_PARTY_NOTICES.md. */ -}}
+{{- /*
+The panel, the API surfaces and the login are one server on one origin, so
+every path of every host goes to the one Service: a session cookie only comes
+back to the origin that set it.
+*/ -}}
+{{- if .Values.ingress.enabled -}}
+{{- if not .Values.ingress.hosts -}}
+{{- fail "ingress.enabled needs at least one entry in ingress.hosts" -}}
+{{- end -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "donat.fullname" . }}
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: engine
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ . | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "donat.fullname" $ }}
+                port:
+                  name: http
+    {{- end }}
+{{- end }}

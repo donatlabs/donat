@@ -29,6 +29,12 @@ close gaps between the internal-component threat model recorded in
 - [[decisions/005-the-deploy-gate-and-the-log-are-for-the-operator]] —
   `validate` resolves the credentials `serve` will need, and
   `DONAT_LOG_FORMAT=json` gives a collector something to read
+- [[decisions/008-a-cluster-deployment-is-a-chart-that-refuses-what-the-engine-would]]
+  — `deploy/helm/donat` and `deploy/terraform/donat`: a pre-upgrade Job that
+  migrates and validates before any replica is replaced, probes and grace
+  period matched to the two-phase stop, credentials only by Secret reference,
+  and render-time refusals for the combinations the engine would refuse or
+  get quietly wrong
 
 ## Related
 
