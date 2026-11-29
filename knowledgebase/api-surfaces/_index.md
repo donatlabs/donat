@@ -90,6 +90,10 @@ separate branches and merge independently).
   — why an access key for a program is a session the engine signed with a
   revocable row rather than an opaque secret, why it is never the person, and
   why service-account keys are issued at deploy time
+- [[decisions/024-named-clients-and-a-journal-of-sign-ins]] — why a
+  deployment may admit only MCP clients answered at addresses it names, and
+  why sign-ins, connections and keys are journaled in a table under ordinary
+  permissions rather than an audit API
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 
