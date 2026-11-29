@@ -79,6 +79,13 @@ separate branches and merge independently).
   why an approval is a row every token of an application names, why ending
   it ends the sessions already issued at once, why a replayed refresh token
   refuses only itself, and why an application's session lives an hour
+- [[decisions/021-a-password-somebody-else-knows-is-changed-before-it-is-used]]
+  — why an operator-set or breached password yields a session that can only
+  change it, why composition rules and breach screening are a deployment's
+  choice and off by default, and why screening fails open
+- [[decisions/022-a-device-without-a-browser-is-connected-with-a-code]] — why
+  a client with no browser is connected through RFC 8628 with a code typed on
+  another device, and why its polling is not counted as guessing
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 
