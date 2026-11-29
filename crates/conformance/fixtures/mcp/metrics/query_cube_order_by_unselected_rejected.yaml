@@ -1,0 +1,25 @@
+description: >
+  An order names something the request selects.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 55
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      order_by: ["status:asc"]
+response:
+  jsonrpc: "2.0"
+  id: 55
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "Cannot order by member 'status': member is not selected by the query"

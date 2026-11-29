@@ -1,6 +1,6 @@
 description: >
   With a `metrics:` section that admits the role, tools/list gives the
-  engine's metric tools, in a fixed order and with full definitions. This
+  engine's three metric tools, in a fixed order and with full definitions. This
   deployment has no `context:` section and publishes no tool of its own, so
   they are the whole catalogue. Every one is read-only and takes only the
   arguments its inputSchema declares.
@@ -142,3 +142,88 @@ response:
               additionalProperties: false
         required: [name, base_object, rows, measures, dimensions, time_dimensions]
         additionalProperties: false
+    - name: query_cube
+      description: >-
+        Run a structured cube (metric) query and return aggregated rows.
+        `time_dimension` uses the format `name:granularity[:start,end]`
+        (granularity: year, quarter, month, week, day, hour or minute; the
+        range is start-inclusive, end-exclusive, in the time dimension's
+        zone); `filters` use `dim:op[:value]` (comma-separated values for
+        `in`/`not_in`; operators: eq, neq, in, not_in, gt, gte, lt, lte,
+        contains, starts_with, is_null, is_not_null); `order_by` uses
+        `member:direction` where direction is `asc` or `desc` and the member
+        must be selected by the query. Pair it with `limit` to get a genuine
+        top-N rather than an arbitrary one. Returns at most `limit` rows
+        (default 1000, at most 10000); `truncated` says whether more exist.
+      annotations:
+        title: Query Cube
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          cube:
+            type: string
+          measures:
+            type: array
+            items:
+              type: string
+            minItems: 1
+            maxItems: 64
+          dimensions:
+            type: array
+            items:
+              type: string
+            maxItems: 64
+          time_dimension:
+            type: string
+            maxLength: 512
+          filters:
+            type: array
+            items:
+              type: string
+              maxLength: 512
+            maxItems: 64
+          order_by:
+            type: array
+            items:
+              type: string
+            maxItems: 16
+          limit:
+            type: integer
+            minimum: 0
+          offset:
+            type: integer
+            minimum: 0
+        required: [cube, measures]
+        additionalProperties: false
+      outputSchema:
+        type: object
+        oneOf:
+        - type: object
+          properties:
+            columns:
+              type: array
+              items:
+                type: string
+            rows:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+            row_count:
+              type: integer
+            truncated:
+              type: boolean
+          required: [columns, rows, row_count, truncated]
+          additionalProperties: false
+        - type: object
+          properties:
+            errors:
+              type: array
+              items:
+                type: object
+          required: [errors]
+          additionalProperties: true

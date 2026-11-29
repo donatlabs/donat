@@ -1905,7 +1905,7 @@ fn ok(body: Json) -> (axum::http::StatusCode, Json) {
 /// Map a backend read failure to the GraphQL error body. The Postgres
 /// variants reproduce the exact bodies the inline query path produced before
 /// the multi-backend dispatch was introduced.
-fn query_error_json(e: QueryError) -> Json {
+pub(crate) fn query_error_json(e: QueryError) -> Json {
     match e {
         QueryError::NoDefaultSource => error_json("unexpected", "no default source"),
         QueryError::Pool(msg) => error_json("unexpected", format!("connection pool error: {msg}")),

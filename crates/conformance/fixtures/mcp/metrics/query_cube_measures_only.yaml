@@ -1,0 +1,29 @@
+description: >
+  Measures and nothing to group by: one row over every sale the role may read.
+  A numeric total arrives as a JSON number, like every number the engine returns.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 30
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue", "sale_count"]
+response:
+  jsonrpc: "2.0"
+  id: 30
+  result:
+    isError: false
+    structuredContent:
+      columns: ["revenue", "sale_count"]
+      rows:
+        - revenue: 270.5
+          sale_count: 5
+      row_count: 1
+      truncated: false

@@ -1,0 +1,30 @@
+description: >
+  A measure with a filter of its own counts only the rows the filter admits:
+  sales 2 and 4 are of more than one unit. A ratio divides two measures as
+  numerics: 270.50 over 5 sales.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 41
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["big_sales", "average_sale"]
+response:
+  jsonrpc: "2.0"
+  id: 41
+  result:
+    isError: false
+    structuredContent:
+      columns: ["big_sales", "average_sale"]
+      rows:
+        - big_sales: 2
+          average_sale: 54.1
+      row_count: 1
+      truncated: false

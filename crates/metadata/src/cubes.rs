@@ -56,6 +56,19 @@ pub const MAX_PATH_RELATIONSHIPS: usize = 3;
 /// the tools a deployment publishes, so a published tool may not take one.
 pub const METRIC_TOOL_NAMES: [&str; 3] = ["list_cubes", "describe_cube", "query_cube"];
 
+/// The arguments `query_cube` takes, in the order its definition lists them.
+/// Anything else is refused before it is read.
+pub const QUERY_CUBE_ARGUMENTS: [&str; 8] = [
+    "cube",
+    "measures",
+    "dimensions",
+    "time_dimension",
+    "filters",
+    "order_by",
+    "limit",
+    "offset",
+];
+
 /// One declared cube.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

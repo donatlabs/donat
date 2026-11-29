@@ -1,0 +1,34 @@
+description: >
+  The request a manager gets the shop's numbers from gives a customer the
+  numbers over their own sales: the role's row filter bounds the rows before
+  anything is added up. Customer c1 made sales 1 and 2.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: customer
+  X-Donat-User-Id: c1
+body:
+  jsonrpc: "2.0"
+  id: 35
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      dimensions: ["region"]
+response:
+  jsonrpc: "2.0"
+  id: 35
+  result:
+    isError: false
+    structuredContent:
+      columns: ["region", "revenue"]
+      rows:
+        - region: "North"
+          revenue: 100.0
+        - region: "South"
+          revenue: 50.0
+      row_count: 2
+      truncated: false

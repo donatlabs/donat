@@ -716,11 +716,11 @@ executed.
   workflow sentence)
   (SHA-256: dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
-- Destination: crates/server/src/mcp/metrics.rs. Landed there: `list_cubes`
-  and `describe_cube` (`list_cubes_result`, `describe_cube_result`,
-  `tool_defs`) and the workflow sentence (`WORKFLOW_STEP`); `query_cube` is
-  **planned, not landed**. The
-  half of the probe that is arithmetic has landed: the default of 1,000 and
+- Destination: crates/server/src/mcp/metrics.rs: `list_cubes` and
+  `describe_cube` (`list_cubes_result`, `describe_cube_result`, `tool_defs`),
+  the workflow sentence (`WORKFLOW_STEP`), and `query_cube` (`query_cube`,
+  `query_cube_result`, and the argument checks at the head of
+  `parse_request`). The half of the probe that is arithmetic is elsewhere: the default of 1,000 and
   the maximum of 10,000 applied to a requested limit, with zero a limit and
   not "no limit", in crates/schema/src/metrics.rs (`plan_metric`,
   `DEFAULT_ROW_LIMIT`, `MAX_ROW_LIMIT`; donat-schema
@@ -730,8 +730,22 @@ executed.
   `metric_zero_limit_probes_one_row`,
   `the_cap_trims_and_says_so_and_a_page_is_a_page`).
 - Adaptation: D7, D8; translated for the probe and the argument checks, taken
-  as interface for the tool names, arguments and result keys. To be completed
-  when the tools land.
+  as interface for the tool names, arguments and result keys. `sql_only` is
+  not an argument, and the generated statement is never returned. The
+  presence check (`query_cube requires 'cube' and at least one measure.`) is
+  made after the measure strings are split, so a list of blanks is no
+  measure; the upstream checks before and lets one through. The limit check
+  keeps its sentence and gains a sibling for a negative offset, which the
+  upstream leaves to its deserializer. The result is `{columns, rows,
+  row_count, truncated}` as upstream, with `rows` in `structuredContent`
+  only: they are database values. `columns` comes from the plan and
+  `row_count` from the length of the rows; trimming to the cap and
+  `truncated` are computed in the statement, so nothing here slices a result.
+  `list_cubes` and `describe_cube` answer only for the cubes in the caller's
+  view, `describe_cube` returns a rendering of the typed declaration instead
+  of the file as loaded, with the two keys role scoping forces (`rows`,
+  `time_zone`), and its not-found sentence is the upstream's, for a forbidden
+  cube as well.
 - Red test: donat-conformance fixture `mcp/metrics/query_cube_order_and_truncated.yaml`;
   for the two tools that read no row, `mcp_metrics::mcp_metric_tools`
   (`list_cubes_manager.yaml`, `describe_cube_manager.yaml`)
@@ -742,7 +756,15 @@ executed.
   `list_and_describe_text_is_the_json_of_the_result`. Red: the same command
   against an engine without the tools failed those three — `unknown tool` for
   each call, and an `initialize` result without `instructions`. For
-  `query_cube`: pending
+  `query_cube`: the same command on 2026-11-29 — `test result: ok. 24 passed;
+  0 failed`, among them `mcp_metric_tools` (twenty-three `query_cube_*`
+  fixtures, `query_cube_order_and_truncated.yaml` and `query_cube_offset.yaml`
+  among them), `query_cube_refusals_have_exact_text`,
+  `query_cube_rows_never_reach_content`, `query_cube_is_one_statement`,
+  `query_cube_refuses_under_the_allowlist` and
+  `a_cube_is_scoped_by_the_tenant`. Red: the same command with the tool's
+  dispatch switched off failed seven of the twenty-four with `unknown tool`.
+  That run was made after the fact, in a finished implementation
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-014 — metric request string grammars
@@ -753,11 +775,34 @@ executed.
   `_build_cube_query`)
   (SHA-256: 116e6bce3733f273bb712810ed60b779db7ed0e7c0bc65b8e086b7ae5ce5da2e)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
-- Destination: crates/server/src/mcp/metrics.rs (`parse_*`) — **planned, not
-  landed**
-- Adaptation: D6; to be completed when the tools land.
+- Destination: crates/server/src/mcp/metrics.rs (`parse_filter`,
+  `parse_time_dimension`, `parse_order_by`, `name_list`, and the body of
+  `parse_request` that assembles them)
+- Adaptation: D6. The flag a message names (`--filter`, `--time-dimension`,
+  `--order-by`) becomes the argument's name, and the rest of each sentence is
+  kept. `measures` and `dimensions` arrive as lists and each element is split
+  on commas, where the upstream joins the list and splits the string: the
+  same names result. A name repeated in either, and a filter repeated, are
+  refused instead of renamed. The grain, the operator and the direction are
+  left as text by the grammar, as upstream, and judged afterwards — by donat
+  with a sentence that names the value and lists the words, where the
+  upstream's deserializer reports a byte position. Bounds the upstream does
+  not have: 64 entries a list (16 for `order_by`), counted before and after
+  splitting, and 512 bytes for a filter and for the time dimension, which a
+  refusal reflects.
 - Red test: donat-server `mcp::metrics::tests::filter_value_may_contain_colons`
-- Green evidence: pending
+- Green evidence: `cargo test -p donat-server --lib mcp::metrics` on
+  2026-11-29 — `test result: ok. 29 passed; 0 failed`, among them
+  `filter_value_may_contain_colons`, `in_requires_at_least_one_value`,
+  `in_values_are_trimmed_and_blanks_dropped`,
+  `time_dimension_range_needs_two_dates`, `order_by_rejects_three_parts`,
+  `order_by_splits_on_commas`, `measures_split_on_commas_and_trim`,
+  `direction_is_case_sensitive`, `limit_is_capped_at_ten_thousand` and
+  `zero_limit_probes_one_row`. Red: the tests were written with the functions
+  they call, so they did not compile before; the first run that compiled
+  failed one, a bound the test had counted a byte short. End to end, each
+  grammar's refusal is asserted byte for byte over `/mcp` by donat-conformance
+  `mcp_metrics::query_cube_refusals_have_exact_text`
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-015 — schema text and search items for cubes

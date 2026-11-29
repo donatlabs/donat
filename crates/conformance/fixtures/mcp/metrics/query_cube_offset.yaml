@@ -1,0 +1,34 @@
+description: >
+  The second page of the same request. `cancelled` and `placed` both have one
+  sale; the tie is broken by the remaining group, ascending, so a page is the
+  same page every time it is asked for.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 40
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["sale_count"]
+      dimensions: ["status"]
+      order_by: ["sale_count:desc"]
+      limit: 1
+      offset: 1
+response:
+  jsonrpc: "2.0"
+  id: 40
+  result:
+    isError: false
+    structuredContent:
+      columns: ["status", "sale_count"]
+      rows:
+        - status: "cancelled"
+          sale_count: 1
+      row_count: 1
+      truncated: true

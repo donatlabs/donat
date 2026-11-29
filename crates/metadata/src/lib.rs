@@ -27,7 +27,7 @@ pub use bounds::{
 };
 pub use cubes::{
     Aggregate, Cube, CubePermission, CubeRows, Dimension, METRIC_TOOL_NAMES, Measure, MemberKind,
-    Ratio, TimeDimension, cube_table, cubes_in_view, split_column_path,
+    QUERY_CUBE_ARGUMENTS, Ratio, TimeDimension, cube_table, cubes_in_view, split_column_path,
 };
 pub use documents::{
     DOCUMENT_CAPABILITY, DocumentTemplate, DocumentTemplateBounds, DocumentTemplateError,

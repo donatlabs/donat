@@ -1,0 +1,24 @@
+description: >
+  A cube nothing declares.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 58
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "ghost"
+      measures: ["revenue"]
+response:
+  jsonrpc: "2.0"
+  id: 58
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "Cube 'ghost' not found."

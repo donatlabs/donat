@@ -1,0 +1,45 @@
+# A view over `sale` that counts how many times it is read.
+#
+# Its `WHERE` holds one uncorrelated scalar subquery, which Postgres evaluates
+# once for each execution of a statement that scans the view, and which
+# advances a sequence. A sequence is not transactional, so the count is exact
+# the moment the statement returns: a tool call that reads the cube's table
+# with one statement advances it by one, and one that reads it twice — a
+# second statement for the count, a statement per group — by more.
+#
+# Applied after `setup.yaml`, by the one test that counts.
+type: bulk
+args:
+
+- type: run_sql
+  args:
+    sql: |
+      CREATE SEQUENCE sale_reads;
+
+      CREATE VIEW sale_read AS
+        SELECT sale.* FROM sale
+        WHERE (SELECT nextval('sale_reads')) IS NOT NULL;
+
+- type: track_table
+  args:
+    schema: public
+    name: sale_read
+
+- type: create_object_relationship
+  args:
+    table: sale_read
+    name: region
+    using:
+      manual_configuration:
+        remote_table: region
+        column_mapping:
+          region_id: id
+
+- type: create_select_permission
+  args:
+    table: sale_read
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+      allow_aggregations: true

@@ -1,0 +1,26 @@
+description: >
+  A filter value is typed against its dimension: a time dimension takes a
+  wall-clock time.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 53
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      filters: ["sold_on:gte:yesterday"]
+response:
+  jsonrpc: "2.0"
+  id: 53
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "Filter value 'yesterday' for dimension 'sold_on' is not a valid timestamp"

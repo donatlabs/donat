@@ -1,0 +1,30 @@
+description: >
+  `contains` looks for the text as it is written: a percent sign is a percent
+  sign, not a wildcard. No status contains one, so the total is over no rows —
+  one row, with a null sum.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 37
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      filters: ["status:contains:%"]
+response:
+  jsonrpc: "2.0"
+  id: 37
+  result:
+    isError: false
+    structuredContent:
+      columns: ["revenue"]
+      rows:
+        - revenue: null
+      row_count: 1
+      truncated: false
