@@ -1,0 +1,138 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { screen, within } from '@testing-library/react';
+import { NumbersScreen, formatNumber, formatPeriod, queryArguments } from './agent-numbers';
+import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
+
+/**
+ * The Numbers screen: the cubes `list_cubes` gives the role, one described by
+ * `describe_cube`, and what `query_cube` answers — the grouped rows for the
+ * chart and the table, and the grand total, asked of the engine rather than
+ * added up here.
+ */
+
+const METRICS = ['list_cubes', 'describe_cube', 'query_cube'];
+
+const CUBE = {
+  name: 'order_lines',
+  base_object: 'order_item',
+  measures: ['revenue', 'line_count'],
+  dimensions: ['status'],
+  time_dimensions: ['ordered_at'],
+};
+
+const DESCRIBED = {
+  name: 'order_lines',
+  description: 'Order lines sold, and what they earned.',
+  base_object: 'order_item',
+  rows: 'shared',
+  measures: [
+    { name: 'revenue', description: 'What the lines earned, in US dollars.', expression: 'sum(line_total)', type: 'numeric' },
+    { name: 'line_count', expression: 'count(*)', type: 'int8' },
+  ],
+  dimensions: [{ name: 'status', expression: 'order.status', type: 'text' }],
+  time_dimensions: [{ name: 'ordered_at', expression: 'order.created_at', type: 'timestamptz', time_zone: 'UTC' }],
+};
+
+const GROUPED = {
+  columns: ['ordered_at__day', 'status', 'revenue', 'line_count'],
+  rows: [
+    { ordered_at__day: '2026-11-09T00:00:00', status: 'delivered', revenue: 770, line_count: 2 },
+    { ordered_at__day: '2026-11-10T00:00:00', status: 'shipped', revenue: 1510.5, line_count: 3 },
+  ],
+  row_count: 2,
+  truncated: false,
+};
+
+const TOTAL = { columns: ['revenue', 'line_count'], rows: [{ revenue: 2280.5, line_count: 5 }], row_count: 1, truncated: false };
+
+const answers = {
+  list_cubes: () => ok({ cubes: [CUBE] }),
+  describe_cube: () => ok(DESCRIBED),
+  query_cube: (args: Record<string, unknown>) => ok(args.dimensions || args.time_dimension ? GROUPED : TOTAL),
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('NumbersScreen', () => {
+  it('shows a loading state while the cubes are listed', async () => {
+    stubMcp({ tools: METRICS, calls: { list_cubes: () => 'pending' } });
+    renderAgent(<NumbersScreen />);
+    await screen.findByRole('heading', { name: 'Numbers' });
+    expect(screen.getAllByRole('status')[0]!.textContent).toMatch(/loading/i);
+  });
+
+  it('asks the engine for the grouped rows and for the grand total, and shows both', async () => {
+    const { sent } = stubMcp({ tools: METRICS, calls: answers });
+    renderAgent(<NumbersScreen />);
+
+    const tiles = await screen.findByTestId('numbers-tiles');
+    await within(tiles).findByText('2,280.5');
+    expect(within(tiles).getByText('5')).toBeTruthy();
+    expect(within(tiles).getByText('What the lines earned, in US dollars.')).toBeTruthy();
+
+    const table = await screen.findByTestId('numbers-table');
+    expect(within(table).getByText('delivered')).toBeTruthy();
+    expect(within(table).getByText('1,510.5')).toBeTruthy();
+    // The total row is the engine's grand total, not a sum made here.
+    expect(within(table).getByText('Total')).toBeTruthy();
+
+    expect(callsOf(sent, 'query_cube').map((call) => call.arguments)).toEqual(
+      expect.arrayContaining([
+        { cube: 'order_lines', measures: ['revenue', 'line_count'], dimensions: ['status'], time_dimension: 'ordered_at:day' },
+        { cube: 'order_lines', measures: ['revenue', 'line_count'] },
+      ]),
+    );
+    expect(callsOf(sent, 'describe_cube')[0]?.arguments).toEqual({ name: 'order_lines' });
+    expect(within(screen.getByTestId('numbers-about')).getByText('Shared')).toBeTruthy();
+  });
+
+  it('says what the engine said when it refuses the question', async () => {
+    stubMcp({
+      tools: METRICS,
+      calls: { ...answers, query_cube: () => refuse("Unknown measure 'refunds' in cube 'order_lines'.") },
+    });
+    renderAgent(<NumbersScreen />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('The engine refused the question');
+    expect(alert.textContent).toContain("Unknown measure 'refunds'");
+  });
+
+  it('says no number is declared for the role when it is given no cube', async () => {
+    const { sent } = stubMcp({ tools: METRICS, calls: { list_cubes: () => ok({ cubes: [] }) } });
+    renderAgent(<NumbersScreen />);
+    expect((await screen.findByTestId('numbers-empty')).textContent).toMatch(/no number is declared for your role/i);
+    expect(callsOf(sent, 'query_cube')).toEqual([]);
+  });
+
+  it('is not offered to a role the metric tools are not published to', async () => {
+    stubMcp({ tools: ['get_instructions'] });
+    renderAgent(<NumbersScreen />);
+    await screen.findByText('Your role is not given this screen');
+  });
+});
+
+describe('a cube question', () => {
+  const ask = { cube: 'order_lines', measures: ['revenue'], dimension: 'status', grain: '__none__' };
+
+  it('asks for the biggest groups first when there is no time', () => {
+    expect(queryArguments(ask, CUBE, true)).toEqual({
+      cube: 'order_lines',
+      measures: ['revenue'],
+      dimensions: ['status'],
+      order_by: ['revenue:desc'],
+    });
+  });
+
+  it('asks for the grand total with nothing but the measures', () => {
+    expect(queryArguments({ ...ask, grain: 'week' }, CUBE, false)).toEqual({ cube: 'order_lines', measures: ['revenue'] });
+  });
+
+  it('prints numbers and periods the way the tiles and the axis do', () => {
+    expect(formatNumber(11520)).toBe('11,520');
+    expect(formatNumber(null)).toBe('–');
+    expect(formatPeriod('2026-11-09T00:00:00', 'day')).toBe('Nov 9');
+    expect(formatPeriod('2026-11-01T00:00:00', 'month')).toBe('Nov 2026');
+  });
+});

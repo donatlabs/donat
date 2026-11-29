@@ -29,10 +29,13 @@ Not for engine-only changes.
    `apps/ui`:
    ```sh
    export PG_URL=postgresql://postgres:postgres@127.0.0.1:15442/postgres PG_CONTAINER=donat-mt-postgis
-   bash e2e/stack.sh down; bash e2e/stack.sh up open
+   bash e2e/stack.sh down; bash e2e/stack.sh up open agent
    ```
    `open` turns on registration, recovery and an SSO provider, so those
-   screens exist. The engine serves `apps/ui/dist` — rebuild before shooting.
+   screens exist; `agent` serves the MCP pet shop beside the default
+   deployment (staff, a second member of staff and a manager), so the agent
+   screens — Knowledge, Memory, Numbers, Approvals — have something to show.
+   The engine serves `apps/ui/dist` — rebuild before shooting.
    Never mock the engine for these: the point is what a person would see.
 
 3. **Shoot.** Into a new, empty directory in the scratchpad (never delete an

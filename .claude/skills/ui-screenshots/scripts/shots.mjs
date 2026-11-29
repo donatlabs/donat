@@ -6,8 +6,14 @@
 //   OUT=<empty dir> node ../../.claude/skills/ui-screenshots/scripts/shots.mjs
 //
 // Env: BASE (http://localhost:5180), OUT (required), EMAIL, PASS — the
-// operator e2e/stack.sh creates. Expects a FRESH database: it seeds three
-// users and one invitation through the screens themselves.
+// operator e2e/stack.sh creates. Expects a FRESH `e2e/stack.sh up open agent`
+// stand: it seeds three users and one invitation through the screens
+// themselves. The agent screens
+// are walked as the people stack.sh also creates — staff@example.com (who
+// asks), sam@example.com (staff, who has asked nothing), manager@example.com
+// (who decides) — after staff's agent has stored two questions and asked for
+// three sales that need a manager, over /mcp as any MCP client would; one sale
+// is then approved and one rejected through the Approvals screen itself.
 //
 // When a screen is added to the panel, add a step below AND an entry in
 // SCREENS — a screen that is not walked here is a screen nobody looked at.
@@ -22,7 +28,7 @@ const PASS = process.env.PASS ?? 'e2e-operator-passphrase-2026';
 if (!OUT) throw new Error('OUT must name an empty directory');
 mkdirSync(OUT, { recursive: true });
 
-/** What each screenshot is, for the gallery. `group`: auth | data | shell. */
+/** What each screenshot is, for the gallery. `group`: auth | data | shell | agent. */
 const SCREENS = [
   ['01-login', 'Sign in', 'The sign-in pattern: mark, heading, Field inputs, single sign-on as its own button.', 'auth'],
   ['02-login-error', 'Sign in: wrong password', 'The refusal is announced; the password field is cleared.', 'auth'],
@@ -48,6 +54,21 @@ const SCREENS = [
   ['22-users-selected', 'Rows selected', 'The table block’s bulk bar: count, clear, delete.', 'data'],
   ['23-user-related', 'Related records', 'The record view block’s tab for the records that point at this one.', 'data'],
   ['24-user-invite', 'Inviting from the person', 'New invitation from a user’s page: the person is filled in and not offered.', 'data'],
+  ['25-knowledge', 'Knowledge (staff)', 'The knowledge-sources block (workspace-1): counts, filter tabs, worked examples with their source; the rules and the data in the project page’s side cards (workspace-4).', 'agent'],
+  ['26-knowledge-call', 'The call behind an example', 'The question, the tool, its arguments as code, and the author’s notes (dialog-1).', 'agent'],
+  ['27-knowledge-rules', 'Every rule, whole', 'get_instructions as an agent of the role is handed it, drawn from its Markdown.', 'agent'],
+  ['28-memory', 'Memory (staff)', 'The memory block (workspace-3): what staff’s agent stored over /mcp, read-only, with the command that forgets in a muted note.', 'agent'],
+  ['29-memory-empty', 'Memory, nothing stored (another member of staff)', 'Another person of the same role is shown none of it: the empty-section block (empty-section-2).', 'agent'],
+  ['30-numbers', 'Numbers (staff)', 'The usage block (workspace-2): one tile per measure, the daily chart stacked by status, the cube card, the table with the engine’s total.', 'agent'],
+  ['31-approvals-inbox', 'Approvals inbox (manager)', 'The table block (table-1): the sale that still waits, who asked, why, until when, Approve and Reject.', 'agent'],
+  ['32-approvals-reject', 'Rejecting, with a reason', 'The dialog block (dialog-1): the call in a box, the reason the person who asked will read.', 'agent'],
+  ['33-approvals-mine', 'My requests (staff)', 'The activity block (list-2): waiting, approved with what it returned, rejected with the manager’s reason.', 'agent'],
+  ['34-approvals-mine-empty', 'My requests, none (another member of staff)', 'Nothing asked yet: the empty-section block.', 'agent'],
+  ['35-approvals-inbox-empty', 'Approvals inbox, nothing waits (manager)', 'Before any sale is asked for: the empty-section block.', 'agent'],
+  ['36-agent-not-offered', 'A screen the role is not given', 'A manager sent to Knowledge: tools/list publishes it no context tool, so nothing is asked.', 'agent'],
+  ['37-mobile-knowledge', 'Phone: Knowledge', 'The examples become a list; the side cards go under them.', 'agent'],
+  ['38-mobile-approvals', 'Phone: Approvals inbox', 'Each waiting call as a list row with its two decisions.', 'agent'],
+  ['39-mobile-numbers', 'Phone: Numbers', 'Two tiles a row, the chart and the table at phone width.', 'agent'],
 ];
 
 const browser = await chromium.launch();
@@ -60,9 +81,9 @@ async function context(theme, width = 1280, height = 800) {
   }, theme);
   return ctx;
 }
-async function signIn(page) {
+async function signIn(page, email = EMAIL) {
   await page.goto(`${BASE}/login`);
-  await page.getByTestId('login-email').fill(EMAIL);
+  await page.getByTestId('login-email').fill(email);
   await page.getByTestId('login-password').fill(PASS);
   await page.getByTestId('login-submit').click();
   await page.waitForURL((u) => !u.pathname.startsWith('/login'));
@@ -72,6 +93,25 @@ async function signIn(page) {
 async function shot(page, name, { fullPage = false } = {}) {
   await page.waitForTimeout(700);
   await page.screenshot({ path: `${OUT}/${name}.png`, fullPage });
+}
+
+/** A context signed in as one of the people stack.sh creates. */
+async function as(email, theme, width, height) {
+  const ctx = await context(theme, width, height);
+  const page = await ctx.newPage();
+  await signIn(page, email);
+  return { ctx, page };
+}
+
+/** One MCP tool call with the page's own session, as an MCP client sends it. */
+async function mcp(page, name, args) {
+  const response = await page.request.post(`${BASE}/mcp`, {
+    headers: { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18' },
+    data: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+  });
+  const body = await response.json();
+  if (!body.result) throw new Error(`${name}: ${JSON.stringify(body)}`);
+  return body.result;
 }
 
 // Seed: real rows, entered through the screens, so the lists are not empty.
@@ -100,6 +140,60 @@ async function shot(page, name, { fullPage = false } = {}) {
   await p.getByRole('button', { name: /^create$/i }).click();
   await p.waitForURL(/\/invitations\/[^/]+$/);
   await ctx.close();
+}
+
+// Before anybody has asked for anything: the manager's empty inbox.
+for (const theme of ['light', 'dark']) {
+  const { ctx, page } = await as('manager@example.com', theme);
+  await page.goto(`${BASE}/agent/approvals`);
+  await page.getByTestId('approvals-inbox-empty').waitFor();
+  await shot(page, `${theme}-35-approvals-inbox-empty`);
+  await ctx.close();
+}
+
+// Seed the agent screens: staff's agent stores two questions and asks for
+// three sales at 400 dollars or more; the manager approves one and rejects
+// one through the Approvals screen.
+{
+  const staff = await as('staff@example.com', 'light');
+  await mcp(staff.page, 'store_query', {
+    nl_query: 'Which pets cost more than 100 dollars?',
+    tool: 'inventory_lookup',
+    arguments: { columns: ['id', 'name', 'price'], where: { price: { _gt: 100 } }, order_by: { price: 'desc' } },
+    tags: 'inventory,prices',
+  });
+  await mcp(staff.page, 'store_query', {
+    nl_query: 'What did we earn by order status?',
+    tool: 'query_cube',
+    arguments: { cube: 'order_lines', measures: ['revenue'], dimensions: ['status'] },
+    tags: 'sales',
+  });
+  const created = await mcp(staff.page, 'inventory_create', {
+    objects: [
+      { name: 'Luna', category_id: 2, price: 480, status: 'available' },
+      { name: 'Max', category_id: 1, price: 650, status: 'available' },
+    ],
+    returning: ['id', 'price'],
+  });
+  for (const pet of created.structuredContent.returning) {
+    await mcp(staff.page, 'mark_pet_sold', { pet_id: pet.id, price: pet.price });
+  }
+  // Bella, listed at 420.00 by the shop's own seed: the sale left waiting.
+  await mcp(staff.page, 'mark_pet_sold', { pet_id: 2, price: 420 });
+  await staff.ctx.close();
+
+  const manager = await as('manager@example.com', 'light');
+  const p = manager.page;
+  await p.goto(`${BASE}/agent/approvals`);
+  const row = (price) => p.locator('[data-testid="approvals-inbox"] tbody tr', { hasText: new RegExp(`price\\s*${price}`) });
+  await row(480).waitFor();
+  await row(480).getByRole('button', { name: /^approve/i }).click();
+  await row(480).waitFor({ state: 'detached' });
+  await row(650).getByRole('button', { name: /^reject/i }).click();
+  await p.getByTestId('reject-reason').fill('Max is promised to a breeder; keep him listed.');
+  await p.getByTestId('reject-submit').click();
+  await row(650).waitFor({ state: 'detached' });
+  await manager.ctx.close();
 }
 
 for (const theme of ['light', 'dark']) {
@@ -207,6 +301,72 @@ for (const theme of ['light', 'dark']) {
   await mp.getByText('ada@example.test').first().waitFor();
   await shot(mp, `${theme}-20-mobile-users`);
   await phone.close();
+
+  // The agent screens, as each person who has them.
+  {
+    const { ctx: sc, page: sp } = await as('staff@example.com', theme);
+    await sp.goto(`${BASE}/agent/knowledge`);
+    await sp.getByTestId('knowledge-examples').waitFor();
+    await sp.getByTestId('knowledge-schema').waitFor();
+    await shot(sp, `${theme}-25-knowledge`, { fullPage: true });
+    await sp.getByRole('button', { name: /show the call for: which pets have we sold/i }).first().click();
+    await sp.getByTestId('call-dialog').waitFor();
+    await shot(sp, `${theme}-26-knowledge-call`);
+    await sp.keyboard.press('Escape');
+    await sp.getByRole('button', { name: /^read all$/i }).first().click();
+    await sp.getByTestId('instructions-dialog').waitFor();
+    await shot(sp, `${theme}-27-knowledge-rules`);
+    await sp.keyboard.press('Escape');
+    await sp.goto(`${BASE}/agent/memory`);
+    await sp.getByTestId('memory-list').waitFor();
+    await shot(sp, `${theme}-28-memory`);
+    await sp.goto(`${BASE}/agent/numbers`);
+    await sp.getByTestId('numbers-table').waitFor();
+    await shot(sp, `${theme}-30-numbers`, { fullPage: true });
+    await sp.goto(`${BASE}/agent/approvals`);
+    await sp.getByTestId('approvals-mine').waitFor();
+    await shot(sp, `${theme}-33-approvals-mine`);
+    await sc.close();
+  }
+  {
+    const { ctx: oc, page: op } = await as('sam@example.com', theme);
+    await op.goto(`${BASE}/agent/memory`);
+    await op.getByTestId('memory-empty').waitFor();
+    await shot(op, `${theme}-29-memory-empty`);
+    await op.goto(`${BASE}/agent/approvals`);
+    await op.getByTestId('approvals-mine-empty').waitFor();
+    await shot(op, `${theme}-34-approvals-mine-empty`);
+    await oc.close();
+  }
+  {
+    const { ctx: mc, page: mg } = await as('manager@example.com', theme);
+    await mg.goto(`${BASE}/agent/approvals`);
+    await mg.getByTestId('approvals-inbox').waitFor();
+    await shot(mg, `${theme}-31-approvals-inbox`);
+    await mg.getByTestId('approvals-inbox').getByRole('button', { name: /^reject/i }).first().click();
+    await mg.getByTestId('reject-reason').fill('Bella is reserved for Saturday’s show.');
+    await shot(mg, `${theme}-32-approvals-reject`);
+    await mg.keyboard.press('Escape');
+    await mg.goto(`${BASE}/agent/knowledge`);
+    await mg.getByText('Your role is not given this screen').waitFor();
+    await shot(mg, `${theme}-36-agent-not-offered`);
+    await mc.close();
+  }
+  {
+    const { ctx: pc, page: pp } = await as('staff@example.com', theme, 390, 844);
+    await pp.goto(`${BASE}/agent/knowledge`);
+    await pp.getByTestId('knowledge-examples-list').waitFor();
+    await shot(pp, `${theme}-37-mobile-knowledge`, { fullPage: true });
+    await pp.goto(`${BASE}/agent/numbers`);
+    await pp.getByTestId('numbers-table').waitFor();
+    await shot(pp, `${theme}-39-mobile-numbers`, { fullPage: true });
+    await pc.close();
+    const { ctx: qc, page: qp } = await as('manager@example.com', theme, 390, 844);
+    await qp.goto(`${BASE}/agent/approvals`);
+    await qp.getByTestId('approvals-inbox-list').waitFor();
+    await shot(qp, `${theme}-38-mobile-approvals`, { fullPage: true });
+    await qc.close();
+  }
 }
 await browser.close();
 

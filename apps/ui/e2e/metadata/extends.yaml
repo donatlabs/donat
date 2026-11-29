@@ -1,0 +1,17 @@
+# What `e2e/stack.sh up agent` serves: the default deployment and the MCP pet
+# shop, one engine, one database.
+#
+# The panel's own screens need the default deployment — the engine's users and
+# invitations, under the `operator` role. Its agent screens (Knowledge, Memory,
+# Numbers, Approvals) need a deployment that declares `context:`,
+# `store_query`, cubes and an `approval:`, which examples/petshop-mcp does
+# under `customer`, `staff` and `manager`. Both are composed here unchanged
+# rather than copied, so neither drifts from what it is beside.
+#
+# One difference from how petshop-mcp is deployed on its own: this engine also
+# serves GraphQL, because the panel reads through it. `donat validate` warns
+# that staff could then reach the supervised sale through GraphQL as well; no
+# staff screen offers it, and this is a test stand, not the shop.
+extends:
+  - path: ../../../../deploy/metadata
+  - path: ../../../../examples/petshop-mcp/metadata

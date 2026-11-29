@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # A stand for the end-to-end cases, without containers to build.
 #
-#   e2e/stack.sh up        # the default deployment: password only, registration closed
-#   e2e/stack.sh up open   # the same with registration and recovery open and a provider named
+#   e2e/stack.sh up             # the default deployment: password only, registration closed
+#   e2e/stack.sh up open        # the same with registration and recovery open and a provider named
+#   e2e/stack.sh up open agent  # the same, with the agent features beside it (what the screenshots walk)
 #   e2e/stack.sh down
 #
 # It is what `make up` gives the suite, assembled from parts already on this
@@ -11,6 +12,17 @@
 # build of the engine serving this panel's `dist/` and the default
 # deployment's metadata. Faster than building the image, and it works where
 # the object store's image cannot be pulled — nothing here uploads a file.
+#
+# `agent` serves e2e/metadata instead: the default deployment and the MCP pet
+# shop (examples/petshop-mcp) composed unchanged, so the agent screens have
+# rules, examples, memory, cubes and a sale that waits for a manager to show.
+# It migrates the shop's tables, gives them three weeks of orders
+# (e2e/seed.sql), and creates two members of staff and a manager beside the
+# operator, with the same password: staff@example.com, sam@example.com,
+# manager@example.com. It is a shape of its own because the shop's mcp.yaml
+# is a publication list: composed in, it publishes the operator no MCP tool,
+# where the default deployment's generic tools are what the connecting case
+# opens /mcp with.
 #
 # The two shapes exist because a deployment either offers registration,
 # recovery and a provider or it does not, and the cases about each are skipped
@@ -49,6 +61,18 @@ sql() {
   fi
 }
 
+# A file of statements against the stand's own database.
+seed() {
+  if command -v psql >/dev/null 2>&1; then
+    psql "$url" -q -v ON_ERROR_STOP=1 -f "$1"
+  elif [ -n "${PG_CONTAINER:-}" ]; then
+    docker exec -i "$PG_CONTAINER" psql -U postgres -d "$database" -q -v ON_ERROR_STOP=1 <"$1"
+  else
+    echo "no psql on this machine: install it, or name the Postgres container in PG_CONTAINER" >&2
+    return 1
+  fi
+}
+
 down() {
   if [ -f "$pidfile" ]; then
     kill "$(cat "$pidfile")" 2>/dev/null || true
@@ -70,9 +94,20 @@ case "${1:-}" in
     sql "drop database if exists $database with (force)" 2>/dev/null
     sql "create database $database"
     DONAT_DATABASE_URL="$url" "$engine" migrate --migrations-dir "$root/migrations" >/dev/null
-    DONAT_DATABASE_URL="$url" "$engine" auth user --email operator@example.com --role operator >/dev/null
-    printf '%s\n' "$password" \
-      | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email operator@example.com >/dev/null
+    metadata="$root/deploy/metadata"
+    people=(operator@example.com:operator)
+    if [ "${2:-}" = "agent" ] || [ "${3:-}" = "agent" ]; then
+      metadata="$here/e2e/metadata"
+      # The pet shop's tables, after the engine's own: what the agent screens read.
+      DONAT_DATABASE_URL="$url" "$engine" migrate --migrations-dir "$root/examples/petshop-mcp/migrations" >/dev/null
+      seed "$here/e2e/seed.sql" >/dev/null
+      people+=(staff@example.com:staff sam@example.com:staff manager@example.com:manager)
+    fi
+    for person in "${people[@]}"; do
+      DONAT_DATABASE_URL="$url" "$engine" auth user --email "${person%%:*}" --role "${person#*:}" >/dev/null
+      printf '%s\n' "$password" \
+        | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email "${person%%:*}" >/dev/null
+    done
 
     extra=()
     if [ "${2:-}" = "open" ]; then
@@ -94,7 +129,7 @@ case "${1:-}" in
     # A clean environment: whatever this shell has configured for another
     # engine must not reach this one.
     env -i PATH="$PATH" HOME="$HOME" \
-      DONAT_METADATA_DIR="$root/deploy/metadata" \
+      DONAT_METADATA_DIR="$metadata" \
       DONAT_PORT="$port" \
       DONAT_GRAPHQL_DATABASE_URL="$url" \
       DONAT_AUTH_PUBLIC_URL="http://localhost:$port" \
@@ -121,7 +156,7 @@ case "${1:-}" in
     sql "drop database if exists $database with (force)" 2>/dev/null || true
     ;;
   *)
-    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
