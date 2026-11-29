@@ -129,8 +129,12 @@ as a `Metric` root and rendered as one Postgres statement, under the same
 `permission_predicate` — role filter, tenant, grants — every other read
 passes. See
 [[decisions/016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]].
-The declaration, its proof and the planner are in; the three tools land after
-them.
+`list_cubes` and `describe_cube` read no row and answer in the context tools'
+envelope; `query_cube` returns its rows in `structuredContent` only, takes no
+`sql_only`, and refuses every call while the query allowlist is on. Where the
+deployment also has `context:`, a role's cubes are described after its tables
+by `describe_schema` and `get_context`, and a worked example may name
+`query_cube`.
 
 **Tool names.** The engine accepts any unique tool name, a dot included. The
 examples and the skills use only letters, digits and underscores, at most 64

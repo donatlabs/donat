@@ -850,8 +850,9 @@ executed.
   (SHA-256: 9109fc28d996c630abbb1866f34e940a9e8be64a0f4d469cec5b679ec377fae8)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
 - Destination: crates/sqlgen/tests/metric.rs, crates/sqlgen/src/lib.rs
-  (unit tests), crates/schema/src/metrics.rs (unit tests); later
-  crates/conformance/fixtures/mcp/metrics/
+  (unit tests), crates/schema/src/metrics.rs (unit tests), and
+  crates/conformance/fixtures/mcp/metrics/ with
+  crates/conformance/tests/it/mcp_metrics.rs
 - Adaptation: cases are translated as behaviour, not as source: each asserts
   donat's statement or donat's plan, never the upstream's SQL text. Translated:
   the select order with time dimensions first; the default order by the first
@@ -871,7 +872,11 @@ executed.
   `metric_offset`, `metric_request_filters_after_predicate` and
   `a_date_range_is_half_open_in_the_declared_zone`. The cases about the
   request — the default and explicit order, the refusals — are the planner's,
-  and are recorded under PORT-2026-010 when it lands.
+  and are recorded under PORT-2026-010. End to end, over `/mcp`: the run
+  recorded under PORT-2026-013 — `query_cube_date_range_half_open.yaml`,
+  `query_cube_time_dimension_in_dimensions.yaml`,
+  `query_cube_order_and_truncated.yaml`, and the refusals of
+  `query_cube_refusals_have_exact_text`.
 - Reviewer: pending — as PORT-2026-010
 
 ### Not ported

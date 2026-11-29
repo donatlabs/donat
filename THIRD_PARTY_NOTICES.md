@@ -140,15 +140,15 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 ### WrenAI (Apache-2.0)
 
 Parts of `crates/metadata/src/knowledge.rs`, `crates/metadata/src/cubes.rs`,
-`crates/schema/src/metrics.rs` and of `crates/server/src/mcp/context/`
-(`mod.rs`, `search.rs`, `schema_text.rs`, `tools.rs`) are Rust translations of
-functions from WrenAI (<https://github.com/Canner/WrenAI>, commit
+`crates/schema/src/metrics.rs`, `crates/server/src/mcp/metrics.rs` and of
+`crates/server/src/mcp/context/` (`mod.rs`, `search.rs`, `schema_text.rs`,
+`tools.rs`, `cubes.rs`) are Rust translations of functions from WrenAI (<https://github.com/Canner/WrenAI>, commit
 `7ec42c34e26ae883d7a8dbed8423a936463b592d`), which is licensed under the
 Apache License, Version 2.0. The engine-owned context tools that the `context:`
-section of `mcp.yaml` publishes take their names, arguments and result keys
-from the same project's MCP server (`core/wren/src/wren/mcp_server.py`), and
-the text the `initialize` result carries follows the order of that file's
-workflow prompt.
+section of `mcp.yaml` publishes, and the metric tools that its `metrics:`
+section publishes, take their names, arguments and result keys from the same
+project's MCP server (`core/wren/src/wren/mcp_server.py`), and the text the
+`initialize` result carries follows the order of that file's workflow prompt.
 
 - Copyright 2024 Canner, Inc.
 - License: Apache License, Version 2.0 — the same text as this repository's
