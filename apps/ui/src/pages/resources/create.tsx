@@ -1,30 +1,29 @@
 import { useNavigate } from 'react-router';
 import { hrefFor } from '@refinest/core';
-import { useApp, useCreateOne } from '@refinest/react';
-import { ResourceCreate, toast } from '@refinest/ui-shadcn';
+import { useApp } from '@refinest/react';
+import { RecordFormDialog } from '../../panel/record-dialog';
+import { ResourceList } from '../../panel/resource-list';
 
 /**
- * Data-connected create body for a registry resource.
+ * Creating a record: the create dialog (dialog-1) over the resource's list.
  *
- * `<ResourceCreate>` builds its payload from the resource's own non-`system`
- * fields, so `id` and friends never reach `onCreate` — no stripping needed
- * here, unlike the edit body whose source record already carries those keys.
+ * It keeps its own address (`/users/create`), so a link, a reload and the
+ * Back button all work: the address opens the list with the dialog on top,
+ * closing it goes back to the list, and creating goes to the new record.
  */
 export function ResourceCreateBody({ resource }: { resource: string }): React.ReactElement {
   const navigate = useNavigate();
   const app = useApp();
-  const { mutateAsync } = useCreateOne(resource);
-  const listHref = `/${resource}`;
-
   return (
-    <ResourceCreate
-      resource={resource}
-      onCancel={() => navigate(listHref)}
-      onCreate={async (values) => {
-        const res = await mutateAsync({ values });
-        toast.success('Record created');
-        navigate(hrefFor(app.registry, resource, { action: 'show', id: String(res.id) }));
-      }}
-    />
+    <>
+      <ResourceList resource={resource} />
+      <RecordFormDialog
+        resource={resource}
+        mode="create"
+        open
+        onClose={() => navigate(`/${resource}`)}
+        onDone={({ id }) => navigate(hrefFor(app.registry, resource, { action: 'show', id }))}
+      />
+    </>
   );
 }

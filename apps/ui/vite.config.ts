@@ -7,7 +7,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: { '@': path.resolve(__dirname, 'src') },
-    // `@refinest/react` and `@refinest/ui-shadcn` declare react as a peer.
+    // `@refinest/react` declares react as a peer.
     // If an install ever leaves a nested copy, their hooks run against a
     // different React instance than the one that rendered them ("Invalid
     // hook call"). Forcing one resolution is React's own monorepo advice.

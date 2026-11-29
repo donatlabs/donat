@@ -1,6 +1,10 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import { Link, useParams } from 'react-router';
-import { Button, Input, Label } from '@refinest/ui-shadcn';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
+import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import { Spinner } from '@/components/ui/spinner';
 import { AuthCard, FormError } from '../components/auth-card';
 import {
   LoginRefusal,
@@ -10,6 +14,14 @@ import {
   passwordHint,
   type Invitation,
 } from '../auth/login-api';
+
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-up block (sign-up-1), through AuthCard.
+
+/**
+ * A link that looks like the outline button. A real `<a>` rather than Base
+ * UI's Button rendered as one, which would announce it as a button.
+ */
+const OUTLINE_LINK = cn(buttonVariants({ variant: 'outline' }), 'w-full');
 
 /**
  * Accepting an invitation: `/invitation/<id>`.
@@ -100,7 +112,14 @@ export default function InvitationPage(): ReactElement {
   if (stage.kind === 'loading') {
     return (
       <AuthCard title="Invitation">
-        <p className="text-center text-muted-foreground text-sm">Loading…</p>
+        <p
+          className="flex items-center justify-center gap-2 text-sm text-muted-foreground"
+          role="status"
+          aria-live="polite"
+        >
+          <Spinner />
+          Loading…
+        </p>
       </AuthCard>
     );
   }
@@ -124,12 +143,12 @@ export default function InvitationPage(): ReactElement {
   if (stage.kind === 'closed') {
     return (
       <AuthCard title={stage.title} testId="invitation-closed">
-        <p className="text-muted-foreground text-sm" data-testid="invitation-closed-reason">
+        <p className="text-sm text-muted-foreground" data-testid="invitation-closed-reason">
           {stage.message}
         </p>
-        <Button asChild variant="outline" className="w-full">
-          <Link to="/login">Go to signing in</Link>
-        </Button>
+        <Link to="/login" className={OUTLINE_LINK}>
+          Go to signing in
+        </Link>
       </AuthCard>
     );
   }
@@ -164,53 +183,50 @@ export default function InvitationPage(): ReactElement {
       description={
         <>
           {invitation.recovery ? 'A new password for' : 'Choose a password for'}{' '}
-          <strong data-testid="invitation-email">{invitation.email ?? 'this account'}</strong>.
+          <strong className="font-medium text-foreground" data-testid="invitation-email">{invitation.email ?? 'this account'}</strong>.
           {invitation.recovery && ' Setting it signs this account out everywhere else.'}
         </>
       }
       testId="invitation"
     >
       <FormError testId="invitation-error">{error}</FormError>
-      <form onSubmit={submit} noValidate className="space-y-4">
-        {/* Somebody replacing a password already has a name here. */}
-        {!invitation.recovery && (
-          <div className="space-y-2">
-            <Label htmlFor="invitation-name">Name</Label>
-            <Input
-              id="invitation-name"
-              autoComplete="name"
-              data-testid="invitation-name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </div>
-        )}
-        <div className="space-y-2">
-          <Label htmlFor="invitation-password" required>
-            Password
-          </Label>
-          <Input
-            id="invitation-password"
-            type="password"
-            autoComplete="new-password"
-            required
-            aria-describedby={hint ? 'invitation-password-hint' : undefined}
-            data-testid="invitation-password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-          />
-          {hint && (
-            <p id="invitation-password-hint" className="text-muted-foreground text-xs">
-              {hint}
-            </p>
+      <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+        <FieldGroup className="gap-4">
+          {/* Somebody replacing a password already has a name here. */}
+          {!invitation.recovery && (
+            <Field>
+              <FieldLabel htmlFor="invitation-name">Name</FieldLabel>
+              <Input
+                id="invitation-name"
+                autoComplete="name"
+                data-testid="invitation-name"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </Field>
           )}
-        </div>
+          <Field>
+            <FieldLabel htmlFor="invitation-password">Password</FieldLabel>
+            <Input
+              id="invitation-password"
+              type="password"
+              autoComplete="new-password"
+              required
+              aria-describedby={hint ? 'invitation-password-hint' : undefined}
+              data-testid="invitation-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+            {hint && <FieldDescription id="invitation-password-hint">{hint}</FieldDescription>}
+          </Field>
+        </FieldGroup>
         <Button
           type="submit"
           className="w-full"
           data-testid="invitation-submit"
           disabled={busy || password === ''}
         >
+          {busy && <Spinner data-icon="inline-start" />}
           {busy ? 'Setting it…' : 'Set the password and sign in'}
         </Button>
       </form>

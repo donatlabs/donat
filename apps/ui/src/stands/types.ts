@@ -35,16 +35,49 @@ export interface Stand {
 }
 
 /** One registry resource together with how it reaches the engine. */
+/**
+ * How a record of a resource is presented: what names it, what sits under
+ * the name, its state at a glance, and the few facts worth a tile. Read by the
+ * list (first column, status column) and the record page (header, tiles).
+ *
+ * A declaration, like the resource definition beside it: the screens never
+ * branch on a resource's name. Everything is optional — a resource that
+ * declares none is listed and shown by its display field alone.
+ */
+export interface Presentation {
+  /** One sentence under the list's title: what these records are. */
+  description?: string;
+  /** One sentence in the create dialog: what making one does. */
+  createDescription?: string;
+  /** The field that names a record; falls back to the display field. */
+  title?: string;
+  /** A second line under the name (an email under a person's name). */
+  subtitle?: string;
+  /** Initials in a round avatar, for records that are people. */
+  avatar?: boolean;
+  /** The record's state as one badge. `tone` picks the badge's look. */
+  status?: {
+    /** The column's heading. */
+    label: string;
+    /**
+     * Fields the status already says (a person's "Blocked" is their status).
+     * Their columns are not drawn, so the list does not say it twice; they
+     * stay filterable.
+     */
+    covers?: string[];
+    of: (record: Record<string, unknown>) => { label: string; tone: StatusTone };
+  };
+  /** Fields shown as summary tiles at the top of the record page. */
+  highlights?: string[];
+}
+
+export type StatusTone = 'positive' | 'neutral' | 'waiting' | 'negative';
+
 export interface StandResource {
-  /** The `defineResource` declaration. */
-  // The framework's resource type is deeply generic over its own field map;
-  // a heterogeneous list of them has no useful common type, and every use here
-  // is `setup.use(...)`, which erases it anyway.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   definition: any;
-  /** The registry name it was declared with. */
   name: string;
   mapping: ResourceMapping;
+  presentation?: Presentation;
 }
 
 /**
@@ -100,6 +133,11 @@ export function usersResource(users: StandUsers): StandResource {
   return {
     name: 'users',
     mapping: { ...users.mapping, table: users.table },
+    presentation: {
+      title: nameField,
+      ...(emailField ? { subtitle: emailField } : {}),
+      avatar: true,
+    },
     definition: defineResource('users', {
       basePath: '/users',
       label: { single: 'User', plural: 'Users' },

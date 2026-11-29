@@ -1,6 +1,12 @@
 import { useState, type FormEvent, type ReactElement } from 'react';
 import { Link, useLocation } from 'react-router';
-import { Button, Input, Label } from '@refinest/ui-shadcn';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
+import { Field, FieldGroup, FieldLabel, FieldSeparator } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import { Spinner } from '@/components/ui/spinner';
+import { TextLink } from '@/panel/link';
 import { AuthCard, FormError } from '../components/auth-card';
 import {
   explain,
@@ -10,6 +16,8 @@ import {
   ssoLoginUrl,
 } from '../auth/login-api';
 import { OfferFallback, useLoginOptions } from '../auth/login-options';
+
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-in block (sign-in-1), through AuthCard.
 
 /**
  * Sign-in.
@@ -70,92 +78,91 @@ export default function LoginPage(): ReactElement {
       <FormError testId="login-error">{error}</FormError>
 
       {options.password && (
-        <form onSubmit={submit} noValidate className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="login-email" required>
-              Email
-            </Label>
-            <Input
-              id="login-email"
-              type="email"
-              autoComplete="email"
-              required
-              data-testid="login-email"
-              value={email}
-              onChange={(event) => setEmail(event.target.value)}
-            />
-          </div>
-          <div className="space-y-2">
-            <div className="flex items-baseline justify-between">
-              <Label htmlFor="login-password" required>
-                Password
-              </Label>
-              {options.recovery && (
-                <Link
-                  className="text-muted-foreground text-xs underline"
-                  data-testid="login-recover"
-                  to="/recover"
-                >
-                  Forgot your password?
-                </Link>
-              )}
-            </div>
-            <Input
-              id="login-password"
-              type="password"
-              autoComplete="current-password"
-              required
-              data-testid="login-password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-            />
-          </div>
+        <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+          <FieldGroup className="gap-4">
+            <Field>
+              <FieldLabel htmlFor="login-email">Email</FieldLabel>
+              <Input
+                id="login-email"
+                type="email"
+                autoComplete="email"
+                required
+                data-testid="login-email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+              />
+            </Field>
+            <Field>
+              <div className="flex items-center justify-between">
+                <FieldLabel htmlFor="login-password">Password</FieldLabel>
+                {options.recovery && (
+                  <Link
+                    className="text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                    data-testid="login-recover"
+                    to="/recover"
+                  >
+                    Forgot your password?
+                  </Link>
+                )}
+              </div>
+              <Input
+                id="login-password"
+                type="password"
+                autoComplete="current-password"
+                required
+                data-testid="login-password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+            </Field>
+          </FieldGroup>
           <Button
             type="submit"
             className="w-full"
             data-testid="login-submit"
             disabled={busy || email === '' || password === ''}
           >
+            {busy && <Spinner data-icon="inline-start" />}
             {busy ? 'Signing in…' : 'Sign in'}
           </Button>
         </form>
       )}
 
-      {options.password && options.sso.length > 0 && (
-        <p className="text-center text-muted-foreground text-xs">or</p>
-      )}
+      {options.password && options.sso.length > 0 && <FieldSeparator>or</FieldSeparator>}
 
       {options.sso.map((provider) => (
         // A link, because single sign-on is the browser's journey: the engine
-        // answers this address by sending it to the provider.
-        <Button
+        // answers this address by sending it to the provider. A plain `<a>`
+        // styled as the outline button, not Base UI's Button rendered as one,
+        // which would announce it as a button.
+        <a
           key={provider.id}
-          asChild
-          variant="outline"
-          className="w-full"
+          href={ssoLoginUrl(provider.id, from)}
+          className={cn(buttonVariants({ variant: 'outline' }), 'w-full')}
           data-testid={`login-sso-${provider.id}`}
         >
-          <a href={ssoLoginUrl(provider.id, from)}>Continue with {provider.name}</a>
-        </Button>
+          Continue with {provider.name}
+        </a>
       ))}
 
       {!options.password && options.sso.length === 0 && (
-        <p className="text-muted-foreground text-sm" data-testid="login-nothing">
-          This deployment has switched the password login off and names no single sign-on
-          provider, so there is no way to sign in to it yet.
-        </p>
+        <Alert data-testid="login-nothing">
+          <AlertDescription>
+            This deployment has switched the password login off and names no single sign-on
+            provider, so there is no way to sign in to it yet.
+          </AlertDescription>
+        </Alert>
       )}
 
       {signup && (
-        <p className="text-center text-muted-foreground text-sm">
+        <p className="text-center text-sm text-muted-foreground">
           No account yet?{' '}
-          <Link
-            className="underline"
+          <TextLink
             data-testid="login-signup"
             to={from === '/' ? '/signup' : `/signup?redirect=${encodeURIComponent(from)}`}
           >
             Create one
-          </Link>
+          </TextLink>
         </p>
       )}
     </AuthCard>

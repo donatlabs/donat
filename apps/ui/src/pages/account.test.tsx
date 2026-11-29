@@ -104,6 +104,23 @@ describe('AccountScreen', () => {
     expect(screen.queryByTestId('account-notice')).toBeNull();
   });
 
+  /** A refusal answers what was sent; once the field says something else, it no longer applies. */
+  it('stops saying the current password is wrong once it is edited', async () => {
+    show(ADA, {
+      'POST /auth/password': refused(403, 'invalid_credentials', 'the current password is wrong'),
+    });
+
+    await change('not the old one', 'a new, longer passphrase');
+    await waitFor(() =>
+      expect(screen.getByTestId('account-error').textContent).toBe('The current password is wrong.'),
+    );
+
+    type('account-current-password', 'the old passphrase');
+
+    expect(screen.queryByTestId('account-error')).toBeNull();
+    expect(screen.getByTestId('account-current-password')).not.toHaveAttribute('aria-invalid');
+  });
+
   it('repeats the minimum the engine enforces when the new one is too short', async () => {
     show(ADA, {
       'POST /auth/password': refused(

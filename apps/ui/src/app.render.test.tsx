@@ -283,7 +283,10 @@ describe('the panel', () => {
      * replaces `window.location` to watch a navigation, and a route chosen
      * here should not depend on what that left behind.
      */
-    function mount(path = '/users') {
+    function mount(
+      path = '/users',
+      { user = ADA as Record<string, unknown>, users }: { user?: Record<string, unknown>; users?: Record<string, unknown>[] } = {},
+    ) {
       const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
         if (String(input).includes('/auth/session')) {
           return new Response(
@@ -308,8 +311,8 @@ describe('the panel', () => {
           : query.includes('donat_auth_invitation(')
             ? { items: [INVITATION] }
             : query.includes('donat_auth_user_by_pk(') || query.includes('insert_donat_auth_user_one(')
-              ? { item: ADA }
-              : { items: query.includes('donat_auth_user(') ? [ADA] : [] };
+              ? { item: user }
+              : { items: query.includes('donat_auth_user(') ? (users ?? [user]) : [] };
         return new Response(JSON.stringify({ data }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
@@ -428,6 +431,92 @@ describe('the panel', () => {
           blocked: false,
         });
       });
+    });
+
+    /** The page a list query asked for, from the offset it sent. */
+    function offsetsAsked(fetchStub: ReturnType<typeof mount>): number[] {
+      return fetchStub.mock.calls
+        .filter((call) => String(call[0]) === '/v1/graphql')
+        .map((call) => JSON.parse(call[1]?.body as string) as { query: string; variables?: Record<string, unknown> })
+        .filter((body) => body.query.includes('donat_auth_user('))
+        .map((body) => {
+          const entry = Object.entries(body.variables ?? {}).find(([key]) => /offset/i.test(key));
+          return entry ? Number(entry[1]) : 0;
+        });
+    }
+
+    it('starts a new search on the first page, not on the page the list was showing', async () => {
+      const fetchStub = mount('/users?users.page=3&users.size=10');
+
+      await waitFor(() => expect(offsetsAsked(fetchStub)).toContain(20), { timeout: 5000 });
+      fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'ada' } });
+
+      await waitFor(
+        () => {
+          const searched = fetchStub.mock.calls
+            .filter((call) => String(call[0]) === '/v1/graphql')
+            .map((call) => call[1]?.body as string)
+            .filter((body) => body.includes('donat_auth_user(') && body.includes('ada'));
+          expect(searched.length).toBeGreaterThan(0);
+          expect(offsetsAsked(fetchStub).at(-1)).toBe(0);
+        },
+        { timeout: 5000 },
+      );
+    });
+
+    it('says a page past the end is past the end, and leads back to the first', async () => {
+      mount('/users?users.page=2&users.size=10', { users: [] });
+
+      await waitFor(
+        () => {
+          expect(screen.getByText('No more rows')).toBeDefined();
+          expect(screen.getByRole('button', { name: /back to the first page/i })).toBeDefined();
+        },
+        { timeout: 5000 },
+      );
+      // Not "No users yet": there are users, just not on this page.
+      expect(screen.queryByText(/no users yet/i)).toBeNull();
+    });
+
+    /**
+     * A field the record was not read with — a write-only secret a stand
+     * declares, say — is not the form's to send: `null` would wipe it.
+     */
+    it('does not send back a field the record was not read with', async () => {
+      const { tenant_id: _unread, ...withoutTenant } = ADA;
+      const fetchStub = mount('/users/u-ada/edit', { user: withoutTenant });
+
+      await waitFor(() => expect(screen.getByLabelText(/^role/i)).toBeDefined(), { timeout: 5000 });
+      fireEvent.change(screen.getByLabelText(/^role/i), { target: { value: 'auditor' } });
+      fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+
+      await waitFor(() => {
+        const { set } = written(fetchStub, 'update_donat_auth_user_by_pk(') as { set: Record<string, unknown> };
+        expect(set).toEqual({ user_alias: 'Ada Lovelace', user_role: 'auditor', blocked: false });
+      });
+    });
+
+    /**
+     * Made from a person's page, an invitation is for that person: the
+     * relation is filled in, shown, and sent — nobody picks it again.
+     */
+    it('invites a person from their own page, already filled in', async () => {
+      const fetchStub = mount('/users/u-ada');
+
+      await waitFor(() => expect(screen.getByRole('button', { name: /new invitation/i })).toBeDefined(), {
+        timeout: 5000,
+      });
+      fireEvent.click(screen.getByRole('button', { name: /new invitation/i }));
+      await waitFor(() => expect(screen.getByRole('button', { name: /^create$/i })).toBeDefined());
+      // Not offered: the person is decided by the page this was opened from.
+      expect(screen.queryByRole('combobox')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: /^create$/i }));
+
+      await waitFor(() =>
+        expect(written(fetchStub, 'insert_donat_auth_invitation_one(')).toEqual({
+          object: { user_id: 'u-ada' },
+        }),
+      );
     });
 
     it('says who an invitation is for, and copies the link to send them', async () => {

@@ -1,71 +1,83 @@
-import { navHrefFor, resolveStaticAvailability } from '@refinest/core';
-import { useApp, useOne, useRecordTitle } from '@refinest/react';
-import { Breadcrumbs, useMatch, useNavVisible } from '@refinest/ui-shadcn';
-import type * as React from 'react';
+import { Fragment, type ReactElement } from 'react';
+import { Link, useLocation } from 'react-router';
+import { hrefFor } from '@refinest/core';
+import { useApp, useOne } from '@refinest/react';
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from '@/components/ui/breadcrumb';
+import { pluralLabel, recordName, singularLabel } from '../panel/resource-meta';
+import { useRouteMatch } from './route-match';
+
+interface Crumb {
+  label: string;
+  href?: string;
+}
 
 /**
- * Header breadcrumbs derived from the resolved route (`useMatch()`) rather
- * than parsed out of the pathname. Trimmed to what this panel has: flat
- * resources in flat groups, so there is no group chain to walk, no i18n
- * label lookup, and no custom-page crumb to render.
- *
- * The framework's own `<Breadcrumbs resource pageLabel>` draws the resource
- * segment (a link to its list) and the trailing page label; we only compute
- * the trailing label — "Create"/"Edit", or the record's resolved title on a
- * show page.
+ * Where this screen is: the resource's list, the record, and the action on
+ * it. Every crumb but the last is a link back.
  */
-export function AppBreadcrumbs(): React.ReactElement | null {
+export function AppBreadcrumbs(): ReactElement | null {
   const app = useApp();
-  const isVisible = useNavVisible();
-  const match = useMatch();
-
-  // ⚠️ Hooks run before the early return: `useOne`/`useRecordTitle` are hooks,
-  // so bailing out first would make the hook count depend on the route and
-  // tear the tree down on the first soft navigation between route kinds.
-  const recordId =
-    (match?.kind === 'resource' || match?.kind === 'singleton') && match.action !== 'create'
-      ? match.id
-      : undefined;
-  const resourceName = match?.name ?? 'platform_event';
-  const query = useOne(resourceName, {
-    id: recordId ?? '',
-    enabled: !!match && !!recordId,
+  const match = useRouteMatch();
+  const { pathname } = useLocation();
+  const query = useOne(match?.resource ?? 'users', {
+    id: match?.id ?? '',
+    enabled: Boolean(match?.id),
   });
-  const title = useRecordTitle(match?.name, recordId, query.data?.data);
+  if (!match) {
+    if (pathname !== '/account') return null;
+    return (
+      <Breadcrumb data-testid="header-breadcrumbs">
+        <BreadcrumbList>
+          <BreadcrumbItem>
+            <BreadcrumbPage>Your account</BreadcrumbPage>
+          </BreadcrumbItem>
+        </BreadcrumbList>
+      </Breadcrumb>
+    );
+  }
 
-  if (!match || (match.kind !== 'resource' && match.kind !== 'singleton')) return null;
-
-  const pageLabel =
-    match.action === 'create'
-      ? 'Create'
-      : match.action === 'edit'
-        ? 'Edit'
-        : recordId
-          ? title || recordId
-          : undefined;
-
-  // On edit, give the record its own crumb linking back to show — otherwise
-  // "Events › Edit" drops the record and the only way back is the browser.
-  // Gated on the resource actually having a show view (`resolveStaticAvailability`).
-  const showAvailable =
-    resolveStaticAvailability(app.registry, match.name, 'show').state === 'available';
-  const middle =
-    match.action === 'edit' && recordId && showAvailable
-      ? [
-          {
-            label: title || recordId,
-            href: navHrefFor(app.registry, match.name, { isVisible, action: 'show', id: recordId }),
-          },
-        ]
-      : undefined;
+  const def = app.registry.get(match.resource);
+  const crumbs: Crumb[] = [{ label: pluralLabel(def, match.resource), href: `/${match.resource}` }];
+  if (match.action === 'create') crumbs.push({ label: 'New' });
+  if (match.id) {
+    const named = recordName(query.data?.data as Record<string, unknown> | undefined, def);
+    // A record named only by its id is called what it is, as on its page.
+    const title = named && named !== match.id ? named : singularLabel(def, match.resource);
+    crumbs.push({
+      label: title,
+      href: hrefFor(app.registry, match.resource, { action: 'show', id: match.id }),
+    });
+    if (match.action === 'edit') crumbs.push({ label: 'Edit' });
+  }
 
   return (
-    <Breadcrumbs
-      resource={match.name}
-      recordId={recordId}
-      pageLabel={pageLabel}
-      middleSegments={middle}
-      data-testid="header-breadcrumbs"
-    />
+    <Breadcrumb data-testid="header-breadcrumbs" className="min-w-0">
+      <BreadcrumbList className="flex-nowrap">
+        {crumbs.map((crumb, index) => {
+          const last = index === crumbs.length - 1;
+          return (
+            <Fragment key={`${index}-${crumb.label}`}>
+              {index > 0 ? <BreadcrumbSeparator /> : null}
+              <BreadcrumbItem className="min-w-0">
+                {last || !crumb.href ? (
+                  <BreadcrumbPage className="truncate">{crumb.label}</BreadcrumbPage>
+                ) : (
+                  <BreadcrumbLink render={<Link to={crumb.href} />} className="truncate">
+                    {crumb.label}
+                  </BreadcrumbLink>
+                )}
+              </BreadcrumbItem>
+            </Fragment>
+          );
+        })}
+      </BreadcrumbList>
+    </Breadcrumb>
   );
 }

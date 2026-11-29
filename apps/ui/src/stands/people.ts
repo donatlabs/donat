@@ -48,6 +48,21 @@ export function looksLikeAnAddress(value: string): boolean {
 function usersResource(): StandResource {
   return {
     name: 'users',
+    presentation: {
+      description: 'Everyone who can sign in to this deployment, and the role each one acts as.',
+      createDescription:
+        'An address is enough. They can sign in once they have a password: send them an invitation next.',
+      title: 'user_alias',
+      subtitle: 'user_email',
+      avatar: true,
+      status: {
+        label: 'Status',
+        covers: ['blocked'],
+        of: (record) =>
+          record.blocked ? { label: 'Blocked', tone: 'negative' } : { label: 'Active', tone: 'positive' },
+      },
+      highlights: ['user_role', 'tenant_id', 'created_at'],
+    },
     mapping: {
       table: USERS_TABLE,
       selectFields: [
@@ -134,6 +149,21 @@ function usersResource(): StandResource {
 function invitationsResource(): StandResource {
   return {
     name: 'invitations',
+    presentation: {
+      description: 'Links that let a person choose a password and sign in for the first time.',
+      createDescription: 'A link for one person to choose a password. Copy it from the invitation and send it to them.',
+      title: 'user_id',
+      subtitle: 'purpose',
+      status: {
+        label: 'Status',
+        of: (record) => {
+          if (record.accepted_at) return { label: 'Accepted', tone: 'positive' };
+          const expires = record.expires_at ? new Date(String(record.expires_at)).getTime() : NaN;
+          return expires < Date.now() ? { label: 'Expired', tone: 'neutral' } : { label: 'Waiting', tone: 'waiting' };
+        },
+      },
+      highlights: ['expires_at', 'accepted_at', 'created_at'],
+    },
     mapping: {
       table: INVITATIONS_TABLE,
       selectFields: ['id', 'user_id', 'purpose', 'expires_at', 'accepted_at', 'created_at'],

@@ -1,6 +1,17 @@
 import { useEffect, useState, type ReactElement } from 'react';
 import { useLocation } from 'react-router';
-import { Button } from '@refinest/ui-shadcn';
+import { SendIcon, ShieldCheckIcon } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import {
+  Item,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from '@/components/ui/item';
+import { Spinner } from '@/components/ui/spinner';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AuthCard, FormError } from '../components/auth-card';
 import { useAuth } from '../auth/auth-context';
 import {
@@ -11,6 +22,8 @@ import {
   type ConnectionRequest,
 } from '../auth/connect-api';
 import type { SessionState } from '../auth/session';
+
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-in block (sign-in-1) frame, with an outlined Item list.
 
 /**
  * Letting an application act as you: `/connect`.
@@ -83,7 +96,14 @@ export default function ConnectPage(): ReactElement {
   if (stage.kind === 'loading') {
     return (
       <AuthCard title="Connect an application">
-        <p className="text-center text-muted-foreground text-sm">Loading…</p>
+        <p
+          className="flex items-center justify-center gap-2 text-sm text-muted-foreground"
+          role="status"
+          aria-live="polite"
+        >
+          <Spinner />
+          Loading…
+        </p>
       </AuthCard>
     );
   }
@@ -91,9 +111,9 @@ export default function ConnectPage(): ReactElement {
   if (stage.kind === 'refused') {
     return (
       <AuthCard title="This application cannot be connected" testId="connect-refused">
-        <p className="text-muted-foreground text-sm" data-testid="connect-refused-reason">
-          {stage.message}
-        </p>
+        <Alert variant="destructive">
+          <AlertDescription data-testid="connect-refused-reason">{stage.message}</AlertDescription>
+        </Alert>
       </AuthCard>
     );
   }
@@ -124,53 +144,62 @@ export default function ConnectPage(): ReactElement {
       title="Connect an application"
       description={
         <>
-          <strong data-testid="connect-client">{request.clientName ?? 'An application'}</strong>{' '}
-          wants to act as <strong data-testid="connect-who">{who}</strong>.
+          <strong className="font-medium text-foreground" data-testid="connect-client">{request.clientName ?? 'An application'}</strong>{' '}
+          wants to act as <strong className="font-medium text-foreground" data-testid="connect-who">{who}</strong>.
         </>
       }
       testId="connect"
     >
       <FormError testId="connect-error">{error}</FormError>
-      <dl className="space-y-2 text-sm">
-        <div>
-          <dt className="text-muted-foreground">Its answer will be sent to</dt>
-          <dd className="font-medium" data-testid="connect-destination">
-            {request.redirectAddress}
-          </dd>
-        </div>
+      <ItemGroup className="gap-2">
+        <Item variant="outline" size="sm" role="listitem">
+          <ItemMedia variant="icon">
+            <SendIcon aria-hidden="true" />
+          </ItemMedia>
+          <ItemContent>
+            <ItemDescription>Its answer will be sent to</ItemDescription>
+            <ItemTitle className="line-clamp-none break-all" data-testid="connect-destination">
+              {request.redirectAddress}
+            </ItemTitle>
+          </ItemContent>
+        </Item>
         {session.role && (
-          <div>
-            <dt className="text-muted-foreground">It will act under the role</dt>
-            <dd className="font-medium" data-testid="connect-role">
-              {session.role}
-            </dd>
-          </div>
+          <Item variant="outline" size="sm" role="listitem">
+            <ItemMedia variant="icon">
+              <ShieldCheckIcon aria-hidden="true" />
+            </ItemMedia>
+            <ItemContent>
+              <ItemDescription>It will act under the role</ItemDescription>
+              <ItemTitle data-testid="connect-role">{session.role}</ItemTitle>
+            </ItemContent>
+          </Item>
         )}
-      </dl>
-      <p className="text-muted-foreground text-xs">
+      </ItemGroup>
+      <p className="text-sm text-muted-foreground">
         It will be able to do what you can do here, and nothing your role is not granted. The name
         above is what the application calls itself; check where its answer is going before you
         allow it.
       </p>
-      <div className="flex gap-2">
+      <div className="flex flex-col gap-2">
+        <Button
+          type="button"
+          className="w-full"
+          data-testid="connect-allow"
+          disabled={busy}
+          onClick={() => decide(true)}
+        >
+          {busy && <Spinner data-icon="inline-start" />}
+          {busy ? 'Connecting…' : 'Allow'}
+        </Button>
         <Button
           type="button"
           variant="outline"
-          className="flex-1"
+          className="w-full"
           data-testid="connect-deny"
           disabled={busy}
           onClick={() => decide(false)}
         >
           Deny
-        </Button>
-        <Button
-          type="button"
-          className="flex-1"
-          data-testid="connect-allow"
-          disabled={busy}
-          onClick={() => decide(true)}
-        >
-          {busy ? 'Connecting…' : 'Allow'}
         </Button>
       </div>
     </AuthCard>

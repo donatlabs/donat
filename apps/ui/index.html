@@ -4,6 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>donat</title>
+    <script>
+      // The theme before the first paint (layout/theme.ts owns the rule; this
+      // repeats it so a dark-mode visitor never sees the light page flash).
+      try {
+        var t = localStorage.getItem('donat-theme');
+        if (t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)) {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>
