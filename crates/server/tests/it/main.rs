@@ -33,6 +33,7 @@
 mod support;
 
 mod app_test_cli;
+mod auth_guards;
 mod cli;
 mod commands;
 mod connector_catalog_registry;

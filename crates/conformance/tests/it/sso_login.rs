@@ -1067,3 +1067,23 @@ fn several_providers_are_offered_and_one_is_chosen() {
         "one identifier, two providers, two people"
     );
 }
+
+/// A single sign-on leaves a row naming whose account and which provider
+/// vouched for them; a refused one is the provider's business and leaves
+/// none.
+#[test]
+fn the_journal_records_a_single_sign_on_and_its_provider() {
+    let idp = idp_stub::spawn(PROVIDER_KEY, provider_tokens());
+    idp.set_userinfo(json!({
+        "sub": "provider-subject-1",
+        "email": "ada@example.test",
+        "role": "operator"
+    }));
+    let s = generic_suite("sso_journal", &idp, &[]);
+    let base = s.base_url();
+    assert_eq!(sign_in(&base, "/").status().as_u16(), 302);
+    let signed_in = donat_conformance::journal::journaled(s.db_url(), "sign_in_sso", 1);
+    assert_eq!(signed_in[0]["user_id"], json!("provider-subject-1"));
+    assert_eq!(signed_in[0]["detail"], json!({ "provider": "generic" }));
+    assert!(signed_in[0]["address"].is_string(), "{}", signed_in[0]);
+}

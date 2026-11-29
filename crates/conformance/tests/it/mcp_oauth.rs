@@ -22,6 +22,8 @@ const PUBLIC_URL: &str = "http://127.0.0.1:0";
 const COOKIE: &str = "donat_session";
 const PASSWORD: &str = "correct horse battery staple";
 const REDIRECT: &str = "http://localhost:33418/callback";
+/// RFC 8628 §3.4: the grant type a device polls the token endpoint with.
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// RFC 7636 appendix B: a verifier and the S256 challenge made from it.
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -98,7 +100,7 @@ fn signed_in(suite: &Running, base: &str, email: &str) -> String {
     };
     run(&["user", "--email", email, "--role", "operator"], None);
     run(
-        &["set-password", "--email", email],
+        &["set-password", "--email", email, "--no-change-required"],
         Some(&format!("{PASSWORD}\n")),
     );
     let response = client()
@@ -272,8 +274,11 @@ fn a_client_goes_from_a_challenge_to_a_tool_call_answered_as_the_person() {
             "authorization_endpoint": format!("{PUBLIC_URL}/oauth/authorize"),
             "token_endpoint": format!("{PUBLIC_URL}/oauth/token"),
             "registration_endpoint": format!("{PUBLIC_URL}/oauth/register"),
+            "revocation_endpoint": format!("{PUBLIC_URL}/oauth/revoke"),
+            "revocation_endpoint_auth_methods_supported": ["none"],
+            "device_authorization_endpoint": format!("{PUBLIC_URL}/oauth/device_authorization"),
             "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none"]
         })
@@ -286,6 +291,10 @@ fn a_client_goes_from_a_challenge_to_a_tool_call_answered_as_the_person() {
         .expect("a client id")
         .to_string();
     assert_eq!(registered["token_endpoint_auth_method"], json!("none"));
+    assert_eq!(
+        registered["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
     assert!(registered.get("client_secret").is_none());
 
     // 4. It sends the person to approve it. That request issues nothing: it
@@ -328,7 +337,7 @@ fn a_client_goes_from_a_challenge_to_a_tool_call_answered_as_the_person() {
     );
     let issued = body(issued);
     assert_eq!(issued["token_type"], json!("Bearer"));
-    assert_eq!(issued["expires_in"], json!(24 * 60 * 60));
+    assert_eq!(issued["expires_in"], json!(60 * 60));
     let access_token = issued["access_token"]
         .as_str()
         .expect("a token")
@@ -864,6 +873,7 @@ fn ending_a_persons_sessions_ends_what_they_approved() {
     database(&s)
         .batch_execute(
             "create table public.kept_code as select * from donat.auth_code; \
+             create table public.kept_grant as select * from donat.auth_grant; \
              create table public.kept_refresh as select * from donat.auth_refresh_token",
         )
         .expect("keeping the grants aside");
@@ -894,10 +904,12 @@ fn ending_a_persons_sessions_ends_what_they_approved() {
                 session_issued_at) \
              select code_hash, client_id, user_id, user_role, redirect_uri, code_challenge, \
                     session_issued_at from public.kept_code; \
-             insert into donat.auth_refresh_token \
-               (token_hash, client_id, user_id, user_role, session_issued_at) \
-             select token_hash, client_id, user_id, user_role, session_issued_at \
-             from public.kept_refresh",
+             insert into donat.auth_grant \
+               (grant_id, client_id, user_id, user_role, redirect_uri, session_issued_at) \
+             select grant_id, client_id, user_id, user_role, redirect_uri, session_issued_at \
+             from public.kept_grant; \
+             insert into donat.auth_refresh_token (token_hash, grant_id) \
+             select token_hash, grant_id from public.kept_refresh",
         )
         .expect("writing the grants back, newly dated");
     assert_eq!(left(), 2);
@@ -1479,6 +1491,375 @@ fn a_caller_with_another_issuers_token_is_not_challenged() {
     );
 }
 
+/// One approval, one connected application: the person sees each of theirs by
+/// name, and ending one ends its sessions at once — the token it holds stops
+/// working on the next request, not when it would have expired — while the
+/// others carry on. Nobody but the person, at their own browser, can list or
+/// end them, and only their own.
+#[test]
+fn a_person_lists_their_applications_and_ending_one_ends_it_at_once() {
+    let s = suite("mcp_oauth_applications", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let connect = |name: &str| {
+        let response = client()
+            .post(format!("{base}/oauth/register"))
+            .json(&json!({ "client_name": name, "redirect_uris": [REDIRECT] }))
+            .send()
+            .expect("register responds");
+        let client_id = body(response)["client_id"]
+            .as_str()
+            .expect("a client id")
+            .to_string();
+        let code = approved_code(&base, &session, &client_id);
+        let tokens = body(code_exchange(&base, &client_id, &code, VERIFIER));
+        (client_id, tokens)
+    };
+    let (cursor_id, cursor) = connect("Cursor");
+    let (claude_id, claude) = connect("Claude Code");
+    let cursor_access = cursor["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let claude_access = claude["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let applications = format!("{base}/auth/applications");
+
+    let listed = client()
+        .get(&applications)
+        .header(reqwest::header::COOKIE, &session)
+        .send()
+        .expect("responds");
+    assert_eq!(listed.status().as_u16(), 200);
+    let listed = body(listed);
+    let entries = listed["applications"].as_array().expect("a list").clone();
+    assert_eq!(entries.len(), 2, "{listed}");
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["client_name"].as_str().expect("a name"))
+        .collect();
+    assert!(
+        names.contains(&"Cursor") && names.contains(&"Claude Code"),
+        "{listed}"
+    );
+    for entry in &entries {
+        assert_eq!(
+            entry["redirect_address"],
+            json!("this computer (port 33418)")
+        );
+        assert!(
+            entry["id"].is_string() && entry["connected_at"].is_string(),
+            "{entry}"
+        );
+    }
+    let cursor_grant = entries
+        .iter()
+        .find(|entry| entry["client_name"] == json!("Cursor"))
+        .expect("Cursor")["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+
+    // An application holding the person's session lists nothing and ends
+    // nothing — as a bearer, or dressed as a cookie.
+    for (name, value) in [
+        ("authorization", format!("Bearer {cursor_access}")),
+        ("cookie", format!("{COOKIE}={cursor_access}")),
+    ] {
+        let refused = client()
+            .get(&applications)
+            .header(name, &value)
+            .send()
+            .expect("responds");
+        assert_eq!(refused.status().as_u16(), 401, "{name}");
+        let refused = client()
+            .delete(format!("{applications}/{cursor_grant}"))
+            .header(name, &value)
+            .send()
+            .expect("responds");
+        assert_eq!(refused.status().as_u16(), 401, "{name}");
+    }
+    // Another person ends nothing of hers.
+    let other = signed_in(&s, &base, "bob@example.test");
+    let foreign = client()
+        .delete(format!("{applications}/{cursor_grant}"))
+        .header(reqwest::header::COOKIE, &other)
+        .send()
+        .expect("responds");
+    assert_eq!(foreign.status().as_u16(), 404);
+
+    // She ends Cursor.
+    let ended = client()
+        .delete(format!("{applications}/{cursor_grant}"))
+        .header(reqwest::header::COOKIE, &session)
+        .send()
+        .expect("responds");
+    assert_eq!(ended.status().as_u16(), 204);
+    let challenged = mcp(&base, Some(&cursor_access), "tools/list", json!({}));
+    assert_eq!(
+        challenged.status().as_u16(),
+        401,
+        "Cursor's session ended at once"
+    );
+    let refreshed = exchange(
+        &base,
+        &[
+            ("grant_type", "refresh_token"),
+            (
+                "refresh_token",
+                cursor["refresh_token"].as_str().expect("a refresh token"),
+            ),
+            ("client_id", &cursor_id),
+        ],
+    );
+    assert_eq!(refreshed.status().as_u16(), 400);
+    assert_eq!(body(refreshed)["error"], json!("invalid_grant"));
+    // Claude Code carries on.
+    assert_eq!(
+        mcp(&base, Some(&claude_access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        200
+    );
+    let left = body(
+        client()
+            .get(&applications)
+            .header(reqwest::header::COOKIE, &session)
+            .send()
+            .expect("responds"),
+    );
+    assert_eq!(
+        left["applications"].as_array().map(Vec::len),
+        Some(1),
+        "{left}"
+    );
+    assert_eq!(left["applications"][0]["client_name"], json!("Claude Code"));
+    let _ = claude_id;
+}
+
+/// An application signs itself out (RFC 7009): it hands back its refresh token
+/// or its access token, and the whole connection ends — every rotation of the
+/// refresh token, and the sessions already issued. An unknown token is answered
+/// the same as a good one, so revocation tells nobody what is valid; only an
+/// unknown client is refused.
+#[test]
+fn an_application_revokes_its_own_connection() {
+    let s = suite("mcp_oauth_revoke", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let other_client = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let revoke = |token: &str, client_id: &str| {
+        client()
+            .post(format!("{base}/oauth/revoke"))
+            .form(&[("token", token), ("client_id", client_id)])
+            .send()
+            .expect("revoke responds")
+    };
+    let connect = || {
+        let code = approved_code(&base, &session, &client_id);
+        body(code_exchange(&base, &client_id, &code, VERIFIER))
+    };
+
+    // By its refresh token, after a rotation: the rotation is the same
+    // connection, and it ends with the one handed back.
+    let first = connect();
+    let rotated = body(exchange(
+        &base,
+        &[
+            ("grant_type", "refresh_token"),
+            (
+                "refresh_token",
+                first["refresh_token"].as_str().expect("a refresh token"),
+            ),
+            ("client_id", &client_id),
+        ],
+    ));
+    // Somebody else's client cannot end it, and is told nothing either way.
+    let foreign = revoke(
+        rotated["refresh_token"].as_str().expect("a token"),
+        &other_client,
+    );
+    assert_eq!(foreign.status().as_u16(), 200);
+    assert_eq!(
+        mcp(
+            &base,
+            rotated["access_token"].as_str(),
+            "tools/list",
+            json!({})
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+    let revoked = revoke(
+        rotated["refresh_token"].as_str().expect("a token"),
+        &client_id,
+    );
+    assert_eq!(revoked.status().as_u16(), 200);
+    for access in [&first["access_token"], &rotated["access_token"]] {
+        assert_eq!(
+            mcp(&base, access.as_str(), "tools/list", json!({}))
+                .status()
+                .as_u16(),
+            401
+        );
+    }
+    let renewed = exchange(
+        &base,
+        &[
+            ("grant_type", "refresh_token"),
+            (
+                "refresh_token",
+                rotated["refresh_token"].as_str().expect("a token"),
+            ),
+            ("client_id", &client_id),
+        ],
+    );
+    assert_eq!(renewed.status().as_u16(), 400);
+
+    // By its access token.
+    let second = connect();
+    assert_eq!(
+        revoke(
+            second["access_token"].as_str().expect("a token"),
+            &client_id
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+    assert_eq!(
+        mcp(
+            &base,
+            second["access_token"].as_str(),
+            "tools/list",
+            json!({})
+        )
+        .status()
+        .as_u16(),
+        401
+    );
+
+    // Nothing that is a token, and nobody who is a client.
+    assert_eq!(revoke("not-a-token", &client_id).status().as_u16(), 200);
+    let unknown = revoke("not-a-token", "0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11");
+    assert_eq!(unknown.status().as_u16(), 401);
+    assert_eq!(body(unknown)["error"], json!("invalid_client"));
+
+    // The authorization server says where to revoke.
+    let server = body(
+        client()
+            .get(format!("{base}/.well-known/oauth-authorization-server"))
+            .send()
+            .expect("metadata"),
+    );
+    assert_eq!(
+        server["revocation_endpoint"],
+        json!(format!("{PUBLIC_URL}/oauth/revoke"))
+    );
+}
+
+/// A refresh token is single-use, and a used one is refused — but it refuses
+/// only itself. Two windows of the same client share one stored token: the one
+/// that renews second presents what the first already rotated, and recovers
+/// from the shared copy. Ending the whole connection over that would sign the
+/// person out of every window; only a revocation ends it.
+#[test]
+fn a_replayed_refresh_token_refuses_only_itself() {
+    let s = suite("mcp_oauth_replay", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let code = approved_code(&base, &session, &client_id);
+    let first = body(code_exchange(&base, &client_id, &code, VERIFIER));
+    let refresh = |token: &str| {
+        exchange(
+            &base,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", token),
+                ("client_id", &client_id),
+            ],
+        )
+    };
+    let first_refresh = first["refresh_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let second = body(refresh(&first_refresh));
+    let replayed = refresh(&first_refresh);
+    assert_eq!(replayed.status().as_u16(), 400);
+    assert_eq!(body(replayed)["error"], json!("invalid_grant"));
+    // The chain the other window recovers into is alive.
+    let third = refresh(second["refresh_token"].as_str().expect("a token"));
+    assert_eq!(third.status().as_u16(), 200);
+    assert_eq!(
+        mcp(
+            &base,
+            second["access_token"].as_str(),
+            "tools/list",
+            json!({})
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+}
+
+/// What an application is handed lives an hour by default — a person's browser
+/// keeps its day — and renews with its refresh token. A deployment may say
+/// otherwise.
+#[test]
+fn an_applications_session_is_short_unless_a_deployment_says_otherwise() {
+    for (env, expected) in [
+        (vec![], 60 * 60),
+        (
+            vec![("DONAT_AUTH_APPLICATION_SESSION_DURATION", "900")],
+            900,
+        ),
+    ] {
+        let name = if env.is_empty() {
+            "mcp_oauth_short"
+        } else {
+            "mcp_oauth_short_set"
+        };
+        let s = suite(name, &env);
+        let base = s.base_url();
+        let session = signed_in(&s, &base, "ada@example.test");
+        let client_id = register(&base, &[REDIRECT])["client_id"]
+            .as_str()
+            .expect("a client id")
+            .to_string();
+        let code = approved_code(&base, &session, &client_id);
+        let issued = body(code_exchange(&base, &client_id, &code, VERIFIER));
+        assert_eq!(issued["expires_in"], json!(expected), "{name}");
+        let claims = issued["access_token"]
+            .as_str()
+            .and_then(|token| token.split('.').nth(1))
+            .and_then(|payload| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload)
+                    .ok()
+            })
+            .and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok())
+            .expect("readable claims");
+        let lifetime = claims["exp"].as_i64().expect("exp") - claims["iat"].as_i64().expect("iat");
+        assert_eq!(lifetime, expected, "{name}: the token says the same");
+    }
+}
+
 /// The verifier constant really is the secret half of the challenge constant:
 /// the cases above are only meaningful if the pair is a pair.
 #[test]
@@ -1488,5 +1869,1366 @@ fn the_fixture_verifier_and_challenge_are_a_pair() {
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(VERIFIER.as_bytes())),
         CHALLENGE
+    );
+}
+
+// ------------------------------------------------------------ device grant
+//
+// RFC 8628: a command-line tool or an agent on a machine with no browser shows
+// a short code; the person types it into the panel on another device, signed
+// in there, and approves. The device polls the token endpoint until they have.
+
+/// Register a client for the device grant only: no address to be answered at.
+fn register_device(base: &str, name: &str) -> String {
+    let response = client()
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({ "client_name": name, "grant_types": [DEVICE_GRANT, "refresh_token"] }))
+        .send()
+        .expect("register responds");
+    assert_eq!(response.status().as_u16(), 201, "registered");
+    let registered = body(response);
+    assert_eq!(
+        registered["grant_types"],
+        json!([DEVICE_GRANT, "refresh_token"])
+    );
+    assert_eq!(registered["redirect_uris"], json!([]));
+    assert_eq!(registered["response_types"], json!([]));
+    registered["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string()
+}
+
+fn start_device(base: &str, form: &[(&str, &str)]) -> reqwest::blocking::Response {
+    client()
+        .post(format!("{base}/oauth/device_authorization"))
+        .form(form)
+        .send()
+        .expect("device authorization responds")
+}
+
+/// Start a device authorization: the device code and the user code.
+fn started_device(base: &str, client_id: &str) -> (String, String) {
+    let response = start_device(base, &[("client_id", client_id)]);
+    assert_eq!(response.status().as_u16(), 200, "started");
+    let started = body(response);
+    (
+        started["device_code"]
+            .as_str()
+            .expect("a device code")
+            .to_string(),
+        started["user_code"]
+            .as_str()
+            .expect("a user code")
+            .to_string(),
+    )
+}
+
+fn poll(base: &str, client_id: &str, device_code: &str) -> reqwest::blocking::Response {
+    exchange(
+        base,
+        &[
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", device_code),
+            ("client_id", client_id),
+        ],
+    )
+}
+
+/// The OAuth error a poll is answered with, asserting it is a `400`.
+fn poll_refused(base: &str, client_id: &str, device_code: &str) -> String {
+    let response = poll(base, client_id, device_code);
+    assert_eq!(response.status().as_u16(), 400);
+    body(response)["error"]
+        .as_str()
+        .expect("an OAuth error")
+        .to_string()
+}
+
+/// Pretend the device waited its interval since its last poll.
+fn waited(s: &Running) {
+    database(s)
+        .execute(
+            "update donat.auth_device_code set last_polled_at = now() - interval '1 hour'",
+            &[],
+        )
+        .expect("move the last poll back");
+}
+
+/// What the device page asks about a code it was given.
+fn describe_device(base: &str, user_code: &str) -> reqwest::blocking::Response {
+    client()
+        .get(format!("{base}/oauth/device"))
+        .query(&[("user_code", user_code)])
+        .send()
+        .expect("device responds")
+}
+
+/// The person's answer on the device page, posted from it with whatever
+/// `headers` the request carries.
+fn device_decide(
+    base: &str,
+    headers: &[(&str, &str)],
+    user_code: &str,
+    approve: bool,
+) -> reqwest::blocking::Response {
+    let mut request = client()
+        .post(format!("{base}/oauth/device"))
+        .json(&json!({ "user_code": user_code, "approve": approve }));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.send().expect("device responds")
+}
+
+/// What the device page sends: the person's cookie, from this origin.
+fn from_the_device_page(session: &str) -> Vec<(&str, &str)> {
+    vec![
+        ("cookie", session),
+        ("origin", PUBLIC_URL),
+        ("sec-fetch-site", "same-origin"),
+    ]
+}
+
+fn device_status(s: &Running) -> Vec<String> {
+    database(s)
+        .query("select status from donat.auth_device_code", &[])
+        .expect("read device codes")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// The whole path of a device with no browser: it is given two codes, polls,
+/// is told to wait and then to slow down, the person approves on another
+/// device, and the next poll is a session of theirs — once.
+#[test]
+fn a_device_without_a_browser_is_connected_by_a_person_signed_in_elsewhere() {
+    use sha2::{Digest, Sha256};
+    let s = suite("mcp_oauth_device", &[]);
+    let base = s.base_url();
+    let client_id = register_device(&base, "Conformance CLI");
+
+    // 1. The device asks to be connected, and is given a code to poll with
+    //    and a short one for the person to type.
+    let response = start_device(&base, &[("client_id", &client_id)]);
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let started = body(response);
+    let device_code = started["device_code"]
+        .as_str()
+        .expect("a device code")
+        .to_string();
+    let user_code = started["user_code"]
+        .as_str()
+        .expect("a user code")
+        .to_string();
+    assert!(device_code.len() >= 43, "{started}");
+    assert!(
+        user_code.len() == 9
+            && user_code.chars().enumerate().all(|(index, c)| {
+                if index == 4 {
+                    c == '-'
+                } else {
+                    "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(c)
+                }
+            }),
+        "{user_code}"
+    );
+    assert_eq!(
+        started,
+        json!({
+            "device_code": device_code,
+            "user_code": user_code,
+            "verification_uri": format!("{PUBLIC_URL}/device"),
+            "verification_uri_complete": format!("{PUBLIC_URL}/device?user_code={user_code}"),
+            "expires_in": 600,
+            "interval": 5
+        })
+    );
+    // The device code is kept only as its SHA-256.
+    let stored: Vec<String> = database(&s)
+        .query("select device_code_hash from donat.auth_device_code", &[])
+        .expect("read device codes")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let hashed: String = Sha256::digest(device_code.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(stored, vec![hashed]);
+
+    // 2. Nobody has answered yet: wait. Asked again at once: slow down, and
+    //    the interval it must keep grows by five seconds.
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "authorization_pending"
+    );
+    assert_eq!(poll_refused(&base, &client_id, &device_code), "slow_down");
+    let interval: i32 = database(&s)
+        .query_one("select interval_seconds from donat.auth_device_code", &[])
+        .expect("read the interval")
+        .get(0);
+    assert_eq!(interval, 10);
+
+    // 3. The device page is told who is asking, for the code as a person
+    //    might type it — lower case, without the dash.
+    let typed = user_code.replace('-', "").to_lowercase();
+    let described = describe_device(&base, &typed);
+    assert_eq!(described.status().as_u16(), 200);
+    assert_eq!(
+        body(described),
+        json!({ "client_name": "Conformance CLI", "user_code": user_code })
+    );
+
+    // 4. The person, signed in on another device, approves.
+    let session = signed_in(&s, &base, "ada@example.test");
+    let approved = device_decide(&base, &from_the_device_page(&session), &typed, true);
+    assert_eq!(approved.status().as_u16(), 200);
+    assert_eq!(body(approved), json!({ "status": "approved" }));
+    // A code that was answered is not shown again.
+    let spent = describe_device(&base, &user_code);
+    assert_eq!(spent.status().as_u16(), 404);
+    assert_eq!(body(spent)["error"], json!("invalid_user_code"));
+
+    // 5. The next poll — after the interval — is a session of the person's.
+    waited(&s);
+    let issued = poll(&base, &client_id, &device_code);
+    assert_eq!(issued.status().as_u16(), 200);
+    let issued = body(issued);
+    assert_eq!(issued["token_type"], json!("Bearer"));
+    assert_eq!(issued["expires_in"], json!(60 * 60));
+    let access_token = issued["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let listed = mcp(&base, Some(&access_token), "tools/list", json!({}));
+    assert_eq!(listed.status().as_u16(), 200);
+    assert!(body(listed)["result"]["tools"].is_array());
+
+    // 6. A device code works once.
+    waited(&s);
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "invalid_grant"
+    );
+    assert!(device_status(&s).is_empty(), "the code is gone");
+
+    // 7. It renews like any connected application.
+    let refreshed = exchange(
+        &base,
+        &[
+            ("grant_type", "refresh_token"),
+            (
+                "refresh_token",
+                issued["refresh_token"].as_str().expect("a refresh token"),
+            ),
+            ("client_id", &client_id),
+        ],
+    );
+    assert_eq!(refreshed.status().as_u16(), 200);
+
+    // 8. The person sees it among their applications, said the way it was
+    //    connected: there is no address it was answered at.
+    let applications = body(
+        client()
+            .get(format!("{base}/auth/applications"))
+            .header(reqwest::header::COOKIE, &session)
+            .send()
+            .expect("responds"),
+    );
+    let entries = applications["applications"]
+        .as_array()
+        .expect("a list")
+        .clone();
+    assert_eq!(entries.len(), 1, "{applications}");
+    assert_eq!(entries[0]["client_name"], json!("Conformance CLI"));
+    assert_eq!(
+        entries[0]["redirect_address"],
+        json!("a device (signed in with a code)")
+    );
+}
+
+/// A person who says no: the device is told so once, and then the code is
+/// nothing at all.
+#[test]
+fn a_device_the_person_refused_is_told_so_once() {
+    let s = suite("mcp_oauth_device_deny", &[]);
+    let base = s.base_url();
+    let client_id = register_device(&base, "Conformance CLI");
+    let (device_code, user_code) = started_device(&base, &client_id);
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    let denied = device_decide(&base, &from_the_device_page(&session), &user_code, false);
+    assert_eq!(denied.status().as_u16(), 200);
+    assert_eq!(body(denied), json!({ "status": "denied" }));
+    // Answered once: neither approved after nor shown again.
+    assert_eq!(
+        device_decide(&base, &from_the_device_page(&session), &user_code, true)
+            .status()
+            .as_u16(),
+        404
+    );
+
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "access_denied"
+    );
+    waited(&s);
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "invalid_grant"
+    );
+    let grants: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_grant", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(grants, 0, "nothing was connected");
+}
+
+/// A code nobody answered in time expires: the page does not show it, the
+/// person cannot approve it, and the device is told it expired — once.
+#[test]
+fn a_device_code_nobody_answered_expires() {
+    let s = suite("mcp_oauth_device_expiry", &[]);
+    let base = s.base_url();
+    let client_id = register_device(&base, "Conformance CLI");
+    let (device_code, user_code) = started_device(&base, &client_id);
+    let session = signed_in(&s, &base, "ada@example.test");
+    database(&s)
+        .execute(
+            "update donat.auth_device_code set expires_at = now() - interval '1 second'",
+            &[],
+        )
+        .expect("expire the code");
+
+    let shown = describe_device(&base, &user_code);
+    assert_eq!(shown.status().as_u16(), 404);
+    assert_eq!(body(shown)["error"], json!("invalid_user_code"));
+    let approved = device_decide(&base, &from_the_device_page(&session), &user_code, true);
+    assert_eq!(approved.status().as_u16(), 404);
+    assert_eq!(body(approved)["error"], json!("invalid_user_code"));
+
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "expired_token"
+    );
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "invalid_grant"
+    );
+}
+
+/// The approval is the person at their own browser, as for every other
+/// connection: the session an application holds — as a bearer or dressed as
+/// a cookie — approves nothing, and neither does a page on another site.
+#[test]
+fn the_session_an_application_holds_cannot_approve_a_device() {
+    let s = suite("mcp_oauth_device_chain", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let connected_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let code = approved_code(&base, &session, &connected_id);
+    let connected = body(code_exchange(&base, &connected_id, &code, VERIFIER));
+    let access = connected["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let bearer = format!("Bearer {access}");
+    let as_a_cookie = format!("{COOKIE}={access}");
+
+    let device_id = register_device(&base, "Conformance CLI");
+    let (device_code, user_code) = started_device(&base, &device_id);
+    for headers in [
+        vec![],
+        vec![("authorization", bearer.as_str())],
+        vec![("cookie", as_a_cookie.as_str())],
+        vec![
+            ("cookie", as_a_cookie.as_str()),
+            ("origin", PUBLIC_URL),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        // The person's own session, from a page somewhere else.
+        vec![
+            ("cookie", session.as_str()),
+            ("origin", "https://evil.example"),
+        ],
+        // The person's own session, with a bearer beside it.
+        vec![
+            ("cookie", session.as_str()),
+            ("authorization", bearer.as_str()),
+        ],
+    ] {
+        let refused = device_decide(&base, &headers, &user_code, true);
+        assert_eq!(refused.status().as_u16(), 401, "{headers:?}");
+        assert_eq!(body(refused)["error"], json!("login_required"));
+    }
+    assert_eq!(device_status(&s), vec!["pending".to_string()]);
+    assert_eq!(
+        poll_refused(&base, &device_id, &device_code),
+        "authorization_pending"
+    );
+}
+
+/// A client uses the grant it registered for and no other; a client nobody
+/// registered uses neither; and a code is the client's that asked for it.
+#[test]
+fn a_client_uses_only_the_grant_it_registered_for() {
+    let s = suite("mcp_oauth_device_grants", &[]);
+    let base = s.base_url();
+    let device_id = register_device(&base, "Conformance CLI");
+    let browser_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+
+    // A device-only client has no address, so it cannot be sent through the
+    // consent screen at all.
+    let query = authorization_query(&device_id, "client-state");
+    let refused = client()
+        .get(format!("{base}/oauth/authorize?{query}"))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(refused.status().as_u16(), 400);
+    let described = client()
+        .get(format!("{base}/oauth/client?{query}"))
+        .send()
+        .expect("client responds");
+    assert_eq!(described.status().as_u16(), 400);
+    assert_eq!(body(described)["error"], json!("invalid_client"));
+
+    // A client that registered for the code flow cannot start a device flow.
+    let refused = start_device(&base, &[("client_id", &browser_id)]);
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(body(refused)["error"], json!("unauthorized_client"));
+    // A client nobody registered is not a client.
+    for unknown in ["0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11", "not-a-client", ""] {
+        let refused = start_device(&base, &[("client_id", unknown)]);
+        assert_eq!(refused.status().as_u16(), 401, "{unknown}");
+        assert_eq!(body(refused)["error"], json!("invalid_client"));
+    }
+    // A token for something that is not this deployment is not asked for here.
+    let refused = start_device(
+        &base,
+        &[
+            ("client_id", &device_id),
+            ("resource", "https://other.example.com/mcp"),
+        ],
+    );
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(body(refused)["error"], json!("invalid_target"));
+    assert_eq!(
+        start_device(
+            &base,
+            &[
+                ("client_id", &device_id),
+                ("resource", &format!("{PUBLIC_URL}/mcp")),
+            ],
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+
+    // A device code is the client's that was given it, and an unknown one is
+    // nothing; neither spends the real one.
+    let (device_code, _) = started_device(&base, &device_id);
+    assert_eq!(
+        poll_refused(&base, &browser_id, &device_code),
+        "invalid_grant"
+    );
+    assert_eq!(
+        poll_refused(&base, &device_id, "not-a-device-code"),
+        "invalid_grant"
+    );
+    assert_eq!(
+        poll_refused(&base, &device_id, &device_code),
+        "authorization_pending"
+    );
+
+    // What a registration may ask for.
+    for refused in [
+        json!({ "grant_types": [] }),
+        json!({ "grant_types": ["implicit"] }),
+        json!({ "grant_types": ["refresh_token"] }),
+        json!({ "grant_types": ["client_credentials", DEVICE_GRANT] }),
+    ] {
+        let response = client()
+            .post(format!("{base}/oauth/register"))
+            .json(&refused)
+            .send()
+            .expect("register responds");
+        assert_eq!(response.status().as_u16(), 400, "{refused}");
+        assert_eq!(
+            body(response)["error"],
+            json!("invalid_client_metadata"),
+            "{refused}"
+        );
+    }
+    for refused in [
+        // Asking for the code flow still needs an address to be answered at.
+        json!({ "grant_types": ["authorization_code", DEVICE_GRANT] }),
+        // An address a device-only client names is held to the same rules.
+        json!({ "grant_types": [DEVICE_GRANT], "redirect_uris": ["javascript:alert(1)"] }),
+    ] {
+        let response = client()
+            .post(format!("{base}/oauth/register"))
+            .json(&refused)
+            .send()
+            .expect("register responds");
+        assert_eq!(response.status().as_u16(), 400, "{refused}");
+        assert_eq!(
+            body(response)["error"],
+            json!("invalid_redirect_uri"),
+            "{refused}"
+        );
+    }
+}
+
+/// A user code is short enough to type, so guessing one is bounded per client
+/// address; so is starting device flows.
+#[test]
+fn guessing_a_user_code_is_bounded_per_client() {
+    let s = suite("mcp_oauth_device_bounded", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let too_many = |response: reqwest::blocking::Response, what: &str| {
+        assert_eq!(response.status().as_u16(), 429, "{what}");
+        assert!(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|seconds| seconds.parse::<u64>().ok())
+                .is_some_and(|seconds| seconds > 0),
+            "{what}: says when to come back"
+        );
+        assert_eq!(
+            body(response)["error"],
+            json!("too_many_requests"),
+            "{what}"
+        );
+    };
+
+    let client_id = register_device(&base, "Conformance CLI");
+    let (_, user_code) = started_device(&base, &client_id);
+    for attempt in 0..100 {
+        let guess = format!("WXYZ-{attempt:04}");
+        let response = if attempt % 2 == 0 {
+            describe_device(&base, &guess)
+        } else {
+            device_decide(&base, &from_the_device_page(&session), &guess, true)
+        };
+        assert_eq!(response.status().as_u16(), 404, "{guess}");
+    }
+    too_many(
+        describe_device(&base, &user_code),
+        "the hundred-and-first look",
+    );
+    too_many(
+        device_decide(&base, &from_the_device_page(&session), &user_code, true),
+        "the hundred-and-second guess",
+    );
+    assert_eq!(device_status(&s), vec!["pending".to_string()]);
+
+    // Starting: thirty a minute from one address — one was spent above.
+    for _ in 1..30 {
+        started_device(&base, &client_id);
+    }
+    too_many(
+        start_device(&base, &[("client_id", &client_id)]),
+        "the thirty-first start",
+    );
+}
+
+/// A device the person approved but has not collected its session yet is an
+/// approval on its way, like a code: it ends when the person's sessions do,
+/// and it is held against the row again when it is collected.
+#[test]
+fn an_approved_device_ends_with_its_persons_sessions() {
+    let s = suite("mcp_oauth_device_row", &[]);
+    let base = s.base_url();
+    let client_id = register_device(&base, "Conformance CLI");
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    // The row changes between the approval and the poll: the trigger takes
+    // the approval with it, and a code still waiting is left alone.
+    let (approved_code, approved_user_code) = started_device(&base, &client_id);
+    let (_, waiting_user_code) = started_device(&base, &client_id);
+    assert_eq!(
+        device_decide(
+            &base,
+            &from_the_device_page(&session),
+            &approved_user_code,
+            true
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+    database(&s)
+        .batch_execute("update donat.auth_user set sessions_valid_after = clock_timestamp()")
+        .expect("end the person's sessions");
+    assert_eq!(device_status(&s), vec!["pending".to_string()]);
+    assert_eq!(
+        poll_refused(&base, &client_id, &approved_code),
+        "invalid_grant"
+    );
+    assert_eq!(
+        describe_device(&base, &waiting_user_code).status().as_u16(),
+        200
+    );
+
+    // An approval that reached the table some other way, from a session
+    // older than the row's: collected, it yields nothing.
+    let session = signed_in(&s, &base, "bob@example.test");
+    let (device_code, user_code) = started_device(&base, &client_id);
+    assert_eq!(
+        device_decide(&base, &from_the_device_page(&session), &user_code, true)
+            .status()
+            .as_u16(),
+        200
+    );
+    database(&s)
+        .batch_execute(
+            "update donat.auth_device_code set session_issued_at = 0 where status = 'approved'",
+        )
+        .expect("age the approval");
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "invalid_grant"
+    );
+    let grants: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_grant", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(grants, 0, "nothing was connected");
+}
+
+// ------------------------------------------------- which clients may connect
+
+/// Where the Claude web client is answered, as the deployments below name it.
+const CLAUDE: &str = "https://claude.ai/api/mcp/auth_callback";
+/// A list naming the two clients these cases connect — and no device.
+const ALLOWED: &str = "http://localhost:33418/, https://claude.ai/api/mcp/";
+
+/// A registration's refusal: its status, its OAuth error and what it says.
+fn registration_refused(base: &str, registration: Json) -> (u16, Json) {
+    let response = client()
+        .post(format!("{base}/oauth/register"))
+        .json(&registration)
+        .send()
+        .expect("register responds");
+    (response.status().as_u16(), body(response))
+}
+
+/// An authorization request for `client_id` answered at `redirect_uri`.
+fn authorization_query_at(client_id: &str, redirect_uri: &str) -> String {
+    format!(
+        "response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={CHALLENGE}\
+         &code_challenge_method=S256&state=client-state",
+        redirect_uri.replace(':', "%3A").replace('/', "%2F")
+    )
+}
+
+/// Every place an authorization request is checked, for a client the list
+/// does not name: each refuses it in place — no redirect, anywhere.
+fn assert_not_admitted(base: &str, session: &str, client_id: &str, redirect_uri: &str) {
+    let query = authorization_query_at(client_id, redirect_uri);
+    let authorize = client()
+        .get(format!("{base}/oauth/authorize?{query}"))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(authorize.status().as_u16(), 400, "{redirect_uri}");
+    assert!(
+        authorize.headers().get(reqwest::header::LOCATION).is_none(),
+        "refused in place"
+    );
+    let described = client()
+        .get(format!("{base}/oauth/client?{query}"))
+        .send()
+        .expect("client responds");
+    assert_eq!(described.status().as_u16(), 400);
+    assert_eq!(body(described)["error"], json!("unauthorized_client"));
+    let approved = client()
+        .post(format!("{base}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, session)
+        .json(&json!({
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": CHALLENGE,
+            "code_challenge_method": "S256",
+            "state": "client-state",
+            "approve": true
+        }))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(approved.status().as_u16(), 400);
+    assert_eq!(body(approved)["error"], json!("unauthorized_client"));
+}
+
+/// A deployment that names the applications it admits connects those, the
+/// whole way, and refuses every other registration — including an address
+/// that merely begins with a named host's name.
+#[test]
+fn only_the_applications_a_deployment_names_may_connect() {
+    let s = suite(
+        "mcp_oauth_allowed_clients",
+        &[("DONAT_AUTH_ALLOWED_CLIENTS", ALLOWED)],
+    );
+    let base = s.base_url();
+
+    // A named application registers and connects as ever.
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let code = approved_code(&base, &session, &client_id);
+    let tokens = code_exchange(&base, &client_id, &code, VERIFIER);
+    assert_eq!(tokens.status().as_u16(), 200);
+    let access = body(tokens)["access_token"]
+        .as_str()
+        .expect("a session")
+        .to_string();
+    assert_eq!(
+        mcp(&base, Some(&access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(register(&base, &[CLAUDE])["redirect_uris"], json!([CLAUDE]));
+
+    // Anybody else is refused at the door.
+    for redirect_uris in [
+        json!(["https://elsewhere.example/callback"]),
+        json!(["https://claude.ai.evil.example/api/mcp/auth_callback"]),
+        json!(["https://claude.ai/somewhere-else/callback"]),
+        json!(["http://127.0.0.1:33418/callback"]),
+        // One address the list does not name is enough.
+        json!([REDIRECT, "https://elsewhere.example/callback"]),
+    ] {
+        let (status, refused) =
+            registration_refused(&base, json!({ "redirect_uris": redirect_uris }));
+        assert_eq!(status, 400, "{redirect_uris}");
+        assert_eq!(refused["error"], json!("invalid_redirect_uri"), "{refused}");
+        assert!(
+            refused["error_description"]
+                .as_str()
+                .is_some_and(|said| said.contains("admits only named applications")),
+            "{refused}"
+        );
+    }
+    // A device is answered at no address, so nothing names it but `device`,
+    // which this list does not say.
+    let (status, refused) = registration_refused(
+        &base,
+        json!({ "grant_types": [DEVICE_GRANT, "refresh_token"] }),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(refused["error"], json!("invalid_redirect_uri"));
+    // A named application that also registers for the device grant connects
+    // through the browser, and is not handed device codes.
+    let both = registration_refused(
+        &base,
+        json!({
+            "redirect_uris": [REDIRECT],
+            "grant_types": ["authorization_code", DEVICE_GRANT, "refresh_token"]
+        }),
+    );
+    assert_eq!(both.0, 201, "{}", both.1);
+    let started = start_device(
+        &base,
+        &[("client_id", both.1["client_id"].as_str().expect("an id"))],
+    );
+    assert_eq!(started.status().as_u16(), 400);
+    assert_eq!(body(started)["error"], json!("unauthorized_client"));
+    let clients: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_client", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(clients, 3, "only the named applications were recorded");
+}
+
+/// The list is checked when a client is used, not only when it registers: a
+/// client recorded while registration was open — or under a list since
+/// changed — is refused once the deployment names who it admits.
+#[test]
+fn a_client_registered_before_the_list_is_refused_once_it_is_set() {
+    let mut s = suite("mcp_oauth_allowed_later", &[]);
+    let base = s.base_url();
+    let named = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let elsewhere = "https://elsewhere.example/callback";
+    let stranger = register(&base, &[elsewhere])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let device = register_device(&base, "Conformance CLI");
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    s.set_engine_env_for_restart("DONAT_AUTH_ALLOWED_CLIENTS", ALLOWED);
+    s.restart_with(|_| {});
+    let base = s.base_url();
+
+    assert_not_admitted(&base, &session, &stranger, elsewhere);
+    let started = start_device(&base, &[("client_id", &device)]);
+    assert_eq!(started.status().as_u16(), 400);
+    assert_eq!(body(started)["error"], json!("unauthorized_client"));
+    // The named one is still sent to the consent screen, and approved.
+    let authorize = client()
+        .get(format!(
+            "{base}/oauth/authorize?{}",
+            authorization_query(&named, "client-state")
+        ))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(authorize.status().as_u16(), 302);
+    assert!(location(&authorize).starts_with("/connect?"));
+    let code = approved_code(&base, &session, &named);
+    assert_eq!(
+        code_exchange(&base, &named, &code, VERIFIER)
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // A list that names devices connects them again.
+    s.set_engine_env_for_restart("DONAT_AUTH_ALLOWED_CLIENTS", &format!("{ALLOWED}, device"));
+    s.restart_with(|_| {});
+    let base = s.base_url();
+    assert_eq!(
+        start_device(&base, &[("client_id", &device)])
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(register_device(&base, "Another CLI").len(), 36);
+    assert_not_admitted(&base, &session, &stranger, elsewhere);
+}
+
+// ------------------------------------------------------------- the journal
+
+/// The journal's rows of `kind`, once there are `count` of them.
+fn journaled(s: &Running, kind: &str, count: usize) -> Vec<Json> {
+    donat_conformance::journal::journaled(s.db_url(), kind, count)
+}
+
+/// A connection leaves a row when it starts and when it ends, saying which
+/// application and whose account — and none for the refreshes in between,
+/// which are the ordinary life of a connected application.
+#[test]
+fn the_journal_records_what_happens_to_a_connection() {
+    let s = suite("mcp_oauth_journal", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let ada: String = database(&s)
+        .query_one("select user_id from donat.auth_user", &[])
+        .expect("the row")
+        .get(0);
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let connect = || {
+        let code = approved_code(&base, &session, &client_id);
+        body(code_exchange(&base, &client_id, &code, VERIFIER))
+    };
+
+    // Connected, then renewed twice: one row.
+    let first = connect();
+    let mut refresh = first["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+    for _ in 0..2 {
+        let renewed = exchange(
+            &base,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client_id),
+            ],
+        );
+        assert_eq!(renewed.status().as_u16(), 200);
+        refresh = body(renewed)["refresh_token"]
+            .as_str()
+            .expect("a refresh token")
+            .to_string();
+    }
+    let connected = journaled(&s, "application_connected", 1);
+    assert_eq!(connected[0]["user_id"], json!(ada));
+    assert_eq!(connected[0]["client_id"], json!(client_id));
+
+    // The person ends it from their account.
+    let grant: String = database(&s)
+        .query_one("select grant_id::text from donat.auth_grant", &[])
+        .expect("the connection")
+        .get(0);
+    let ended = client()
+        .delete(format!("{base}/auth/applications/{grant}"))
+        .header(reqwest::header::COOKIE, &session)
+        .send()
+        .expect("responds");
+    assert_eq!(ended.status().as_u16(), 204);
+    let ended = journaled(&s, "application_ended", 1);
+    assert_eq!(ended[0]["user_id"], json!(ada));
+    assert_eq!(ended[0]["client_id"], json!(client_id));
+
+    // Connected again, and the application signs itself out.
+    let second = connect();
+    let revoked = client()
+        .post(format!("{base}/oauth/revoke"))
+        .form(&[
+            (
+                "token",
+                second["refresh_token"].as_str().expect("a refresh token"),
+            ),
+            ("client_id", &client_id),
+        ])
+        .send()
+        .expect("revoke responds");
+    assert_eq!(revoked.status().as_u16(), 200);
+    let revoked = journaled(&s, "application_revoked", 1);
+    assert_eq!(revoked[0]["user_id"], json!(ada));
+    assert_eq!(revoked[0]["client_id"], json!(client_id));
+    // A token that ends nothing records nothing.
+    assert_eq!(
+        client()
+            .post(format!("{base}/oauth/revoke"))
+            .form(&[("token", "not-a-token"), ("client_id", &client_id)])
+            .send()
+            .expect("revoke responds")
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // A device: approved by the person, connected by its poll; another
+    // refused.
+    let device = register_device(&base, "Conformance CLI");
+    let (device_code, user_code) = started_device(&base, &device);
+    assert_eq!(
+        device_decide(&base, &from_the_device_page(&session), &user_code, true)
+            .status()
+            .as_u16(),
+        200
+    );
+    let approved = journaled(&s, "device_approved", 1);
+    assert_eq!(approved[0]["user_id"], json!(ada));
+    assert_eq!(approved[0]["client_id"], json!(device));
+    assert_eq!(poll(&base, &device, &device_code).status().as_u16(), 200);
+    let connected = journaled(&s, "application_connected", 3);
+    assert_eq!(connected[2]["client_id"], json!(device));
+    let (_, refused_code) = started_device(&base, &device);
+    assert_eq!(
+        device_decide(&base, &from_the_device_page(&session), &refused_code, false)
+            .status()
+            .as_u16(),
+        200
+    );
+    let denied = journaled(&s, "device_denied", 1);
+    assert_eq!(denied[0]["user_id"], json!(ada));
+    assert_eq!(denied[0]["client_id"], json!(device));
+
+    // Everything once, and no secret anywhere.
+    let journal = donat_conformance::journal::journal(s.db_url());
+    let count = |kind: &str| journal.iter().filter(|row| row["kind"] == kind).count();
+    assert_eq!(count("application_connected"), 3, "{journal:?}");
+    assert_eq!(count("application_ended"), 1);
+    assert_eq!(count("application_revoked"), 1);
+    let everything = serde_json::to_string(&journal).expect("text");
+    for secret in [
+        refresh.as_str(),
+        first["access_token"].as_str().expect("a token"),
+        device_code.as_str(),
+        user_code.as_str(),
+    ] {
+        assert!(!everything.contains(secret), "a secret in {everything}");
+    }
+}
+
+// ------------------------------------------------------------ review cases
+
+/// Connect a client answered at `redirect_uri` the whole way: approved by the
+/// person, the code exchanged. The token endpoint's answer.
+fn connected_at(base: &str, session: &str, client_id: &str, redirect_uri: &str) -> Json {
+    let code = approved_code_at(base, session, client_id, redirect_uri);
+    let response = exchange(
+        base,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", VERIFIER),
+        ],
+    );
+    assert_eq!(response.status().as_u16(), 200, "connected");
+    body(response)
+}
+
+/// Approve a client answered at `redirect_uri`, and return its code.
+fn approved_code_at(base: &str, session: &str, client_id: &str, redirect_uri: &str) -> String {
+    let response = client()
+        .post(format!("{base}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, session)
+        .json(&json!({
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": CHALLENGE,
+            "code_challenge_method": "S256",
+            "state": "client-state",
+            "approve": true
+        }))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(response.status().as_u16(), 200, "approved");
+    let redirect_to = body(response)["redirect_to"]
+        .as_str()
+        .expect("where to send the browser")
+        .to_string();
+    query_of(&redirect_to).get("code").expect("a code").clone()
+}
+
+fn refresh(base: &str, client_id: &str, refresh_token: &str) -> reqwest::blocking::Response {
+    exchange(
+        base,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+        ],
+    )
+}
+
+#[track_caller]
+fn assert_unauthorized_client(response: reqwest::blocking::Response, what: &str) {
+    assert_eq!(response.status().as_u16(), 400, "{what}");
+    assert_eq!(
+        body(response)["error"],
+        json!("unauthorized_client"),
+        "{what}"
+    );
+}
+
+/// The list of admitted clients is held at the token endpoint too, for every
+/// grant, and at the device page: a client recorded while registration was
+/// open does not go on renewing, redeeming a code it already holds, or
+/// collecting a device approval once the deployment names who it admits.
+#[test]
+fn a_client_the_list_does_not_admit_is_refused_at_the_token_endpoint_and_the_device_page() {
+    let mut s = suite("mcp_oauth_allowed_token", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let elsewhere = "https://elsewhere.example/callback";
+    let stranger = register(&base, &[elsewhere])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let named = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let device = register_device(&base, "Conformance CLI");
+
+    // While registration is open, each is connected or on its way.
+    let stranger_tokens = connected_at(&base, &session, &stranger, elsewhere);
+    let stranger_code = approved_code_at(&base, &session, &stranger, elsewhere);
+    let named_tokens = connected_at(&base, &session, &named, REDIRECT);
+    let (pending_code, pending_user_code) = started_device(&base, &device);
+    let (approved_code, approved_user_code) = started_device(&base, &device);
+    assert_eq!(
+        device_decide(
+            &base,
+            &from_the_device_page(&session),
+            &approved_user_code,
+            true
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+
+    s.set_engine_env_for_restart("DONAT_AUTH_ALLOWED_CLIENTS", ALLOWED);
+    s.restart_with(|_| {});
+    let base = s.base_url();
+
+    assert_unauthorized_client(
+        refresh(
+            &base,
+            &stranger,
+            stranger_tokens["refresh_token"]
+                .as_str()
+                .expect("a refresh token"),
+        ),
+        "a refresh",
+    );
+    assert_unauthorized_client(
+        exchange(
+            &base,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &stranger_code),
+                ("client_id", &stranger),
+                ("redirect_uri", elsewhere),
+                ("code_verifier", VERIFIER),
+            ],
+        ),
+        "a code approved before the list",
+    );
+    assert_unauthorized_client(
+        poll(&base, &device, &pending_code),
+        "a device still waiting",
+    );
+    assert_unauthorized_client(
+        poll(&base, &device, &approved_code),
+        "a device approved before the list",
+    );
+    assert_unauthorized_client(
+        describe_device(&base, &pending_user_code),
+        "the device page's description",
+    );
+    assert_unauthorized_client(
+        device_decide(
+            &base,
+            &from_the_device_page(&session),
+            &pending_user_code,
+            true,
+        ),
+        "the person's answer to a device",
+    );
+    let mut statuses = device_status(&s);
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        vec!["approved".to_string(), "pending".to_string()],
+        "the device page changed nothing"
+    );
+    let grants: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_grant", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(grants, 2, "nothing new was connected");
+
+    // The named client renews as ever.
+    assert_eq!(
+        refresh(
+            &base,
+            &named,
+            named_tokens["refresh_token"]
+                .as_str()
+                .expect("a refresh token"),
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+}
+
+/// A client is handed a refresh token only if it registered for refresh
+/// tokens, and redeems one only then. A registration that names no grants is
+/// a browser client with refresh tokens, as it always was.
+#[test]
+fn a_client_that_did_not_register_for_refresh_tokens_gets_none() {
+    use sha2::{Digest, Sha256};
+    let s = suite("mcp_oauth_grant_types", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let registered = client()
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({
+            "client_name": "Codes only",
+            "redirect_uris": [REDIRECT],
+            "grant_types": ["authorization_code"]
+        }))
+        .send()
+        .expect("register responds");
+    assert_eq!(registered.status().as_u16(), 201);
+    let codes_only = body(registered)["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+
+    let tokens = connected_at(&base, &session, &codes_only, REDIRECT);
+    assert!(tokens["access_token"].is_string(), "{tokens}");
+    assert!(
+        tokens.get("refresh_token").is_none(),
+        "no refresh token for a client that did not ask for them: {tokens}"
+    );
+    let stored: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_refresh_token", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(stored, 0);
+
+    // One that reached the table some other way redeems nothing.
+    let refresh_token = "a-refresh-token-that-reached-the-table-some-other-way";
+    let hashed: String = Sha256::digest(refresh_token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    database(&s)
+        .execute(
+            "insert into donat.auth_refresh_token (token_hash, grant_id) \
+             select $1, grant_id from donat.auth_grant",
+            &[&hashed],
+        )
+        .expect("a refresh token");
+    assert_unauthorized_client(
+        refresh(&base, &codes_only, refresh_token),
+        "a refresh by a client that did not register for it",
+    );
+
+    // A registration naming no grants still renews.
+    let default = register(&base, &[REDIRECT]);
+    assert_eq!(
+        default["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    let default_id = default["client_id"].as_str().expect("a client id");
+    let tokens = connected_at(&base, &session, default_id, REDIRECT);
+    assert_eq!(
+        refresh(
+            &base,
+            default_id,
+            tokens["refresh_token"].as_str().expect("a refresh token"),
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+}
+
+/// A connection nothing can renew any more — every refresh token it was
+/// handed ran out, and it was last used more than thirty days ago — is gone:
+/// it is not listed, and its row is swept.
+#[test]
+fn a_connection_that_can_no_longer_be_renewed_is_gone() {
+    let s = suite("mcp_oauth_stale_grants", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let stale_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    connected_at(&base, &session, &stale_id, REDIRECT);
+    database(&s)
+        .batch_execute(
+            "update donat.auth_refresh_token set expires_at = now() - interval '1 day';
+             update donat.auth_grant set last_used_at = now() - interval '31 days', \
+                                        created_at = now() - interval '61 days';",
+        )
+        .expect("age the connection");
+    // Another, used recently, stays.
+    let fresh_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    connected_at(&base, &session, &fresh_id, REDIRECT);
+
+    let listed = body(
+        client()
+            .get(format!("{base}/auth/applications"))
+            .header(reqwest::header::COOKIE, &session)
+            .send()
+            .expect("responds"),
+    );
+    let entries = listed["applications"].as_array().expect("a list");
+    assert_eq!(entries.len(), 1, "{listed}");
+    let left: Vec<String> = database(&s)
+        .query("select client_id::text from donat.auth_grant", &[])
+        .expect("grants")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(left, vec![fresh_id], "the stale connection was swept");
+}
+
+/// Revocation is bounded per client address like every other OAuth route:
+/// it answers `200` to anything, so without a bound it is a free way to make
+/// the engine look tokens up.
+#[test]
+fn revocation_is_bounded_per_client() {
+    let s = suite("mcp_oauth_revoke_bounded", &[]);
+    let base = s.base_url();
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let revoke = || {
+        client()
+            .post(format!("{base}/oauth/revoke"))
+            .form(&[("token", "not-a-token"), ("client_id", client_id.as_str())])
+            .send()
+            .expect("revoke responds")
+    };
+    for _ in 0..100 {
+        assert_eq!(revoke().status().as_u16(), 200);
+    }
+    let refused = revoke();
+    assert_eq!(refused.status().as_u16(), 429);
+    assert!(
+        refused
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .is_some_and(|seconds| seconds > 0),
+        "says when to come back"
+    );
+    assert_eq!(body(refused)["error"], json!("too_many_requests"));
+}
+
+/// A connection ended by its id written in capitals ends at once on the
+/// replica that ended it, even when that replica had just checked it.
+#[test]
+fn a_connection_ended_by_its_id_in_capitals_ends_at_once() {
+    let s = suite("mcp_oauth_end_capitals", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let tokens = connected_at(&base, &session, &client_id, REDIRECT);
+    let access = tokens["access_token"].as_str().expect("a token");
+    assert_eq!(
+        mcp(&base, Some(access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        200,
+        "remembered as standing"
+    );
+    let grant: String = database(&s)
+        .query_one("select grant_id::text from donat.auth_grant", &[])
+        .expect("the connection")
+        .get(0);
+    let ended = client()
+        .delete(format!("{base}/auth/applications/{}", grant.to_uppercase()))
+        .header(reqwest::header::COOKIE, &session)
+        .send()
+        .expect("responds");
+    assert_eq!(ended.status().as_u16(), 204);
+    assert_eq!(
+        mcp(&base, Some(access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        401,
+        "ended at once"
     );
 }

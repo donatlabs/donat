@@ -7,8 +7,8 @@ are adapted from the LiteLLM Helm chart (`litellm/deploy/helm/litellm/` in
 `6d8c2e009e512c0932b6577f0fa4dcbaff4528be`), which is MIT-licensed outside
 its `litellm/enterprise/` directory. Nothing from that directory was read or
 used. Each adapted file, its SHA-256 and what was changed is recorded in
-`knowledgebase/declarative-saas/reference-porting-register.md` (PORT-2026-021
-… 027) in the donat repository. This notice ships inside the chart so a
+`knowledgebase/declarative-saas/reference-porting-register.md` (PORT-2026-023
+… 029) in the donat repository. This notice ships inside the chart so a
 packaged copy carries it.
 
 MIT License

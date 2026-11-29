@@ -38,6 +38,7 @@ register does not waive upstream obligations.
 | CAMUNDA-DMN-DOCS | [Camunda decision-table hit policies](https://docs.camunda.io/docs/8.8/components/modeler/dmn/decision-table-hit-policy/), accessed 2026-07-28 | first/unique decision-table semantics | documentation | behavior-only reference; no code, fixture, or text copy | rules decision-table tests |
 | INNGEST-DOCS | [Inngest concurrency](https://www.inngest.com/docs/guides/concurrency) and [throttling](https://www.inngest.com/docs/guides/throttling), accessed 2026-07-28 | deployment-wide concurrency and throttling concepts | documentation | behavior-only reference for shared operation capacity; no code, fixture, or text copy | two-worker capacity integration tests |
 | LITELLM-SSO | [BerriAI/litellm](https://github.com/BerriAI/litellm) ccb97776b12b23392c77c0837d471b6dbcb3f5bd | `litellm/proxy/management_endpoints/ui_sso.py`, `litellm/proxy/auth/auth_checks.py`, `litellm/rust/crates/repositories/src/user/` and the files listed in `knowledgebase/api-surfaces/research-sso-reference-behaviour.md` §0 | MIT; `litellm/enterprise/` is under a commercial license and was not read | behavior only: sign-in flow, user resolution order, claim and role mapping, admission rules; no source, fixture, or text copy, and the weak spots in §12.2 of the research note are deliberately not reproduced | `crates/conformance/tests/it/sso_login.rs`, `crates/conformance/tests/it/auth_login.rs` |
+| LITELLM-AUTH | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/proxy/mcp_server/gateway_dcr_flow.py` (refresh grant, RFC 7009 revocation), `litellm/proxy/auth/password_policy.py`, `litellm/proxy/auth/login_utils.py`, and the files each PORT-2026-02x record below names | MIT (root `LICENSE`); `litellm/enterprise/` is under a commercial license and was not read | source-level translation of the functions in PORT-2026-021, PORT-2026-022…; behaviour reference for connections and revocation (`gateway_dcr_flow.py`) and for access keys — expiry, rotation grace, revocation, service accounts (`litellm/proxy/management_endpoints/key_management_endpoints.py`), with no code translated; no file copied verbatim; no identifier, comment, message, key or environment variable in donat names the upstream | `crates/conformance/tests/it/mcp_oauth.rs`, `crates/conformance/tests/it/auth_login.rs` |
 | RYU-JS-1.0.2 | [boa-dev/ryu-js](https://github.com/boa-dev/ryu-js) b8e8098f350af02a1ad7d21488ed41ab71ec5438 | `src/pretty/mod.rs`, `tests/d2s_test.rs`, crates.io package `ryu-js` 1.0.2 | Apache-2.0 OR BSL-1.0; Donat selects Apache-2.0 | compiled dependency for RFC 8785 / ECMAScript finite-binary64 formatting only; no upstream source is copied | `crates/connector-catalog/tests/it/remediation_red.rs` |
 | MEDUSA-PETSHOP-BEHAVIOR | [medusajs/medusa](https://github.com/medusajs/medusa) 5b732d40ee78e4c9973fdb1e0ac247b319611f51 | store catalogue, cart, checkout, payment, fulfilment, cancellation, and refund behavior | MIT; behavior-only reference | no upstream bytes are copied; independently author Donat-owned executable store behavior | `examples/petshop/metadata/**/*_test.yaml` |
 | SALEOR-PETSHOP-BEHAVIOR | [saleor/saleor](https://github.com/saleor/saleor) 8e6164e3d12327496660f91f836d5c3222d8d2b6 | product catalogue, checkout, order, payment, fulfilment, and refund behavior | BSD-3-Clause; behavior-only reference | no upstream bytes are copied; independently author Donat-owned executable store behavior | `examples/petshop/metadata/**/*_test.yaml` |
@@ -56,7 +57,7 @@ register does not waive upstream obligations.
 | RRULE-0.14.0 | crates.io package `rrule` 0.14.0 | compiled dependency; RFC 5545 `RRULE` parsing, validation, and occurrence iteration only, with `default-features = false` so neither the `cli-tool` binary nor the deprecated `exrule` handling is built | MIT OR Apache-2.0; Donat selects Apache-2.0 | compiled dependency only; no upstream source is copied. The expansion is driven over naive wall-clock time and the zone is resolved by Donat, so the library's own DST behaviour never runs; the pre-expansion boundedness arithmetic, the declared DST policy, and the refusal of anything that would read the machine's timezone are Donat-owned | `crates/connectors/src/local/recurrence.rs::recurrence_rejects_unbounded_rules` |
 | WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/{markdown.py,index_backend.py,schema_indexer.py,store.py,cli.py}`, `core/wren/src/wren/context_adapter.py`, `core/wren/src/wren/mcp_server.py`, `core/wren/src/wren/skills_content/usage/SKILL.md`, `core/wren/src/wren/skills_content/usage/references/memory.md` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…009 and PORT-2026-010…013; interface reference for the context tools' names, arguments and result keys (`WRENAI-CONTEXT-TOOLS`) and for the write tool's (`WRENAI-STORE-QUERY`); behaviour reference `WRENAI-STORE-SOURCE`; no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; `crates/server/src/mcp/context` tests, `crates/conformance/tests/it/mcp_context.rs` and `crates/conformance/tests/it/mcp_stored_queries.rs` |
 | WRENAI-METRICS | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-core/core/src/mdl/{cube.rs,lineage.rs}`, `core/wren-core-base/manifest-macro/src/lib.rs`, `core/wren/src/wren/{mcp_server.py,cube_cli.py}`, `core/wren/src/wren/memory/schema_indexer.py` (cube blocks); behaviour only: `core/wren-core-base/src/mdl/builder.rs`, `core/wren/src/wren/{context.py,_json_values.py}`, `core/wren-mdl/mdl.schema.json` | Apache-2.0 (root `LICENSE` path map) | source-level translation of the functions in PORT-2026-014…020; SQL generation and filter rendering re-implemented against donat's IR with the reference as behaviour only (`WRENAI-METRICS-SQL`); no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/cubes.rs`, `crates/schema/src/metrics.rs`, `crates/server/src/mcp/metrics.rs` tests; `crates/conformance/tests/it/mcp_metrics.rs` |
-| LITELLM-HELM | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/deploy/helm/litellm/` (chart), `litellm/deploy/terraform/litellm/` (README, `aws/versions.tf`, `aws/examples/default/{providers,versions}.tf`, `aws/tests/images.tftest.hcl`), `.github/workflows/test-terraform-modules.yml` | MIT (root `LICENSE`, "Copyright (c) 2023 Berri AI"); `litellm/enterprise/` is under a commercial license and was not read | source-level adaptation of deploy artefacts in PORT-2026-021…027: structure, helper templates, values layout and comments, rewritten around donat's commands, endpoints and drain; no engine code; no file in the chart or module names the upstream except its notice | `scripts/check_helm_chart.py` and `deploy/terraform/donat/tests/values.tftest.hcl`, run by `.github/workflows/deploy.yml` |
+| LITELLM-HELM | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/deploy/helm/litellm/` (chart), `litellm/deploy/terraform/litellm/` (README, `aws/versions.tf`, `aws/examples/default/{providers,versions}.tf`, `aws/tests/images.tftest.hcl`), `.github/workflows/test-terraform-modules.yml` | MIT (root `LICENSE`, "Copyright (c) 2023 Berri AI"); `litellm/enterprise/` is under a commercial license and was not read | source-level adaptation of deploy artefacts in PORT-2026-023…029: structure, helper templates, values layout and comments, rewritten around donat's commands, endpoints and drain; no engine code; no file in the chart or module names the upstream except its notice | `scripts/check_helm_chart.py` and `deploy/terraform/donat/tests/values.tftest.hcl`, run by `.github/workflows/deploy.yml` |
 
 ## Verified behavior references
 
@@ -1179,7 +1180,93 @@ executed.
   `query_cube_refusals_have_exact_text`.
 - Reviewer: as PORT-2026-014
 
-### The deploy artefacts, PORT-2026-021 … 027
+
+### PORT-2026-021 — password composition rules and breached-password screening
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/proxy/auth/password_policy.py:29 (`HIBP_TIMEOUT_SECONDS`),
+  35-55 (`_has_uppercase`, `_has_lowercase`, `_has_digit`,
+  `_has_special_character`), 86-95 (`_policy_violations`), 118-123
+  (`_is_suffix_in_range_response`), 126-143 (`_is_password_breached`)
+  (SHA-256: ab139caae9737ad1339d5e994822199030779c0360df67e16ecf94a315895920);
+  litellm/proxy/auth/login_utils.py:62-75 (`BREACH_RECHECK_INTERVAL`,
+  `_breach_recheck_due`), 78-108 (`screen_login_password_for_breach`), 63
+  (`PASSWORD_RESET_ALLOWED_ROUTES`, as the list of what a session that must
+  change its password may still do)
+  (SHA-256: 5763792fbd8c69d0be39ce6b5b8c96cfae85c1dce59a9dd02c104d1039840460)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/auth/password.rs (composition checks, range
+  parser, the screening request), crates/server/src/auth/mod.rs (login-time
+  screening, the session that may only change its password),
+  crates/server/src/auth/config.rs (`DONAT_AUTH_PASSWORD_REQUIRE`,
+  `DONAT_AUTH_PASSWORD_BREACH_CHECK`, `DONAT_AUTH_PASSWORD_BREACH_API`)
+- Adaptation: the record was written before the code (commit 71126d5, before
+  47b129b). The class checks keep their Unicode-aware rule: a letter or digit
+  of any script is alphanumeric, so an accented letter never counts as the
+  special character. Changed: composition rules and screening are off by
+  default (upstream: on), because the login's existing rule is length only and
+  screening sends a request to a third party; donat's own minimum length and
+  floor are kept; messages follow the login's lower-case sentences and keep
+  its error code `weak_password`, and a breached password is a new code
+  `breached_password`; the screening request goes through the engine's shared
+  HTTP client, its base address is configurable and must be https or
+  loopback; a lookup that failed at sign-in is recorded like one that was
+  made, as upstream records the time either way, so while the service is down
+  a person waits on it once a day rather than at every sign-in; setting a
+  password clears the last-check time; a session that must change its password
+  is refused everywhere but the password change, the session report and
+  sign-out (upstream lists its own three routes), and a password set by an
+  operator from the command line must be changed unless `--no-change-required`
+  is given. Not ported: bulk validation (`validate_passwords_bulk`) — the
+  engine sets one password at a time; offline-mode detection.
+- Red test: crates/conformance/tests/it/auth_login.rs —
+  `a_password_an_operator_set_must_be_changed_before_anything_else`,
+  `composition_rules_apply_only_where_a_deployment_names_them`,
+  `a_breached_password_is_refused_where_a_password_is_chosen`,
+  `a_password_found_breached_at_sign_in_must_be_changed` (red before 47b129b;
+  the fail-open case passed before screening existed, as it should)
+- Green evidence: on 47b129b, `cargo test -p donat-conformance --test it --
+  auth_login:: sso_login:: mcp_oauth::` — 70 passed, 0 failed;
+  `cargo test -p donat-server --lib` — 759 passed, 0 failed
+- Reviewer: pending — the independent review of the whole feature range
+
+
+### PORT-2026-022 — sign-in by a code typed on another device
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/proxy/management_endpoints/ui_sso.py:193-195, 199
+  (start rate-limit window and count, user-code alphabet and shape), 331-341
+  (`_hash_cli_sso_secret`, `_normalize_cli_sso_user_code`,
+  `_generate_cli_sso_user_code`), 352-353 (`_is_valid_cli_sso_user_code`)
+  (SHA-256: 34f118a4b59c3ba1e41d23b01adef5ca2a9425da317195b1eebb4b56d9e9a064)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/auth/device.rs (user code, its normal form,
+  the stored form of the device code), crates/server/src/auth/oauth.rs (the
+  device-code grant at the token endpoint)
+- Adaptation: the record was written before the code (commit 971541c, before
+  0eb5db2). The wire protocol is RFC 8628 (device authorization grant) rather
+  than the upstream's own start and poll endpoints; what is translated is the
+  user code — eight characters of an alphabet without look-alikes, drawn
+  without modulo bias, shown as `XXXX-XXXX`, compared after upper-casing and
+  dropping everything that is not a letter or digit — the SHA-256 stored form
+  of the secret half, and the per-address start limit, 30 a minute, for which
+  the throttle gained a per-key window. Changed: a poll that presents a real
+  device code from its own client is taken back off the token endpoint's
+  guessing count, since a device polling every five seconds for ten minutes is
+  not guessing; the person's answer goes through the same person-at-their-own-
+  browser check as the consent screen; an approved device code is deleted by
+  the trigger that ends a person's grants. Not ported: the upstream's team
+  picker and its poll secret header (RFC 8628 has the device code itself as
+  the secret).
+- Red test: crates/conformance/tests/it/mcp_oauth.rs — the device-flow cases
+  (19 passed, 7 failed before 0eb5db2: six new cases and the metadata
+  assertion)
+- Green evidence: on 0eb5db2, `mcp_oauth::` 27 passed, `auth_login::` 30
+  passed, `sso_login::` 20 passed; `cargo test -p donat-server --lib` 767
+  passed
+- Reviewer: pending — the independent review of the whole feature range
+
+### The deploy artefacts, PORT-2026-023 … 029
 
 The Helm chart, the Terraform module and their CI workflow
 ([[operations/decisions/008-a-cluster-deployment-is-a-chart-that-refuses-what-the-engine-would]])
@@ -1204,7 +1291,7 @@ exited 0, `terraform validate` printed `Success! The configuration is valid.`,
 and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
 `examples/default` printed the same success line.
 
-### PORT-2026-021 — chart metadata and ignore list
+### PORT-2026-023 — chart metadata and ignore list
 
 - Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
 - Source: litellm/deploy/helm/litellm/Chart.yaml
@@ -1225,7 +1312,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
 - Green evidence: shared, above
 - Reviewer: pending (the independent review of the whole feature range)
 
-### PORT-2026-022 — values layout, schema and the full CI values
+### PORT-2026-024 — values layout, schema and the full CI values
 
 - Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
 - Source: litellm/deploy/helm/litellm/values.yaml
@@ -1234,7 +1321,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
   (SHA-256: d14170ef8f6cb86881c09912e8a009bf93eea99461bf6ff35b75526dc95944fa);
   litellm/deploy/helm/litellm/ci/test-values.yaml
   (SHA-256: ef1f7edbbc76f21aa51d1dedcdcb997cb2a1e627dfa3aecbf8e4576d0b46b932)
-- License: MIT; notice as PORT-2026-021
+- License: MIT; notice as PORT-2026-023
 - Destination: deploy/helm/donat/values.yaml, deploy/helm/donat/values.schema.json,
   deploy/helm/donat/ci/full-values.yaml
 - Adaptation: kept the `image` block (`repository`, `tag` falling back to
@@ -1259,12 +1346,12 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
 - Green evidence: shared, above
 - Reviewer: pending
 
-### PORT-2026-023 — helper templates
+### PORT-2026-025 — helper templates
 
 - Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
 - Source: litellm/deploy/helm/litellm/templates/_helpers.tpl
   (SHA-256: dcb7ed5c18d07165d7413d53911911f52b6b0d7179e3af77f0d0c567c486f4be)
-- License: MIT; notice as PORT-2026-021
+- License: MIT; notice as PORT-2026-023
 - Destination: deploy/helm/donat/templates/_helpers.tpl
 - Adaptation: kept and renamed `name`, `fullname` (plus the common
   "release name already contains the chart name" rule), `image`,
@@ -1273,7 +1360,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
   `default` (with its reasoning), the `podLabels` selector-collision refusal,
   and `envFrom`, which now takes `envConfigMaps`, `secrets.existingSecret`
   and `secrets.extraSecrets`. The PDB helper moved into its template
-  (PORT-2026-026). New and donat's own: `donat.checks` (every render-time
+  (PORT-2026-028). New and donat's own: `donat.checks` (every render-time
   refusal), `donat.credentialPattern` (names that end like a credential),
   `donat.publicUrl` (`DONAT_AUTH_PUBLIC_URL`, named once: https only for a
   host listed under `ingress.tls`, otherwise explicit),
@@ -1286,7 +1373,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
 - Green evidence: shared, above
 - Reviewer: pending
 
-### PORT-2026-024 — the workload: Deployment, Service, HPA
+### PORT-2026-026 — the workload: Deployment, Service, HPA
 
 - Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
 - Source: litellm/deploy/helm/litellm/templates/_workload.tpl
@@ -1297,7 +1384,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
   (SHA-256: 753d4eb74867624bdb53e580850bf43abc4c7baa0aad26600301b992e5535865) and
   templates/monolith/hpa.yaml
   (SHA-256: 0be5d5a7f8f4f30284b9e20aa7c499e7f655dd3d419b80806af38ec9d20631b4)
-- License: MIT; notice as PORT-2026-021
+- License: MIT; notice as PORT-2026-023
 - Destination: deploy/helm/donat/templates/deployment.yaml, service.yaml, hpa.yaml
 - Adaptation: kept the Deployment's shape (replicas omitted under an
   autoscaler, `minReadySeconds`, `strategy`, the config checksum annotation,
@@ -1317,12 +1404,12 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
 - Green evidence: shared, above
 - Reviewer: pending
 
-### PORT-2026-025 — the migration Job
+### PORT-2026-027 — the migration Job
 
 - Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
 - Source: litellm/deploy/helm/litellm/templates/migrations-job.yaml
   (SHA-256: 2d117e387471d3a59436f086083676a90cea8ba5cb33a34731bf6a58467c8c64)
-- License: MIT; notice as PORT-2026-021
+- License: MIT; notice as PORT-2026-023
 - Destination: deploy/helm/donat/templates/migrations-job.yaml (and the
   donat-only deploy/helm/donat/templates/configmaps.yaml it mounts)
 - Adaptation: kept the Helm pre-install/pre-upgrade hook with
@@ -1345,7 +1432,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
 - Green evidence: shared, above
 - Reviewer: pending
 
-### PORT-2026-026 — ServiceAccount, PDB, Ingress, NOTES, extra resources, README
+### PORT-2026-028 — ServiceAccount, PDB, Ingress, NOTES, extra resources, README
 
 - Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
 - Source: templates/serviceaccount.yaml
@@ -1362,7 +1449,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
   README.md
   (SHA-256: bb4145dce2cdc1918bec5d5a3f43bdd73520fd2a5c0224686d1165c8a1ff670b);
   all under litellm/deploy/helm/litellm/
-- License: MIT; notice as PORT-2026-021
+- License: MIT; notice as PORT-2026-023
 - Destination: deploy/helm/donat/templates/serviceaccount.yaml,
   poddisruptionbudget.yaml, ingress.yaml, NOTES.txt, extra-resources.yaml;
   deploy/helm/donat/README.md
@@ -1383,7 +1470,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
 - Green evidence: shared, above
 - Reviewer: pending
 
-### PORT-2026-027 — Terraform module layout, its test and the CI workflow
+### PORT-2026-029 — Terraform module layout, its test and the CI workflow
 
 - Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
 - Source: litellm/deploy/terraform/litellm/README.md
@@ -1397,7 +1484,7 @@ and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
   (SHA-256: 099ca3d23dda275d1892ea37d770ff87e8193e17ef78cd6c814b568048070eec);
   .github/workflows/test-terraform-modules.yml
   (SHA-256: d4451ccffc71d6ee721f2e4da23346b9cc25102ad530d7870ba2c4c212067b26)
-- License: MIT; notice as PORT-2026-021. (`litellm/deploy/terraform/provider/`
+- License: MIT; notice as PORT-2026-023. (`litellm/deploy/terraform/provider/`
   carries its own Apache-2.0 `LICENSE` and was not used.)
 - Destination: deploy/terraform/donat/versions.tf,
   deploy/terraform/donat/examples/default/{versions,providers}.tf,

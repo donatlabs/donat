@@ -48,6 +48,11 @@ donat auth user --email operator@example.com --role operator    # idempotent
 printf '%s\n' "$PASSWORD" | donat auth set-password --email operator@example.com
 ```
 
+A password set this way is one the operator knows, so the person must change it
+at their first sign-in: the session they get can only change the password until
+they do. For a stand that sets its own operator's password from `.env`, add
+`--no-change-required`.
+
 or, for a person rather than a stand, a link at which they choose their own
 password:
 
@@ -112,6 +117,19 @@ for a role you would give a stranger. Nothing checks that a registrant owns the
 address they typed, so nothing can restrict registration to a domain either —
 and an account somebody registered themselves is never linked to a single
 sign-on by its address, nor adopted by `donat auth user`.
+
+### Password rules
+
+By default a password needs a minimum length (`DONAT_AUTH_PASSWORD_MIN_LENGTH`,
+8) and nothing else — a long passphrase is what is worth allowing. When a
+business says "passwords must have a capital letter and a number", that is
+`DONAT_AUTH_PASSWORD_REQUIRE=uppercase,digit` (any of `uppercase`,
+`lowercase`, `digit`, `special`). "No passwords that have leaked" is
+`DONAT_AUTH_PASSWORD_BREACH_CHECK=true`: every password chosen is screened
+against a public breach list, of which only the first five characters of its
+hash leave the engine, and a password found breached at sign-in must be
+changed. Screening fails open — if the list cannot be reached, nobody is
+refused. Do not turn either on without the business asking.
 
 ### Somebody forgot their password
 
@@ -257,7 +275,9 @@ everything else.
 | `POST /auth/password` `{current_password, new_password}` | change the caller's own password; ends their other sessions |
 | `GET /auth/session` | who this request is |
 | `GET` / `POST /auth/logout` | sign out of this browser |
-| `POST /auth/logout/everywhere` | end every session of the caller's account — every browser, every connected application |
+| `POST /auth/logout/everywhere` | end every session of the caller's account — every browser, every connected application, every access key |
+| `GET /auth/applications`, `DELETE /auth/applications/{id}` | the applications the caller connected / end one |
+| `POST`, `GET /auth/keys`, `DELETE /auth/keys/{id}`, `POST /auth/keys/{id}/rotate` | the caller's own access keys (value shown once) |
 | `GET /sso/login?provider=…&redirect=/path` | start single sign-on |
 
 A screen over these already exists: `apps/ui` — see `donat-platform-ui`. Do not
@@ -282,10 +302,13 @@ changed). So:
 - **There are no scopes.** An approved agent can do what the person can do. To
   give an agent less, sign it in as an account whose role is granted less —
   that is a role and its permissions, declared like any other.
-- **There is no list of connected applications to revoke one from.** Ending an
-  agent's access is ending the person's sessions — "Sign out everywhere" on
-  their account screen, or a changed password — or blocking the row. Each ends
-  every application they connected, at once.
+- **Each connection can be ended on its own.** The person sees their connected
+  applications (`GET /auth/applications`) and ends one
+  (`DELETE /auth/applications/{id}`); an application signs itself out at
+  `POST /oauth/revoke`. Either way its sessions stop on the next request.
+  "Sign out everywhere", a changed password or blocking the row still end all
+  of them at once. An application's session lives an hour
+  (`DONAT_AUTH_APPLICATION_SESSION_DURATION`) and renews itself.
 - **It needs the panel** — consent is a page — and the challenge is only sent
   when nothing else could answer the request: a deployment that serves MCP to
   `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` answers an unauthenticated client as that
@@ -293,8 +316,32 @@ changed). So:
 - **Behind a proxy, set `DONAT_AUTH_CLIENT_IP_HEADER`**, and have the proxy
   *write* that header rather than pass a client's own through: registration
   and the token endpoint are open to anybody and counted per client address.
-- A client that cannot do this flow still works the old way: send a session as
-  `Authorization: Bearer`.
+- **An agent with no browser** (on a server, over SSH, in CI) signs in with a
+  code (RFC 8628): it registers for the device grant — and for
+  `refresh_token` too, or it is handed no refresh token — and shows
+  `XXXX-XXXX`. The engine serves the whole flow; the screen the person types
+  the code into is the panel's `/device` page, which a panel has to provide.
+  Until yours does, the person approves from a browser where they are signed
+  in, with `POST /oauth/device` and `{"user_code": "XXXX-XXXX", "approve": true}`.
+- **A program with no person in front of it** uses an access key: a person
+  issues one for themselves on their account (`POST /auth/keys`), or an
+  operator issues one for a service account at deploy time
+  (`donat auth user --email ci@… --role ci_reader`, then
+  `donat auth key --email ci@… --name nightly`). A key is a session the engine
+  signed for that row's one role, with an expiry (1–365 days), rotation with a
+  grace period, and revocation; it ends when its person's sessions end. Give
+  the service account a role granted exactly what the job needs.
+  `donat auth set-password` ends the row's sessions, keys and connections too,
+  and a stand that runs it on every `docker compose up` does that to its
+  operator at every start — so issue keys for a separate service-account row,
+  never for the operator a stand re-passwords.
+- **To admit only named clients**, set `DONAT_AUTH_ALLOWED_CLIENTS` to the
+  redirect-address prefixes you trust (and `device` for code sign-in);
+  registration and every later use check it — the consent screen, the device
+  page, and the token endpoint, so a client the list stops naming can no
+  longer renew or collect a code either.
+- A client that cannot do any of this still works the old way: send a session
+  as `Authorization: Bearer`.
 
 ## Somebody else's tokens
 

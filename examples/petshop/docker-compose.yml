@@ -148,6 +148,9 @@ services:
       # The demo password every account below starts with. Change it for
       # anything beyond a demo — or better, invite real people instead:
       #   donat auth invite --email … --role …
+      # `--no-change-required` keeps the demo accounts usable as they are; a
+      # password set from the command line is otherwise one the person must
+      # change at their next sign-in.
       PETSHOP_DEMO_PASSWORD: petshop-demo-password
     entrypoint:
       - /bin/sh
@@ -155,7 +158,7 @@ services:
       - |
         person() {
           donat auth user --email "$$1" --role "$$2" $${3:+--user-id "$$3"} > /dev/null
-          printf '%s\n' "$$PETSHOP_DEMO_PASSWORD" | donat auth set-password --email "$$1" > /dev/null
+          printf '%s\n' "$$PETSHOP_DEMO_PASSWORD" | donat auth set-password --email "$$1" --no-change-required > /dev/null
         }
         person alice@example.com customer customer-1
         person bob@example.com   customer customer-2

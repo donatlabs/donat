@@ -24,6 +24,7 @@ mod action_webhook;
 pub mod browser;
 pub mod cron_webhook;
 pub mod idp_stub;
+pub mod journal;
 pub mod object_store;
 mod remote_graphql;
 
@@ -3831,6 +3832,7 @@ mod tests {
             "actions",
             "agg_relay_introspection",
             "auth_env",
+            "auth_keys",
             "auth_login",
             "commands",
             "connectors",

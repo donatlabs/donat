@@ -37,6 +37,13 @@ pub const CLIENT_LIMIT: usize = 100;
 /// apply; the one that holds across replicas is the table's
 /// (`users::start_recovery`).
 pub const RECOVERY_LIMIT: usize = 3;
+/// Refused sign-ins journaled from one client network inside one window, on
+/// one replica. A refusal for the credentials is something anybody can cause
+/// for any address, and each would be a row in `donat.auth_event`; past this,
+/// the refusals are still refused and still counted, just not written down.
+/// Counted per network, not per address: an IPv6 client picks any of the
+/// addresses of its /64 (`super::client_network`).
+pub const JOURNAL_LIMIT: usize = 20;
 /// The window, in seconds.
 pub const WINDOW_SECONDS: u64 = 15 * 60;
 /// Past this many keys, the oldest half is forgotten. A flood of distinct
@@ -56,19 +63,31 @@ impl Throttle {
     /// All or nothing, under one lock: an attempt is either counted under all
     /// of its keys or under none.
     pub fn attempt(&self, keys: &[(&str, usize)], now: u64) -> Result<(), u64> {
+        self.attempt_within(keys, WINDOW_SECONDS, now)
+    }
+
+    /// [`Throttle::attempt`], over a window of `window` seconds instead of
+    /// [`WINDOW_SECONDS`].
+    ///
+    /// For a limit that is stated per some other span — starting a device
+    /// flow is bounded per minute. A key is always counted over the same
+    /// window: its attempts are pruned by whichever window it is asked about,
+    /// so one key asked about over two windows would be counted over the
+    /// shorter.
+    pub fn attempt_within(&self, keys: &[(&str, usize)], window: u64, now: u64) -> Result<(), u64> {
         let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         let mut retry_after = 0;
         for (key, limit) in keys {
             let Some(times) = attempts.get_mut(*key) else {
                 continue;
             };
-            times.retain(|at| now.saturating_sub(*at) < WINDOW_SECONDS);
+            times.retain(|at| now.saturating_sub(*at) < window);
             if times.len() >= *limit {
                 // The window frees a slot when enough of its oldest attempts
                 // have left it.
                 let mut sorted = times.clone();
                 sorted.sort_unstable();
-                let frees = sorted[sorted.len() - limit] + WINDOW_SECONDS;
+                let frees = sorted[sorted.len() - limit] + window;
                 retry_after = retry_after.max(frees.saturating_sub(now).max(1));
             }
         }
@@ -224,6 +243,20 @@ mod tests {
         assert!(!throttle.attempts.lock().unwrap().contains_key("pair"));
         // And forgiving what was never counted changes nothing.
         throttle.forgive("absent", 1);
+    }
+
+    #[test]
+    fn a_limit_may_be_counted_over_a_window_of_its_own() {
+        let throttle = Throttle::default();
+        for _ in 0..3 {
+            assert_eq!(throttle.attempt_within(&[("minute", 3)], 60, 1_000), Ok(()));
+        }
+        assert_eq!(
+            throttle.attempt_within(&[("minute", 3)], 60, 1_030),
+            Err(30),
+            "refused until the oldest attempt is a minute old"
+        );
+        assert_eq!(throttle.attempt_within(&[("minute", 3)], 60, 1_060), Ok(()));
     }
 
     #[test]

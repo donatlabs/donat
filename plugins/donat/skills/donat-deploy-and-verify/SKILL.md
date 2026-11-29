@@ -92,9 +92,13 @@ deploy time, beside `migrate`, not over HTTP:
 
 ```sh
 donat auth user --email operator@example.com --role operator     # idempotent
-printf '%s\n' "$PASSWORD" | donat auth set-password --email operator@example.com
+printf '%s\n' "$PASSWORD" | donat auth set-password --email operator@example.com --no-change-required
 donat auth invite --email someone@example.com --role staff       # prints a one-time link
 ```
+
+Without `--no-change-required`, a password set from the command line is one the
+operator knows, and its first sign-in may do nothing but change it; pass the
+flag only where the password is the operator's own (a stand's `.env`).
 
 `DONAT_AUTH_PUBLIC_URL` is the address a **browser** uses: sessions are issued
 in its name, `/sso/callback` on it is what a provider must have registered,

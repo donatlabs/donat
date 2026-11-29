@@ -1,0 +1,36 @@
+# The sign-in journal: what happened to whose account, and when.
+#
+# The engine writes a row for each sign-in and each refused one, a password
+# changed, every session ended, an application connected or ended, a device
+# approved, an access key issued or revoked. It writes them and nothing else
+# does: the table is append-only, and no role here may insert, change or
+# delete a row — a journal somebody can edit accounts for nothing.
+#
+# `operator` reads all of it, for the same reason it sees every person: it is
+# whoever runs this deployment and answers for who got in. A refused sign-in
+# carries the address that was typed, which may be nobody's — that is the
+# point of it, someone being guessed at shows up here — and never a password,
+# a token, a code or a link: the engine writes none of them.
+#
+# `filter: {}` means every event. An application with tenants bounds it to the
+# operator's own tenant's people, as it does every other table.
+table:
+  name: auth_event
+  schema: donat
+select_permissions:
+  - role: operator
+    permission:
+      columns:
+        - event_id
+        - at
+        - kind
+        - user_id
+        - email
+        - client_id
+        - key_id
+        - address
+        - detail
+      filter: {}
+      # How many refused sign-ins this week, by address: a count is the
+      # question a journal is asked most.
+      allow_aggregations: true

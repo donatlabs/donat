@@ -569,8 +569,8 @@ fn migrations_before_approval_requests() -> &'static Path {
             std::fs::copy(&path, dir.join(name)).expect("copy a migration");
         }
         assert_eq!(
-            left_out, 2,
-            "one migration creates donat.approval_request and one extends it"
+            left_out, 3,
+            "one migration creates donat.approval_request and two extend it"
         );
         dir
     })
@@ -3831,10 +3831,7 @@ fn an_approved_call_does_not_run_for_a_person_the_engine_has_locked_out_since() 
         let refused = approve(&s, "manager", "carol", &sale["id"]);
         assert_eq!(
             refusal(&refused),
-            format!(
-                "call `{}` cannot run: the session it was asked under has ended since — the account of the person who asked was blocked, given another role or tenant, or signed out everywhere",
-                sale["id"].as_str().unwrap()
-            ),
+            session_ended_since(&sale["id"]),
             "{suite}"
         );
         assert_eq!(pets(&s), before, "{suite}: nothing was written");
@@ -3862,6 +3859,261 @@ fn a_session_the_engine_did_not_issue_keeps_no_standing_to_check() {
         .map(|row| (row.get(0), row.get(1), row.get(2)))
         .expect("read the request");
     assert_eq!(kept, (None, None, None));
+    assert_eq!(kept_credentials(&s), (None, None));
+}
+
+/// What `approve_call` answers for a call whose asking session has ended
+/// since it was asked.
+fn session_ended_since(id: &Json) -> String {
+    format!(
+        "call `{}` cannot run: the session it was asked under has ended since — the account of the person who asked was blocked, given another role or tenant, or signed out everywhere, or the connection or access key it was asked through was ended",
+        id.as_str().expect("an id")
+    )
+}
+
+/// Where the conformance MCP client is sent back to, and the PKCE pair it
+/// holds.
+const OAUTH_REDIRECT: &str = "http://localhost:33418/callback";
+const OAUTH_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const OAUTH_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+/// An MCP client connected by the person whose session is `cookie`, through
+/// the engine's authorization server — registered, approved on the consent
+/// screen, its code exchanged: `(client id, tokens, connection id)`.
+fn connected_client(s: &donat_conformance::Running, cookie: &str) -> (String, Json, String) {
+    use donat_conformance::browser::{client, query_of};
+    let base = s.base_url();
+    let registered: Json = client()
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({ "client_name": "Conformance Agent", "redirect_uris": [OAUTH_REDIRECT] }))
+        .send()
+        .expect("register responds")
+        .json()
+        .expect("a JSON body");
+    let client_id = registered["client_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a client id: {registered}"))
+        .to_string();
+    let approved = client()
+        .post(format!("{base}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, cookie)
+        .json(&json!({
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": OAUTH_REDIRECT,
+            "code_challenge": OAUTH_CHALLENGE,
+            "code_challenge_method": "S256",
+            "state": "client-state",
+            "approve": true
+        }))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(approved.status().as_u16(), 200, "the person approves");
+    let approved: Json = approved.json().expect("a JSON body");
+    let code = query_of(approved["redirect_to"].as_str().expect("a redirect"))
+        .get("code")
+        .expect("a code")
+        .clone();
+    let tokens: Json = client()
+        .post(format!("{base}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", OAUTH_REDIRECT),
+            ("code_verifier", OAUTH_VERIFIER),
+        ])
+        .send()
+        .expect("token responds")
+        .json()
+        .expect("a JSON body");
+    assert!(tokens["access_token"].is_string(), "{tokens}");
+    let listed: Json = client()
+        .get(format!("{base}/auth/applications"))
+        .header(reqwest::header::COOKIE, cookie)
+        .send()
+        .expect("applications responds")
+        .json()
+        .expect("a JSON body");
+    let grant = listed["applications"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the connection is listed: {listed}"))
+        .to_string();
+    (client_id, tokens, grant)
+}
+
+/// The connection and the access key a waiting request was kept with.
+fn kept_credentials(s: &donat_conformance::Running) -> (Option<String>, Option<String>) {
+    database(s)
+        .query_one(
+            "SELECT engine_grant_id::text, engine_key_id::text FROM donat.approval_request",
+            &[],
+        )
+        .map(|row| (row.get(0), row.get(1)))
+        .expect("read the request")
+}
+
+#[test]
+fn an_approved_call_does_not_run_once_the_connection_it_was_asked_through_has_ended() {
+    // alice connects an MCP client, and her agent asks through it to sell
+    // Bella. Before a manager approves, the connection ends — alice ends it
+    // from her list of applications, or the client revokes its own token. Her
+    // own row still stands; the session the call was asked under does not.
+    // The approval is refused, nothing is written, and the request still
+    // waits. Left alone, the same request is made.
+    for (ending, suite) in [
+        (None, "mcp_supervision_grant_kept"),
+        (Some("applications"), "mcp_supervision_grant_ended"),
+        (Some("revoke"), "mcp_supervision_grant_revoked"),
+    ] {
+        use donat_conformance::browser::client;
+        let s = served_full(suite, served_mcp(), served_databases(), &AUTH_ENV);
+        let cookie = signed_in(&s, "alice@example.test", "clerk", "alice");
+        let (client_id, tokens, grant) = connected_client(&s, &cookie);
+        let bearer = format!("Bearer {}", tokens["access_token"].as_str().unwrap());
+        let sale = waiting(&call_tool_with(
+            &s,
+            &[("Authorization", &bearer)],
+            "sell_pet_tool",
+            json!({ "id": 2, "price": 420 }),
+        ));
+        assert_eq!(
+            kept_credentials(&s),
+            (Some(grant.clone()), None),
+            "{suite}: the connection is kept"
+        );
+        let (before, audited) = (pets(&s), audits(&s, 2));
+        match ending {
+            None => {
+                let approved = approve(&s, "manager", "carol", &sale["id"]);
+                assert_eq!(approved["isError"], json!(false), "{approved}");
+                assert_eq!(pets(&s)[1].3, "sold");
+                assert_eq!(decision(&s, &sale["id"]).0, "executed");
+                continue;
+            }
+            Some("applications") => {
+                let ended = client()
+                    .delete(format!("{}/auth/applications/{grant}", s.base_url()))
+                    .header(reqwest::header::COOKIE, &cookie)
+                    .send()
+                    .expect("the engine responds");
+                assert_eq!(ended.status().as_u16(), 204, "{suite}");
+            }
+            Some(_) => {
+                let revoked = client()
+                    .post(format!("{}/oauth/revoke", s.base_url()))
+                    .form(&[
+                        ("token", tokens["refresh_token"].as_str().unwrap()),
+                        ("client_id", client_id.as_str()),
+                    ])
+                    .send()
+                    .expect("the engine responds");
+                assert_eq!(revoked.status().as_u16(), 200, "{suite}");
+                assert_eq!(
+                    count(&s, "donat.auth_grant"),
+                    0,
+                    "{suite}: the connection ended"
+                );
+            }
+        }
+        let refused = approve(&s, "manager", "carol", &sale["id"]);
+        assert_eq!(
+            refusal(&refused),
+            session_ended_since(&sale["id"]),
+            "{suite}"
+        );
+        assert_eq!(pets(&s), before, "{suite}: nothing was written");
+        assert_eq!(
+            audits(&s, 2),
+            audited,
+            "{suite}: the database changed nothing"
+        );
+        assert_eq!(decision(&s, &sale["id"]).0, "pending", "{suite}");
+    }
+}
+
+#[test]
+fn an_approved_call_does_not_run_once_the_access_key_it_was_asked_with_has_ended() {
+    // alice issues herself an access key, and her agent asks with it to sell
+    // Bella. Before a manager approves, the key ends — alice revokes it, or
+    // its row reaches its expiry. Her own row still stands; the key the call
+    // was asked with does not. The approval is refused, nothing is written,
+    // and the request still waits. Left alone, the same request is made.
+    for (ending, suite) in [
+        (None, "mcp_supervision_key_kept"),
+        (Some("revoke"), "mcp_supervision_key_revoked"),
+        (Some("expire"), "mcp_supervision_key_expired"),
+    ] {
+        use donat_conformance::browser::client;
+        let s = served_full(suite, served_mcp(), served_databases(), &AUTH_ENV);
+        let cookie = signed_in(&s, "alice@example.test", "clerk", "alice");
+        let issued = client()
+            .post(format!("{}/auth/keys", s.base_url()))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({ "name": "agent", "expires_in_days": 30 }))
+            .send()
+            .expect("the engine responds");
+        assert_eq!(issued.status().as_u16(), 201, "{suite}: a key is issued");
+        let issued: Json = issued.json().expect("a JSON body");
+        let key_id = issued["id"].as_str().expect("an id").to_string();
+        let bearer = format!("Bearer {}", issued["key"].as_str().expect("the key"));
+        let sale = waiting(&call_tool_with(
+            &s,
+            &[("Authorization", &bearer)],
+            "sell_pet_tool",
+            json!({ "id": 2, "price": 420 }),
+        ));
+        assert_eq!(
+            kept_credentials(&s),
+            (None, Some(key_id.clone())),
+            "{suite}: the key is kept"
+        );
+        let (before, audited) = (pets(&s), audits(&s, 2));
+        match ending {
+            None => {
+                let approved = approve(&s, "manager", "carol", &sale["id"]);
+                assert_eq!(approved["isError"], json!(false), "{approved}");
+                assert_eq!(pets(&s)[1].3, "sold");
+                assert_eq!(decision(&s, &sale["id"]).0, "executed");
+                continue;
+            }
+            Some("revoke") => {
+                let revoked = client()
+                    .delete(format!("{}/auth/keys/{key_id}", s.base_url()))
+                    .header(reqwest::header::COOKIE, &cookie)
+                    .send()
+                    .expect("the engine responds");
+                assert!(
+                    revoked.status().is_success(),
+                    "{suite}: {}",
+                    revoked.status()
+                );
+            }
+            Some(_) => {
+                database(&s)
+                    .execute(
+                        "UPDATE donat.auth_key SET created_at = now() - interval '2 seconds', \
+                                expires_at = now() - interval '1 second' \
+                          WHERE key_id = $1::text::uuid",
+                        &[&key_id],
+                    )
+                    .expect("expire the key");
+            }
+        }
+        let refused = approve(&s, "manager", "carol", &sale["id"]);
+        assert_eq!(
+            refusal(&refused),
+            session_ended_since(&sale["id"]),
+            "{suite}"
+        );
+        assert_eq!(pets(&s), before, "{suite}: nothing was written");
+        assert_eq!(
+            audits(&s, 2),
+            audited,
+            "{suite}: the database changed nothing"
+        );
+        assert_eq!(decision(&s, &sale["id"]).0, "pending", "{suite}");
+    }
 }
 
 #[test]

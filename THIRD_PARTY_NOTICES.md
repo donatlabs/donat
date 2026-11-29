@@ -171,7 +171,41 @@ translation of its.
   metadata, and changed as the register records. Each Rust file that holds
   translated code says so in one line near its top.
 
+
 ### LiteLLM (MIT)
+
+Parts of `crates/server/src/auth/password.rs`, `crates/server/src/auth/device.rs`
+and of the login in `crates/server/src/auth/mod.rs` are Rust translations of functions from
+LiteLLM (<https://github.com/BerriAI/litellm>, commit
+`6d8c2e009e512c0932b6577f0fa4dcbaff4528be`), whose code outside its `enterprise/` directory is licensed
+under the MIT License. Nothing under `enterprise/` was read. The engine's own
+login follows the same project's sign-in behaviour, recorded as a behaviour
+reference only.
+
+- Copyright (c) 2023 Berri AI
+- License: MIT —
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+- What was taken, from which files and lines, each file's SHA-256, and what
+  was changed: register entries `LITELLM-SSO`, `LITELLM-AUTH` and
+  `PORT-2026-021` and `PORT-2026-022` in
+  `knowledgebase/declarative-saas/reference-porting-register.md`.
 
 The Helm chart in `deploy/helm/donat`, the Terraform module in
 `deploy/terraform/donat` (its `versions.tf`, the example's `versions.tf` and
@@ -186,11 +220,10 @@ The Helm chart in `deploy/helm/donat`, the Terraform module in
 not read and nothing from it is used. The chart carries a copy of this notice
 in `deploy/helm/donat/THIRD_PARTY_NOTICES.md`, so that a packaged chart has it.
 
-- Copyright (c) 2023 Berri AI
-- License: MIT. Full text below.
+- Copyright (c) 2023 Berri AI; the MIT License text is above.
 - What was taken, from which files, each file's SHA-256, and what was
-  changed: register entries `LITELLM-HELM` and `PORT-2026-021` …
-  `PORT-2026-027` in
+  changed: register entries `LITELLM-HELM` and `PORT-2026-023` …
+  `PORT-2026-029` in
   `knowledgebase/declarative-saas/reference-porting-register.md`.
 - These files were modified: the chart was cut down to one Deployment and
   rewritten around donat's own behaviour (its `serve`, `migrate` and
@@ -198,27 +231,3 @@ in `deploy/helm/donat/THIRD_PARTY_NOTICES.md`, so that a packaged chart has it.
   by reference only). The model configuration, master key, admin UI, cache,
   metrics and autoscaler integrations were not carried over. Each adapted file
   says so in one line near its top.
-
-```text
-MIT License
-
-Copyright (c) 2023 Berri AI
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```

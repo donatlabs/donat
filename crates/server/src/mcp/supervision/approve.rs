@@ -28,11 +28,14 @@
 //! is decided too, and not retried by the next approver.
 //!
 //! A request kept from a session this engine issued remembers the row it was
-//! issued for. Before the call runs, that row is read again and held to what
-//! every live request of that person is held to — still there, not blocked,
-//! the same role and tenant, sessions not ended since the session was issued
-//! — and the call is refused, nothing written, if it no longer stands. A
-//! session from an outside issuer or a hook names no row the engine holds.
+//! issued for, and the connection or access key it was asked through. Before
+//! the call runs, they are read again and held to what every live request of
+//! that person is held to — the row still there, not blocked, the same role
+//! and tenant, sessions not ended since the session was issued; the
+//! connection not ended; the key not revoked or expired, and its role still
+//! declared — and the call is refused, nothing written, if any no longer
+//! stands. A session from an outside issuer or a hook names no row the engine
+//! holds.
 //!
 //! A database error that says "not now" rather than "not this call" — a
 //! serialization failure, a deadlock, a lock or a statement that timed out —
@@ -134,7 +137,8 @@ struct Claimed {
     arguments: JsonMap<String, Json>,
     requester_role: String,
     session: JsonMap<String, Json>,
-    /// The row the session was issued for, when this engine issued it.
+    /// The row the session was issued for, and the connection or access key
+    /// it is, when this engine issued it.
     issued: Option<crate::auth::session::Issued>,
 }
 
@@ -193,7 +197,14 @@ async fn approve(
             role: requester_role.clone(),
             tenant: row.get("engine_tenant"),
             issued_at,
+            // What was kept is the person, when their session began, and the
+            // connection or access key it was asked under: each is read again
+            // before the call runs. Which application held the connection is
+            // not kept — the connection's row is what ends it.
             client: None,
+            grant: row.get("engine_grant_id"),
+            key: row.get("engine_key_id"),
+            password_change: false,
         });
     let claimed = Claimed {
         id,
@@ -210,7 +221,7 @@ async fn approve(
         && !crate::auth::still_stands(state, issued).await
     {
         return Err(format!(
-            "call `{id}` cannot run: the session it was asked under has ended since — the account of the person who asked was blocked, given another role or tenant, or signed out everywhere"
+            "call `{id}` cannot run: the session it was asked under has ended since — the account of the person who asked was blocked, given another role or tenant, or signed out everywhere, or the connection or access key it was asked through was ended"
         ));
     }
 

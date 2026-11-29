@@ -76,7 +76,7 @@ configures no provider. It reads a local metadata directory into the chart's
 mocked provider.
 
 The structure is adapted from an MIT-licensed chart; provenance is in
-[[declarative-saas/reference-porting-register]] (PORT-2026-021…027).
+[[declarative-saas/reference-porting-register]] (PORT-2026-023…029).
 
 ## Alternatives
 
