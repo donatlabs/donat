@@ -150,7 +150,7 @@ impl std::fmt::Display for BoundsError {
     }
 }
 
-fn is_session_variable(name: &str) -> bool {
+pub(crate) fn is_session_variable(name: &str) -> bool {
     name.get(..8)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-donat-"))
         || name

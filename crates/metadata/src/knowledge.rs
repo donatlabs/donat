@@ -910,7 +910,7 @@ fn ceiling(field: &str, bytes: usize, max: usize) -> Result<(), String> {
 }
 
 /// A field that is shown on one line: present, one line, within its ceiling.
-fn one_line(field: &str, value: &str, max: usize) -> Result<(), String> {
+pub(crate) fn one_line(field: &str, value: &str, max: usize) -> Result<(), String> {
     if value.trim().is_empty() || value.chars().any(is_line_ending) {
         return Err(format!("{field} must be one line of at most {max} bytes"));
     }

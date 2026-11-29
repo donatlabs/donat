@@ -4,6 +4,7 @@
 //! sqlgen) consumes these types and never re-reads YAML.
 
 pub mod bounds;
+pub mod cubes;
 pub mod documents;
 pub mod iam;
 pub mod ingest;
@@ -23,6 +24,10 @@ mod types;
 pub use bounds::{
     BoundsError, PermissionsMetadata, UnboundedPolicy, UnboundedReason, binds_caller,
     validate_permission_bounds,
+};
+pub use cubes::{
+    Aggregate, Cube, CubePermission, CubeRows, Dimension, METRIC_TOOL_NAMES, Measure, MemberKind,
+    Ratio, TimeDimension, cube_table, cubes_in_view, split_column_path,
 };
 pub use documents::{
     DOCUMENT_CAPABILITY, DocumentTemplate, DocumentTemplateBounds, DocumentTemplateError,
@@ -66,7 +71,7 @@ pub use recurrence::{
     RECURRENCE_OPERATIONS, RecurrenceDeclarationError, RecurrenceMetadata, RecurrencePolicy,
     parse_window_seconds, validate_recurrence_declarations,
 };
-pub use roles::{declared_roles, role_admitted};
+pub use roles::{declared_roles, role_admitted, select_permissions};
 pub use tenancy::{
     ColumnBinding, CrossTenantRead, SharedAccess, SubjectBinding, TableScope, TenancyBinding,
     TenancyDeclarationError, TenancyMetadata, TenancyTrust, TenantExemption, TenantKeyOverride,

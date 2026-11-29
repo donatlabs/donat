@@ -648,7 +648,15 @@ executed.
   not ported: hierarchies are not accepted. Everything else `validate_cubes`
   refuses here — names, ceilings, roles, `rows` — is donat's own.
 - Red test: donat-metadata `cubes::tests::ratio_naming_a_ratio_is_refused`
-- Green evidence: pending — recorded when the load slice lands
+- Green evidence: `cargo test -p donat-metadata --lib cubes::` on 2026-11-29 —
+  `test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 79 filtered
+  out`, among them `ratio_naming_a_ratio_is_refused`,
+  `ratio_naming_a_non_measure_is_refused`,
+  `the_table_must_be_tracked_in_one_postgres_source` and
+  `cubes_without_metrics_are_refused`. Red before the implementation: the same
+  command against a `validate_cubes` that accepted everything failed 34 of
+  these 44, each with `Ok(())` where a refusal was expected; the ten that
+  passed assert parsing only.
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-012 — cube declaration shape
@@ -667,7 +675,13 @@ executed.
   `description`, `time_zone` and `permissions` with `rows` are added; unknown
   keys are refused, where upstream ignores them.
 - Red test: donat-metadata `cubes::tests::unknown_key_is_refused`
-- Green evidence: pending — recorded when the load slice lands
+- Green evidence: the run recorded under PORT-2026-011, among them
+  `unknown_key_is_refused` (upstream's `hierarchies`, `type` and `expression`
+  are each an unknown field), `rows_is_required_on_every_role`,
+  `a_cube_survives_serialization` and `a_cube_may_live_in_a_file_of_its_own`.
+  These assert the shape of the types and were green as soon as the types
+  existed; before `crates/metadata/src/cubes.rs` existed the crate did not
+  compile them.
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-013 — metric tool interface and the row-cap probe
