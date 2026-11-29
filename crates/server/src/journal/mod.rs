@@ -481,6 +481,7 @@ fn engine_tools() -> impl Iterator<Item = &'static str> {
         .chain(cubes::METRIC_TOOL_NAMES.iter())
         .chain(supervision::SUPERVISION_TOOL_NAMES.iter())
         .chain(journal::JOURNAL_TOOL_NAMES.iter())
+        .chain([donat_metadata::upstreams::DESCRIBE_UPSTREAMS].iter())
         .copied()
 }
 
@@ -935,6 +936,7 @@ mod tests {
             "list_skills",
             "read_skill_file",
             "list_my_calls",
+            "describe_upstreams",
         ] {
             assert!(known.contains(name), "{name} is not journalled by name");
         }

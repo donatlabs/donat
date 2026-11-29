@@ -64,7 +64,10 @@ ceiling and tenancy, because the call is an ordinary `tools/call`.
 - per-person OAuth credentials (`holder: person`);
 - `approval:` on an upstream tool, which needs the two-transaction "at most
   once" dispatch;
-- the engine tool `describe_upstreams`, and a panel screen built on it.
+- ~~the engine tool `describe_upstreams`, and a panel screen built on it~~ —
+  added 2026-11-30: listed to a role given an upstream tool, answered from the
+  pinned catalogue with no call to any server, and shown on the panel's
+  Agent → Servers screen.
 
 **Sessions.** A call opens a fresh MCP session each time, with no session
 cache yet.

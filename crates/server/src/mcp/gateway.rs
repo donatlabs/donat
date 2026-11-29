@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use donat_metadata::upstreams::{McpUpstream, McpUpstreamTool};
+use donat_metadata::upstreams::{DESCRIBE_UPSTREAMS, McpUpstream, McpUpstreamTool};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
 use super::{json_encoded_len, mcp_role_allowed, sanitize_tool_message, tool_err};
@@ -66,6 +66,78 @@ pub(crate) fn tool_defs(metadata: &donat_metadata::Metadata, role: &str) -> Vec<
         }
     }
     defs
+}
+
+/// The upstream tools `role` is given, by upstream, in declaration order.
+fn given<'a>(
+    metadata: &'a donat_metadata::Metadata,
+    role: &str,
+) -> Vec<(&'a McpUpstream, Vec<&'a McpUpstreamTool>)> {
+    metadata
+        .mcp
+        .upstreams
+        .iter()
+        .map(|upstream| {
+            let tools = upstream
+                .tools
+                .iter()
+                .filter(|tool| mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, role))
+                .filter(|tool| upstream.pinned(&tool.upstream).is_some())
+                .collect::<Vec<_>>();
+            (upstream, tools)
+        })
+        .filter(|(_, tools)| !tools.is_empty())
+        .collect()
+}
+
+/// `describe_upstreams`, for a role given at least one upstream tool: which
+/// servers it reaches and what each was pinned as. Read from the pinned
+/// catalogue alone; no server is called.
+pub(crate) fn describe_def(metadata: &donat_metadata::Metadata, role: &str) -> Option<Json> {
+    if given(metadata, role).is_empty() {
+        return None;
+    }
+    Some(json!({
+        "name": DESCRIBE_UPSTREAMS,
+        "title": "Describe connected servers",
+        "description": "List the company MCP servers your tools reach through this deployment: each server's name, host, what it said it was when it was pinned and when, and the tools of it you are given, each with whether it only reads. Nothing is called. Returns {\"upstreams\": [...]}.",
+        "annotations": {
+            "title": "Describe connected servers",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    }))
+}
+
+/// The answer of `describe_upstreams` for `role`.
+pub(crate) fn describe(metadata: &donat_metadata::Metadata, role: &str) -> Json {
+    let upstreams: Vec<Json> = given(metadata, role)
+        .into_iter()
+        .map(|(upstream, tools)| {
+            let pin = upstream.pin.as_ref();
+            json!({
+                "name": upstream.name,
+                "host": url::Url::parse(&upstream.url).ok().and_then(|url| url.host_str().map(str::to_string)),
+                "server": pin.and_then(|pin| pin.server.as_ref()).map(|server| json!({ "name": server.name, "version": server.version })),
+                "pinned_at": pin.map(|pin| pin.pinned_at.clone()),
+                "protocol_version": pin.map(|pin| pin.protocol_version.clone()),
+                "tools": tools.iter().map(|tool| {
+                    let pinned = upstream.pinned(&tool.upstream);
+                    json!({
+                        "name": tool.name,
+                        "upstream": tool.upstream,
+                        "title": tool.title,
+                        "description": tool.description.clone().or_else(|| pinned.and_then(|pinned| pinned.description.clone())),
+                        "reads_only": tool.reads_only,
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({ "upstreams": upstreams })
 }
 
 /// The semaphore of each upstream, per replica.
@@ -421,6 +493,17 @@ pub(crate) async fn call(
     name: &str,
     params: &Json,
 ) -> Option<Json> {
+    if name == DESCRIBE_UPSTREAMS {
+        let engine = state.engine.read().await;
+        if describe_def(&engine.metadata, &session.role).is_none() {
+            return Some(tool_err("tool is not available for this role", None));
+        }
+        if let Err(message) = super::tool_arguments(params, &[]) {
+            return Some(tool_err(message, None));
+        }
+        let result = describe(&engine.metadata, &session.role);
+        return Some(crate::mcp::context::tools::tool_result(result));
+    }
     let (upstream, tool, allowed) = {
         let engine = state.engine.read().await;
         let metadata = &engine.metadata;

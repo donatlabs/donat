@@ -61,7 +61,7 @@ mod reach;
 mod schema_text;
 mod search;
 pub(crate) mod skills;
-mod tools;
+pub(crate) mod tools;
 
 pub(crate) use examples::prove_call;
 pub(crate) use memory::{

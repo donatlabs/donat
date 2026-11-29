@@ -35,6 +35,10 @@ fn default_concurrency() -> u32 {
     DEFAULT_MAX_CONCURRENT
 }
 
+/// The engine's tool that says which company MCP servers a role reaches
+/// through the gateway, listed to a role given at least one of their tools.
+pub const DESCRIBE_UPSTREAMS: &str = "describe_upstreams";
+
 /// One MCP server a deployment publishes tools of.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -815,6 +815,11 @@ pub(crate) fn reserved_tool_name(name: &str) -> Result<(), String> {
             "tool name `{name}` is reserved for the engine's supervision tools"
         ));
     }
+    if name == crate::upstreams::DESCRIBE_UPSTREAMS {
+        return Err(format!(
+            "tool name `{name}` is reserved for the engine's gateway tools"
+        ));
+    }
     if crate::journal::is_journal_tool_name(name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's journal tools"

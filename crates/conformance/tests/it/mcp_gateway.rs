@@ -205,6 +205,52 @@ fn an_upstream_tool_is_pinned_listed_and_called_with_the_deployments_credential(
             .all(|tool| tool["name"] != json!("jira_search"))
     );
 
+    // Which servers the role reaches, from the pinned catalogue: listed to a
+    // role given an upstream tool, and to no other.
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == json!("describe_upstreams"))
+    );
+    assert!(
+        list("viewer")
+            .iter()
+            .all(|tool| tool["name"] != json!("describe_upstreams"))
+    );
+    let describe = |role: &str| {
+        let (_, resp) = s.post(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "describe_upstreams", "arguments": {} } }),
+            &as_role(role),
+        );
+        resp["result"].clone()
+    };
+    let calls_before = seen.lock().unwrap().len();
+    let described = describe("user");
+    assert_eq!(described["isError"], json!(false), "{described}");
+    let upstream = &described["structuredContent"]["upstreams"][0];
+    assert_eq!(upstream["name"], json!("jira"));
+    assert_eq!(upstream["host"], json!("127.0.0.1"));
+    assert_eq!(
+        upstream["server"],
+        json!({ "name": "stub-jira", "version": "1.0" })
+    );
+    assert_eq!(upstream["protocol_version"], json!("2025-06-18"));
+    assert_eq!(
+        upstream["tools"],
+        json!([{ "name": "jira_search", "upstream": "searchIssues", "title": "Search Jira",
+                 "description": "Search issues with plain text.", "reads_only": true }])
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        calls_before,
+        "describing calls no server"
+    );
+    assert_eq!(
+        describe("viewer")["content"][0]["text"],
+        json!("tool is not available for this role")
+    );
+
     let call = |role: &str, arguments: Json| {
         let (status, resp) = s.post(
             "/mcp",
