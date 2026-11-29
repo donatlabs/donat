@@ -1882,6 +1882,100 @@ registry:
         );
     }
 
+    /// The shop's metadata with one more top-level section, judged by the
+    /// cube rules alone: tenancy and grants have rules of their own about a
+    /// deployment, and this fixture is not held to them here.
+    fn judged(cubes: &str, sections: serde_json::Value) -> Result<(), String> {
+        let mut metadata = load(CUBE).expect("the base deployment loads");
+        metadata.cubes = serde_yaml::from_str(cubes).expect("cubes parse");
+        if let Some(tenancy) = sections.get("tenancy") {
+            metadata.tenancy = Some(serde_json::from_value(tenancy.clone()).expect("tenancy"));
+        }
+        if let Some(iam) = sections.get("iam") {
+            metadata.iam = Some(serde_json::from_value(iam.clone()).expect("iam"));
+        }
+        validate_cubes(&metadata).map_err(|refusal| refusal.message)
+    }
+
+    fn tenancy_section() -> serde_json::Value {
+        serde_json::json!({
+            "source": "default",
+            "variable": "X-Donat-Tenant-Id",
+            "key": "tenant_id",
+            "registry": {
+                "table": { "schema": "public", "name": "tenant" },
+                "key": "id",
+                "status": { "column": "status", "serving": ["active"] }
+            }
+        })
+    }
+
+    #[test]
+    fn a_role_served_through_grants_declares_rows_own() {
+        // `staff` declares no filter, and is governed: what it reads is
+        // narrowed per caller by the grants it holds, at run time.
+        let sections = serde_json::json!({
+            "tenancy": tenancy_section(),
+            "iam": {
+                "source": "default",
+                "grants": {
+                    "table": { "schema": "public", "name": "iam_grant" },
+                    "subject": { "column": "user_id", "variable": "X-Donat-User-Id" },
+                    "tenant": { "column": "tenant_id" },
+                    "action": { "column": "action" }
+                },
+                "governed_roles": ["staff"]
+            }
+        });
+        assert_eq!(
+            judged(CUBE, sections.clone()),
+            Err(
+                "cube 'order_lines': role 'staff' declares rows: shared, but it is served through grants on public.order_item, which narrow its rows per caller; declare rows: own"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            judged(
+                &cube_with(
+                    "{ role: staff, rows: shared }",
+                    "{ role: staff, rows: own }"
+                ),
+                sections
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_cross_tenant_read_bounds_rows_to_the_caller() {
+        // The tenant bound is replaced by a bound on the caller, so the
+        // number is the caller's own even though the filter says nothing.
+        let mut tenancy = tenancy_section();
+        tenancy["cross_tenant_reads"] = serde_json::json!([{
+            "table": { "schema": "public", "name": "order_item" },
+            "role": "staff",
+            "scoped_by": { "column": "buyer_id", "variable": "X-Donat-User-Id" }
+        }]);
+        let sections = serde_json::json!({ "tenancy": tenancy });
+        assert_eq!(
+            judged(CUBE, sections.clone()),
+            Err(
+                "cube 'order_lines': role 'staff' declares rows: shared, but its select permission on public.order_item bounds rows to the caller; declare rows: own"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            judged(
+                &cube_with(
+                    "{ role: staff, rows: shared }",
+                    "{ role: staff, rows: own }"
+                ),
+                sections
+            ),
+            Ok(())
+        );
+    }
+
     #[test]
     fn views_are_sorted_by_name() {
         let cubes = format!(

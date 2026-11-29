@@ -633,7 +633,23 @@ executed.
   value in the declared zone. Filter values are typed against the dimension
   instead of carried as an untagged JSON value.
 - Red test: donat-schema `metrics::tests::validate_request_follows_the_reference_order`
-- Green evidence: pending — recorded when the planner slice lands
+- Green evidence: `cargo test -p donat-schema --lib metrics::` on 2026-11-29 —
+  `test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 35 filtered
+  out`, among them `validate_request_follows_the_reference_order`,
+  `filter_values_are_typed_by_dimension`, `contains_escapes_like_wildcards`,
+  `date_range_is_half_open_on_wall_clock`,
+  `default_order_is_first_time_dimension_then_groups`,
+  `explicit_order_then_remaining_groups`,
+  `a_time_dimension_among_the_dimensions_is_its_raw_wall_clock_value` and
+  `an_unknown_and_a_forbidden_cube_are_refused_alike`. Red: the same command
+  with `validate_metric_request` accepting every request, the filter typing
+  answering one fixed comparison and `plan_metric` returning an empty query
+  failed 17 of the 33 tests there were then — every test of the request and of
+  the plan. That run was made after the fact, by switching those three off in a
+  finished implementation; the sixteen that passed are the catalog checks of
+  the slice before and the vocabulary test. End to end, `cargo test -p donat-sqlgen
+  --test metric planned` plans requests for a role, renders them and runs
+  them against Postgres: `test result: ok. 5 passed`.
 - Reviewer: pending — the independent review of the whole feature range
   (CLAUDE.md, "Quality Review at Feature Completion")
 
@@ -654,14 +670,16 @@ executed.
   refuses here — names, ceilings, roles, `rows` — is donat's own.
 - Red test: donat-metadata `cubes::tests::ratio_naming_a_ratio_is_refused`
 - Green evidence: `cargo test -p donat-metadata --lib cubes::` on 2026-11-29 —
-  `test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 79 filtered
+  `test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 79 filtered
   out`, among them `ratio_naming_a_ratio_is_refused`,
   `ratio_naming_a_non_measure_is_refused`,
   `the_table_must_be_tracked_in_one_postgres_source` and
   `cubes_without_metrics_are_refused`. Red before the implementation: the same
-  command against a `validate_cubes` that accepted everything failed 34 of
-  these 44, each with `Ok(())` where a refusal was expected; the ten that
-  passed assert parsing only.
+  command against a `validate_cubes` that accepted everything failed 34 of the
+  44 tests there were then, each with `Ok(())` where a refusal was expected;
+  the ten that passed assert parsing only. The two tests added since, about a
+  role served through grants and a cross-tenant read, were written beside the
+  code they test and are green evidence only.
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-012 — cube declaration shape
@@ -699,10 +717,15 @@ executed.
   (SHA-256: dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
 - Destination: crates/server/src/mcp/metrics.rs — **planned, not landed**. The
-  half of the probe that is arithmetic, the default of 1,000 and the maximum of
-  10,000 applied to a requested limit, lands earlier in
-  crates/schema/src/metrics.rs (`plan_metric`), and the cap plus one in
-  crates/sqlgen/src/lib.rs (`Ctx::metric_expr`).
+  half of the probe that is arithmetic has landed: the default of 1,000 and
+  the maximum of 10,000 applied to a requested limit, with zero a limit and
+  not "no limit", in crates/schema/src/metrics.rs (`plan_metric`,
+  `DEFAULT_ROW_LIMIT`, `MAX_ROW_LIMIT`; donat-schema
+  `metrics::tests::the_row_limit_defaults_and_is_capped`), and the cap plus
+  one, the trimming and `truncated` in crates/sqlgen/src/lib.rs
+  (`Ctx::metric_expr`; donat-sqlgen `metric_order_ties_and_probe`,
+  `metric_zero_limit_probes_one_row`,
+  `the_cap_trims_and_says_so_and_a_page_is_a_page`).
 - Adaptation: D7, D8; translated for the probe and the argument checks, taken
   as interface for the tool names, arguments and result keys. To be completed
   when the tools land.

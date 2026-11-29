@@ -389,6 +389,19 @@ impl MetricQuery {
     pub fn slot(index: usize) -> String {
         format!("v{index}")
     }
+
+    /// The keys of one result row, in order: the groups, then the measures.
+    pub fn columns(&self) -> Vec<String> {
+        self.groups
+            .iter()
+            .map(|group| group.alias.clone())
+            .chain(
+                self.measures
+                    .iter()
+                    .map(|measure| measure.alias().to_string()),
+            )
+            .collect()
+    }
 }
 
 /// One value projected from each visible row.

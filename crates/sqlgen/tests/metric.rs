@@ -1046,3 +1046,501 @@ fn a_metric_has_only_a_postgres_renderer() {
         donat_backend::AnyDialect::Sqlite(donat_backend::SqliteDialect),
     );
 }
+
+// ------------------------------------------------- a request, end to end
+
+/// The conformance deployment's cube and roles, over the temporary tables:
+/// a request is planned for a role, rendered, and run. This is the path a
+/// metric tool takes, without the tool.
+mod planned {
+    use std::collections::{BTreeMap, HashMap};
+
+    use donat_catalog::{Catalog, ColumnInfo, ForeignKey, RelationKind, TableInfo};
+    use donat_ir::{RootField, TimeGrain};
+    use donat_metadata::Metadata;
+    use donat_schema::{
+        FilterOperator, FilterValue, MetricFilter, MetricOrderBy, MetricRequest,
+        MetricTimeDimension, Planner, Session, SortDirection,
+    };
+    use serde_json::{Value as Json, json};
+
+    use super::{SALES, TEMP, postgres_client};
+
+    fn col(name: &str, pg_type: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            pg_type: pg_type.to_string(),
+            pg_typmod: -1,
+            native_type: None,
+            nullable: true,
+            has_default: false,
+        }
+    }
+
+    fn catalog() -> Catalog {
+        let mut tables = BTreeMap::new();
+        tables.insert(
+            format!("{TEMP}.region"),
+            TableInfo {
+                schema: TEMP.into(),
+                name: "region".into(),
+                relation_kind: RelationKind::Table,
+                columns: vec![col("id", "int4"), col("name", "text"), col("code", "text")],
+                primary_key: vec!["id".into()],
+                unique_keys: vec![],
+                foreign_keys: vec![],
+            },
+        );
+        tables.insert(
+            format!("{TEMP}.sale"),
+            TableInfo {
+                schema: TEMP.into(),
+                name: "sale".into(),
+                relation_kind: RelationKind::Table,
+                columns: vec![
+                    col("id", "int4"),
+                    col("customer_id", "text"),
+                    col("region_id", "int4"),
+                    col("status", "text"),
+                    col("amount", "numeric"),
+                    col("quantity", "int4"),
+                    col("sold_at", "timestamptz"),
+                    col("sold_on", "date"),
+                ],
+                primary_key: vec!["id".into()],
+                unique_keys: vec![],
+                foreign_keys: vec![ForeignKey {
+                    constraint_name: "sale_region_id_fkey".into(),
+                    column_mapping: BTreeMap::from([("region_id".into(), "id".into())]),
+                    referenced_schema: TEMP.into(),
+                    referenced_table: "region".into(),
+                }],
+            },
+        );
+        Catalog {
+            tables,
+            functions: BTreeMap::new(),
+        }
+    }
+
+    /// `manager` reads every sale and region. `customer` reads their own
+    /// sales, and a region's id and name where the region is not the southern
+    /// one. `member` is `customer` and `clerk`, who reads the status and
+    /// amount of delivered sales.
+    fn metadata() -> Metadata {
+        let select = |role: &str, columns: Json, filter: Json| {
+            json!({
+                "role": role,
+                "permission": { "columns": columns, "filter": filter, "allow_aggregations": true }
+            })
+        };
+        serde_json::from_value(json!({
+            "version": 3,
+            "sources": [{
+                "name": "default",
+                "kind": "postgres",
+                "configuration": {},
+                "tables": [
+                    {
+                        "table": { "schema": TEMP, "name": "region" },
+                        "select_permissions": [
+                            select("manager", json!("*"), json!({})),
+                            select("customer", json!(["id", "name"]), json!({ "code": { "_neq": "S-3" } })),
+                        ]
+                    },
+                    {
+                        "table": { "schema": TEMP, "name": "sale" },
+                        "object_relationships": [
+                            { "name": "region", "using": { "foreign_key_constraint_on": "region_id" } }
+                        ],
+                        "select_permissions": [
+                            select("manager", json!("*"), json!({})),
+                            select("customer", json!("*"), json!({ "customer_id": { "_eq": "X-Donat-User-Id" } })),
+                            select("clerk", json!(["id", "status", "amount"]), json!({ "status": { "_eq": "delivered" } })),
+                        ]
+                    }
+                ]
+            }],
+            "inherited_roles": [{ "role_name": "member", "role_set": ["customer", "clerk"] }],
+            "mcp": { "metrics": { "permissions": ["manager", "customer", "member"] } },
+            "cubes": [{
+                "name": "sales",
+                "table": { "schema": TEMP, "name": "sale" },
+                "measures": [
+                    { "name": "revenue", "aggregate": "sum", "column": "amount" },
+                    { "name": "units", "aggregate": "sum", "column": "quantity" },
+                    { "name": "sale_count", "aggregate": "count" },
+                    { "name": "customers", "aggregate": "count_distinct", "column": "customer_id" },
+                    { "name": "big_sales", "aggregate": "count", "filter": { "quantity": { "_gt": 1 } } },
+                    { "name": "average_sale", "ratio": { "numerator": "revenue", "denominator": "sale_count" } }
+                ],
+                "dimensions": [
+                    { "name": "status", "column": "status" },
+                    { "name": "region", "column": "region.name" },
+                    { "name": "quantity", "column": "quantity" }
+                ],
+                "time_dimensions": [
+                    { "name": "sold_at", "column": "sold_at", "time_zone": "America/New_York" },
+                    { "name": "sold_at_utc", "column": "sold_at", "time_zone": "UTC" },
+                    { "name": "sold_on", "column": "sold_on" }
+                ],
+                "permissions": [
+                    { "role": "manager", "rows": "shared" },
+                    { "role": "customer", "rows": "own" },
+                    { "role": "member", "rows": "shared" }
+                ]
+            }]
+        }))
+        .expect("fixture metadata")
+    }
+
+    fn session(role: &str, user: Option<&str>) -> Session {
+        Session {
+            role: role.to_string(),
+            vars: user
+                .map(|user| HashMap::from([("x-donat-user-id".to_string(), user.to_string())]))
+                .unwrap_or_default(),
+            backend_request: false,
+        }
+    }
+
+    fn request(measures: &[&str]) -> MetricRequest {
+        MetricRequest {
+            cube: "sales".to_string(),
+            measures: names(measures),
+            ..MetricRequest::default()
+        }
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn filter(dimension: &str, operator: FilterOperator, value: FilterValue) -> MetricFilter {
+        MetricFilter {
+            dimension: dimension.to_string(),
+            operator,
+            value: Some(value),
+        }
+    }
+
+    fn one(value: &str) -> FilterValue {
+        FilterValue::One(value.to_string())
+    }
+
+    /// Plan each request for its session, run the statements in one
+    /// transaction over the sales, and return `(columns, rows, truncated)`.
+    fn run(cases: Vec<(MetricRequest, Session)>) -> Vec<(Vec<String>, Json, bool)> {
+        let metadata = metadata();
+        let catalog = catalog();
+        let planner = Planner::for_source(&metadata, &metadata.sources[0], &catalog);
+        let mut client = postgres_client();
+        let mut tx = client.transaction().expect("begin");
+        tx.batch_execute(SALES).expect("create the sales");
+        tx.batch_execute("SET LOCAL TimeZone = 'Asia/Tokyo'")
+            .expect("set a session zone");
+        cases
+            .into_iter()
+            .map(|(request, session)| {
+                let root = planner
+                    .plan_metric(&request, &session)
+                    .unwrap_or_else(|error| panic!("the request must plan: {error:?}"));
+                let RootField::Metric { query, .. } = &root else {
+                    panic!("expected a metric root, got {root:?}");
+                };
+                let columns = query.columns();
+                // One root, one statement.
+                let sql = donat_sqlgen::operation_to_sql(std::slice::from_ref(&root));
+                assert_eq!(sql.matches(';').count(), 0, "{sql}");
+                let row = tx
+                    .query_one(&format!("SELECT ({sql})::text"), &[])
+                    .unwrap_or_else(|error| panic!("the statement must run: {error}\n{sql}"));
+                let text: String = row.get(0);
+                let value: Json = serde_json::from_str(&text).expect("the root is JSON");
+                let metric = &value["metric"];
+                (
+                    columns,
+                    metric["rows"].clone(),
+                    metric["truncated"]
+                        .as_bool()
+                        .expect("truncated is a boolean"),
+                )
+            })
+            .collect()
+    }
+
+    fn rows(cases: Vec<(MetricRequest, Session)>) -> Vec<Json> {
+        run(cases).into_iter().map(|(_, rows, _)| rows).collect()
+    }
+
+    #[test]
+    fn a_number_is_over_the_rows_the_caller_may_see() {
+        let by_region = MetricRequest {
+            dimensions: names(&["region"]),
+            ..request(&["revenue"])
+        };
+        let results = rows(vec![
+            (
+                request(&["revenue", "sale_count"]),
+                session("manager", None),
+            ),
+            // The same request, the same cube: each customer's own rows.
+            (
+                request(&["revenue", "sale_count"]),
+                session("customer", Some("c1")),
+            ),
+            (
+                request(&["revenue", "sale_count"]),
+                session("customer", Some("c2")),
+            ),
+            (
+                request(&["revenue", "sale_count"]),
+                session("customer", Some("nobody")),
+            ),
+            (by_region.clone(), session("manager", None)),
+            // `customer` may not see the southern region: c1's sale there
+            // falls into the null group; its name is never returned.
+            (by_region, session("customer", Some("c1"))),
+        ]);
+        assert_eq!(
+            results,
+            [
+                json!([{ "revenue": 270.5, "sale_count": 5 }]),
+                json!([{ "revenue": 150.0, "sale_count": 2 }]),
+                json!([{ "revenue": 50.0, "sale_count": 2 }]),
+                json!([{ "revenue": null, "sale_count": 0 }]),
+                json!([
+                    { "region": "North", "revenue": 130.0 },
+                    { "region": "South", "revenue": 120.5 },
+                    { "region": null, "revenue": 20.0 }
+                ]),
+                json!([
+                    { "region": "North", "revenue": 100.0 },
+                    { "region": null, "revenue": 50.0 }
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn measures_filters_and_ratios_compute_what_they_declare() {
+        let results = rows(vec![
+            (
+                request(&["big_sales", "average_sale", "customers", "units"]),
+                session("manager", None),
+            ),
+            (
+                MetricRequest {
+                    filters: vec![filter(
+                        "status",
+                        FilterOperator::In,
+                        FilterValue::Many(names(&["delivered", "placed"])),
+                    )],
+                    ..request(&["revenue"])
+                },
+                session("manager", None),
+            ),
+            // `%` is a percent sign: no status has one.
+            (
+                MetricRequest {
+                    filters: vec![filter("status", FilterOperator::Contains, one("%"))],
+                    ..request(&["revenue"])
+                },
+                session("manager", None),
+            ),
+            (
+                MetricRequest {
+                    filters: vec![filter("status", FilterOperator::StartsWith, one("del"))],
+                    ..request(&["revenue"])
+                },
+                session("manager", None),
+            ),
+            // A typed value: an integer compared as an integer.
+            (
+                MetricRequest {
+                    filters: vec![filter("quantity", FilterOperator::Gte, one("2"))],
+                    ..request(&["sale_count"])
+                },
+                session("manager", None),
+            ),
+            (
+                MetricRequest {
+                    filters: vec![MetricFilter {
+                        dimension: "region".to_string(),
+                        operator: FilterOperator::IsNull,
+                        value: None,
+                    }],
+                    ..request(&["revenue"])
+                },
+                session("manager", None),
+            ),
+            // A value that would be an injection is a value.
+            (
+                MetricRequest {
+                    filters: vec![filter("status", FilterOperator::Eq, one("x' OR '1'='1"))],
+                    ..request(&["sale_count"])
+                },
+                session("manager", None),
+            ),
+        ]);
+        assert_eq!(
+            results,
+            [
+                json!([{ "big_sales": 2, "average_sale": 54.1, "customers": 3, "units": 9 }]),
+                json!([{ "revenue": 240.5 }]),
+                json!([{ "revenue": null }]),
+                json!([{ "revenue": 170.0 }]),
+                json!([{ "sale_count": 2 }]),
+                json!([{ "revenue": 20.0 }]),
+                json!([{ "sale_count": 0 }]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_month_a_range_and_a_raw_time_are_read_in_the_declared_zone() {
+        let by = |dimension: &str, grain: TimeGrain, range: Option<(&str, &str)>| MetricRequest {
+            time_dimension: Some(MetricTimeDimension {
+                dimension: dimension.to_string(),
+                granularity: grain,
+                date_range: range.map(|(start, end)| (start.to_string(), end.to_string())),
+            }),
+            ..request(&["revenue", "sale_count"])
+        };
+        let manager = || session("manager", None);
+        let results = run(vec![
+            (by("sold_at", TimeGrain::Month, None), manager()),
+            (by("sold_at_utc", TimeGrain::Month, None), manager()),
+            (by("sold_on", TimeGrain::Month, None), manager()),
+            // Sale 3 is on the excluded end day.
+            (
+                by(
+                    "sold_at_utc",
+                    TimeGrain::Day,
+                    Some(("2024-02-01", "2024-02-10")),
+                ),
+                manager(),
+            ),
+            // The raw value, as wall-clock time in New York.
+            (
+                MetricRequest {
+                    dimensions: names(&["sold_at"]),
+                    filters: vec![filter("sold_at", FilterOperator::Lt, one("2024-02-01"))],
+                    ..request(&["sale_count"])
+                },
+                manager(),
+            ),
+        ]);
+        let month = |key: &str, month: &str, revenue: f64, count: u64| json!({ key: format!("2024-{month}-01T00:00:00"), "revenue": revenue, "sale_count": count });
+        assert_eq!(results[0].0, ["sold_at__month", "revenue", "sale_count"]);
+        assert_eq!(
+            results[0].1,
+            json!([
+                month("sold_at__month", "01", 150.0, 2),
+                month("sold_at__month", "02", 30.0, 1),
+                month("sold_at__month", "03", 90.5, 2)
+            ])
+        );
+        assert_eq!(
+            results[1].1,
+            json!([
+                month("sold_at_utc__month", "01", 100.0, 1),
+                month("sold_at_utc__month", "02", 80.0, 2),
+                month("sold_at_utc__month", "03", 90.5, 2)
+            ])
+        );
+        assert_eq!(
+            results[2].1,
+            json!([
+                month("sold_on__month", "01", 150.0, 2),
+                month("sold_on__month", "02", 30.0, 1),
+                month("sold_on__month", "03", 90.5, 2)
+            ])
+        );
+        assert_eq!(
+            results[3].1,
+            json!([{ "sold_at_utc__day": "2024-02-01T00:00:00", "revenue": 50.0, "sale_count": 1 }])
+        );
+        // 10:00 UTC on 15 January is 05:00 in New York; 04:30 UTC on
+        // 1 February is still 31 January there, and so before the bound.
+        assert_eq!(
+            results[4].1,
+            json!([
+                { "sold_at": "2024-01-15T05:00:00", "sale_count": 1 },
+                { "sold_at": "2024-01-31T23:30:00", "sale_count": 1 }
+            ])
+        );
+    }
+
+    #[test]
+    fn an_order_a_cap_and_an_offset_make_a_page() {
+        let top = |limit: u64, offset: u64| MetricRequest {
+            dimensions: names(&["status"]),
+            order_by: vec![MetricOrderBy {
+                member: "sale_count".to_string(),
+                direction: SortDirection::Desc,
+            }],
+            limit: Some(limit),
+            offset: Some(offset),
+            ..request(&["sale_count"])
+        };
+        let manager = || session("manager", None);
+        let results = run(vec![
+            (top(1, 0), manager()),
+            // `cancelled` and `placed` tie; the status breaks the tie.
+            (top(1, 1), manager()),
+            (top(1, 2), manager()),
+            (top(0, 0), manager()),
+        ]);
+        let page: Vec<(Json, bool)> = results
+            .into_iter()
+            .map(|(columns, rows, truncated)| {
+                assert_eq!(columns, ["status", "sale_count"]);
+                (rows, truncated)
+            })
+            .collect();
+        assert_eq!(
+            page,
+            [
+                (json!([{ "status": "delivered", "sale_count": 3 }]), true),
+                (json!([{ "status": "cancelled", "sale_count": 1 }]), true),
+                (json!([{ "status": "placed", "sale_count": 1 }]), false),
+                (json!([]), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inherited_role_never_counts_a_cell_it_cannot_see() {
+        // `member` is `customer` (c1's own sales, every column) and `clerk`
+        // (delivered sales, without `quantity`). It sees sales 1, 2 and 4;
+        // sale 4 is visible through `clerk` only, so its quantity is null:
+        // it is in no `quantity` group, in no sum, and passes no filter.
+        let member = || session("member", Some("c1"));
+        let results = rows(vec![
+            (
+                request(&["sale_count", "revenue", "units", "big_sales"]),
+                member(),
+            ),
+            (
+                MetricRequest {
+                    dimensions: names(&["quantity"]),
+                    ..request(&["sale_count"])
+                },
+                member(),
+            ),
+        ]);
+        assert_eq!(
+            results,
+            [
+                // Sale 4 has four units; a manager would be told 7 and 2.
+                json!([{ "sale_count": 3, "revenue": 170.0, "units": 3, "big_sales": 1 }]),
+                json!([
+                    { "quantity": 1, "sale_count": 1 },
+                    { "quantity": 2, "sale_count": 1 },
+                    { "quantity": null, "sale_count": 1 }
+                ]),
+            ]
+        );
+    }
+}

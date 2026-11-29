@@ -35,7 +35,11 @@ pub use commands::{
     validate_command_catalog, validate_command_source_catalog,
 };
 pub use introspection::execute_introspection;
-pub use metrics::validate_metric_catalog;
+pub use metrics::{
+    CubeTypes, DEFAULT_ROW_LIMIT, FilterOperator, FilterValue, MAX_ROW_LIMIT, METRIC_ROOT,
+    MetricFilter, MetricOrderBy, MetricRequest, MetricTimeDimension, SortDirection, TIME_GRAINS,
+    parse_time_grain, validate_metric_catalog,
+};
 pub use multi_source::{
     CompiledMultiSourceSchema, MultiSourcePlan, MultiSourcePlanner, QueryResponseSlot,
     SourceQueryPlan, execute_multi_source_introspection,
