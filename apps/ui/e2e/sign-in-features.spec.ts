@@ -135,3 +135,28 @@ test('an access key is shown once, works as its person, and stops when revoked',
   }).toPass({ timeout: 60_000 });
   await program.dispose();
 });
+
+test('the journal shows a refused sign-in, with the address that was typed, to the operator', async ({
+  page,
+  browser,
+}) => {
+  // Somebody guessing at an address nobody has.
+  const stranger = await browser.newPage();
+  const guessed = `nobody-${Date.now()}@example.test`;
+  await stranger.goto('/login');
+  await stranger.getByTestId('login-email').fill(guessed);
+  await stranger.getByTestId('login-password').fill('a guess at a password');
+  await stranger.getByTestId('login-submit').click();
+  await expect(stranger.getByTestId('login-error')).toBeVisible();
+  await stranger.close();
+
+  await signIn(page);
+  await page.goto('/journal');
+  await expect(page.getByRole('heading', { name: /sign-in journal/i })).toBeVisible();
+  const row = page.getByRole('row').filter({ hasText: guessed });
+  await expect(row).toContainText(/sign-in refused/i, { timeout: 30_000 });
+  // The operator's own sign-in is there too.
+  await expect(page.getByRole('row').filter({ hasText: /signed in/i }).first()).toBeVisible();
+  // Read-only: the engine writes it, nobody changes it.
+  await expect(page.getByRole('link', { name: /new event/i })).toHaveCount(0);
+});

@@ -5,6 +5,7 @@ import {
   CheckIcon,
   ChevronsUpDownIcon,
   DatabaseIcon,
+  HistoryIcon,
   LogOutIcon,
   MailIcon,
   MonitorIcon,
@@ -61,6 +62,7 @@ import { readTheme, saveTheme, type ThemeChoice } from './theme';
 const RESOURCE_ICONS: Record<string, LucideIcon> = {
   users: UsersIcon,
   invitations: MailIcon,
+  journal: HistoryIcon,
 };
 
 /** The product and the deployment this panel is looking at. */

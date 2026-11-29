@@ -99,7 +99,12 @@ test('an application a person allows is handed a session of theirs', async ({ pa
     data: listTools,
   });
   expect(answeredNow.status()).toBe(200);
-  expect((await answeredNow.json()).result.tools.length).toBeGreaterThan(0);
+  // Answered, not refused: a list, whatever is on it. How many tools a role
+  // is given is the deployment's `mcp.yaml`, not the login — the agent stand
+  // (`stack.sh up agent`) serves the pet shop's, which gives `operator` none.
+  const listed = await answeredNow.json();
+  expect(listed.error).toBeUndefined();
+  expect(Array.isArray(listed.result.tools)).toBe(true);
 
   // The code worked once.
   const again = await request.post(new URL(server.token_endpoint).pathname, {

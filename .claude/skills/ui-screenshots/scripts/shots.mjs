@@ -76,6 +76,9 @@ const SCREENS = [
   ['44-device-approved', 'The device is connected', 'What the person sees after allowing it.', 'auth'],
   ['45-key-issued', 'A new access key, shown once', 'The dialog block (dialog-1): the value with a copy button, said to be shown only now.', 'shell'],
   ['46-account-connections', 'Account: applications and keys', 'Two section cards of the account block (account-1): connected applications, access keys.', 'shell'],
+  ['47-journal', 'Sign-in journal', 'The table block (table-1), read-only: who, what happened, the address typed, from where, when.', 'data'],
+  ['48-journal-event', 'A journal event', 'The record view block (view-4): one event with its details; nothing to edit or delete.', 'data'],
+  ['49-user-journal', 'A person’s own journal', 'The person’s page gains a tab for their events, through the journal’s relation to people.', 'data'],
 ];
 
 const browser = await chromium.launch();
@@ -342,6 +345,21 @@ for (const theme of ['light', 'dark']) {
   await p.getByTestId('key-done').click();
   await p.getByTestId('key').first().waitFor();
   await shot(p, `${theme}-46-account-connections`, { fullPage: true });
+
+  // The sign-in journal: everything above left a row in it.
+  await p.goto(`${BASE}/journal`);
+  await p.getByRole('heading', { name: /sign-in journal/i }).waitFor();
+  await p.waitForTimeout(800);
+  await shot(p, `${theme}-47-journal`);
+  await p.locator('table tbody tr').first().locator('a').first().click();
+  await p.waitForURL(/\/journal\/[^/]+$/);
+  await shot(p, `${theme}-48-journal-event`);
+  await p.goto(`${BASE}/users`);
+  // The row's link, not the same address in the sidebar's user menu.
+  await p.locator('table').getByRole('link', { name: 'operator@example.com' }).click();
+  await p.waitForURL(/\/users\/[^/]+$/);
+  await p.getByRole('tab', { name: /sign-in journal/i }).click();
+  await shot(p, `${theme}-49-user-journal`);
   await ctx.close();
 
   // A password an operator typed (e2e/stack.sh's firstday@example.com): the
