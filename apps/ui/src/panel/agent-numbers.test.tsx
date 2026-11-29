@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen, within } from '@testing-library/react';
-import { NumbersScreen, formatNumber, formatPeriod, queryArguments, addsUp } from './agent-numbers';
+import { NumbersScreen, formatNumber, formatPeriod, inOrder, queryArguments, addsUp } from './agent-numbers';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -80,7 +80,7 @@ describe('NumbersScreen', () => {
 
     expect(callsOf(sent, 'query_cube').map((call) => call.arguments)).toEqual(
       expect.arrayContaining([
-        { cube: 'order_lines', measures: ['revenue', 'line_count'], dimensions: ['status'], time_dimension: 'ordered_at:day' },
+        { cube: 'order_lines', measures: ['revenue', 'line_count'], dimensions: ['status'], time_dimension: 'ordered_at:day', order_by: ['ordered_at:desc'] },
         { cube: 'order_lines', measures: ['revenue', 'line_count'] },
       ]),
     );
@@ -123,6 +123,31 @@ describe('a cube question', () => {
       dimensions: ['status'],
       order_by: ['revenue:desc'],
     });
+  });
+
+  it('asks for the newest periods first, and draws them oldest first', () => {
+    expect(queryArguments({ ...ask, grain: 'day' }, CUBE, true)).toEqual({
+      cube: 'order_lines',
+      measures: ['revenue'],
+      dimensions: ['status'],
+      time_dimension: 'ordered_at:day',
+      order_by: ['ordered_at:desc'],
+    });
+    const newestFirst = {
+      columns: ['ordered_at__day', 'status', 'revenue'],
+      rows: [
+        { ordered_at__day: '2026-11-29T00:00:00', status: 'placed', revenue: 1 },
+        { ordered_at__day: '2026-11-29T00:00:00', status: 'shipped', revenue: 2 },
+        { ordered_at__day: '2026-11-28T00:00:00', status: 'placed', revenue: 3 },
+      ],
+      row_count: 3,
+      truncated: true,
+    };
+    expect(inOrder(newestFirst, CUBE).rows.map((row) => [row.ordered_at__day, row.status])).toEqual([
+      ['2026-11-28T00:00:00', 'placed'],
+      ['2026-11-29T00:00:00', 'placed'],
+      ['2026-11-29T00:00:00', 'shipped'],
+    ]);
   });
 
   it('asks for the grand total with nothing but the measures', () => {
