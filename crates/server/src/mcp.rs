@@ -2291,7 +2291,9 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
             continue;
         }
         let read_only = saved_tool_reads_only(metadata, tool);
-        tools.push(configured_saved_tool_definition(tool, read_only));
+        let mut definition = configured_saved_tool_definition(tool, read_only);
+        supervised_description(&engine, &tool.name, &mut definition);
+        tools.push(definition);
     }
     for table_tool in &metadata.mcp.table_tools {
         for operation in &table_tool.operations {
@@ -2303,7 +2305,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
                 continue;
             }
             let (read_only, destructive) = table_operation_hints(operation.operation);
-            tools.push(json!({
+            let mut definition = json!({
                 "name": operation.name,
                 "description": operation.description,
                 "annotations": {
@@ -2312,10 +2314,31 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
                     "openWorldHint": false
                 },
                 "inputSchema": table_tool_input_schema(operation.operation, false)
-            }));
+            });
+            supervised_description(&engine, &operation.name, &mut definition);
+            tools.push(definition);
         }
     }
     Json::Array(tools)
+}
+
+/// A supervised tool's description says which of its calls wait for a
+/// person, in one engine sentence after the deployment's own text. Every
+/// other tool's definition is left exactly as it was.
+fn supervised_description(engine: &crate::state::Engine, name: &str, definition: &mut Json) {
+    let Some(approval) = engine
+        .mcp_supervision
+        .tool(name)
+        .and_then(|tool| tool.approval.as_ref())
+    else {
+        return;
+    };
+    let sentence = supervision::approval_sentence(approval);
+    let described = match definition.get("description").and_then(Json::as_str) {
+        Some(own) if !own.is_empty() => format!("{own}{sentence}"),
+        _ => sentence.trim_start().to_string(),
+    };
+    definition["description"] = Json::String(described);
 }
 
 /// What a table tool's operation does to rows, as `tools/list` annotates it:
@@ -2763,6 +2786,10 @@ async fn call_configured_tool(
             Err(msg) => return tool_err(msg, None),
         };
         if let Some(source) = tool.source.saved_query {
+            // A call `approval:` holds for a person is kept, not made.
+            if let Some(result) = supervision::hold(state, session, &tool.name, params).await {
+                return result;
+            }
             return call_saved_query(state, session, headers, &source, args).await;
         }
         if let Some(action) = tool.source.action {
@@ -2791,6 +2818,10 @@ async fn call_configured_tool(
             Ok(qv) => qv,
             Err(msg) => return tool_err(msg, None),
         };
+        // A call `approval:` holds for a person is kept, not made.
+        if let Some(result) = supervision::hold(state, session, &operation.name, params).await {
+            return result;
+        }
         let mut result = execute_crud(state, session, headers, query, variables).await;
         if matches!(
             operation.operation,

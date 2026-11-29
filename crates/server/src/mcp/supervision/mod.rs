@@ -27,8 +27,12 @@ use graphql_parser::query::{
 use serde_json::Value as Json;
 
 mod preview;
+mod request;
+mod store;
 
 pub(crate) use preview::{call as call_preview, tool_def as preview_tool_def};
+pub(crate) use request::{approval_sentence, hold};
+use store::ApprovalStore;
 
 /// The path a problem with an `approval:` block is reported under.
 const APPROVAL_PATH: &str = "$.mcp.approval";
@@ -159,13 +163,14 @@ pub(crate) struct SupervisionCatalog {
     tools: BTreeMap<String, ToolSupervision>,
     /// The roles `preview.permissions` names; empty without the section.
     preview_permissions: Vec<String>,
-    /// The source every waiting call is kept in, when some tool is supervised
-    /// and its write source could be told.
-    approval_source: Option<String>,
     /// For each approver role, the `(tool, requester role)` pairs it may
     /// decide: the tool's `by` admits the approver, its `permissions` admit
     /// the requester, and the two roles differ.
     eligible: BTreeMap<String, Vec<(String, String)>>,
+    /// Where waiting calls are kept and the statements that keep them: there
+    /// when some tool is supervised and the approval source's database was
+    /// read.
+    store: Option<ApprovalStore>,
 }
 
 impl SupervisionCatalog {
@@ -181,9 +186,14 @@ impl SupervisionCatalog {
     }
 
     /// The source every waiting call is kept in.
-    #[cfg_attr(not(test), allow(dead_code))] // Read by the request path, slice 5.
+    #[cfg(test)]
     pub(crate) fn approval_source(&self) -> Option<&str> {
-        self.approval_source.as_deref()
+        self.store.as_ref().map(|store| store.source.as_str())
+    }
+
+    /// Where waiting calls are kept, and how.
+    pub(crate) fn store(&self) -> Option<&ApprovalStore> {
+        self.store.as_ref()
     }
 
     /// The `(tool, requester role)` pairs `approver` may decide, as two
@@ -210,6 +220,198 @@ impl SupervisionCatalog {
             })
             .collect()
     }
+}
+
+/// One call of a published tool, once its tool and arguments were checked:
+/// the GraphQL document it runs.
+pub(super) struct Call {
+    /// The GraphQL document the tool runs.
+    pub(super) query: String,
+    pub(super) variables: serde_json::Map<String, Json>,
+    /// A table tool's result is its one root's value; a saved tool's is the
+    /// GraphQL `data`.
+    pub(super) table_tool: bool,
+}
+
+pub(super) fn not_published(tool: &str, role: &str) -> String {
+    format!("tool `{tool}` is not published to role `{role}`")
+}
+
+/// The tool `tool`'s own path from arguments to a GraphQL document, built for
+/// `role`, with its own refusals: what `tools/call` does before it executes.
+/// A table tool builds its document for the role — the columns it returns by
+/// default are the ones the role may read.
+pub(super) fn build_call(
+    engine: &crate::state::Engine,
+    role: &str,
+    backend_request: bool,
+    tool: &str,
+    arguments: &Json,
+) -> Result<Call, Json> {
+    let metadata = &engine.metadata;
+    let params = serde_json::json!({ "arguments": arguments });
+    if let Some(saved) = metadata.mcp.tools.iter().find(|saved| saved.name == tool) {
+        let variables = crate::mcp::tool_arbitrary_arguments(&params)
+            .map_err(|message| crate::mcp::tool_err(message, None))?;
+        let query = saved
+            .source
+            .saved_query
+            .as_ref()
+            .and_then(|source| crate::mcp::saved_query_text(metadata, source))
+            .ok_or_else(|| crate::mcp::tool_err("configured saved query was not found", None))?;
+        return Ok(Call {
+            query: query.to_string(),
+            variables: variables.as_object().cloned().unwrap_or_default(),
+            table_tool: false,
+        });
+    }
+    let (table, operation) = metadata
+        .mcp
+        .table_tools
+        .iter()
+        .flat_map(|entry| entry.operations.iter().map(move |op| (&entry.table, op)))
+        .find(|(_, operation)| operation.name == tool)
+        .ok_or_else(|| crate::mcp::tool_err(not_published(tool, role), None))?;
+    let (query, variables) = crate::mcp::table_tool_gql(
+        metadata,
+        &engine.catalogs,
+        table,
+        operation.operation,
+        &params,
+        role,
+        backend_request,
+    )
+    .map_err(|message| crate::mcp::tool_err(message, None))?;
+    Ok(Call {
+        query,
+        variables,
+        table_tool: true,
+    })
+}
+
+impl Call {
+    /// The tool's own refusal of a planner error: a saved tool attaches the
+    /// GraphQL errors, a table tool does not.
+    pub(super) fn refused(&self, body: Json) -> Json {
+        if self.table_tool {
+            crate::mcp::tool_err("graphql error", None)
+        } else {
+            crate::mcp::tool_err("graphql error", Some(body))
+        }
+    }
+}
+
+/// A call planned as one Postgres write: the roots of one source, rendered by
+/// the caller inside a transaction it holds.
+#[allow(dead_code)] // The roots are run when a call is approved (slice 8).
+pub(super) struct PlannedWrite {
+    pub(super) engine: crate::state::EngineSnapshot,
+    pub(super) source: String,
+    pub(super) roots: Vec<donat_ir::MutationRoot>,
+    pub(super) response: Vec<donat_schema::QueryResponseSlot>,
+}
+
+/// Why a call could not be planned as one Postgres write.
+pub(super) enum Unplanned {
+    /// The planner's own refusal: the GraphQL errors body a live call gets.
+    Refused(Json),
+    /// It planned, and it is not one write of a Postgres source: a remote
+    /// schema, an action, a read, nothing but `__typename`, or a file upload
+    /// request — whose signed link works outside the database.
+    NotAWrite,
+}
+
+/// Plan `call` exactly as a request is planned, as `session`, and run none of
+/// it.
+pub(super) async fn plan_write(
+    state: &crate::state::SharedState,
+    session: &Session,
+    call: &Call,
+) -> Result<PlannedWrite, Unplanned> {
+    use crate::gql::{self, PlannedOperation};
+    use donat_schema::MultiSourcePlan;
+    let validation = |message: String| {
+        Unplanned::Refused(serde_json::json!({ "errors": [{
+            "extensions": { "path": "$", "code": "validation-failed" },
+            "message": message,
+        }] }))
+    };
+    if gql::query_too_deep(&call.query) {
+        return Err(validation(format!(
+            "query exceeds maximum nesting depth of {}",
+            gql::MAX_QUERY_DEPTH
+        )));
+    }
+    let document = graphql_parser::parse_query::<String>(&call.query)
+        .map_err(|error| validation(format!("not a valid graphql query: {error}")))?
+        .into_static();
+    let (engine, plan) =
+        match gql::plan_operation(state, session, false, &document, &call.variables, None).await {
+            PlannedOperation::Planned { engine, plan } => (engine, plan),
+            PlannedOperation::Answered(body) if body.get("errors").is_some() => {
+                return Err(Unplanned::Refused(body));
+            }
+            PlannedOperation::Answered(_)
+            | PlannedOperation::Remote { .. }
+            | PlannedOperation::Action { .. } => return Err(Unplanned::NotAWrite),
+        };
+    let MultiSourcePlan::Mutation {
+        source: Some(source),
+        roots,
+        response,
+    } = plan
+    else {
+        return Err(Unplanned::NotAWrite);
+    };
+    let postgres = matches!(
+        engine.runtimes.get(&source),
+        Some(crate::state::SourceRuntime::Postgres { .. })
+    );
+    let uploads = roots
+        .iter()
+        .any(|root| matches!(root, donat_ir::MutationRoot::RequestFileUpload { .. }));
+    if !postgres || uploads {
+        return Err(Unplanned::NotAWrite);
+    }
+    Ok(PlannedWrite {
+        engine,
+        source,
+        roots,
+        response,
+    })
+}
+
+/// What the database said, for the log: its code and message when it is the
+/// database's own error.
+pub(super) fn database_error(error: tokio_postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(database) => format!("{}: {}", database.code().code(), database.message()),
+        None => error.to_string(),
+    }
+}
+
+/// The tenant a request speaks for: the claim `tenancy.yaml` declares, and
+/// `''` in a deployment without tenancy — which no tenant can be, because an
+/// empty claim is no claim. Nothing when the deployment is tenanted and the
+/// request carries none.
+pub(super) fn tenant_of(engine: &crate::state::Engine, session: &Session) -> Option<String> {
+    match &engine.metadata.tenancy {
+        Some(_) => crate::gql::session_tenant(engine, session),
+        None => Some(String::new()),
+    }
+}
+
+/// The planner's sentence for a tenanted deployment asked by nobody's tenant.
+pub(super) fn no_tenant(engine: &crate::state::Engine) -> String {
+    format!(
+        "this deployment is tenanted and the request carries no {}. A tenant is read from a verified token and from nothing else.",
+        engine
+            .metadata
+            .tenancy
+            .as_ref()
+            .map(|tenancy| tenancy.variable_key())
+            .unwrap_or_default()
+    )
 }
 
 /// Every published tool as `(name, permissions)`, in `tools/list` order.
@@ -834,14 +1036,27 @@ pub(crate) fn compile(
         }
     }
 
+    // Where the waiting calls are kept, and the statements that keep them.
+    let store = match approval_source
+        .as_deref()
+        .map(|source| ApprovalStore::compile(metadata, catalogs, source))
+        .transpose()
+    {
+        Ok(store) => store.flatten(),
+        Err(problem) => {
+            problems.push((APPROVAL_PATH, problem));
+            None
+        }
+    };
+
     if !problems.is_empty() {
         return Err(problems);
     }
     Ok(SupervisionCatalog {
         tools,
         preview_permissions,
-        approval_source,
         eligible,
+        store,
     })
 }
 

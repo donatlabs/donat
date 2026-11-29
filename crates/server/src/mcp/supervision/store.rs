@@ -1,0 +1,248 @@
+//! Where a call that waits for a person is kept: `donat.approval_request` in
+//! the database of the one source every supervised tool writes, and the fixed
+//! statements that write and read it.
+//!
+//! Every statement is written once, when the engine compiles its state, from
+//! deploy-time names only. Every value of a request — the role, the person,
+//! the tenant, the arguments, the session — is a parameter. In a tenanted
+//! deployment each statement reaches the table through the serving gate
+//! ([`ServingGate::served_key`]): the tenant of the claim, as the registry
+//! spells it, while the registry serves that tenant, and no row otherwise.
+
+use std::collections::HashMap;
+
+use donat_catalog::Catalog;
+use donat_metadata::Metadata;
+use donat_schema::Session;
+
+use crate::mcp::tenant_gate::ServingGate;
+use crate::state::{Engine, SourceRuntime};
+
+/// What a claim that is present and says nothing becomes in a session: a
+/// token's `"sub": null` is carried as this text.
+const NULL_CLAIM: &str = "null";
+
+/// A `timestamptz` column as the tools show a time: UTC, to the second,
+/// `2026-12-06T10:00:00Z`.
+fn utc(column: &str) -> String {
+    format!("to_char({column} at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')")
+}
+
+/// `select … as tenant`: the tenant parameter `tenant` names — through the
+/// serving gate in a tenanted deployment, as itself (`''`) otherwise.
+fn caller(gate: Option<&ServingGate>, tenant: u8, statuses: u8, indent: &str) -> String {
+    match gate {
+        Some(gate) => gate.served_key(tenant, statuses, indent),
+        None => format!("select ${tenant}::text as tenant"),
+    }
+}
+
+/// What a supervised call needs that was decided when the engine compiled its
+/// state: whose a request is, where it is kept, and the statements that keep
+/// and read it.
+#[derive(Debug)]
+pub(crate) struct ApprovalStore {
+    /// The Postgres source whose database holds `donat.approval_request`.
+    pub(super) source: String,
+    /// The session variable that names a person, as a session spells it.
+    pub(super) subject: String,
+    /// The registry statuses a tenant is served in, in a tenanted deployment:
+    /// every statement's last parameter. Without tenancy there is none.
+    pub(super) serving: Option<Vec<String>>,
+    /// §6.3 (1): a request of this very call that lapsed is no longer
+    /// waiting.
+    pub(super) expire_lapsed: String,
+    /// §6.3 (2): keep the request, unless the same call already waits.
+    pub(super) keep: String,
+    /// §6.3 (3): the request that already waits, and whether the caller's
+    /// tenant is served at all.
+    pub(super) waiting: String,
+}
+
+impl ApprovalStore {
+    /// The store of `source`, or nothing when its database was not read — a
+    /// `donat validate` of another source, where no call is answered.
+    ///
+    /// A tenanted deployment whose registry cannot be read is refused: without
+    /// its key's type the serving gate cannot be written, and a request kept
+    /// without the gate would be one a suspended tenant can still make.
+    pub(super) fn compile(
+        metadata: &Metadata,
+        catalogs: &HashMap<String, Catalog>,
+        source: &str,
+    ) -> Result<Option<Self>, String> {
+        let Some(catalog) = catalogs.get(source) else {
+            return Ok(None);
+        };
+        let gate = metadata
+            .tenancy
+            .as_ref()
+            .map(|tenancy| ServingGate::resolve(tenancy, catalog))
+            .transpose()?;
+        let gate = gate.as_ref();
+        let subject = metadata
+            .mcp
+            .approvals
+            .as_ref()
+            .map_or(
+                donat_metadata::supervision::DEFAULT_APPROVALS_SUBJECT,
+                |approvals| approvals.subject.as_str(),
+            )
+            .to_ascii_lowercase();
+        Ok(Some(Self {
+            source: source.to_string(),
+            subject,
+            serving: metadata
+                .tenancy
+                .as_ref()
+                .map(|tenancy| tenancy.registry.status.serving.clone()),
+            expire_lapsed: expire_lapsed_statement(gate),
+            keep: keep_statement(gate),
+            waiting: waiting_statement(gate),
+        }))
+    }
+
+    /// The person a request speaks for, when it says: the value of the
+    /// session variable that names a person. Nobody when the variable is
+    /// missing, empty, or the text a JSON `null` claim is carried as.
+    pub(super) fn subject_of<'a>(&self, session: &'a Session) -> Option<&'a str> {
+        session
+            .var(&self.subject)
+            .filter(|subject| !subject.is_empty() && *subject != NULL_CLAIM)
+    }
+
+    /// The pool of the source the table is in.
+    pub(super) fn pool<'a>(
+        &self,
+        engine: &'a Engine,
+    ) -> Result<&'a deadpool_postgres::Pool, String> {
+        match engine.runtimes.get(&self.source) {
+            Some(SourceRuntime::Postgres { pool, .. }) => Ok(pool),
+            _ => Err(format!("source `{}` has no Postgres pool", self.source)),
+        }
+    }
+}
+
+/// The predicate that names one call of one person at one desk in one tenant:
+/// `r` is the request, `c` the caller's tenant. `$1` role, `$2` subject, `$4`
+/// tool, `$5` arguments. `jsonb::text` is canonical — keys in jsonb's order —
+/// so the same arguments in any key order are one call.
+const THIS_CALL: &str = "r.requester_role = $1::text and r.requester_subject = $2::text
+   and r.tool = $4::text and r.call_hash = sha256(convert_to($5::jsonb::text, 'UTF8'))";
+
+/// §6.3 (1). Parameters: `$1` role, `$2` subject, `$3` tenant claim, `$4`
+/// tool, `$5` arguments and, with a serving gate, `$6` the serving statuses.
+fn expire_lapsed_statement(gate: Option<&ServingGate>) -> String {
+    format!(
+        "\
+update donat.approval_request r
+   set status = 'expired'
+  from ({caller}) c
+ where {THIS_CALL}
+   and r.tenant = c.tenant
+   and r.status = 'pending' and r.expires_at <= now()",
+        caller = caller(gate, 3, 6, "        "),
+    )
+}
+
+/// §6.3 (2). Parameters: `$1` role, `$2` subject, `$3` tenant claim, `$4`
+/// tool, `$5` arguments, `$6` session, `$7` days to expiry and, with a serving
+/// gate, `$8` the serving statuses.
+///
+/// Nothing is written for a tenant the registry does not serve: `c` is then
+/// empty. A waiting request of the same call is left as it is — the unique
+/// index on waiting requests says which — and nothing is returned.
+fn keep_statement(gate: Option<&ServingGate>) -> String {
+    format!(
+        "\
+with c as (
+    {caller}
+)
+insert into donat.approval_request
+       (tool, arguments, call_hash, requester_role, requester_subject, tenant,
+        session_json, expires_at)
+select $4::text, $5::jsonb, sha256(convert_to($5::jsonb::text, 'UTF8')), $1::text, $2::text,
+       c.tenant, $6::jsonb, now() + make_interval(days => $7::int)
+  from c
+on conflict (requester_role, requester_subject, tenant, tool, call_hash)
+   where status = 'pending'
+do nothing
+returning id, {expires} as expires_at",
+        caller = caller(gate, 3, 8, "    "),
+        expires = utc("expires_at"),
+    )
+}
+
+/// §6.3 (3), asked only when (2) kept nothing. Parameters as (1).
+///
+/// A new statement takes a new snapshot, so it sees a concurrent first request
+/// that (2) waited for and then skipped. One row always: whether the caller's
+/// tenant is served, and the waiting request when there is one.
+fn waiting_statement(gate: Option<&ServingGate>) -> String {
+    format!(
+        "\
+with c as (
+    {caller}
+)
+select exists (select 1 from c) as serving, r.id, {expires} as expires_at
+  from (select 1) one
+  left join donat.approval_request r
+    on {THIS_CALL}
+   and r.tenant = (select tenant from c)
+   and r.status = 'pending' and r.expires_at > now()",
+        caller = caller(gate, 3, 6, "    "),
+        expires = utc("r.expires_at"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate() -> ServingGate {
+        let tenancy: donat_metadata::TenancyMetadata = serde_yaml::from_str(
+            "source: default\nvariable: X-Donat-Tenant-Id\nkey: tenant_id\nregistry:\n  table: { schema: public, name: store }\n  key: id\n  status: { column: status, serving: [active] }\n",
+        )
+        .expect("tenancy parses");
+        let column = |name: &str| donat_catalog::ColumnInfo {
+            name: name.to_string(),
+            pg_type: "text".to_string(),
+            pg_typmod: -1,
+            native_type: None,
+            nullable: false,
+            has_default: false,
+        };
+        let catalog = Catalog {
+            enums: Default::default(),
+            tables: std::collections::BTreeMap::from([(
+                "public.store".to_string(),
+                donat_catalog::TableInfo {
+                    schema: "public".to_string(),
+                    name: "store".to_string(),
+                    relation_kind: donat_catalog::RelationKind::Table,
+                    columns: vec![column("id"), column("status")],
+                    primary_key: vec!["id".to_string()],
+                    unique_keys: vec![],
+                    foreign_keys: vec![],
+                },
+            )]),
+            functions: std::collections::BTreeMap::new(),
+        };
+        ServingGate::resolve(&tenancy, &catalog).expect("the gate resolves")
+    }
+
+    #[test]
+    fn the_request_statements_without_tenancy() {
+        insta::assert_snapshot!("expire_lapsed", expire_lapsed_statement(None));
+        insta::assert_snapshot!("keep", keep_statement(None));
+        insta::assert_snapshot!("waiting", waiting_statement(None));
+    }
+
+    #[test]
+    fn the_request_statements_through_the_serving_gate() {
+        let gate = gate();
+        insta::assert_snapshot!("expire_lapsed_gated", expire_lapsed_statement(Some(&gate)));
+        insta::assert_snapshot!("keep_gated", keep_statement(Some(&gate)));
+        insta::assert_snapshot!("waiting_gated", waiting_statement(Some(&gate)));
+    }
+}

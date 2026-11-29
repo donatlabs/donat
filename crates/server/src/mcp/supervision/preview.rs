@@ -28,7 +28,7 @@ use donat_metadata::{METRIC_TOOL_NAMES, Metadata, knowledge};
 use donat_schema::{MultiSourcePlan, Session};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
-use super::Effect;
+use super::{Call, Effect, build_call, not_published};
 use crate::gql::{self, PlannedOperation, PostgresMutation};
 use crate::mcp::{tool_arguments, tool_err, tool_ok};
 use crate::state::{SharedState, SourceRuntime};
@@ -86,69 +86,6 @@ fn is_engine_tool(name: &str) -> bool {
     knowledge::is_context_tool_name(name)
         || METRIC_TOOL_NAMES.contains(&name)
         || is_supervision_tool_name(name)
-}
-
-/// What one previewable call is, once its tool and arguments were checked.
-struct Call {
-    /// The GraphQL document the tool runs.
-    query: String,
-    variables: JsonMap<String, Json>,
-    /// A table tool's result is its one root's value; a saved tool's is the
-    /// GraphQL `data`.
-    table_tool: bool,
-}
-
-/// The tool `tool`'s own path from arguments to a GraphQL document, with its
-/// own refusals: what `tools/call` does before it executes.
-fn build_call(
-    engine: &crate::state::Engine,
-    session: &Session,
-    tool: &str,
-    arguments: &Json,
-) -> Result<Call, Json> {
-    let metadata = &engine.metadata;
-    let params = json!({ "arguments": arguments });
-    if let Some(saved) = metadata.mcp.tools.iter().find(|saved| saved.name == tool) {
-        let variables = crate::mcp::tool_arbitrary_arguments(&params)
-            .map_err(|message| tool_err(message, None))?;
-        let query = saved
-            .source
-            .saved_query
-            .as_ref()
-            .and_then(|source| crate::mcp::saved_query_text(metadata, source))
-            .ok_or_else(|| tool_err("configured saved query was not found", None))?;
-        return Ok(Call {
-            query: query.to_string(),
-            variables: variables.as_object().cloned().unwrap_or_default(),
-            table_tool: false,
-        });
-    }
-    let (table, operation) = metadata
-        .mcp
-        .table_tools
-        .iter()
-        .flat_map(|entry| entry.operations.iter().map(move |op| (&entry.table, op)))
-        .find(|(_, operation)| operation.name == tool)
-        .ok_or_else(|| tool_err(not_published(tool, &session.role), None))?;
-    let (query, variables) = crate::mcp::table_tool_gql(
-        metadata,
-        &engine.catalogs,
-        table,
-        operation.operation,
-        &params,
-        &session.role,
-        session.backend_request,
-    )
-    .map_err(|message| tool_err(message, None))?;
-    Ok(Call {
-        query,
-        variables,
-        table_tool: true,
-    })
-}
-
-fn not_published(tool: &str, role: &str) -> String {
-    format!("tool `{tool}` is not published to role `{role}`")
 }
 
 /// Whether `metadata` publishes the tool `tool` to `role`.
@@ -244,7 +181,13 @@ pub(crate) async fn call(
         return Some(tool_err(refusal, None));
     }
     let arguments = args.get("arguments").cloned().unwrap_or(Json::Null);
-    let call = match build_call(&engine, session, tool, &arguments) {
+    let call = match build_call(
+        &engine,
+        &session.role,
+        session.backend_request,
+        tool,
+        &arguments,
+    ) {
         Ok(call) => call,
         Err(refusal) => return Some(refusal),
     };

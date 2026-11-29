@@ -120,6 +120,11 @@ rules:
     parameters: { price: decimal! }
     result: bool!
     expression: \"price >= 400.00\"
+  - name: can_sell_pet
+    description: the pet is not sold yet and is listed at the price the sale names
+    parameters: { status: string!, listed: decimal!, stated: decimal! }
+    result: bool!
+    expression: 'status != \"sold\" && listed == stated'
 ";
 
 /// A supervised saved mutation, a supervised table update, an unsupervised
@@ -697,6 +702,40 @@ const COMMANDS: &str = "\
         process: pet_sold
         input: { pet_id: { arg: pet_id } }
         idempotency_key: { argument: request_id }
+# Spec 014 §3.5: a decimal! argument bound, beside a numeric(10,2) column,
+# to the decimal! parameters of a guard.
+- name: mark_pet_sold
+  source: default
+  permissions:
+    - role: clerk
+    - role: manager
+  arguments:
+    - { name: pet_id, type: int! }
+    - { name: price, type: decimal! }
+  steps:
+    - name: pet
+      select_one:
+        table: { schema: public, name: pet }
+        by: { id: { arg: pet_id } }
+        returning: [id, name, price, status]
+        require_found: true
+    - name: sale_is_valid
+      assert:
+        rule: can_sell_pet
+        with:
+          status: { step: pet, column: status }
+          listed: { step: pet, column: price }
+          stated: { arg: price }
+    - name: sold
+      update:
+        table: public.pet
+        where: { id: { arg: pet_id } }
+        set: { status: { literal: sold } }
+        returning: [id, name, price, status]
+        require_affected: true
+  result:
+    pet_id: { step: sold, column: id }
+    status: { step: sold, column: status }
 ";
 
 /// A process that starts and ends: what a command's `start_process` writes a
@@ -1240,5 +1279,542 @@ fn preview_refusals_say_why() {
     assert_eq!(
         message("sell_pet_tool", json!({ "id": 2 })),
         "argument `price` is required by approval rule `sale_needs_a_manager`. Nothing was done."
+    );
+}
+
+// ------------------------------------------------------- a supervised call
+
+/// A request as `role` with `headers` added: what a token or a hook may say
+/// besides the role and the person.
+#[track_caller]
+fn call_tool_with(
+    s: &donat_conformance::Running,
+    headers: &[(&str, &str)],
+    name: &str,
+    arguments: Json,
+) -> Json {
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }),
+        &headers,
+    );
+    assert_eq!(status, 200, "{response}");
+    assert!(response.get("error").is_none(), "{response}");
+    response["result"].clone()
+}
+
+/// The same call made `n` times at once, each on its own connection, as
+/// `role`/`subject`: the JSON-RPC `result` of each.
+fn call_concurrently(
+    s: &donat_conformance::Running,
+    n: usize,
+    role: &str,
+    subject: &str,
+    name: &str,
+    arguments: Json,
+) -> Vec<Json> {
+    let url = format!("{}/mcp", s.base_url());
+    let barrier = std::sync::Barrier::new(n);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                let (url, barrier, arguments) = (&url, &barrier, arguments.clone());
+                scope.spawn(move || {
+                    let client = reqwest::blocking::Client::builder()
+                        .timeout(std::time::Duration::from_secs(60))
+                        .build()
+                        .expect("an HTTP client");
+                    let request = client
+                        .post(url)
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("MCP-Protocol-Version", "2025-06-18")
+                        .header("X-Donat-Role", role)
+                        .header("X-Donat-User-Id", subject)
+                        .json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": { "name": name, "arguments": arguments }
+                        }));
+                    barrier.wait();
+                    let response: Json = request
+                        .send()
+                        .expect("a tools/call request")
+                        .json()
+                        .expect("a JSON-RPC response");
+                    response["result"].clone()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a caller thread"))
+            .collect()
+    })
+}
+
+/// One row of `donat.approval_request`, as the tests read it.
+#[derive(Debug, Clone, PartialEq)]
+struct Request {
+    id: String,
+    tool: String,
+    arguments: Json,
+    requester_role: String,
+    requester_subject: String,
+    tenant: String,
+    session: Json,
+    status: String,
+}
+
+/// Every request kept, oldest first.
+fn requests(s: &donat_conformance::Running) -> Vec<Request> {
+    database(s)
+        .query(
+            "SELECT id::text, tool, arguments, requester_role, requester_subject, tenant, \
+                    session_json, status \
+               FROM donat.approval_request ORDER BY created_at, id",
+            &[],
+        )
+        .expect("read the requests")
+        .iter()
+        .map(|row| Request {
+            id: row.get(0),
+            tool: row.get(1),
+            arguments: row.get(2),
+            requester_role: row.get(3),
+            requester_subject: row.get(4),
+            tenant: row.get(5),
+            session: row.get(6),
+            status: row.get(7),
+        })
+        .collect()
+}
+
+/// The `approval` of a call that waits, after checking the envelope says so
+/// in a sentence of its own.
+#[track_caller]
+fn waiting(result: &Json) -> Json {
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let approval = result["structuredContent"]["approval"].clone();
+    let id = approval["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an id: {result}"));
+    let expires_at = approval["expires_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a time: {result}"));
+    let by = approval["by"]
+        .as_array()
+        .expect("approvers")
+        .iter()
+        .map(|role| role.as_str().expect("a role"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    assert_eq!(
+        result["content"],
+        json!([{ "type": "text", "text": format!(
+            "This call was not made. It needs approval by {by} and waits as request {id} until {expires_at}. Tell the user; call list_my_calls to see whether it was approved and what it returned."
+        ) }]),
+        "{result}"
+    );
+    assert_eq!(approval["status"], json!("pending"), "{result}");
+    approval
+}
+
+const CONDITION: &str = "the pet is sold at 400 dollars or more";
+
+#[test]
+fn a_call_under_the_threshold_runs_at_once() {
+    let s = served("mcp_supervision_under");
+    let made = call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 1, "price": 350 }),
+    );
+    assert_eq!(made["isError"], json!(false), "{made}");
+    assert_eq!(
+        made["structuredContent"]["update_pet_by_pk"]["status"],
+        json!("sold"),
+        "{made}"
+    );
+    // Just under 400.00 is under it.
+    let made = call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 399.99 }),
+    );
+    assert_eq!(made["isError"], json!(false), "{made}");
+    let pets = pets(&s);
+    assert_eq!((pets[0].2.as_str(), pets[0].3.as_str()), ("350.00", "sold"));
+    assert_eq!((pets[1].2.as_str(), pets[1].3.as_str()), ("399.99", "sold"));
+    assert_eq!(requests(&s), vec![], "nothing waits");
+}
+
+#[test]
+fn a_call_over_the_threshold_waits_and_writes_nothing() {
+    let s = served("mcp_supervision_over");
+    let pets_before = pets(&s);
+    let effects_before = side_effects(&s);
+
+    let approval = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    assert_eq!(approval["by"], json!(["manager"]));
+    assert_eq!(approval["condition"], json!(CONDITION));
+    let expires_at = approval["expires_at"].as_str().expect("a time");
+    assert_eq!(
+        expires_at.len(),
+        "2026-12-06T10:00:00Z".len(),
+        "{expires_at}"
+    );
+    assert!(expires_at.ends_with('Z'), "{expires_at}");
+
+    assert_eq!(pets(&s), pets_before, "the pet is not sold");
+    assert_eq!(side_effects(&s), effects_before, "nothing ran");
+    let kept = requests(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].id, approval["id"].as_str().unwrap());
+    assert_eq!(kept[0].tool, "sell_pet_tool");
+    assert_eq!(kept[0].arguments, json!({ "id": 2, "price": 420 }));
+    assert_eq!(
+        (
+            kept[0].requester_role.as_str(),
+            kept[0].requester_subject.as_str()
+        ),
+        ("clerk", "alice")
+    );
+    assert_eq!(kept[0].tenant, "");
+    assert_eq!(kept[0].status, "pending");
+    // Seven days, and the time the agent is told is the time kept.
+    let (days, told): (bool, String) = database(&s)
+        .query_one(
+            "SELECT expires_at - created_at = interval '7 days', \
+                    to_char(expires_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+               FROM donat.approval_request",
+            &[],
+        )
+        .map(|row| (row.get(0), row.get(1)))
+        .expect("read the expiry");
+    assert!(days);
+    assert_eq!(told, expires_at);
+
+    // Exactly 400.00 is "400 dollars or more".
+    waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 1, "price": 400.00 }),
+    ));
+    assert_eq!(pets(&s), pets_before);
+}
+
+#[test]
+fn every_call_of_a_table_tool_without_a_condition_waits() {
+    let s = served("mcp_supervision_table_waits");
+    let before = pets(&s);
+    let approval = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Rexy" } }),
+    ));
+    assert_eq!(approval["by"], json!(["manager"]));
+    assert_eq!(approval["condition"], Json::Null);
+    assert_eq!(pets(&s), before);
+    assert_eq!(
+        requests(&s)[0].arguments,
+        json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Rexy" } })
+    );
+}
+
+#[test]
+fn a_request_keeps_the_session_that_asked_and_no_role_selector() {
+    // S1: the role is kept as the one the session acts in; the person and
+    // every other variable as the session said them; nothing that selects a
+    // role is kept.
+    let s = served("mcp_supervision_session");
+    waiting(&call_tool_with(
+        &s,
+        &[
+            ("X-Donat-Role", "clerk"),
+            ("X-Hasura-Role", "clerk"),
+            ("X-Donat-Allowed-Roles", "{clerk,manager}"),
+            ("X-Hasura-Allowed-Roles", "{clerk,manager}"),
+            ("X-Donat-Default-Role", "clerk"),
+            ("X-Hasura-Default-Role", "clerk"),
+            ("X-Donat-User-Id", "alice"),
+            ("X-Donat-Desk", "front"),
+        ],
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    let kept = requests(&s);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].requester_role, "clerk");
+    assert_eq!(kept[0].requester_subject, "alice");
+    assert_eq!(
+        kept[0].session,
+        json!({ "x-donat-user-id": "alice", "x-donat-desk": "front" })
+    );
+}
+
+#[test]
+fn a_request_without_a_subject_is_refused_and_writes_nothing() {
+    let s = served("mcp_supervision_nobody");
+    let before = pets(&s);
+    let refused = call_tool_with(
+        &s,
+        &[("X-Donat-Role", "clerk")],
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    );
+    assert_eq!(
+        refusal(&refused),
+        "this call needs approval, and a request for approval belongs to a person: the request carries no x-donat-user-id. Nothing was done."
+    );
+    assert_eq!(pets(&s), before);
+    assert_eq!(requests(&s), vec![]);
+}
+
+#[test]
+fn a_call_the_planner_refuses_is_refused_and_not_kept() {
+    // The approver must never be asked about a call that could not run: a
+    // call the planner refuses is refused exactly as it always was.
+    let s = served("mcp_supervision_unplannable");
+    let refused = call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "price": 420 }),
+    );
+    assert_eq!(refusal(&refused), "graphql error");
+    assert!(
+        refused["structuredContent"]["errors"][0]["message"].is_string(),
+        "the planner's own errors: {refused}"
+    );
+    // clerk may not set a pet's owner: refused by the table tool's own check,
+    // before anything is asked of anyone.
+    let refused = call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 1 } }, "set": { "owner": "bob" } }),
+    );
+    assert_eq!(refusal(&refused), "'set' contains non-writable column");
+    assert_eq!(requests(&s), vec![]);
+}
+
+#[test]
+fn a_condition_that_cannot_read_its_argument_refuses_the_call() {
+    // S11: a price sent as a string is not a decimal. The call is neither
+    // kept nor made — never let through as if no approval were needed.
+    let s = served("mcp_supervision_unreadable");
+    let before = pets(&s);
+    assert_eq!(
+        refusal(&call_tool(
+            &s,
+            "clerk",
+            "alice",
+            "sell_pet_tool",
+            json!({ "id": 2, "price": "420.00" }),
+        )),
+        "argument `price` cannot be read by approval rule `sale_needs_a_manager`: it must be decimal. Nothing was done."
+    );
+    assert_eq!(
+        refusal(&call_tool(
+            &s,
+            "clerk",
+            "alice",
+            "sell_pet_tool",
+            json!({ "id": 2 }),
+        )),
+        "argument `price` is required by approval rule `sale_needs_a_manager`. Nothing was done."
+    );
+    assert_eq!(pets(&s), before);
+    assert_eq!(requests(&s), vec![]);
+}
+
+#[test]
+fn the_same_call_twice_is_one_request() {
+    let s = served("mcp_supervision_twice");
+    let first = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    // The same arguments in another order are the same call.
+    let again = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "price": 420, "id": 2 }),
+    ));
+    assert_eq!(again, first);
+    // Another person's same call, and the same person's other call, are
+    // requests of their own.
+    let bob = waiting(&call_tool(
+        &s,
+        "clerk",
+        "bob",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    assert_ne!(bob["id"], first["id"]);
+    let other = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 450 }),
+    ));
+    assert_ne!(other["id"], first["id"]);
+    assert_eq!(requests(&s).len(), 3);
+
+    // A request that lapsed no longer waits: the same call is a new one.
+    database(&s)
+        .execute(
+            "UPDATE donat.approval_request SET created_at = now() - interval '8 days', \
+                    expires_at = now() - interval '1 day' WHERE id = $1::text::uuid",
+            &[&first["id"].as_str().unwrap()],
+        )
+        .expect("backdate the first request");
+    let renewed = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    assert_ne!(renewed["id"], first["id"]);
+    let statuses: Vec<(String, String)> = requests(&s)
+        .into_iter()
+        .map(|request| (request.id, request.status))
+        .collect();
+    assert!(statuses.contains(&(
+        first["id"].as_str().unwrap().to_string(),
+        "expired".to_string()
+    )));
+    assert!(statuses.contains(&(
+        renewed["id"].as_str().unwrap().to_string(),
+        "pending".to_string()
+    )));
+}
+
+#[test]
+fn two_concurrent_first_requests_make_one() {
+    // S19 under concurrency: eight first requests of one call at once are one
+    // request, and every caller is told its id.
+    let s = served("mcp_supervision_concurrent_requests");
+    let results = call_concurrently(
+        &s,
+        8,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    );
+    let ids: std::collections::BTreeSet<String> = results
+        .iter()
+        .map(|result| waiting(result)["id"].as_str().expect("an id").to_string())
+        .collect();
+    assert_eq!(ids.len(), 1, "{results:#?}");
+    let kept = requests(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(Some(&kept[0].id), ids.iter().next());
+}
+
+#[test]
+fn tools_list_says_which_calls_wait() {
+    let s = served("mcp_supervision_tools_list");
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        &as_person("clerk", "alice"),
+    );
+    assert_eq!(status, 200, "{response}");
+    let description = |name: &str| {
+        response["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed: {response}"))["description"]
+            .clone()
+    };
+    assert_eq!(
+        description("sell_pet_tool"),
+        json!(
+            "Sell one pet at a price. A call waits for approval by manager when the pet is sold at 400 dollars or more; it then returns a request id instead of a result."
+        )
+    );
+    assert_eq!(
+        description("pets_update"),
+        json!(
+            "Change pets. Every call waits for approval by manager; it returns a request id instead of a result."
+        )
+    );
+    // Every other tool is described exactly as the deployment wrote it.
+    assert_eq!(description("pets_insert"), json!("Add a pet."));
+    assert_eq!(
+        description("sell_pet_command"),
+        json!("Sell one pet by command.")
+    );
+}
+
+#[test]
+fn a_decimal_argument_is_compared_with_a_numeric_column_in_a_guard() {
+    // Spec 014 §3.5 left unverified that a command's `decimal!` argument binds
+    // to a `decimal!` rule parameter beside a `numeric(10,2)` step column. It
+    // does: Bella, listed at 420.00, sells at 420 and at 420.00, and a sale at
+    // any other price is refused by the guard and changes nothing.
+    let s = served("mcp_supervision_decimal_guard");
+    let sell = |pet: i32, price: &str| {
+        let (status, response) = s.post(
+            "/v1/graphql",
+            &json!({ "query": format!(
+                "mutation {{ mark_pet_sold(pet_id: {pet}, price: {price}) {{ pet_id status }} }}"
+            ) }),
+            &as_person("clerk", "alice"),
+        );
+        assert_eq!(status, 200, "{response}");
+        response
+    };
+    let refused = sell(2, "419.99");
+    assert!(refused.get("errors").is_some(), "{refused}");
+    assert_eq!(pets(&s)[1].3, "available");
+    let sold = sell(2, "420.00");
+    assert_eq!(
+        sold["data"]["mark_pet_sold"],
+        json!({ "pet_id": 2, "status": "sold" }),
+        "{sold}"
+    );
+    let sold = sell(1, "350");
+    assert_eq!(
+        sold["data"]["mark_pet_sold"],
+        json!({ "pet_id": 1, "status": "sold" }),
+        "{sold}"
     );
 }

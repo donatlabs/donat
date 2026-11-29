@@ -4,8 +4,9 @@ description: >
   tools. Its `tool` argument names
   the tools the clerk may preview, in the order they are listed: the writes
   of one Postgres source. The two reads and the action are not among them.
-  The business tools are listed exactly as they were before preview: and
-  approval: existed.
+  The business tools are listed as they were before preview: and approval:
+  existed, except that a supervised tool's description ends in one engine
+  sentence saying which of its calls wait for a manager.
 url: /mcp
 method: POST
 status: 200
@@ -60,7 +61,9 @@ response:
         - tool
         additionalProperties: false
     - name: sell_pet_tool
-      description: Sell one pet at a price.
+      description: Sell one pet at a price. A call waits for approval by manager
+        when the pet is sold at 400 dollars or more; it then returns a request id
+        instead of a result.
       annotations:
         readOnlyHint: false
         openWorldHint: false
@@ -100,7 +103,8 @@ response:
         properties: {}
         additionalProperties: true
     - name: pets_update
-      description: Change pets.
+      description: Change pets. Every call waits for approval by manager; it returns
+        a request id instead of a result.
       annotations:
         readOnlyHint: false
         destructiveHint: true
