@@ -45,8 +45,9 @@ response:
       description: >-
         Recall worked examples similar to a question. Each match pairs a
         question with the tool call that answers it: call `tool` with
-        `arguments`, adjusted to the question at hand. Matches are ranked by
-        the words they share with the question. Returns {"matches": [...]}.
+        `arguments`, adjusted to the question at hand, and read its `notes`
+        when it has any. Matches are ranked by the words they share with the
+        question. Returns {"matches": [...]}.
       annotations:
         title: Recall Queries
         readOnlyHint: true
@@ -85,6 +86,8 @@ response:
                   type: object
                 tags:
                   type: string
+                notes:
+                  type: string
                 path:
                   type: string
                 score:
@@ -96,9 +99,10 @@ response:
     - name: list_stored_queries
       description: >-
         List every worked example your role may read, each a question paired
-        with the tool call that answers it, optionally only those from one
-        `source`. Unlike recall_queries, which returns the few most similar to
-        a question, this lists them all. Returns {"queries": [...]}.
+        with the tool call that answers it and the `notes` its author left,
+        optionally only those from one `source`. Unlike recall_queries, which
+        returns the few most similar to a question, this lists them all.
+        Returns {"queries": [...]}.
       annotations:
         title: List Stored Queries
         readOnlyHint: true
@@ -134,6 +138,8 @@ response:
                 arguments:
                   type: object
                 tags:
+                  type: string
+                notes:
                   type: string
                 source:
                   type: string

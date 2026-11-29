@@ -16,6 +16,11 @@
 //!
 //! Nothing is planned or executed, so this does not prove the call returns
 //! rows; an application test that makes the call does.
+//!
+//! A role the file names is proven, and a refusal stops the deployment. A
+//! role the file only admits — an inherited role over a named one — is asked
+//! the same question when its view is built ([`admissible`]), and is not
+//! shown a call it would be refused.
 
 use std::collections::HashMap;
 
@@ -23,6 +28,86 @@ use donat_catalog::Catalog;
 use donat_metadata::{KnowledgeExample, Metadata};
 use graphql_parser::query::{Definition, OperationDefinition, Type};
 use serde_json::{Map as JsonMap, Value as Json, json};
+
+/// What `tools/call` receives for an example.
+fn call_params(example: &KnowledgeExample) -> Json {
+    json!({
+        "name": example.tool,
+        "arguments": Json::Object(example.arguments.clone()),
+    })
+}
+
+/// The published table tool an example calls, with the table it is on.
+fn table_tool<'a>(
+    metadata: &'a Metadata,
+    example: &KnowledgeExample,
+) -> Option<(
+    &'a donat_metadata::McpTableTool,
+    &'a donat_metadata::McpTableOperation,
+)> {
+    metadata
+        .mcp
+        .table_tools
+        .iter()
+        .flat_map(|entry| entry.operations.iter().map(move |op| (entry, op)))
+        .find(|(_, operation)| operation.name == example.tool)
+}
+
+/// What a table tool answers `role` when it is sent the example's call, when
+/// that is a refusal. Nothing when the call would be built — or when the
+/// table's columns were not read, and there is nothing to build it against.
+fn table_tool_refusal(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    entry: &donat_metadata::McpTableTool,
+    operation: &donat_metadata::McpTableOperation,
+    example: &KnowledgeExample,
+    role: &str,
+) -> Option<String> {
+    // `donat validate` reads one database. A table another source tracks has
+    // no columns to build a call against, and its examples are proven where
+    // every source is introspected: at boot.
+    let tracked_unread = metadata.sources.iter().any(|source| {
+        source.tables.iter().any(|tracked| {
+            tracked.table.schema() == entry.table.schema()
+                && tracked.table.name() == entry.table.name()
+        }) && catalogs
+            .get(&source.name)
+            .and_then(|catalog| catalog.table(entry.table.schema(), entry.table.name()))
+            .is_none()
+    });
+    if tracked_unread {
+        return None;
+    }
+    // An agent session is never a backend request.
+    crate::mcp::table_tool_gql(
+        metadata,
+        catalogs,
+        &entry.table,
+        operation.operation,
+        &call_params(example),
+        role,
+        false,
+    )
+    .err()
+}
+
+/// Whether the call an example shows is one its tool accepts from `role`.
+///
+/// This is the proof [`prove`] makes for each role the file names, asked for
+/// one role: a table tool builds its GraphQL as that role. What a saved query
+/// or an action is held to is the same for every role, and [`prove`] has
+/// reported it.
+pub(super) fn admissible(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    example: &KnowledgeExample,
+    role: &str,
+) -> bool {
+    table_tool(metadata, example).is_none_or(|(entry, operation)| {
+        table_tool_refusal(metadata, catalogs, entry, operation, example, role).is_none()
+    })
+}
 
 /// Prove one example, adding a sentence to `problems` for everything about it
 /// a live call would be refused for.
@@ -34,14 +119,9 @@ pub(super) fn prove(
 ) {
     let id = &example.id;
     let tool = &example.tool;
-    // What `tools/call` receives for this example.
-    let params = json!({
-        "name": tool,
-        "arguments": Json::Object(example.arguments.clone()),
-    });
 
     if let Some(saved) = metadata.mcp.tools.iter().find(|saved| saved.name == *tool) {
-        if let Err(message) = crate::mcp::tool_arbitrary_arguments(&params) {
+        if let Err(message) = crate::mcp::tool_arbitrary_arguments(&call_params(example)) {
             problems.push(format!(
                 "{id}: tool `{tool}` refuses these arguments: {message}"
             ));
@@ -65,45 +145,17 @@ pub(super) fn prove(
         return;
     }
 
-    let operation = metadata
-        .mcp
-        .table_tools
-        .iter()
-        .flat_map(|entry| entry.operations.iter().map(move |op| (entry, op)))
-        .find(|(_, operation)| operation.name == *tool);
     // A tool nothing publishes is the metadata loader's to refuse.
-    let Some((entry, operation)) = operation else {
+    let Some((entry, operation)) = table_tool(metadata, example) else {
         return;
     };
-    // `donat validate` reads one database. A table another source tracks has
-    // no columns to build a call against, and its examples are proven where
-    // every source is introspected: at boot.
-    let tracked_unread = metadata.sources.iter().any(|source| {
-        source.tables.iter().any(|tracked| {
-            tracked.table.schema() == entry.table.schema()
-                && tracked.table.name() == entry.table.name()
-        }) && catalogs
-            .get(&source.name)
-            .and_then(|catalog| catalog.table(entry.table.schema(), entry.table.name()))
-            .is_none()
-    });
-    if tracked_unread {
-        return;
-    }
     for (index, role) in example.roles.iter().enumerate() {
         if example.roles[..index].contains(role) {
             continue;
         }
-        // An agent session is never a backend request.
-        if let Err(message) = crate::mcp::table_tool_gql(
-            metadata,
-            catalogs,
-            &entry.table,
-            operation.operation,
-            &params,
-            role,
-            false,
-        ) {
+        if let Some(message) =
+            table_tool_refusal(metadata, catalogs, entry, operation, example, role)
+        {
             problems.push(format!(
                 "{id}: tool `{tool}` refuses these arguments for role `{role}`: {message}"
             ));

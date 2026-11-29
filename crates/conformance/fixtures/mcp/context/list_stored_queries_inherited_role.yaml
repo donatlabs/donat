@@ -1,0 +1,42 @@
+description: >
+  An example is served to a role only when the call it shows is one its tool
+  accepts from that role. `manager` is an inherited role over `user` with a
+  select permission of its own on `pet` — id and name — and a direct
+  permission replaces what the parents grant. The sold-pets example names
+  `user` and filters on `status`: `manager` is admitted by that list, is
+  published `pets_lookup` through `user`, and would be refused the call, so
+  the example is withheld from it. The two examples whose calls it may make
+  are listed.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 22
+  method: tools/call
+  params:
+    name: list_stored_queries
+    arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 22
+  result:
+    isError: false
+    structuredContent:
+      queries:
+      - nl_query: Which pets are available?
+        tool: pets_available
+        arguments:
+          limit: 2
+        tags: catalogue
+        source: user
+        path: knowledge/examples/available-pets.md
+      - nl_query: Which dogs do we have?
+        tool: pets_by_category
+        arguments:
+          category: dog
+        tags: ""
+        source: user
+        path: knowledge/examples/dogs.md

@@ -56,7 +56,8 @@ it returns; `roles:` wider than a rule's audience; anything non-public in
 `context.instructions`, which is served before authentication. Medium: no
 `knowledge/knowledge_test.yaml` case where a role a file does not name asks and
 is not told it; an example true for only one of the roles it names; notes under
-an example's front matter, which no agent is served; a tool name outside
+an example's front matter — served to every role the file names — that tell a
+role more than it should hear, or that belong in a rule; a tool name outside
 letters, digits and `_`, which some MCP clients refuse or drop.
 
 Finish by running `donat validate --metadata-dir <dir>` if a migrated database

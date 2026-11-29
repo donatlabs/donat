@@ -701,7 +701,6 @@ pub struct Engine {
     /// and columns the tools published to it reach, and the knowledge it may
     /// read. Compiled, and proven, with the snapshot; empty without a
     /// `context:` section in `mcp.yaml`.
-    #[allow(dead_code)] // The context tools serve from this in a later slice.
     pub(crate) mcp_context: Arc<crate::mcp::ContextCatalog>,
 }
 

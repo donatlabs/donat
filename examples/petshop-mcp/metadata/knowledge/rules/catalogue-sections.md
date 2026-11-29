@@ -4,7 +4,6 @@ roles: [staff]
 applies_to:
   tools: [inventory_create]
   columns: [pet.category_id]
-tags: [inventory, catalogue]
 ---
 The sections and their numbers:
 

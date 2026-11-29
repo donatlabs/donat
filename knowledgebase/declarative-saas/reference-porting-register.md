@@ -328,7 +328,9 @@ they test, not before it, and are green evidence only.
   (SHA-256: 90f05ccb7641bdd6d295de0ad453d7c12f7fd7c955dd26ab7eb34dd2c398f59f)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
 - Destination: crates/server/src/mcp/context/search.rs (`tokens`,
-  `Question::new`, `Question::score`, `rank`, `example_tokens`, `recall`)
+  `Question::new`, `Question::score`, `rank`, `Document::of`,
+  `Document::of_example`); the `recall_queries` arm of `answer` in
+  `crates/server/src/mcp/context/tools.rs` runs them
 - Adaptation: the rule is translated unchanged — lower-case, every run of
   `[a-z0-9]`, runs of two characters or more, as a set; one point per shared
   word; five more when the whole trimmed, lower-cased question is inside the
@@ -340,8 +342,12 @@ they test, not before it, and are green evidence only.
   examples in the caller's role view, where upstream reads every file for its
   one reader; the `datasource` filter (98-99) is not ported, there being no
   such field; the one function is split into a scorer and a ranker so that
-  PORT-2026-008's schema search runs the same code over other texts. The row
-  a match is returned as is PORT-2026-009.
+  PORT-2026-008's schema search runs the same code over other texts; and what
+  a question is matched against — the word set and the lower-cased phrase of
+  each example and of each schema item — is a `Document` built once when the
+  engine compiles its state, where upstream tokenises every file on every
+  search. The scores and the order are the same. The row a match is returned
+  as is PORT-2026-009.
 - Red test: donat-conformance `mcp_context::mcp_context_tools`, at the fixture
   `fixtures/mcp/context/recall_queries_user.yaml` (run B: the expected two
   matches against `unknown tool`).
@@ -386,7 +392,13 @@ they test, not before it, and are green evidence only.
   `one_to_many` (array), and its condition is built from the column pairs the
   metadata or the catalog gives and printed only when the role sees every
   column of it; ` [write only]` is added for a column the role may write and
-  not read. Not ported, there being no counterpart: the catalog/schema line
+  not read; a column is printed under its GraphQL field name where the table
+  renames it; a relationship is printed only when the role may select both of
+  its tables, and its condition only when the role reads — not merely writes
+  — every column of it; and every name and type, like every description, is
+  folded to one line of visible text before it is printed (`name`,
+  `one_line`), where upstream prints its manifest's strings as they are. Not
+  ported, there being no counterpart: the catalog/schema line
   (102-106), the layer tag (131-133), the data scope (142-144), the
   calculated, derived-from, accepted-values and test annotations of a column
   (164-167, 173-181, 188-194), views and cubes (116-122, 230-306), and the
@@ -420,7 +432,8 @@ they test, not before it, and are green evidence only.
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
 - Destination: crates/server/src/mcp/context/schema_text.rs (`schema_items`,
   `model_record`, `column_record`, `relationship_record`,
-  `column_constraints`, `SchemaItem`)
+  `column_constraints`, `SchemaItem`; `index` pairs each item with the
+  `Document` it is searched by, once per role)
 - Adaptation: the sentence templates and the record fields `text`,
   `item_type`, `model_name`, `item_name`, `data_type`, `expression`,
   `is_calculated` are translated unchanged, the cap of twenty columns in a
@@ -457,7 +470,8 @@ they test, not before it, and are green evidence only.
   (SHA-256: e918732d1a90232966c8b895102ad29fbe29a18e23108dd2e40d854806742647)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
 - Destination: crates/server/src/mcp/context/schema_text.rs
-  (`SCHEMA_DESCRIBE_THRESHOLD`, `get_context`, `search_schema`)
+  (`SCHEMA_DESCRIBE_THRESHOLD`, `served_whole`, `get_context`,
+  `search_schema`)
 - Adaptation: the switch is translated unchanged — the whole text, with
   `strategy: full`, when it is at most 30,000 characters, counted as
   characters; otherwise `strategy: search` — and so is the fact that the
@@ -468,8 +482,10 @@ they test, not before it, and are green evidence only.
   whole-question bonus applied to that text, items scoring nothing dropped,
   and equal scores ordered by item type, then model, then item name. The
   text and the items are those of the caller's role, so a `model_name`
-  outside its view matches nothing. The `threshold` parameter and the
-  manifest hash (336, 342) are not ported.
+  outside its view matches nothing. Whether the text is served whole is
+  decided once per role when the engine compiles its state (`served_whole`),
+  not counted again on each call. The `threshold` parameter and the manifest
+  hash (336, 342) are not ported.
 - Red test: donat-conformance
   `mcp_context::get_context_searches_a_large_schema` (run B, as
   PORT-2026-007). The fixture `fixtures/mcp/context/get_context_full.yaml` was
@@ -493,9 +509,10 @@ they test, not before it, and are green evidence only.
   prose re-expressed)
   (SHA-256: dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
-- Destination: crates/server/src/mcp/context/tools.rs (`example_row`,
-  `example_source`, the `recall_queries` and `list_stored_queries` arms of
-  `answer`, `WORKFLOW`, `initialize_instructions`)
+- Destination: crates/server/src/mcp/context/tools.rs (`StoredExample::new`,
+  `StoredExample::recalled`, `StoredExample::listed`,
+  `stored_queries_result`, the `recall_queries` and `list_stored_queries` arms
+  of `answer`, `WORKFLOW`, `initialize_instructions`)
 - Adaptation: a match is `nl_query`, the payload, `tags`, `path` and `score`,
   and a listed example the same without `score` and with `source`; a source
   the file does not name is `user`; a `source` argument keeps the examples
@@ -505,7 +522,9 @@ they test, not before it, and are green evidence only.
   tools, where upstream's file-reading branch returns the front-matter list
   as it found it; `path` is the file's place under the metadata directory
   (`knowledge/examples/<stem>.md`), never the path it was read from; the
-  examples are the ones in the caller's role view, in id order; `limit` is
+  examples are the ones in the caller's role view, in id order; a row also
+  carries `notes`, the body of the example's file, when the file has one —
+  upstream has no such field; `limit` is
   bounded (1–1000, and 1–20 for recall) and refused outside its range, where
   upstream caps the list at 10,000. The branch that reads an index (442-450)
   is not ported. The workflow text keeps upstream's opening sentence shape

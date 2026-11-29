@@ -6,17 +6,23 @@
 //! continues into the table it leads to, or it is a column. What comes out is
 //! the same for every role: which of it one role may see is decided against
 //! that role's permissions, by the caller.
+//!
+//! The walk is linear in the document. A fragment is walked once for each
+//! place it can mean something different — once per root field, per table and
+//! per kind of selection — however many times it is spread, so a fragment
+//! that spreads itself, or a chain of fragments each spread twice, costs what
+//! one spread costs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use donat_catalog::Catalog;
-use donat_metadata::{Metadata, QualifiedTable, Source, TableEntry};
+use donat_metadata::{McpTableOperationKind, Metadata, QualifiedTable, Source, TableEntry};
 use graphql_parser::query::{
     Definition, Field, FragmentDefinition, OperationDefinition, Selection, SelectionSet,
 };
 
 /// A tracked table, by its place in the metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct TableRef {
     pub(super) source: usize,
     pub(super) table: usize,
@@ -33,16 +39,40 @@ enum Shape {
     MutationResponse,
 }
 
+/// A root field of some tracked table: which table, what its selection looks
+/// like, and what it does to the table besides reading it.
+#[derive(Debug, Clone, Copy)]
+struct RootField {
+    table: TableRef,
+    shape: Shape,
+    writes: Option<McpTableOperationKind>,
+}
+
+/// What one root field of a saved document does.
+#[derive(Debug)]
+pub(super) struct Root {
+    /// The table the root field is a root of.
+    pub(super) table: TableRef,
+    /// What the root writes to its table: an insert, an update or a delete,
+    /// or nothing when it only reads.
+    pub(super) writes: Option<McpTableOperationKind>,
+    /// Every table whose rows the root selects — its own included, unless it
+    /// is a mutation that reads nothing back — with the catalog columns the
+    /// selection names on each. A table selected with no column named is
+    /// present with an empty set.
+    pub(super) selected: BTreeMap<TableRef, BTreeSet<String>>,
+}
+
 /// How deep a selection is followed. A valid document is far shallower; the
-/// bound is what ends a fragment that spreads itself.
+/// bound keeps the walk off the end of the stack.
 const MAX_DEPTH: usize = 64;
 
 /// Every tracked table of a deployment, indexed the ways a walk asks for one.
 pub(super) struct Tables<'a> {
     metadata: &'a Metadata,
     catalogs: &'a HashMap<String, Catalog>,
-    query_roots: HashMap<String, (TableRef, Shape)>,
-    mutation_roots: HashMap<String, (TableRef, Shape)>,
+    query_roots: HashMap<String, RootField>,
+    mutation_roots: HashMap<String, RootField>,
     /// By source and qualified name: where a relationship leads.
     by_qualified: HashMap<(usize, String, String), TableRef>,
     /// By the name an agent sees. The first table of that name wins, as it
@@ -109,7 +139,11 @@ impl<'a> Tables<'a> {
                     (names.select_by_pk, Shape::Rows),
                     (names.select_aggregate, Shape::Aggregate),
                 ] {
-                    query_roots.entry(name).or_insert((table, shape));
+                    query_roots.entry(name).or_insert(RootField {
+                        table,
+                        shape,
+                        writes: None,
+                    });
                 }
 
                 let crud = donat_schema::crud_roots(entry);
@@ -117,24 +151,32 @@ impl<'a> Tables<'a> {
                 let named = |key: &str, default: String| {
                     custom.and_then(|m| m.get(key).cloned()).unwrap_or(default)
                 };
-                for (name, shape) in [
-                    (crud.insert, Shape::MutationResponse),
-                    (crud.update, Shape::MutationResponse),
-                    (crud.delete, Shape::MutationResponse),
+                use McpTableOperationKind::{Delete, Insert, Update};
+                for (name, shape, writes) in [
+                    (crud.insert, Shape::MutationResponse, Insert),
+                    (crud.update, Shape::MutationResponse, Update),
+                    (crud.delete, Shape::MutationResponse, Delete),
                     (
                         named("insert_one", format!("insert_{base}_one")),
                         Shape::Rows,
+                        Insert,
                     ),
                     (
                         named("update_by_pk", format!("update_{base}_by_pk")),
                         Shape::Rows,
+                        Update,
                     ),
                     (
                         named("delete_by_pk", format!("delete_{base}_by_pk")),
                         Shape::Rows,
+                        Delete,
                     ),
                 ] {
-                    mutation_roots.entry(name).or_insert((table, shape));
+                    mutation_roots.entry(name).or_insert(RootField {
+                        table,
+                        shape,
+                        writes: Some(writes),
+                    });
                 }
             }
         }
@@ -417,16 +459,13 @@ impl<'a> Tables<'a> {
     }
 }
 
-/// The tables `query` reaches and the catalog columns it names on each. A
-/// table reached with no column named — a mutation that asks only for
-/// `affected_rows` — is present with an empty set. A document that does not
-/// parse reaches nothing.
-pub(super) fn saved_query_reach(
-    tables: &Tables<'_>,
-    query: &str,
-) -> BTreeMap<TableRef, BTreeSet<String>> {
+/// What `query` does, one entry for each root field that is a tracked
+/// table's, in the order the document reaches them. A root that is no table's
+/// — an action, a command, a function — is not here, and a document that does
+/// not parse reaches nothing.
+pub(super) fn saved_query_reach(tables: &Tables<'_>, query: &str) -> Vec<Root> {
     let Ok(document) = graphql_parser::parse_query::<String>(query) else {
-        return BTreeMap::new();
+        return Vec::new();
     };
     let mut walk = Walk {
         tables,
@@ -438,7 +477,8 @@ pub(super) fn saved_query_reach(
                 Definition::Operation(_) => None,
             })
             .collect(),
-        reached: BTreeMap::new(),
+        spread_at_root: HashSet::new(),
+        roots: Vec::new(),
     };
     for definition in &document.definitions {
         let Definition::Operation(operation) = definition else {
@@ -450,131 +490,174 @@ pub(super) fn saved_query_reach(
             OperationDefinition::Subscription(subscription) => (&subscription.selection_set, false),
             OperationDefinition::Mutation(mutation) => (&mutation.selection_set, true),
         };
-        walk.roots(selection, mutation);
+        walk.roots(selection, mutation, 0);
     }
-    walk.reached
+    walk.roots
+}
+
+/// Where in a document a selection set is, as far as its fields' meaning
+/// goes: a field is a column of one table at one level and a function name at
+/// another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Level {
+    /// Rows of a table: columns and relationships.
+    Rows(TableRef),
+    /// `aggregate { ... }` and `nodes { ... }` of a table.
+    Aggregate(TableRef),
+    /// Under `aggregate`: `count`, and the functions taken over columns.
+    Functions(TableRef),
+    /// Under one such function: the columns it is taken over.
+    Columns(TableRef),
+    /// `affected_rows` and `returning { ... }`.
+    MutationResponse(TableRef),
 }
 
 struct Walk<'t, 'd, 'q> {
     tables: &'t Tables<'t>,
     fragments: HashMap<&'d str, &'d FragmentDefinition<'q, String>>,
-    reached: BTreeMap<TableRef, BTreeSet<String>>,
+    /// The fragments already spread where root fields are, for a query and
+    /// for a mutation: a second spread names the same roots.
+    spread_at_root: HashSet<(&'d str, bool)>,
+    roots: Vec<Root>,
 }
 
 impl<'d, 'q> Walk<'_, 'd, 'q> {
-    /// The fields of a selection set, with fragments spread in place.
-    fn fields(
-        &self,
-        selection: &'d SelectionSet<'q, String>,
-        depth: usize,
-        out: &mut Vec<&'d Field<'q, String>>,
-    ) {
+    fn roots(&mut self, selection: &'d SelectionSet<'q, String>, mutation: bool, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
         for item in &selection.items {
             match item {
-                Selection::Field(field) => out.push(field),
+                Selection::Field(field) => self.root(field, mutation),
                 Selection::InlineFragment(inline) => {
-                    self.fields(&inline.selection_set, depth + 1, out);
+                    self.roots(&inline.selection_set, mutation, depth + 1);
                 }
                 Selection::FragmentSpread(spread) => {
-                    if let Some(fragment) = self.fragments.get(spread.fragment_name.as_str()) {
-                        self.fields(&fragment.selection_set, depth + 1, out);
+                    let name = spread.fragment_name.as_str();
+                    if let Some(fragment) = self.fragments.get(name).copied()
+                        && self.spread_at_root.insert((name, mutation))
+                    {
+                        self.roots(&fragment.selection_set, mutation, depth + 1);
                     }
                 }
             }
         }
     }
 
-    fn fields_of(
-        &self,
-        selection: &'d SelectionSet<'q, String>,
-        depth: usize,
-    ) -> Vec<&'d Field<'q, String>> {
-        let mut fields = Vec::new();
-        self.fields(selection, depth, &mut fields);
-        fields
+    fn root(&mut self, field: &'d Field<'q, String>, mutation: bool) {
+        let roots = if mutation {
+            &self.tables.mutation_roots
+        } else {
+            &self.tables.query_roots
+        };
+        // A root that is no table's — an action, a command, a function —
+        // reaches no table this walk can name.
+        let Some(&root) = roots.get(field.name.as_str()) else {
+            return;
+        };
+        let mut under = UnderRoot {
+            tables: self.tables,
+            fragments: &self.fragments,
+            spread: HashSet::new(),
+            selected: BTreeMap::new(),
+        };
+        let level = match root.shape {
+            Shape::Rows => Level::Rows(root.table),
+            Shape::Aggregate => Level::Aggregate(root.table),
+            Shape::MutationResponse => Level::MutationResponse(root.table),
+        };
+        under.enter(level, &field.selection_set, 1);
+        self.roots.push(Root {
+            table: root.table,
+            writes: root.writes,
+            selected: under.selected,
+        });
     }
+}
 
-    fn roots(&mut self, selection: &'d SelectionSet<'q, String>, mutation: bool) {
-        for field in self.fields_of(selection, 0) {
-            let roots = if mutation {
-                &self.tables.mutation_roots
-            } else {
-                &self.tables.query_roots
-            };
-            // A root that is no table's — an action, a command, a function —
-            // reaches no table this walk can name.
-            let Some(&(table, shape)) = roots.get(field.name.as_str()) else {
-                continue;
-            };
-            self.shaped(table, shape, &field.selection_set, 1);
+/// The walk under one root field.
+struct UnderRoot<'w, 't, 'd, 'q> {
+    tables: &'t Tables<'t>,
+    fragments: &'w HashMap<&'d str, &'d FragmentDefinition<'q, String>>,
+    /// The fragments already walked, and where. Walking one again at the same
+    /// level finds what the first walk found, so it is not walked again:
+    /// which is also what ends a fragment that spreads itself, directly or
+    /// through a relationship that leads back to its table.
+    spread: HashSet<(&'d str, Level)>,
+    selected: BTreeMap<TableRef, BTreeSet<String>>,
+}
+
+impl<'d, 'q> UnderRoot<'_, '_, 'd, 'q> {
+    /// Walk a selection that starts a new level. Rows of a table, or an
+    /// aggregate over them, are a selection on that table whether or not a
+    /// column is named.
+    fn enter(&mut self, level: Level, selection: &'d SelectionSet<'q, String>, depth: usize) {
+        if let Level::Rows(table) | Level::Aggregate(table) = level {
+            self.selected.entry(table).or_default();
         }
+        self.walk(selection, level, depth);
     }
 
-    fn shaped(
-        &mut self,
-        table: TableRef,
-        shape: Shape,
-        selection: &'d SelectionSet<'q, String>,
-        depth: usize,
-    ) {
-        self.reached.entry(table).or_default();
+    fn walk(&mut self, selection: &'d SelectionSet<'q, String>, level: Level, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
-        match shape {
-            Shape::Rows => self.rows(table, selection, depth),
-            Shape::Aggregate => {
-                for field in self.fields_of(selection, depth) {
-                    match field.name.as_str() {
-                        "nodes" => self.rows(table, &field.selection_set, depth + 1),
-                        // `aggregate { max { price } }`: the fields under
-                        // each function are the columns it is taken over.
-                        "aggregate" => {
-                            for function in self.fields_of(&field.selection_set, depth + 1) {
-                                for column in self.fields_of(&function.selection_set, depth + 2) {
-                                    self.column(table, &column.name);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+        for item in &selection.items {
+            match item {
+                Selection::Field(field) => self.field(field, level, depth),
+                Selection::InlineFragment(inline) => {
+                    self.walk(&inline.selection_set, level, depth + 1);
                 }
-            }
-            Shape::MutationResponse => {
-                for field in self.fields_of(selection, depth) {
-                    if field.name == "returning" {
-                        self.rows(table, &field.selection_set, depth + 1);
+                Selection::FragmentSpread(spread) => {
+                    let name = spread.fragment_name.as_str();
+                    if let Some(fragment) = self.fragments.get(name).copied()
+                        && self.spread.insert((name, level))
+                    {
+                        self.walk(&fragment.selection_set, level, depth + 1);
                     }
                 }
             }
         }
     }
 
-    fn rows(&mut self, table: TableRef, selection: &'d SelectionSet<'q, String>, depth: usize) {
-        if depth > MAX_DEPTH {
-            return;
-        }
-        for field in self.fields_of(selection, depth) {
-            let name = field.name.as_str();
-            if let Some(target) = self.tables.relationship_target(table, name) {
-                self.shaped(target, Shape::Rows, &field.selection_set, depth + 1);
-            } else if let Some(target) = name
-                .strip_suffix("_aggregate")
-                .and_then(|relationship| self.tables.relationship_target(table, relationship))
-            {
-                self.shaped(target, Shape::Aggregate, &field.selection_set, depth + 1);
-            } else {
-                self.column(table, name);
+    fn field(&mut self, field: &'d Field<'q, String>, level: Level, depth: usize) {
+        // A field is known by its name; an alias only renames it in the
+        // response.
+        let name = field.name.as_str();
+        let inner = &field.selection_set;
+        match level {
+            Level::Rows(table) => {
+                if let Some(target) = self.tables.relationship_target(table, name) {
+                    self.enter(Level::Rows(target), inner, depth + 1);
+                } else if let Some(target) = name
+                    .strip_suffix("_aggregate")
+                    .and_then(|relationship| self.tables.relationship_target(table, relationship))
+                {
+                    self.enter(Level::Aggregate(target), inner, depth + 1);
+                } else {
+                    self.column(table, name);
+                }
+            }
+            Level::Aggregate(table) => match name {
+                "nodes" => self.enter(Level::Rows(table), inner, depth + 1),
+                "aggregate" => self.walk(inner, Level::Functions(table), depth + 1),
+                _ => {}
+            },
+            // `aggregate { max { price } }`: the fields under each function
+            // are the columns it is taken over.
+            Level::Functions(table) => self.walk(inner, Level::Columns(table), depth + 1),
+            Level::Columns(table) => self.column(table, name),
+            Level::MutationResponse(table) => {
+                if name == "returning" {
+                    self.enter(Level::Rows(table), inner, depth + 1);
+                }
             }
         }
     }
 
     fn column(&mut self, table: TableRef, field: &str) {
         if let Some(column) = self.tables.column(table, field) {
-            self.reached.entry(table).or_default().insert(column);
+            self.selected.entry(table).or_default().insert(column);
         }
     }
 }

@@ -42,6 +42,7 @@ response:
           order_by:
             id: asc
         tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
         path: knowledge/examples/sold-pets.md
         score: 7
       - nl_query: Which dogs do we have?

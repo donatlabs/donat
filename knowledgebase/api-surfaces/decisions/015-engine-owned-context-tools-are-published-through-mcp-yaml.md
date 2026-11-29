@@ -73,9 +73,9 @@ with no `context:` section refuses to load, because it is a declaration nothing
 would ever serve
 ([[declarative-saas/decisions/034-a-declaration-the-runtime-ignores-is-a-defect]]).
 For the same reason a file with `roles: []`, an unknown front-matter key, a
-missing or unclosed fence, a field over its ceiling, a control or bidirectional
-formatting character, or a stray file under `knowledge/` is a load error that
-names the file, never a skip. An overlay composed with `extends:` adds
+missing or unclosed fence, a field over its ceiling, a control, bidirectional
+formatting or invisible character, or a stray file under `knowledge/` is a
+load error that names the file, never a skip. An overlay composed with `extends:` adds
 knowledge to its base and cannot replace a base file: the same id twice is
 refused.
 
@@ -86,18 +86,31 @@ them. A table the role may select but no published tool touches is absent. The
 text therefore discloses nothing that `tools/list` and calling the published
 tools would not, and publishing a tool stays the single decision.
 
-**A table is in a role's view only if the role holds a permission on it.** A
-tool published to a role that holds no select, insert, update or delete
-permission on its table can only refuse, so it puts nothing about that table in
-the role's view. A column the role may write and not read is in the view, and
-is marked as write only.
+**A tool puts a table in a role's view only if the role holds the permission
+that tool needs there.** Not any permission: a query tool or a selection in a
+saved query needs select, an insert tool insert, an update tool update, a
+delete tool delete. A saved mutation is held by its root field — `insert_…`
+needs insert, `update_…` update, `delete_…` delete — and what it reads back
+under `returning` needs select as any selection does; a root the role may not
+run puts nothing in the view, what it would have read back included. A tool
+without its permission can only refuse, and what a refusal is about is not the
+role's to hear of: an update tool published to a role that may only select
+used to describe the table to it, and a query on a table a role may only
+insert into used to hand it the table's comment. A column the role may write
+and not read is in the view, and is marked as write only. The gate is per
+touch and not per document: a saved query one of whose several selections a
+role cannot make is refused whole when it is called, and still contributes
+the selections the role can make. That is a cost named below.
 
 **A name is told whole or not at all.** The schema text never names a column
 outside the view, so three things follow from the view rather than from the
 table. A relationship is listed only when the table it leads to is in the
-view. Its join condition is printed only when the role sees every column on
-both sides of it; otherwise the relationship is named and what it joins on is
-not. A primary key is printed, and a column marked as part of one, only when
+view *and the role may select both ends*: a table can be in the view for
+writing only, and the role's GraphQL schema has no field that leads from, or
+to, a table it cannot select. Its join condition is printed only when the role
+*reads* every column on both sides of it — a column that is in the view only
+because the role may write it does not count, a join being a way of reading;
+otherwise the relationship is named and what it joins on is not. A primary key is printed, and a column marked as part of one, only when
 the role sees every column of the key: half a key would read as a shorter key
 than the table has. A relationship is named `<table>_<field>`, because it is
 declared on a table and two tables may each call theirs `owner`.
@@ -111,6 +124,34 @@ control-character check — and a client that ignores `structuredContent` has
 only `content` to give its model. So `content` carries the result object as
 compact JSON, the same object `structuredContent` holds, under the same 1 MiB
 ceiling as every other tool result.
+
+**The ceiling is held against what is sent, and a role whose answer cannot be
+sent stops the boot.** A context tool's result ships twice — as an object, and
+again as a string in which every quote, backslash and line break of the first
+copy is escaped once more — so the 1,048,576 bytes are measured over both
+copies together, not over the object alone as they were. Measured on the
+answers of the conformance deployment and of `examples/petshop-mcp`: a text of
+*n* bytes is sent as 2.04 *n* (the forty-table schema of the conformance
+suite: 42,519 bytes of text, 86,581 sent) to 2.26 *n* (answers of a few
+hundred bytes, where the 106-byte envelope still shows), and in the worst
+case as 6 *n* — a line break is one byte of text, two in the object and three
+in the string; a quote is one, two and four. So no limit on the size of a text is both safe and fair: one that
+survives the worst case refuses an ordinary text at a third of what could be
+sent. The engine therefore measures the thing itself. Three answers grow with
+what a deployment declares and have no argument that could shorten them by
+default — a role's rules, its schema text, and the list of its worked examples
+— and when the engine compiles its state, and in `donat validate`, each is
+encoded for each role exactly as its tool would send it and refused when it
+is over, naming the role and the size:
+`the schema role `<role>` is told is <n> bytes as describe_schema sends it; a
+tool result is at most 1048576`, and the same sentence for
+`list_stored_queries` and `get_instructions`. In practice that is about
+513,000 bytes of schema text for one role, and about 60 worked examples of
+the largest size a file may have. The 262,144-byte bound on a role's rules
+stays as it was, in bytes of text; it is the first to refuse unless more than
+half of the text is quotes and backslashes. `recall_queries` and the search
+branch of `get_context` return at most twenty items and are checked when they
+answer, as before.
 
 **A comment is rendered as one line of visible text, and is not refused at
 load.** Table, column and relationship comments reach `content` through the
@@ -128,6 +169,36 @@ the model is given. A comment with nothing left is no description. The set of
 bidirectional characters has one definition, in the metadata crate, used by
 the knowledge loader, by the schema text and by the tool error messages.
 
+**A character nobody can see is refused in a knowledge file and dropped from
+the schema text.** Beside control and bidirectional characters, the set now
+holds the usual carriers of a sentence a reviewer is not shown: the Unicode
+tag characters U+E0000–U+E007F, which spell ASCII invisibly, the zero-width
+space, non-joiner and joiner (U+200B–U+200D), the word joiner U+2060, the
+soft hyphen U+00AD, and a byte-order mark U+FEFF anywhere but the first
+character of a file. A knowledge file that holds one — in its text or behind
+a YAML escape — is refused naming the file, the line or the field, and the
+code point, because the analyst cannot find it by looking; the schema text
+drops it from a comment, as it drops a direction override. The cost is real
+and accepted: a zero-width joiner is also what holds an emoji sequence
+together, and a zero-width non-joiner is ordinary orthography in Persian and
+several Indic scripts, so a knowledge file in one of those cannot use it.
+Tool error messages keep the narrower set; they carry no deploy-time text.
+
+**Every name the schema text prints is one line of visible text, as a comment
+is.** A table, column, type or relationship name comes from the catalog or
+from metadata, and a quoted identifier may hold anything: a column named
+`x` + line break + `### Model: secrets` used to start a model the schema does
+not have. Every such string now goes through the cleaning a comment goes
+through before it is printed — whitespace runs to one space, hidden
+characters dropped — so the text has exactly the lines its format has.
+
+**A column goes by its GraphQL field name.** `describe_schema`, the join
+conditions and the search items print `column_config.<col>.custom_name` or
+`custom_column_names` where a table declares one, because that is the name a
+saved-query tool returns the column under and the name an agent will see in a
+result. A rule's `applies_to.columns` is still written in catalog names, as
+permissions are.
+
 **What a knowledge file names is proven for every role it names, before the
 engine serves.** The loader refuses a role nothing declares, a role
 `context.permissions` does not admit, and a tool that is not published to each
@@ -140,6 +211,61 @@ variables it declares. It also refuses a role whose rules do not fit in one
 reported by `donat validate`, so a file is withheld only from roles it does not
 name, never silently from one it does.
 
+**An example is served to a role only when it is proven for that role.** A
+role list admits an inherited role through the roles under it, and the proof
+used to run only for the roles a file names — so an inherited role with a
+narrower permission of its own (a direct permission replaces what the parents
+grant), or one whose parents' insert permissions disagree and resolve to
+none, was shown a call its tool would refuse it, arguments and column names
+included. Now the proof decides the view: a role the file names literally
+still stops the boot when the call would be refused, as before, and a role
+that is merely admitted has the example withheld, without a message — it was
+never promised it. A rule already worked this way: it is served only where
+everything it applies to is in the role's view.
+
+**A rule has no `tags`, and an example's body is served.** Both were loaded
+and read by nothing, which is the defect
+[[declarative-saas/decisions/034-a-declaration-the-runtime-ignores-is-a-defect]]
+names. A rule is returned whole by `get_instructions`, so there is nothing a
+tag on one could select: `tags:` in a rule is now an unknown key, and refuses
+the file. An example keeps its tags, which both example tools return. The
+text under an example's front matter is notes for the agent, and is returned
+as `notes` by `recall_queries` and `list_stored_queries` to every role the
+file names — absent, not empty, for a file with no body. Notes are returned
+and not searched: the ranking is the reference's, over the question and the
+call.
+
+**`donat validate` holds a source's tables to a database only when it knows
+whose database it read.** It introspects one. With `--source`, or with one
+Postgres source, that catalog is that source's; with several and no
+`--source` it is given to none, and every table is held to what the metadata
+says — a rule about a column cannot be disproven, and is not. Handing the one
+catalog to every source, as it did, checked one source's `pet` against the
+columns of another's. The boot, which reads every source, proves the rest.
+
+**The walk over a saved query is linear in the document.** It decides which
+tables a saved query reaches, at boot and in `validate`. A fragment is walked
+once for each place it can mean something different — per root field, per
+table and per kind of selection — however often it is spread, so
+`fragment f on pet { ...f ...f id }`, which used to be 2^65 expansions, and a
+chain of thirty fragments each spread twice, cost what one spread costs. The
+GraphQL layer still refuses a fragment cycle when the tool is called.
+
+**A nullable variable a call leaves out is null.** A saved-query tool whose
+query declares `$limit: Int` used to fail when the argument was omitted —
+`expecting a value for non-nullable variable: "limit"` — although `tools/list`
+marks nothing required. The cause was not in the MCP adapter: the planner
+resolved every variable from the request and the declared defaults, and had
+no notion of a variable that may be absent. It now gives a declared, nullable
+variable with no default the value null, on every surface that plans a
+document — GraphQL, REST endpoints and MCP alike — and a null `limit`,
+`offset`, `where`, `order_by` or `distinct_on` on a selection is one that was
+not given. A variable declared with `!`, or not declared at all, is refused
+as before, in the same words. Null and not "absent" on purpose: a comparison
+against a null variable is still judged as a comparison against null, so a
+filter is never silently dropped from a delete or an update because an
+argument was left out.
+
 **The five tool names are the engine's in every `mcp.yaml`.** A published tool
 may not take one of them whether or not the file has a `context:` section: a
 deployment that adds the section later must not find a tool of its own
@@ -150,8 +276,12 @@ shadowed, and the check needs no knowledge of what a base composes.
 for a given role, and no context tool reads a tenant claim or a row, so there
 is nothing of one tenant's to leak to another.
 
-**Search is lexical and in-process.** It scores the overlap between the words
-of a question and the words of each item. There are no embeddings: an embedding
+**Search is lexical and in-process, over documents built once.** It scores
+the overlap between the words of a question and the words of each item. What
+a question is matched against — each worked example's words and row, each
+schema item's sentence and words, per role — is built when the engine compiles
+its state, so a call tokenises the question and scores; it serialises no
+example and renders no schema. There are no embeddings: an embedding
 model is a second binary or a network call, its ranking changes with its
 version, and a corpus of at most two thousand short files does not need it.
 What the deployment searches is what it committed, and the same question
@@ -242,6 +372,22 @@ What we pay:
   is written — a comment laid out as a list reads as one sentence, and a
   hidden character disappears without a message. `donat validate` does not
   report either; the comment as GraphQL introspection shows it is unchanged.
+- **A saved query is gated touch by touch, not as a document.** GraphQL
+  refuses a document whole; the view admits each selection the role can make.
+  A saved query that selects from two tables, published to a role that may
+  select one of them, can only refuse that role — and still puts the one
+  table, with the columns the query names, in its view. Nothing is disclosed
+  that the role could not select; what is wrong is that the text describes a
+  table through a tool that will not run. Holding a saved query to all of its
+  touches would be exact, and is not done here.
+- **A deployment can now be refused for its size per role.** A role told more
+  than about half a megabyte of schema text, or given more worked examples
+  than one answer can carry, stops the boot, where it used to start with a
+  `describe_schema` or a `list_stored_queries` that could only fail. The
+  remedy is to publish less to the role, or to split it.
+- **An omitted nullable variable is null on every surface.** A GraphQL or REST
+  client that relied on the refusal — and none of the conformance fixtures
+  does — now gets the result a null gives.
 - **Strictness costs a deployment its boot.** One stray `notes.txt` under
   `knowledge/` refuses the whole metadata directory. That is the intended
   trade: the alternative is a file somebody believes is served.

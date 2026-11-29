@@ -2653,9 +2653,7 @@ async fn call_configured_tool(
         let metadata = &engine.metadata;
         // The engine's own context tools answer from what was computed when
         // this snapshot was built; no published tool may take their names.
-        if let Some(result) =
-            context::call(metadata, &engine.mcp_context, &session.role, name, params)
-        {
+        if let Some(result) = context::call(&engine.mcp_context, &session.role, name, params) {
             return result;
         }
         let saved = metadata

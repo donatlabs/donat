@@ -4,7 +4,8 @@ description: >
   and of its tool call. "sold dogs by category" shares three with the dogs
   example (`dogs`, and `by` and `category` from the tool name) and two with the
   sold-pets example (`sold`, and `by` from `order_by`); the third example
-  shares none and is dropped.
+  shares none and is dropped. A match carries the `notes` of its file when the
+  file has a body; the notes are returned, and are not searched.
 url: /mcp
 method: POST
 status: 200
@@ -42,5 +43,6 @@ response:
           order_by:
             id: asc
         tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
         path: knowledge/examples/sold-pets.md
         score: 2

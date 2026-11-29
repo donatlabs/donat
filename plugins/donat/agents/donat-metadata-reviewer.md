@@ -88,7 +88,8 @@ Rank by severity and give `file:line` for each.
   file does not name asks and is not told it.
 - A worked example that is true for only one of the roles it names, because
   its tool returns different rows to each; or notes under an example's front
-  matter, which no agent is served.
+  matter — served to every role the file names — that tell a role more than
+  it should hear, or that belong in a rule.
 - A published MCP tool name outside letters, digits and `_` (64 at most): a
   dot loads here and is refused or dropped by some clients.
 

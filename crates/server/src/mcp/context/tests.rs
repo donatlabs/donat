@@ -176,7 +176,6 @@ fn rule(stem: &str, roles: &[&str], applies_to: KnowledgeAppliesTo) -> Knowledge
         description: format!("About {stem}."),
         roles: roles.iter().map(|role| role.to_string()).collect(),
         applies_to,
-        tags: vec![],
         body: format!("The {stem} rule."),
     }
 }
@@ -409,6 +408,11 @@ fn a_write_tool_shows_what_the_role_writes_and_marks_what_it_cannot_read() {
 
     // A delete tool filters and returns what the role selects, and writes
     // nothing.
+    metadata.sources[0].tables[3].delete_permissions = serde_json::from_value(json!([{
+        "role": "writer",
+        "permission": { "filter": {} }
+    }]))
+    .expect("delete permission deserializes");
     metadata.mcp.table_tools[1].operations[0].operation = McpTableOperationKind::Delete;
     let catalog = compiled(&metadata);
     assert_eq!(columns(&catalog, "writer", "audit_log"), ["id"]);
@@ -1067,9 +1071,10 @@ fn a_comment_is_rendered_as_one_line_of_visible_text() {
     assert!(!text.chars().any(hidden), "{text:?}");
 
     // The sentences `get_context` searches are cut from the same schema.
-    let sentences: Vec<String> = schema_text::schema_items(&view.schema)
-        .into_iter()
-        .map(|item| item.text)
+    let sentences: Vec<String> = view
+        .schema_items
+        .iter()
+        .map(|indexed| indexed.item.text.clone())
         .collect();
     for sentence in [
         "Column 'name' (text) in model 'pet': The name on the tag. Constraints: NOT NULL.",
@@ -1239,7 +1244,7 @@ fn a_role_no_tool_reaches_a_table_for_has_an_empty_schema() {
         .view("user")
         .expect("the context is still published");
     assert_eq!(view.schema_text, "");
-    assert!(view.schema.models.is_empty());
+    assert!(view.schema_items.is_empty());
 }
 
 // ---------------------------------------------------------------- the tools
@@ -1248,7 +1253,6 @@ fn a_role_no_tool_reaches_a_table_for_has_an_empty_schema() {
 fn tool_call(metadata: &Metadata, role: &str, name: &str, arguments: Json) -> Option<Json> {
     let catalog = compile(metadata, &typed_catalogs()).expect("the deployment compiles");
     call(
-        metadata,
         &catalog,
         role,
         name,
@@ -1541,4 +1545,936 @@ fn get_context_serves_a_small_schema_whole_and_ignores_the_filters() {
         ),
         json!({ "strategy": "full", "schema": whole })
     );
+}
+
+// ------------------------------------------------- review findings, pinned
+
+/// Compile on another thread, and fail rather than hang when the saved
+/// queries are not walked promptly.
+fn compiled_promptly(metadata: Metadata) -> ContextCatalog {
+    let (sent, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(compile(&metadata, &catalogs()));
+    });
+    done.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the saved queries are walked promptly")
+        .expect("the deployment compiles")
+}
+
+#[test]
+fn a_fragment_that_spreads_itself_twice_is_walked_once() {
+    let mut metadata = deployment();
+    metadata.mcp.table_tools.clear();
+    metadata.query_collections[0].definition.queries[0].query =
+        "{ pet { ...f } } fragment f on pet { ...f ...f id }".to_string();
+    let catalog = compiled_promptly(metadata);
+    assert_eq!(columns(&catalog, "viewer", "pet"), ["id"]);
+}
+
+#[test]
+fn a_chain_of_fragments_each_spread_twice_is_walked_once() {
+    // Thirty fragments, each spreading the next twice: two to the thirtieth
+    // spreads of the last one when every spread is expanded again.
+    let mut query = "{ pet { ...f0 ...f0 } }".to_string();
+    for n in 0..29 {
+        query.push_str(&format!(
+            " fragment f{n} on pet {{ ...f{next} ...f{next} }}",
+            next = n + 1
+        ));
+    }
+    query.push_str(" fragment f29 on pet { name category { name } }");
+    let mut metadata = deployment();
+    metadata.mcp.table_tools.clear();
+    metadata.query_collections[0].definition.queries[0].query = query;
+    metadata.mcp.tools[0].permissions = vec!["user".to_string()];
+    let catalog = compiled_promptly(metadata);
+    assert_eq!(columns(&catalog, "user", "pet"), ["id", "name"]);
+    assert_eq!(columns(&catalog, "user", "category"), ["name"]);
+}
+
+#[test]
+fn a_fragment_cycle_through_a_relationship_ends() {
+    // The fragment comes back to itself through two relationships, twice at
+    // each turn: neither a self-spread nor a chain, and as many walks as
+    // there are paths unless a fragment is walked once per table.
+    let mut metadata = deployment();
+    metadata.mcp.table_tools.clear();
+    metadata.query_collections[0].definition.queries[0].query =
+        "{ pet { ...f } } fragment f on pet { id category { name pets { ...f ...f } more: pets { ...f } } }"
+            .to_string();
+    metadata.mcp.tools[0].permissions = vec!["user".to_string()];
+    let catalog = compiled_promptly(metadata);
+    assert_eq!(columns(&catalog, "user", "pet"), ["id"]);
+    assert_eq!(columns(&catalog, "user", "category"), ["name"]);
+}
+
+#[test]
+fn an_example_is_withheld_from_an_inherited_role_it_was_not_proven_for() {
+    // `manager` is `user` and more — and holds a select permission of its own
+    // on `pet` that is narrower than `user`'s. A direct permission replaces
+    // what the parents grant, so `manager` cannot select `status`.
+    let mut metadata = deployment();
+    metadata.inherited_roles = serde_json::from_value(json!([
+        { "role_name": "manager", "role_set": ["user"] }
+    ]))
+    .expect("inherited roles deserialize");
+    metadata.sources[0].tables[1].select_permissions.push(
+        serde_json::from_value(select("manager", json!(["id", "name"])))
+            .expect("select permission deserializes"),
+    );
+    metadata.knowledge.examples = vec![
+        example(
+            "named",
+            &["user"],
+            "pets_lookup",
+            json!({ "where": { "name": { "_eq": "Rex" } } }),
+        ),
+        example(
+            "sold",
+            &["user"],
+            "pets_lookup",
+            json!({ "where": { "status": { "_eq": "sold" } } }),
+        ),
+    ];
+    let catalog = compiled(&metadata);
+    assert_eq!(catalog.view("user").expect("view").examples, [0, 1]);
+    // `manager` is published `pets_lookup` through `user`, and the call the
+    // second example shows is one the tool refuses it.
+    assert_eq!(columns(&catalog, "manager", "pet"), ["id", "name"]);
+    assert_eq!(catalog.view("manager").expect("view").examples, [0]);
+
+    // Neither tool that returns examples names the column to `manager`.
+    let listed = answer(&metadata, "manager", "list_stored_queries", json!({}));
+    assert_eq!(listed["queries"].as_array().map(Vec::len), Some(1));
+    assert!(!listed.to_string().contains("status"), "{listed}");
+    let recalled = answer(
+        &metadata,
+        "manager",
+        "recall_queries",
+        json!({ "question": "what about sold status", "limit": 20 }),
+    );
+    assert!(!recalled.to_string().contains("status"), "{recalled}");
+    assert!(
+        answer(&metadata, "user", "list_stored_queries", json!({}))
+            .to_string()
+            .contains("status")
+    );
+}
+
+#[test]
+fn an_example_is_withheld_from_an_inherited_role_whose_parents_disagree() {
+    // `writer` and `auditor` may each insert into the audit log, and not the
+    // same columns: the role composed of both may insert nothing.
+    let mut metadata = deployment();
+    metadata.sources[0].tables[3].insert_permissions.push(
+        serde_json::from_value(json!({
+            "role": "auditor",
+            "permission": { "columns": ["id", "actor"], "check": {} }
+        }))
+        .expect("insert permission deserializes"),
+    );
+    metadata.inherited_roles = serde_json::from_value(json!([
+        { "role_name": "scribe", "role_set": ["writer", "auditor"] }
+    ]))
+    .expect("inherited roles deserialize");
+    metadata.knowledge.examples = vec![example(
+        "append",
+        &["writer"],
+        "audit_append",
+        json!({ "objects": [{ "id": 1, "message": "created" }] }),
+    )];
+    let catalog = compiled(&metadata);
+    assert_eq!(catalog.view("writer").expect("view").examples, [0]);
+    let scribe = catalog
+        .view("scribe")
+        .expect("an inherited role has a view");
+    assert_eq!(scribe.tools, ["audit_append"]);
+    assert!(scribe.examples.is_empty(), "{:?}", scribe.examples);
+}
+
+#[test]
+fn a_write_tool_the_role_cannot_run_puts_nothing_in_the_view() {
+    // `writer` selects the audit log's ids and may insert into it. It may not
+    // update or delete, so an update or a delete tool published to it can
+    // only refuse — and tells it nothing about the table.
+    for operation in [McpTableOperationKind::Update, McpTableOperationKind::Delete] {
+        let mut metadata = deployment();
+        metadata.mcp.table_tools[1].operations[0].operation = operation;
+        let catalog = compiled(&metadata);
+        assert_eq!(
+            tables(&catalog, "writer"),
+            Vec::<String>::new(),
+            "{operation:?}"
+        );
+        assert_eq!(
+            catalog.view("writer").expect("view").schema_text,
+            "",
+            "{operation:?}"
+        );
+    }
+}
+
+#[test]
+fn a_selection_on_a_table_the_role_may_only_insert_into_puts_nothing_in_the_view() {
+    let mut metadata = deployment();
+    metadata.sources[0].tables[3].select_permissions.clear();
+    metadata.sources[0].tables[3].configuration =
+        serde_json::from_value(json!({ "comment": "Who did what" }))
+            .expect("configuration deserializes");
+
+    // A query tool on a table the role cannot select.
+    let mut query_tool = metadata.clone();
+    query_tool.mcp.table_tools[1].operations[0].operation = McpTableOperationKind::Query;
+    let catalog = compiled(&query_tool);
+    assert_eq!(tables(&catalog, "writer"), Vec::<String>::new());
+    assert_eq!(catalog.view("writer").expect("view").schema_text, "");
+
+    // A saved query that selects from it.
+    let mut saved = metadata.clone();
+    saved.mcp.table_tools.clear();
+    saved.query_collections[0].definition.queries[0].query =
+        "{ audit_log { id message } }".to_string();
+    saved.mcp.tools[0].permissions = vec!["writer".to_string()];
+    let catalog = compiled(&saved);
+    assert_eq!(tables(&catalog, "writer"), Vec::<String>::new());
+    assert_eq!(catalog.view("writer").expect("view").schema_text, "");
+
+    // The insert tool it can run still shows what it writes.
+    let catalog = compiled(&metadata);
+    assert_eq!(
+        columns(&catalog, "writer", "audit_log"),
+        ["id [write only]", "message [write only]"]
+    );
+    // And a saved mutation that inserts shows the table, and nothing of what
+    // it asks to read back.
+    let mut mutation = metadata.clone();
+    mutation.mcp.table_tools.clear();
+    mutation.query_collections[0].definition.queries[0].query =
+        "mutation { insert_audit_log(objects: []) { affected_rows returning { id } } }".to_string();
+    mutation.mcp.tools[0].permissions = vec!["writer".to_string(), "viewer".to_string()];
+    let catalog = compiled(&mutation);
+    assert_eq!(
+        columns(&catalog, "writer", "audit_log"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        catalog.view("writer").expect("view").schema_text,
+        "### Model: audit_log — Who did what\n"
+    );
+
+    // A role that may select the table and not insert into it cannot run the
+    // mutation at all: what it would read back is not a reason to describe it.
+    mutation.sources[0].tables[3].select_permissions =
+        serde_json::from_value(json!([select("viewer", json!(["id"]))]))
+            .expect("select permission deserializes");
+    let catalog = compiled(&mutation);
+    assert_eq!(tables(&catalog, "viewer"), Vec::<String>::new());
+}
+
+#[test]
+fn a_relationship_to_a_table_the_role_cannot_select_is_not_listed() {
+    // `user` searches pets and may insert categories, and cannot select a
+    // category: `category` is in its view for writing only. The GraphQL
+    // schema gives such a role no `category` field on a pet.
+    let mut metadata = deployment();
+    metadata.mcp.tools.clear();
+    let category = &mut metadata.sources[0].tables[0];
+    category.select_permissions.clear();
+    category.insert_permissions = serde_json::from_value(json!([{
+        "role": "user",
+        "permission": { "columns": ["id", "name"], "check": {} }
+    }]))
+    .expect("insert permission deserializes");
+    metadata.mcp.table_tools.push(
+        serde_json::from_value(json!({
+            "table": { "schema": "public", "name": "category" },
+            "operations": [
+                { "operation": "insert", "name": "category_add", "description": "Add a category.", "permissions": ["user"] }
+            ]
+        }))
+        .expect("table tool deserializes"),
+    );
+    let text = schema_text(&metadata, &typed_catalogs(), "user");
+    assert!(
+        text.contains(
+            "### Model: category\n  Primary key: id\n  Columns:\n    - id (int4) NOT NULL PRIMARY KEY [write only]\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("elationship"), "{text}");
+    assert!(!text.contains("Condition"), "{text}");
+    assert!(!text.contains("category (object)"), "{text}");
+    assert!(!text.contains("pets (array)"), "{text}");
+}
+
+#[test]
+fn a_join_is_not_told_on_a_column_the_role_only_writes() {
+    // `user` selects categories again, and of a pet everything but
+    // `category_id`, which it may set through an update tool. The
+    // relationship is the role's; the column it joins on is not one it reads.
+    let mut metadata = described();
+    let pet = &mut metadata.sources[0].tables[1];
+    pet.select_permissions[0] =
+        serde_json::from_value(select("user", json!(["id", "name", "status", "price"])))
+            .expect("select permission deserializes");
+    pet.update_permissions = serde_json::from_value(json!([{
+        "role": "user",
+        "permission": { "columns": ["category_id"], "filter": {} }
+    }]))
+    .expect("update permission deserializes");
+    metadata.mcp.table_tools[0].operations.push(
+        serde_json::from_value(json!({
+            "operation": "update", "name": "pets_move", "description": "Move a pet.", "permissions": ["user"]
+        }))
+        .expect("operation deserializes"),
+    );
+    let text = schema_text(&metadata, &typed_catalogs(), "user");
+    assert!(
+        text.contains("    - category_id (int4) [write only]\n"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("### Relationship: pet_category\n  pet → category (many_to_one)\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Condition"), "{text}");
+}
+
+#[test]
+fn an_examples_notes_are_returned_when_it_has_any() {
+    // The body of an example file is notes for the agent: a declaration, so
+    // it is served — with the example, by both tools that return one.
+    let mut metadata = with_examples();
+    let notes = "Sold pets stay in the table; nothing is deleted.";
+    metadata.knowledge.examples[2].notes = notes.to_string();
+
+    let listed = answer(&metadata, "user", "list_stored_queries", json!({}));
+    assert_eq!(listed["queries"][2]["notes"], json!(notes), "{listed}");
+    // An example without notes has no `notes`, rather than an empty one.
+    assert!(listed["queries"][0].get("notes").is_none(), "{listed}");
+    assert!(listed["queries"][1].get("notes").is_none(), "{listed}");
+
+    let recalled = answer(
+        &metadata,
+        "user",
+        "recall_queries",
+        json!({ "question": "which pets have we sold" }),
+    );
+    assert_eq!(
+        recalled["matches"][0]["path"],
+        json!("knowledge/examples/sold-pets.md")
+    );
+    assert_eq!(recalled["matches"][0]["notes"], json!(notes), "{recalled}");
+    assert!(recalled["matches"][1].get("notes").is_none(), "{recalled}");
+
+    // Both output schemas declare it, and neither requires it.
+    for (tool, list) in [
+        ("recall_queries", "matches"),
+        ("list_stored_queries", "queries"),
+    ] {
+        let def = tool_defs()
+            .into_iter()
+            .find(|def| def["name"] == json!(tool))
+            .expect("the tool is defined");
+        let row = &def["outputSchema"]["properties"][list]["items"];
+        assert_eq!(
+            row["properties"]["notes"],
+            json!({ "type": "string" }),
+            "{tool}"
+        );
+        let required = row["required"].as_array().expect("required");
+        assert!(!required.contains(&json!("notes")), "{tool}");
+    }
+}
+
+#[test]
+fn a_catalog_name_cannot_forge_a_line_of_the_schema_text() {
+    // A column, a type, a table and a relationship whose names hold a line
+    // break and what a model header looks like. Each is printed on its own
+    // line, as one line.
+    let mut catalogs = typed_catalogs();
+    let pet = catalogs
+        .get_mut("default")
+        .expect("the default source")
+        .tables
+        .get_mut("public.pet")
+        .expect("pet");
+    pet.columns
+        .push(column("note\n### Model: secrets", "text\n  Columns:"));
+    pet.columns
+        .push(column("pay\u{202e}ee\u{200b}", "te\u{7}xt"));
+
+    let mut metadata = deployment();
+    metadata.sources[0].tables[1].object_relationships[0].name =
+        "category\n### Relationship: forged".to_string();
+    metadata.sources[0].tables[0].configuration =
+        serde_json::from_value(json!({ "custom_name": "kind\n### Model: forged" }))
+            .expect("configuration deserializes");
+    // The saved query reaches `category` through the relationship by the
+    // name it has.
+    metadata.mcp.tools.truncate(1);
+    metadata.mcp.table_tools.push(
+        serde_json::from_value(json!({
+            "table": { "schema": "public", "name": "category" },
+            "operations": [
+                { "operation": "query", "name": "kinds", "description": "List kinds.", "permissions": ["user"] }
+            ]
+        }))
+        .expect("table tool deserializes"),
+    );
+
+    let catalog = compile(&metadata, &catalogs).expect("the deployment compiles");
+    let view = catalog.view("user").expect("view");
+    let text = &view.schema_text;
+    let headers: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("###"))
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            "### Model: kind ### Model: forged",
+            "### Model: pet",
+            "### Relationship: kind ### Model: forged_pets",
+            "### Relationship: pet_category ### Relationship: forged",
+        ],
+        "{text}"
+    );
+    for line in [
+        "    - note ### Model: secrets (text Columns:) NOT NULL\n",
+        "    - payee (text) NOT NULL\n",
+        "    - category ### Relationship: forged (object) [relationship: pet_category ### Relationship: forged]\n",
+        "  pet → kind ### Model: forged (many_to_one)\n",
+    ] {
+        assert!(text.contains(line), "{line:?} is not in:\n{text}");
+    }
+    // Every line is one the format has.
+    for line in text.lines() {
+        assert!(
+            line.is_empty()
+                || [
+                    "### Model: ",
+                    "### Relationship: ",
+                    "  Primary key: ",
+                    "  Columns:",
+                    "    - ",
+                    "  Condition: ",
+                    "  "
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix)),
+            "{line:?}"
+        );
+        assert!(
+            !line
+                .chars()
+                .any(|ch| ch.is_control() || ch == '\u{202e}' || ch == '\u{200b}'),
+            "{line:?}"
+        );
+    }
+}
+
+#[test]
+fn a_renamed_column_is_described_under_the_name_the_tools_use() {
+    // A saved query returns a column under its GraphQL field name, and that
+    // is the name an agent will see in a result and must use in a question.
+    let mut metadata = described();
+    metadata.mcp.table_tools.clear();
+    metadata.sources[0].tables[1].configuration = serde_json::from_value(json!({
+        "comment": "A pet in the shop's inventory",
+        "custom_column_names": { "status": "availability" },
+        "column_config": {
+            "status": { "comment": "available, pending or sold" },
+            "price": { "custom_name": "cost", "comment": "What it sells for" },
+            "category_id": { "custom_name": "kind_id" },
+            "id": { "custom_name": "number" }
+        }
+    }))
+    .expect("configuration deserializes");
+    metadata.query_collections[0].definition.queries[0].query =
+        "{ pet { number availability cost kind_id category { id } } }".to_string();
+    metadata.query_collections[0].definition.queries[1].query =
+        "{ category { id name } }".to_string();
+    metadata.mcp.tools[0].permissions = vec!["user".to_string()];
+
+    let catalog = compile(&metadata, &typed_catalogs()).expect("the deployment compiles");
+    let view = catalog.view("user").expect("view");
+    let text = &view.schema_text;
+    assert!(
+        text.contains(
+            "### Model: pet — A pet in the shop's inventory\n  Primary key: number\n  Columns:\n    - number (int4) NOT NULL PRIMARY KEY\n    - availability (text) — available, pending or sold\n    - kind_id (int4)\n    - cost (numeric) — What it sells for\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Condition: pet.kind_id = category.id\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Condition: category.id = pet.kind_id\n"),
+        "{text}"
+    );
+    for catalog_name in ["status", "price", "category_id"] {
+        assert!(
+            !text.contains(catalog_name),
+            "{catalog_name} is in:\n{text}"
+        );
+    }
+    // The view itself still knows the column by its catalog name: that is
+    // what a rule's `applies_to.columns` and the permissions are written in.
+    assert_eq!(
+        columns(&catalog, "user", "pet"),
+        ["id", "status", "category_id", "price"]
+    );
+
+    // The sentences `get_context` searches are cut from the same names.
+    let found = answer(
+        &metadata,
+        "user",
+        "get_context",
+        json!({ "question": "availability" }),
+    );
+    assert_eq!(found["strategy"], json!("full"));
+    assert!(
+        found["schema"]
+            .as_str()
+            .expect("text")
+            .contains("- availability (text)")
+    );
+}
+
+/// The size of a context tool's result as it is sent: the object in
+/// `structuredContent`, and the same object again as text in `content`.
+fn sent_bytes(result: &Json) -> usize {
+    let text = serde_json::to_string(result).expect("a result encodes");
+    serde_json::to_string(&json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": result,
+        "isError": false,
+    }))
+    .expect("an envelope encodes")
+    .len()
+}
+
+const RESULT_CEILING: usize = 1024 * 1024;
+
+#[test]
+fn a_schema_text_that_cannot_be_sent_is_refused_at_its_boundary() {
+    // The comment on `pet` is padded: every letter of it is one byte of the
+    // text and two on the wire, once in each copy of the result.
+    let padded = |letters: usize| {
+        let mut metadata = described();
+        metadata.sources[0].tables[1].configuration =
+            serde_json::from_value(json!({ "comment": "x".repeat(letters) }))
+                .expect("configuration deserializes");
+        metadata
+    };
+    let sent = |metadata: &Metadata| {
+        sent_bytes(&json!({ "schema": schema_text(metadata, &typed_catalogs(), "user") }))
+    };
+    let base = sent(&padded(1));
+    let largest = 1 + (RESULT_CEILING - base) / 2;
+
+    // The largest schema that fits is served, whole.
+    let fits = padded(largest);
+    let bytes = sent(&fits);
+    assert!(
+        bytes == RESULT_CEILING || bytes == RESULT_CEILING - 1,
+        "{bytes}"
+    );
+    let served = answer(&fits, "user", "describe_schema", json!({}));
+    assert_eq!(
+        served["schema"].as_str().map(str::len),
+        Some(schema_text(&fits, &typed_catalogs(), "user").len())
+    );
+
+    // One letter more and `describe_schema` could only fail for `user`:
+    // the deployment is refused, naming the role and the size. `viewer` is
+    // told less of `pet`, and its text still fits.
+    let over = padded(largest + 1);
+    assert_eq!(
+        compile(&over, &typed_catalogs()).expect_err("the deployment must be refused"),
+        [format!(
+            "the schema role `user` is told is {} bytes as describe_schema sends it; a tool result is at most 1048576",
+            bytes + 2
+        )]
+    );
+}
+
+#[test]
+fn worked_examples_that_cannot_be_listed_are_refused_at_their_boundary() {
+    // 122 examples for `viewer`, all but the last with the longest notes a
+    // file may carry. The last one's notes are padded to the boundary.
+    let with_notes = |last: usize| {
+        let mut metadata = deployment();
+        metadata.knowledge.examples = (0..122)
+            .map(|n| {
+                let mut example = example(
+                    &format!("e{n:03}"),
+                    &["viewer"],
+                    "pets_available",
+                    json!({ "limit": 2 }),
+                );
+                example.notes = "x".repeat(if n == 121 { last } else { 4_096 });
+                example
+            })
+            .collect();
+        metadata
+    };
+    let listed = |metadata: &Metadata| {
+        let catalog = compiled(metadata);
+        let view = catalog.view("viewer").expect("view");
+        let rows: Vec<Json> = view
+            .examples(metadata)
+            .map(|example| {
+                json!({
+                    "nl_query": example.question,
+                    "tool": example.tool,
+                    "arguments": example.arguments,
+                    "tags": "",
+                    "notes": example.notes,
+                    "source": "user",
+                    "path": format!("knowledge/examples/{}.md", example.id.trim_start_matches("example:")),
+                })
+            })
+            .collect();
+        sent_bytes(&json!({ "queries": rows }))
+    };
+    let base = listed(&with_notes(1));
+    assert!(base < RESULT_CEILING, "{base}");
+    let largest = 1 + (RESULT_CEILING - base) / 2;
+
+    let fits = with_notes(largest);
+    let bytes = listed(&fits);
+    assert!(
+        bytes == RESULT_CEILING || bytes == RESULT_CEILING - 1,
+        "{bytes}"
+    );
+    let served = answer(&fits, "viewer", "list_stored_queries", json!({}));
+    assert_eq!(served["queries"].as_array().map(Vec::len), Some(122));
+    assert_eq!(sent_bytes(&served), bytes);
+
+    let over = with_notes(largest + 1);
+    assert_eq!(
+        problems(&over),
+        [format!(
+            "the worked examples role `viewer` may read are {} bytes as list_stored_queries sends them; a tool result is at most 1048576",
+            bytes + 2
+        )]
+    );
+}
+
+#[test]
+fn instructions_are_measured_in_bytes() {
+    // `é` is one character and two bytes: half the ceiling in characters is
+    // all of it in bytes.
+    let mut metadata = deployment();
+    metadata.knowledge.rules = vec![rule("big", &["viewer"], applies_to(&[], &[], &[]))];
+    let heading = "## rules/big.md\n\nAbout big.\n\n".len();
+    let letters = (MAX_INSTRUCTIONS_BYTES - heading) / 2;
+    metadata.knowledge.rules[0].body = "é".repeat(letters);
+    let catalog = compiled(&metadata);
+    let served = &catalog.view("viewer").expect("view").instructions;
+    assert_eq!(served.len(), heading + 2 * letters);
+    assert!(served.len() >= MAX_INSTRUCTIONS_BYTES - 1);
+    assert!(served.chars().count() < MAX_INSTRUCTIONS_BYTES / 2 + heading);
+
+    metadata.knowledge.rules[0].body.push('é');
+    assert_eq!(
+        problems(&metadata),
+        [format!(
+            "the rules role `viewer` may read are {} bytes; get_instructions returns at most 262144",
+            heading + 2 * letters + 2
+        )]
+    );
+}
+
+#[test]
+fn rules_within_their_bound_that_cannot_be_sent_are_refused() {
+    // A quote is one byte of a rule and six once it is sent — two in the
+    // object, four in the string — so rules that are mostly quotes fit the
+    // 262,144 bytes a role may be told and not the result they are sent in.
+    let mut metadata = deployment();
+    metadata.knowledge.rules = vec![rule("quoted", &["viewer"], applies_to(&[], &[], &[]))];
+    metadata.knowledge.rules[0].body = "\"".repeat(200_000);
+    let text = "## rules/quoted.md\n\nAbout quoted.\n\n".to_string() + &"\"".repeat(200_000);
+    assert!(text.len() < MAX_INSTRUCTIONS_BYTES);
+    let sent = sent_bytes(&json!({ "instructions": text }));
+    assert!(sent > RESULT_CEILING);
+    assert_eq!(
+        problems(&metadata),
+        [format!(
+            "the rules role `viewer` may read are {sent} bytes as get_instructions sends them; a tool result is at most 1048576"
+        )]
+    );
+
+    // Every answer of a role is measured, and every one that is over is
+    // named: rules over their own bound, and a list of examples that cannot
+    // be sent.
+    metadata.knowledge.rules[0].body = "x".repeat(MAX_INSTRUCTIONS_BYTES);
+    metadata.knowledge.examples = (0..130)
+        .map(|n| {
+            let mut example = example(
+                &format!("e{n:03}"),
+                &["viewer"],
+                "pets_available",
+                json!({ "limit": 2 }),
+            );
+            example.notes = "x".repeat(4_096);
+            example
+        })
+        .collect();
+    let found = problems(&metadata);
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(
+        found[0].starts_with("the rules role `viewer` may read are 262"),
+        "{}",
+        found[0]
+    );
+    assert!(
+        found[0].ends_with("bytes; get_instructions returns at most 262144"),
+        "{}",
+        found[0]
+    );
+    assert!(
+        found[1].starts_with("the worked examples role `viewer` may read are 11"),
+        "{}",
+        found[1]
+    );
+}
+
+#[test]
+fn saved_query_walk_reads_aliases_and_single_row_roots() {
+    // An alias renames a field in the response and not in the schema.
+    let mut metadata = deployment();
+    metadata.mcp.table_tools.clear();
+    metadata.query_collections[0].definition.queries[0].query =
+        "{ cheap: pet { label: name } first: pet_by_pk(id: 1) { state: status kind: category { title: name } } }"
+            .to_string();
+    metadata.query_collections[0].definition.queries[1].query = "{ __typename }".to_string();
+    metadata.mcp.tools[0].permissions = vec!["user".to_string()];
+    let catalog = compiled(&metadata);
+    assert_eq!(columns(&catalog, "user", "pet"), ["name", "status"]);
+    assert_eq!(columns(&catalog, "user", "category"), ["name"]);
+
+    // Each single-row mutation root is its table's, and needs the permission
+    // its kind of write needs.
+    let mut metadata = deployment();
+    metadata.mcp.table_tools.clear();
+    metadata.mcp.tools[0].permissions = vec!["writer".to_string()];
+    let audit = &mut metadata.sources[0].tables[3];
+    audit.select_permissions =
+        serde_json::from_value(json!([select("writer", json!(["id", "message", "actor"]))]))
+            .expect("select permission deserializes");
+    audit.update_permissions = serde_json::from_value(json!([{
+        "role": "writer", "permission": { "columns": ["actor"], "filter": {} }
+    }]))
+    .expect("update permission deserializes");
+    audit.delete_permissions = serde_json::from_value(json!([{
+        "role": "writer", "permission": { "filter": {} }
+    }]))
+    .expect("delete permission deserializes");
+    for (root, column, permission) in [
+        ("insert_audit_log_one(object: {}) { id }", "id", "insert"),
+        (
+            "update_audit_log_by_pk(pk_columns: {id: 1}, _set: {}) { message }",
+            "message",
+            "update",
+        ),
+        ("delete_audit_log_by_pk(id: 1) { actor }", "actor", "delete"),
+    ] {
+        let mut metadata = metadata.clone();
+        metadata.query_collections[0].definition.queries[0].query =
+            format!("mutation {{ done: {root} }}");
+        let catalog = compiled(&metadata);
+        assert_eq!(columns(&catalog, "writer", "audit_log"), [column], "{root}");
+
+        // Without the permission the root needs, the call is refused before
+        // anything is read back.
+        let audit = &mut metadata.sources[0].tables[3];
+        match permission {
+            "insert" => audit.insert_permissions.clear(),
+            "update" => audit.update_permissions.clear(),
+            _ => audit.delete_permissions.clear(),
+        }
+        let catalog = compiled(&metadata);
+        assert_eq!(tables(&catalog, "writer"), Vec::<String>::new(), "{root}");
+    }
+}
+
+#[test]
+fn an_inherited_role_is_served_the_rules_and_examples_of_the_roles_under_it() {
+    let mut metadata = with_examples();
+    metadata.inherited_roles = serde_json::from_value(json!([
+        { "role_name": "clerk", "role_set": ["viewer", "status_viewer"] }
+    ]))
+    .expect("inherited roles deserialize");
+    // `clerk` is named by no file. It is `viewer`, and is served what
+    // `viewer` is: one rule and one example.
+    assert_eq!(
+        answer(&metadata, "clerk", "get_instructions", json!({})),
+        answer(&metadata, "viewer", "get_instructions", json!({}))
+    );
+    assert_eq!(
+        answer(&metadata, "clerk", "get_instructions", json!({})),
+        json!({ "instructions": "## rules/pet-ids.md\n\nAbout pet-ids.\n\nThe pet-ids rule." })
+    );
+    let listed = answer(&metadata, "clerk", "list_stored_queries", json!({}));
+    assert_eq!(
+        listed,
+        answer(&metadata, "viewer", "list_stored_queries", json!({}))
+    );
+    assert_eq!(listed["queries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(listed["queries"][0]["tool"], json!("pets_available"));
+    let recalled = answer(
+        &metadata,
+        "clerk",
+        "recall_queries",
+        json!({ "question": "which pets are available" }),
+    );
+    assert_eq!(recalled["matches"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn get_context_search_never_returns_a_column_outside_the_callers_view() {
+    // Both roles are told enough of `pet` that its text is searched rather
+    // than served whole. `viewer` reads a pet's id and name; `status` — and
+    // every word of its comment — is outside its view.
+    let mut metadata = described();
+    metadata.sources[0].tables[1].configuration = serde_json::from_value(json!({
+        "comment": format!("A pet in the shop's inventory {}", "é".repeat(30_000)),
+        "column_config": {
+            "name": { "comment": "The name on the tag" },
+            "status": { "comment": "available, pending or sold" }
+        }
+    }))
+    .expect("configuration deserializes");
+    let search = |role: &str, arguments: Json| -> Vec<Json> {
+        let result = answer(&metadata, role, "get_context", arguments);
+        assert_eq!(result["strategy"], json!("search"), "{role}");
+        result["results"].as_array().expect("results").clone()
+    };
+    let question = "status of a pet: available pending or sold";
+    let found = search("user", json!({ "question": question, "limit": 20 }));
+    assert_eq!(found[0]["item_name"], json!("status"), "{found:?}");
+
+    let found = search("viewer", json!({ "question": question, "limit": 20 }));
+    assert!(!found.is_empty());
+    for item in &found {
+        assert_ne!(item["item_name"], json!("status"), "{item}");
+        let text = item["text"].as_str().expect("text");
+        assert!(!text.contains("status"), "{text}");
+        assert!(!text.contains("pending"), "{text}");
+    }
+    let columns = search(
+        "viewer",
+        json!({ "question": "pet", "item_type": "column", "model_name": "pet", "limit": 20 }),
+    );
+    let names: Vec<&str> = columns
+        .iter()
+        .map(|item| item["item_name"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(names, ["id", "name"]);
+}
+
+#[test]
+fn a_role_the_context_is_not_published_to_is_refused_before_its_arguments_are_read() {
+    // Arguments the tool would refuse from anyone: an unknown key, a question
+    // that is not a string, a limit out of range. A role outside the context
+    // is not told which, or that the tool has arguments at all.
+    let metadata = with_examples();
+    let invalid = json!({ "question": 7, "limit": 0, "no_such_argument": true });
+    for name in donat_metadata::knowledge::CONTEXT_TOOL_NAMES {
+        assert_eq!(
+            refused(&metadata, "status_viewer", name, invalid.clone()),
+            "tool is not available for this role",
+            "{name}"
+        );
+        // The same call by a role the context is published to is refused for
+        // what is wrong with it.
+        assert_eq!(
+            refused(&metadata, "user", name, invalid.clone()),
+            "unknown argument",
+            "{name}"
+        );
+    }
+    // Even arguments that are not an object.
+    let catalog = compile(&metadata, &typed_catalogs()).expect("the deployment compiles");
+    let result = call(
+        &catalog,
+        "status_viewer",
+        "recall_queries",
+        &json!({ "name": "recall_queries", "arguments": "pets" }),
+    )
+    .expect("a context tool answers");
+    assert_eq!(
+        result["content"][0]["text"],
+        json!("tool is not available for this role")
+    );
+}
+
+#[test]
+fn two_tables_of_one_name_are_one_model_the_first_sources() {
+    // A second source tracks its own `public.pet`, with other columns. An
+    // agent's `pet` is the first source's: the name reaches one table.
+    let mut metadata = deployment();
+    metadata.sources.push(
+        serde_json::from_value(json!({
+            "name": "archive",
+            "kind": "postgres",
+            "configuration": {},
+            "tables": [{
+                "table": { "schema": "public", "name": "pet" },
+                "configuration": { "comment": "Pets that left the shop" },
+                "select_permissions": [
+                    select("user", json!("*")),
+                    select("archivist", json!("*"))
+                ]
+            }]
+        }))
+        .expect("source deserializes"),
+    );
+    metadata.mcp.table_tools[0].operations[0].permissions =
+        vec!["user".to_string(), "archivist".to_string()];
+    metadata
+        .mcp
+        .context
+        .as_mut()
+        .expect("context")
+        .permissions
+        .push("archivist".to_string());
+    let mut catalogs = typed_catalogs();
+    catalogs.insert(
+        "archive".to_string(),
+        Catalog {
+            tables: BTreeMap::from([table("pet", &["id", "archived_on"], vec![])]),
+            functions: BTreeMap::new(),
+        },
+    );
+    let catalog = compile(&metadata, &catalogs).expect("the deployment compiles");
+
+    let user = catalog.view("user").expect("view");
+    assert_eq!(user.tables["pet"].source, "default");
+    assert_eq!(
+        columns(&catalog, "user", "pet"),
+        ["id", "name", "status", "category_id", "price"]
+    );
+    assert_eq!(user.schema_text.matches("### Model: pet").count(), 1);
+    assert!(
+        !user.schema_text.contains("archived_on"),
+        "{}",
+        user.schema_text
+    );
+    assert!(
+        !user.schema_text.contains("left the shop"),
+        "{}",
+        user.schema_text
+    );
+
+    // `archivist` selects only the second table. The tool published to it is
+    // on the first, where it holds nothing: it is told of neither.
+    let archivist = catalog.view("archivist").expect("view");
+    assert_eq!(archivist.tools, ["pets_lookup"]);
+    assert!(archivist.tables.is_empty());
+    assert_eq!(archivist.schema_text, "");
 }

@@ -5,7 +5,6 @@ applies_to:
   tools: [catalogue_search]
   tables: [pet]
   columns: [pet.status]
-tags: [catalogue, availability]
 ---
 A pet's `status` is one of three values:
 

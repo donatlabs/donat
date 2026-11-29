@@ -2,7 +2,9 @@ description: >
   list_stored_queries returns every worked example in the caller's view, in id
   order. An example's payload is the published tool call that answers its
   question. `source` is the file's own, or `user` when the file names none;
-  `tags` is the tag list joined by commas.
+  `tags` is the tag list joined by commas. `notes` is the body of the example's
+  file, and is there only for an example that has one: the sold-pets example
+  does, the other two do not.
 url: /mcp
 method: POST
 status: 200
@@ -46,5 +48,6 @@ response:
           order_by:
             id: asc
         tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
         source: analyst
         path: knowledge/examples/sold-pets.md

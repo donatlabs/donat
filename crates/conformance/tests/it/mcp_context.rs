@@ -332,6 +332,119 @@ fn validate_refuses_a_published_tool_with_a_reserved_name() {
 }
 
 #[test]
+fn validate_refuses_each_reserved_name_without_a_context_section() {
+    // The five names are the engine's in every `mcp.yaml`: a deployment that
+    // adds `context:` later must not find a tool of its own shadowed. So the
+    // deployment here has no `context:` section, and no knowledge.
+    let (published, _) = MCP
+        .split_once("context:")
+        .expect("mcp.yaml has a context section");
+    for name in CONTEXT_TOOLS {
+        for mcp in [
+            // As a table tool, and as a saved-query tool.
+            published.replace("name: pets_lookup_viewer", &format!("name: {name}")),
+            published.replace("name: pets_by_category", &format!("name: {name}")),
+        ] {
+            let dir = metadata_dir(&[("mcp.yaml", &mcp)]);
+            std::fs::remove_dir_all(dir.join("knowledge")).expect("remove the knowledge");
+            let (ok, output) = validate(&dir);
+            assert!(!ok, "`{name}` unexpectedly validated:\n{output}");
+            let expected =
+                format!("mcp.yaml: tool name `{name}` is reserved for the engine's context tools");
+            assert!(output.contains(&expected), "{expected}\n---\n{output}");
+        }
+    }
+    // Without a reserved name the same deployment validates.
+    let dir = metadata_dir(&[("mcp.yaml", published)]);
+    std::fs::remove_dir_all(dir.join("knowledge")).expect("remove the knowledge");
+    let (ok, output) = validate(&dir);
+    assert!(ok, "the deployment must validate:\n{output}");
+}
+
+#[test]
+fn validate_refuses_a_rule_with_tags() {
+    // A rule is returned whole by `get_instructions`, so nothing would read
+    // its tags: the key is refused like any the engine does not know.
+    let file = "knowledge/rules/pet-ids.md";
+    let dir = metadata_dir(&[(
+        file,
+        &PET_IDS.replace(
+            "roles: [user, viewer]",
+            "roles: [user, viewer]\ntags: [pets]",
+        ),
+    )]);
+    let (ok, output) = validate(&dir);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = format!(
+        "invalid knowledge file {}: front matter is not valid: unknown field `tags`",
+        dir.join(file).display()
+    );
+    assert!(output.contains(&expected), "{expected}\n---\n{output}");
+}
+
+#[test]
+fn validate_refuses_a_knowledge_file_with_an_invisible_character() {
+    // A zero-width space in a rule's body: text a model reads and a reviewer
+    // of the file cannot see. The refusal names the file, the line and the
+    // code point.
+    let file = "knowledge/rules/pet-ids.md";
+    let dir = metadata_dir(&[(
+        file,
+        &PET_IDS.replace("Ask for the id.", "Ask for the\u{200b} id."),
+    )]);
+    let (ok, output) = validate(&dir);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = format!(
+        "invalid knowledge file {}: line 7 contains an invisible character (U+200B)",
+        dir.join(file).display()
+    );
+    assert!(output.contains(&expected), "{expected}\n---\n{output}");
+}
+
+#[test]
+fn validate_accepts_a_saved_query_with_a_fragment_that_spreads_itself() {
+    // The walk that finds which tables a saved query reaches ends on a
+    // fragment that spreads itself, twice. (The GraphQL layer refuses the
+    // document when it is called; `validate` must come back to say anything
+    // at all.) The deadline is what fails this when the walk does not end.
+    let cyclic = QUERY_COLLECTIONS.replace(
+        "pet(order_by: {id: asc}, limit: $limit) { id name }\n          }",
+        "pet(order_by: {id: asc}, limit: $limit) { ...f }\n          }\n          fragment f on pet { ...f ...f id name }",
+    );
+    assert_ne!(cyclic, QUERY_COLLECTIONS);
+    let dir = metadata_dir(&[("query_collections.yaml", &cyclic)]);
+    let child = Command::new(engine_binary())
+        .args(["validate", "--metadata-dir"])
+        .arg(&dir)
+        .env("DONAT_DATABASE_URL", validate_db())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run donat validate");
+    let pid = child.id();
+    let (sent, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(child.wait_with_output());
+    });
+    let output = match exited.recv_timeout(Duration::from_secs(60)) {
+        Ok(output) => output.expect("wait for donat validate"),
+        Err(_) => {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("`donat validate` did not finish on a fragment that spreads itself");
+        }
+    };
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "the deployment must validate:\n{said}"
+    );
+}
+
+#[test]
 fn validate_refuses_an_example_whose_tool_is_not_published_to_a_named_role() {
     let file = "knowledge/examples/sold-pets.md";
     let dir = metadata_dir(&[(
@@ -985,6 +1098,120 @@ fn a_role_outside_context_permissions_cannot_call_a_context_tool() {
         refusal(&s, "status_viewer", "pets_lookup", json!({})),
         "tool is not available for this role"
     );
+
+    // The role is looked at before the arguments are: a call that would be
+    // refused from anyone — an unknown argument, a question that is not a
+    // string, a limit out of range — tells an outsider nothing about what the
+    // tool takes.
+    let invalid = json!({ "question": 7, "limit": 0, "no_such_argument": true });
+    for tool in CONTEXT_TOOLS {
+        assert_eq!(
+            refusal(&s, "status_viewer", tool, invalid.clone()),
+            "tool is not available for this role",
+            "{tool} with invalid arguments"
+        );
+        assert_eq!(
+            refusal(&s, "user", tool, invalid.clone()),
+            "unknown argument",
+            "{tool} with invalid arguments, as a role it is published to"
+        );
+    }
+}
+
+#[test]
+fn an_inherited_role_is_served_only_the_examples_it_could_call() {
+    // `manager` is `user` and more, with a select permission of its own on
+    // `pet` that leaves `status` out: a direct permission replaces what the
+    // parents grant.
+    let s = served("mcp_context_inherited");
+    s.edit_metadata(|metadata| {
+        metadata.inherited_roles.push(
+            serde_json::from_value(json!({ "role_name": "manager", "role_set": ["user"] }))
+                .expect("an inherited role parses"),
+        );
+        let pet = metadata
+            .sources
+            .iter_mut()
+            .flat_map(|source| source.tables.iter_mut())
+            .find(|entry| entry.table.name() == "pet")
+            .expect("pet is tracked");
+        pet.select_permissions.push(
+            serde_json::from_value(json!({
+                "role": "manager",
+                "permission": { "filter": {}, "columns": ["id", "name"] }
+            }))
+            .expect("a select permission parses"),
+        );
+    });
+
+    for fixture in [
+        "get_instructions_inherited_role.yaml",
+        "list_stored_queries_inherited_role.yaml",
+    ] {
+        s.check_query_f(&format!("{CONTEXT}/{fixture}"), Transport::Http);
+    }
+
+    // It is listed what `user` is listed, context tools first.
+    assert_eq!(listed_tools(&s, "manager"), listed_tools(&s, "user"));
+
+    // No answer names the column: not the list, not a search that asks for
+    // it in so many words, not the schema.
+    let recalled = structured(
+        &s,
+        "manager",
+        "recall_queries",
+        json!({ "question": "which pets have we sold, by status", "limit": 20 }),
+    );
+    assert!(!recalled.to_string().contains("status"), "{recalled}");
+    assert!(!recalled.to_string().contains("sold-pets"), "{recalled}");
+    let schema = structured(&s, "manager", "describe_schema", json!({}));
+    assert!(!schema.to_string().contains("status"), "{schema}");
+    // And the tool does refuse `manager` the call the withheld example shows.
+    let result = call(
+        &s,
+        "manager",
+        "pets_lookup",
+        json!({ "columns": ["id", "name"], "where": { "status": { "_eq": "sold" } }, "order_by": { "id": "asc" } }),
+    );
+    assert_eq!(result["isError"], json!(true), "{result}");
+
+    // `user` is still served all three.
+    let all = structured(&s, "user", "list_stored_queries", json!({}));
+    assert_eq!(all["queries"].as_array().map(Vec::len), Some(3), "{all}");
+}
+
+#[test]
+fn a_saved_query_tool_runs_without_its_nullable_arguments() {
+    let s = served("mcp_context_nullable_variable");
+    for fixture in [
+        "saved_query_omitted_nullable_variable.yaml",
+        "saved_query_missing_required_variable_rejected.yaml",
+    ] {
+        s.check_query_f(&format!("{CONTEXT}/{fixture}"), Transport::Http);
+    }
+
+    // An argument given as null is one that was not given, and one that is
+    // given still limits.
+    let all = structured(&s, "viewer", "pets_available", json!({ "limit": null }));
+    assert_eq!(all["pet"].as_array().map(Vec::len), Some(3), "{all}");
+    let two = structured(&s, "viewer", "pets_available", json!({ "limit": 2 }));
+    assert_eq!(
+        two,
+        json!({ "pet": [{ "id": 1, "name": "Rex" }, { "id": 2, "name": "Milo" }] })
+    );
+    // No arguments at all is the same call.
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "pets_available" }
+        }),
+        &as_role("viewer"),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["result"]["structuredContent"], all, "{response}");
 }
 
 #[test]
@@ -1130,12 +1357,24 @@ fn wide(suite: &str) -> Running {
 fn get_context_searches_a_large_schema() {
     let s = wide("mcp_context_wide");
 
-    let schema = structured(&s, "user", "describe_schema", json!({}));
+    let described = call(&s, "user", "describe_schema", json!({}));
+    assert_eq!(described["isError"], json!(false), "{described}");
+    let schema = described["structuredContent"].clone();
     let text = schema["schema"].as_str().expect("the schema is text");
     assert!(
         text.chars().count() > 30_000,
         "the deployment must be too large to serve whole: {} characters",
         text.chars().count()
+    );
+    // What the result ceiling is held against is the result as it is sent:
+    // the object, and the object again as a string. For this text that is a
+    // little over twice its size — the figure the decision record quotes.
+    assert_eq!(text.len(), 42_519);
+    assert_eq!(
+        serde_json::to_string(&described)
+            .expect("a result encodes")
+            .len(),
+        86_581
     );
     assert!(
         !text.contains("ledger"),

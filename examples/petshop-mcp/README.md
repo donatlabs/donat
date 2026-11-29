@@ -97,7 +97,6 @@ roles: [staff]
 applies_to:
   tools: [inventory_update]
   columns: [pet.price, pet.status]
-tags: [inventory, prices]
 ---
 A pending pet is reserved at the price its shopper saw, and the price of a
 sold pet is history: change neither. Before `inventory_update` sets a `price`,
@@ -133,8 +132,12 @@ It pairs a question, in the words somebody would ask it, with a published tool
 and arguments that tool accepts. At boot and in `donat validate` the engine
 builds that call for every role the file names, so an example that the tool
 would refuse never reaches an agent. The agent is given the question, the
-tool, the arguments and the tags; what it should be told beyond that is a
-rule, because nothing written under an example's front matter is served.
+tool, the arguments and the tags — and, as `notes`, whatever is written under
+the front matter, to every role the file names:
+[`mark-pet-sold.md`](metadata/knowledge/examples/mark-pet-sold.md) says there
+why its `where` is on the id. A caveat about one call belongs under its
+example; something an agent should know whether or not it finds that example
+is a rule.
 
 The same question can have a different answer per role: "which pets are for
 sale?" is `catalogue_search` for a customer, because the catalogue shows a

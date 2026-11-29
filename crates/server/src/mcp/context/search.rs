@@ -29,6 +29,38 @@ pub(super) fn tokens(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// A text a question is matched against, read once: its words, and the phrase
+/// a whole question is looked for in, lower-cased. Built when the engine
+/// compiles its state, so that answering a question only scores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Document {
+    words: BTreeSet<String>,
+    phrase: String,
+}
+
+impl Document {
+    /// A text found by its own words, and as a phrase.
+    pub(super) fn of(text: &str) -> Self {
+        Self {
+            words: tokens(text),
+            phrase: text.to_lowercase(),
+        }
+    }
+
+    /// A worked example: found by the words of its question and by those of
+    /// the call it pairs the question with — the tool's name and its
+    /// arguments as they would be sent — and, as a phrase, by its question.
+    pub(super) fn of_example(example: &KnowledgeExample) -> Self {
+        let arguments = serde_json::to_string(&example.arguments).unwrap_or_default();
+        let mut words = tokens(&example.question);
+        words.extend(tokens(&format!("{} {arguments}", example.tool)));
+        Self {
+            words,
+            phrase: example.question.to_lowercase(),
+        }
+    }
+}
+
 /// A question, read once: its words, and the whole of it trimmed and
 /// lower-cased.
 pub(super) struct Question {
@@ -45,11 +77,11 @@ impl Question {
     }
 
     /// How well a text answers the question: the number of the question's
-    /// words among `words`, and five more when `phrase` contains the whole
-    /// question.
-    pub(super) fn score(&self, words: &BTreeSet<String>, phrase: &str) -> usize {
-        let mut score = self.tokens.intersection(words).count();
-        if !self.lower.is_empty() && phrase.to_lowercase().contains(&self.lower) {
+    /// words among the text's, and five more when its phrase contains the
+    /// whole question.
+    pub(super) fn score(&self, document: &Document) -> usize {
+        let mut score = self.tokens.intersection(&document.words).count();
+        if !self.lower.is_empty() && document.phrase.contains(&self.lower) {
             // The whole question inside the text ranks highest.
             score += WHOLE_QUESTION_BONUS;
         }
@@ -71,31 +103,6 @@ pub(super) fn rank<T, K: Ord>(
     });
     scored.truncate(limit);
     scored
-}
-
-/// The words a worked example is found by: those of its question and those of
-/// the call it pairs the question with — the tool's name and its arguments as
-/// they would be sent.
-fn example_tokens(example: &KnowledgeExample) -> BTreeSet<String> {
-    let arguments = serde_json::to_string(&example.arguments).unwrap_or_default();
-    let mut words = tokens(&example.question);
-    words.extend(tokens(&format!("{} {arguments}", example.tool)));
-    words
-}
-
-/// The worked examples most like `question`, best first, each with its score.
-/// Equal scores are ordered by the example's question.
-pub(super) fn recall<'a>(
-    examples: impl Iterator<Item = &'a KnowledgeExample>,
-    question: &str,
-    limit: usize,
-) -> Vec<(usize, &'a KnowledgeExample)> {
-    let question = Question::new(question);
-    let scored = examples.map(|example| {
-        let score = question.score(&example_tokens(example), &example.question);
-        (score, example)
-    });
-    rank(scored, limit, |example| example.question.as_str())
 }
 
 #[cfg(test)]
@@ -144,13 +151,26 @@ mod tests {
         ]
     }
 
-    /// The questions and scores `recall` answers with.
+    fn example_tokens(example: &KnowledgeExample) -> BTreeSet<String> {
+        Document::of_example(example).words
+    }
+
+    /// The worked examples most like `question`, best first, each with its
+    /// score: what `recall_queries` does with documents built ahead of time.
     fn recalled(
         examples: &[KnowledgeExample],
         question: &str,
         limit: usize,
     ) -> Vec<(usize, String)> {
-        recall(examples.iter(), question, limit)
+        let documents: Vec<(Document, &KnowledgeExample)> = examples
+            .iter()
+            .map(|example| (Document::of_example(example), example))
+            .collect();
+        let question = Question::new(question);
+        let scored = documents
+            .iter()
+            .map(|(document, example)| (question.score(document), *example));
+        rank(scored, limit, |example| example.question.as_str())
             .into_iter()
             .map(|(score, example)| (score, example.question.clone()))
             .collect()
@@ -184,16 +204,13 @@ mod tests {
         // `dogs` is in the question of the example; `by` and `category` are in
         // the name of its tool.
         let dogs = &shop()[2];
-        assert_eq!(question.score(&example_tokens(dogs), &dogs.question), 3);
+        assert_eq!(question.score(&Document::of_example(dogs)), 3);
         // `sold` is in the question and in the arguments, and counts once;
         // `by` is in `order_by`.
         let sold = &shop()[1];
-        assert_eq!(question.score(&example_tokens(sold), &sold.question), 2);
+        assert_eq!(question.score(&Document::of_example(sold)), 2);
         let available = &shop()[0];
-        assert_eq!(
-            question.score(&example_tokens(available), &available.question),
-            0
-        );
+        assert_eq!(question.score(&Document::of_example(available)), 0);
 
         // The call is searched as it would be sent: the tool, then its
         // arguments as compact JSON.

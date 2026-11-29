@@ -58,8 +58,10 @@ call a named role cannot reach; what it cannot judge is below.
   or forgotten?
 - No case in `knowledge/knowledge_test.yaml` where a role a rule or example
   does not name asks and is not told it, or no such file at all.
-- Notes under an example's front matter that someone expects the agent to
-  read. They are not served; the guidance belongs in a rule.
+- Notes under an example's front matter that say more than the example's
+  roles should be told. They are served, as `notes`, to every role the file
+  names. And guidance that matters beyond that one call left there instead of
+  in a rule: an agent reads it only if it finds the example.
 - A published tool name with a dot or any character outside letters, digits
   and `_`: some MCP clients refuse it and some drop the tool without a word.
 

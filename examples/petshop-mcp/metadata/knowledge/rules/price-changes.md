@@ -4,7 +4,6 @@ roles: [staff]
 applies_to:
   tools: [inventory_update]
   columns: [pet.price, pet.status]
-tags: [inventory, prices]
 ---
 A pending pet is reserved at the price its shopper saw, and the price of a
 sold pet is history: change neither. Before `inventory_update` sets a `price`,

@@ -14,8 +14,8 @@
 //! and each names the roles that may read it. The file name is the id.
 //!
 //! This module decides only what the files alone can decide: that every file
-//! under `knowledge/` is one the engine reads, that it parses, and that it is
-//! within its bounds. A file that fails is a load error that names it — never a
+//! under `knowledge/` is one the engine reads, that it parses, that it is
+//! within its bounds, and that it holds no character a reviewer cannot see. A file that fails is a load error that names it — never a
 //! file skipped, because a skipped file is one somebody believes is served.
 //! Whether a role, a tool or a table a file names exists is decided once, over
 //! the composed metadata, by `validate_knowledge_references`: any of them may
@@ -104,7 +104,6 @@ pub struct KnowledgeRule {
     /// The roles that may read the rule. Never empty.
     pub roles: Vec<String>,
     pub applies_to: KnowledgeAppliesTo,
-    pub tags: Vec<String>,
     /// The rule itself, in Markdown, with `\n` line endings.
     pub body: String,
 }
@@ -140,10 +139,12 @@ pub struct KnowledgeExample {
     pub arguments: serde_json::Map<String, serde_json::Value>,
     /// The roles that may read the example. Never empty.
     pub roles: Vec<String>,
+    /// Returned with the example, joined by commas.
     pub tags: Vec<String>,
     /// Who wrote the example, or where it came from.
     pub source: Option<String>,
-    /// The file's body: notes for the agent. May be empty.
+    /// The file's body: notes for the agent, returned with the example to
+    /// every role it names. May be empty.
     pub notes: String,
 }
 
@@ -499,14 +500,11 @@ pub(crate) fn validate_context(context: &crate::types::McpContext) -> Result<(),
         )?;
         // Stricter than a knowledge file: this text is one paragraph of an
         // `initialize` result, where a tab has no business either.
-        if instructions
+        if let Some(ch) = instructions
             .chars()
-            .any(|ch| ch == '\t' || is_hidden_character(ch))
+            .find(|&ch| ch == '\t' || is_hidden_character(ch))
         {
-            return Err(
-                "context.instructions contains a control or bidirectional formatting character"
-                    .to_string(),
-            );
+            return Err(hidden_in("context.instructions", ch));
         }
     }
     Ok(())
@@ -617,8 +615,6 @@ struct RuleFrontMatter {
     roles: Vec<String>,
     #[serde(default)]
     applies_to: KnowledgeAppliesTo,
-    #[serde(default)]
-    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -654,7 +650,6 @@ fn parse_rule(id: String, path: &Path, text: &str) -> Result<KnowledgeRule, Stri
             ));
         }
     }
-    check_tags(&front.tags)?;
     if !body.chars().any(is_visible_character) {
         return Err("the rule's body must not be empty".to_string());
     }
@@ -665,7 +660,6 @@ fn parse_rule(id: String, path: &Path, text: &str) -> Result<KnowledgeRule, Stri
         description: front.description,
         roles: front.roles,
         applies_to: front.applies_to,
-        tags: front.tags,
         body,
     })
 }
@@ -678,12 +672,12 @@ fn parse_example(id: String, path: &Path, text: &str) -> Result<KnowledgeExample
     ceiling("arguments", encoded.len(), MAX_ARGUMENTS_BYTES)?;
     // Keys and string values alike: the encoded form escapes a control
     // character but writes a direction override as it is.
-    if front
+    if let Some(ch) = front
         .arguments
         .iter()
-        .any(|(key, value)| key.chars().any(is_hidden_character) || has_hidden_text(value))
+        .find_map(|(key, value)| first_hidden(key).or_else(|| hidden_text(value)))
     {
-        return Err(hidden_in("arguments"));
+        return Err(hidden_in("arguments", ch));
     }
     check_roles(&front.roles)?;
     check_tags(&front.tags)?;
@@ -707,12 +701,15 @@ fn parse_example(id: String, path: &Path, text: &str) -> Result<KnowledgeExample
 /// One knowledge file as its typed front matter and its body.
 fn parse_file<T: serde::de::DeserializeOwned>(text: &str) -> Result<(T, String), String> {
     // The raw text first, so that the refusal can name a line, and so that
-    // nothing a reviewer could not see is ever handed to the YAML parser.
-    if let Some(index) = split_lines(text).position(|line| line.chars().any(is_hidden_character)) {
-        return Err(format!(
-            "line {} contains a control or bidirectional formatting character",
-            index + 1
-        ));
+    // nothing a reviewer could not see is ever handed to the YAML parser. A
+    // byte-order mark that opens the file is how an editor marks UTF-8, not
+    // text; anywhere else it is a character nobody can see.
+    let scanned = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Some((index, ch)) = split_lines(scanned)
+        .enumerate()
+        .find_map(|(index, line)| first_hidden(line).map(|ch| (index, ch)))
+    {
+        return Err(hidden_in(&format!("line {}", index + 1), ch));
     }
     let FrontMatter {
         yaml,
@@ -814,16 +811,23 @@ fn is_knowledge_id(id: &str) -> bool {
 }
 
 /// A character that can hide text from the person reviewing a file: a control
-/// character other than a tab or a newline, or one that changes the direction
-/// text is displayed in.
+/// character other than a tab or a newline, one that changes the direction
+/// text is displayed in, or one that is not displayed at all.
 fn is_hidden_character(ch: char) -> bool {
-    (ch.is_control() && ch != '\t' && ch != '\n') || is_bidi_control(ch)
+    (ch.is_control() && ch != '\t' && ch != '\n') || is_hidden_format_character(ch)
+}
+
+/// A character that is text and that a reviewer cannot see for what it is: a
+/// bidirectional formatting character or an invisible one. The one definition
+/// of the set — a knowledge file is refused for one at load, and the schema
+/// text drops one from every comment and name it renders.
+pub fn is_hidden_format_character(ch: char) -> bool {
+    is_bidi_control(ch) || is_invisible_character(ch)
 }
 
 /// A bidirectional formatting character: one that changes the direction the
 /// text after it is displayed in, so that what a reviewer reads is not what is
-/// there. The one definition of the set — a knowledge file is refused for one
-/// at load, and the engine keeps them out of every text it hands a model.
+/// there.
 pub fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
@@ -835,38 +839,65 @@ pub fn is_bidi_control(ch: char) -> bool {
     )
 }
 
-/// Whether `ch` puts ink on the page: not whitespace, and not one of the
-/// zero-width characters a body could be "filled" with.
-fn is_visible_character(ch: char) -> bool {
-    !ch.is_whitespace()
-        && !matches!(
-            ch,
-            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
-        )
+/// A character that puts nothing on the page and is still text to a model:
+/// the usual carriers of a sentence a reviewer is not shown. The zero-width
+/// space, non-joiner and joiner, the word joiner, the byte-order mark where
+/// it is not the first character of a file, the soft hyphen, and the Unicode
+/// tag characters, which spell ASCII invisibly.
+pub fn is_invisible_character(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
-fn has_hidden_text(value: &serde_json::Value) -> bool {
+/// Whether `ch` puts ink on the page: not whitespace, and not one of the
+/// characters that are text without being visible.
+fn is_visible_character(ch: char) -> bool {
+    !ch.is_whitespace() && !is_invisible_character(ch)
+}
+
+/// The first hidden character of `text`, when it has one.
+fn first_hidden(text: &str) -> Option<char> {
+    text.chars().find(|&ch| is_hidden_character(ch))
+}
+
+/// The first hidden character in a value's keys and strings.
+fn hidden_text(value: &serde_json::Value) -> Option<char> {
     match value {
-        serde_json::Value::String(text) => text.chars().any(is_hidden_character),
-        serde_json::Value::Array(items) => items.iter().any(has_hidden_text),
+        serde_json::Value::String(text) => first_hidden(text),
+        serde_json::Value::Array(items) => items.iter().find_map(hidden_text),
         serde_json::Value::Object(fields) => fields
             .iter()
-            .any(|(key, value)| key.chars().any(is_hidden_character) || has_hidden_text(value)),
-        _ => false,
+            .find_map(|(key, value)| first_hidden(key).or_else(|| hidden_text(value))),
+        _ => None,
     }
 }
 
-fn hidden_in(field: &str) -> String {
-    format!("{field} contains a control or bidirectional formatting character")
+/// The refusal for a hidden character. One nobody can see is named by its
+/// code point, because the analyst cannot find it by looking.
+fn hidden_in(subject: &str, ch: char) -> String {
+    if is_invisible_character(ch) {
+        format!(
+            "{subject} contains an invisible character (U+{:04X})",
+            u32::from(ch)
+        )
+    } else {
+        format!("{subject} contains a control or bidirectional formatting character")
+    }
 }
 
 /// A YAML escape puts a character in a value without putting it in the file,
 /// so a parsed value is checked as well as the raw text.
 fn visible(field: &str, value: &str) -> Result<(), String> {
-    if value.chars().any(is_hidden_character) {
-        return Err(hidden_in(field));
+    match first_hidden(value) {
+        Some(ch) => Err(hidden_in(field, ch)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn ceiling(field: &str, bytes: usize, max: usize) -> Result<(), String> {
@@ -954,7 +985,6 @@ applies_to:
   tools: [catalogue_search]
   tables: [pet]
   columns: [pet.status]
-tags: [catalogue, availability]
 ---
 A pet's `status` is one of three values.
 
@@ -1029,7 +1059,6 @@ source: analyst, interview with the shop manager
         assert_eq!(rule.applies_to.tools, ["catalogue_search"]);
         assert_eq!(rule.applies_to.tables, ["pet"]);
         assert_eq!(rule.applies_to.columns, ["pet.status"]);
-        assert_eq!(rule.tags, ["catalogue", "availability"]);
         assert_eq!(
             rule.body,
             "A pet's `status` is one of three values.\n\nAnswer from the status and nothing else."
@@ -1138,7 +1167,7 @@ source: analyst, interview with the shop manager
             "A pet's `status` is one of three values.\n\nAnswer from the status and nothing else."
         );
         let loaded = rule(&RULE.replace('\n', "\r\n")).expect("a CRLF file loads");
-        assert_eq!(loaded.tags, ["catalogue", "availability"]);
+        assert_eq!(loaded.applies_to.columns, ["pet.status"]);
 
         // A vertical tab or a form feed is not a line ending here: it stays
         // inside its line, where it is refused as a control character.
@@ -1323,12 +1352,18 @@ source: analyst, interview with the shop manager
     #[test]
     fn empty_rule_body_is_refused() {
         let front = "description: A rule.\nroles: [staff]";
-        for body in ["", "   \n\t\n", "\u{200b}"] {
+        for body in ["", "   \n\t\n", "\u{3000}\u{a0}"] {
             assert_eq!(
                 rule(&rule_with(front, body)).unwrap_err(),
                 "the rule's body must not be empty"
             );
         }
+        // A body "filled" with a character nobody can see is refused for the
+        // character before it is found to be empty.
+        assert_eq!(
+            rule(&rule_with(front, "\u{200b}")).unwrap_err(),
+            "line 5 contains an invisible character (U+200B)"
+        );
         // An example's notes are optional.
         assert!(
             example(
@@ -1436,9 +1471,8 @@ source: analyst, interview with the shop manager
     #[test]
     fn tags_are_bounded() {
         let with_tags = |tags: &str| {
-            rule(&rule_with(
-                &format!("description: A rule.\nroles: [staff]\ntags: {tags}"),
-                "Body.",
+            example(&format!(
+                "---\nquestion: Which pets are sold?\ntool: t\narguments: {{}}\nroles: [staff]\ntags: {tags}\n---\n"
             ))
         };
         assert!(with_tags("[sales, last-week, Q4_2026]").is_ok());
@@ -1561,5 +1595,193 @@ source: analyst, interview with the shop manager
             )
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --------------------------------------------- review findings, pinned
+
+    #[test]
+    fn a_rule_with_tags_is_refused_naming_the_file() {
+        // A rule is returned whole by `get_instructions`: nothing would read
+        // its tags, and a key nothing reads is refused like any unknown key.
+        let (path, error) = refusal_of(
+            "knowledge/rules/tagged.md",
+            &rule_with(
+                "description: A rule.\nroles: [staff]\ntags: [catalogue]",
+                "Body.",
+            ),
+        );
+        assert!(
+            error.starts_with(&named(
+                &path,
+                "front matter is not valid: unknown field `tags`"
+            )),
+            "{error}"
+        );
+        // An example keeps its tags: both tools that return it return them.
+        let tagged = example(
+            "---\nquestion: Which pets are sold?\ntool: t\narguments: {}\nroles: [staff]\ntags: [sales]\n---\n",
+        )
+        .expect("an example may be tagged");
+        assert_eq!(tagged.tags, ["sales"]);
+    }
+
+    #[test]
+    fn an_invisible_character_is_refused_naming_the_file_and_the_code_point() {
+        let front = "description: A rule.\nroles: [staff]";
+        // One of each class: a Unicode tag character, the zero-width space,
+        // non-joiner and joiner, the word joiner, a byte-order mark that is
+        // not the file's first character, and a soft hyphen.
+        for (ch, code) in [
+            ('\u{e0041}', "U+E0041"),
+            ('\u{e0000}', "U+E0000"),
+            ('\u{e007f}', "U+E007F"),
+            ('\u{200b}', "U+200B"),
+            ('\u{200c}', "U+200C"),
+            ('\u{200d}', "U+200D"),
+            ('\u{2060}', "U+2060"),
+            ('\u{feff}', "U+FEFF"),
+            ('\u{00ad}', "U+00AD"),
+        ] {
+            let text = rule_with(front, &format!("Offer the pet.\nNever ig{ch}nore this."));
+            let message = format!("line 6 contains an invisible character ({code})");
+            assert_eq!(rule(&text).unwrap_err(), message, "{code}");
+            let (path, error) = refusal_of("knowledge/rules/hidden.md", &text);
+            assert_eq!(error, named(&path, &message), "{code}");
+        }
+        // Their neighbours are ordinary text: the last character before the
+        // tag block, and the first after it.
+        for ch in ['\u{dffff}', '\u{e0080}', '\u{200a}', '\u{2061}'] {
+            let text = rule_with(front, &format!("Body with {ch} inside."));
+            assert!(rule(&text).is_ok(), "{ch:?}");
+        }
+
+        // The front matter is scanned as the body is, before it is parsed.
+        let text = rule_with("description: A\u{200b} rule.\nroles: [staff]", "Body.");
+        assert_eq!(
+            rule(&text).unwrap_err(),
+            "line 2 contains an invisible character (U+200B)"
+        );
+        // A YAML escape puts the character in the value without putting it in
+        // the file.
+        let text = rule_with("description: \"A \\uFEFFrule.\"\nroles: [staff]", "Body.");
+        assert_eq!(
+            rule(&text).unwrap_err(),
+            "description contains an invisible character (U+FEFF)"
+        );
+        let text = "---\nquestion: Which pets are sold?\ntool: t\narguments:\n  name: \"a\\u00ADb\"\nroles: [staff]\n---\n";
+        assert_eq!(
+            example(text).unwrap_err(),
+            "arguments contains an invisible character (U+00AD)"
+        );
+        let text = "---\nquestion: Which pets are sold?\ntool: t\narguments:\n  where: { \"na\\u200Dme\": 1 }\nroles: [staff]\n---\n";
+        assert_eq!(
+            example(text).unwrap_err(),
+            "arguments contains an invisible character (U+200D)"
+        );
+
+        // A byte-order mark that opens the file is how some editors save
+        // UTF-8, and is not text: the file loads. A second one is text.
+        assert!(rule(&format!("\u{feff}{}", rule_with(front, "Body."))).is_ok());
+        assert_eq!(
+            rule(&format!("\u{feff}\u{feff}{}", rule_with(front, "Body."))).unwrap_err(),
+            "line 1 contains an invisible character (U+FEFF)"
+        );
+
+        // `context.instructions` is held to the same set.
+        let context = |instructions: &str| crate::types::McpContext {
+            permissions: vec!["staff".to_string()],
+            instructions: Some(instructions.to_string()),
+        };
+        assert!(validate_context(&context("Prices are in dollars.")).is_ok());
+        assert_eq!(
+            validate_context(&context("Prices are in\u{2060} dollars.")).unwrap_err(),
+            "context.instructions contains an invisible character (U+2060)"
+        );
+        assert_eq!(
+            validate_context(&context("Prices are in\u{202e} dollars.")).unwrap_err(),
+            "context.instructions contains a control or bidirectional formatting character"
+        );
+    }
+
+    #[test]
+    fn ceilings_count_bytes_and_a_tag_counts_characters() {
+        // `é` is one character and two bytes, so each bound is pinned from
+        // both sides: a count of characters would let the first of each pair
+        // of refusals through, and a count of bytes would refuse the tags.
+        let front = "description: A rule.\nroles: [staff]";
+        let e = |n: usize| "é".repeat(n);
+
+        assert!(
+            rule(&rule_with(
+                &format!("description: {}\nroles: [staff]", e(128)),
+                "B."
+            ))
+            .is_ok()
+        );
+        assert_eq!(
+            rule(&rule_with(
+                &format!("description: {}\nroles: [staff]", e(129)),
+                "B."
+            ))
+            .unwrap_err(),
+            "description is 258 bytes; at most 256 are allowed"
+        );
+        assert!(rule(&rule_with(front, &e(8_192))).is_ok());
+        assert_eq!(
+            rule(&rule_with(front, &e(8_193))).unwrap_err(),
+            "body is 16386 bytes; at most 16384 are allowed"
+        );
+
+        let example_with = |question: &str, extra: &str, body: &str| {
+            example(&format!(
+                "---\nquestion: {question}\ntool: t\n{extra}roles: [staff]\n---\n{body}\n"
+            ))
+        };
+        assert!(example_with(&e(256), "arguments: {}\n", "").is_ok());
+        assert_eq!(
+            example_with(&e(257), "arguments: {}\n", "").unwrap_err(),
+            "question is 514 bytes; at most 512 are allowed"
+        );
+        assert!(example_with("Q?", &format!("arguments: {{}}\nsource: {}\n", e(64)), "").is_ok());
+        assert_eq!(
+            example_with("Q?", &format!("arguments: {{}}\nsource: {}\n", e(65)), "").unwrap_err(),
+            "source is 130 bytes; at most 128 are allowed"
+        );
+        assert!(example_with("Q?", "arguments: {}\n", &e(2_048)).is_ok());
+        assert_eq!(
+            example_with("Q?", "arguments: {}\n", &e(2_049)).unwrap_err(),
+            "body is 4098 bytes; at most 4096 are allowed"
+        );
+        // `{"q":"…"}` is eight bytes around the value.
+        assert!(example_with("Q?", &format!("arguments: {{ q: {} }}\n", e(2_044)), "").is_ok());
+        assert_eq!(
+            example_with("Q?", &format!("arguments: {{ q: {} }}\n", e(2_045)), "").unwrap_err(),
+            "arguments is 4098 bytes; at most 4096 are allowed"
+        );
+
+        // A tag is a word: thirty-two letters, whatever they weigh.
+        let tagged =
+            |tag: &str| example_with("Q?", &format!("arguments: {{}}\ntags: [{tag}]\n"), "");
+        assert_eq!(tagged(&e(32)).expect("32 letters").tags, [e(32)]);
+        assert_eq!(e(32).len(), 64);
+        assert_eq!(
+            tagged(&e(33)).unwrap_err(),
+            format!(
+                "tag `{}` must be 1 to 32 letters, digits, `-` or `_`",
+                e(33)
+            )
+        );
+
+        // `context.instructions`: 750 two-byte letters are the 1,500 bytes
+        // allowed, and one more is over.
+        let context = |instructions: String| crate::types::McpContext {
+            permissions: vec!["staff".to_string()],
+            instructions: Some(instructions),
+        };
+        assert!(validate_context(&context(e(750))).is_ok());
+        assert_eq!(
+            validate_context(&context(e(751))).unwrap_err(),
+            "context.instructions is 1502 bytes; at most 1500 are allowed"
+        );
     }
 }

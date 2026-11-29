@@ -246,6 +246,9 @@ tests:
                     set: { status: sold }
                     returning: [id, name, status]
                   tags: inventory
+                  notes: >-
+                    Name the pet by its id. Two pets may share a name, and a
+                    `where` on the name would mark every one of them sold.
                   path: knowledge/examples/mark-pet-sold.md
                   score: 1
       - description: >-
@@ -346,6 +349,9 @@ tests:
                     set: { status: sold }
                     returning: [id, name, status]
                   tags: inventory
+                  notes: >-
+                    Name the pet by its id. Two pets may share a name, and a
+                    `where` on the name would mark every one of them sold.
                   source: user
                   path: knowledge/examples/mark-pet-sold.md
                 - nl_query: Which pets have we sold?

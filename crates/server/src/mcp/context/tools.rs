@@ -16,12 +16,13 @@
 //! `content` to give its model.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
-use donat_metadata::{KnowledgeExample, McpContext, Metadata, knowledge::CONTEXT_TOOL_NAMES};
+use donat_metadata::{KnowledgeExample, McpContext, knowledge::CONTEXT_TOOL_NAMES};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
 use super::schema_text::{self, Context, ItemType, SchemaItem};
-use super::{ContextCatalog, RoleView, search};
-use crate::mcp::{MCP_MAX_TOOL_RESULT_BYTES, tool_arguments, tool_err};
+use super::search::{self, Document, Question};
+use super::{ContextCatalog, RoleView};
+use crate::mcp::{MCP_MAX_TOOL_RESULT_BYTES, json_encoded_len, tool_arguments, tool_err};
 
 /// The longest question a search takes, in bytes, once trimmed.
 const MAX_QUESTION_BYTES: usize = 512;
@@ -88,14 +89,14 @@ fn question_schema(description: &str) -> Json {
 }
 
 /// The properties a worked example is returned with, by both tools that
-/// return one.
+/// return one. `notes` is there when the example's file has a body.
 fn example_properties() -> JsonMap<String, Json> {
     let mut properties = JsonMap::new();
     for name in ["nl_query", "tool"] {
         properties.insert(name.to_string(), json!({ "type": "string" }));
     }
     properties.insert("arguments".to_string(), json!({ "type": "object" }));
-    for name in ["tags", "path"] {
+    for name in ["tags", "notes", "path"] {
         properties.insert(name.to_string(), json!({ "type": "string" }));
     }
     properties
@@ -122,7 +123,7 @@ pub(crate) fn tool_defs() -> Vec<Json> {
         }),
         json!({
             "name": "recall_queries",
-            "description": "Recall worked examples similar to a question. Each match pairs a question with the tool call that answers it: call `tool` with `arguments`, adjusted to the question at hand. Matches are ranked by the words they share with the question. Returns {\"matches\": [...]}.",
+            "description": "Recall worked examples similar to a question. Each match pairs a question with the tool call that answers it: call `tool` with `arguments`, adjusted to the question at hand, and read its `notes` when it has any. Matches are ranked by the words they share with the question. Returns {\"matches\": [...]}.",
             "annotations": annotations("Recall Queries"),
             "inputSchema": object_schema(
                 json!({
@@ -152,7 +153,7 @@ pub(crate) fn tool_defs() -> Vec<Json> {
         }),
         json!({
             "name": "list_stored_queries",
-            "description": "List every worked example your role may read, each a question paired with the tool call that answers it, optionally only those from one `source`. Unlike recall_queries, which returns the few most similar to a question, this lists them all. Returns {\"queries\": [...]}.",
+            "description": "List every worked example your role may read, each a question paired with the tool call that answers it and the `notes` its author left, optionally only those from one `source`. Unlike recall_queries, which returns the few most similar to a question, this lists them all. Returns {\"queries\": [...]}.",
             "annotations": annotations("List Stored Queries"),
             "inputSchema": object_schema(
                 json!({
@@ -256,14 +257,77 @@ pub(crate) fn tool_defs() -> Vec<Json> {
     defs
 }
 
+/// One worked example as the tools return it, built once when the engine
+/// compiles its state: what a question is matched against to find it, and the
+/// row both tools say of it. A call serialises nothing of an example again.
+#[derive(Debug)]
+pub(crate) struct StoredExample {
+    /// The example's question: what equal scores are ordered by.
+    question: String,
+    document: Document,
+    /// The question, the call that answers it, its tags joined by commas, and
+    /// its notes when it has any.
+    row: JsonMap<String, Json>,
+    /// The file's `source`, or `user` when it names none.
+    source: String,
+    /// Where the example lives in the deployment's metadata directory. The
+    /// path it was loaded from on this machine is nobody's business.
+    path: String,
+}
+
+impl StoredExample {
+    pub(super) fn new(example: &KnowledgeExample) -> Self {
+        let mut row = JsonMap::new();
+        row.insert("nl_query".to_string(), json!(example.question));
+        row.insert("tool".to_string(), json!(example.tool));
+        row.insert(
+            "arguments".to_string(),
+            Json::Object(example.arguments.clone()),
+        );
+        row.insert("tags".to_string(), json!(example.tags.join(",")));
+        // The body of the file is notes for the agent. An example without
+        // any has no `notes`, rather than an empty one.
+        if !example.notes.is_empty() {
+            row.insert("notes".to_string(), json!(example.notes));
+        }
+        let stem = example.id.strip_prefix("example:").unwrap_or(&example.id);
+        Self {
+            question: example.question.clone(),
+            document: Document::of_example(example),
+            row,
+            source: example
+                .source
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SOURCE.to_string()),
+            path: format!("knowledge/examples/{stem}.md"),
+        }
+    }
+
+    /// The example as `recall_queries` returns it.
+    fn recalled(&self, score: usize) -> Json {
+        let mut row = self.row.clone();
+        row.insert("path".to_string(), json!(self.path));
+        row.insert("score".to_string(), json!(score));
+        Json::Object(row)
+    }
+
+    /// The example as `list_stored_queries` returns it.
+    fn listed(&self) -> Json {
+        let mut row = self.row.clone();
+        row.insert("source".to_string(), json!(self.source));
+        row.insert("path".to_string(), json!(self.path));
+        Json::Object(row)
+    }
+}
+
 /// Answer a call to one of the five tools, or nothing when `name` is not one
 /// of them — or when the deployment has no `context:` section, in which case
 /// the names are nobody's and the call is an unknown tool like any other.
 ///
 /// A role the section does not admit is told what a business tool hidden from
-/// it says, and nothing about what the tool would have answered.
+/// it says, and nothing about what the tool would have answered: the role is
+/// looked at before the arguments are.
 pub(crate) fn call(
-    metadata: &Metadata,
     catalog: &ContextCatalog,
     role: &str,
     name: &str,
@@ -275,26 +339,16 @@ pub(crate) fn call(
     let Some(view) = catalog.view(role) else {
         return Some(tool_err("tool is not available for this role", None));
     };
-    Some(match answer(metadata, view, name, params) {
+    Some(match answer(catalog, view, name, params) {
         Ok(result) => tool_result(result),
         Err(message) => tool_err(message, None),
     })
 }
 
-/// A successful result: the object as `structuredContent`, and the same
+/// A result as it is sent: the object as `structuredContent`, and the same
 /// object as compact JSON in `content`.
-fn tool_result(result: Json) -> Json {
-    let text = match serde_json::to_string(&result) {
-        Ok(text) if text.len() <= MCP_MAX_TOOL_RESULT_BYTES => text,
-        _ => {
-            return tool_err(
-                format!(
-                    "tool result omitted because it exceeded {MCP_MAX_TOOL_RESULT_BYTES} bytes"
-                ),
-                None,
-            );
-        }
-    };
+fn envelope(result: Json) -> Json {
+    let text = serde_json::to_string(&result).unwrap_or_default();
     json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": result,
@@ -302,25 +356,82 @@ fn tool_result(result: Json) -> Json {
     })
 }
 
-fn answer(metadata: &Metadata, view: &RoleView, name: &str, params: &Json) -> Result<Json, String> {
+/// How many bytes a result is once it is sent. It ships twice — as an object,
+/// and again as a string in which every quote and line break of the first
+/// copy is escaped — so this is more than twice the size of the object, and
+/// it is what the result ceiling is held against.
+pub(super) fn sent_bytes(result: Json) -> usize {
+    json_encoded_len(&envelope(result))
+}
+
+/// A successful result, or a refusal when both copies of it together are
+/// over the ceiling every tool result is under.
+fn tool_result(result: Json) -> Json {
+    let envelope = envelope(result);
+    if json_encoded_len(&envelope) > MCP_MAX_TOOL_RESULT_BYTES {
+        return tool_err(
+            format!("tool result omitted because it exceeded {MCP_MAX_TOOL_RESULT_BYTES} bytes"),
+            None,
+        );
+    }
+    envelope
+}
+
+/// What `get_instructions` answers a role.
+pub(super) fn instructions_result(view: &RoleView) -> Json {
+    json!({ "instructions": view.instructions })
+}
+
+/// What `describe_schema` answers a role.
+pub(super) fn schema_result(view: &RoleView) -> Json {
+    json!({ "schema": view.schema_text })
+}
+
+/// What `list_stored_queries` answers a role: every example in its view, in
+/// id order, or those of one source, cut to `limit`.
+pub(super) fn stored_queries_result(
+    examples: &[StoredExample],
+    view: &RoleView,
+    source: Option<&str>,
+    limit: usize,
+) -> Json {
+    let queries: Vec<Json> = view
+        .examples
+        .iter()
+        .filter_map(|index| examples.get(*index))
+        .filter(|example| source.is_none_or(|wanted| example.source == wanted))
+        .take(limit)
+        .map(StoredExample::listed)
+        .collect();
+    json!({ "queries": queries })
+}
+
+fn answer(
+    catalog: &ContextCatalog,
+    view: &RoleView,
+    name: &str,
+    params: &Json,
+) -> Result<Json, String> {
     match name {
         "get_instructions" => {
             tool_arguments(params, &[])?;
-            Ok(json!({ "instructions": view.instructions }))
+            Ok(instructions_result(view))
         }
         "recall_queries" => {
             let args = tool_arguments(params, &["question", "limit"])?;
-            let question = question_arg(&args)?;
+            let question = Question::new(question_arg(&args)?);
             let limit = limit_arg(&args, MAX_SEARCH_LIMIT)?.unwrap_or(DEFAULT_RECALL_LIMIT);
-            let matches: Vec<Json> = search::recall(view.examples(metadata), question, limit)
-                .into_iter()
-                .map(|(score, example)| {
-                    let mut row = example_row(example);
-                    row.insert("path".to_string(), json!(example_path(example)));
-                    row.insert("score".to_string(), json!(score));
-                    Json::Object(row)
-                })
-                .collect();
+            let scored = view
+                .examples
+                .iter()
+                .filter_map(|index| catalog.examples.get(*index))
+                .map(|example| (question.score(&example.document), example));
+            // Equal scores are ordered by the example's question.
+            let matches: Vec<Json> =
+                search::rank(scored, limit, |example| example.question.as_str())
+                    .into_iter()
+                    .map(|(score, example)| example.recalled(score))
+                    .collect();
             Ok(json!({ "matches": matches }))
         }
         "list_stored_queries" => {
@@ -328,22 +439,16 @@ fn answer(metadata: &Metadata, view: &RoleView, name: &str, params: &Json) -> Re
             // An empty source is no filter, as an absent one is.
             let source = optional_string_arg(&args, "source")?.filter(|source| !source.is_empty());
             let limit = limit_arg(&args, MAX_LIST_LIMIT)?.unwrap_or(usize::MAX);
-            let queries: Vec<Json> = view
-                .examples(metadata)
-                .filter(|example| source.is_none_or(|wanted| example_source(example) == wanted))
-                .take(limit)
-                .map(|example| {
-                    let mut row = example_row(example);
-                    row.insert("source".to_string(), json!(example_source(example)));
-                    row.insert("path".to_string(), json!(example_path(example)));
-                    Json::Object(row)
-                })
-                .collect();
-            Ok(json!({ "queries": queries }))
+            Ok(stored_queries_result(
+                &catalog.examples,
+                view,
+                source,
+                limit,
+            ))
         }
         "describe_schema" => {
             tool_arguments(params, &[])?;
-            Ok(json!({ "schema": view.schema_text }))
+            Ok(schema_result(view))
         }
         "get_context" => {
             let args = tool_arguments(params, &["question", "limit", "item_type", "model_name"])?;
@@ -362,7 +467,8 @@ fn answer(metadata: &Metadata, view: &RoleView, name: &str, params: &Json) -> Re
             Ok(
                 match schema_text::get_context(
                     &view.schema_text,
-                    &view.schema,
+                    view.schema_whole,
+                    &view.schema_items,
                     question,
                     limit,
                     item_type,
@@ -371,7 +477,7 @@ fn answer(metadata: &Metadata, view: &RoleView, name: &str, params: &Json) -> Re
                     Context::Full(schema) => json!({ "strategy": "full", "schema": schema }),
                     Context::Search(results) => json!({
                         "strategy": "search",
-                        "results": results.iter().map(item_row).collect::<Vec<_>>()
+                        "results": results.into_iter().map(item_row).collect::<Vec<_>>()
                     }),
                 },
             )
@@ -419,31 +525,6 @@ fn optional_string_arg<'a>(args: &'a Json, name: &str) -> Result<Option<&'a str>
             .map(Some)
             .ok_or_else(|| format!("{name} must be a string")),
     }
-}
-
-/// What both example tools say of a worked example: the question, the call
-/// that answers it, and its tags joined by commas.
-fn example_row(example: &KnowledgeExample) -> JsonMap<String, Json> {
-    let mut row = JsonMap::new();
-    row.insert("nl_query".to_string(), json!(example.question));
-    row.insert("tool".to_string(), json!(example.tool));
-    row.insert(
-        "arguments".to_string(),
-        Json::Object(example.arguments.clone()),
-    );
-    row.insert("tags".to_string(), json!(example.tags.join(",")));
-    row
-}
-
-/// Where a worked example lives in the deployment's metadata directory. The
-/// path it was loaded from on this machine is nobody's business.
-fn example_path(example: &KnowledgeExample) -> String {
-    let stem = example.id.strip_prefix("example:").unwrap_or(&example.id);
-    format!("knowledge/examples/{stem}.md")
-}
-
-fn example_source(example: &KnowledgeExample) -> &str {
-    example.source.as_deref().unwrap_or(DEFAULT_SOURCE)
 }
 
 fn item_row(item: &SchemaItem) -> Json {
@@ -548,6 +629,22 @@ mod tests {
             envelope["content"][0]["text"],
             json!("tool result omitted because it exceeded 1048576 bytes")
         );
+
+        // The ceiling is on what is sent: the object, and the object again as
+        // a string. `{"schema":"…"}` around n letters is 2n + 106 bytes sent,
+        // so the largest text that fits is 524,235 letters — not 1,048,563.
+        let sent = |letters: usize| sent_bytes(json!({ "schema": "x".repeat(letters) }));
+        assert_eq!(sent(0), 106);
+        assert_eq!(sent(524_235), MCP_MAX_TOOL_RESULT_BYTES);
+        let fits = tool_result(json!({ "schema": "x".repeat(524_235) }));
+        assert_eq!(fits["isError"], json!(false));
+        let over = tool_result(json!({ "schema": "x".repeat(524_236) }));
+        assert_eq!(over["isError"], json!(true));
+        // A line break is one byte of the text, two in the object and three
+        // in the string; a quote is one, two and four.
+        assert_eq!(sent_bytes(json!({ "schema": "\n" })), 106 + 5);
+        assert_eq!(sent_bytes(json!({ "schema": "\"" })), 106 + 6);
+        assert_eq!(sent_bytes(json!({ "schema": "é" })), 106 + 4);
     }
 
     #[test]
@@ -595,6 +692,13 @@ mod tests {
         assert_eq!(
             question_arg(&json!({ "question": longest })),
             Ok(longest.as_str())
+        );
+        // 256 two-byte letters are the 512 bytes allowed: the bound is not
+        // on characters, of which there are half as many.
+        let widest = "é".repeat(256);
+        assert_eq!(
+            question_arg(&json!({ "question": widest })),
+            Ok(widest.as_str())
         );
         // 257 two-byte letters are 514 bytes.
         assert_eq!(

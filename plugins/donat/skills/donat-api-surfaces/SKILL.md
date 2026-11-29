@@ -242,9 +242,18 @@ What holds for both:
   through the tools published to that role, or the deployment is refused. What
   the body says is yours to keep honest: do not describe a column the role's
   tools never return.
-- **Guidance goes in a rule.** The agent is given an example's question, tool,
-  arguments and tags. Text written under an example's front matter is not
-  served to it.
+- **A rule has no `tags`; an example may.** A rule is returned whole, so a tag
+  on one would be read by nothing, and the file is refused. An example's
+  `tags:` come back with it.
+- **What you write under an example's front matter is served.** The agent is
+  given an example's question, tool, arguments and tags, and the text under
+  the front matter as `notes`, to every role the file names. Put a caveat
+  about that one call there. What an agent should know whether or not it
+  finds this example goes in a rule.
+- **No invisible characters.** A zero-width space or joiner, a soft hyphen, a
+  byte-order mark anywhere but the first character of the file, or a
+  direction override refuses the file, naming the line and the code point:
+  text an agent would read and you could not see. Retype the line.
 - **Recall matches words, not meanings.** Write `question` in the words someone
   would type; a question that shares no word with it, its tool name or its
   arguments does not find it.

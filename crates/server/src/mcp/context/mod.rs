@@ -9,29 +9,40 @@
 //! tools disclose nothing that listing and calling the published tools would
 //! not.
 //!
+//! A tool puts a table in the view only when the role holds the permission
+//! the tool needs there — select for a selection, insert, update or delete
+//! for a write — because a tool that can only refuse describes nothing.
+//!
 //! [`compile`] computes that view for every role the context is published to,
 //! once, when an engine snapshot is built, and proves the knowledge against
 //! it: every table and column a rule applies to is in the view of every role
 //! the rule names, every worked example is a call its tool accepts for every
-//! role it names, and the rules one role may read fit in one answer. A
+//! role it names, and each answer that grows with the deployment — a role's
+//! rules, its schema text, the list of its examples — can be sent. A
 //! deployment that fails any of these does not start, and `donat validate`
-//! says why. So a file is never silently withheld from a role it names.
+//! says why. So a file is never silently withheld from a role it names. A
+//! role a file does not name and merely admits — an inherited role over a
+//! named one — is served an example only when the call is one its tool
+//! accepts from that role too.
 //!
 //! The five context tools ([`tools`]) answer from that view and from nothing
 //! else. They run no query and read no row: what a role is told was decided
-//! when the engine snapshot was built.
+//! when the engine snapshot was built, down to the words each example and
+//! each schema item is searched by.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use donat_catalog::Catalog;
+#[cfg(test)]
+use donat_metadata::KnowledgeExample;
 use donat_metadata::{
-    KnowledgeExample, KnowledgeRule, McpTableOperationKind, Metadata, QualifiedTable,
-    knowledge::split_column,
+    KnowledgeRule, McpTableOperationKind, Metadata, QualifiedTable, knowledge::split_column,
 };
 
 use reach::{TableRef, Tables};
-use schema_text::Schema;
+use schema_text::IndexedItem;
+use tools::StoredExample;
 
 mod examples;
 mod reach;
@@ -43,6 +54,13 @@ pub(crate) use tools::{call, tool_defs};
 
 /// The most `get_instructions` returns: the rules one role may read, rendered.
 pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 262_144;
+
+/// The most any tool result is, as it is sent. Three answers have no bound of
+/// their own — a role's rules, its schema text and the list of its worked
+/// examples grow with what a deployment declares — and each is measured
+/// against this when the engine compiles its state, both copies of it: a
+/// role whose answer is over would have a tool that can only fail.
+const MAX_RESULT_BYTES: usize = super::MCP_MAX_TOOL_RESULT_BYTES;
 
 /// The published view of every role the context tools are published to.
 ///
@@ -56,6 +74,9 @@ pub(crate) struct ContextCatalog {
     /// deployment has a `context:` section: how to use the context tools, and
     /// whatever the deployment added.
     instructions: Option<String>,
+    /// Every worked example of the deployment as the tools return it, in the
+    /// order of `Metadata.knowledge.examples`: a view names its own by index.
+    examples: Vec<StoredExample>,
 }
 
 impl ContextCatalog {
@@ -102,12 +123,16 @@ pub(crate) struct RoleView {
     /// What `get_instructions` answers this role: every rule in `rules`,
     /// rendered and joined. Empty when the role may read no rule.
     pub(crate) instructions: String,
-    /// The tables of the view and the relationships between them, as the
-    /// schema text names them.
-    pub(crate) schema: Schema,
-    /// What `describe_schema` answers this role: `schema`, in words. Empty
-    /// when no tool published to the role touches a table.
+    /// What `describe_schema` answers this role: the tables of the view and
+    /// the relationships between them, in words. Empty when no tool published
+    /// to the role touches a table.
     pub(crate) schema_text: String,
+    /// Whether that text is short enough for `get_context` to serve whole.
+    pub(crate) schema_whole: bool,
+    /// The same schema as one sentence per model, column and relationship,
+    /// each with the words it is found by: what `get_context` searches when
+    /// the text is not served whole.
+    pub(crate) schema_items: Vec<IndexedItem>,
 }
 
 impl RoleView {
@@ -122,6 +147,7 @@ impl RoleView {
     }
 
     /// The worked examples the role may read, in id order.
+    #[cfg(test)]
     pub(crate) fn examples<'a>(
         &'a self,
         metadata: &'a Metadata,
@@ -145,6 +171,10 @@ pub(crate) struct ViewTable {
     /// The columns the role may use through the tools published to it, by
     /// catalog name, in catalog order.
     pub(crate) columns: Vec<ViewColumn>,
+    /// Whether the role holds a select permission on the table. A table may
+    /// be in the view for writing only, and a relationship is a thing a role
+    /// reads through.
+    pub(crate) may_select: bool,
     /// Whether the table's columns were read from its database. Always true in
     /// a serving engine. `donat validate` introspects one database, and for a
     /// table of any other source it knows only what the metadata names: the
@@ -204,20 +234,55 @@ pub(crate) fn compile(
         }
     }
     for (index, example) in knowledge.examples.iter().enumerate() {
+        // A role the file names is proven, and a refusal stops the boot. A
+        // role that is merely admitted — an inherited role over a named one —
+        // was never promised the example: it is served it only when the call
+        // is one the tool accepts from that role too, and is otherwise not
+        // shown a call it would be refused.
         examples::prove(metadata, catalogs, example, &mut problems);
         for view in views.values_mut() {
-            if surface.admits(&example.roles, &view.role) && view.tools.contains(&example.tool) {
+            if surface.admits(&example.roles, &view.role)
+                && view.tools.contains(&example.tool)
+                && examples::admissible(metadata, catalogs, example, &view.role)
+            {
                 view.examples.push(index);
             }
         }
     }
+    let examples: Vec<StoredExample> = knowledge.examples.iter().map(StoredExample::new).collect();
     for view in views.values_mut() {
         view.instructions = render_instructions(view.rules(metadata));
+        let role = &view.role;
+        // What is asked of each answer that grows with the deployment is
+        // whether it can be sent at all. A text within a bound of its own may
+        // still not fit: every quote and line break in it is sent as two
+        // bytes, and then again as three or four.
         let bytes = view.instructions.len();
+        let sent = tools::sent_bytes(tools::instructions_result(view));
         if bytes > MAX_INSTRUCTIONS_BYTES {
             problems.push(format!(
-                "the rules role `{}` may read are {bytes} bytes; get_instructions returns at most {MAX_INSTRUCTIONS_BYTES}",
-                view.role
+                "the rules role `{role}` may read are {bytes} bytes; get_instructions returns at most {MAX_INSTRUCTIONS_BYTES}"
+            ));
+        } else if sent > MAX_RESULT_BYTES {
+            problems.push(format!(
+                "the rules role `{role}` may read are {sent} bytes as get_instructions sends them; a tool result is at most {MAX_RESULT_BYTES}"
+            ));
+        }
+        let sent = tools::sent_bytes(tools::schema_result(view));
+        if sent > MAX_RESULT_BYTES {
+            problems.push(format!(
+                "the schema role `{role}` is told is {sent} bytes as describe_schema sends it; a tool result is at most {MAX_RESULT_BYTES}"
+            ));
+        }
+        let sent = tools::sent_bytes(tools::stored_queries_result(
+            &examples,
+            view,
+            None,
+            usize::MAX,
+        ));
+        if sent > MAX_RESULT_BYTES {
+            problems.push(format!(
+                "the worked examples role `{role}` may read are {sent} bytes as list_stored_queries sends them; a tool result is at most {MAX_RESULT_BYTES}"
             ));
         }
     }
@@ -226,6 +291,7 @@ pub(crate) fn compile(
         Ok(ContextCatalog {
             views,
             instructions: Some(tools::initialize_instructions(context)),
+            examples,
         })
     } else {
         Err(problems)
@@ -260,25 +326,70 @@ struct Surface<'a> {
 struct PublishedTool<'a> {
     name: &'a str,
     permissions: &'a [String],
-    touches: Vec<(TableRef, Touch)>,
+    touches: Vec<Touch>,
 }
 
-/// How a published tool touches a table.
+/// How a published tool touches the tables it works on.
 enum Touch {
     /// A table tool: the operation it runs on its table.
-    Operation(McpTableOperationKind),
-    /// A saved query: the catalog columns its selection names on the table.
-    Selection(BTreeSet<String>),
+    Operation(TableRef, McpTableOperationKind),
+    /// One root field of a saved query: what it writes, and what it selects
+    /// on its own table and on every table it follows a relationship to.
+    Root(reach::Root),
 }
 
 /// The columns of one table a role may use, while the tools published to the
 /// role are still being read.
 struct Draft {
     table: TableRef,
+    /// Whether the role holds a select permission on the table.
+    may_select: bool,
     /// The role's selectable columns, or nothing when they cannot be listed.
     selectable: Option<BTreeSet<String>>,
     read: BTreeSet<String>,
     write: BTreeSet<String>,
+}
+
+/// What one role may do on one table, as a published tool's call would find
+/// it.
+struct Access {
+    table: TableRef,
+    /// The name an agent sees the table under.
+    base: String,
+    ctx: super::TableCtx,
+    /// The role's selectable columns, or nothing when they cannot be listed.
+    selectable: Option<BTreeSet<String>>,
+}
+
+impl Access {
+    /// Whether the role holds the permission an operation of this kind needs.
+    /// Without it the tool can only refuse.
+    fn may(&self, operation: McpTableOperationKind) -> bool {
+        match operation {
+            McpTableOperationKind::Query => self.ctx.can_select,
+            McpTableOperationKind::Insert => self.ctx.can_insert,
+            McpTableOperationKind::Update => self.ctx.can_update,
+            McpTableOperationKind::Delete => self.ctx.can_delete,
+        }
+    }
+
+    /// The table's place in the view being built: it is in the view from here
+    /// on, whether or not a column of it follows.
+    fn draft<'d>(&self, drafts: &'d mut BTreeMap<String, Draft>) -> &'d mut Draft {
+        drafts.entry(self.base.clone()).or_insert_with(|| Draft {
+            table: self.table,
+            may_select: self.ctx.can_select,
+            selectable: self.selectable.clone(),
+            read: BTreeSet::new(),
+            write: BTreeSet::new(),
+        })
+    }
+}
+
+fn column_set(columns: &Option<Vec<String>>) -> Option<BTreeSet<String>> {
+    columns
+        .as_ref()
+        .map(|columns| columns.iter().cloned().collect())
 }
 
 impl<'a> Surface<'a> {
@@ -296,7 +407,7 @@ impl<'a> Surface<'a> {
                 .map(|query| {
                     reach::saved_query_reach(&tables, query)
                         .into_iter()
-                        .map(|(table, columns)| (table, Touch::Selection(columns)))
+                        .map(Touch::Root)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -313,7 +424,7 @@ impl<'a> Surface<'a> {
                     name: &operation.name,
                     permissions: &operation.permissions,
                     touches: table
-                        .map(|table| (table, Touch::Operation(operation.operation)))
+                        .map(|table| Touch::Operation(table, operation.operation))
                         .into_iter()
                         .collect(),
                 });
@@ -343,8 +454,8 @@ impl<'a> Surface<'a> {
                 continue;
             }
             tools.push(tool.name.to_string());
-            for (table, touch) in &tool.touches {
-                self.touch(role, *table, touch, &mut drafts);
+            for touch in &tool.touches {
+                self.touch(role, touch, &mut drafts);
             }
         }
         let tables: BTreeMap<String, ViewTable> = drafts
@@ -363,29 +474,25 @@ impl<'a> Surface<'a> {
             rules: Vec::new(),
             examples: Vec::new(),
             instructions: String::new(),
-            schema,
+            schema_whole: schema_text::served_whole(&schema_text),
+            schema_items: schema_text::index(&schema),
             schema_text,
         }
     }
 
-    /// Add what one tool lets `role` use on one table.
-    fn touch(
-        &self,
-        role: &str,
-        table: TableRef,
-        touch: &Touch,
-        drafts: &mut BTreeMap<String, Draft>,
-    ) {
+    /// What `role` may do on `table`, or nothing when the table is not the one
+    /// its name reaches.
+    fn access(&self, role: &str, table: TableRef) -> Option<Access> {
         let entry = self.tables.entry(table);
         let base = donat_schema::table_base_name(entry);
         // Two tables may go by one name; a call that names it reaches the
         // first, so the first is the one described.
         if self.tables.by_base_name(&base) != Some(table) {
-            return;
+            return None;
         }
         // An agent session is never a backend request, so a `backend_only`
         // insert permission grants it nothing.
-        let access = super::entry_ctx(
+        let ctx = super::entry_ctx(
             self.metadata,
             self.catalogs,
             self.tables.source(table),
@@ -393,25 +500,32 @@ impl<'a> Surface<'a> {
             role,
             false,
         );
-        // A table the role holds no permission on is not the role's to hear
-        // of, whatever was published to it: the tool can only refuse.
-        if !(access.can_select || access.can_insert || access.can_update || access.can_delete) {
-            return;
-        }
-        let set = |columns: &Option<Vec<String>>| -> Option<BTreeSet<String>> {
-            columns
-                .as_ref()
-                .map(|columns| columns.iter().cloned().collect())
-        };
-        let selectable = set(&access.selectable_cols);
-        let draft = drafts.entry(base).or_insert_with(|| Draft {
+        let selectable = column_set(&ctx.selectable_cols);
+        Some(Access {
             table,
-            selectable: selectable.clone(),
-            read: BTreeSet::new(),
-            write: BTreeSet::new(),
-        });
+            base,
+            ctx,
+            selectable,
+        })
+    }
+
+    /// Add what one touch of a published tool lets `role` use.
+    ///
+    /// Each touch is held to the permission it needs, not to any permission:
+    /// a selection needs select, an insert needs insert, an update needs
+    /// update and a delete needs delete. A tool the role holds no such
+    /// permission for can only refuse, and what a refusal is about is not the
+    /// role's to hear of.
+    fn touch(&self, role: &str, touch: &Touch, drafts: &mut BTreeMap<String, Draft>) {
         match touch {
-            Touch::Operation(operation) => {
+            Touch::Operation(table, operation) => {
+                let Some(access) = self.access(role, *table) else {
+                    return;
+                };
+                if !access.may(*operation) {
+                    return;
+                }
+                let draft = access.draft(drafts);
                 // `where`, `order_by`, `columns` and `returning` may name any
                 // column the role selects.
                 if matches!(
@@ -420,22 +534,48 @@ impl<'a> Surface<'a> {
                         | McpTableOperationKind::Update
                         | McpTableOperationKind::Delete
                 ) {
-                    draft.read.extend(selectable.iter().flatten().cloned());
+                    draft
+                        .read
+                        .extend(access.selectable.iter().flatten().cloned());
                 }
                 // What a role writes it need not be able to read.
                 let written = match operation {
-                    McpTableOperationKind::Insert => set(&access.insertable_cols),
-                    McpTableOperationKind::Update => set(&access.updatable_cols),
+                    McpTableOperationKind::Insert => column_set(&access.ctx.insertable_cols),
+                    McpTableOperationKind::Update => column_set(&access.ctx.updatable_cols),
                     McpTableOperationKind::Query | McpTableOperationKind::Delete => None,
                 };
                 draft.write.extend(written.into_iter().flatten());
             }
-            Touch::Selection(named) => match &selectable {
-                Some(selectable) => draft.read.extend(named.intersection(selectable).cloned()),
-                // The role selects every column and they cannot be listed:
-                // what the query names is all that is known.
-                None => draft.read.extend(named.iter().cloned()),
-            },
+            Touch::Root(root) => {
+                // A mutation root the role may not run refuses the call
+                // before anything under it is read back.
+                if let Some(writes) = root.writes {
+                    let Some(access) = self.access(role, root.table) else {
+                        return;
+                    };
+                    if !access.may(writes) {
+                        return;
+                    }
+                    access.draft(drafts);
+                }
+                for (table, named) in &root.selected {
+                    let Some(access) = self.access(role, *table) else {
+                        continue;
+                    };
+                    if !access.ctx.can_select {
+                        continue;
+                    }
+                    let draft = access.draft(drafts);
+                    match &access.selectable {
+                        Some(selectable) => {
+                            draft.read.extend(named.intersection(selectable).cloned());
+                        }
+                        // The role selects every column and they cannot be
+                        // listed: what the query names is all that is known.
+                        None => draft.read.extend(named.iter().cloned()),
+                    }
+                }
+            }
         }
     }
 
@@ -468,6 +608,7 @@ impl<'a> Surface<'a> {
             source: self.tables.source(draft.table).name.clone(),
             table: entry.table.clone(),
             columns,
+            may_select: draft.may_select,
             introspected: catalog.is_some(),
         }
     }
