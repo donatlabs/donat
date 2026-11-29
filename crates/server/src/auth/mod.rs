@@ -399,8 +399,10 @@ pub(crate) fn issued_session(
 }
 
 /// Whether a session this engine issued, as a kept request remembers it,
-/// still stands: the row is read now — not from the few seconds' cache a live
-/// request may use — and held to what [`resolve`] holds a live session to.
+/// still stands: its rows are read now — not from the few seconds' cache a
+/// live request may use — and held to what [`resolve`] holds a live session
+/// to. The person's row, always; the connection, for a session handed to an
+/// application; the key, for an access key's session.
 ///
 /// A session that cannot be checked does not stand: a deployment that no
 /// longer runs the engine's login, or a database that cannot be read, is not
@@ -412,20 +414,45 @@ pub(crate) async fn still_stands(state: &crate::state::AppState, issued: &sessio
     let Some(pool) = state.default_pool().await else {
         return false;
     };
-    let standing = match pool.get().await {
-        Ok(client) => users::standing(&client, &issued.user_id).await,
+    let client = match pool.get().await {
+        Ok(client) => client,
         Err(error) => {
             tracing::error!(target: LOG, "a kept session could not be checked: {error}");
             return false;
         }
     };
-    match standing {
-        Ok(standing) => session::still_stands(issued, standing.as_ref()),
+    match kept_session_stands(state, &client, issued).await {
+        Ok(stands) => stands,
         Err(error) => {
             tracing::error!(target: LOG, "a kept session could not be checked: {error}");
             false
         }
     }
+}
+
+/// [`still_stands`], over one connection to the database.
+async fn kept_session_stands(
+    state: &crate::state::AppState,
+    client: &deadpool_postgres::Client,
+    issued: &session::Issued,
+) -> Result<bool, users::Error> {
+    let standing = users::standing(client, &issued.user_id).await?;
+    if !session::still_stands(issued, standing.as_ref()) {
+        return Ok(false);
+    }
+    if let Some(grant_id) = &issued.grant
+        && !clients::grant_stands(client, grant_id).await?
+    {
+        return Ok(false);
+    }
+    if let Some(key_id) = &issued.key {
+        let standing = keys::standing(client, key_id).await?;
+        let declared = declared_roles(state).await;
+        if !keys::stands(standing.as_ref(), issued, &declared) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The session of a person at their own browser, on a page of this

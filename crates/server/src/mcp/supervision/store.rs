@@ -161,11 +161,12 @@ update donat.approval_request r
 /// §6.3 (2). Parameters: `$1` role, `$2` subject, `$3` tenant claim, `$4`
 /// tool, `$5` arguments, `$6` session, `$7` days to expiry, `$8` `$9` `$10`
 /// the row, issue time and tenant of a session this engine issued (null for
-/// any other), `$11` the most calls one person may have waiting and, with a
-/// serving gate, `$12` the serving statuses.
+/// any other), `$11` `$12` the connection and the access key that session is
+/// (null for a session that is neither), `$13` the most calls one person may
+/// have waiting and, with a serving gate, `$14` the serving statuses.
 ///
 /// Nothing is written for a tenant the registry does not serve: `c` is then
-/// empty. Nothing is written for a person who already has `$11` calls
+/// empty. Nothing is written for a person who already has `$13` calls
 /// waiting in this tenant, unless this very call is one of them. A waiting
 /// request of the same call — the unique index on waiting requests says which
 /// — keeps its id, and takes the session it is asked under now when that
@@ -181,12 +182,13 @@ with c as (
 )
 insert into donat.approval_request
        (tool, arguments, call_hash, requester_role, requester_subject, tenant,
-        session_json, expires_at, engine_user_id, engine_issued_at, engine_tenant)
+        session_json, expires_at, engine_user_id, engine_issued_at, engine_tenant,
+        engine_grant_id, engine_key_id)
 select $4::text, $5::jsonb, sha256(convert_to($5::jsonb::text, 'UTF8')), $1::text, $2::text,
        c.tenant, $6::jsonb, now() + make_interval(days => $7::int),
-       $8::text, $9::bigint, $10::text
+       $8::text, $9::bigint, $10::text, $11::text::uuid, $12::text::uuid
   from c
- where {waiting_of_person} < $11::bigint
+ where {waiting_of_person} < $13::bigint
     or exists (select 1 from donat.approval_request r
                 where {THIS_CALL}
                   and r.tenant = c.tenant
@@ -196,13 +198,17 @@ on conflict (requester_role, requester_subject, tenant, tool, call_hash)
 do update set session_json = excluded.session_json,
               engine_user_id = excluded.engine_user_id,
               engine_issued_at = excluded.engine_issued_at,
-              engine_tenant = excluded.engine_tenant
+              engine_tenant = excluded.engine_tenant,
+              engine_grant_id = excluded.engine_grant_id,
+              engine_key_id = excluded.engine_key_id
         where approval_request.session_json is distinct from excluded.session_json
            or approval_request.engine_user_id is distinct from excluded.engine_user_id
            or approval_request.engine_issued_at is distinct from excluded.engine_issued_at
            or approval_request.engine_tenant is distinct from excluded.engine_tenant
+           or approval_request.engine_grant_id is distinct from excluded.engine_grant_id
+           or approval_request.engine_key_id is distinct from excluded.engine_key_id
 returning id, {expires} as expires_at",
-        caller = caller(gate, 3, 12, "    "),
+        caller = caller(gate, 3, 14, "    "),
         waiting_of_person = waiting_of_person("c.tenant"),
         expires = utc("expires_at"),
     )
@@ -351,7 +357,8 @@ fn claim_statement(gate: Option<&ServingGate>) -> String {
     format!(
         "\
 select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.session_json,
-       r.engine_user_id, r.engine_issued_at, r.engine_tenant
+       r.engine_user_id, r.engine_issued_at, r.engine_tenant,
+       r.engine_grant_id::text as engine_grant_id, r.engine_key_id::text as engine_key_id
   from donat.approval_request r, ({caller}) c
  where r.id = $1::uuid
    and {decidable}

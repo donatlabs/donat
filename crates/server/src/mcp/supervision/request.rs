@@ -24,7 +24,8 @@
 //! ceiling and only with nothing in them the approver could not see; one
 //! person has at most [`MAX_WAITING_PER_PERSON`] calls waiting in a tenant.
 //! A session this engine issued is remembered by its row, issue time and
-//! tenant, so that the approval can ask whether it still stands.
+//! tenant, and by the connection or access key it is, so that the approval
+//! can ask whether it still stands.
 
 use donat_schema::Session;
 use serde_json::{Map as JsonMap, Value as Json, json};
@@ -277,7 +278,8 @@ struct Requester<'a> {
     role: &'a str,
     subject: &'a str,
     tenant: &'a str,
-    /// The session's row, when this engine issued the session.
+    /// The session's row, connection and access key, when this engine
+    /// issued the session.
     issued: Option<&'a crate::auth::session::Issued>,
 }
 
@@ -322,6 +324,10 @@ async fn keep_request(
     let engine_user_id = issued.map(|issued| issued.user_id.as_str());
     let engine_issued_at = issued.map(|issued| issued.issued_at);
     let engine_tenant = issued.and_then(|issued| issued.tenant.as_deref());
+    // The connection or the access key the session is, when it is one: read
+    // again at approval, as every live request reads it.
+    let engine_grant_id = issued.and_then(|issued| issued.grant.as_deref());
+    let engine_key_id = issued.and_then(|issued| issued.key.as_deref());
     let mut call: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
         vec![&role, &subject, &tenant, &tool, &arguments];
     if let Some(serving) = &store.serving {
@@ -342,6 +348,8 @@ async fn keep_request(
         &engine_user_id,
         &engine_issued_at,
         &engine_tenant,
+        &engine_grant_id,
+        &engine_key_id,
         &MAX_WAITING_PER_PERSON,
     ];
     if let Some(serving) = &store.serving {

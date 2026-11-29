@@ -1,10 +1,11 @@
 ---
 source: crates/server/src/mcp/supervision/store.rs
-assertion_line: 435
+assertion_line: 442
 expression: claim_statement(None)
 ---
 select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.session_json,
-       r.engine_user_id, r.engine_issued_at, r.engine_tenant
+       r.engine_user_id, r.engine_issued_at, r.engine_tenant,
+       r.engine_grant_id::text as engine_grant_id, r.engine_key_id::text as engine_key_id
   from donat.approval_request r, (select $5::text as tenant) c
  where r.id = $1::uuid
    and r.tenant = c.tenant
