@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value as Json;
@@ -112,6 +112,7 @@ pub async fn login(
 /// `GET /sso/callback` — turn the provider's code into a user and a session.
 pub async fn callback(
     State(state): State<crate::state::SharedState>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
@@ -247,7 +248,14 @@ pub async fn callback(
         }
     };
 
-    // 4. The session.
+    // 4. The session, and its line in the journal.
+    super::journal::record(
+        &state,
+        super::journal::Event::new(super::journal::Kind::SignInSso)
+            .user(&user.user_id)
+            .address(super::client_address(config, &headers, peer))
+            .detail(serde_json::json!({ "provider": provider.id })),
+    );
     finish(&state, auth, &user, &role, verified.redirect).await
 }
 
@@ -260,7 +268,10 @@ async fn finish(
 ) -> Response {
     // The row may just have changed under a session this replica remembered.
     auth.standings.forget(&user.user_id);
-    let cookie = super::session_cookie(state, auth, user, role, super::issue_time(user)).await;
+    // A single sign-on is never restricted to changing a password: the
+    // provider vouched for the person, and no password was used.
+    let cookie =
+        super::session_cookie(state, auth, user, role, super::issue_time(user), false).await;
     (
         StatusCode::FOUND,
         [

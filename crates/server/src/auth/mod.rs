@@ -17,12 +17,16 @@
 //! roles somebody can end up with are the ones the deployment's metadata
 //! declares, and who may read or change `donat.auth_user` is an ordinary
 //! per-role permission on a table.
+// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 pub mod claims;
 pub mod cli;
 pub mod clients;
 pub mod config;
+pub mod device;
 pub mod flow;
+pub mod journal;
+pub mod keys;
 pub mod oauth;
 pub mod password;
 pub mod session;
@@ -53,6 +57,10 @@ pub struct Auth {
     verifier: JwtConfig,
     throttle: throttle::Throttle,
     standings: session::Standings,
+    pub(crate) grants: session::Grants,
+    /// Whether each access key recently checked still stands, remembered the
+    /// way a connection's standing is.
+    pub(crate) keys: session::Grants,
 }
 
 impl Auth {
@@ -62,6 +70,8 @@ impl Auth {
             config,
             throttle: throttle::Throttle::default(),
             standings: session::Standings::default(),
+            grants: session::Grants::default(),
+            keys: session::Grants::default(),
         })
     }
 }
@@ -86,6 +96,11 @@ pub struct OwnSession {
     /// The application the session was handed to, or `None` for one a person
     /// signed in for themselves.
     pub client: Option<String>,
+    /// The access key this session is ([`keys`]), or `None` for any other.
+    pub key: Option<String>,
+    /// The session may do nothing but change its password. Only
+    /// [`resolve_for_password_change`] ever answers with one.
+    pub password_change: bool,
 }
 
 /// The token a request presents: a bearer when there is one, else the session
@@ -125,6 +140,50 @@ pub(crate) fn client_address(config: &AuthConfig, headers: &HeaderMap, peer: Soc
         .unwrap_or_else(|| peer.ip().to_string())
 }
 
+/// The network a client address belongs to, as the brakes that must not be
+/// sidestepped by changing addresses count it.
+///
+/// An IPv6 client is handed a whole /64 and picks any address in it, so its
+/// network is that /64; an IPv4 client — and an IPv4 address written the IPv6
+/// way — is its address. Anything that is not an address (a proxy header
+/// gone wrong) is counted as it was written.
+pub(crate) fn client_network(address: &str) -> String {
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let [a, b, c, d, ..] = v6.segments();
+                format!("{}/64", std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+            }
+        },
+        Err(_) => address.to_string(),
+    }
+}
+
+/// An id from a request path as the engine writes it — the form a session's
+/// claim carries and a replica remembers it under — or the path as it came,
+/// when it is no id at all (and so names nothing).
+pub(crate) fn canonical_id(raw: &str) -> String {
+    raw.parse::<uuid::Uuid>()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+/// Whether the session asking for something still stands against its row as
+/// just read: not blocked, the same role, and issued no earlier than the
+/// row's sessions were last ended.
+///
+/// The session was already checked when the request was resolved — but
+/// against what this replica remembered, which can be a few seconds old. What
+/// it asks for here outlives that memory (a key, a new key), so it is checked
+/// again against the row it is about to be written for.
+pub(crate) fn asking_session_stands(own: &OwnSession, user: &User) -> bool {
+    !user.blocked
+        && user.user_role.as_deref() == Some(own.role.as_str())
+        && own.issued_at >= user.sessions_valid_from
+}
+
 fn too_many(retry_after: u64, message: &str) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
@@ -151,11 +210,37 @@ fn session_ended() -> JwtError {
 /// else the deployment configured. `Some(Err(_))` means it *is* ours and is
 /// refused: a forged, expired or ended session never falls through to become
 /// an anonymous one.
+///
+/// A session that may do nothing but change its password is refused here
+/// like an ended one: whatever asks this — GraphQL, MCP, a subscription, the
+/// routes only a person may use — is something it may not do.
 pub async fn resolve(
     state: &crate::state::AppState,
     headers: &HeaderMap,
     requested_role: Option<&str>,
     backend_request: bool,
+) -> Option<Result<OwnSession, JwtError>> {
+    resolve_session(state, headers, requested_role, backend_request, false).await
+}
+
+/// [`resolve`], also accepting a session that may do nothing but change its
+/// password ([`OwnSession::password_change`]).
+///
+/// For the few routes such a session is issued to reach: changing the
+/// password, and asking who it is. Signing out takes no session at all.
+pub(crate) async fn resolve_for_password_change(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+) -> Option<Result<OwnSession, JwtError>> {
+    resolve_session(state, headers, None, false, true).await
+}
+
+async fn resolve_session(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+    requested_role: Option<&str>,
+    backend_request: bool,
+    accept_password_change: bool,
 ) -> Option<Result<OwnSession, JwtError>> {
     let auth = state.auth.as_ref()?;
     let token = presented_token(headers, &auth.config.cookie)?;
@@ -172,9 +257,18 @@ pub async fn resolve(
     let Some(issued) = session::Issued::from_verified(&token, &verified.role) else {
         return Some(Err(session_ended()));
     };
+    if issued.password_change && !accept_password_change {
+        return Some(Err(session_ended()));
+    }
+    // A session handed to an application names the connection it is checked
+    // against; one that names none has nothing to end it and is not honoured.
+    if !session::well_formed(&issued) {
+        return Some(Err(session_ended()));
+    }
     let standing = match auth.standings.recent(&issued.user_id) {
         Some(standing) => standing,
         None => {
+            let asked_at = std::time::Instant::now();
             let looked_up = match state.default_pool().await {
                 Some(pool) => match pool.get().await {
                     Ok(client) => users::standing(&client, &issued.user_id)
@@ -186,7 +280,8 @@ pub async fn resolve(
             };
             match looked_up {
                 Ok(standing) => {
-                    auth.standings.remember(&issued.user_id, standing.clone());
+                    auth.standings
+                        .remember(&issued.user_id, standing.clone(), asked_at);
                     standing
                 }
                 Err(error) => {
@@ -202,12 +297,79 @@ pub async fn resolve(
     if !session::still_stands(&issued, standing.as_ref()) {
         return Some(Err(session_ended()));
     }
+    // A session handed to an application ends with its connection.
+    if let Some(grant_id) = &issued.grant {
+        let stands = match auth.grants.recent(grant_id) {
+            Some(stands) => stands,
+            None => {
+                let asked_at = std::time::Instant::now();
+                let looked_up = match state.default_pool().await {
+                    Some(pool) => match pool.get().await {
+                        Ok(client) => clients::grant_stands(&client, grant_id)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                    None => Err("no Postgres default source".to_string()),
+                };
+                match looked_up {
+                    Ok(stands) => {
+                        auth.grants.remember(grant_id, stands, asked_at);
+                        stands
+                    }
+                    Err(error) => {
+                        tracing::error!(target: LOG, "a connection could not be checked: {error}");
+                        return Some(Err(session_ended()));
+                    }
+                }
+            }
+        };
+        if !stands {
+            return Some(Err(session_ended()));
+        }
+    }
+    // An access key ends with its row: revoked, past its grace period,
+    // expired — or issued for a role the metadata no longer declares.
+    if let Some(key_id) = &issued.key {
+        let stands = match auth.keys.recent(key_id) {
+            Some(stands) => stands,
+            None => {
+                let asked_at = std::time::Instant::now();
+                let looked_up = match state.default_pool().await {
+                    Some(pool) => match pool.get().await {
+                        Ok(client) => keys::standing(&client, key_id)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                    None => Err("no Postgres default source".to_string()),
+                };
+                match looked_up {
+                    Ok(standing) => {
+                        let declared = declared_roles(state).await;
+                        let stands = keys::stands(standing.as_ref(), &issued, &declared);
+                        auth.keys.remember(key_id, stands, asked_at);
+                        stands
+                    }
+                    Err(error) => {
+                        tracing::error!(target: LOG, "a key could not be checked: {error}");
+                        return Some(Err(session_ended()));
+                    }
+                }
+            }
+        };
+        if !stands {
+            return Some(Err(session_ended()));
+        }
+    }
     Some(Ok(OwnSession {
         role: verified.role,
         vars: verified.vars,
         user_id: issued.user_id,
         issued_at: issued.issued_at,
         client: issued.client,
+        key: issued.key,
+        password_change: issued.password_change,
     }))
 }
 
@@ -237,8 +399,10 @@ pub(crate) fn issued_session(
 }
 
 /// Whether a session this engine issued, as a kept request remembers it,
-/// still stands: the row is read now — not from the few seconds' cache a live
-/// request may use — and held to what [`resolve`] holds a live session to.
+/// still stands: its rows are read now — not from the few seconds' cache a
+/// live request may use — and held to what [`resolve`] holds a live session
+/// to. The person's row, always; the connection, for a session handed to an
+/// application; the key, for an access key's session.
 ///
 /// A session that cannot be checked does not stand: a deployment that no
 /// longer runs the engine's login, or a database that cannot be read, is not
@@ -250,20 +414,45 @@ pub(crate) async fn still_stands(state: &crate::state::AppState, issued: &sessio
     let Some(pool) = state.default_pool().await else {
         return false;
     };
-    let standing = match pool.get().await {
-        Ok(client) => users::standing(&client, &issued.user_id).await,
+    let client = match pool.get().await {
+        Ok(client) => client,
         Err(error) => {
             tracing::error!(target: LOG, "a kept session could not be checked: {error}");
             return false;
         }
     };
-    match standing {
-        Ok(standing) => session::still_stands(issued, standing.as_ref()),
+    match kept_session_stands(state, &client, issued).await {
+        Ok(stands) => stands,
         Err(error) => {
             tracing::error!(target: LOG, "a kept session could not be checked: {error}");
             false
         }
     }
+}
+
+/// [`still_stands`], over one connection to the database.
+async fn kept_session_stands(
+    state: &crate::state::AppState,
+    client: &deadpool_postgres::Client,
+    issued: &session::Issued,
+) -> Result<bool, users::Error> {
+    let standing = users::standing(client, &issued.user_id).await?;
+    if !session::still_stands(issued, standing.as_ref()) {
+        return Ok(false);
+    }
+    if let Some(grant_id) = &issued.grant
+        && !clients::grant_stands(client, grant_id).await?
+    {
+        return Ok(false);
+    }
+    if let Some(key_id) = &issued.key {
+        let standing = keys::standing(client, key_id).await?;
+        let declared = declared_roles(state).await;
+        if !keys::stands(standing.as_ref(), issued, &declared) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The session of a person at their own browser, on a page of this
@@ -282,7 +471,9 @@ pub(crate) async fn still_stands(state: &crate::state::AppState, issued: &sessio
 ///   deployment's screen.
 ///
 /// Without the second, an approved application could allow the next one with
-/// no person involved, and turn one day's session into a chain of them.
+/// no person involved, and turn one day's session into a chain of them. An
+/// access key is refused the same way, for the same reason: a key that could
+/// issue keys would outlive every one of them.
 pub(crate) async fn person(
     state: &crate::state::AppState,
     auth: &Auth,
@@ -294,9 +485,16 @@ pub(crate) async fn person(
         return None;
     }
     match resolve(state, headers, None, false).await {
-        Some(Ok(own)) if own.client.is_none() => Some(own),
+        Some(Ok(own)) if signed_in_for_themselves(&own) => Some(own),
         _ => None,
     }
+}
+
+/// Whether a session is one the person signed in for themselves: neither
+/// handed to an application nor an access key, each of which says so in a
+/// claim this engine signed.
+fn signed_in_for_themselves(own: &OwnSession) -> bool {
+    own.client.is_none() && own.key.is_none()
 }
 
 /// Whether these headers present a session of this deployment's that is no
@@ -365,7 +563,9 @@ pub(crate) async fn database(state: &SharedState) -> Option<deadpool_postgres::C
 /// Every role the metadata serving right now declares: one that holds a
 /// permission on a table, a function, a command or an action, or that an
 /// inherited role is built from.
-pub(crate) async fn declared_roles(state: &SharedState) -> std::collections::BTreeSet<String> {
+pub(crate) async fn declared_roles(
+    state: &crate::state::AppState,
+) -> std::collections::BTreeSet<String> {
     let engine = state.engine_snapshot().await;
     let mut roles = donat_schema::metadata_roles(&engine.metadata);
     // A role may exist only to call an action.
@@ -390,30 +590,59 @@ pub(crate) fn issue_time(user: &User) -> u64 {
     now_seconds().max(u64::try_from(user.sessions_valid_from).unwrap_or(0))
 }
 
-/// Mint a session for `user` under `role`: the token itself. `client` names
-/// the application it is handed to, when it is handed to one.
+/// Mint a session for `user` under `role`: the token itself, handed to an
+/// application when `application` says which, and restricted to changing its
+/// password when `password_change` says so.
 pub(crate) async fn session_token(
     state: &SharedState,
     auth: &Auth,
     user: &User,
     role: &str,
     issued_at: u64,
-    client: Option<&str>,
+    application: Option<&session::Application<'_>>,
+    password_change: bool,
 ) -> String {
-    let tenancy_variable = state
-        .engine_snapshot()
-        .await
-        .metadata
-        .tenancy
-        .as_ref()
-        .map(|tenancy| tenancy.variable_key());
+    let tenancy_variable = tenancy_variable(state).await;
     session::mint_for(
         &auth.config,
         user,
         role,
         tenancy_variable.as_deref(),
         issued_at,
-        client,
+        application,
+        password_change,
+    )
+}
+
+/// The session variable the serving metadata's `tenancy.yaml` scopes on, if
+/// it declares tenancy.
+async fn tenancy_variable(state: &SharedState) -> Option<String> {
+    state
+        .engine_snapshot()
+        .await
+        .metadata
+        .tenancy
+        .as_ref()
+        .map(|tenancy| tenancy.variable_key())
+}
+
+/// Mint an access key's session for `user` under `role` ([`keys`]).
+pub(crate) async fn key_token(
+    state: &SharedState,
+    auth: &Auth,
+    user: &User,
+    role: &str,
+    issued_at: u64,
+    key: &session::Key<'_>,
+) -> String {
+    let tenancy_variable = tenancy_variable(state).await;
+    session::mint_key(
+        &auth.config,
+        user,
+        role,
+        tenancy_variable.as_deref(),
+        issued_at,
+        key,
     )
 }
 
@@ -424,8 +653,9 @@ pub(crate) async fn session_cookie(
     user: &User,
     role: &str,
     issued_at: u64,
+    password_change: bool,
 ) -> String {
-    let token = session_token(state, auth, user, role, issued_at, None).await;
+    let token = session_token(state, auth, user, role, issued_at, None, password_change).await;
     flow::session_cookie(
         &auth.config.cookie,
         &token,
@@ -442,29 +672,60 @@ fn user_json(user: &User) -> Json {
     })
 }
 
-/// Sign `user` in under `role`: mint the session and answer with it.
-async fn sign_in(state: &SharedState, auth: &Auth, user: &User, role: &str) -> Response {
+/// Sign `user` in under `role`: mint the session and answer with it —
+/// restricted to changing the password when `password_change` says so.
+async fn sign_in(
+    state: &SharedState,
+    auth: &Auth,
+    user: &User,
+    role: &str,
+    password_change: bool,
+) -> Response {
     // Whatever this replica remembered about the row predates the sign-in.
     auth.standings.forget(&user.user_id);
-    let cookie = session_cookie(state, auth, user, role, issue_time(user)).await;
-    signed_in(cookie, user, role)
+    let cookie = session_cookie(state, auth, user, role, issue_time(user), password_change).await;
+    signed_in(cookie, user, role, password_change)
 }
 
-/// The answer to a successful sign-in: the session cookie, and who it is for.
-fn signed_in(cookie: String, user: &User, role: &str) -> Response {
+/// The answer to a successful sign-in: the session cookie, and who it is for
+/// — and, for a session that may do nothing but change its password, that
+/// this is what is asked of them.
+fn signed_in(cookie: String, user: &User, role: &str, password_change: bool) -> Response {
+    let mut body = json!({
+        "authenticated": true,
+        "role": role,
+        "user": user_json(user),
+    });
+    if password_change {
+        body["password_change_required"] = json!(true);
+    }
     (
         StatusCode::OK,
         [
             (header::SET_COOKIE, cookie),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
-        axum::Json(json!({
-            "authenticated": true,
-            "role": role,
-            "user": user_json(user),
-        })),
+        axum::Json(body),
     )
         .into_response()
+}
+
+fn breached() -> Response {
+    refusal(
+        StatusCode::BAD_REQUEST,
+        "breached_password",
+        password::BREACHED_MESSAGE,
+    )
+}
+
+/// Whether a password about to be set is one known from a breach, where the
+/// deployment screens for them. Fails open: a lookup that fails is not a
+/// finding.
+async fn found_in_breach(state: &SharedState, policy: &config::PasswordPolicy, new: &str) -> bool {
+    match &policy.breach_api {
+        Some(api) => password::screen(&state.http, api, new).await == Some(true),
+        None => false,
+    }
 }
 
 fn trimmed_name(raw: Option<&str>) -> Option<String> {
@@ -550,6 +811,7 @@ pub async fn login(
         return wrong();
     }
     let client = client_address(&auth.config, &headers, peer);
+    let network = client_network(&client);
     let pair_key = format!("login:{email}|{client}");
     let address_key = format!("login-address:{email}");
     let client_key = format!("login-client:{client}");
@@ -561,8 +823,47 @@ pub async fn login(
         ],
         now,
     ) {
+        // Journaled once per window for the pair, and at most a few times
+        // for the client: refusing a flood must not become a write per try.
+        if auth
+            .throttle
+            .attempt(
+                &[
+                    (&format!("login-throttled:{email}|{client}"), 1),
+                    (&format!("login-throttled-network:{network}"), 10),
+                ],
+                now,
+            )
+            .is_ok()
+        {
+            journal::record(
+                &state,
+                journal::Event::sign_in_failed(&email, journal::Refusal::Throttled)
+                    .address(client.clone()),
+            );
+        }
         return too_many(retry_after, "too many sign-in attempts; try again later");
     }
+    // A refusal said to the caller is said to the journal too: the address
+    // typed, whose account it is where it is somebody's, and why. A refusal
+    // for the credentials is something anybody can cause for any address, so
+    // those are journaled a bounded number of times per client network — a
+    // stranger rotating through the addresses of one IPv6 network included.
+    // A refusal that follows a proven password is always journaled.
+    let journal_key = format!("login-journal:{network}");
+    let refused = |reason: journal::Refusal, user_id: Option<&str>| {
+        if reason == journal::Refusal::Credentials
+            && auth
+                .throttle
+                .attempt(&[(&journal_key, throttle::JOURNAL_LIMIT)], now)
+                .is_err()
+        {
+            return;
+        }
+        let mut event = journal::Event::sign_in_failed(&email, reason).address(client.clone());
+        event.user_id = user_id.map(str::to_string);
+        journal::record(&state, event);
+    };
 
     let Some(client_db) = database(&state).await else {
         return unavailable();
@@ -575,9 +876,11 @@ pub async fn login(
         }
     };
     let password = credentials.password;
+    let proven = password.clone();
     let Some((found, stored)) = found else {
         // Spend the time a real check would.
         let _ = tokio::task::spawn_blocking(move || password::verify_nothing(&password)).await;
+        refused(journal::Refusal::Credentials, None);
         return wrong();
     };
     let checked = stored.clone();
@@ -585,6 +888,7 @@ pub async fn login(
         .await
         .unwrap_or(false);
     if !matches {
+        refused(journal::Refusal::Credentials, Some(&found.user_id));
         return wrong();
     }
     // Checking took a moment, and the row may have changed in it. The
@@ -592,7 +896,11 @@ pub async fn login(
     // that was just proven has been replaced meanwhile.
     let user = match users::reread_after_verification(&client_db, &found.user_id, &stored).await {
         Ok(Some(user)) => user,
-        Ok(None) => return wrong(),
+        Ok(None) => {
+            // The password just proven was replaced meanwhile.
+            refused(journal::Refusal::Credentials, Some(&found.user_id));
+            return wrong();
+        }
         Err(error) => {
             tracing::error!(target: LOG, "the login could not re-read the user: {error}");
             return unavailable();
@@ -610,6 +918,7 @@ pub async fn login(
         // The row was just read as blocked: whatever this replica remembered
         // about it is out of date, and the sessions it holds stop now.
         auth.standings.forget(&user.user_id);
+        refused(journal::Refusal::Blocked, Some(&user.user_id));
         return refusal(
             StatusCode::FORBIDDEN,
             "blocked",
@@ -622,13 +931,61 @@ pub async fn login(
         .clone()
         .filter(|role| declared.contains(role))
     else {
+        refused(journal::Refusal::NoRole, Some(&user.user_id));
         return refusal(
             StatusCode::FORBIDDEN,
             "no_role",
             "this account has no role on this deployment",
         );
     };
-    sign_in(&state, auth, &user, &role).await
+    // A password that was fine when it was chosen may turn up in a breach
+    // later. Where the deployment screens, the one just proven is screened
+    // again once a day; found, it becomes one that must be changed. Nothing
+    // here fails the sign-in — a lookup that fails is not a finding, and a
+    // finding that cannot be written still restricts this session. A lookup
+    // that failed is noted like one that was made: while the service is down,
+    // each person waits on it once a day, not at every sign-in.
+    let mut password_change = user.password_must_change;
+    let mut found_breached = false;
+    if let Some(api) = auth
+        .config
+        .password
+        .as_ref()
+        .and_then(|policy| policy.breach_api.as_deref())
+        && user.breach_recheck_due
+    {
+        let breached = password::screen(&state.http, api, &proven).await == Some(true);
+        if let Err(error) =
+            users::record_breach_screening(&client_db, &user.user_id, &stored, breached).await
+        {
+            tracing::warn!(target: LOG, "a breach screening could not be recorded: {error}");
+        }
+        password_change |= breached;
+        found_breached = breached;
+    }
+    journal::record(
+        &state,
+        journal::Event::new(journal::Kind::SignIn)
+            .user(&user.user_id)
+            .address(client.clone())
+            .detail(json!({ "method": "password" })),
+    );
+    if password_change {
+        // Why, as far as this sign-in knows: found in a breach by the
+        // screening it just ran, or marked before it — by an operator who
+        // typed the password, which is what a mark on the row means unless
+        // an earlier sign-in's screening put it there and journaled so then.
+        journal::record(
+            &state,
+            journal::Event::new(journal::Kind::PasswordChangeRequired)
+                .user(&user.user_id)
+                .address(client)
+                .detail(json!({
+                    "reason": if found_breached { "breached" } else { "operator_set" }
+                })),
+        );
+    }
+    sign_in(&state, auth, &user, &role, password_change).await
 }
 
 #[derive(Deserialize)]
@@ -681,6 +1038,9 @@ pub async fn signup(
     if let Err(reason) = password::acceptable(&signup.password, policy) {
         return refusal(StatusCode::BAD_REQUEST, "weak_password", &reason.message());
     }
+    if found_in_breach(&state, policy, &signup.password).await {
+        return breached();
+    }
     // A role nothing declares would register people into nothing. That is a
     // deployment's mistake, not the person's, and it is said in the log.
     if !declared_roles(&state).await.contains(role) {
@@ -699,7 +1059,9 @@ pub async fn signup(
     };
     let name = trimmed_name(signup.name.as_deref());
     match users::register(&mut client, &email, name.as_deref(), role, &hash).await {
-        Ok(users::Registration::Registered(user)) => sign_in(&state, auth, &user, role).await,
+        Ok(users::Registration::Registered(user)) => {
+            sign_in(&state, auth, &user, role, false).await
+        }
         Ok(users::Registration::EmailTaken) => refusal(
             StatusCode::CONFLICT,
             "email_taken",
@@ -777,13 +1139,28 @@ pub async fn recovery(
     // for nobody, and would fail only where there was something to write.
     // Whatever goes wrong from here is the deployment's to read in the log.
     let state = state.clone();
+    let address = client_address(&auth.config, &headers, peer);
     tokio::spawn(async move {
         let Some(mut client) = database(&state).await else {
             tracing::error!(target: LOG, "a recovery link could not be recorded: no database");
             return;
         };
-        if let Err(error) = users::start_recovery(&mut client, &email).await {
-            tracing::error!(target: LOG, "a recovery link could not be recorded: {error}");
+        match users::start_recovery(&mut client, &email).await {
+            // Journaled here, after the answer was sent and only where a link
+            // was recorded: an address nobody has leaves no trace, and the
+            // answer takes no longer for one somebody has.
+            Ok(Some(user_id)) => {
+                let event = journal::Event::new(journal::Kind::RecoveryRequested)
+                    .user(&user_id)
+                    .address(address);
+                if let Err(error) = journal::write(&client, &event).await {
+                    tracing::warn!(target: LOG, "a `recovery_requested` event could not be journaled: {error}");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(target: LOG, "a recovery link could not be recorded: {error}");
+            }
         }
     });
     accepted()
@@ -880,13 +1257,18 @@ pub async fn accept_invitation(
     };
     // Looked up before anything is hashed: a request naming an invitation
     // that does not exist is answered without the work a real one costs.
-    match users::invitation(&client, &id).await {
-        Ok(Some(_)) => {}
+    let purpose = match users::invitation(&client, &id).await {
+        Ok(Some(invitation)) => invitation.purpose,
         Ok(None) => return no_such_invitation(),
         Err(error) => {
             tracing::error!(target: LOG, "an invitation could not be read: {error}");
             return unavailable();
         }
+    };
+    // Screened only for an invitation that exists: a guessed id does not get
+    // to make this engine ask anybody anything.
+    if found_in_breach(&state, policy, &acceptance.password).await {
+        return breached();
     }
     let password = acceptance.password;
     let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&password)).await else {
@@ -910,13 +1292,20 @@ pub async fn accept_invitation(
         }
     };
     auth.throttle.forgive(&client_key, now);
+    journal::record(
+        &state,
+        journal::Event::new(journal::Kind::InvitationAccepted)
+            .user(&user.user_id)
+            .address(client_address(&auth.config, &headers, peer))
+            .detail(json!({ "purpose": purpose })),
+    );
     let declared = declared_roles(&state).await;
     match user
         .user_role
         .clone()
         .filter(|role| declared.contains(role))
     {
-        Some(role) => sign_in(&state, auth, &user, &role).await,
+        Some(role) => sign_in(&state, auth, &user, &role, false).await,
         // The password is set and the invitation is spent; the account simply
         // has nothing it may do yet. That is said, without a session.
         None => {
@@ -941,8 +1330,13 @@ pub struct PasswordChange {
 /// Acts on the caller and on nobody else: the row is the one the session
 /// names, never an id from the request. Every session issued before the
 /// change ends with it, and the caller gets a new one.
+///
+/// It is the one thing a session restricted to changing its password may do
+/// besides asking who it is, and the session it answers with is not
+/// restricted: the password is the person's own now.
 pub async fn change_password(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     axum::Json(change): axum::Json<PasswordChange>,
 ) -> Response {
@@ -956,12 +1350,19 @@ pub async fn change_password(
             "this deployment does not sign anybody in with a password",
         );
     };
-    let Some(Ok(own)) = resolve(&state, &headers, None, false).await else {
-        return refusal(
-            StatusCode::UNAUTHORIZED,
-            "not_signed_in",
-            "sign in to change a password",
-        );
+    // A session the person signed in for — the restricted one that must
+    // change its password included — and never one an application or a
+    // program holds: knowing the current password does not make an access key
+    // or a connected application the person.
+    let own = match resolve_for_password_change(&state, &headers).await {
+        Some(Ok(own)) if own.client.is_none() && own.key.is_none() => own,
+        _ => {
+            return refusal(
+                StatusCode::UNAUTHORIZED,
+                "not_signed_in",
+                "sign in to change a password",
+            );
+        }
     };
     let now = now_seconds();
     let key = format!("password-change:{}", own.user_id);
@@ -998,7 +1399,8 @@ pub async fn change_password(
         }
     };
     let current = change.current_password;
-    let proven = tokio::task::spawn_blocking(move || password::verify(&current, &stored))
+    let checked = stored.clone();
+    let proven = tokio::task::spawn_blocking(move || password::verify(&current, &checked))
         .await
         .unwrap_or(false);
     if !proven {
@@ -1009,6 +1411,24 @@ pub async fn change_password(
         );
     }
     auth.throttle.clear(&key);
+    // A change into the same password changes nothing but the mark that says
+    // somebody else knows it — which would let the restricted session keep
+    // the operator's password as its own — and ends every session for
+    // nothing. Asked only of somebody who just proved the current one.
+    let candidate = change.new_password.clone();
+    let unchanged = tokio::task::spawn_blocking(move || password::verify(&candidate, &stored))
+        .await
+        .unwrap_or(false);
+    if unchanged {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "same_password",
+            "the new password must differ from the current one",
+        );
+    }
+    if found_in_breach(&state, policy, &change.new_password).await {
+        return breached();
+    }
     let new_password = change.new_password;
     let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&new_password)).await else {
         return unavailable();
@@ -1022,11 +1442,17 @@ pub async fn change_password(
         }
     };
     auth.standings.forget(&user.user_id);
+    journal::record(
+        &state,
+        journal::Event::new(journal::Kind::PasswordChanged)
+            .user(&user.user_id)
+            .address(client_address(&auth.config, &headers, peer)),
+    );
     // Issued at the moment the database says sessions are valid from, so this
     // one survives the change whatever the two clocks think of each other.
     let issued_at = now_seconds().max(u64::try_from(valid_after).unwrap_or(0));
-    let cookie = session_cookie(&state, auth, &user, &own.role, issued_at).await;
-    signed_in(cookie, &user, &own.role)
+    let cookie = session_cookie(&state, auth, &user, &own.role, issued_at, false).await;
+    signed_in(cookie, &user, &own.role, false)
 }
 
 /// `GET /auth/session` — who this request is, as far as the engine is
@@ -1043,7 +1469,24 @@ pub async fn change_password(
 /// Mounted whether or not this engine serves the login, because the answer is
 /// just as true for a deployment whose clients bring their own tokens.
 pub async fn whoami(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    let resolved = crate::gql::resolve_session_with_origin(&state, &headers).await;
+    // A session that may do nothing but change its password is still
+    // somebody: it is answered as who it is, with what is asked of them, so a
+    // screen can send them to choose a new password rather than to sign in.
+    let restricted = match resolve_for_password_change(&state, &headers).await {
+        Some(Ok(own)) if own.password_change => Some(own),
+        _ => None,
+    };
+    let resolved = match &restricted {
+        Some(own) => Ok((
+            donat_schema::Session {
+                role: own.role.clone(),
+                vars: own.vars.clone(),
+                backend_request: false,
+            },
+            crate::gql::SessionOrigin::Authenticated,
+        )),
+        None => crate::gql::resolve_session_with_origin(&state, &headers).await,
+    };
     let mut body = match &resolved {
         Ok((session, crate::gql::SessionOrigin::Authenticated)) => json!({
             "authenticated": true,
@@ -1076,7 +1519,7 @@ pub async fn whoami(State(state): State<SharedState>, headers: HeaderMap) -> Res
         // Who it is, when it is somebody this engine signed in. A token from
         // another issuer names a role and no row here.
         if *origin == crate::gql::SessionOrigin::Authenticated
-            && let Some(Ok(own)) = resolve(&state, &headers, None, false).await
+            && let Some(Ok(own)) = resolve_for_password_change(&state, &headers).await
             && let Some(client) = database(&state).await
             && let Ok(Some((user, password))) = users::find_by_id(&client, &own.user_id).await
         {
@@ -1086,6 +1529,9 @@ pub async fn whoami(State(state): State<SharedState>, headers: HeaderMap) -> Res
             user_body["password"] = json!(password.is_some());
             body["user"] = user_body;
         }
+    }
+    if restricted.is_some() {
+        body["password_change_required"] = json!(true);
     }
     (
         StatusCode::OK,
@@ -1160,7 +1606,11 @@ pub async fn logout(State(state): State<SharedState>) -> Response {
 /// session an application was handed, not a page somewhere else. An
 /// application does not get to sign its person out of everything, and
 /// neither does a form on a neighbouring site.
-pub async fn logout_everywhere(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+pub async fn logout_everywhere(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     let Some(auth) = &state.auth else {
         return not_configured();
     };
@@ -1179,6 +1629,12 @@ pub async fn logout_everywhere(State(state): State<SharedState>, headers: Header
         return unavailable();
     }
     auth.standings.forget(&own.user_id);
+    journal::record(
+        &state,
+        journal::Event::new(journal::Kind::SignOutEverywhere)
+            .user(&own.user_id)
+            .address(client_address(&auth.config, &headers, peer)),
+    );
     (
         StatusCode::NO_CONTENT,
         [
@@ -1190,6 +1646,106 @@ pub async fn logout_everywhere(State(state): State<SharedState>, headers: Header
         ],
     )
         .into_response()
+}
+
+/// `GET /auth/applications` — the applications the caller has connected.
+///
+/// Each is one approval: what the application calls itself, where its answers
+/// went, when it was connected and when it last renewed. The person at their
+/// own browser only ([`person`]): an application does not get to read which
+/// others its person trusts.
+pub async fn applications(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let Some(own) = person(&state, auth, &headers).await else {
+        return refusal(
+            StatusCode::UNAUTHORIZED,
+            "not_signed_in",
+            "sign in to see the applications connected to this account",
+        );
+    };
+    let Some(client) = database(&state).await else {
+        return unavailable();
+    };
+    match clients::connections(&client, &own.user_id).await {
+        Ok(connections) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::Json(json!({
+                "applications": connections
+                    .iter()
+                    .map(|connection| json!({
+                        "id": connection.grant_id,
+                        "client_name": connection.client_name,
+                        "redirect_address": oauth::answer_address(&connection.redirect_uri),
+                        "connected_at": connection.connected_at,
+                        "last_used_at": connection.last_used_at,
+                    }))
+                    .collect::<Vec<_>>(),
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(target: LOG, "connections could not be read: {error}");
+            unavailable()
+        }
+    }
+}
+
+/// `DELETE /auth/applications/{id}` — end one connected application.
+///
+/// Its refresh tokens go, and the sessions it holds are refused from the next
+/// request on. The caller's own connections only; another person's id is
+/// answered as one that does not exist.
+pub async fn end_application(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let Some(own) = person(&state, auth, &headers).await else {
+        return refusal(
+            StatusCode::UNAUTHORIZED,
+            "not_signed_in",
+            "sign in to end an application's connection",
+        );
+    };
+    let Some(client) = database(&state).await else {
+        return unavailable();
+    };
+    // Forgotten under the id a session's claim carries, however the path
+    // spelled it.
+    let id = canonical_id(&id);
+    match clients::end_connection(&client, &id, &own.user_id).await {
+        Ok(Some(client_id)) => {
+            auth.grants.forget(&id);
+            journal::record(
+                &state,
+                journal::Event::new(journal::Kind::ApplicationEnded)
+                    .user(&own.user_id)
+                    .client(&client_id)
+                    .address(client_address(&auth.config, &headers, peer)),
+            );
+            (
+                StatusCode::NO_CONTENT,
+                [(header::CACHE_CONTROL, "no-store")],
+            )
+                .into_response()
+        }
+        Ok(None) => refusal(
+            StatusCode::NOT_FOUND,
+            "application_not_found",
+            "no such application is connected to this account",
+        ),
+        Err(error) => {
+            tracing::error!(target: LOG, "a connection could not be ended: {error}");
+            unavailable()
+        }
+    }
 }
 
 /// `POST /auth/logout` — the same, for a page that asks rather than navigates.
@@ -1284,6 +1840,105 @@ mod tests {
         two_lines.append("x-forwarded-for", "6.6.6.6".parse().expect("a value"));
         two_lines.append("x-forwarded-for", "198.51.100.4".parse().expect("a value"));
         assert_eq!(client_address(&proxied, &two_lines, peer), "198.51.100.4");
+    }
+
+    fn own(client: Option<&str>, key: Option<&str>) -> OwnSession {
+        OwnSession {
+            role: "operator".to_string(),
+            vars: std::collections::HashMap::new(),
+            user_id: "user-1".to_string(),
+            issued_at: 1_000,
+            client: client.map(str::to_string),
+            key: key.map(str::to_string),
+            password_change: false,
+        }
+    }
+
+    /// The routes only a person may use take a session the person signed in
+    /// for, and refuse one handed to an application and an access key alike.
+    #[test]
+    fn only_a_session_signed_in_for_oneself_is_the_person() {
+        assert!(signed_in_for_themselves(&own(None, None)));
+        assert!(!signed_in_for_themselves(&own(Some("client"), None)));
+        assert!(!signed_in_for_themselves(&own(None, Some("key"))));
+        assert!(!signed_in_for_themselves(&own(Some("client"), Some("key"))));
+    }
+
+    #[test]
+    fn an_ipv6_client_is_counted_by_its_slash_64_and_an_ipv4_one_by_its_address() {
+        assert_eq!(client_network("2001:db8:1:2::1"), "2001:db8:1:2::/64");
+        assert_eq!(
+            client_network("2001:db8:1:2:ffff:eeee:dddd:cccc"),
+            "2001:db8:1:2::/64",
+            "any address of the same /64"
+        );
+        assert_eq!(client_network("2001:db8:1:3::1"), "2001:db8:1:3::/64");
+        assert_eq!(client_network("::1"), "::/64");
+        assert_eq!(client_network("198.51.100.7"), "198.51.100.7");
+        assert_eq!(
+            client_network("::ffff:198.51.100.7"),
+            "198.51.100.7",
+            "an IPv4 address written the IPv6 way"
+        );
+        assert_eq!(client_network("not-an-address"), "not-an-address");
+    }
+
+    #[test]
+    fn an_id_from_a_path_is_written_the_way_a_claim_carries_it() {
+        assert_eq!(
+            canonical_id("4B3F0C7E-1F7A-4F0E-9A51-0C6D1F3D7A22"),
+            "4b3f0c7e-1f7a-4f0e-9a51-0c6d1f3d7a22"
+        );
+        assert_eq!(
+            canonical_id("4b3f0c7e1f7a4f0e9a510c6d1f3d7a22"),
+            "4b3f0c7e-1f7a-4f0e-9a51-0c6d1f3d7a22"
+        );
+        assert_eq!(canonical_id("not-an-id"), "not-an-id");
+    }
+
+    fn row(blocked: bool, role: Option<&str>, sessions_valid_from: i64) -> User {
+        User {
+            user_id: "user-1".to_string(),
+            sso_user_id: None,
+            user_email: None,
+            user_alias: None,
+            user_role: role.map(str::to_string),
+            tenant_id: None,
+            blocked,
+            sessions_valid_from,
+            sso_role: None,
+            password_must_change: false,
+            breach_recheck_due: false,
+        }
+    }
+
+    /// The session asking for a key is checked against the row as just read,
+    /// not only against what the replica remembered: one issued before the
+    /// row's sessions were ended asks for nothing.
+    #[test]
+    fn a_session_asks_for_nothing_once_its_row_has_ended_it() {
+        let asking = own(None, None);
+        assert!(asking_session_stands(
+            &asking,
+            &row(false, Some("operator"), 1_000)
+        ));
+        assert!(asking_session_stands(
+            &asking,
+            &row(false, Some("operator"), 900)
+        ));
+        assert!(
+            !asking_session_stands(&asking, &row(false, Some("operator"), 1_001)),
+            "issued before the row's sessions were ended"
+        );
+        assert!(!asking_session_stands(
+            &asking,
+            &row(true, Some("operator"), 1_000)
+        ));
+        assert!(!asking_session_stands(
+            &asking,
+            &row(false, Some("auditor"), 1_000)
+        ));
+        assert!(!asking_session_stands(&asking, &row(false, None, 1_000)));
     }
 
     #[test]

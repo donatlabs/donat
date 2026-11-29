@@ -192,6 +192,8 @@ mod tests {
             "/sso/callback",
             "/oauth/authorize",
             "/oauth/token",
+            "/oauth/device",
+            "/oauth/device_authorization",
             "/.well-known/oauth-authorization-server",
             "/.well-known/oauth-protected-resource/mcp",
             "/healthz",
@@ -213,6 +215,9 @@ mod tests {
             "/login",
             "/signup",
             "/connect",
+            // Where a person types the code a device without a browser shows
+            // them; the engine's half of that is under `/oauth/device`.
+            "/device",
             "/.well-known/security.txt",
             "/invitation/0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11",
             "/account",

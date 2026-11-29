@@ -82,6 +82,25 @@ separate branches and merge independently).
   kept and why that keeps ADR 013, why exactly once is a claim and the write in
   one transaction, why `preview:` is a section of its own and what a preview
   cannot undo, and the statement carve-outs it takes
+- [[decisions/020-a-connected-application-is-a-row-the-person-can-end]] —
+  why an approval is a row every token of an application names, why ending
+  it ends the sessions already issued at once, why a replayed refresh token
+  refuses only itself, and why an application's session lives an hour
+- [[decisions/021-a-password-somebody-else-knows-is-changed-before-it-is-used]]
+  — why an operator-set or breached password yields a session that can only
+  change it, why composition rules and breach screening are a deployment's
+  choice and off by default, and why screening fails open
+- [[decisions/022-a-device-without-a-browser-is-connected-with-a-code]] — why
+  a client with no browser is connected through RFC 8628 with a code typed on
+  another device, and why its polling is not counted as guessing
+- [[decisions/023-a-program-acts-through-an-access-key-that-is-still-a-signed-session]]
+  — why an access key for a program is a session the engine signed with a
+  revocable row rather than an opaque secret, why it is never the person, and
+  why service-account keys are issued at deploy time
+- [[decisions/024-named-clients-and-a-journal-of-sign-ins]] — why a
+  deployment may admit only MCP clients answered at addresses it names, and
+  why sign-ins, connections and keys are journaled in a table under ordinary
+  permissions rather than an audit API
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 

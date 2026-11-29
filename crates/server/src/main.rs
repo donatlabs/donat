@@ -191,8 +191,38 @@ enum AuthCommand {
     /// which they choose their password. Every run is a new link.
     Invite(AuthInviteArgs),
     /// Give an existing user a password read from standard input, ending
-    /// every session they hold.
+    /// every session they hold. Whoever runs this knows the password, so the
+    /// user must change it at their next sign-in unless
+    /// `--no-change-required` says it is already their own.
     SetPassword(AuthSetPasswordArgs),
+    /// Issue an access key for an existing user — typically a service
+    /// account, a user with a role and no password — and print it once. A
+    /// program presents it as a bearer and acts as that user, under the role
+    /// their row holds. Needs the serving engine's `DONAT_AUTH_*` settings;
+    /// `--metadata-dir` as well for a user who belongs to a tenant.
+    Key(AuthKeyArgs),
+    /// Revoke a user's access key of this name now.
+    RevokeKey(AuthRevokeKeyArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct AuthKeyArgs {
+    #[arg(long)]
+    email: String,
+    /// What the key is called, so it can be told apart and revoked by name.
+    #[arg(long)]
+    name: String,
+    /// How long the key lives: 1 to 365 days, 90 unless given.
+    #[arg(long, allow_negative_numbers = true)]
+    expires_in_days: Option<i64>,
+}
+
+#[derive(clap::Args, Debug)]
+struct AuthRevokeKeyArgs {
+    #[arg(long)]
+    email: String,
+    #[arg(long)]
+    name: String,
 }
 
 #[derive(clap::Args, Debug)]
@@ -216,6 +246,11 @@ struct AuthInviteArgs {
 struct AuthSetPasswordArgs {
     #[arg(long)]
     email: String,
+    /// The password is the user's own — a stand setting its operator's
+    /// password from its own environment — and they are not asked to change
+    /// it when they sign in.
+    #[arg(long)]
+    no_change_required: bool,
 }
 
 /// The operator's side of what agents remember.
@@ -1474,6 +1509,25 @@ async fn main() -> anyhow::Result<()> {
             .route(
                 "/auth/logout/everywhere",
                 small(post(auth::logout_everywhere)),
+            )
+            .route("/auth/applications", bounded(get(auth::applications)))
+            .route(
+                "/auth/applications/{id}",
+                bounded(axum::routing::delete(auth::end_application)),
+            )
+            // A person's access keys, for programs that act as them without
+            // a browser. Only the person at their own browser manages them.
+            .route(
+                "/auth/keys",
+                small(get(auth::keys::list_keys).post(auth::keys::create)),
+            )
+            .route(
+                "/auth/keys/{id}",
+                bounded(axum::routing::delete(auth::keys::revoke_key)),
+            )
+            .route(
+                "/auth/keys/{id}/rotate",
+                small(post(auth::keys::rotate_key)),
             );
         if auth.config.password.is_some() {
             app = app
@@ -1516,7 +1570,18 @@ async fn main() -> anyhow::Result<()> {
                     small(get(oauth::authorize).post(oauth::approve)),
                 )
                 .route("/oauth/client", bounded(get(oauth::describe)))
-                .route("/oauth/token", small(post(oauth::token)));
+                .route("/oauth/token", small(post(oauth::token)))
+                .route("/oauth/revoke", small(post(oauth::revoke)))
+                // The device grant (RFC 8628): a client with no browser shows
+                // the person a code to type into the panel's `/device` page.
+                .route(
+                    "/oauth/device_authorization",
+                    small(post(auth::device::authorize)),
+                )
+                .route(
+                    "/oauth/device",
+                    small(get(auth::device::describe).post(auth::device::decide)),
+                );
         }
     }
     // Data APIs are mounted only when enabled (deploy-time flag); a disabled
@@ -2159,7 +2224,52 @@ async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<
             let mut password = String::new();
             std::io::stdin().read_line(&mut password)?;
             let password = password.trim_end_matches(['\n', '\r']);
-            let user_id = cli::set_password(&database_url, &set.email, password).await?;
+            let user_id =
+                cli::set_password(&database_url, &set.email, password, !set.no_change_required)
+                    .await?;
+            println!("user: {user_id}");
+            Ok(())
+        }
+        AuthCommand::Key(key) => {
+            // Signed with the key the serving engine verifies with, for the
+            // issuer it is: the same settings, or a key nobody will accept.
+            let config = donat_server::auth::AuthConfig::from_env()
+                .map_err(|error| anyhow::anyhow!("{error}"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the login is off: set DONAT_AUTH_SESSION_KEY and DONAT_AUTH_PUBLIC_URL \
+                         to the serving engine's values, so the key is one it accepts"
+                    )
+                })?;
+            let metadata = match &args.metadata_dir {
+                Some(dir) => Some(donat_metadata::load_metadata_dir(dir)?),
+                None => None,
+            };
+            let tenancy_variable = metadata.as_ref().map(|metadata| {
+                metadata
+                    .tenancy
+                    .as_ref()
+                    .map(|tenancy| tenancy.variable_key())
+            });
+            let issued = cli::key(
+                &database_url,
+                &config,
+                &key.email,
+                &key.name,
+                key.expires_in_days,
+                tenancy_variable
+                    .as_ref()
+                    .map(|variable| variable.as_deref()),
+            )
+            .await?;
+            println!("user: {}", issued.user_id);
+            println!("key id: {}", issued.key_id);
+            println!("expires at: {}", issued.expires_at);
+            println!("key: {}", issued.key);
+            Ok(())
+        }
+        AuthCommand::RevokeKey(revoke) => {
+            let user_id = cli::revoke_key(&database_url, &revoke.email, &revoke.name).await?;
             println!("user: {user_id}");
             Ok(())
         }

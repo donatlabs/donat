@@ -1,0 +1,65 @@
+# The journal says who got in and who tried. The operator reads it and
+# counts it; nobody writes it but the engine, and nobody else sees it.
+tests:
+  - name: the operator reads who signed in and who was refused
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_event (kind, user_id, address, detail)
+          VALUES ('sign_in', 'user-ada', '198.51.100.4', '{"method": "password"}')
+      - sql: >-
+          INSERT INTO donat.auth_event (kind, email, address, detail)
+          VALUES ('sign_in_failed', 'nobody@example.test', '203.0.113.9', '{"reason": "credentials"}')
+      - as: { role: operator, user: user-operator }
+      - graphql: '{ donat_auth_event(order_by: {event_id: asc}) { kind user_id email address detail at } }'
+        expect:
+          data:
+            donat_auth_event:
+              - kind: sign_in
+                user_id: user-ada
+                email: null
+                address: 198.51.100.4
+                detail: { method: password }
+                at: "@string"
+              - kind: sign_in_failed
+                user_id: null
+                email: nobody@example.test
+                address: 203.0.113.9
+                detail: { reason: credentials }
+                at: "@string"
+      - graphql: '{ donat_auth_event_aggregate(where: {kind: {_eq: "sign_in_failed"}}) { aggregate { count } } }'
+        expect:
+          data:
+            donat_auth_event_aggregate: { aggregate: { count: 1 } }
+
+  - name: the operator cannot write the journal
+    steps:
+      - as: { role: operator, user: user-operator }
+      - graphql: 'mutation { insert_donat_auth_event_one(object: {kind: "sign_in", user_id: "user-eve"}) { event_id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.insert_donat_auth_event_one
+                code: validation-failed
+              message: "field 'insert_donat_auth_event_one' not found in type: 'mutation_root'"
+      - graphql: 'mutation { delete_donat_auth_event(where: {}) { affected_rows } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.delete_donat_auth_event
+                code: validation-failed
+              message: "field 'delete_donat_auth_event' not found in type: 'mutation_root'"
+      - sql: SELECT count(*)::int AS events FROM donat.auth_event
+        expect: [{ events: 0 }]
+
+  - name: nobody else sees the journal at all
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_event (kind, user_id) VALUES ('sign_in', 'user-ada')
+      - as: { role: visitor, user: user-visitor }
+      - graphql: '{ donat_auth_event { kind user_id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_event
+                code: validation-failed
+              message: "field 'donat_auth_event' not found in type: 'query_root'"

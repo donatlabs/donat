@@ -184,8 +184,13 @@ from the few seconds' cache a live request may use — and holds it to the same
 test. If it no longer stands, the approval is refused, nothing is written, and
 the request still waits: ``call `<id>` cannot run: the session it was asked
 under has ended since — the account of the person who asked was blocked, given
-another role or tenant, or signed out everywhere``. A merged repeat of the same
-call carries the newer session's row and issue time.
+another role or tenant, or signed out everywhere, or the connection or access
+key it was asked through was ended``. The connection (`engine_grant_id`) or
+access key (`engine_key_id`) a call was asked under is kept and re-checked at
+approval the same way, from the database: a call asked under a connection
+since ended, or a key since revoked, expired or issued for a role no longer
+declared, does not run. A merged repeat of the same call carries the newer
+session's row, issue time, connection and key.
 
 What stays true for any other session: a session from an outside issuer or an
 authentication hook names no row the engine holds, so the engine cannot know

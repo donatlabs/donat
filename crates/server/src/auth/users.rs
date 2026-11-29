@@ -31,10 +31,16 @@ use super::claims::Identity;
 
 /// What every read of a user selects. The eighth is the first second a
 /// session for the row may be issued at — see
-/// [`Standing::sessions_valid_after`].
+/// [`Standing::sessions_valid_after`]; the eleventh is whether the row's
+/// password is due to be screened against breaches again at sign-in.
 const COLUMNS: &str = "user_id, sso_user_id, user_email, user_alias, user_role, tenant_id, \
                        blocked, floor(extract(epoch from sessions_valid_after))::bigint + 1, \
-                       sso_role";
+                       sso_role, password_must_change, \
+                       coalesce(last_breach_check_at <= now() - interval '1 day', true)";
+
+/// The index of the column after [`COLUMNS`], where a read that also selects
+/// the password hash finds it.
+const HASH: usize = 11;
 
 /// A row of `donat.auth_user`, as far as the login reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +57,12 @@ pub struct User {
     pub sessions_valid_from: i64,
     /// The role the provider's answer resolved to at the last single sign-on.
     pub sso_role: Option<String>,
+    /// The password is one somebody else knows — an operator set it, or it
+    /// was found in a breach — and has to be changed before anything else.
+    pub password_must_change: bool,
+    /// The password was last screened against breaches at sign-in a day ago
+    /// or more, or never.
+    pub breach_recheck_due: bool,
 }
 
 impl User {
@@ -65,6 +77,8 @@ impl User {
             blocked: row.get(6),
             sessions_valid_from: row.get(7),
             sso_role: row.get(8),
+            password_must_change: row.get(9),
+            breach_recheck_due: row.get(10),
         }
     }
 
@@ -384,7 +398,7 @@ pub async fn find_for_password(
             &[&email],
         )
         .await?;
-    Ok(row.map(|row| (User::from_row(&row), row.get(9))))
+    Ok(row.map(|row| (User::from_row(&row), row.get(HASH))))
 }
 
 /// The row again, if it still holds the hash a password was just checked
@@ -422,7 +436,25 @@ pub async fn find_by_id(
             &[&user_id],
         )
         .await?;
-    Ok(row.map(|row| (User::from_row(&row), row.get(9))))
+    Ok(row.map(|row| (User::from_row(&row), row.get(HASH))))
+}
+
+/// Every row with this address, the one with a password first.
+///
+/// For the deploy-time commands that act on "the user with this address":
+/// several rows may share one as long as at most one has a password, and a
+/// command that would have to guess between them says so instead.
+pub async fn by_email(client: &tokio_postgres::Client, email: &str) -> Result<Vec<User>, Error> {
+    let rows = client
+        .query(
+            &format!(
+                "select {COLUMNS} from donat.auth_user where lower(user_email) = lower($1) \
+                 order by (password_hash is not null) desc, user_id"
+            ),
+            &[&email],
+        )
+        .await?;
+    Ok(rows.iter().map(User::from_row).collect())
 }
 
 /// What registering somebody came to.
@@ -482,6 +514,9 @@ pub async fn register(
 
 /// Replace somebody's password, and end every session issued before now.
 ///
+/// The person chose it, so it is no longer one they must change; and it is a
+/// new password, so it has not been screened at sign-in yet.
+///
 /// Answers with the first second sessions are valid from again (see
 /// [`Standing::sessions_valid_after`]), as the database's clock has it, so
 /// the caller can issue the one session that should survive — the one
@@ -495,7 +530,8 @@ pub async fn set_password(
     let row = client
         .query_opt(
             "update donat.auth_user set \
-               password_hash = $2, sessions_valid_after = clock_timestamp(), updated_at = now() \
+               password_hash = $2, sessions_valid_after = clock_timestamp(), \
+               password_must_change = false, last_breach_check_at = null, updated_at = now() \
              where user_id = $1 \
              returning floor(extract(epoch from sessions_valid_after))::bigint + 1",
             &[&user_id, &password_hash],
@@ -511,6 +547,30 @@ pub async fn end_sessions(client: &deadpool_postgres::Client, user_id: &str) -> 
             "update donat.auth_user set sessions_valid_after = clock_timestamp(), updated_at = now() \
              where user_id = $1",
             &[&user_id],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Record that the row's password was screened against breaches at sign-in,
+/// and — when it was found in one — that it must now be changed.
+///
+/// `password_hash` is the hash that was proven: a password replaced while the
+/// screening ran is a different password, and what was found about the old
+/// one is not written onto it.
+pub async fn record_breach_screening(
+    client: &deadpool_postgres::Client,
+    user_id: &str,
+    password_hash: &str,
+    breached: bool,
+) -> Result<(), Error> {
+    client
+        .execute(
+            "update donat.auth_user set \
+               last_breach_check_at = now(), \
+               password_must_change = password_must_change or $3 \
+             where user_id = $1 and password_hash = $2",
+            &[&user_id, &password_hash, &breached],
         )
         .await?;
     Ok(())
@@ -576,13 +636,14 @@ const RECOVERY_LINKS_A_DAY: i64 = 5;
 /// by a later request — the stranger does not get to cancel the one the
 /// person is about to use. Using any of them withdraws the rest.
 ///
-/// Answers nothing about whether a row was found: the caller says the same
-/// thing either way. The engine sends no mail — the row is the event, and a
+/// Answers whose account a link was recorded for, if one was — for the
+/// journal, written after the caller's answer was sent; the caller says the
+/// same thing either way. The engine sends no mail — the row is the event, and a
 /// deployment's own event trigger on `donat.auth_invitation` delivers it.
 pub async fn start_recovery(
     client: &mut deadpool_postgres::Client,
     email: &str,
-) -> Result<(), Error> {
+) -> Result<Option<String>, Error> {
     let transaction = client.transaction().await?;
     // The row is locked first, so two requests for one account take turns
     // and the second sees what the first recorded.
@@ -595,7 +656,7 @@ pub async fn start_recovery(
         )
         .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let user_id: String = target.get(0);
     transaction
@@ -606,7 +667,7 @@ pub async fn start_recovery(
             &[&user_id],
         )
         .await?;
-    transaction
+    let recorded = transaction
         .execute(
             "insert into donat.auth_invitation (user_id, purpose, expires_at) \
              select $1::text, 'recovery', now() + interval '1 hour' \
@@ -620,7 +681,7 @@ pub async fn start_recovery(
         )
         .await?;
     transaction.commit().await?;
-    Ok(())
+    Ok((recorded > 0).then_some(user_id))
 }
 
 /// What accepting an invitation came to.
@@ -677,6 +738,8 @@ pub async fn accept_invitation(
             &format!(
                 "update donat.auth_user set \
                    password_hash = $2, \
+                   password_must_change = false, \
+                   last_breach_check_at = null, \
                    email_verified = true, \
                    user_alias = coalesce(nullif(user_alias, ''), $3), \
                    sessions_valid_after = clock_timestamp(), \
@@ -889,6 +952,8 @@ mod tests {
             tenant_id: None,
             blocked: false,
             sessions_valid_from: 1,
+            password_must_change: false,
+            breach_recheck_due: true,
             sso_role: sso_role.map(str::to_string),
         }
     }
