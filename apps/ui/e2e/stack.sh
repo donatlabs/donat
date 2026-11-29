@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# A stand for the end-to-end cases, without containers to build.
+#
+#   e2e/stack.sh up        # the default deployment: password only, registration closed
+#   e2e/stack.sh up open   # the same with registration and recovery open and a provider named
+#   e2e/stack.sh down
+#
+# It is what `make up` gives the suite, assembled from parts already on this
+# machine: a database in the Postgres the conformance harness uses, the
+# engine's own migrations, the operator the cases sign in as, and a debug
+# build of the engine serving this panel's `dist/` and the default
+# deployment's metadata. Faster than building the image, and it works where
+# the object store's image cannot be pulled — nothing here uploads a file.
+#
+# The two shapes exist because a deployment either offers registration,
+# recovery and a provider or it does not, and the cases about each are skipped
+# on the other.
+# Running the suite once against each runs every case.
+#
+#   PG_URL        the Postgres to create the database in
+#                 (default postgresql://postgres:postgres@127.0.0.1:15432/postgres)
+#   PG_CONTAINER  the container that Postgres runs in, for a machine with no
+#                 `psql` of its own: the database is then created through it
+#   DONAT_BIN     the engine (default <repository>/target/debug/donat)
+#
+# Then:  PANEL_URL=http://localhost:5180 PANEL_PASSWORD=e2e-operator-passphrase-2026 npm run e2e
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "$here/../.." && pwd)"
+admin="${PG_URL:-postgresql://postgres:postgres@127.0.0.1:15432/postgres}"
+engine="${DONAT_BIN:-$root/target/debug/donat}"
+database="e2e_donat"
+url="${admin%/*}/$database"
+port=5180
+pidfile="${TMPDIR:-/tmp}/donat-e2e-engine.pid"
+log="${TMPDIR:-/tmp}/donat-e2e-engine.log"
+password="e2e-operator-passphrase-2026"
+
+# One statement against the admin database, through whichever `psql` there is.
+sql() {
+  if command -v psql >/dev/null 2>&1; then
+    psql "$admin" -q -v ON_ERROR_STOP=1 -c "$1"
+  elif [ -n "${PG_CONTAINER:-}" ]; then
+    docker exec "$PG_CONTAINER" psql -U postgres -q -v ON_ERROR_STOP=1 -c "$1"
+  else
+    echo "no psql on this machine: install it, or name the Postgres container in PG_CONTAINER" >&2
+    return 1
+  fi
+}
+
+down() {
+  if [ -f "$pidfile" ]; then
+    kill "$(cat "$pidfile")" 2>/dev/null || true
+    rm -f "$pidfile"
+  fi
+  # The port is released a moment after the process is asked to stop; the next
+  # `up` must not find it still held.
+  for _ in $(seq 1 40); do
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || return 0
+    sleep 0.25
+  done
+}
+
+case "${1:-}" in
+  up)
+    [ -x "$engine" ] || { echo "no engine at $engine — cargo build -p donat-server --bin donat" >&2; exit 1; }
+    [ -f "$here/dist/index.html" ] || { echo "no built panel — npm run build" >&2; exit 1; }
+    down
+    sql "drop database if exists $database with (force)" 2>/dev/null
+    sql "create database $database"
+    DONAT_DATABASE_URL="$url" "$engine" migrate --migrations-dir "$root/migrations" >/dev/null
+    DONAT_DATABASE_URL="$url" "$engine" auth user --email operator@example.com --role operator >/dev/null
+    printf '%s\n' "$password" \
+      | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email operator@example.com >/dev/null
+
+    extra=()
+    if [ "${2:-}" = "open" ]; then
+      # The provider's addresses are never reached: the cases about it only
+      # check that the sign-in screen offers it and leads to the engine.
+      extra=(
+        DONAT_AUTH_PASSWORD=true
+        DONAT_AUTH_SIGNUP_ROLE=operator
+        # Nothing here delivers the link; the case reads it the way an
+        # operator would, off the invitations the role may see.
+        DONAT_AUTH_RECOVERY=true
+        DONAT_SSO_GENERIC_CLIENT_ID=e2e-client
+        "DONAT_SSO_GENERIC_DISPLAY_NAME=Company SSO"
+        DONAT_SSO_GENERIC_AUTHORIZATION_ENDPOINT=https://idp.example.test/authorize
+        DONAT_SSO_GENERIC_TOKEN_ENDPOINT=https://idp.example.test/token
+        DONAT_SSO_GENERIC_USERINFO_ENDPOINT=https://idp.example.test/userinfo
+      )
+    fi
+    # A clean environment: whatever this shell has configured for another
+    # engine must not reach this one.
+    env -i PATH="$PATH" HOME="$HOME" \
+      DONAT_METADATA_DIR="$root/deploy/metadata" \
+      DONAT_PORT="$port" \
+      DONAT_GRAPHQL_DATABASE_URL="$url" \
+      DONAT_AUTH_PUBLIC_URL="http://localhost:$port" \
+      DONAT_AUTH_SESSION_KEY="e2e-session-signing-key-0123456789abcdef0123" \
+      DONAT_S3_KEY=e2e-key DONAT_S3_SECRET=e2e-secret \
+      DONAT_FILE_SIGNING_SECRET=e2e-file-signing-secret \
+      DONAT_UI_DIR="$here/dist" \
+      "${extra[@]}" \
+      "$engine" serve >"$log" 2>&1 &
+    echo $! >"$pidfile"
+    for _ in $(seq 1 120); do
+      if curl -sf "http://localhost:$port/healthz" >/dev/null; then
+        echo "panel at http://localhost:$port — operator@example.com / $password"
+        exit 0
+      fi
+      kill -0 "$(cat "$pidfile")" 2>/dev/null || { echo "the engine exited; see $log" >&2; exit 1; }
+      sleep 0.5
+    done
+    echo "the engine did not come up; see $log" >&2
+    exit 1
+    ;;
+  down)
+    down
+    sql "drop database if exists $database with (force)" 2>/dev/null || true
+    ;;
+  *)
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

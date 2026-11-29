@@ -1,0 +1,1137 @@
+//! The engine as an OAuth 2.1 authorization server, for clients of `/mcp`.
+//!
+//! An agent's MCP client cannot type a password into a login page and has no
+//! session cookie. What it can do is what the MCP authorization specification
+//! describes: be told `401` at `/mcp`, discover who issues tokens for it,
+//! register itself, send the person to approve it, and exchange the code it
+//! gets back for a token. Every step of that is here.
+//!
+//! The token it ends up with is **a session of the person's** — minted by
+//! [`super::session`], verified by [`crate::jwt`], for the one role their row
+//! holds, ended when the row is blocked or changed. So this module adds a way
+//! to *hand a session to an application*, and no new kind of credential: an
+//! approved client can do exactly what the person could do signed in, and
+//! nothing a permission does not grant them.
+//!
+//! What keeps that handover honest:
+//!
+//! - **The person approves.** Registration is open, as the protocol requires,
+//!   so anybody can register a client with any name. A code is issued only by
+//!   `POST /oauth/authorize`, which needs the person's own browser session —
+//!   a cookie, never a bearer, so an application cannot approve another — and
+//!   is reached from a consent screen that shows them who is asking and where
+//!   the answer will be sent. `GET /oauth/authorize` never issues anything,
+//!   and never sends a browser to a client's address at all: registration is
+//!   open, so "an address a client registered" is an address anybody chose.
+//! - **A code goes only where the client said it lives.** The redirect address
+//!   must be one the client registered, compared exactly.
+//! - **A code is useless without the client's secret half.** PKCE (S256) is
+//!   mandatory; there are no client secrets, because a client on somebody's
+//!   machine cannot keep one.
+//! - **Codes and refresh tokens work once**, are stored hashed, and a refresh
+//!   re-reads the person's row every time.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Form, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use ring::digest::{SHA256, digest};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+
+use super::{Auth, LOG, clients, flow, throttle};
+use crate::state::SharedState;
+
+/// The panel route a person approves a connection on. A path on this origin:
+/// the engine validates a request and hands the browser to it, and it posts
+/// the person's answer back.
+const CONSENT_PATH: &str = "/connect";
+
+/// The most redirect addresses one client may register, and how long each —
+/// and a client's name — may be. Registration is open to anybody; these keep
+/// one request from being a way to store something large.
+const MAX_REDIRECT_URIS: usize = 5;
+const MAX_REDIRECT_URI_LENGTH: usize = 1_000;
+const MAX_CLIENT_NAME_LENGTH: usize = 200;
+
+/// Editors and agents whose desktop builds register a bare-word scheme for
+/// their callback. Listed, because "any word" would also be every scheme an
+/// operating system routes somewhere a code should never go.
+const EDITOR_SCHEMES: &[&str] = &[
+    "cursor",
+    "vscode",
+    "vscode-insiders",
+    "windsurf",
+    "zed",
+    "claude",
+];
+
+/// RFC 7636 §4.1: a verifier is 43 to 128 characters.
+const VERIFIER_LENGTH: std::ops::RangeInclusive<usize> = 43..=128;
+
+fn no_store() -> (header::HeaderName, &'static str) {
+    (header::CACHE_CONTROL, "no-store")
+}
+
+fn metadata(body: Json) -> Response {
+    (StatusCode::OK, axum::Json(body)).into_response()
+}
+
+/// A refusal in the shape OAuth gives one (RFC 6749 §5.2).
+fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
+    (
+        status,
+        [no_store()],
+        axum::Json(json!({ "error": error, "error_description": description })),
+    )
+        .into_response()
+}
+
+fn not_configured() -> Response {
+    oauth_error(
+        StatusCode::NOT_FOUND,
+        "not_configured",
+        "the login is not configured on this deployment",
+    )
+}
+
+// ---------------------------------------------------------------- discovery
+
+/// The address of the protected-resource document, as a challenge names it.
+fn resource_metadata_url(auth: &Auth) -> String {
+    format!(
+        "{}/.well-known/oauth-protected-resource",
+        auth.config.public_url
+    )
+}
+
+/// The resource tokens are issued for: this deployment's MCP endpoint.
+fn resource(auth: &Auth) -> String {
+    format!("{}/mcp", auth.config.public_url)
+}
+
+/// What an MCP client is told when it has to sign in: the value of
+/// `WWW-Authenticate`, and a body saying the same.
+pub struct Challenge {
+    pub www_authenticate: String,
+    pub body: Json,
+}
+
+/// The challenge for this request, or `None` when it may go on to be answered
+/// the way it always was.
+///
+/// The challenge is what turns "this call was refused" into "go and sign
+/// in": it names the document that says who issues tokens for this endpoint.
+/// It is sent in exactly two cases, and both are this engine's own business:
+///
+/// - the request presents **a session this engine issued** that is no longer
+///   honoured — forged, expired, or ended with its row;
+/// - the request presents **nothing at all**, and nothing else is configured
+///   that could answer it: no unauthorized role to run it as, and no
+///   authentication hook, which is entitled to recognise a caller by whatever
+///   it likes.
+///
+/// Anything else — a token from another issuer, a cookie, a deployment with a
+/// hook — goes on to the answers that were there before, unchanged. So a
+/// deployment that serves MCP to the unauthorized role keeps answering as
+/// that role, and one whose callers bring another issuer's tokens keeps the
+/// responses its clients already handle. No hook is called to decide this.
+pub async fn challenge(state: &SharedState, headers: &HeaderMap) -> Option<Challenge> {
+    let auth = state.auth.as_ref()?;
+    let metadata = resource_metadata_url(auth);
+    match super::resolve(state, headers, None, false).await {
+        // A session of ours, and good.
+        Some(Ok(_)) => return None,
+        // A session of ours, and not good any more.
+        Some(Err(_)) => {
+            return Some(Challenge {
+                www_authenticate: format!(
+                    "Bearer resource_metadata=\"{metadata}\", error=\"invalid_token\""
+                ),
+                body: json!({
+                    "error": "invalid_token",
+                    "error_description": "this session is no longer valid; sign in again",
+                }),
+            });
+        }
+        None => {}
+    }
+    let presents_something = headers.contains_key(header::AUTHORIZATION)
+        || headers.contains_key(header::COOKIE)
+        || state.jwt.as_ref().is_some_and(|jwt| match &jwt.header {
+            crate::jwt::TokenLocation::CustomHeader(name) => {
+                headers.contains_key(name.to_ascii_lowercase().as_str())
+            }
+            _ => false,
+        });
+    if presents_something || state.auth_hook.is_some() || state.unauthorized_role.is_some() {
+        return None;
+    }
+    Some(Challenge {
+        www_authenticate: format!("Bearer resource_metadata=\"{metadata}\""),
+        body: json!({
+            "error": "unauthorized",
+            "error_description": "sign in to use this MCP endpoint",
+        }),
+    })
+}
+
+/// `GET /.well-known/oauth-protected-resource` (RFC 9728) — who issues
+/// tokens for this deployment's MCP endpoint.
+pub async fn protected_resource(State(state): State<SharedState>) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    metadata(json!({
+        "resource": resource(auth),
+        "authorization_servers": [auth.config.public_url],
+        "bearer_methods_supported": ["header"],
+    }))
+}
+
+/// `GET /.well-known/oauth-authorization-server` (RFC 8414) — where a client
+/// registers, sends a person, and exchanges a code.
+pub async fn authorization_server(State(state): State<SharedState>) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let base = &auth.config.public_url;
+    metadata(json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "registration_endpoint": format!("{base}/oauth/register"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        // Public clients only: PKCE stands in for a secret.
+        "token_endpoint_auth_methods_supported": ["none"],
+    }))
+}
+
+// ------------------------------------------------------------- registration
+
+#[derive(Deserialize)]
+pub struct Registration {
+    #[serde(default)]
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    client_name: Option<String>,
+}
+
+/// Whether a client may ask for codes to be sent to `uri`.
+///
+/// `https` anywhere; plain `http` only to the person's own machine, which is
+/// how a command-line or desktop client listens for its answer; or a scheme
+/// of the application's own (`cursor://…`), which the operating system routes
+/// to it. Never a scheme a browser executes or reads from disk, never a
+/// fragment, and never anything with credentials in it.
+pub fn acceptable_redirect_uri(uri: &str) -> bool {
+    if uri.len() > MAX_REDIRECT_URI_LENGTH || uri.chars().any(|c| c.is_control() || c == ' ') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    if parsed.fragment().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Ipv4(address)) => address.is_loopback(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback(),
+            None => false,
+        },
+        // An application's own scheme: a reverse-domain name, as RFC 8252
+        // §7.1 asks (`com.example.app:/callback`), or one of the few editors
+        // that register a bare word. Anything else — `mailto`, `intent`,
+        // `javascript`, `ms-word`, a scheme the platform gives a meaning of
+        // its own — is not somewhere to send a code.
+        scheme => scheme.contains('.') || EDITOR_SCHEMES.contains(&scheme),
+    }
+}
+
+/// `POST /oauth/register` (RFC 7591) — a client introduces itself.
+///
+/// Open to anybody, as dynamic registration is: an MCP client has nobody to
+/// ask first. That is safe only because being registered grants nothing — a
+/// registered client still needs a person to approve it, and a code is sent
+/// only to an address it named here.
+pub async fn register(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(registration): axum::Json<Registration>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let client_key = format!(
+        "oauth-register:{}",
+        super::client_address(&auth.config, &headers, peer)
+    );
+    if let Err(retry_after) = auth.throttle.attempt(
+        &[(&client_key, throttle::CLIENT_LIMIT)],
+        super::now_seconds(),
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                (header::RETRY_AFTER, retry_after.to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            axum::Json(json!({
+                "error": "too_many_requests",
+                "error_description": "too many registrations from this address",
+            })),
+        )
+            .into_response();
+    }
+    if registration.redirect_uris.is_empty()
+        || registration.redirect_uris.len() > MAX_REDIRECT_URIS
+        || !registration
+            .redirect_uris
+            .iter()
+            .all(|uri| acceptable_redirect_uri(uri))
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_redirect_uri",
+            "redirect_uris must be one to five addresses: https, http on localhost, or an \
+             application's own scheme",
+        );
+    }
+    let name = registration
+        .client_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            name.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_CLIENT_NAME_LENGTH)
+                .collect::<String>()
+        });
+    let Some(database) = super::database(&state).await else {
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the registration could not be recorded",
+        );
+    };
+    match clients::register(&database, name.as_deref(), &registration.redirect_uris).await {
+        Ok(client) => (
+            StatusCode::CREATED,
+            [no_store()],
+            axum::Json(json!({
+                "client_id": client.client_id,
+                "client_name": client.client_name,
+                "redirect_uris": client.redirect_uris,
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(target: LOG, "a client registration could not be recorded: {error}");
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "the registration could not be recorded",
+            )
+        }
+    }
+}
+
+// ------------------------------------------------------------ authorization
+
+/// What a client asks for when it sends a person to approve it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AuthorizationRequest {
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    redirect_uri: String,
+    #[serde(default)]
+    response_type: String,
+    #[serde(default)]
+    code_challenge: String,
+    #[serde(default)]
+    code_challenge_method: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
+}
+
+/// Why an authorization request is refused: an OAuth error code for a
+/// program, and a sentence for a person.
+///
+/// Every refusal before the person has answered is shown **in place** and
+/// sent nowhere. The protocol would have some of them — a malformed request
+/// from a client that checks out — reported at the client's address; but a
+/// client "checks out" here by having registered itself, which anybody can
+/// do, so redirecting to its address on request would make this route a way
+/// to send any browser anywhere from this origin.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+const NOT_REGISTERED: Refused = Refused {
+    code: "invalid_client",
+    message: "this application is not registered here",
+};
+const NOT_ITS_ADDRESS: Refused = Refused {
+    code: "invalid_client",
+    message: "the address this application asked to be answered at is not one it registered",
+};
+const NOT_CHECKED: Refused = Refused {
+    code: "server_error",
+    message: "the request could not be checked",
+};
+
+/// A request whose client and address were checked against a registration.
+struct Checked {
+    client: clients::Client,
+}
+
+/// The address to send the browser back to the client at, with `parameters`
+/// added to whatever query it already carries.
+pub fn redirect_with(redirect_uri: &str, parameters: &[(&str, &str)]) -> Option<String> {
+    let mut url = url::Url::parse(redirect_uri).ok()?;
+    url.query_pairs_mut().extend_pairs(parameters);
+    Some(url.to_string())
+}
+
+/// Whether `resource` — the endpoint a client says it wants a token for — is
+/// this deployment's. Absent is accepted: an older client does not say.
+pub fn resource_accepted(public_url: &str, resource: Option<&str>) -> bool {
+    match resource.map(|resource| resource.trim_end_matches('/')) {
+        None => true,
+        Some(resource) => resource == public_url || resource == format!("{public_url}/mcp"),
+    }
+}
+
+/// Check everything about a request that does not need the person: that the
+/// client exists, that the address is one it registered, and that what it
+/// asks for is the one flow this server speaks.
+async fn check(
+    state: &SharedState,
+    auth: &Auth,
+    request: &AuthorizationRequest,
+) -> Result<Checked, Refused> {
+    let Ok(client_id) = request.client_id.parse::<uuid::Uuid>() else {
+        return Err(NOT_REGISTERED);
+    };
+    let Some(database) = super::database(state).await else {
+        return Err(NOT_CHECKED);
+    };
+    let client = match clients::find(&database, &client_id).await {
+        Ok(Some(client)) => client,
+        Ok(None) => return Err(NOT_REGISTERED),
+        Err(error) => {
+            tracing::error!(target: LOG, "a client could not be read: {error}");
+            return Err(NOT_CHECKED);
+        }
+    };
+    // Exact, as a string: an address that merely resembles a registered one
+    // is somebody else's. And acceptable *now*, not only when it was
+    // registered: a row written some other way does not get to name an
+    // address this server would not have taken.
+    if !client.redirect_uris.contains(&request.redirect_uri)
+        || !acceptable_redirect_uri(&request.redirect_uri)
+    {
+        return Err(NOT_ITS_ADDRESS);
+    }
+    request_is_well_formed(&auth.config.public_url, request)?;
+    Ok(Checked { client })
+}
+
+/// The part of [`check`] that is about the request alone.
+fn request_is_well_formed(public_url: &str, request: &AuthorizationRequest) -> Result<(), Refused> {
+    if request.response_type != "code" {
+        return Err(Refused {
+            code: "unsupported_response_type",
+            message: "this server issues authorization codes only",
+        });
+    }
+    if request.code_challenge_method != "S256" || !is_challenge(&request.code_challenge) {
+        return Err(Refused {
+            code: "invalid_request",
+            message: "the request must carry a PKCE challenge made with S256",
+        });
+    }
+    if !resource_accepted(public_url, request.resource.as_deref()) {
+        return Err(Refused {
+            code: "invalid_target",
+            message: "the application asked for access to something that is not this deployment",
+        });
+    }
+    Ok(())
+}
+
+/// A PKCE challenge is the base64url of a SHA-256: 43 characters of that
+/// alphabet.
+fn is_challenge(challenge: &str) -> bool {
+    challenge.len() == 43
+        && challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn refusal_page(message: &'static str) -> Response {
+    (StatusCode::BAD_REQUEST, [no_store()], message).into_response()
+}
+
+fn redirect(location: String) -> Response {
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, location),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+/// `GET /oauth/authorize` — where a client sends a person.
+///
+/// It issues nothing, and it never sends the browser to a client. It checks
+/// the request and hands the browser to the consent screen on this origin
+/// with the request intact; the code is issued by [`approve`], from that
+/// screen, with the person's own session. A request that does not check out
+/// is refused here, in place.
+pub async fn authorize(
+    State(state): State<SharedState>,
+    Query(request): Query<AuthorizationRequest>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    match check(&state, auth, &request).await {
+        Ok(_) => redirect(format!("{CONSENT_PATH}?{}", query.unwrap_or_default())),
+        Err(refused) => refusal_page(refused.message),
+    }
+}
+
+/// `GET /oauth/client` — who is asking, for the consent screen to show.
+///
+/// The same checks as [`authorize`], answered as JSON: the application's name
+/// as it gave it, and the address its answer will be sent to — which is the
+/// part a person can actually judge, because the name is whatever the
+/// application chose to call itself.
+pub async fn describe(
+    State(state): State<SharedState>,
+    Query(request): Query<AuthorizationRequest>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    match check(&state, auth, &request).await {
+        Ok(checked) => (
+            StatusCode::OK,
+            [no_store()],
+            axum::Json(json!({
+                "client_name": checked.client.client_name,
+                "redirect_address": answer_address(&request.redirect_uri),
+            })),
+        )
+            .into_response(),
+        Err(refused) => oauth_error(StatusCode::BAD_REQUEST, refused.code, refused.message),
+    }
+}
+
+/// Where a code would be sent, as a person can read and judge it.
+///
+/// The whole address short of its query — host, port and path — because the
+/// host alone says too little: a page on a site that hosts anybody's pages
+/// is not that site. A client listening on the person's own machine is said
+/// to be exactly that.
+fn answer_address(redirect_uri: &str) -> String {
+    let Ok(url) = url::Url::parse(redirect_uri) else {
+        return String::new();
+    };
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    match (url.scheme(), url.host_str()) {
+        ("http", _) => match url.port() {
+            Some(port) => format!("this computer (port {port})"),
+            None => "this computer".to_string(),
+        },
+        ("https", Some(host)) => format!("https://{host}{port}{}", url.path()),
+        (scheme, Some(host)) => format!("{scheme}://{host}{port}{}", url.path()),
+        (scheme, None) => format!("{scheme}:{}", url.path()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Decision {
+    #[serde(flatten)]
+    request: AuthorizationRequest,
+    approve: bool,
+}
+
+/// `POST /oauth/authorize` — the person's answer.
+///
+/// The only place a code is issued, and it needs the person: a session this
+/// engine issued, presented by the browser that is showing them the consent
+/// screen. The body is JSON, so a page on another site cannot post it for
+/// them. Approved, the answer is a code at the client's address; declined, an
+/// `access_denied` at the same address. Either way the browser is told where
+/// to go rather than sent, so the screen can show a failure in place.
+pub async fn approve(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::Json(decision): axum::Json<Decision>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let login_required = || {
+        oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "login_required",
+            "sign in to approve this application",
+        )
+    };
+    // The person at their own browser, and nothing else: see `super::person`.
+    // An application that could approve — with the session it was handed, as
+    // a bearer or dressed as a cookie — would allow the next application with
+    // no person involved.
+    let Some(own) = super::person(&state, auth, &headers).await else {
+        return login_required();
+    };
+    let request = &decision.request;
+    let checked = match check(&state, auth, request).await {
+        Ok(checked) => checked,
+        Err(refused) => {
+            return oauth_error(StatusCode::BAD_REQUEST, refused.code, refused.message);
+        }
+    };
+    let answer =
+        |parameters: &[(&str, &str)]| match redirect_with(&request.redirect_uri, parameters) {
+            Some(location) => (
+                StatusCode::OK,
+                [no_store()],
+                axum::Json(json!({ "redirect_to": location })),
+            )
+                .into_response(),
+            None => oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "the application's address could not be answered at",
+            ),
+        };
+    let state_parameter = request.state.as_deref();
+    if !decision.approve {
+        let mut parameters = vec![("error", "access_denied")];
+        parameters.extend(state_parameter.map(|state| ("state", state)));
+        return answer(&parameters);
+    }
+    let Some(database) = super::database(&state).await else {
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the approval could not be recorded",
+        );
+    };
+    let code = flow::random_urlsafe(32);
+    if let Err(error) = clients::issue_code(
+        &database,
+        &code,
+        &clients::Approval {
+            client_id: &checked.client.client_id,
+            user_id: &own.user_id,
+            user_role: &own.role,
+            redirect_uri: &request.redirect_uri,
+            code_challenge: &request.code_challenge,
+            // The approval is as alive as the session that gave it.
+            session_issued_at: own.issued_at,
+        },
+    )
+    .await
+    {
+        tracing::error!(target: LOG, "an approval could not be recorded: {error}");
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the approval could not be recorded",
+        );
+    }
+    let mut parameters = vec![("code", code.as_str())];
+    parameters.extend(state_parameter.map(|state| ("state", state)));
+    answer(&parameters)
+}
+
+/// Whether a request says it came from a page on this origin, as far as it
+/// says anything.
+///
+/// The JSON body and the cookie's `SameSite` already keep another site from
+/// posting an approval. This is the same statement made a second way, for a
+/// deployment whose fronting layer adds permissive CORS: a browser states
+/// where a request came from, and one that names another origin is not the
+/// consent screen. A request that says nothing — not a browser — is left to
+/// the checks above.
+pub(crate) fn same_origin(public_url: &str, headers: &HeaderMap) -> bool {
+    let named = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if let Some(site) = named("sec-fetch-site")
+        && site != "same-origin"
+    {
+        return false;
+    }
+    match named("origin") {
+        Some(origin) => origin == public_url,
+        None => true,
+    }
+}
+
+// -------------------------------------------------------------------- token
+
+/// Whether `verifier` is the secret half of `challenge` (RFC 7636, S256).
+pub fn pkce_matches(verifier: &str, challenge: &str) -> bool {
+    if !VERIFIER_LENGTH.contains(&verifier.len()) {
+        return false;
+    }
+    let computed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(digest(&SHA256, verifier.as_bytes()).as_ref());
+    flow::constant_time_eq(computed.as_bytes(), challenge.as_bytes())
+}
+
+fn invalid_grant() -> Response {
+    // One answer for every way a code or a refresh token is not good — spent,
+    // expired, another client's, the wrong verifier — because which of them
+    // it was is of use only to somebody trying them.
+    oauth_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_grant",
+        "the code or refresh token is not valid",
+    )
+}
+
+/// `POST /oauth/token` — a code, or a refresh token, for a session.
+pub async fn token(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    // Codes and refresh tokens are long random values; this bounds how many
+    // guesses one client gets anyway.
+    let client_key = format!(
+        "oauth-token:{}",
+        super::client_address(&auth.config, &headers, peer)
+    );
+    let now = super::now_seconds();
+    if let Err(retry_after) = auth
+        .throttle
+        .attempt(&[(&client_key, throttle::CLIENT_LIMIT)], now)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                (header::RETRY_AFTER, retry_after.to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            axum::Json(json!({
+                "error": "too_many_requests",
+                "error_description": "too many token requests from this address",
+            })),
+        )
+            .into_response();
+    }
+    let field = |name: &str| form.get(name).map(String::as_str).unwrap_or("");
+    let Some(database) = super::database(&state).await else {
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the token could not be issued",
+        );
+    };
+    let failed = |error: tokio_postgres::Error| {
+        tracing::error!(target: LOG, "a token request could not be served: {error}");
+        oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the token could not be issued",
+        )
+    };
+
+    // Who the token would be for, and under which role, as the grant says.
+    let (client_id, user_id, granted_role, session_issued_at) = match field("grant_type") {
+        "authorization_code" => {
+            let grant = match clients::redeem_code(&database, field("code")).await {
+                Ok(Some(grant)) => grant,
+                Ok(None) => return invalid_grant(),
+                Err(error) => return failed(error),
+            };
+            if grant.client_id != field("client_id")
+                || grant.redirect_uri != field("redirect_uri")
+                || !pkce_matches(field("code_verifier"), &grant.code_challenge)
+            {
+                return invalid_grant();
+            }
+            // A code is an approval given under the sessions the person had
+            // then. One given before those sessions were ended — a password
+            // changed in the minute between — is as dead as they are. The
+            // row's own trigger deletes such a code; this is the same rule
+            // for one that reached the table some other way.
+            (
+                grant.client_id,
+                grant.user_id,
+                grant.user_role,
+                grant.session_issued_at,
+            )
+        }
+        "refresh_token" => {
+            let refresh =
+                match clients::redeem_refresh_token(&database, field("refresh_token")).await {
+                    Ok(Some(refresh)) => refresh,
+                    Ok(None) => return invalid_grant(),
+                    Err(error) => return failed(error),
+                };
+            if refresh.client_id != field("client_id") {
+                return invalid_grant();
+            }
+            (
+                refresh.client_id,
+                refresh.user_id,
+                refresh.user_role,
+                refresh.session_issued_at,
+            )
+        }
+        _ => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported_grant_type",
+                "this server exchanges an authorization code or a refresh token",
+            );
+        }
+    };
+
+    // The grant is a note that somebody approved; the session is for the
+    // person as their row stands now. Blocked, gone, given another role, or
+    // with their sessions ended since the grant was made: no token.
+    let user = match super::users::find_by_id(&database, &user_id).await {
+        Ok(Some((user, _))) => user,
+        Ok(None) => return invalid_grant(),
+        Err(error) => {
+            tracing::error!(target: LOG, "a token request could not read the user: {error}");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "the token could not be issued",
+            );
+        }
+    };
+    let declared = super::declared_roles(&state).await;
+    let still_theirs = !user.blocked
+        && user.user_role.as_deref() == Some(granted_role.as_str())
+        && declared.contains(&granted_role)
+        // A grant is as alive as the session that approved it, however many
+        // refresh tokens down the line this is and however recently the row
+        // in hand was written: a successor recorded a moment after "sign out
+        // everywhere" still descends from a session that has ended.
+        && session_issued_at >= user.sessions_valid_from;
+    if !still_theirs {
+        // The row was just read and no longer agrees with what was granted.
+        // Whatever this replica remembered about it is out of date too, so
+        // the sessions already issued for it stop being answered now rather
+        // than when that memory lapses.
+        auth.standings.forget(&user.user_id);
+        return invalid_grant();
+    }
+    auth.throttle.forgive(&client_key, now);
+
+    let refresh_token = flow::random_urlsafe(32);
+    if let Err(error) = clients::issue_refresh_token(
+        &database,
+        &refresh_token,
+        &client_id,
+        &user.user_id,
+        &granted_role,
+        session_issued_at,
+    )
+    .await
+    {
+        return failed(error);
+    }
+    auth.standings.forget(&user.user_id);
+    // Said in the session itself that it is an application's: it does
+    // everything the person's does except what only the person may.
+    let access_token = super::session_token(
+        &state,
+        auth,
+        &user,
+        &granted_role,
+        super::issue_time(&user),
+        Some(&client_id),
+    )
+    .await;
+    (
+        StatusCode::OK,
+        [no_store()],
+        axum::Json(json!({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": auth.config.session_seconds,
+            "refresh_token": refresh_token,
+        })),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_may_be_sent_to_https_to_this_machine_or_to_an_applications_own_scheme() {
+        for acceptable in [
+            "https://claude.ai/api/mcp/auth_callback",
+            "https://app.example.com/callback?tenant=a",
+            "http://localhost:33418/callback",
+            "http://127.0.0.1:6274/oauth/callback",
+            "http://[::1]:8000/cb",
+            "cursor://anysphere.cursor-retrieval/oauth/callback",
+            "com.example.app:/oauth2redirect",
+            "vscode://vendor.extension/callback",
+        ] {
+            assert!(acceptable_redirect_uri(acceptable), "{acceptable}");
+        }
+    }
+
+    #[test]
+    fn a_code_is_never_sent_somewhere_a_browser_would_run_or_leak_it() {
+        for refused in [
+            // Plain http to another machine: anybody on the path reads the code.
+            "http://example.com/callback",
+            "http://10.0.0.5/callback",
+            "http://localhost.evil.example/callback",
+            // Schemes a browser executes or reads from disk.
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "file:///etc/passwd",
+            "vbscript:x",
+            "blob:https://example.com/x",
+            // Schemes the platform routes somewhere of its own: a mail
+            // client, another application, a document handler.
+            "mailto:somebody@example.com",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "android-app://com.example/x",
+            "ms-word:ofv|u|https://example.com/x.docx",
+            "search-ms:query=x",
+            "chrome://settings",
+            "tel:+15550100",
+            "view-source:https://example.com",
+            // A fragment is never sent to a server; credentials have no place.
+            "https://example.com/callback#fragment",
+            "https://user:secret@example.com/callback",
+            // Not an address at all.
+            "/relative",
+            "",
+            "https://exa mple.com/cb",
+            "https://example.com/\ncb",
+            "x:y",
+        ] {
+            assert!(!acceptable_redirect_uri(refused), "{refused:?}");
+        }
+        let long = format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_REDIRECT_URI_LENGTH)
+        );
+        assert!(!acceptable_redirect_uri(&long));
+    }
+
+    #[test]
+    fn a_verifier_matches_only_the_challenge_made_from_it() {
+        // RFC 7636 appendix B.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert!(pkce_matches(verifier, challenge));
+        assert!(!pkce_matches(
+            "another-verifier-of-a-perfectly-valid-length-000",
+            challenge
+        ));
+        // The challenge is not its own verifier ("plain" is not spoken here).
+        assert!(!pkce_matches(challenge, challenge));
+        // Too short to be a verifier at all, whatever it hashes to.
+        assert!(!pkce_matches("short", challenge));
+        assert!(!pkce_matches("", ""));
+    }
+
+    #[test]
+    fn a_challenge_is_fortythree_characters_of_base64url() {
+        assert!(is_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+        assert!(!is_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-c"));
+        assert!(!is_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw+cM"));
+        assert!(!is_challenge(""));
+    }
+
+    #[test]
+    fn an_answer_is_added_to_whatever_query_the_address_already_has() {
+        assert_eq!(
+            redirect_with(
+                "https://app.example.com/cb?tenant=a",
+                &[("code", "c d"), ("state", "s&t")]
+            )
+            .as_deref(),
+            Some("https://app.example.com/cb?tenant=a&code=c+d&state=s%26t")
+        );
+        assert_eq!(
+            redirect_with("http://localhost:1/cb", &[("error", "access_denied")]).as_deref(),
+            Some("http://localhost:1/cb?error=access_denied")
+        );
+        assert_eq!(redirect_with("not a url", &[("code", "c")]), None);
+    }
+
+    #[test]
+    fn a_token_is_only_ever_for_this_deployments_endpoint() {
+        let public = "https://app.example.com";
+        assert!(resource_accepted(public, None));
+        assert!(resource_accepted(
+            public,
+            Some("https://app.example.com/mcp")
+        ));
+        assert!(resource_accepted(
+            public,
+            Some("https://app.example.com/mcp/")
+        ));
+        assert!(resource_accepted(public, Some("https://app.example.com")));
+        assert!(!resource_accepted(
+            public,
+            Some("https://other.example.com/mcp")
+        ));
+        assert!(!resource_accepted(
+            public,
+            Some("https://app.example.com/v1/graphql")
+        ));
+    }
+
+    fn request(overrides: &[(&str, &str)]) -> AuthorizationRequest {
+        let mut request = AuthorizationRequest {
+            client_id: "client".to_string(),
+            redirect_uri: "https://app.example.com/cb".to_string(),
+            response_type: "code".to_string(),
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string(),
+            code_challenge_method: "S256".to_string(),
+            state: None,
+            resource: None,
+        };
+        for (field, value) in overrides {
+            match *field {
+                "response_type" => request.response_type = value.to_string(),
+                "code_challenge" => request.code_challenge = value.to_string(),
+                "code_challenge_method" => request.code_challenge_method = value.to_string(),
+                "resource" => request.resource = Some(value.to_string()),
+                other => panic!("unknown field {other}"),
+            }
+        }
+        request
+    }
+
+    #[test]
+    fn only_the_code_flow_with_s256_for_this_endpoint_is_well_formed() {
+        let public = "https://app.example.com";
+        assert_eq!(request_is_well_formed(public, &request(&[])), Ok(()));
+        for (overrides, code) in [
+            (
+                vec![("response_type", "token")],
+                "unsupported_response_type",
+            ),
+            (vec![("code_challenge_method", "plain")], "invalid_request"),
+            (vec![("code_challenge", "")], "invalid_request"),
+            (
+                vec![("resource", "https://other.example.com/mcp")],
+                "invalid_target",
+            ),
+        ] {
+            let refused = request_is_well_formed(public, &request(&overrides))
+                .expect_err("the request is refused");
+            assert_eq!(refused.code, code, "{overrides:?}");
+        }
+    }
+
+    #[test]
+    fn a_person_is_shown_the_whole_address_the_answer_goes_to() {
+        assert_eq!(
+            answer_address("https://claude.ai/api/mcp/auth_callback?x=1"),
+            "https://claude.ai/api/mcp/auth_callback"
+        );
+        // A page on a site that hosts anybody's pages is not that site: the
+        // path is what tells them apart.
+        assert_eq!(
+            answer_address("https://script.google.com/macros/s/somebody/exec"),
+            "https://script.google.com/macros/s/somebody/exec"
+        );
+        assert_eq!(
+            answer_address("https://app.example.com:8443/cb"),
+            "https://app.example.com:8443/cb"
+        );
+        assert_eq!(
+            answer_address("http://localhost:33418/callback"),
+            "this computer (port 33418)"
+        );
+        assert_eq!(answer_address("http://127.0.0.1/callback"), "this computer");
+        assert_eq!(
+            answer_address("cursor://anysphere.cursor-retrieval/cb"),
+            "cursor://anysphere.cursor-retrieval/cb"
+        );
+        assert_eq!(
+            answer_address("com.example.app:/oauth2redirect"),
+            "com.example.app:/oauth2redirect"
+        );
+    }
+
+    fn browser(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+                value.parse().expect("a header value"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn an_approval_that_says_it_came_from_elsewhere_did_not_come_from_the_consent_screen() {
+        let public = "https://app.example.com";
+        // The consent screen, as a browser describes its request.
+        assert!(same_origin(
+            public,
+            &browser(&[
+                ("origin", "https://app.example.com"),
+                ("sec-fetch-site", "same-origin")
+            ])
+        ));
+        // A request that says nothing about where it came from is not a
+        // browser's; the cookie and the JSON body are what stand in its way.
+        assert!(same_origin(public, &browser(&[])));
+        for elsewhere in [
+            vec![("origin", "https://evil.example")],
+            vec![("origin", "https://sibling.example.com")],
+            vec![("sec-fetch-site", "same-site")],
+            vec![("sec-fetch-site", "cross-site")],
+            vec![
+                ("origin", "https://app.example.com"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+        ] {
+            assert!(!same_origin(public, &browser(&elsewhere)), "{elsewhere:?}");
+        }
+    }
+}

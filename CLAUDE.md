@@ -37,7 +37,7 @@ conformance harness (`crates/conformance`).
 | `crates/ir` | Intermediate representation — the SQL-free boundary |
 | `crates/sqlgen` | IR → one Postgres SQL statement (insta snapshot tests) |
 | `crates/storage` | File attachments: the resolved S3-compatible store and the URL signing shared by planner and server |
-| `crates/server` | axum server: `/v1/graphql` (+ws), relay, `/api/rest` (RESTified endpoints), `/mcp` (MCP server), auth; `migrate`/`validate`. No runtime admin/`run_sql` API (deleted) |
+| `crates/server` | axum server: `/v1/graphql` (+ws), relay, `/api/rest` (RESTified endpoints), `/mcp` (MCP server), the engine's own login (`/auth/*` password, registration, invitations, recovery; `/sso/*` single sign-on; `/oauth/*` the authorization server MCP clients sign in through); `migrate`/`validate`/`auth`. No runtime admin/`run_sql` API (deleted) |
 | `crates/testkit` | Test stand + the `*_test.yaml` runner behind `donat test`; the stubs and matching `crates/conformance` shares |
 | `crates/conformance` | Native conformance harness + fixtures (the conformance source of truth) |
 | `apps/ui` | Platform UI (`@refinest/*` + React) over the engine's GraphQL. Its own npm project, outside the Cargo workspace and `make test`. Not an admin surface — an ordinary role rendered; see `knowledgebase/platform/decisions/001-*` |
@@ -62,6 +62,7 @@ conformance harness (`crates/conformance`).
 | What the change gate will ask this branch to declare | `make gate` (`GATE_BASE=<target branch>`, `GATE_BODY=<file holding the PR description>`) |
 | Inspect one Process instance | `donat process inspect --source <name> --instance <uuid>` (read-only) |
 | Check one instance's history | `donat process verify-history --source <name> --instance <uuid>` (read-only, non-zero exit on inconsistency) |
+| Create the first users of the engine's own login | `donat auth user --email <e> --role <r>` (idempotent), `donat auth invite --email <e> --role <r>` (prints a one-time link), `donat auth set-password --email <e>` (password on stdin) — deploy-time only |
 | Authorize an OAuth2 connector instance | `donat connector authorize --source <name> --instance <name>` (deploy-time only; needs `DONAT_CREDENTIAL_KEY`) |
 | What agents stored through `store_query` | `donat memory list --source <name>` (read-only; `--subject`, `--role`, `--tenant`, `--include-superseded`, `--with-arguments`), `donat memory forget --source <name> --id <uuid>`, `--subject <id> --confirm <id>` or `--expired` (what the sweep removes, for a deployment that no longer declares `store_query` and so runs none), `donat memory dump --source <name> --out <dir>` (writes knowledge example files for review; shares nothing by itself, never rewrites a file a person wrote, and a dumped file does not load until its `source: stored query` is replaced) |
 | Inspect / remove stored credentials | `donat connector credentials list --source <name>` (read-only, non-zero exit when a configured instance has none), `... credentials revoke --source <name> --instance <name> --subject <id>` |
@@ -108,10 +109,17 @@ admin DATA role (the `ADMIN_ROLE` permission bypass) was removed, and
 nothing else.** No header names one — `X-Donat-Role` only *picks* between roles
 a token already granted. A request nothing authenticated runs as
 `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` when one is set and is refused otherwise, and
-a deployment configuring none of the three refuses to boot. The engine may
-serve the login itself (`DONAT_OIDC` → `/auth/login`, `/auth/callback`), which
-stores no users and issues no tokens: it carries a token from the provider that
-issued it to the cookie this engine verifies. Any diff that re-introduces an
+a deployment configuring none of the three refuses to boot. The engine signs
+people in itself (`DONAT_AUTH_*`, `DONAT_SSO_*` → `/auth/*`, `/sso/*`): it
+keeps its own users in `donat.auth_user`, checks a password or takes a single
+sign-on provider's word for who somebody is, and issues its own session —
+which is still a JWT, verified by the same code as anybody else's, for exactly
+one role the deployment's metadata declares, and ended when its row is blocked
+or changed. The key that signs it is never a request credential, no row or
+claim carries a built-in or bypassing role, and there is no management API
+over users: they are a table under ordinary permissions, and the first one is
+created by the deploy-time `donat auth` commands. See
+`knowledgebase/api-surfaces/decisions/014-*`. Any diff that re-introduces an
 admin role, a shared secret, a permission bypass, or a header that grants a
 role must be rejected. The change gate (`make gate`, CI job `change-gate`)
 rejects the retired names mechanically — `ADMIN_ROLE`,

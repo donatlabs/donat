@@ -36,8 +36,8 @@ separate branches and merge independently).
   fails validation until discovery and read dispatch are implemented together
 - [[decisions/009-defer-mcp-action-output-relationships]] — why action tools
   reject output relationships until MCP has a role-scoped target selection
-- [[decisions/010-donat-does-not-own-identity]] — why the engine ships no
-  authentication of its own and the petshop example runs Rauthy instead, and
+- [[decisions/010-donat-does-not-own-identity]] — *superseded by 014.* Why the
+  engine shipped no authentication of its own and the petshop example runs Rauthy instead, and
   why an external IdP is not an admin-role bypass
 - [[decisions/011-share-rendered-schema-documents-across-slots]] — why a
   compiled snapshot shares, serializes and indexes what it keeps, halving the
@@ -46,9 +46,14 @@ separate branches and merge independently).
   more than fifty fields is built from an ordered row set instead of one
   `json_build_object`, and why field order ruled `jsonb` out
 - [[decisions/013-a-role-is-established-by-a-verified-token-or-a-hook-and-by-nothing-else]]
-  — why the admin secret was deleted, why a deployment that can answer nobody
-  refuses to boot, and why the engine now serves the OIDC login itself while
-  still owning no identity
+  — why the admin secret was deleted and why a deployment that can answer
+  nobody refuses to boot. *Its relying-party login was replaced by 014.*
+- [[decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]]
+  — why 010 was reversed: the engine keeps users, signs them in by password
+  or single sign-on and issues its own session; why that session is verified
+  like any other token and ends with its row; why the provider-token login
+  and everything built around it were removed; and which parts of the
+  reference behaviour were deliberately not reproduced
 - [[decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]]
   — why the tools that tell an agent what the business is are published by a
   `context:` section of `mcp.yaml` and exist in no mode without it, why a
@@ -66,6 +71,12 @@ separate branches and merge independently).
   never SQL, why a role must be able to select every column a cube reaches,
   why each role says whether a number counts its own rows or everybody's, and
   why `query_cube` is planned into the IR instead of written as GraphQL
+- [[decisions/018-an-mcp-client-is-handed-a-session-a-person-approved]] — why
+  the engine is the OAuth 2.1 authorization server for its own `/mcp`, why the
+  token is the person's ordinary session with no scopes, and why a code is
+  issued only from a consent screen
+- [[research-sso-reference-behaviour]] — the reference sign-in read from
+  source, including the list of where it is weak
 
 ## Cross-cutting
 

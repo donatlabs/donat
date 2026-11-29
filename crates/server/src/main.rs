@@ -166,6 +166,53 @@ enum Command {
     Memory(MemoryCommand),
     /// Run an application's `*_test.yaml` files against a fresh stand each.
     Test(TestArgs),
+    /// Deploy-time side of the engine's own login: the first users.
+    #[command(subcommand)]
+    Auth(AuthCommand),
+}
+
+/// The people a deployment lets in, created from where the database already
+/// is.
+///
+/// Somebody has to be first, and an HTTP route that creates a user would be a
+/// management API — which this engine does not have. So the first operator is
+/// invited here, by whoever already holds the database access every other
+/// deploy-time step requires. Everybody after that is a row a role was granted
+/// a permission to insert.
+#[derive(clap::Subcommand, Debug)]
+enum AuthCommand {
+    /// Create a user, or find the one with that address. Running it again
+    /// changes nothing, so a stand can run it on every start.
+    User(AuthInviteArgs),
+    /// Create a user (or find one by address) and print a one-time link at
+    /// which they choose their password. Every run is a new link.
+    Invite(AuthInviteArgs),
+    /// Give an existing user a password read from standard input, ending
+    /// every session they hold.
+    SetPassword(AuthSetPasswordArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct AuthInviteArgs {
+    #[arg(long)]
+    email: String,
+    /// The role their sessions are issued for. Must be one the metadata
+    /// declares, or they will be refused when they sign in.
+    #[arg(long)]
+    role: Option<String>,
+    /// The `user_id` to create them under, when the application's own tables
+    /// already key on one. Generated otherwise.
+    #[arg(long)]
+    user_id: Option<String>,
+    /// The tenant they belong to, on a deployment that declares tenancy.
+    #[arg(long)]
+    tenant: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct AuthSetPasswordArgs {
+    #[arg(long)]
+    email: String,
 }
 
 /// The operator's side of what agents remember.
@@ -993,6 +1040,9 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Tenancy(command)) => {
             return run_tenancy_command(&args, command).await;
         }
+        Some(Command::Auth(command)) => {
+            return run_auth_command(&args, command).await;
+        }
         Some(Command::Memory(command)) => {
             return run_memory_command(&args, command).await;
         }
@@ -1020,54 +1070,49 @@ async fn main() -> anyhow::Result<()> {
             std::env::var("DONAT_GRAPHQL_AUTH_HOOK_MODE").unwrap_or_else(|_| "GET".to_string());
         (url, mode)
     });
-    // The login routes exist only where a provider is named. Like the JWT
-    // configuration, an unusable value stops the boot rather than quietly
-    // leaving the deployment without a way in.
-    //
-    // Either form: one JSON object, or a variable per field. `merge` puts them
-    // together and refuses, by name, when both set the same one.
-    //
-    // Read before the JWT configuration because it can supply one: see
-    // `OidcConfig::derived_jwt`.
-    let oidc_json = donat_server::oidc::FlatConfig::merge(
-        std::env::var("DONAT_OIDC").ok().as_deref(),
-        &|name: &str| std::env::var(name).ok(),
-    )
-    .map_err(|e| anyhow::anyhow!("the OpenID Connect configuration is unusable: {e}"))?;
-    let oidc = oidc_json
-        .map(|raw| donat_server::oidc::OidcConfig::from_env_value(&raw))
+    // A deployment still configured for the login this engine no longer has
+    // is told so, rather than started without one.
+    let retired = donat_server::auth::config::retired_variables(
+        std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()),
+    );
+    if !retired.is_empty() {
+        anyhow::bail!(
+            "{}",
+            donat_server::auth::config::retired_variables_message(&retired)
+        );
+    }
+    // The engine's own login. Like every other part of authentication, a
+    // configuration the engine cannot honor stops the boot rather than
+    // quietly leaving the deployment without a way in.
+    let auth = donat_server::auth::AuthConfig::from_env()
+        .map_err(|e| anyhow::anyhow!("the login configuration is unusable: {e}"))?
+        .map(donat_server::auth::Auth::new)
         .transpose()
-        .map_err(|e| anyhow::anyhow!("DONAT_OIDC is unusable: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("the session signing key is unusable: {e}"))?;
     // A JWT configuration the engine cannot parse stops the boot. Dropping it
     // would disable token verification without saying so, and every request
     // would silently become the unauthorized role.
-    //
-    // Absent, a named provider supplies one — the same facts, said once. What
-    // is derived and why it is safe to derive is `OidcConfig::derived_jwt`.
-    let mut jwt_is_derived = false;
-    let jwt_raw = match std::env::var("DONAT_GRAPHQL_JWT_SECRET")
+    let jwt = std::env::var("DONAT_GRAPHQL_JWT_SECRET")
         .ok()
         .filter(|raw| !raw.trim().is_empty())
-    {
-        Some(raw) => Some(raw),
-        None => match oidc.as_ref().and_then(|config| config.derived_jwt(None)) {
-            Some(derived) => {
-                tracing::info!(
-                    target: "donat::auth",
-                    "no DONAT_GRAPHQL_JWT_SECRET; verifying tokens as the configured provider issues them"
-                );
-                jwt_is_derived = true;
-                Some(derived)
-            }
-            None => None,
-        },
-    };
-    let mut jwt = jwt_raw
         .map(|raw| jwt::JwtConfig::from_env_value(&raw))
         .transpose()
         .map_err(|e| anyhow::anyhow!("DONAT_GRAPHQL_JWT_SECRET is unusable: {e}"))?;
+    // One key, one issuer. Configured as an outside issuer's key too, the
+    // session key would let a session be verified on that path — where
+    // nothing checks it against its row, so a blocked user's session would
+    // go on being answered.
+    if let Some(auth) = &auth
+        && std::env::var("DONAT_GRAPHQL_JWT_SECRET")
+            .is_ok_and(|raw| auth.config.shares_key_with(&raw))
+    {
+        anyhow::bail!(
+            "DONAT_GRAPHQL_JWT_SECRET verifies with the same key DONAT_AUTH_SESSION_KEY signs \
+             with. They are two issuers and need two keys: generate another for one of them."
+        );
+    }
     require_a_way_to_answer(
-        jwt.is_some(),
+        jwt.is_some() || auth.is_some(),
         auth_hook.is_some(),
         unauthorized_role.is_some(),
     )?;
@@ -1140,65 +1185,34 @@ async fn main() -> anyhow::Result<()> {
         },
     };
 
-    // The derived claims map is built before the metadata is read, so it keys
-    // the tenant under the default spelling. A deployment scoping on
-    // `X-Hasura-Tenant-Id` is legal, and that map would carry the claim under a
-    // name nothing reads — so once the declaration is known, it is rebuilt.
-    if jwt_is_derived
-        && let Some(tenancy) = &metadata.tenancy
-        && let Some(config) = &oidc
-        && let Some(raw) = config.derived_jwt(Some(&tenancy.variable_key()))
-    {
-        jwt =
-            Some(jwt::JwtConfig::from_env_value(&raw).map_err(|e| {
-                anyhow::anyhow!("the derived token configuration is unusable: {e}")
-            })?);
-    }
-
     // A tenanted deployment whose tokens cannot carry a tenant refuses every
     // request to every tenanted table, one at a time, for as long as it runs.
     // The one place that is worth learning is here.
-    if let Some(tenancy) = &metadata.tenancy {
-        let derived_says_nothing = jwt_is_derived
-            && oidc
-                .as_ref()
-                .is_some_and(|oidc| oidc.tenant_claim.is_none());
-        // A configuration a deployment wrote itself is checked the same way,
-        // where it can be: a `claims_map` is an exhaustive list, so a tenant
-        // variable missing from it can never arrive. Restricting this to the
-        // derived case left the deployment most likely to have hand-written
-        // the map — and therefore most likely to have forgotten an entry —
-        // as the one that found out a request at a time.
-        // Only where the claims_map is what actually answers. An auth hook
-        // returns a session before `state.jwt` is ever consulted, so its map is
-        // dead configuration and refusing over it would stop a deployment whose
-        // every request does carry a tenant. A derived map is covered by the
-        // branch above, which knows why it is short.
-        let declared_says_nothing = !jwt_is_derived
-            && auth_hook.is_none()
-            && jwt
-                .as_ref()
-                .and_then(|jwt| jwt.can_carry(&tenancy.variable))
-                == Some(false);
-        if derived_says_nothing || declared_says_nothing {
-            anyhow::bail!(
-                "source `{}` declares tenancy on {}, but nothing in this deployment says where \
-                 a token carries it: {}. Without it every request to a tenanted table is \
-                 refused for carrying no tenant.",
-                tenancy.source,
-                tenancy.variable,
-                if derived_says_nothing {
-                    "token verification is derived from DONAT_OIDC, so set \
-                     DONAT_OIDC_TENANT_CLAIM to the JSON path of that claim (for example \
-                     `$.tenant_id`), or configure DONAT_GRAPHQL_JWT_SECRET with a claims_map \
-                     of your own"
-                } else {
-                    "DONAT_GRAPHQL_JWT_SECRET declares a claims_map and that map has no entry \
-                     for this variable, so add one naming the claim the provider puts the \
-                     tenant in"
-                }
-            );
-        }
+    //
+    // Checked where it can be: a `claims_map` is an exhaustive list, so a
+    // tenant variable missing from it can never arrive. Only where the
+    // claims_map is what actually answers — an auth hook returns a session
+    // before the JWT configuration is ever consulted, so its map is dead
+    // configuration and refusing over it would stop a deployment whose every
+    // request does carry a tenant. The engine's own sessions carry the tenant
+    // of the user's row under whatever the declaration names, so they need no
+    // check of this kind.
+    if let Some(tenancy) = &metadata.tenancy
+        && auth_hook.is_none()
+        && jwt
+            .as_ref()
+            .and_then(|jwt| jwt.can_carry(&tenancy.variable))
+            == Some(false)
+    {
+        anyhow::bail!(
+            "source `{}` declares tenancy on {}, but nothing in this deployment says where a \
+             token carries it: DONAT_GRAPHQL_JWT_SECRET declares a claims_map and that map has \
+             no entry for this variable, so add one naming the claim the provider puts the \
+             tenant in. Without it every request to a tenanted table is refused for carrying \
+             no tenant.",
+            tenancy.source,
+            tenancy.variable,
+        );
     }
 
     // A stored query is kept for a person. The role every unauthenticated
@@ -1210,20 +1224,6 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("{problem}");
     }
 
-    // The identity provider's own accounts, when a deployment configured a key
-    // for them. The declaration ships in the binary; what a deployment says is
-    // where the provider is, how to reach it and which role may — see
-    // `donat_server::idp_admin`. A deployment that declares these fields
-    // itself keeps its own.
-    if let Some(admin) = oidc.as_ref().and_then(|config| config.admin.as_ref()) {
-        donat_server::idp_admin::extend(&mut metadata, admin)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        tracing::info!(
-            target: "donat::auth",
-            role = %admin.role,
-            "serving the identity provider's accounts"
-        );
-    }
     ensure_default_source(&mut metadata);
 
     // Connector configuration is fully validated before this process opens a
@@ -1255,7 +1255,7 @@ async fn main() -> anyhow::Result<()> {
         connectors,
         default_url: database_url,
         unauthorized_role,
-        oidc,
+        auth,
         stringify_numerics,
         infer_function_permissions,
         jwt,
@@ -1352,31 +1352,67 @@ async fn main() -> anyhow::Result<()> {
         // durable database work, so it carries the deadline the data surfaces
         // carry rather than being the one unbounded way in.
         .merge(bounded_router(connector_webhook::router()));
-    // Login is not a data API: it is mounted whenever a provider is
-    // configured, including on a deployment that serves no GraphQL at all,
-    // because a browser has to be able to obtain a session before any surface
-    // will answer it.
-    // Reporting a caller back to itself needs no provider, and a browser needs
-    // it whether or not this engine serves the login.
-    app = app.route("/auth/session", bounded(get(donat_server::oidc::session)));
-    if state.oidc.is_some() {
+    // Reporting a caller back to itself needs no login, and a browser needs
+    // it whether or not this engine serves one.
+    app = app.route("/auth/session", bounded(get(donat_server::auth::whoami)));
+    // The login is not a data API: it is mounted whenever it is configured,
+    // including on a deployment that serves no GraphQL at all, because a
+    // browser has to be able to obtain a session before any surface will
+    // answer it.
+    if let Some(auth) = &state.auth {
+        use donat_server::auth;
         app = app
-            .route("/auth/login", bounded(get(donat_server::oidc::login)))
-            .route("/auth/callback", bounded(get(donat_server::oidc::callback)))
-            .route("/auth/logout", bounded(get(donat_server::oidc::logout)));
-        // The provider's own login API, on this origin, when a deployment asks
-        // for it. It is what lets a first-party page render the login screen
-        // while the provider keeps the protocol; it establishes no role and
-        // reaches no data. See `donat_server::idp_proxy`.
-        if state
-            .oidc
-            .as_ref()
-            .is_some_and(|config| config.login_api.is_some())
-        {
-            app = app.route(
-                &format!("{}/{{*path}}", donat_server::idp_proxy::PREFIX),
-                bounded(axum::routing::any(donat_server::idp_proxy::forward)),
+            .route("/auth/providers", bounded(get(auth::providers)))
+            .route(
+                "/auth/logout",
+                bounded(get(auth::logout).post(auth::logout_post)),
+            )
+            .route(
+                "/auth/logout/everywhere",
+                small(post(auth::logout_everywhere)),
             );
+        if auth.config.password.is_some() {
+            app = app
+                .route("/auth/login", small(post(auth::login)))
+                .route("/auth/signup", small(post(auth::signup)))
+                .route("/auth/recovery", small(post(auth::recovery)))
+                .route(
+                    "/auth/invitation/{id}",
+                    small(get(auth::invitation).post(auth::accept_invitation)),
+                )
+                .route("/auth/password", small(post(auth::change_password)));
+        }
+        if auth.config.sso.is_some() {
+            app = app
+                .route("/sso/login", bounded(get(auth::sso::login)))
+                .route("/sso/callback", bounded(get(auth::sso::callback)));
+        }
+        // The authorization server exists for clients of `/mcp`: it is how an
+        // agent's client turns a `401` there into a session a person
+        // approved. A deployment that serves no MCP has nobody to hand a
+        // session to this way.
+        if enabled_apis.mcp {
+            use auth::oauth;
+            app = app
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    bounded(get(oauth::protected_resource)),
+                )
+                .route(
+                    "/.well-known/oauth-protected-resource/mcp",
+                    bounded(get(oauth::protected_resource)),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    bounded(get(oauth::authorization_server)),
+                )
+                .route("/oauth/register", small(post(oauth::register)))
+                .route(
+                    "/oauth/authorize",
+                    small(get(oauth::authorize).post(oauth::approve)),
+                )
+                .route("/oauth/client", bounded(get(oauth::describe)))
+                .route("/oauth/token", small(post(oauth::token)));
         }
     }
     // Data APIs are mounted only when enabled (deploy-time flag); a disabled
@@ -1449,10 +1485,9 @@ async fn main() -> anyhow::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!(%addr, "listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    // `with_connect_info` because one handler needs the caller's address: the
-    // identity-provider proxy has to tell the provider who is knocking, or its
-    // rate limiting and its blacklist are about this engine instead of about
-    // anybody (see `donat_server::idp_proxy`).
+    // `with_connect_info` because the login needs the caller's address:
+    // failed sign-ins are counted per peer as well as per account, or one
+    // address could try every account in turn (see `donat_server::auth`).
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1794,6 +1829,22 @@ fn request_deadline() -> Option<std::time::Duration> {
     )
 }
 
+/// The largest body a sign-in or authorization route reads.
+///
+/// What these routes take is an address and a password, a client's
+/// registration, or a form with a code in it — a few hundred bytes. They are
+/// also the routes anybody can reach before being anybody, so they do not
+/// read megabytes on a stranger's say-so.
+const SMALL_BODY: usize = 16 * 1024;
+
+/// The request deadline, and a body no larger than a sign-in needs.
+fn small<S>(router: axum::routing::MethodRouter<S>) -> axum::routing::MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    bounded(router.layer(axum::extract::DefaultBodyLimit::max(SMALL_BODY)))
+}
+
 /// Wrap the methods registered so far in the request deadline.
 ///
 /// Methods added to the returned router afterwards are deliberately left
@@ -1886,6 +1937,59 @@ fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> axum::respo
         })),
     )
         .into_response()
+}
+
+async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<()> {
+    use donat_server::auth::cli;
+    let database_url = resolve_global_database_url(args, &|name| std::env::var(name))?
+        .ok_or_else(|| anyhow::anyhow!("--database-url or --metadata-database-url is required"))?;
+    match command {
+        AuthCommand::User(user) => {
+            let user_id = cli::user(
+                &database_url,
+                &user.email,
+                user.role.as_deref(),
+                user.user_id.as_deref(),
+                user.tenant.as_deref(),
+            )
+            .await?;
+            println!("user: {user_id}");
+            Ok(())
+        }
+        AuthCommand::Invite(invite) => {
+            let public_url = std::env::var("DONAT_AUTH_PUBLIC_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty());
+            let invited = cli::invite(
+                &database_url,
+                &invite.email,
+                invite.role.as_deref(),
+                invite.user_id.as_deref(),
+                invite.tenant.as_deref(),
+                public_url.as_deref(),
+            )
+            .await?;
+            println!("user: {}", invited.user_id);
+            match invited.link {
+                Some(link) => println!("invitation: {link}"),
+                // Without the public URL there is no link to print, only the
+                // half of it that is the secret.
+                None => println!(
+                    "invitation: <DONAT_AUTH_PUBLIC_URL>/invitation/{}",
+                    invited.invitation
+                ),
+            }
+            Ok(())
+        }
+        AuthCommand::SetPassword(set) => {
+            let mut password = String::new();
+            std::io::stdin().read_line(&mut password)?;
+            let password = password.trim_end_matches(['\n', '\r']);
+            let user_id = cli::set_password(&database_url, &set.email, password).await?;
+            println!("user: {user_id}");
+            Ok(())
+        }
+    }
 }
 
 /// Why a deployment that can answer nobody must not boot, if it is one.

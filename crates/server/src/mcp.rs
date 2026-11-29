@@ -469,6 +469,21 @@ pub async fn dispatch(
     if let Err(msg) = mcp_jwt_custom_header(&headers, state.jwt.as_ref()) {
         return mcp_json_response(StatusCode::BAD_REQUEST, rpc_error(Json::Null, -32600, &msg));
     }
+    // Where the engine signs people in itself, a client that has to sign in
+    // is told so the way the MCP authorization specification says: `401` and
+    // where to learn who issues tokens. That is two cases only — a session of
+    // this engine's that is no longer honoured, or a request presenting
+    // nothing where nothing else could answer it — and every other request
+    // goes on to the answers below, unchanged. See `auth::oauth::challenge`.
+    if let Some(challenge) = crate::auth::oauth::challenge(&state, &headers).await {
+        let mut response = mcp_json_response(StatusCode::UNAUTHORIZED, challenge.body);
+        if let Ok(value) = axum::http::HeaderValue::from_str(&challenge.www_authenticate) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::WWW_AUTHENTICATE, value);
+        }
+        return response;
+    }
     if let Err(msg) = mcp_accept_header(&headers) {
         return mcp_json_response(
             StatusCode::NOT_ACCEPTABLE,
@@ -4932,7 +4947,7 @@ mod tests {
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: url,
             unauthorized_role: None,
-            oidc: None,
+            auth: None,
             stringify_numerics: false,
             infer_function_permissions: true,
             jwt: None,

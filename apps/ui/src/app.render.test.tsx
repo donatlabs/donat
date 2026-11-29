@@ -1,7 +1,7 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from './app';
-import { BrowserRouter } from 'react-router';
+import { BrowserRouter, MemoryRouter } from 'react-router';
 import { Providers } from './components/providers';
 import { standFromConfig, standsFromEnv } from './stands';
 
@@ -140,9 +140,7 @@ describe('the panel', () => {
     // The first call establishes who the caller is; the data plane is only
     // asked afterwards, and asked as the stand's role.
     const calls = (globalThis.fetch as ReturnType<typeof engineStub>).mock.calls;
-    // Two calls establish who the caller is — the engine's session and the
-    // provider's CSRF token — and they go together, so neither is "first".
-    expect(calls.some((call) => String(call[0]).includes('/auth/session'))).toBe(true);
+    expect(String(calls[0]?.[0])).toContain('/auth/session');
     const dataCalls = calls.filter((call) => !String(call[0]).startsWith('/auth/'));
     expect(dataCalls.length).toBeGreaterThan(0);
     expect(roleOf(dataCalls[0] as never)).toBe('support');
@@ -180,7 +178,7 @@ describe('the panel', () => {
     ).toBe(true);
   });
 
-  it('hands the browser to the login route when the engine says it is nobody', async () => {
+  it('hands the browser to the sign-in screen when the engine says it is nobody', async () => {
     const assign = stubNavigation();
     // The case that motivated the check: the engine answers *successfully* as
     // its unauthorized role, so nothing is refused and there is no 401 to
@@ -194,15 +192,12 @@ describe('the panel', () => {
       },
       { timeout: 5000 },
     );
-    const target = assign.mock.calls[0]?.[0] as string;
-    expect(target).toContain('/auth/login');
-    // …and asks to come back where the operator was.
-    expect(target).toContain(`redirect=${encodeURIComponent('/users')}`);
+    // The panel's own screen, not a route of the engine's — and it asks to
+    // come back where the operator was.
+    expect(assign.mock.calls[0]?.[0]).toBe(`/login?redirect=${encodeURIComponent('/users')}`);
 
     // Nothing was asked of the data plane before the caller was known.
     const calls = (globalThis.fetch as ReturnType<typeof engineStub>).mock.calls;
-    // Nothing of the data plane was asked: only the two calls that establish
-    // who the caller is.
     expect(calls.every((call) => String(call[0]).startsWith('/auth/'))).toBe(true);
   });
   /**
@@ -224,8 +219,6 @@ describe('the panel', () => {
     expect(screen.getByTestId('wrong-role-sign-out')).toBeTruthy();
     // Nothing was asked of the data plane: the answer was already known.
     const calls = (globalThis.fetch as ReturnType<typeof engineStub>).mock.calls;
-    // Nothing of the data plane was asked: only the two calls that establish
-    // who the caller is.
     expect(calls.every((call) => String(call[0]).startsWith('/auth/'))).toBe(true);
   });
 
@@ -257,49 +250,225 @@ describe('the panel', () => {
   });
 
   /**
-   * The platform view: a stand that declares no people of its own manages the
-   * identity provider's, and those five screens are one section rather than
-   * five siblings. Worth a mount test twice over — a group and a resource
-   * sharing a name is what once sent `hrefFor` into infinite recursion, and a
-   * collapsed section that never renders its children looks identical to a
-   * registry that never got them.
+   * The platform view: a stand that declares no people of its own shows the
+   * engine's. Deliberately the *unconfigured* path — no `VITE_DONAT_STANDS` at
+   * all — because that is how a fresh deployment runs, and a stand with no id
+   * of its own derives one from its role and endpoint (`support@/v1/graphql`)
+   * that then has to survive being turned into a registry key.
    */
-  it('gathers the identity screens under one section', async () => {
-    vi.stubGlobal('fetch', engineStub());
-    // Deliberately the *unconfigured* path — no VITE_DONAT_STANDS at all,
-    // which is how the platform example runs. A stand with no id of its own
-    // derives one from its role and endpoint (`support@/v1/graphql`), and that
-    // string then has to survive being turned into a registry key.
-    const platform = standsFromEnv(undefined, { graphqlUrl: '/v1/graphql', role: 'support' });
+  describe('with no stand configured', () => {
+    const ADA = {
+      // The document asks for the key under both names (`id: user_id`), and
+      // the engine answers an alias like any other field.
+      id: 'u-ada',
+      user_id: 'u-ada',
+      user_email: 'ada@example.test',
+      user_alias: 'Ada Lovelace',
+      user_role: 'support',
+      tenant_id: null,
+      blocked: false,
+      created_at: '2026-11-28T10:00:00Z',
+    };
 
-    render(
-      <BrowserRouter>
-        <Providers stands={platform}>
-          <AppRoutes />
-        </Providers>
-      </BrowserRouter>,
-    );
+    const INVITATION = {
+      id: '3f0c9a52-0d0e-4a57-9d6e-6f3b1f2a7c11',
+      user_id: 'u-ada',
+      expires_at: '2026-12-05T10:00:00Z',
+      accepted_at: null,
+      created_at: '2026-11-28T10:00:00Z',
+    };
 
-    await waitFor(
-      () => {
-        expect(screen.getAllByText(/Identity/i).length).toBeGreaterThan(0);
-      },
-      { timeout: 5000 },
-    );
-    for (const label of [
-      'Users',
-      'Roles',
-      'Groups',
-      'Scopes',
-      'Applications',
-      'Attributes',
-      'Blocked addresses',
-      'Sessions',
-    ]) {
-      expect(
-        screen.getAllByText(new RegExp(`^${label}$`, 'i')).length,
-        `${label} is not in the sidebar`,
-      ).toBeGreaterThan(0);
+    /**
+     * In memory rather than through the browser's address bar: an earlier case
+     * replaces `window.location` to watch a navigation, and a route chosen
+     * here should not depend on what that left behind.
+     */
+    function mount(path = '/users') {
+      const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
+        if (String(input).includes('/auth/session')) {
+          return new Response(
+            JSON.stringify({
+              authenticated: true,
+              role: 'support',
+              roles: ['support'],
+              user: { id: 'u-olive', email: 'olive@example.test', name: 'Olive Operator', password: true },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (String(input).includes('/auth/providers')) {
+          return new Response(
+            JSON.stringify({ password: true, signup: false, password_min_length: 12, sso: [] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        const { query } = JSON.parse((init?.body as string) ?? '{}') as { query: string };
+        const data = query.includes('donat_auth_invitation_by_pk(')
+          ? { item: INVITATION }
+          : query.includes('donat_auth_invitation(')
+            ? { items: [INVITATION] }
+            : query.includes('donat_auth_user_by_pk(') || query.includes('insert_donat_auth_user_one(')
+              ? { item: ADA }
+              : { items: query.includes('donat_auth_user(') ? [ADA] : [] };
+        return new Response(JSON.stringify({ data }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+      vi.stubGlobal('fetch', fetchStub);
+      const platform = standsFromEnv(undefined, { graphqlUrl: '/v1/graphql', role: 'support' });
+      render(
+        <MemoryRouter initialEntries={[path]}>
+          <Providers stands={platform}>
+            <AppRoutes />
+          </Providers>
+        </MemoryRouter>,
+      );
+      return fetchStub;
     }
+
+    it('lists the engine’s own users, keyed by the id a session carries', async () => {
+      const fetchStub = mount();
+
+      await waitFor(() => expect(screen.getByText('ada@example.test')).toBeDefined(), {
+        timeout: 5000,
+      });
+      for (const label of ['Users', 'Invitations']) {
+        expect(
+          screen.getAllByText(new RegExp(`^${label}$`, 'i')).length,
+          `${label} is not in the sidebar`,
+        ).toBeGreaterThan(0);
+      }
+
+      const documents = fetchStub.mock.calls
+        .filter((call) => String(call[0]) === '/v1/graphql')
+        .map((call) => (JSON.parse(call[1]?.body as string) as { query: string }).query);
+      const list = documents.find((document) => document.includes('donat_auth_user('));
+      expect(list).toContain(
+        'id: user_id user_id user_email user_alias user_role tenant_id blocked created_at',
+      );
+      // Whatever a deployment's permission allows, the panel never asks.
+      expect(documents.every((document) => !document.includes('password_hash'))).toBe(true);
+
+      // Whether somebody is blocked is a column here, though it is not a
+      // field of the form that makes a new person.
+      expect(screen.getAllByText('Blocked').length).toBeGreaterThan(0);
+
+      // The row leads to the record by `user_id`: the table has no `id`.
+      expect(document.querySelector('a[href="/users/u-ada"]')).not.toBeNull();
+    });
+
+    /** What the engine was asked to write: the variables of the one mutation sent. */
+    function written(fetchStub: ReturnType<typeof mount>, root: string): Record<string, unknown> {
+      const sent = fetchStub.mock.calls
+        .filter((call) => String(call[0]) === '/v1/graphql')
+        .map(
+          (call) =>
+            JSON.parse(call[1]?.body as string) as {
+              query: string;
+              variables: Record<string, unknown>;
+            },
+        )
+        .filter((body) => body.query.includes(root));
+      expect(sent, `one ${root}`).toHaveLength(1);
+      return sent[0].variables;
+    }
+
+    /**
+     * The engine types an insert from the columns the role may insert, and
+     * refuses a document that names any other. So a create form has to send
+     * what was typed and nothing else — no blank role, no `blocked: false`.
+     */
+    it('makes a person from an address alone, sending nothing nobody typed', async () => {
+      const fetchStub = mount('/users/create');
+
+      await waitFor(() => expect(screen.getByLabelText(/^email/i)).toBeDefined(), {
+        timeout: 5000,
+      });
+      // Nobody is invited already blocked, and the engine names the row.
+      expect(screen.queryByLabelText(/^blocked/i)).toBeNull();
+      expect(screen.queryByLabelText(/^user id/i)).toBeNull();
+
+      fireEvent.change(screen.getByLabelText(/^email/i), {
+        target: { value: 'grace@example.test' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /^create$/i }));
+
+      await waitFor(() =>
+        expect(written(fetchStub, 'insert_donat_auth_user_one(')).toEqual({
+          object: { user_email: 'grace@example.test' },
+        }),
+      );
+    });
+
+    /**
+     * An edit sends only what the role may change. The address is not among
+     * those — it is what a password login finds the row by — so changing a
+     * role must not send it back, even unchanged.
+     */
+    it('changes a role without sending the address or the key back', async () => {
+      const fetchStub = mount('/users/u-ada/edit');
+
+      await waitFor(() => expect(screen.getByLabelText(/^role/i)).toBeDefined(), { timeout: 5000 });
+      fireEvent.change(screen.getByLabelText(/^role/i), { target: { value: 'auditor' } });
+      fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+
+      await waitFor(() => {
+        const { id, set } = written(fetchStub, 'update_donat_auth_user_by_pk(') as {
+          id: string;
+          set: Record<string, unknown>;
+        };
+        expect(id).toBe('u-ada');
+        // What was not touched goes back as it came — a missing tenant as
+        // null, never as an empty string that would then be somebody's tenant.
+        expect(set).toEqual({
+          user_alias: 'Ada Lovelace',
+          user_role: 'auditor',
+          tenant_id: null,
+          blocked: false,
+        });
+      });
+    });
+
+    it('says who an invitation is for, and copies the link to send them', async () => {
+      const writeText = vi.fn(async () => undefined);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+      mount(`/invitations/${INVITATION.id}`);
+
+      // The person, not the bare `user_id` the row carries.
+      await waitFor(() => expect(screen.getAllByText('ada@example.test').length).toBeGreaterThan(0), {
+        timeout: 5000,
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /copy the link/i }));
+
+      // This panel's own route, on the origin it is being used from.
+      await waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith(
+          `${window.location.origin}/invitation/${INVITATION.id}`,
+        ),
+      );
+    });
+
+    it('names whoever is signed in where they would look for themselves', async () => {
+      mount();
+
+      await waitFor(() => expect(screen.getByText('Olive Operator')).toBeDefined(), {
+        timeout: 5000,
+      });
+      expect(screen.getByText('olive@example.test')).toBeDefined();
+    });
+
+    it('opens the account inside the shell, for the person the session names', async () => {
+      mount('/account');
+
+      await waitFor(() => expect(screen.getByTestId('account')).toBeDefined(), { timeout: 5000 });
+      await waitFor(() =>
+        expect(screen.getByTestId('account-email').textContent).toBe('olive@example.test'),
+      );
+      // The shell is around it: the sidebar is there, and so is the role.
+      expect(screen.getByText('role: support')).toBeDefined();
+      expect(screen.getByTestId('account-save-password')).toBeDefined();
+    });
   });
 });

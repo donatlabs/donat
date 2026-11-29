@@ -726,7 +726,12 @@ fn root_owners(children: &[ChildPlanner<'_>]) -> Result<(RootOwners, RootOwners)
     Ok((query_owners, mutation_owners))
 }
 
-fn metadata_roles(metadata: &Metadata) -> BTreeSet<String> {
+/// Every role a deployment's metadata names: one that holds a permission on a
+/// table, a function or a command, or that an inherited role is built from.
+///
+/// This is what "a declared role" means wherever the engine has to decide
+/// whether a name is a role at all.
+pub fn metadata_roles(metadata: &Metadata) -> BTreeSet<String> {
     let mut roles = BTreeSet::new();
     for command in &metadata.commands {
         roles.extend(

@@ -13,17 +13,15 @@
 //! about *power*, and none is granted here; that rule stands and is restated in
 //! the amendment to that decision. The second, that this binary should not be
 //! in the business of serving static assets, is what changed: the engine
-//! already serves `/auth/login`, `/auth/callback` and the provider proxy, and
-//! since the reset link it redirects a browser to a panel path. It already
-//! assumes a panel at a known address. Serving it is a smaller assumption than
-//! pointing at it.
+//! serves the login (`/auth/*`, `/sso/*`), and that login sends a browser to
+//! panel paths — `/login` when a sign-in is refused, `/invitation/<id>` from an
+//! invitation link. It already assumes a panel at a known address. Serving it
+//! is a smaller assumption than pointing at it.
 //!
-//! What it buys is the one thing the login work depends on: **one origin**. The
-//! provider's session cookie is `__Host-`-prefixed and it compares `Origin`
-//! against its own public URL, so the panel, the proxy and the engine have to
-//! look like one address to a browser. Today that is a reverse proxy's job and
-//! a deployment's `DONAT_UPSTREAM` to get right. Served from here, there is
-//! nothing to get right.
+//! What it buys is **one origin**. The session cookie only comes back to the
+//! origin that set it, and the engine delegates CORS to whatever fronts it.
+//! Served from here, the panel and the engine are one address to a browser by
+//! construction, with nothing for a reverse proxy to get right.
 //!
 //! Unset `DONAT_UI_DIR` and none of this is mounted, which is the default.
 
@@ -64,6 +62,12 @@ const ENGINE_ROOTS: &[&str] = &[
     "/api",
     "/mcp",
     "/auth",
+    "/sso",
+    "/oauth",
+    // The two discovery documents, and nothing else under `/.well-known`: a
+    // panel is free to publish a `security.txt` of its own there.
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-authorization-server",
     "/healthz",
     "/readyz",
 ];
@@ -99,7 +103,7 @@ where
                 return StatusCode::NOT_FOUND.into_response();
             }
             match files.oneshot(request).await {
-                Ok(response) => response.into_response(),
+                Ok(response) => unframeable(response.into_response()),
                 // The directory is deployment configuration; a panel that
                 // cannot be read is an operator's problem, and saying so beats
                 // a blank page.
@@ -110,6 +114,25 @@ where
             }
         }
     })
+}
+
+/// Forbid showing a panel page inside another page.
+///
+/// The panel has screens whose whole content is one consequential button —
+/// allowing an application to act as the person, most of all. A page that
+/// can be framed is a page whose button can be put under somebody's cursor
+/// with something else drawn over it.
+fn unframeable(mut response: axum::response::Response) -> axum::response::Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    response
 }
 
 /// A `Response` for the mounted-or-not decision, so `main` reads as one line.
@@ -164,7 +187,13 @@ mod tests {
             "/api/rest/anything",
             "/mcp",
             "/auth/login",
-            "/auth/v1/oidc/authorize",
+            "/auth/session",
+            "/sso/login",
+            "/sso/callback",
+            "/oauth/authorize",
+            "/oauth/token",
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-protected-resource/mcp",
             "/healthz",
             "/readyz",
         ] {
@@ -173,22 +202,74 @@ mod tests {
     }
 
     /// And the panel's are the panel's, including the ones it reaches by a
-    /// whole page load: an emailed reset link and the account screen the login
-    /// hands over to are both navigations, not route changes.
+    /// whole page load: the login page a refused sign-in lands on and the page
+    /// an invitation link opens are both navigations, not route changes.
     #[test]
     fn the_panels_own_paths_reach_the_panel() {
         for path in [
             "/",
             "/index.html",
             "/assets/index-abc123.js",
-            "/idp/authorize",
-            "/idp/reset/u-1/link-1",
+            "/login",
+            "/signup",
+            "/connect",
+            "/.well-known/security.txt",
+            "/invitation/0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11",
             "/account",
             "/clients",
             "/users/42",
         ] {
             assert!(!is_engine_path(path), "{path} belongs to the panel");
         }
+    }
+
+    /// Every page of the panel says it may not be shown inside another page —
+    /// the consent screen is one button, and a framed button can be clicked
+    /// for somebody. Asserted through the router, so it is the pages as they
+    /// are served that carry it.
+    #[tokio::test]
+    async fn a_panel_page_refuses_to_be_framed() {
+        use tower::ServiceExt as _;
+
+        let dir = std::env::temp_dir().join(format!("donat-panel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><title>panel</title>",
+        )
+        .expect("an index");
+        let app: Router = serve(Router::new(), dir.to_str().expect("a path"));
+
+        for path in ["/", "/connect?client_id=x", "/index.html"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .expect("a request"),
+                )
+                .await
+                .expect("the panel answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                    .and_then(|value| value.to_str().ok()),
+                Some("frame-ancestors 'none'"),
+                "{path}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::X_FRAME_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("DENY"),
+                "{path}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A path that merely starts with the same letters is not a prefix match.

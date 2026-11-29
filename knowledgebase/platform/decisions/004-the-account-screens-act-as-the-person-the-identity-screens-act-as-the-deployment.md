@@ -1,10 +1,17 @@
 ---
-status: accepted
+status: superseded
 date: 2026-08-14
 tags: [platform, admin-panel, identity, authorization]
 ---
 
 # The account screens act as the person; the identity screens act as the deployment
+
+> **Superseded 2026-11-28** by
+> [[api-surfaces/decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]].
+> Its rule survives the change of mechanism: the account screen still acts as
+> the person and on nobody else — `POST /auth/password` changes the password
+> of the row the caller's session names and takes no user id — while managing
+> other people is a permission on a table.
 
 ## Context
 

@@ -1,0 +1,583 @@
+//! The session this engine issues for a user it signed in.
+//!
+//! A short-lived HS256 JWT. It names this deployment as its issuer, the user
+//! row as its subject, and carries exactly one role — the one the sign-in
+//! resolved — in the claims namespace every other token's session variables
+//! are read from. Its signature is verified by [`crate::jwt`], configured by
+//! [`super::AuthConfig::verifier`], like any other token's.
+//!
+//! What is particular to a session the engine issued is that the engine also
+//! holds the row it was issued for, so it can be ended before it expires:
+//! [`still_stands`] compares what the session says with what the row says
+//! now.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::{Value as Json, json};
+
+use super::config::AuthConfig;
+use super::users::{Standing, User};
+
+/// The claim session variables live under. The same namespace
+/// [`crate::jwt`] reads by default, so the verifier needs no mapping.
+const CLAIMS_NAMESPACE: &str = "https://donat.io/jwt/claims";
+
+/// The claims of a session for `user` under `role`, issued at `issued_at`.
+///
+/// `tenancy_variable` is the session variable a deployment's `tenancy.yaml`
+/// scopes on; the row's tenant is carried under it when the row has one. A
+/// deployment without tenancy passes `None` and the session says nothing
+/// about tenants.
+pub fn claims(
+    config: &AuthConfig,
+    user: &User,
+    role: &str,
+    tenancy_variable: Option<&str>,
+    issued_at: u64,
+) -> Json {
+    claims_for(config, user, role, tenancy_variable, issued_at, None)
+}
+
+/// The claim that says a session was handed to an application.
+///
+/// A session a person signed in for and one an application was handed are
+/// the same session for every permission — that is the point of them — and
+/// differ in exactly one respect: the things only the person may do. Allowing
+/// another application, and ending every session of the account, take a
+/// session that does not carry this claim. Without it, the token an
+/// application holds would do as well as the person's browser the moment it
+/// was sent as a cookie.
+const CLIENT_CLAIM: &str = "client_id";
+
+/// [`claims`], for a session handed to the application `client` when there is
+/// one.
+pub fn claims_for(
+    config: &AuthConfig,
+    user: &User,
+    role: &str,
+    tenancy_variable: Option<&str>,
+    issued_at: u64,
+    client: Option<&str>,
+) -> Json {
+    let mut variables = json!({
+        // One role, so there is nothing to select between and nothing a
+        // header could pick that the sign-in did not resolve.
+        "x-donat-allowed-roles": [role],
+        "x-donat-default-role": role,
+        "x-donat-user-id": user.user_id,
+    });
+    let mut claims = json!({
+        "iss": config.public_url,
+        "sub": user.user_id,
+        "iat": issued_at,
+        "exp": issued_at + config.session_seconds,
+    });
+    if let Some(tenant) = &user.tenant_id {
+        // Said twice: once where permissions read it, and once under a fixed
+        // name the liveness check can compare without knowing what a
+        // deployment called its variable.
+        claims["tenant"] = json!(tenant);
+        if let Some(variable) = tenancy_variable {
+            variables[variable.to_ascii_lowercase()] = json!(tenant);
+        }
+    }
+    if let Some(email) = &user.user_email {
+        claims["email"] = json!(email);
+    }
+    if let Some(client) = client {
+        claims[CLIENT_CLAIM] = json!(client);
+    }
+    claims[CLAIMS_NAMESPACE] = variables;
+    claims
+}
+
+/// Sign a session for `user` under `role`.
+pub fn mint(
+    config: &AuthConfig,
+    user: &User,
+    role: &str,
+    tenancy_variable: Option<&str>,
+    issued_at: u64,
+) -> String {
+    mint_for(config, user, role, tenancy_variable, issued_at, None)
+}
+
+/// Sign a session for `user` under `role`, handed to the application `client`
+/// when there is one.
+pub fn mint_for(
+    config: &AuthConfig,
+    user: &User,
+    role: &str,
+    tenancy_variable: Option<&str>,
+    issued_at: u64,
+    client: Option<&str>,
+) -> String {
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims_for(config, user, role, tenancy_variable, issued_at, client),
+        &jsonwebtoken::EncodingKey::from_secret(config.session_key()),
+    )
+    .expect("an HS256 token over a JSON object always encodes")
+}
+
+/// The payload of a JWT, read **without checking its signature**.
+///
+/// For two uses only. A token that arrived directly from a provider's token
+/// endpoint over a connection this engine opened, where the transport already
+/// says who sent it. And deciding *which verifier* a request's token goes to
+/// ([`issued_here`]) — after which it is verified, and nothing read here is
+/// believed until it has been.
+pub fn unverified_claims(token: &str) -> Option<Json> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    match serde_json::from_slice::<Json>(&bytes).ok()? {
+        Json::Object(claims) if !claims.is_empty() => Some(Json::Object(claims)),
+        _ => None,
+    }
+}
+
+/// Whether `token` claims to have been issued by this deployment.
+///
+/// A routing decision, not a trust decision: a token that says so is handed
+/// to this engine's own verifier, which refuses it unless this engine's key
+/// signed it. Saying so falsely gets a token refused, not accepted.
+pub fn issued_here(config: &AuthConfig, token: &str) -> bool {
+    unverified_claims(token)
+        .and_then(|claims| claims.get("iss").and_then(Json::as_str).map(str::to_string))
+        .is_some_and(|issuer| issuer == config.public_url)
+}
+
+/// What a verified session says about the row it was issued for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issued {
+    pub user_id: String,
+    pub role: String,
+    pub tenant: Option<String>,
+    pub issued_at: i64,
+    /// The application this session was handed to, or `None` for one a
+    /// person signed in for themselves.
+    pub client: Option<String>,
+}
+
+impl Issued {
+    /// Read from the payload of a token **whose signature was already
+    /// verified**, and the role that verification resolved.
+    pub fn from_verified(token: &str, role: &str) -> Option<Self> {
+        let claims = unverified_claims(token)?;
+        Some(Issued {
+            user_id: claims.get("sub")?.as_str()?.to_string(),
+            role: role.to_string(),
+            tenant: claims
+                .get("tenant")
+                .and_then(Json::as_str)
+                .map(str::to_string),
+            issued_at: claims.get("iat")?.as_i64()?,
+            // Present in any form, it is an application's: a claim that is
+            // there and unreadable is not read as absent.
+            client: claims.get(CLIENT_CLAIM).map(|client| match client {
+                Json::String(client) => client.clone(),
+                other => other.to_string(),
+            }),
+        })
+    }
+}
+
+/// Whether a session still describes its row.
+///
+/// The row must exist and not be blocked; it must still hold the role and the
+/// tenant the session was issued for — a session is not a way to keep a role
+/// somebody took away; and the session must not predate the moment the row's
+/// sessions were last ended.
+pub fn still_stands(issued: &Issued, standing: Option<&Standing>) -> bool {
+    let Some(standing) = standing else {
+        return false;
+    };
+    !standing.blocked
+        && standing.user_role.as_deref() == Some(issued.role.as_str())
+        && standing.tenant_id == issued.tenant
+        && issued.issued_at >= standing.sessions_valid_after
+}
+
+/// How long one answer about a row is reused.
+///
+/// The price of not asking the database on every request is that a block or
+/// a role change takes this long to bite, per replica.
+const STANDING_TTL: Duration = Duration::from_secs(5);
+/// Past this many remembered users the cache is emptied rather than grown.
+const STANDING_CAPACITY: usize = 20_000;
+
+/// Recent answers to "what does this user's row say".
+#[derive(Default)]
+pub struct Standings {
+    recent: Mutex<HashMap<String, (Instant, Option<Standing>)>>,
+}
+
+impl Standings {
+    /// A recent answer for `user_id`, if there is one.
+    pub fn recent(&self, user_id: &str) -> Option<Option<Standing>> {
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent
+            .get(user_id)
+            .filter(|(at, _)| at.elapsed() < STANDING_TTL)
+            .map(|(_, standing)| standing.clone())
+    }
+
+    pub fn remember(&self, user_id: &str, standing: Option<Standing>) {
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        if recent.len() >= STANDING_CAPACITY {
+            recent.clear();
+        }
+        recent.insert(user_id.to_string(), (Instant::now(), standing));
+    }
+
+    /// Drop what is remembered about `user_id`: this replica just changed the
+    /// row, and the next request should see it.
+    pub fn forget(&self, user_id: &str) {
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(user_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::config::test_config;
+    use super::*;
+    use crate::jwt::JwtConfig;
+
+    fn config(public_url: &str, key: &str) -> AuthConfig {
+        test_config(&[
+            ("DONAT_AUTH_PUBLIC_URL", public_url),
+            ("DONAT_AUTH_SESSION_KEY", key),
+            ("DONAT_AUTH_SESSION_DURATION", "1h"),
+        ])
+    }
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+    const URL: &str = "https://app.example.com";
+
+    fn user() -> User {
+        User {
+            user_id: "user-1".to_string(),
+            sso_user_id: Some("subject-1".to_string()),
+            user_email: Some("ada@example.test".to_string()),
+            user_alias: None,
+            user_role: Some("operator".to_string()),
+            tenant_id: None,
+            blocked: false,
+            sessions_valid_from: 1,
+            sso_role: None,
+        }
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs()
+    }
+
+    #[test]
+    fn a_session_names_the_deployment_the_user_and_exactly_one_role() {
+        assert_eq!(
+            claims(&config(URL, KEY), &user(), "operator", None, 1_000),
+            json!({
+                "iss": "https://app.example.com",
+                "sub": "user-1",
+                "iat": 1_000,
+                "exp": 4_600,
+                "email": "ada@example.test",
+                "https://donat.io/jwt/claims": {
+                    "x-donat-allowed-roles": ["operator"],
+                    "x-donat-default-role": "operator",
+                    "x-donat-user-id": "user-1",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_tenant_is_carried_under_the_variable_the_deployment_scopes_on() {
+        let mut tenanted = user();
+        tenanted.tenant_id = Some("store-7".to_string());
+        let with = claims(
+            &config(URL, KEY),
+            &tenanted,
+            "operator",
+            Some("X-Donat-Tenant-Id"),
+            1_000,
+        );
+        assert_eq!(with["tenant"], json!("store-7"));
+        assert_eq!(
+            with["https://donat.io/jwt/claims"]["x-donat-tenant-id"],
+            json!("store-7")
+        );
+        // A deployment without tenancy has no variable to carry it under, and
+        // a user without a tenant has nothing to carry.
+        let no_variable = claims(&config(URL, KEY), &tenanted, "operator", None, 1_000);
+        assert_eq!(
+            no_variable["https://donat.io/jwt/claims"]
+                .as_object()
+                .expect("variables")
+                .len(),
+            3
+        );
+        let no_tenant = claims(
+            &config(URL, KEY),
+            &user(),
+            "operator",
+            Some("x-donat-tenant-id"),
+            1_000,
+        );
+        assert!(no_tenant.get("tenant").is_none());
+        assert!(
+            no_tenant["https://donat.io/jwt/claims"]
+                .get("x-donat-tenant-id")
+                .is_none()
+        );
+    }
+
+    /// The property the whole design rests on: what this module signs, the
+    /// ordinary token verifier accepts — under the role that was signed and
+    /// under no other.
+    #[test]
+    fn the_ordinary_verifier_accepts_a_minted_session_under_its_role_only() {
+        let config = config(URL, KEY);
+        let verifier = JwtConfig::from_env_value(&config.verifier()).expect("a usable verifier");
+        let mut tenanted = user();
+        tenanted.tenant_id = Some("store-7".to_string());
+        let token = mint(
+            &config,
+            &tenanted,
+            "operator",
+            Some("x-donat-tenant-id"),
+            now(),
+        );
+
+        let session = verifier.session(&token, None, false).expect("verifies");
+        assert_eq!(session.role, "operator");
+        assert_eq!(
+            session.vars.get("x-donat-user-id").map(String::as_str),
+            Some("user-1")
+        );
+        assert_eq!(
+            session.vars.get("x-donat-tenant-id").map(String::as_str),
+            Some("store-7")
+        );
+        assert!(
+            verifier.session(&token, Some("auditor"), false).is_err(),
+            "a role the session was not issued for cannot be selected"
+        );
+    }
+
+    #[test]
+    fn a_session_signed_with_another_key_or_for_another_deployment_is_refused() {
+        let ours = config(URL, KEY);
+        let verifier = JwtConfig::from_env_value(&ours.verifier()).expect("a usable verifier");
+
+        let other_key = config(URL, "ffffffffffffffffffffffffffffffff");
+        assert!(
+            verifier
+                .session(
+                    &mint(&other_key, &user(), "operator", None, now()),
+                    None,
+                    false
+                )
+                .is_err()
+        );
+        let other_deployment = config("https://other.example.com", KEY);
+        assert!(
+            verifier
+                .session(
+                    &mint(&other_deployment, &user(), "operator", None, now()),
+                    None,
+                    false
+                )
+                .is_err(),
+            "the issuer is checked, so a shared key does not make two deployments one"
+        );
+    }
+
+    #[test]
+    fn an_expired_session_is_refused() {
+        let config = config(URL, KEY);
+        let verifier = JwtConfig::from_env_value(&config.verifier()).expect("a usable verifier");
+        // Issued two hours ago with a one-hour lifetime.
+        let token = mint(&config, &user(), "operator", None, now() - 7_200);
+        assert!(verifier.session(&token, None, false).is_err());
+    }
+
+    #[test]
+    fn a_payload_is_read_from_a_token_and_nothing_else() {
+        let token = mint(&config(URL, KEY), &user(), "operator", None, 1_000);
+        assert_eq!(
+            unverified_claims(&token).expect("a payload")["sub"],
+            json!("user-1")
+        );
+        for not_a_token in ["", "opaque-access-token", "a.b.c", "a.e30.c", "a.W10.c"] {
+            assert_eq!(unverified_claims(not_a_token), None, "{not_a_token:?}");
+        }
+    }
+
+    #[test]
+    fn a_token_is_routed_here_only_when_it_names_this_deployment() {
+        let ours = config(URL, KEY);
+        assert!(issued_here(
+            &ours,
+            &mint(&ours, &user(), "operator", None, 1_000)
+        ));
+        let elsewhere = config("https://other.example.com", KEY);
+        assert!(!issued_here(
+            &ours,
+            &mint(&elsewhere, &user(), "operator", None, 1_000)
+        ));
+        assert!(!issued_here(&ours, "opaque-token"));
+        assert!(!issued_here(&ours, ""));
+    }
+
+    fn issued(role: &str, tenant: Option<&str>, at: i64) -> Issued {
+        Issued {
+            user_id: "user-1".to_string(),
+            role: role.to_string(),
+            tenant: tenant.map(str::to_string),
+            issued_at: at,
+            client: None,
+        }
+    }
+
+    /// A session handed to an application says so, in a claim this engine
+    /// signed — and one a person signed in for does not. It is the only
+    /// difference between them, and it is what the routes only a person may
+    /// use read: the same token sent as a cookie is still the application's.
+    #[test]
+    fn a_session_handed_to_an_application_says_whose_it_is() {
+        let config = config(URL, KEY);
+        let verifier = JwtConfig::from_env_value(&config.verifier()).expect("a usable verifier");
+
+        let theirs = mint(&config, &user(), "operator", None, now());
+        let own = Issued::from_verified(&theirs, "operator").expect("a session");
+        assert_eq!(own.client, None);
+
+        let handed = mint_for(
+            &config,
+            &user(),
+            "operator",
+            None,
+            now(),
+            Some("0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11"),
+        );
+        let application = Issued::from_verified(&handed, "operator").expect("a session");
+        assert_eq!(
+            application.client.as_deref(),
+            Some("0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11")
+        );
+        // Otherwise the same session: the same person, the same role, and the
+        // ordinary verifier takes it.
+        assert_eq!(application.user_id, own.user_id);
+        assert_eq!(
+            verifier
+                .session(&handed, None, false)
+                .expect("a verified session")
+                .role,
+            "operator"
+        );
+
+        // A claim that is there in a shape nobody expected is still there.
+        let mut odd = claims(&config, &user(), "operator", None, now());
+        odd["client_id"] = serde_json::json!(7);
+        let odd = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &odd,
+            &jsonwebtoken::EncodingKey::from_secret(config.session_key()),
+        )
+        .expect("a token");
+        assert!(
+            Issued::from_verified(&odd, "operator")
+                .expect("a session")
+                .client
+                .is_some()
+        );
+    }
+
+    fn standing(role: Option<&str>) -> Standing {
+        Standing {
+            user_role: role.map(str::to_string),
+            tenant_id: None,
+            blocked: false,
+            sessions_valid_after: 0,
+        }
+    }
+
+    #[test]
+    fn what_a_verified_session_says_is_read_back_from_it() {
+        let mut tenanted = user();
+        tenanted.tenant_id = Some("store-7".to_string());
+        let token = mint(&config(URL, KEY), &tenanted, "operator", None, 1_000);
+        assert_eq!(
+            Issued::from_verified(&token, "operator"),
+            Some(issued("operator", Some("store-7"), 1_000))
+        );
+        assert_eq!(Issued::from_verified("not-a-token", "operator"), None);
+    }
+
+    #[test]
+    fn a_session_stands_while_its_row_still_says_what_it_says() {
+        let session = issued("operator", None, 1_000);
+        assert!(still_stands(&session, Some(&standing(Some("operator")))));
+
+        assert!(!still_stands(&session, None), "the row is gone");
+        assert!(
+            !still_stands(&session, Some(&standing(Some("auditor")))),
+            "the role was changed"
+        );
+        assert!(
+            !still_stands(&session, Some(&standing(None))),
+            "the role was taken away"
+        );
+        let blocked = Standing {
+            blocked: true,
+            ..standing(Some("operator"))
+        };
+        assert!(!still_stands(&session, Some(&blocked)));
+        let moved = Standing {
+            tenant_id: Some("store-9".to_string()),
+            ..standing(Some("operator"))
+        };
+        assert!(!still_stands(&session, Some(&moved)), "the tenant changed");
+        let ended = Standing {
+            sessions_valid_after: 1_001,
+            ..standing(Some("operator"))
+        };
+        assert!(
+            !still_stands(&session, Some(&ended)),
+            "issued before sessions were ended"
+        );
+        let same_second = Standing {
+            sessions_valid_after: 1_000,
+            ..standing(Some("operator"))
+        };
+        assert!(still_stands(&session, Some(&same_second)));
+    }
+
+    #[test]
+    fn a_remembered_standing_is_reused_until_it_is_forgotten() {
+        let standings = Standings::default();
+        assert_eq!(standings.recent("user-1"), None);
+        standings.remember("user-1", Some(standing(Some("operator"))));
+        assert_eq!(
+            standings.recent("user-1"),
+            Some(Some(standing(Some("operator"))))
+        );
+        // A row that is gone is remembered as gone, not as unknown.
+        standings.remember("user-2", None);
+        assert_eq!(standings.recent("user-2"), Some(None));
+        standings.forget("user-1");
+        assert_eq!(standings.recent("user-1"), None);
+    }
+}

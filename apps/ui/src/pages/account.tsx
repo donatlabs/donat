@@ -1,20 +1,4 @@
-/**
- * The account, in this panel.
- *
- * The provider ships a page for this and sends people to it from three places:
- * a login that needs a second factor, one that needs the account updated, and
- * its own menus. All three land here instead. Nothing about the protocol
- * changes — these are its endpoints, called with the session cookie of the
- * browser that signed in, so the provider still decides what somebody may do
- * to their own record. What changes is that it looks like the rest of the
- * panel and is reached without leaving it.
- *
- * This screen acts as a *person*. The `Identity` screens act as the
- * deployment, through the engine and its API key. Keeping the two apart is
- * deliberate: nothing here can reach an account other than the caller's own,
- * because the only thing it holds is that person's own session.
- */
-import { useCallback, useEffect, useState, type ReactElement } from 'react';
+import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import {
   Badge,
   Button,
@@ -26,315 +10,298 @@ import {
   CardTitle,
   Input,
   Label,
-  Separator,
 } from '@refinest/ui-shadcn';
-
+import { useAuth } from '../auth/auth-context';
 import {
-  AccountClient,
-  policyFailures,
-  type Account,
-  type PasswordPolicy,
-  type Passkey,
-} from '../idp/account';
-import { createPasskey, passkeysAvailable, type CredentialCreation } from '../idp/webauthn';
+  changePassword,
+  explainFailure,
+  loadLoginOptions,
+  passwordHint,
+  signOutEverywhere,
+} from '../auth/login-api';
+import type { SessionState } from '../auth/session';
 
-const when = (seconds?: number) =>
-  seconds ? new Date(seconds * 1000).toLocaleString() : undefined;
+/**
+ * The signed-in person's own account.
+ *
+ * Inside the shell, because it is about a session and there is none to talk
+ * about without one. It acts on the caller and on nobody else: the engine
+ * takes no user id on `/auth/password` — the account is whichever one the
+ * session cookie names — so nothing typed here can reach another person's.
+ * Managing *other* people is the Users screen, which is an ordinary table
+ * under an ordinary permission.
+ *
+ * What it offers follows what the engine says about the account. A password
+ * can be changed only where there is one; somebody who signs in through a
+ * provider is told that instead of being shown a form the engine would
+ * refuse. And a session the engine did not issue — a token from another
+ * issuer — names a role and no person, so there is no account here to show.
+ */
 
-export interface AccountScreenProps {
-  client?: AccountClient;
-}
+/** On this screen the credential in question is always the current password. */
+const HERE: Record<string, string> = {
+  invalid_credentials: 'The current password is wrong.',
+  not_signed_in: 'You are no longer signed in. Sign in again to change the password.',
+};
 
-export function AccountScreen({ client: given }: AccountScreenProps = {}): ReactElement {
-  const [client] = useState(() => given ?? new AccountClient());
-  const [loading, setLoading] = useState(true);
+function PasswordForm({ minLength }: { minLength: number | null }): ReactElement {
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [repeat, setRepeat] = useState('');
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [account, setAccount] = useState<Account | undefined>();
-  const [policy, setPolicy] = useState<PasswordPolicy | undefined>();
-  const [passkeys, setPasskeys] = useState<Passkey[]>([]);
 
-  const [givenName, setGivenName] = useState('');
-  const [familyName, setFamilyName] = useState('');
-  const [password, setPassword] = useState('');
-  const [repeat, setRepeat] = useState('');
-  const [keyName, setKeyName] = useState('');
+  const hint = passwordHint(minLength);
+  const mismatch = repeat !== '' && next !== repeat;
+  const ready = current !== '' && next !== '' && next === repeat;
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      await changePassword({ currentPassword: current, newPassword: next });
+      setCurrent('');
+      setNext('');
+      setRepeat('');
+      // The engine ended every session issued before the change and gave this
+      // browser a new one, which is worth saying: it is why a phone signed in
+      // to the same account has just been signed out.
+      setNotice('The password is changed. Every other session of this account has ended.');
+    } catch (cause: unknown) {
+      setError(explainFailure(cause, HERE));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={submit} noValidate>
+      <CardContent className="grid gap-4 sm:grid-cols-2">
+        <div className="grid gap-2 sm:col-span-2">
+          <Label htmlFor="account-current-password">Current password</Label>
+          <Input
+            id="account-current-password"
+            type="password"
+            autoComplete="current-password"
+            data-testid="account-current-password"
+            value={current}
+            onChange={(event) => setCurrent(event.target.value)}
+          />
+        </div>
+        <div className="grid gap-2">
+          <Label htmlFor="account-new-password">New password</Label>
+          <Input
+            id="account-new-password"
+            type="password"
+            autoComplete="new-password"
+            data-testid="account-new-password"
+            value={next}
+            onChange={(event) => setNext(event.target.value)}
+          />
+        </div>
+        <div className="grid gap-2">
+          <Label htmlFor="account-repeat-password">Again</Label>
+          <Input
+            id="account-repeat-password"
+            type="password"
+            autoComplete="new-password"
+            data-testid="account-repeat-password"
+            value={repeat}
+            onChange={(event) => setRepeat(event.target.value)}
+          />
+        </div>
+        {hint && <p className="text-muted-foreground text-sm sm:col-span-2">{hint}</p>}
+        {/* Typed twice because a mistyped one is not recoverable from here:
+            there is no reset link to fall back on. */}
+        {mismatch && (
+          <p className="text-destructive text-sm sm:col-span-2" data-testid="account-mismatch">
+            Those two do not match.
+          </p>
+        )}
+        {error && (
+          <p
+            role="alert"
+            className="font-medium text-destructive text-sm sm:col-span-2"
+            data-testid="account-error"
+          >
+            {error}
+          </p>
+        )}
+        {notice && (
+          <p
+            role="status"
+            className="text-emerald-600 text-sm sm:col-span-2"
+            data-testid="account-notice"
+          >
+            {notice}
+          </p>
+        )}
+      </CardContent>
+      <CardFooter>
+        <Button type="submit" disabled={busy || !ready} data-testid="account-save-password">
+          {busy ? 'Changing…' : 'Change the password'}
+        </Button>
+      </CardFooter>
+    </form>
+  );
+}
+
+/**
+ * Ending every session of the account, wherever it is held.
+ *
+ * Signing out forgets this browser's cookie. This is for the other case —
+ * a laptop left somewhere, an application connected and regretted — and for
+ * somebody with no password to change, who has no other way to do it. The
+ * engine moves forward the moment the account's sessions are valid from, so
+ * every browser and every connected application has to sign in again; this
+ * browser goes with them, which is why it ends on the sign-in screen.
+ */
+function SignOutEverywhere(): ReactElement {
+  const auth = useAuth();
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
-  const load = useCallback(async () => {
-    const session = await client.session();
-    const [record, rules] = await Promise.all([client.account(session.user_id), client.policy()]);
-    setAccount(record);
-    setGivenName(record.given_name ?? '');
-    setFamilyName(record.family_name ?? '');
-    // A deployment may serve no passkeys at all; that is not an error here.
-    setPasskeys(await client.passkeys(session.user_id).catch(() => []));
-    setPolicy(rules);
-  }, [client]);
+  const end = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      await signOutEverywhere();
+      // The engine has already ended this session; leave the way signing out
+      // always leaves, so whatever the shell cached goes with it.
+      auth.signOut();
+    } catch (cause: unknown) {
+      setError(explainFailure(cause, HERE));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Sign out everywhere</CardTitle>
+        <CardDescription>
+          Ends every session of this account: other browsers, and every application you allowed
+          to act as you. Each has to sign in, or be allowed, again.
+        </CardDescription>
+      </CardHeader>
+      {error && (
+        <CardContent>
+          <p
+            role="alert"
+            className="font-medium text-destructive text-sm"
+            data-testid="account-everywhere-error"
+          >
+            {error}
+          </p>
+        </CardContent>
+      )}
+      <CardFooter>
+        <Button
+          variant="destructive"
+          disabled={busy}
+          data-testid="account-sign-out-everywhere"
+          onClick={end}
+        >
+          {busy ? 'Signing out…' : 'Sign out everywhere'}
+        </Button>
+      </CardFooter>
+    </Card>
+  );
+}
+
+export function AccountScreen(): ReactElement {
+  const auth = useAuth();
+  const [session, setSession] = useState<SessionState | undefined>();
+  const [minLength, setMinLength] = useState<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void load()
-      .catch((cause: unknown) => {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause));
+    void auth.session().then((answer) => {
+      if (!cancelled) setSession(answer);
+    });
+    // Only for the sentence under the field. A deployment that cannot say is
+    // not an error on this screen; the engine still enforces its minimum.
+    loadLoginOptions()
+      .then((options) => {
+        if (!cancelled) setMinLength(options?.passwordMinLength ?? null);
       })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [load]);
+  }, [auth]);
 
-  const act = useCallback(
-    async (what: () => Promise<string>) => {
-      setError('');
-      setNotice('');
-      setBusy(true);
-      try {
-        setNotice(await what());
-      } catch (cause: unknown) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [],
-  );
-
-  const saveProfile = () =>
-    void act(async () => {
-      if (!account) throw new Error('Nothing loaded.');
-      const updated = await client.update(account.id, {
-        email: account.email,
-        given_name: givenName,
-        family_name: familyName,
-      });
-      setAccount(updated);
-      return 'Saved.';
-    });
-
-  const failures = policy ? policyFailures(password, policy) : [];
-  const passwordReady = password.length > 0 && password === repeat && failures.length === 0;
-
-  const changePassword = () =>
-    void act(async () => {
-      if (!account) throw new Error('Nothing loaded.');
-      await client.update(account.id, { email: account.email, password });
-      setPassword('');
-      setRepeat('');
-      return 'That password is now in force.';
-    });
-
-  const enrol = () =>
-    void act(async () => {
-      if (!account) throw new Error('Nothing loaded.');
-      const name = keyName.trim() || 'passkey';
-      const challenge = (await client.passkeyStart(account.id, name)) as CredentialCreation;
-      const created = await createPasskey(challenge);
-      await client.passkeyFinish(account.id, name, created);
-      setPasskeys(await client.passkeys(account.id));
-      setKeyName('');
-      return `"${name}" is enrolled.`;
-    });
-
-  const forget = (name: string) =>
-    void act(async () => {
-      if (!account) throw new Error('Nothing loaded.');
-      await client.passkeyDelete(account.id, name);
-      setPasskeys(await client.passkeys(account.id));
-      return `"${name}" is gone.`;
-    });
-
-  if (loading) {
-    return <div className="text-muted-foreground p-6">Loading…</div>;
+  if (!session) {
+    return <div className="p-6 text-muted-foreground">Loading…</div>;
   }
 
-  if (!account) {
-    return (
-      <div className="p-6" data-testid="account-error">
-        <p className="text-destructive text-sm">{error || 'That account could not be read.'}</p>
-      </div>
-    );
-  }
+  const { user } = session;
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-6 p-6" data-testid="account">
       <div>
-        <h1 className="text-2xl font-semibold">Your account</h1>
-        <p className="text-muted-foreground text-sm">{account.email}</p>
-        <div className="mt-2 flex flex-wrap gap-1">
-          {(account.roles ?? []).map((role) => (
-            <Badge key={role} variant="secondary">
-              {role}
+        <h1 className="font-semibold text-2xl">Your account</h1>
+        {user ? (
+          <>
+            {user.name && <p data-testid="account-name">{user.name}</p>}
+            <p className="text-muted-foreground text-sm" data-testid="account-email">
+              {user.email ?? 'No email address on this account.'}
+            </p>
+          </>
+        ) : (
+          <p className="text-muted-foreground text-sm" data-testid="account-external">
+            This session was not signed in by this deployment's own login: it carries a token
+            issued somewhere else, so there is no account here to show or change.
+          </p>
+        )}
+        {session.role && (
+          <div className="mt-2">
+            <Badge variant="secondary" data-testid="account-role">
+              {session.role}
             </Badge>
-          ))}
-        </div>
+          </div>
+        )}
       </div>
 
-      {error && (
-        <p className="text-destructive text-sm" data-testid="account-error">
-          {error}
-        </p>
-      )}
-      {notice && (
-        <p className="text-sm text-emerald-600" data-testid="account-notice">
-          {notice}
-        </p>
-      )}
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Profile</CardTitle>
-          <CardDescription>
-            What this deployment shows other people. Your email is changed by the deployment.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4 sm:grid-cols-2">
-          <div className="grid gap-2">
-            <Label htmlFor="given-name">First name</Label>
-            <Input
-              id="given-name"
-              data-testid="account-given-name"
-              value={givenName}
-              onChange={(event) => setGivenName(event.target.value)}
-            />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="family-name">Last name</Label>
-            <Input
-              id="family-name"
-              data-testid="account-family-name"
-              value={familyName}
-              onChange={(event) => setFamilyName(event.target.value)}
-            />
-          </div>
-        </CardContent>
-        <CardFooter>
-          <Button onClick={saveProfile} disabled={busy} data-testid="account-save-profile">
-            Save
-          </Button>
-        </CardFooter>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Password</CardTitle>
-          <CardDescription>
-            {policy
-              ? `At least ${policy.length_min} characters.`
-              : 'The deployment sets what a password has to be.'}
-            {account.password_expires
-              ? ` This one expires ${when(account.password_expires)}.`
-              : ''}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4 sm:grid-cols-2">
-          <div className="grid gap-2">
-            <Label htmlFor="new-password">New password</Label>
-            <Input
-              id="new-password"
-              type="password"
-              autoComplete="new-password"
-              data-testid="account-password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-            />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="repeat-password">Again</Label>
-            <Input
-              id="repeat-password"
-              type="password"
-              autoComplete="new-password"
-              data-testid="account-password-repeat"
-              value={repeat}
-              onChange={(event) => setRepeat(event.target.value)}
-            />
-          </div>
-          {/* Every reason at once: a form that reports one at a time makes
-              somebody guess how many are left. */}
-          {password && failures.length > 0 && (
-            <p className="text-muted-foreground text-sm sm:col-span-2" data-testid="account-policy">
-              Needs {failures.join(', ')}.
-            </p>
-          )}
-          {repeat && password !== repeat && (
-            <p className="text-destructive text-sm sm:col-span-2" data-testid="account-mismatch">
-              Those two do not match.
-            </p>
-          )}
-        </CardContent>
-        <CardFooter>
-          <Button
-            onClick={changePassword}
-            disabled={busy || !passwordReady}
-            data-testid="account-save-password"
-          >
-            Change it
-          </Button>
-        </CardFooter>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Passkeys</CardTitle>
-          <CardDescription>
-            A key on a device you hold. Some applications require one before they let you in.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {passkeys.length === 0 && (
-            <p className="text-muted-foreground text-sm" data-testid="account-no-passkeys">
-              None enrolled.
-            </p>
-          )}
-          {passkeys.map((key) => (
-            <div key={key.name} data-testid={`account-passkey-${key.name}`}>
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-sm font-medium">{key.name}</p>
-                  <p className="text-muted-foreground text-xs">
-                    Added {when(key.registered)}
-                    {key.last_used ? ` · last used ${when(key.last_used)}` : ''}
-                  </p>
-                </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => forget(key.name)}
-                  data-testid={`account-forget-${key.name}`}
-                >
-                  Remove
-                </Button>
-              </div>
-              <Separator className="mt-3" />
-            </div>
-          ))}
-          {passkeysAvailable() ? (
-            <div className="flex items-end gap-2">
-              <div className="grid flex-1 gap-2">
-                <Label htmlFor="key-name">Name a new key</Label>
-                <Input
-                  id="key-name"
-                  placeholder="This laptop"
-                  data-testid="account-key-name"
-                  value={keyName}
-                  onChange={(event) => setKeyName(event.target.value)}
-                />
-              </div>
-              <Button onClick={enrol} disabled={busy} data-testid="account-enrol">
-                Add a passkey
-              </Button>
-            </div>
+      {user && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Password</CardTitle>
+            <CardDescription>
+              {user.password
+                ? 'Changing it signs this account out everywhere else.'
+                : 'This account signs in through a provider and has no password here.'}
+            </CardDescription>
+          </CardHeader>
+          {user.password ? (
+            <PasswordForm minLength={minLength} />
           ) : (
-            <p className="text-muted-foreground text-sm">
-              This browser cannot hold a passkey.
-            </p>
+            <CardContent>
+              <p className="text-muted-foreground text-sm" data-testid="account-no-password">
+                To change how you sign in, change it at the provider you sign in with.
+              </p>
+            </CardContent>
           )}
-        </CardContent>
+        </Card>
+      )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Sign out</CardTitle>
+          <CardDescription>Ends this browser's session and nothing else.</CardDescription>
+        </CardHeader>
+        <CardFooter>
+          <Button variant="outline" data-testid="account-sign-out" onClick={() => auth.signOut()}>
+            Sign out
+          </Button>
+        </CardFooter>
       </Card>
+
+      {/* Only an account this deployment keeps has sessions it can end. */}
+      {user && <SignOutEverywhere />}
     </div>
   );
 }

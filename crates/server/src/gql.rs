@@ -245,38 +245,28 @@ pub fn backend_only_requested(headers: &HeaderMap) -> Result<bool, Json> {
     }
 }
 
-/// Find the token a request carries.
+/// Find the token a request carries for an outside issuer's verification.
 ///
-/// The configured location is tried first. When the deployment also runs the
-/// engine's own login, the session cookie that login writes is tried after it:
-/// a deployment with both a browser panel and API clients has tokens arriving
-/// two ways, and its `claims_map` is the same either way. This adds no trust —
-/// the cookie is only consulted when this engine set it, and the token in it
-/// is verified exactly like one from a header.
-fn token_from_request(
-    headers: &HeaderMap,
-    location: &crate::jwt::TokenLocation,
-    oidc: Option<&crate::oidc::OidcConfig>,
-) -> Option<String> {
-    let cookie_named = |name: &str| {
-        headers
-            .get("cookie")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|cookies| crate::oidc::cookie_value(cookies, name))
-    };
-    let configured = match location {
+/// Wherever `DONAT_GRAPHQL_JWT_SECRET` says: a bearer header unless it names
+/// a cookie or a custom header. The engine's own session cookie is not looked
+/// at here — a session this engine issued is recognised and verified in
+/// [`crate::auth::resolve`] before this is reached.
+fn token_from_request(headers: &HeaderMap, location: &crate::jwt::TokenLocation) -> Option<String> {
+    match location {
         crate::jwt::TokenLocation::Authorization => headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string),
-        crate::jwt::TokenLocation::Cookie(name) => cookie_named(name),
+        crate::jwt::TokenLocation::Cookie(name) => headers
+            .get("cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|cookies| crate::auth::flow::cookie_value(cookies, name)),
         crate::jwt::TokenLocation::CustomHeader(name) => headers
             .get(name.to_ascii_lowercase().as_str())
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
-    };
-    configured.or_else(|| oidc.and_then(|oidc| cookie_named(&oidc.cookie)))
+    }
 }
 
 /// The caller's tenant, when the deployment declares one.
@@ -394,6 +384,38 @@ pub async fn resolve_session_with_origin(
 ) -> Result<(Session, SessionOrigin), (axum::http::StatusCode, Json)> {
     let backend_request =
         backend_only_requested(headers).map_err(|e| (axum::http::StatusCode::OK, e))?;
+    let requested = headers
+        .get("x-donat-role")
+        .or_else(|| headers.get("x-hasura-role"))
+        .and_then(|v| v.to_str().ok());
+    // A session this engine issued is recognised first, by the issuer the
+    // token names, and verified by this engine's own key. It is asked before
+    // the hook and before an outside issuer's configuration so that which of
+    // them answers is decided by the token, not by evaluation order — and a
+    // session of ours that is forged, expired or ended is refused here rather
+    // than handed on to become somebody else's problem, or an anonymous
+    // request.
+    if let Some(own) = crate::auth::resolve(state, headers, requested, backend_request).await {
+        return match own {
+            Ok(own) => Ok((
+                Session {
+                    role: own.role,
+                    vars: own.vars,
+                    backend_request,
+                },
+                SessionOrigin::Authenticated,
+            )),
+            Err(e) => Err((
+                axum::http::StatusCode::OK,
+                json!({
+                    "errors": [{
+                        "extensions": { "path": "$", "code": e.code },
+                        "message": e.message,
+                    }]
+                }),
+            )),
+        };
+    }
     if let Some((url, mode)) = &state.auth_hook {
         return webhook_session(state, url, mode, headers)
             .await
@@ -408,7 +430,7 @@ pub async fn resolve_session_with_origin(
             });
     }
     if let Some(jwt) = &state.jwt {
-        let token = token_from_request(headers, &jwt.header, state.oidc.as_ref());
+        let token = token_from_request(headers, &jwt.header);
         let Some(token) = token else {
             if let Some(role) = &state.unauthorized_role {
                 return Ok((
@@ -430,10 +452,6 @@ pub async fn resolve_session_with_origin(
                 }),
             ));
         };
-        let requested = headers
-            .get("x-donat-role")
-            .or_else(|| headers.get("x-hasura-role"))
-            .and_then(|v| v.to_str().ok());
         return match jwt.session(&token, requested, backend_request) {
             Ok(sess) => Ok((
                 Session {
@@ -2143,40 +2161,33 @@ mod tests {
     }
 
     #[test]
-    fn a_token_is_found_where_it_was_configured_and_in_the_login_cookie() {
+    fn a_token_is_found_where_it_was_configured_and_nowhere_else() {
         use crate::jwt::TokenLocation;
-        let oidc = crate::oidc::OidcConfig::from_env_value(
-            r#"{"authorization_endpoint":"https://i/a","token_endpoint":"https://i/t","client_id":"c","redirect_uri":"https://a/auth/callback","cookie":"donat_session"}"#,
-        )
-        .expect("a valid configuration");
-
-        // The configured location wins.
-        let bearer = headers(&[("authorization", "Bearer FROM_HEADER")]);
-        assert_eq!(
-            token_from_request(&bearer, &TokenLocation::Authorization, Some(&oidc)).as_deref(),
-            Some("FROM_HEADER")
-        );
-
-        // A deployment that also runs the login accepts the cookie that login
-        // wrote, so a browser and an API client can share one configuration.
-        let cookie = headers(&[("cookie", "other=1; donat_session=FROM_COOKIE")]);
-        assert_eq!(
-            token_from_request(&cookie, &TokenLocation::Authorization, Some(&oidc)).as_deref(),
-            Some("FROM_COOKIE")
-        );
-        // Without the login configured, that cookie is just a cookie.
-        assert_eq!(
-            token_from_request(&cookie, &TokenLocation::Authorization, None),
-            None
-        );
-        // And the header still wins when both are present.
         let both = headers(&[
             ("authorization", "Bearer FROM_HEADER"),
-            ("cookie", "donat_session=FROM_COOKIE"),
+            ("cookie", "other=1; donat_session=FROM_COOKIE"),
+            ("x-token", "FROM_CUSTOM"),
         ]);
         assert_eq!(
-            token_from_request(&both, &TokenLocation::Authorization, Some(&oidc)).as_deref(),
+            token_from_request(&both, &TokenLocation::Authorization).as_deref(),
             Some("FROM_HEADER")
+        );
+        assert_eq!(
+            token_from_request(&both, &TokenLocation::Cookie("donat_session".to_string()))
+                .as_deref(),
+            Some("FROM_COOKIE")
+        );
+        assert_eq!(
+            token_from_request(&both, &TokenLocation::CustomHeader("X-Token".to_string()))
+                .as_deref(),
+            Some("FROM_CUSTOM")
+        );
+        // A cookie is not a bearer: a deployment that reads the header does
+        // not find a token in a cookie it never asked for.
+        let cookie_only = headers(&[("cookie", "donat_session=FROM_COOKIE")]);
+        assert_eq!(
+            token_from_request(&cookie_only, &TokenLocation::Authorization),
+            None
         );
     }
 
@@ -2846,7 +2857,7 @@ mod tests {
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: "postgres://unused".to_string(),
             unauthorized_role: None,
-            oidc: None,
+            auth: None,
             stringify_numerics: false,
             infer_function_permissions: true,
             jwt: None,

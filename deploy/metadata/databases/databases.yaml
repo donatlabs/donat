@@ -1,9 +1,10 @@
-# One source, and nothing in it.
+# One source, and the people in it.
 #
-# This example has no application tables — its only resource is the identity
-# provider's own accounts, which are not rows here (see ../actions.yaml). The
-# source still exists because the engine keeps its own schema in a database:
-# cron state, the event log, durable process journals.
+# This deployment has no application tables. What it tracks is the engine's own
+# two tables of people — who may sign in, and who has been invited — so that
+# the operator has somebody to manage and the panel has something to show. The
+# engine's other tables (cron state, the event log, durable process journals)
+# live in the same database and are tracked by nobody.
 - name: default
   kind: postgres
   configuration:

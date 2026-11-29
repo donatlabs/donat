@@ -11,7 +11,6 @@
 //! admin connection in `PG_URL`), so suites are hermetic and parallel-safe.
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,6 +21,7 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value as Json, json};
 
 mod action_webhook;
+pub mod browser;
 pub mod cron_webhook;
 pub mod idp_stub;
 pub mod object_store;
@@ -512,9 +512,16 @@ fn wait_for_engine_health(
 ) -> Option<String> {
     let deadline = Instant::now() + ENGINE_HEALTH_DEADLINE;
     loop {
-        if engine_is_healthy(client, &proc.base_url) {
-            return None;
-        }
+        let healthy = engine_is_healthy(client, &proc.base_url);
+        // Asked after the probe, and whatever the probe said. A healthy
+        // answer on this port may be another process's: an engine that lost
+        // the bind exits, and one that has exited by now is caught here
+        // rather than believed. It is not a proof — an engine still on its
+        // way out passes — and it is not what keeps two engines off one
+        // port; the single allocator (`free_port`) is. This is what turns the
+        // case the allocator cannot see, a port taken by something else
+        // entirely, from a stand quietly using a stranger's engine into a
+        // failure that says so.
         match proc.child.try_wait() {
             Ok(Some(status)) => {
                 return Some(format!("exited before becoming healthy with {status}"));
@@ -523,6 +530,9 @@ fn wait_for_engine_health(
             Err(error) => {
                 return Some(format!("could not check engine process status: {error}"));
             }
+        }
+        if healthy {
+            return None;
         }
         if Instant::now() >= deadline {
             return Some("did not become healthy before the startup deadline".to_string());
@@ -827,26 +837,13 @@ impl Drop for SuiteDatabase {
 
 static NEXT_DATABASE: AtomicU32 = AtomicU32::new(0);
 
+/// A port for a suite's engine, from the one allocator this process has.
+///
+/// The application stands (`donat-testkit`) start engines in the same test
+/// binary; a counter of this crate's own, walking the same range from the
+/// same start, gave both the same port.
 fn free_port() -> u16 {
-    static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
-
-    if NEXT_PORT.load(Ordering::Relaxed) == 0 {
-        let _ = NEXT_PORT.compare_exchange(
-            0,
-            49152 + (std::process::id() % 10_000),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-    }
-
-    for _ in 0..16_000 {
-        let raw = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        let port = 49152 + (raw % 16_000);
-        if TcpListener::bind(("0.0.0.0", port as u16)).is_ok() {
-            return port as u16;
-        }
-    }
-    panic!("could not find a free port for conformance engine");
+    donat_testkit::free_port().expect("could not find a free port for conformance engine")
 }
 
 /// A fresh `Metadata` with version 3 and a single empty "default" source
@@ -3234,6 +3231,7 @@ fn pretty(v: &Json) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
     use std::sync::mpsc;
 
     #[test]
@@ -3269,6 +3267,53 @@ mod tests {
 
         release_tx.send(()).unwrap();
         server.join().unwrap();
+    }
+
+    /// Somebody else answering `/healthz` on the port is not this engine
+    /// being up. An engine that lost its port exits; a wait that believed the
+    /// other listener would hand a suite an address that stops answering when
+    /// the other suite finishes.
+    #[cfg(unix)]
+    #[test]
+    fn a_healthy_answer_from_another_process_is_not_this_engine_being_up() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("binding a foreign listener");
+        let address = listener.local_addr().expect("its address");
+        // A listener that answers every request with 200, as a healthy engine
+        // on that port would.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        // "This engine": a process that has already exited, as one that could
+        // not bind its port has.
+        let mut child = Command::new("true")
+            .spawn()
+            .expect("spawn a short-lived child");
+        child.wait().expect("the child exits");
+        let mut proc = EngineProc {
+            child,
+            base_url: format!("http://{address}"),
+            ws_base: format!("ws://{address}"),
+            _metadata_dir: PathBuf::new(),
+        };
+        let client = reqwest::blocking::Client::builder().build().unwrap();
+        assert!(
+            engine_is_healthy(&client, &proc.base_url),
+            "the port does answer"
+        );
+        let reason = wait_for_engine_health(&client, &mut proc)
+            .expect("an exited engine is not reported healthy");
+        assert!(
+            reason.contains("exited before becoming healthy"),
+            "{reason}"
+        );
     }
 
     #[test]
@@ -3786,6 +3831,7 @@ mod tests {
             "actions",
             "agg_relay_introspection",
             "auth_env",
+            "auth_login",
             "commands",
             "connectors",
             "cron_triggers",
@@ -3801,10 +3847,10 @@ mod tests {
             "jwt_claims_map",
             "mcp_context",
             "mcp_metrics",
+            "mcp_oauth",
             "mcp_stored_queries",
             "mcp_tools",
             "migrate",
-            "oidc_login",
             "petshop_mcp_yaml",
             "petshop_yaml",
             "pethub",
@@ -3816,6 +3862,7 @@ mod tests {
             "roles_inheritance",
             "rules",
             "security",
+            "sso_login",
             "subscriptions",
             "tenancy",
         ];

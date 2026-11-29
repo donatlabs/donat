@@ -60,8 +60,8 @@ export interface DonatDataProviderConfig {
  *
  * donat proxies a REST API into GraphQL with an **action**: a root field
  * backed by an HTTP handler (`handler:` in the metadata), returning a declared
- * output type. That is how a platform surface an engine does not own — the
- * identity provider's users, a billing API, anything with a REST admin API —
+ * output type. That is how a platform surface an engine does not own — a
+ * customer directory, a billing API, anything with a REST admin API —
  * becomes an ordinary resource in this panel: the credential stays in the
  * engine, and who may call it is an ordinary per-role permission.
  *
@@ -101,7 +101,7 @@ export interface ResourceFields {
    * than a page that downloads everything.
    */
   oneFromList?: boolean;
-  /** GraphQL type of the `input` argument, e.g. `IdpUserInput!`. */
+  /** GraphQL type of the `input` argument, e.g. `ContactInput!`. */
   inputType?: string;
   /**
    * GraphQL type of `create`'s `input`, when it is not the one an update
@@ -358,8 +358,8 @@ export function createDonatDataProvider(config: DonatDataProviderConfig): DataPr
       let res = await send(config.authorize());
       // 403 counts as well as 401: a session the engine no longer accepts is
       // an authentication failure, not a permission one.
-      // `recover` cannot silently re-authenticate — only the identity
-      // provider can — so a true answer means "a fresh session is in hand",
+      // `recover` cannot silently re-authenticate — only a person signing in
+      // again can — so a true answer means "a fresh session is in hand",
       // and today nothing returns it. The retry stays because the seam is the
       // right shape, not because it fires.
       if ((res.status === 401 || res.status === 403) && config.recover && (await config.recover())) {

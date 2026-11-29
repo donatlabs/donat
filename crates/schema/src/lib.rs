@@ -42,7 +42,7 @@ pub use metrics::{
 };
 pub use multi_source::{
     CompiledMultiSourceSchema, MultiSourcePlan, MultiSourcePlanner, QueryResponseSlot,
-    SourceQueryPlan, execute_multi_source_introspection,
+    SourceQueryPlan, execute_multi_source_introspection, metadata_roles,
 };
 pub use naming::{
     CrudRoots, RootNames, column_db_name, column_graphql_name, crud_roots, root_names,

@@ -51,11 +51,14 @@ export interface StandResource {
  * How one deployment's people are reached.
  *
  * Every deployment has them and every deployment spells them differently: a
- * `customer` table here, an `account` there, and — where the panel manages the
- * *login* rather than the row — an action proxying the identity provider's
- * REST API into GraphQL (see `ResourceFields`). The panel renders one Users
- * screen from this declaration whichever it is, because "who can get in" is
- * the platform's question, not any one application's.
+ * `customer` table here, an `account` there, and — where the people live
+ * behind somebody else's API — an action proxying that API into GraphQL (see
+ * `ResourceFields`). The panel renders one Users screen from this declaration
+ * whichever it is, because "who can get in" is the platform's question, not
+ * any one application's.
+ *
+ * A stand that declares none of this shows the engine's own users instead —
+ * see `people.ts`.
  */
 export interface StandUsers {
   /** Table root, or the `table` name a field-served resource reports as. */
@@ -71,11 +74,11 @@ export interface StandUsers {
     name: string;
     label: string;
     kind?: 'string' | 'number' | 'dateTime' | 'boolean' | 'nameList' | 'secret';
-    /** The provider refuses a write without it, so the form should too. */
+    /** The engine refuses a write without it, so the form should too. */
     required?: boolean;
     /**
-     * The provider decides it; showing it is useful, offering to type it is a
-     * lie. Orthogonal to `kind`, because a read-only field still has a type —
+     * The deployment decides it; showing it is useful, offering to type it is
+     * a lie. Orthogonal to `kind`, because a read-only field still has a type —
      * declaring a number as a string is how a form starts refusing to save
      * with no message at all.
      */
@@ -92,16 +95,13 @@ export interface StandUsers {
  * looking at the same screen, and the differences should live in the
  * declaration rather than in what they have to learn.
  */
-export function usersResource(users: StandUsers, group?: string): StandResource {
+export function usersResource(users: StandUsers): StandResource {
   const { nameField, emailField, identityField, extraFields = [] } = users;
   return {
     name: 'users',
     mapping: { ...users.mapping, table: users.table },
     definition: defineResource('users', {
       basePath: '/users',
-      // Present only for a platform stand, where Users is one of the identity
-      // provider's screens rather than the deployment's own people.
-      ...(group ? { group } : {}),
       label: { single: 'User', plural: 'Users' },
       displayField: nameField,
       fields: (f) => {
@@ -110,14 +110,13 @@ export function usersResource(users: StandUsers, group?: string): StandResource 
           [nameField]: f.string({ label: 'Name' }),
         };
         // An email, declared as one: the form then refuses `dawdaw` here
-        // rather than at the provider, which answers such a thing with its own
-        // validator's Debug output — true, and unreadable.
+        // rather than sending it for the engine to refuse.
         if (emailField) fields[emailField] = f.email({ label: 'Email', required: true });
         if (identityField && identityField !== 'id') {
           fields[identityField] = f.string({ system: true, label: 'Identity' });
         }
         for (const extra of extraFields) {
-          // A field the provider decides is shown and never sent: `system`
+          // A field the deployment decides is shown and never sent: `system`
           // keeps it out of the way, and `write: 'never'` keeps it out of the
           // form's own validation — an empty number input is not a number, and
           // a create form full of fields nobody types is how a save fails with

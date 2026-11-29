@@ -1,12 +1,19 @@
 ---
 type: decision
-status: accepted
+status: superseded
 date: 2026-08-11
 features:
   - "[[platform]]"
 ---
 
 # The identity adapter ships in the binary, and grants nothing
+
+> **Superseded 2026-11-28** by
+> [[api-surfaces/decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]].
+> A deployment's people are rows of `donat.auth_user` now, so the Users screen
+> is an ordinary tracked table under an ordinary permission and needs no
+> adapter for anybody's admin API. The distinction this decision drew — the
+> engine grows adapters, not surfaces — still holds for connectors.
 
 ## Context
 

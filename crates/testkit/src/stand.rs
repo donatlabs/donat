@@ -608,9 +608,16 @@ fn wait_for_engine_health(
 ) -> Option<String> {
     let deadline = Instant::now() + ENGINE_HEALTH_DEADLINE;
     loop {
-        if engine_is_healthy(client, &proc.base_url) {
-            return None;
-        }
+        let healthy = engine_is_healthy(client, &proc.base_url);
+        // Asked after the probe, and whatever the probe said. A healthy
+        // answer on this port may be another process's: an engine that lost
+        // the bind exits, and one that has exited by now is caught here
+        // rather than believed. It is not a proof — an engine still on its
+        // way out passes — and it is not what keeps two engines off one
+        // port; the single allocator (`free_port`) is. This is what turns the
+        // case the allocator cannot see, a port taken by something else
+        // entirely, from a stand quietly using a stranger's engine into a
+        // failure that says so.
         match proc.child.try_wait() {
             Ok(Some(status)) => {
                 return Some(format!("exited before becoming healthy with {status}"));
@@ -620,6 +627,9 @@ fn wait_for_engine_health(
                 return Some(format!("could not check engine process status: {error}"));
             }
         }
+        if healthy {
+            return None;
+        }
         if Instant::now() >= deadline {
             return Some("did not become healthy before the startup deadline".to_string());
         }
@@ -627,7 +637,16 @@ fn wait_for_engine_health(
     }
 }
 
-fn free_port() -> Result<u16> {
+/// A port for an engine this process is about to start.
+///
+/// One allocator for the whole process, and public for that reason: the
+/// conformance harness starts engines too, and since its suites and the
+/// application stands share one test binary, two counters walking the same
+/// range from the same starting point handed the same port to two engines.
+/// One of them lost the bind, and its stand then mistook the other's
+/// `/healthz` for its own — until the other suite finished and took the
+/// listener away mid-case.
+pub fn free_port() -> Result<u16> {
     static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
     if NEXT_PORT.load(Ordering::Relaxed) == 0 {
         let _ = NEXT_PORT.compare_exchange(

@@ -56,8 +56,11 @@ to boot, naming itself.
 a verified token or an authentication hook. `X-Donat-Role` selects among roles
 a token already granted; there is nothing for a tenant header to select among,
 so no header names one. A request that cannot say which tenant it is in is
-refused, not answered with an empty page. See `donat-authentication` for
-putting the claim in the token (`DONAT_OIDC_TENANT_CLAIM`).
+refused, not answered with an empty page. With the engine's own login the
+tenant is the `tenant_id` of the person's row in `donat.auth_user`, and a
+session carries it under the variable `tenancy.yaml` names; with an outside
+issuer's tokens it is a claim your `claims_map` maps. See
+`donat-authentication`.
 
 ## Nesting: every level is scoped on its own
 

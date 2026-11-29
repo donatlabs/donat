@@ -3256,7 +3256,7 @@ fn state_of(
         connectors: std::sync::Arc::new(crate::connectors::ConnectorRegistry::empty()),
         default_url: "postgres://unused".to_string(),
         unauthorized_role: unauthorized_role.map(str::to_string),
-        oidc: None,
+        auth: None,
         stringify_numerics: false,
         infer_function_permissions: true,
         jwt: None,

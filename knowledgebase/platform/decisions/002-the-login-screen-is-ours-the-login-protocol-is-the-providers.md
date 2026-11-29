@@ -1,12 +1,18 @@
 ---
 type: decision
-status: accepted
+status: superseded
 date: 2026-08-11
 features:
   - "[[platform]]"
 ---
 
 # The login screen is ours, the login protocol is the provider's
+
+> **Superseded 2026-11-28** by
+> [[api-surfaces/decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]].
+> The login screen is still ours, and so now is the login: the engine signs
+> people in itself, so there is no provider protocol for the panel to carry.
+> The port of that protocol, and the proxy it needed, were removed.
 
 ## Context
 

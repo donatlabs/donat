@@ -451,31 +451,31 @@ describe('authentication', () => {
 /**
  * A resource served by root fields instead of a table: donat proxies a REST
  * API into GraphQL with an action, and the panel binds to the action. This is
- * how the platform's users are managed without the panel ever holding the
- * identity provider's credential.
+ * how records that live behind somebody else's API are managed without the
+ * panel ever holding that API's credential.
  */
-const IDP_USERS: ResourceMapping = {
-  table: 'idp_user',
+const CRM_CONTACTS: ResourceMapping = {
+  table: 'crm_contact',
   pkType: 'String',
   pkField: 'id',
   selectFields: ['id', 'email', 'name', 'roles', 'enabled'],
   updatableFields: ['name', 'roles', 'enabled'],
   fields: {
-    list: 'idp_users',
-    one: 'idp_user',
-    create: 'idp_create_user',
-    update: 'idp_update_user',
-    delete: 'idp_delete_user',
+    list: 'crm_contacts',
+    one: 'crm_contact',
+    create: 'crm_create_contact',
+    update: 'crm_update_contact',
+    delete: 'crm_delete_contact',
     args: { id: 'id', input: 'user', limit: 'limit', offset: 'offset', search: 'search' },
-    inputType: 'IdpUserInput!',
+    inputType: 'CrmContactInput!',
   },
 };
 
-function idpProvider(fetchImpl: typeof fetch) {
+function crmProvider(fetchImpl: typeof fetch) {
   return createDonatDataProvider({
     endpoint: 'http://engine.test/v1/graphql',
     authorize: () => SESSION,
-    resources: { ...RESOURCE_MAPPINGS, idp_user: IDP_USERS },
+    resources: { ...RESOURCE_MAPPINGS, crm_contact: CRM_CONTACTS },
     fetchImpl,
   });
 }
@@ -505,10 +505,10 @@ describe('searchTerm', () => {
 describe('a resource served by root fields', () => {
   it('lists through the declared field, passing only the arguments it has', async () => {
     const fetchImpl = okFetch({ items: [{ id: 'u-1', email: 'sam@example.com' }] });
-    const result = (await (idpProvider(fetchImpl as unknown as typeof fetch).queries
+    const result = (await (crmProvider(fetchImpl as unknown as typeof fetch).queries
       ?.list as ListHandler)(
       {
-        resource: 'idp_user',
+        resource: 'crm_contact',
         pagination: { kind: 'offset', page: 2, pageSize: 25 },
         filter: { field: 'email', op: 'contains', value: 'sam' },
       } as never,
@@ -517,7 +517,7 @@ describe('a resource served by root fields', () => {
 
     const doc = documentOf(fetchImpl);
     expect(doc).toContain('($limit: Int, $offset: Int, $search: String)');
-    expect(doc).toContain('items: idp_users(limit: $limit, offset: $offset, search: $search)');
+    expect(doc).toContain('items: crm_contacts(limit: $limit, offset: $offset, search: $search)');
     expect(variablesOf(fetchImpl)).toEqual({ limit: 25, offset: 25, search: 'sam' });
     expect(result.data).toHaveLength(1);
     // An action reports no count, and the page length is not one.
@@ -527,32 +527,32 @@ describe('a resource served by root fields', () => {
   it('refuses what the field cannot express instead of answering about other rows', async () => {
     const fetchImpl = okFetch({ items: [] });
     const unpaged: ResourceMapping = {
-      ...IDP_USERS,
-      fields: { list: 'idp_users', args: {} },
+      ...CRM_CONTACTS,
+      fields: { list: 'crm_contacts', args: {} },
     };
     const provider = createDonatDataProvider({
       endpoint: 'http://engine.test/v1/graphql',
       authorize: () => SESSION,
-      resources: { idp_user: unpaged },
+      resources: { crm_contact: unpaged },
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
     const list = provider.queries?.list as ListHandler;
 
     await expect(
       list(
-        { resource: 'idp_user', filter: { field: 'email', op: 'contains', value: 'x' } } as never,
+        { resource: 'crm_contact', filter: { field: 'email', op: 'contains', value: 'x' } } as never,
         makeContext(),
       ),
     ).rejects.toMatchObject({ code: 'filter-unsupported' });
     await expect(
       list(
-        { resource: 'idp_user', sort: [{ field: 'email', direction: 'asc' }] } as never,
+        { resource: 'crm_contact', sort: [{ field: 'email', direction: 'asc' }] } as never,
         makeContext(),
       ),
     ).rejects.toMatchObject({ code: 'sort-unsupported' });
     await expect(
       list(
-        { resource: 'idp_user', pagination: { kind: 'offset', page: 2, pageSize: 25 } } as never,
+        { resource: 'crm_contact', pagination: { kind: 'offset', page: 2, pageSize: 25 } } as never,
         makeContext(),
       ),
     ).rejects.toMatchObject({ code: 'pagination-unsupported' });
@@ -561,13 +561,13 @@ describe('a resource served by root fields', () => {
 
   it('never counts or batch-reads a field-served resource', async () => {
     const fetchImpl = okFetch({});
-    const provider = idpProvider(fetchImpl as unknown as typeof fetch);
+    const provider = crmProvider(fetchImpl as unknown as typeof fetch);
     await expect(
-      (provider.queries?.count as CountHandler)({ resource: 'idp_user' } as never, makeContext()),
+      (provider.queries?.count as CountHandler)({ resource: 'crm_contact' } as never, makeContext()),
     ).resolves.toEqual({ total: null });
     await expect(
       (provider.queries?.many as NonNullable<NonNullable<Provider['queries']>['many']>)(
-        { resource: 'idp_user', ids: ['u-1'] } as never,
+        { resource: 'crm_contact', ids: ['u-1'] } as never,
         makeContext(),
       ),
     ).rejects.toMatchObject({ code: 'batch-read-unsupported' });
@@ -576,48 +576,48 @@ describe('a resource served by root fields', () => {
 
   it('reads one record through the declared single-record field', async () => {
     const fetchImpl = okFetch({ item: { id: 'u-1', email: 'sam@example.com' } });
-    await (idpProvider(fetchImpl as unknown as typeof fetch).queries?.one as OneHandler)(
-      { resource: 'idp_user', id: 'u-1' } as never,
+    await (crmProvider(fetchImpl as unknown as typeof fetch).queries?.one as OneHandler)(
+      { resource: 'crm_contact', id: 'u-1' } as never,
       makeContext(),
     );
-    expect(documentOf(fetchImpl)).toContain('item: idp_user(id: $id)');
+    expect(documentOf(fetchImpl)).toContain('item: crm_contact(id: $id)');
     expect(documentOf(fetchImpl)).toContain('($id: String!)');
   });
 
   it('writes through the declared mutation fields, stripping what the role may not set', async () => {
     const fetchImpl = okFetch({ item: { id: 'u-1', email: 'sam@example.com', name: 'Sam' } });
-    await (idpProvider(fetchImpl as unknown as typeof fetch).mutations
+    await (crmProvider(fetchImpl as unknown as typeof fetch).mutations
       ?.updateOne as UpdateOneHandler)(
       {
-        resource: 'idp_user',
+        resource: 'crm_contact',
         idField: 'id',
         id: 'u-1',
-        // `email` is outside `updatableFields`: the identity provider owns it.
+        // `email` is outside `updatableFields`: the system behind the action owns it.
         input: { name: 'Sam', email: 'forged@example.com' },
       } as never,
       makeContext(),
     );
     const doc = documentOf(fetchImpl);
-    expect(doc).toContain('($id: String!, $user: IdpUserInput!)');
-    expect(doc).toContain('item: idp_update_user(id: $id, user: $user)');
+    expect(doc).toContain('($id: String!, $user: CrmContactInput!)');
+    expect(doc).toContain('item: crm_update_contact(id: $id, user: $user)');
     expect(variablesOf(fetchImpl).user).toEqual({ name: 'Sam' });
   });
 
   it('refuses an operation the resource never declared', async () => {
     const fetchImpl = okFetch({});
     const readOnly: ResourceMapping = {
-      ...IDP_USERS,
-      fields: { list: 'idp_users', one: 'idp_user', args: { id: 'id' } },
+      ...CRM_CONTACTS,
+      fields: { list: 'crm_contacts', one: 'crm_contact', args: { id: 'id' } },
     };
     const provider = createDonatDataProvider({
       endpoint: 'http://engine.test/v1/graphql',
       authorize: () => SESSION,
-      resources: { idp_user: readOnly },
+      resources: { crm_contact: readOnly },
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
     await expect(
       (provider.mutations?.deleteOne as DeleteOneHandler)(
-        { resource: 'idp_user', idField: 'id', id: 'u-1' } as never,
+        { resource: 'crm_contact', idField: 'id', id: 'u-1' } as never,
         makeContext(),
       ),
     ).rejects.toMatchObject({ code: 'delete-unsupported' });
@@ -645,8 +645,8 @@ describe('a resource whose engine offers only a collection', () => {
     const provider = makeProvider(fetchImpl, {
       resources: {
         roles: {
-          table: 'idp_roles',
-          fields: { list: 'idp_roles', create: 'idp_role_create', oneFromList: true },
+          table: 'crm_tags',
+          fields: { list: 'crm_tags', create: 'crm_tag_create', oneFromList: true },
           selectFields: ['id', 'name'],
           pkType: 'String',
         },
@@ -662,7 +662,7 @@ describe('a resource whose engine offers only a collection', () => {
     // One document, and it is the collection: there is no single-record field
     // to ask for, and inventing one would be refused by the engine.
     expect(documents).toHaveLength(1);
-    expect(documents[0]).toContain('idp_roles');
+    expect(documents[0]).toContain('crm_tags');
   });
 
   it('refuses rather than reading a collection it was not told is small', async () => {
@@ -672,9 +672,9 @@ describe('a resource whose engine offers only a collection', () => {
     const provider = makeProvider(fetchImpl, {
       resources: {
         sessions: {
-          table: 'idp_sessions',
+          table: 'crm_visits',
           // No `one`, and no `oneFromList`: a collection that can be large.
-          fields: { list: 'idp_sessions', delete: 'idp_session_delete' },
+          fields: { list: 'crm_visits', delete: 'crm_visit_delete' },
           selectFields: ['id'],
           pkType: 'String',
         },

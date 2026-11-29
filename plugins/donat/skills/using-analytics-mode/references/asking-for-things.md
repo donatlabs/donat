@@ -2,7 +2,7 @@
 
 A blocked-on-you list made of nouns is not a list, it is homework with no
 instructions. "I need the plan identifiers from the payment provider, your
-identity provider account, and a payout account" is fine for an engineer and
+single sign-on client, and a payout account" is fine for an engineer and
 useless to everyone else: they do not know which of forty screens has it, what
 it looks like when they find it, or whether the thing they copied is the right
 one.

@@ -1,0 +1,10 @@
+# The default deployment's side of a test stand: what `donat test` boots for
+# every `*_test.yaml` under `metadata/`. It has no migrations of its own — the
+# only tables it tracks are the engine's.
+metadata: metadata
+engine_env:
+  # `storage.yaml` names an object store; the registry resolves every
+  # credential before the listener binds, and nothing here uploads anything.
+  DONAT_S3_KEY: deploy-test-key
+  DONAT_S3_SECRET: deploy-test-secret
+  DONAT_FILE_SIGNING_SECRET: deploy-test-file-signing

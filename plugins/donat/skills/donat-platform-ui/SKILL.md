@@ -228,13 +228,12 @@ and the UI. Unset or empty, it serves none, which is what a deployment putting
 the UI on a CDN would do.
 
 Reach for that before reaching for a reverse proxy, because the reason is not
-tidiness. Requests the UI makes are relative (`/v1/graphql`, `/auth/v1`), the
-engine's session cookie only comes back to the origin that set it, and an
-identity provider behind `/auth/v1` compares `Origin` against its own public
-URL and sets a `__Host-`-prefixed cookie. All three want one origin. Served by
-the engine, there is nothing to configure and so nothing to configure wrongly;
-served separately, a `DONAT_UPSTREAM` pointing at the wrong place is a login
-that refuses everything without saying why.
+tidiness. Requests the UI makes are relative (`/v1/graphql`, `/auth/login`),
+the engine's session cookie only comes back to the origin that set it, and a
+refused single sign-on sends the browser back to the UI's own `/login`. All of
+that wants one origin. Served by the engine, there is nothing to configure and
+so nothing to configure wrongly; served separately, a `DONAT_UPSTREAM` pointing
+at the wrong place is a login that refuses everything without saying why.
 
 One thing to know before publishing an image: Vite inlines `VITE_*` at build
 time, so the role the UI asserts is baked in. An image meant for more than one

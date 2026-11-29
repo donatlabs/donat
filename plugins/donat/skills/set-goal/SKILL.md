@@ -70,7 +70,7 @@ have a recommendation, you have an answer; state it and go.
 | Something irreversible or expensive to undo | deleting data, going live with real charges, mailing real customers |
 | Something that changes the goal | they asked for refunds, which the goal excluded |
 | An outside constraint that changes what is possible | "these amounts are in roubles" — Stripe cannot process them |
-| An artifact only they can give you | Stripe price ids, the Auth0 tenant, a real bank account |
+| An artifact only they can give you | Stripe price ids, the client id for signing in with their company accounts, a real bank account |
 
 The last one is not a question, it is a **list** — and a list of nouns is
 homework with no instructions. Each item needs what it is, where to click,
@@ -85,9 +85,10 @@ never sent at all: they paste it themselves, into a place you point at.
 > three, and which plan each one is. Message them over — they aren't secret.
 > Anything marked *secret* on their side, don't send at all.
 >
-> **Your identity provider account.** The application settings there show a
-> domain and a client id — both fine to send. The client secret is not: you'll
-> paste that in yourself and I'll show you where.
+> **Signing in with your company accounts.** Whoever runs your Google or
+> Microsoft workspace registers this application there; the page they end up on
+> shows a client id — fine to send. The client secret is not: you'll paste that
+> in yourself and I'll show you where.
 >
 > **The payout account** is set up inside their dashboard; nothing to send me.
 > Just tell me when it's filled in.
@@ -98,8 +99,8 @@ anyway, are in `using-analytics-mode`'s `references/asking-for-things.md`.
 ### Never stop for these
 
 - Which order to do the remaining work in.
-- Anything already covered by a standing default — the platform, the
-  identity provider, read-only first, deadlines on waits, protection against
+- Anything already covered by a standing default — the platform, how people
+  sign in, read-only first, deadlines on waits, protection against
   double charges. See `using-analytics-mode`.
 - "Shall I continue?"
 - Confirming something they already confirmed.

@@ -187,8 +187,9 @@ answer.*
 
 ## 10. Logging in
 
-Do **not** ask which identity provider to use. That is your call — Auth0 unless
-something overrides it. Two questions are genuinely theirs:
+Do **not** ask how logging in should be built. That is your call — the
+system's own login unless something overrides it. Three questions are genuinely
+theirs:
 
 > Is there already something that handles logins for you, or are we starting
 > from nothing?
@@ -196,9 +197,13 @@ something overrides it. Two questions are genuinely theirs:
 > Does anyone sign in with a company account — Google Workspace, Microsoft —
 > rather than an email and a password?
 
-*What this decides: whether to point at an existing provider or stand one up,
-and whether the provider needs enterprise SSO. Never a users table with a
-password column.*
+> Can anybody create an account for themselves, or only people you invite?
+
+*What this decides: password, single sign-on or both (`DONAT_SSO_*`); whether
+registration is open and into which role (`DONAT_AUTH_SIGNUP_ROLE`); and, only
+when something already issues tokens for these people, verifying those instead.
+Never a users table with a password column of your own — see
+`donat-authentication`.*
 
 ---
 

@@ -16,6 +16,7 @@ import {
 } from '@refinest/ui-shadcn';
 import { Check, Database, RefreshCw } from 'lucide-react';
 import { useAuth } from '../auth/auth-context';
+import type { SessionUser } from '../auth/session';
 import { useStand } from '../stands/stand-context';
 import { AppBreadcrumbs } from './app-breadcrumbs';
 
@@ -118,6 +119,9 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
   // What the engine says this session is acting as, for the places that
   // display it. A stand that names no role learns it only from the session.
   const [sessionRole, setSessionRole] = useState('');
+  // Who is signed in, when the engine's own login signed them in. A session
+  // whose token came from another issuer names a role and nobody.
+  const [sessionUser, setSessionUser] = useState<SessionUser | undefined>();
   // Set when the caller is signed in but their token does not grant the role
   // this stand runs as. Not an error: an answer.
   const [wrongRole, setWrongRole] = useState<{ wanted: string; granted: string[] } | undefined>();
@@ -136,9 +140,8 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
     void auth.session().then((session) => {
       if (cancelled) return;
       if (!session.authenticated) {
-        // `signIn` knows which login this build has — this panel's own form,
-        // or the provider's page. Going straight to the provider here is what
-        // made a build with its own form still show the provider's markup.
+        // To this panel's own sign-in screen, which brings the browser back
+        // to the page it was on.
         auth.signIn(location.pathname);
         return;
       }
@@ -149,13 +152,13 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
       // is not second-guessed.
       // An engine that says nothing is not second-guessed; one that sends a
       // list this stand's role is not in is answered — including the empty
-      // list, which is an account the provider gave no roles at all.
+      // list, which is an account that was given no roles at all.
       // Two different refusals, and both are worth saying rather than letting
       // every request fail on its own.
       //
       // A stand that names a role can predict a mismatch. One that names none
       // acts as whatever the token says, so there is nothing to disagree with
-      // — except an account the provider granted *nothing*, which can
+      // — except an account that was granted *nothing*, which can
       // authenticate and still act as no one. That one is worth catching
       // whether or not a role was named.
       if (session.roles) {
@@ -164,6 +167,7 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
         if (refused) setWrongRole({ wanted: stand.role, granted });
       }
       setSessionRole(session.role ?? '');
+      setSessionUser(session.user);
       setChecked(true);
     });
     return () => {
@@ -205,7 +209,7 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
           ) : (
             'no roles'
           )}
-          . Someone who administers this deployment can grant it.
+          . Somebody who manages this deployment's people can grant it.
         </p>
         <Button
           variant="outline"
@@ -220,6 +224,10 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
     );
   }
 
+  // The role this stand acts as, or the one the session says when the stand
+  // names none.
+  const role = stand.role || sessionRole;
+
   return (
     <AppLayout
       sidebar={
@@ -228,12 +236,23 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
           nav={<NavMain topLabel={null} currentPath={location.pathname} />}
           footer={
             <NavUser
-              name={stand.role || sessionRole || 'signed in'}
-              email="engine session"
-              avatarFallback={(stand.role || sessionRole || '?').slice(0, 2).toUpperCase()}
+              name={sessionUser?.name || sessionUser?.email || role || 'signed in'}
+              // Under the name: the address, when the name is not already it.
+              // A session the engine did not issue names nobody, and is
+              // called what it is.
+              email={
+                sessionUser
+                  ? sessionUser.name && sessionUser.email
+                    ? sessionUser.email
+                    : role || 'signed in'
+                  : 'engine session'
+              }
+              avatarFallback={(sessionUser?.name || sessionUser?.email || role || '?')
+                .slice(0, 2)
+                .toUpperCase()}
               menu={
-                /* The account screen replaces the provider's own page, so the
-                   way to it belongs where somebody looks for themselves. */
+                /* The way to one's own account belongs where somebody looks
+                   for themselves. */
                 <DropdownMenuItem asChild data-testid="nav-account">
                   <Link to="/account">Your account</Link>
                 </DropdownMenuItem>
@@ -248,7 +267,7 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
           breadcrumbs={<AppBreadcrumbs />}
           actions={
             <>
-              <Badge variant="outline">role: {stand.role || sessionRole || '—'}</Badge>
+              <Badge variant="outline">role: {role || '—'}</Badge>
               <RefreshButton />
             </>
           }

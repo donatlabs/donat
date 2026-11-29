@@ -8,6 +8,12 @@ features:
 
 # Explicit MCP publication metadata and proxy-owned network admission
 
+> **Amended 2026-11-28.** "This decision does not add OAuth" described an engine
+> that issued no tokens. It does now, and
+> [[decisions/018-an-mcp-client-is-handed-a-session-a-person-approved]] makes it
+> the authorization server for its own MCP endpoint. Publication metadata is
+> unchanged.
+
 ## Context
 
 The original MCP surface derived six generic CRUD tools from every tracked

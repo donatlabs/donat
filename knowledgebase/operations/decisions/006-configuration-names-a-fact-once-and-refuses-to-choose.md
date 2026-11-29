@@ -6,6 +6,14 @@ tags: [operations, configuration, authentication]
 
 # Configuration names a fact once, and refuses to choose between two answers
 
+> **Note, 2026-11-28.** The configuration this decision was written about —
+> `DONAT_OIDC` and its flat `DONAT_OIDC_*` form — was removed with the login it
+> configured ([[api-surfaces/decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]]).
+> The rule it established is what the replacement was built to: `DONAT_AUTH_*`
+> and `DONAT_SSO_*` are one variable per fact, a setting that does nothing is
+> refused by name, and a deployment still setting the old names is told so at
+> boot rather than started without a login.
+
 ## Context
 
 `DONAT_OIDC` was one JSON object holding eleven keys, and the deployment that

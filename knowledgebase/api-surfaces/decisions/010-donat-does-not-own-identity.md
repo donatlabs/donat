@@ -1,12 +1,18 @@
 ---
 type: decision
-status: accepted
+status: superseded
 date: 2026-08-01
 features:
   - "[[api-surfaces]]"
 ---
 
 # donat does not own identity; the example ships an optional IdP profile
+
+> **Superseded 2026-11-28** by
+> [[decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]].
+> The condition this decision named for revisiting itself — a deployment shape
+> where no second process can exist — is the product now. What it says about
+> an external provider remains true for a deployment that brings one.
 
 ## Context
 

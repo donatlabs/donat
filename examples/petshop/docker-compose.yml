@@ -19,17 +19,10 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: petshop
-      # The IdP's own role inside this Postgres. Identity data never shares a
-      # database with the data plane: password hashes must not sit in the
-      # database donat serves. Change it for anything beyond a demo.
-      RAUTHY_DB_PASSWORD: ${RAUTHY_DB_PASSWORD:-petshop-demo-rauthy-password}
     # Not exposed on the host: only the engine talks to it over the compose
     # network. Add a `ports:` mapping if you want to inspect it with psql.
     volumes:
       - petshop-db:/var/lib/postgresql/data
-      # Creates the database and role for the IdP. Entrypoint scripts
-      # run only on first initialization of the volume.
-      - ./initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # Check over TCP (-h 127.0.0.1), not the unix socket: on first init the
       # official image runs a socket-only temp server, so a socket pg_isready
@@ -129,63 +122,46 @@ services:
       - ./metadata:/metadata:ro
     restart: "no"
 
-  # The identity provider.
+  # One-shot: the people of the demo.
   #
-  # Not optional: this engine issues no tokens and honours no role header, so
-  # a role reaches it from a verified JWT or an authentication hook and from
-  # nothing else. Everything this one serves (client, roles, users, the
-  # `customer_id` attribute) is declared in ./bootstrap and versioned with the
-  # example, so there is nothing to click in its admin UI.
+  # The engine keeps its own users (`donat.auth_user`) and has no route that
+  # creates one — that would be a management API. The first people of a
+  # deployment are created from where the database already is, with the same
+  # access the migration above needed. `donat auth user` is idempotent, so this
+  # runs on every start; the password is piped, never an argument.
   #
-  # Swap it for your own provider by pointing DONAT_GRAPHQL_JWT_SECRET's
-  # `jwk_url`/`issuer`/`audience` and DONAT_OIDC's two endpoints at it. The
-  # engine has no opinion about which provider it is.
+  # `--user-id` is the point of the two shoppers: every customer row filter
+  # compares `X-Donat-User-Id` against `customer.customer_id`, and a session
+  # carries the row's `user_id` as that variable. Creating Alice as
+  # `customer-1` is what makes her see exactly her own carts and orders.
   #
-  # Note that Rauthy applies ./bootstrap only while initializing an empty
-  # database. Editing those files later does nothing until the volume is
-  # recreated with `docker compose down -v`.
-  rauthy:
-    image: ghcr.io/sebadob/rauthy:0.36.1
+  # One person, one role. Sam is `staff` and Sue is `support`: a session is
+  # issued for exactly the role its row names, so there is nothing for
+  # `X-Donat-Role` to select between.
+  people:
+    image: ghcr.io/donatlabs/donat:${ENGINE_TAG:-latest}
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
-      # Its own database inside the Postgres this example already runs, created
-      # by ./initdb/10-rauthy-database.sh. Identity data never shares a
-      # database with the data plane.
-      HIQLITE: "false"
-      PG_HOST: postgres
-      PG_PORT: "5432"
-      PG_USER: rauthy
-      PG_PASSWORD: ${RAUTHY_DB_PASSWORD:-petshop-demo-rauthy-password}
-      PG_DB_NAME: rauthy
-      # Plain HTTP on the compose network. A real deployment terminates TLS in
-      # front of it; these three settings exist so the demo needs no certs.
-      LISTEN_SCHEME: http
-      COOKIE_MODE: danger-insecure
-      HQL_INSECURE_COOKIE: "true"
-      PUB_URL: localhost:8081
-      # Mandatory even with hiqlite off (the cluster section is always parsed).
-      HQL_NODE_ID: "1"
-      HQL_SECRET_RAFT: petshop-demo-raft-secret
-      HQL_SECRET_API: petshop-demo-api-secret
-      # Passkey/WebAuthn origin. Mandatory even though the demo users log in
-      # with a password.
-      RP_ID: localhost
-      RP_ORIGIN: http://localhost:8081
-      RP_NAME: Petshop demo
-      # Demo key. Generate your own for anything real:
-      #   head -c 32 /dev/urandom | base64
-      ENC_KEYS: petshop/bOdFPFIWcLJ1VVhTyoyP9cpoGriUl1wdZLGtd2Ztz7M=
-      ENC_KEY_ACTIVE: petshop
-      BOOTSTRAP_ADMIN_EMAIL: admin@petshop.local
-      BOOTSTRAP_ADMIN_PASSWORD_PLAIN: petshop-demo-password
-      BOOTSTRAP_DIR: /bootstrap
-    volumes:
-      - ./bootstrap:/bootstrap:ro
-    ports:
-      # 8081 on the host: the engine already owns 8080.
-      - "8081:8080"
+      DONAT_GRAPHQL_DATABASE_URL: postgresql://postgres:postgres@postgres:5432/petshop
+      # The demo password every account below starts with. Change it for
+      # anything beyond a demo — or better, invite real people instead:
+      #   donat auth invite --email … --role …
+      PETSHOP_DEMO_PASSWORD: petshop-demo-password
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        person() {
+          donat auth user --email "$$1" --role "$$2" $${3:+--user-id "$$3"} > /dev/null
+          printf '%s\n' "$$PETSHOP_DEMO_PASSWORD" | donat auth set-password --email "$$1" > /dev/null
+        }
+        person alice@example.com customer customer-1
+        person bob@example.com   customer customer-2
+        person sam@example.com   staff
+        person sue@example.com   support
+    restart: "no"
 
   engine:
     # Prebuilt public image. Override the tag with ENGINE_TAG, e.g.
@@ -198,8 +174,8 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
-      rauthy:
-        condition: service_started
+      people:
+        condition: service_completed_successfully
     environment:
       <<: *connector-env
       DONAT_METADATA_DIR: /metadata
@@ -207,70 +183,30 @@ services:
       # A request with no token at all is the public catalogue, and nothing
       # more. There is no admin role and no header that names one.
       DONAT_GRAPHQL_UNAUTHORIZED_ROLE: anonymous
-      # How a token from the IdP becomes session variables. `claims_map` is a
-      # pure lookup: each session variable is either a JSON path into the
-      # token's claims or a literal. It performs no string surgery, and roles
-      # are matched exactly, which is why roles come from the `roles` claim
-      # rather than from prefixed groups.
+      # The engine's own login. It keeps the people above in `donat.auth_user`,
+      # checks a password at `/auth/login`, and issues a session it signs for
+      # the one role the row names — verified afterwards like any token. There
+      # is no admin role and no secret a request can present; see
+      # knowledgebase/api-surfaces/decisions/014-*.
       #
-      #   jwk_url   reached over the compose network; the engine refreshes the
-      #             signing keys from it in the background
-      #   issuer    what the IdP puts in `iss`, derived from its PUB_URL, i.e.
-      #             the address a browser uses — not the internal one
-      #   audience  must equal the client id in bootstrap/clients.json
+      #   PUBLIC_URL    the address a BROWSER uses. It is the issuer of every
+      #                 session, and its scheme decides whether the cookies are
+      #                 `Secure` — not here, because the demo is plain HTTP.
+      #   SESSION_KEY   signs sessions and nothing else: it is never compared
+      #                 against anything a request carries. This one is a demo
+      #                 value; generate your own (`head -c 48 /dev/urandom |
+      #                 base64`) for anything real. Rotating it signs everybody
+      #                 out.
       #
-      # x-donat-default-role is read from the token rather than written as a
-      # literal: the default role — unlike a requested one — is not checked
-      # against the token's role set, so taking the first role the token
-      # carries keeps the engine's promise that a session never holds a role
-      # its token did not grant.
+      # `X-Donat-User-Id` is the row's `user_id`, which is why the shoppers
+      # were created with their customer ids.
       #
-      # x-donat-user-id comes from the `customer_id` attribute the `donat`
-      # scope carries (bootstrap/scopes.json). Every customer row filter
-      # compares it against customer.customer_id, so this one mapping is what
-      # makes a logged-in shopper see exactly their own carts and orders. The
-      # default matters: staff carry no customer_id, and without it their
-      # login would fail outright. An empty value matches no customer row.
-      DONAT_GRAPHQL_JWT_SECRET: >-
-        {"jwk_url":"http://rauthy:8080/auth/v1/oidc/certs",
-        "issuer":"http://localhost:8081/auth/v1/",
-        "audience":"petshop",
-        "claims_map":{"x-donat-allowed-roles":{"path":"$.roles"},
-        "x-donat-default-role":{"path":"$.roles[0]"},
-        "x-donat-user-id":{"path":"$.custom.customer_id","default":""}}}
-      # The engine's own login: /auth/login redirects a browser to the IdP and
-      # /auth/callback puts the resulting token in a cookie the engine then
-      # verifies like any other. It stores no users and issues no tokens — see
-      # knowledgebase/api-surfaces/decisions/010-donat-does-not-own-identity.md.
-      #
-      # The authorization endpoint is the address a BROWSER uses; the token
-      # endpoint is reached by the engine over the compose network. Any OIDC
-      # provider works here — `session_token` and `client_auth` exist because
-      # providers disagree about which token carries a deployment's claims and
-      # how a confidential client authenticates.
-      #
-      # To put the UI's own login screen in front of this provider
-      # instead of its page, three settings move together — the provider is
-      # then reached on the panel's origin, which is what its session cookie
-      # and its `Origin` check both require (apps/ui/README.md):
-      #
-      #   here          "authorization_endpoint":"http://localhost:5180/idp/authorize"
-      #                 "redirect_uri":"http://localhost:5180/auth/callback"
-      #                 "login_api":"http://rauthy:8080"   <- the engine then
-      #                 serves the provider's login API at /auth/v1/…
-      #   rauthy        PUB_URL: localhost:5180, RP_ORIGIN: http://localhost:5180
-      #   JWT above     "issuer":"http://localhost:5180/auth/v1/"
-      #
-      # bootstrap/clients.json already registers that redirect and origin.
-      DONAT_OIDC: >-
-        {"authorization_endpoint":"http://localhost:8081/auth/v1/oidc/authorize",
-        "token_endpoint":"http://rauthy:8080/auth/v1/oidc/token",
-        "client_id":"petshop",
-        "redirect_uri":"http://localhost:8080/auth/callback",
-        "scopes":["openid","donat"],
-        "cookie":"donat_session",
-        "cookie_secure":false,
-        "session_token":"access_token"}
+      # To let people in through a single sign-on provider as well, name one —
+      # DONAT_SSO_GOOGLE_*, DONAT_SSO_MICROSOFT_* or DONAT_SSO_GENERIC_* — keep
+      # the password beside it with DONAT_AUTH_PASSWORD=true, and register
+      # http://localhost:8080/sso/callback with the provider.
+      DONAT_AUTH_PUBLIC_URL: http://localhost:8080
+      DONAT_AUTH_SESSION_KEY: petshop-demo-session-key-change-me-0123456789abcdef
       # Signs the one file URL the engine serves itself — the call reporting an
       # upload finished (see metadata/storage.yaml). Change it for anything
       # real: it is the only proof that call carries.

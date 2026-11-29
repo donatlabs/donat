@@ -9,15 +9,14 @@ RUN cargo build --release -p donat-server --bin donat
 
 # The UI, built here so the image is one container and one process:
 # the engine serves these files itself (`DONAT_UI_DIR`), which is what puts
-# the panel, the identity provider proxy and the API on one origin without a
-# reverse proxy in front of anything. See
+# the panel, the login and the API on one origin without a reverse proxy in
+# front of anything. See
 # `knowledgebase/platform/decisions/001-*`, amended.
 #
 # `VITE_*` is inlined at build time, so a deployment's own settings are build
 # arguments. The defaults suit the common case: an engine on the same origin,
-# and no role asserted — the token says what the operator is, which is the
-# ordinary way a role is established here and the only one that needs no
-# agreement between a build and an identity provider.
+# and no role asserted — the session says what the operator is, which is the
+# ordinary way a role is established here.
 FROM node:22-bookworm-slim AS panel
 WORKDIR /app
 COPY apps/ui/package.json apps/ui/package-lock.json ./
@@ -29,8 +28,6 @@ ARG VITE_DONAT_GRAPHQL_URL=/v1/graphql
 # where the panel should act as a particular one — and it has to be a
 # role that account actually holds, or every screen is refused.
 ARG VITE_DONAT_ROLE=
-ARG VITE_DONAT_IDP_BASE=/auth/v1
-ARG VITE_DONAT_IDP_REGISTRATION=false
 RUN npm run build
 
 FROM debian:bookworm-slim

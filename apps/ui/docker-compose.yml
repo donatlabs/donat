@@ -2,8 +2,13 @@
 #
 #   docker compose up --build          # then open http://localhost:5180
 #
-# It needs an engine to talk to. The default expects the petshop example on
-# this host's port 8080:
+# This is the panel *somewhere other than the engine*. The ordinary way to run
+# it is to let the engine serve it (`DONAT_UI_DIR`, which is what the
+# repository's root docker-compose.yml does); this file is for a deployment
+# that wants the two apart, and for trying a build against an engine that is
+# already running.
+#
+# It needs that engine. The default expects one on this host's port 8080:
 #
 #   docker compose -f ../../examples/petshop/docker-compose.yml up -d
 #
@@ -11,9 +16,14 @@
 #
 #   DONAT_UPSTREAM=http://host.docker.internal:8090 docker compose up --build
 #
-# nginx proxies /v1/ and /auth/ to that upstream, so the panel and the engine
-# share one origin — no CORS to configure, and the session cookie is sent back
-# to the engine that set it.
+# nginx proxies /v1/, /auth/ and /sso/ to that upstream, so the panel and the
+# engine share one origin — no CORS to configure, and the session cookie the
+# engine sets when somebody signs in is sent back to it.
+#
+# One thing about that engine is this file's business: where it signs people
+# in through a provider, its `DONAT_AUTH_PUBLIC_URL` has to be the address a
+# browser uses for *this* panel, because that is where the provider sends the
+# browser back.
 services:
   admin:
     build:
@@ -21,26 +31,22 @@ services:
       args:
         # Relative on purpose: the bundle asks its own origin, nginx forwards.
         VITE_DONAT_GRAPHQL_URL: /v1/graphql
-        # The role this panel runs as — whatever the deployment calls its
-        # operator. This engine has no admin role, so the name grants nothing:
-        # the deployment's own per-role permissions decide what it may do.
-        VITE_DONAT_ROLE: ${DONAT_ROLE:-admin}
+        # Empty: the panel sends no `X-Donat-Role` and acts as the role the
+        # session names, which is the only one a session the engine issued
+        # carries. Name one only for sessions that hold several. Either way the
+        # name grants nothing: the deployment's own per-role permissions
+        # decide what the panel may do.
+        VITE_DONAT_ROLE: ${DONAT_ROLE:-}
         # The deployments served, as JSON; one stand at the engine above when
         # absent. See .env.example.
         VITE_DONAT_STANDS: ${DONAT_STANDS:-}
-        # Where /idp/authorize calls the identity provider — this origin,
-        # which nginx forwards to the engine and the engine to the provider
-        # (DONAT_OIDC.login_api). Empty switches that screen off, and the
-        # engine then points at the provider's own login page instead.
-        VITE_DONAT_IDP_BASE: ${DONAT_IDP_BASE:-/auth/v1}
     environment:
       DONAT_UPSTREAM: ${DONAT_UPSTREAM:-http://host.docker.internal:8080}
       # Substitute only our own variable in the nginx template, so nginx's own
       # $host / $scheme / $http_upgrade are left for nginx to resolve.
       NGINX_ENVSUBST_FILTER: DONAT_
     extra_hosts:
-      # Lets the container reach an engine published on the host, which is
-      # where the petshop example puts it.
+      # Lets the container reach an engine published on the host.
       - "host.docker.internal:host-gateway"
     ports:
       - "${DONAT_ADMIN_PORT:-5180}:80"

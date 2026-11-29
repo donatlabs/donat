@@ -48,51 +48,54 @@ is a fixture, not a simulator: see
 `*_BASE_URL` variables in the compose file at real providers and nothing else
 changes; the metadata never carries an endpoint or a secret.
 
-A fifth service, **`rauthy`**, is the identity provider. It is not optional:
-this engine has no admin role and honours no role header on its own, so a role
-reaches it from a verified JWT or an authentication hook and from nothing else.
-A request carrying no token is `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` (`anonymous`)
-— the public catalogue — whatever headers it sends.
+A fifth service, **`people`**, creates the demo's accounts and exits. The
+engine keeps its own users and signs them in itself; there is no admin role
+and it honours no role header on its own, so a role reaches it from a verified
+session and from nothing else. A request carrying no session is
+`DONAT_GRAPHQL_UNAUTHORIZED_ROLE` (`anonymous`) — the public catalogue —
+whatever headers it sends.
 
-So every example below carries a token. Get one:
+So every example below carries a session. Sign in and keep the token:
 
 ```
-TOKEN=$(curl -s -X POST localhost:8081/auth/v1/oidc/token \
-  -d 'grant_type=password&client_id=petshop' \
-  -d 'username=alice@example.com&password=petshop-demo-password' \
-  | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+TOKEN=$(curl -s -i localhost:8080/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"email":"alice@example.com","password":"petshop-demo-password"}' \
+  | sed -n 's/^set-cookie: donat_session=\([^;]*\).*/\1/ip')
 ```
 
 `alice@example.com` and `bob@example.com` are shoppers, `sam@example.com` is
-staff; all three share the demo password above. `X-Donat-Role` still appears
-below, but only to *pick* between several roles one token carries — it can
-never add one, and asking for a role the token does not carry is denied.
+staff and `sue@example.com` is support; all four share the demo password
+above. The same token works as a cookie (what a browser sends) or as a bearer
+(what everything else does).
 
 ```
 curl -s localhost:8080/v1/graphql \
   -H 'content-type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
-  -H 'X-Donat-Role: customer' \
   -d '{"query":"mutation { start_checkout(cart_id: 1, request_id: \"…\") { cart_id } }"}'
 ```
 
 ### How the login works
 
-The provider is [Rauthy](https://github.com/sebadob/rauthy). donat itself has
-no user store: it verifies the token against the provider's JWKS and turns its
-claims into session variables. **Any OIDC provider works the same way** — point
-`DONAT_GRAPHQL_JWT_SECRET`'s `jwk_url` / `issuer` / `audience` and `DONAT_OIDC`'s
-two endpoints at yours and change nothing else. Providers disagree about which
-token carries a deployment's roles and how a confidential client authenticates,
-which is what `session_token` and `client_auth` are for.
+The engine keeps the people it lets in in its own table, `donat.auth_user`.
+`POST /auth/login` checks a password against it and answers with a session the
+engine signed: a short-lived token naming the person and **exactly one role** —
+the one their row holds. Every later request verifies that token like any
+other, and checks it against the row, so blocking somebody or changing their
+role ends the sessions they hold.
 
-The provider is configured entirely by the JSON files in
-[`bootstrap/`](bootstrap), so there is nothing to click in its admin UI. They
-declare the client, the `customer` and `staff` roles, three demo users, and the
-`customer_id` attribute that carries each shopper's business id into the access
-token.
+Nothing here is an administrator. The four accounts are created by the
+`people` service with the deploy-time command `donat auth user`, from where
+the database already is; there is no HTTP route that creates a user. To add a
+real person, invite them and send the link it prints:
 
-Using a token with no role header at all:
+```
+docker compose run --rm people sh -c \
+  'DONAT_AUTH_PUBLIC_URL=http://localhost:8080 donat auth invite --email you@example.com --role staff'
+```
+
+Using a session with no role header at all:
 
 ```
 curl -s localhost:8080/v1/graphql \
@@ -102,39 +105,25 @@ curl -s localhost:8080/v1/graphql \
 ```
 
 Alice sees only `customer-1`'s orders and Bob (`bob@example.com`) only
-`customer-2`'s, because `X-Donat-User-Id` now arrives from the token and every
+`customer-2`'s, because `X-Donat-User-Id` is the `user_id` of the person's row
+— the shoppers were created as `customer-1` and `customer-2` — and every
 customer row filter compares it against `customer.customer_id`. Sam
 (`sam@example.com`) has the `staff` role and sees all of them, with no extra
-header: the role is read from the token as well. `X-Donat-Role` is only needed
-to pick between several roles one token carries, and asking for a role the
-token does not carry is denied.
+header: the role is read from the session as well. A session carries one role,
+so `X-Donat-Role` has nothing to select between, and asking for a role the
+session does not carry is denied.
 
-Both role variables are mapped out of the token rather than written as
-literals, and the difference matters if you copy this configuration. A
-requested role is checked against the token's role set; a *default* role is
-not. So a literal `x-donat-default-role` hands that role to every valid token,
-including one whose claims never granted it.
-
-The admin UI is at `localhost:8081` (`admin@petshop.local`, same password).
+To let people in through Google, Microsoft or any OpenID Connect provider
+instead of — or beside — a password, see
+[`donat-authentication`](../../plugins/donat/skills/donat-authentication/SKILL.md).
 
 ### Logging in from a browser
 
-A browser cannot paste a bearer token into every request, so the engine serves
-the login itself: `GET /auth/login` redirects to the provider
-(`authorization_code` + PKCE), and `/auth/callback` puts the resulting token in
-an `HttpOnly` cookie the engine then verifies exactly like a header token. It
-stores no users, holds no passwords and issues no tokens of its own — see
-[ADR 010](../../knowledgebase/api-surfaces/decisions/010-donat-does-not-own-identity.md).
-That is what [`apps/ui`](../../apps/ui) signs in with.
-
-Open <http://localhost:8080/auth/login> and sign in as `sam@example.com`; the
-browser comes back holding a session. `/auth/logout` ends it.
-
-`bootstrap/clients.json` registers two redirect URIs: the engine's own
-`/auth/callback`, and `http://localhost:5173/callback` for an application that
-runs the flow itself. Add yours there. The provider reads `bootstrap/` only
-while initializing an empty database, so editing those files later does nothing
-until you recreate the volume with `docker compose down -v`.
+The session is also set as an `HttpOnly` cookie, which is what a browser uses:
+it cannot paste a bearer token into every request, and no script should be
+able to read one. [`apps/ui`](../../apps/ui) is the panel that does this — its
+`/login` page posts to `/auth/login` and its screens then run on the cookie.
+`/auth/logout` ends the session in that browser.
 
 > The image is built and pushed only on release tags (`v*`). Before the first
 > release exists, build it locally from the repo root instead:
@@ -181,10 +170,9 @@ permissions; none of them is privileged.
 There is **no admin role**: every request runs as one of the roles above,
 each scoped by its explicit permissions. `anonymous` is the
 `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` — any request with no/role-less auth falls
-back to it. The secret `petshop-secret` (see `docker-compose.yml`) marks a
-request as *trusted* so it may assert a role via the `X-Donat-Role` header (a
-demo stand-in for edge auth); a trusted request must still name a role. In
-production, issue JWTs instead of passing roles by hand.
+back to it. A role is established by a verified session and by nothing else:
+no header names one and no secret grants one. Sign in (see above) and the role
+is the one the person's row holds.
 
 ## Try it
 
@@ -446,9 +434,9 @@ For a remote agent contract, add `mcp.yaml`: it publishes only named saved
 queries and explicit table operations. Both modes run as the request's role
 through the same permission system; a tool call never bypasses permissions.
 
-Point an HTTP-capable MCP client at `http://localhost:8080/mcp` and send the
-role headers with each request (here the demo secret + `X-Donat-Role`; in
-production, a JWT). List the tools:
+Point an HTTP-capable MCP client at `http://localhost:8080/mcp` and send a
+session with each request (`Authorization: Bearer $TOKEN`, from the sign-in
+above); with none, the call runs as `anonymous`. List the tools:
 
 ```bash
 curl -s localhost:8080/mcp -H 'content-type: application/json' \
