@@ -1125,6 +1125,24 @@ impl Suite {
     }
 }
 
+/// What a suite's metadata directory is named after: its own database.
+///
+/// It used to be the suite's name, and a name is not unique — five tenancy
+/// tests start a suite called `tenancy_onboarding`, and in one test process
+/// they shared one directory. One would delete and rewrite it while another's
+/// `donat migrate` was reading it, and that test failed with an error about
+/// metadata it had never written. A suite's database name carries a counter,
+/// so two suites never share it.
+fn metadata_dir_key(db_url: &str) -> String {
+    db_url
+        .rsplit('/')
+        .next()
+        .unwrap_or(db_url)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .collect()
+}
+
 /// The spawned engine process and its endpoints.
 struct EngineProc {
     child: Child,
@@ -2149,7 +2167,7 @@ impl Running {
     /// Serialize the accumulated metadata to a temp `version: 3` directory.
     fn write_metadata_dir(&self) -> PathBuf {
         let md = self.metadata.borrow();
-        let dir = Self::write_metadata_snapshot(&self.name, &md);
+        let dir = Self::write_metadata_snapshot(&metadata_dir_key(&self.db_url), &md);
         for (rel, text) in self.knowledge_files.borrow().iter() {
             let path = dir.join("knowledge").join(rel);
             std::fs::create_dir_all(path.parent().expect("a knowledge file has a directory"))
@@ -3671,6 +3689,27 @@ mod tests {
             let name = suite_database_name(suite);
             assert_eq!(template_created_at(&name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn two_suites_of_one_name_get_two_metadata_directories() {
+        let first = suite_database_name("tenancy_onboarding");
+        let second = suite_database_name("tenancy_onboarding");
+        let admin = "postgresql://postgres:postgres@127.0.0.1:15432/postgres";
+        let first_key = metadata_dir_key(&with_db(admin, &first));
+        let second_key = metadata_dir_key(&with_db(admin, &second));
+        assert_ne!(first_key, second_key);
+        assert_eq!(first_key, first);
+        // Other backends name their database differently; the key stays a
+        // plain directory name and stays distinct.
+        assert_eq!(
+            metadata_dir_key("/tmp/donat_conf_a_12_3.sqlite"),
+            "donat_conf_a_12_3sqlite"
+        );
+        assert_eq!(
+            metadata_dir_key("http://127.0.0.1:8123/?database=conf_a_12_3"),
+            "databaseconf_a_12_3"
+        );
     }
 
     #[test]
