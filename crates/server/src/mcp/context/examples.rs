@@ -162,7 +162,7 @@ fn same_for_every_role(metadata: &Metadata, tool: &str) -> bool {
 /// a tool nothing publishes is refused nothing here. `query_cube` is the one
 /// engine-owned tool proven here, and it is asked for the cube in the role's
 /// view, so a cube the role may not query is refused.
-pub(super) fn prove_call(
+pub(crate) fn prove_call(
     metadata: &Metadata,
     catalogs: &HashMap<String, Catalog>,
     tool: &str,

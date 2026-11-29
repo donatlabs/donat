@@ -53,6 +53,7 @@ mod mcp_context;
 mod mcp_metrics;
 mod mcp_oauth;
 mod mcp_stored_queries;
+mod mcp_supervision;
 mod mcp_tools;
 mod migrate;
 mod process_activity;

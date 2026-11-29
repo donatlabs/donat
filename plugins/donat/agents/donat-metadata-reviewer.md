@@ -28,6 +28,12 @@ finding regardless of how it is spelled.
    section has `store_query:`, ask of each role it names who the subject
    variable identifies: a person, or a login several people share. (A role
    variable or the tenant variable there does not load; anything else does.)
+   Where a tool declares `approval:`, list every other route to the same
+   table and column — other published tools for the same roles, GraphQL and
+   REST if mounted (`donat validate` prints a `warning:` line for each it
+   sees, and passes), and any edit of a column the command's guard compares
+   with — and read the command's guards for what holds each argument `when`
+   reads to the row.
    Where `cubes.yaml` exists, read each cube once per role it lists, with
    that role's select permission on the cube's table beside you: the question
    is whose rows this number counts for this role, and whether the cube and
@@ -90,6 +96,12 @@ Rank by severity and give `file:line` for each.
   kiosk, a service account, a token a team shares. What one of them asked is
   recalled for all of them: a stored pair is kept per subject, and the engine
   cannot see that a subject is several people.
+- A tool with `approval:` whose write another unsupervised route can also
+  make — a table tool, a second saved mutation or command for the same roles,
+  or a mounted GraphQL/REST surface over the same permission. The agent takes
+  the other route and nobody approves anything. Name both routes and the
+  column; the fix is a command-only permission for it. Likewise a `when`
+  argument that no guard binds to the row.
 - A knowledge example dumped from what agents stored and reviewed in name
   only: its `source: stored query` was replaced — the loader refuses a file
   that still carries it — and it still has a person's name or id in its

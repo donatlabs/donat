@@ -268,15 +268,29 @@ fn stored_tenant_is(column: &str, key_type: Option<&str>) -> String {
     }
 }
 
-/// Whether this database holds the table at all: one the engine's migrations
+/// What agents asked a person to approve through a supervised tool, kept by
+/// the engine in a table of its own: untracked, the tenant in a text column as
+/// the registry spells the key — exactly as `donat.stored_query`. A tenant's
+/// export and removal include it by name.
+const APPROVAL_REQUESTS: &str = "donat.approval_request";
+
+/// The engine's own tables a tenant's rows are kept in besides the tracked
+/// ones, each with the column its export is ordered by.
+const ENGINE_TABLES: [(&str, &str); 2] = [
+    (STORED_QUERIES, "t.stored_at, t.id"),
+    (APPROVAL_REQUESTS, "t.created_at, t.id"),
+];
+
+/// Whether this database holds `table` at all: one the engine's migrations
 /// have not reached has nothing of the tenant's in it.
-async fn holds_stored_queries<C: tokio_postgres::GenericClient>(
+async fn holds_engine_table<C: tokio_postgres::GenericClient>(
     client: &C,
+    table: &str,
 ) -> anyhow::Result<bool> {
     Ok(client
-        .query_one("SELECT to_regclass('donat.stored_query') IS NOT NULL", &[])
+        .query_one("SELECT to_regclass($1::text) IS NOT NULL", &[&table])
         .await
-        .context("looking for donat.stored_query")?
+        .with_context(|| format!("looking for {table}"))?
         .get(0))
 }
 
@@ -316,25 +330,29 @@ pub async fn export(
         std::fs::write(&path, serde_json::to_vec_pretty(&rows)?)
             .with_context(|| format!("writing {}", path.display()))?;
     }
-    // What the tenant's agents stored: the live pairs and the calls they
-    // replaced, beside the tables' files.
-    if holds_stored_queries(&client).await? {
+    // What the tenant's agents stored — the live pairs and the calls they
+    // replaced — and the calls they asked a person to approve, beside the
+    // tables' files.
+    for (table, order) in ENGINE_TABLES {
+        if !holds_engine_table(&client, table).await? {
+            continue;
+        }
         let rows: serde_json::Value = client
             .query_one(
                 &format!(
-                    "SELECT coalesce(json_agg(t ORDER BY t.stored_at, t.id), '[]'::json) \
-                     FROM donat.stored_query AS t WHERE {}",
+                    "SELECT coalesce(json_agg(t ORDER BY {order}), '[]'::json) \
+                     FROM {table} AS t WHERE {}",
                     stored_tenant_is("t.tenant", key_type.as_deref())
                 ),
                 &[&tenant],
             )
             .await
-            .with_context(|| format!("reading {STORED_QUERIES}"))?
+            .with_context(|| format!("reading {table}"))?
             .get(0);
         let count = rows.as_array().map(Vec::len).unwrap_or_default();
         total += count;
         if count > 0 {
-            let path = out.join(format!("{STORED_QUERIES}.json"));
+            let path = out.join(format!("{table}.json"));
             std::fs::write(&path, serde_json::to_vec_pretty(&rows)?)
                 .with_context(|| format!("writing {}", path.display()))?;
         }
@@ -425,21 +443,25 @@ pub async fn erase(
         }
         total += removed;
     }
-    // What the tenant's agents stored goes in the same transaction: a tenant
-    // is not removed while something it asked is kept.
-    if holds_stored_queries(&transaction).await? {
+    // What the tenant's agents stored, and the calls they asked a person to
+    // approve, go in the same transaction: a tenant is not removed while
+    // something it asked is kept.
+    for (table, _) in ENGINE_TABLES {
+        if !holds_engine_table(&transaction, table).await? {
+            continue;
+        }
         let removed = transaction
             .execute(
                 &format!(
-                    "DELETE FROM donat.stored_query WHERE {}",
+                    "DELETE FROM {table} WHERE {}",
                     stored_tenant_is("tenant", key_type.as_deref())
                 ),
                 &[&tenant],
             )
             .await
-            .with_context(|| format!("removing from {STORED_QUERIES}"))?;
+            .with_context(|| format!("removing from {table}"))?;
         if removed > 0 {
-            println!("  {STORED_QUERIES:<40} {removed}");
+            println!("  {table:<40} {removed}");
         }
         total += removed;
     }

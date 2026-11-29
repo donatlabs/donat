@@ -1,0 +1,19 @@
+---
+source: crates/server/src/mcp/supervision/store.rs
+assertion_line: 350
+expression: reject_statement(Some(&gate))
+---
+update donat.approval_request r
+   set status = 'rejected', decided_at = now(),
+       decider_role = $2::text, decider_subject = $3::text, rejection = $4::text
+  from (select r."id"::text as tenant
+        from "public"."store" r
+        where r."id" = ($7::text)::"text"
+          and r."status"::text = any ($8::text[])
+        limit 1) c
+ where r.id = $1::uuid
+   and r.tenant = c.tenant
+   and r.status = 'pending' and r.expires_at > now()
+   and r.requester_subject <> $3::text
+   and (r.tool, r.requester_role) in (select * from unnest($5::text[], $6::text[]))
+returning r.id

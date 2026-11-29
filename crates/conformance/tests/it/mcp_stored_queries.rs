@@ -3993,9 +3993,11 @@ fn validate_refuses_a_subject_that_is_a_role() {
 
 #[test]
 fn a_custom_subject_variable_names_the_person() {
+    // Only the `store_query` block: a `subject:` on a published tool is an
+    // unknown key, and refused.
     let mcp = SERVED_MCP.replace(
-        "    permissions: [user]\n",
-        "    permissions: [user]\n    subject: X-Donat-Employee-Id\n",
+        "  store_query:\n    permissions: [user]\n",
+        "  store_query:\n    permissions: [user]\n    subject: X-Donat-Employee-Id\n",
     );
     assert_ne!(mcp, SERVED_MCP);
     let s = served_with("mcp_stored_queries_subject", &mcp);

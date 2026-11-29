@@ -1,0 +1,9 @@
+---
+source: crates/server/src/mcp/supervision/store.rs
+assertion_line: 391
+expression: MARK_FAILED
+---
+update donat.approval_request
+   set status = 'failed', decided_at = now(), decider_role = $2::text,
+       decider_subject = $3::text, error = $4::jsonb
+ where id = $1::uuid and status = 'pending'

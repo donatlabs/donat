@@ -92,3 +92,22 @@ aggregate a table and which columns a role may read are the table's
 permissions, proven for every role a cube lists before the deployment starts —
 and there is no bypass: every row a number is computed over passed the same
 `permission_predicate` a GraphQL read passes.
+
+## Later, 2026-11-29: `preview:` and `approval:` are publication entries
+
+`mcp.yaml` gained a `preview:` section, which publishes the engine's
+`preview_call` to the roles its `permissions` names, and an `approval:` block
+on a published tool, which holds some or all of its calls for a person and
+publishes the engine's `list_my_calls` to the roles the tool is published to
+and `list_pending_calls`, `approve_call` and `reject_call` to the roles its
+`by` admits
+([[019-a-supervised-call-waits-for-a-second-person-and-runs-once-as-the-person-who-asked]]).
+The file is still an allowlist: the entries publish the tools, with the same
+role semantics as every other entry, and they exist in no mode without them;
+the generic mode without an `mcp.yaml` gets none. `mcp.yaml` still grants no
+data permission. A preview runs as the caller under the caller's permissions
+and is rolled back; an approved call runs as the person who asked, under that
+person's permissions, through the same planner, and the approver's own role
+only has to be able to plan it. Tool entries now deny unknown fields, so a
+misspelled entry stops the load instead of publishing a tool it did not mean
+to.

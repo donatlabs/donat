@@ -36,11 +36,18 @@ use crate::{gql, state::SharedState};
 
 mod context;
 mod metrics;
+mod supervision;
+pub(crate) mod tenant_gate;
 
 pub(crate) use context::{
     ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
 };
 pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
+pub(crate) use supervision::{
+    SupervisionCatalog, Swept as SweptApprovals, compile as compile_supervision,
+    remove_expired_approvals,
+};
+pub use supervision::{spawn_approval_sweep, supervised_write_routes, unauthorized_approval_role};
 
 /// MCP protocol version this server implements.
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -2272,12 +2279,38 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     if metrics::admits(metadata, &session.role) {
         tools.extend(metrics::tool_defs());
     }
+    // Then `preview_call`, for a role the `preview:` section admits, naming
+    // the tools that role may preview.
+    if engine.mcp_supervision.previews(metadata, &session.role) {
+        let previewable = engine
+            .mcp_supervision
+            .previewable_tools(metadata, &session.role);
+        if !previewable.is_empty() {
+            tools.push(supervision::preview_tool_def(&previewable));
+        }
+    }
+    // Then `list_my_calls`, for a role whose calls can wait for approval.
+    if engine.mcp_supervision.store().is_some()
+        && engine.mcp_supervision.asks(metadata, &session.role)
+    {
+        tools.push(supervision::list_my_calls_def());
+    }
+    // Then the approver's tools, for a role some `approval.by` admits.
+    if engine.mcp_supervision.store().is_some()
+        && engine.mcp_supervision.decides(metadata, &session.role)
+    {
+        tools.push(supervision::list_pending_calls_def());
+        tools.push(supervision::approve_call_def());
+        tools.push(supervision::reject_call_def());
+    }
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
         }
         let read_only = saved_tool_reads_only(metadata, tool);
-        tools.push(configured_saved_tool_definition(tool, read_only));
+        let mut definition = configured_saved_tool_definition(tool, read_only);
+        supervised_description(&engine, &tool.name, &mut definition);
+        tools.push(definition);
     }
     for table_tool in &metadata.mcp.table_tools {
         for operation in &table_tool.operations {
@@ -2289,7 +2322,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
                 continue;
             }
             let (read_only, destructive) = table_operation_hints(operation.operation);
-            tools.push(json!({
+            let mut definition = json!({
                 "name": operation.name,
                 "description": operation.description,
                 "annotations": {
@@ -2298,10 +2331,31 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
                     "openWorldHint": false
                 },
                 "inputSchema": table_tool_input_schema(operation.operation, false)
-            }));
+            });
+            supervised_description(&engine, &operation.name, &mut definition);
+            tools.push(definition);
         }
     }
     Json::Array(tools)
+}
+
+/// A supervised tool's description says which of its calls wait for a
+/// person, in one engine sentence after the deployment's own text. Every
+/// other tool's definition is left exactly as it was.
+fn supervised_description(engine: &crate::state::Engine, name: &str, definition: &mut Json) {
+    let Some(approval) = engine
+        .mcp_supervision
+        .tool(name)
+        .and_then(|tool| tool.approval.as_ref())
+    else {
+        return;
+    };
+    let sentence = supervision::approval_sentence(approval);
+    let described = match definition.get("description").and_then(Json::as_str) {
+        Some(own) if !own.is_empty() => format!("{own}{sentence}"),
+        _ => sentence.trim_start().to_string(),
+    };
+    definition["description"] = Json::String(described);
 }
 
 /// What a table tool's operation does to rows, as `tools/list` annotates it:
@@ -2366,27 +2420,10 @@ fn saved_query_text<'a>(
 }
 
 /// Parse the saved operation for the MCP safety annotation. A parse failure,
-/// mutation, or subscription is conservatively treated as non-read-only.
+/// mutation, or subscription is conservatively treated as non-read-only. The
+/// rule is the metadata crate's, which refuses `approval:` by the same answer.
 fn saved_query_is_read_only(query: &str) -> bool {
-    use graphql_parser::query::{Definition, OperationDefinition};
-
-    let Ok(document) = graphql_parser::parse_query::<String>(query) else {
-        return false;
-    };
-    let mut found_operation = false;
-    for definition in document.definitions {
-        let Definition::Operation(operation) = definition else {
-            continue;
-        };
-        found_operation = true;
-        if !matches!(
-            operation,
-            OperationDefinition::SelectionSet(_) | OperationDefinition::Query(_)
-        ) {
-            return false;
-        }
-    }
-    found_operation
+    donat_metadata::supervision::saved_query_reads_only(query)
 }
 
 fn configured_saved_tool_definition(tool: &donat_metadata::McpTool, read_only: bool) -> Json {
@@ -2719,6 +2756,16 @@ async fn call_configured_tool(
     if let Some(result) = metrics::call(state, session, name, params).await {
         return result;
     }
+    // `preview_call` runs a published write and rolls it back; it waits on
+    // the database, so it takes its own snapshot of the engine.
+    if let Some(result) = supervision::call_preview(state, session, name, params).await {
+        return result;
+    }
+    // What became of the calls that waited for a person: read from, and
+    // decided in, the database.
+    if let Some(result) = supervision::call_decision(state, session, name, params).await {
+        return result;
+    }
     // What an agent stores is kept in the database. The context tool that
     // writes it, and — for a role whose agent may store — the two that read it
     // back, wait on a statement, so they take their own snapshot of the engine
@@ -2761,6 +2808,12 @@ async fn call_configured_tool(
             Err(msg) => return tool_err(msg, None),
         };
         if let Some(source) = tool.source.saved_query {
+            // A call `approval:` holds for a person is kept, not made.
+            if let Some(result) =
+                supervision::hold(state, session, headers, &tool.name, params).await
+            {
+                return result;
+            }
             return call_saved_query(state, session, headers, &source, args).await;
         }
         if let Some(action) = tool.source.action {
@@ -2789,6 +2842,12 @@ async fn call_configured_tool(
             Ok(qv) => qv,
             Err(msg) => return tool_err(msg, None),
         };
+        // A call `approval:` holds for a person is kept, not made.
+        if let Some(result) =
+            supervision::hold(state, session, headers, &operation.name, params).await
+        {
+            return result;
+        }
         let mut result = execute_crud(state, session, headers, query, variables).await;
         if matches!(
             operation.operation,
@@ -9567,6 +9626,7 @@ mod tests {
             },
             permissions: vec!["user".to_string()],
             arguments: Default::default(),
+            approval: None,
         };
 
         let definition = configured_saved_tool_definition(&tool, true);
