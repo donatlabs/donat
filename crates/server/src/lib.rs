@@ -42,3 +42,11 @@ pub mod transform;
 pub mod upstream;
 pub mod validate;
 pub mod ws;
+
+/// What `donat mcp pin` reads: an upstream's `initialize` answer and its
+/// tools, listed once with the deployment's credential.
+pub async fn mcp_gateway_list_tools(
+    upstream: &donat_metadata::upstreams::McpUpstream,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>), String> {
+    mcp::gateway::list_tools(upstream).await
+}

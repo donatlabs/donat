@@ -1124,6 +1124,7 @@ impl Suite {
             _database: database,
             metadata: RefCell::new(metadata),
             knowledge_files: RefCell::new(Vec::new()),
+            metadata_files: RefCell::new(Vec::new()),
             engine: RefCell::new(None),
             http: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -1193,6 +1194,8 @@ pub struct Running {
     /// are not part of the metadata value — the loader reads them from the
     /// directory — so they are written beside it when the engine is spawned.
     knowledge_files: RefCell<Vec<(String, String)>>,
+    /// Other files of the metadata directory, by path under it.
+    metadata_files: RefCell<Vec<(String, String)>>,
     /// The spawned engine, started on first request (`ensure_engine`).
     engine: RefCell<Option<EngineProc>>,
     http: reqwest::blocking::Client,
@@ -2182,6 +2185,12 @@ impl Running {
                 .expect("create the knowledge directory");
             std::fs::write(path, text).expect("write the knowledge file");
         }
+        for (rel, text) in self.metadata_files.borrow().iter() {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("a metadata file has a directory"))
+                .expect("create the metadata directory");
+            std::fs::write(path, text).expect("write the metadata file");
+        }
         dir
     }
 
@@ -2753,6 +2762,19 @@ impl Running {
             "add_knowledge_file must be called before the engine spawns"
         );
         self.knowledge_files
+            .borrow_mut()
+            .push((rel.to_string(), text.to_string()));
+    }
+
+    /// Declare one more file of the metadata directory before the engine
+    /// starts, by its path under the directory (`mcp_upstreams/jira.yaml`):
+    /// for what the metadata value does not carry.
+    pub fn add_metadata_file(&self, rel: &str, text: &str) {
+        assert!(
+            self.engine.borrow().is_none(),
+            "add_metadata_file must be called before the engine spawns"
+        );
+        self.metadata_files
             .borrow_mut()
             .push((rel.to_string(), text.to_string()));
     }
@@ -3955,6 +3977,7 @@ mod tests {
             "jwt",
             "jwt_claims_map",
             "mcp_context",
+            "mcp_gateway",
             "mcp_journal",
             "mcp_metrics",
             "mcp_oauth",

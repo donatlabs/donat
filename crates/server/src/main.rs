@@ -167,6 +167,9 @@ enum Command {
     /// Calls that waited for a person's approval: list, forget.
     #[command(subcommand)]
     Approvals(ApprovalsCommand),
+    /// A company's existing MCP servers: pin what a published tool says.
+    #[command(subcommand)]
+    Mcp(McpCommand),
     /// Run an application's `*_test.yaml` files against a fresh stand each.
     Test(TestArgs),
     /// Deploy-time side of the engine's own login: the first users.
@@ -988,6 +991,126 @@ fn read_optional_env(
     }
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum McpCommand {
+    /// List an upstream's tools once, with the deployment's credential, and
+    /// write what each published tool says to `mcp_upstreams/<upstream>.yaml`
+    /// for review. `--check` writes nothing and exits non-zero on drift.
+    Pin {
+        /// The metadata directory whose `mcp.yaml` declares the upstream.
+        #[arg(long)]
+        metadata_dir: std::path::PathBuf,
+        /// The upstream, by its name in `mcp.yaml`.
+        #[arg(long)]
+        upstream: String,
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+async fn run_mcp_command(command: &McpCommand) -> anyhow::Result<()> {
+    let McpCommand::Pin {
+        metadata_dir,
+        upstream,
+        check,
+    } = command;
+    let upstreams = donat_metadata::load_upstreams(metadata_dir)?;
+    let Some(declared) = upstreams
+        .iter()
+        .find(|candidate| &candidate.name == upstream)
+    else {
+        anyhow::bail!("mcp.yaml declares no upstream `{upstream}`");
+    };
+    let (initialized, listed) = donat_server::mcp_gateway_list_tools(declared)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut tools = Vec::new();
+    for published in &declared.tools {
+        let Some(found) = listed.iter().find(|tool| {
+            tool.get("name").and_then(serde_json::Value::as_str)
+                == Some(published.upstream.as_str())
+        }) else {
+            anyhow::bail!("`{upstream}` has no tool `{}`", published.upstream);
+        };
+        tools.push(donat_metadata::upstreams::PinnedTool {
+            name: published.upstream.clone(),
+            description: found
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            input_schema: found
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "type": "object" })),
+        });
+    }
+    let path = metadata_dir
+        .join(donat_metadata::upstreams::PIN_DIR)
+        .join(format!("{upstream}.yaml"));
+    if *check {
+        let pinned: donat_metadata::upstreams::UpstreamPin =
+            serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+        let mut drift = Vec::new();
+        for tool in &tools {
+            match pinned.tools.iter().find(|old| old.name == tool.name) {
+                None => drift.push(format!("added: {}", tool.name)),
+                Some(old)
+                    if old.description != tool.description
+                        || old.input_schema != tool.input_schema =>
+                {
+                    drift.push(format!("changed: {}", tool.name))
+                }
+                Some(_) => {}
+            }
+        }
+        for old in &pinned.tools {
+            if !tools.iter().any(|tool| tool.name == old.name) {
+                drift.push(format!("removed: {}", old.name));
+            }
+        }
+        if drift.is_empty() {
+            println!("{upstream}: the pinned catalog matches");
+            return Ok(());
+        }
+        for line in &drift {
+            println!("{line}");
+        }
+        anyhow::bail!(
+            "{upstream}: the pinned catalog has drifted; pin it again and review the difference"
+        );
+    }
+    let pin = donat_metadata::upstreams::UpstreamPin {
+        upstream: upstream.clone(),
+        url: declared.url.clone(),
+        pinned_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        protocol_version: initialized
+            .get("protocolVersion")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        server: initialized.get("serverInfo").and_then(|info| {
+            Some(donat_metadata::upstreams::PinnedServer {
+                name: info.get("name")?.as_str()?.to_string(),
+                version: info
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            })
+        }),
+        tools,
+    };
+    std::fs::create_dir_all(path.parent().expect("the pin has a directory"))?;
+    let yaml = serde_yaml::to_string(&pin)?;
+    std::fs::write(
+        &path,
+        format!(
+            "# Written by `donat mcp pin --upstream {upstream}` — review it before committing.\n# A published tool is served with exactly this description and schema until\n# the file is written again.\n{yaml}"
+        ),
+    )?;
+    println!("{}: pinned {} tool(s)", path.display(), pin.tools.len());
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_logging(std::env::var("DONAT_LOG_FORMAT").ok().as_deref());
@@ -1195,6 +1318,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::Approvals(command)) => {
             return run_approvals_command(&args, command).await;
+        }
+        Some(Command::Mcp(command)) => {
+            return run_mcp_command(command).await;
         }
         _ => {}
     }

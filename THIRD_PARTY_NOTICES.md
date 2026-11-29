@@ -213,6 +213,11 @@ table, its timed flush and its retention follow the same project's spend logs
 as behaviour, with no code translated; what was taken and what was only read
 is register entry `LITELLM-SPEND-LOGS`.
 
+The MCP gateway in `crates/server/src/mcp/gateway.rs` follows the same
+commit's MCP gateway as behaviour only — a pinned tool catalog, the fault
+classes and their wording — with no code translated; register entry
+`LITELLM-MCP-GATEWAY`.
+
 - Copyright (c) 2023 Berri AI
 - License: MIT —
 

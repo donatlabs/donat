@@ -22,6 +22,7 @@ mod roles;
 pub mod supervision;
 pub mod tenancy;
 mod types;
+pub mod upstreams;
 
 pub use bounds::{
     BoundsError, PermissionsMetadata, UnboundedPolicy, UnboundedReason, binds_caller,
@@ -52,7 +53,7 @@ pub use invoke::{
 };
 pub use knowledge::{Knowledge, KnowledgeAppliesTo, KnowledgeExample, KnowledgeRule};
 pub use limits::{Ceiling, LimitsMetadata};
-pub use loader::{LoadError, load_metadata_dir};
+pub use loader::{LoadError, load_metadata_dir, load_upstreams};
 pub use local::{
     LOCAL_NAMESPACE, LocalCapabilityCatalog, LocalCapabilityError, is_local,
     validate_local_capabilities,
