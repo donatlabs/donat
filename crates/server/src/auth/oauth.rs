@@ -322,6 +322,11 @@ pub fn acceptable_redirect_uri(uri: &str) -> bool {
 /// ask first. That is safe only because being registered grants nothing — a
 /// registered client still needs a person to approve it, and a code is sent
 /// only to an address it named here.
+///
+/// A deployment may close it to all but the applications it names
+/// (`DONAT_AUTH_ALLOWED_CLIENTS`): then a registration is refused unless every
+/// address it names lies under a listed prefix, or — for a device answered at
+/// no address — `device` is listed. The list is held again at every use.
 pub async fn register(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -372,6 +377,33 @@ pub async fn register(
                  application's own scheme"
             },
         );
+    }
+    // Where a deployment names the applications it admits, a registration is
+    // one of them or nothing: every address it would be answered at lies
+    // under a named prefix, and one answered at no address — a device — is
+    // admitted only where devices are.
+    if let Some(allowed) = &auth.config.allowed_clients {
+        let admitted = if registration.redirect_uris.is_empty() {
+            allowed.device
+        } else {
+            registration
+                .redirect_uris
+                .iter()
+                .all(|uri| allowed.admits_redirect_uri(uri))
+        };
+        if !admitted {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_redirect_uri",
+                if registration.redirect_uris.is_empty() {
+                    "this deployment admits only named applications, and does not connect \
+                     devices with a code"
+                } else {
+                    "this deployment admits only named applications, and an address this \
+                     registration names is not one of theirs"
+                },
+            );
+        }
     }
     let name = registration
         .client_name
@@ -471,6 +503,10 @@ const NOT_ITS_ADDRESS: Refused = Refused {
     code: "invalid_client",
     message: "the address this application asked to be answered at is not one it registered",
 };
+const NOT_ADMITTED: Refused = Refused {
+    code: "unauthorized_client",
+    message: "this deployment admits only named applications, and this is not one of them",
+};
 const NOT_CHECKED: Refused = Refused {
     code: "server_error",
     message: "the request could not be checked",
@@ -531,6 +567,14 @@ async fn check(
         || !acceptable_redirect_uri(&request.redirect_uri)
     {
         return Err(NOT_ITS_ADDRESS);
+    }
+    // Held against the list as it stands now, not as it stood when the
+    // client registered: a client recorded while registration was open, or
+    // under a list since changed, is not one this deployment admits.
+    if let Some(allowed) = &auth.config.allowed_clients
+        && !allowed.admits_redirect_uri(&request.redirect_uri)
+    {
+        return Err(NOT_ADMITTED);
     }
     request_is_well_formed(&auth.config.public_url, request)?;
     Ok(Checked { client })

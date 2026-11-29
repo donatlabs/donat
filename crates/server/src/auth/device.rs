@@ -425,6 +425,22 @@ pub async fn authorize(
             "this application did not register for the device grant",
         );
     }
+    // A device is answered at no address, so a deployment that names the
+    // applications it admits can name a device only as `device`. Checked at
+    // every start, so a client registered before the list is held to it.
+    if auth
+        .config
+        .allowed_clients
+        .as_ref()
+        .is_some_and(|allowed| !allowed.device)
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unauthorized_client",
+            "this deployment admits only named applications, and does not connect devices with \
+             a code",
+        );
+    }
     if !resource_accepted(
         &auth.config.public_url,
         form.get("resource").map(String::as_str),

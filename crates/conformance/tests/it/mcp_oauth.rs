@@ -2514,3 +2514,208 @@ fn an_approved_device_ends_with_its_persons_sessions() {
         .get(0);
     assert_eq!(grants, 0, "nothing was connected");
 }
+
+// ------------------------------------------------- which clients may connect
+
+/// Where the Claude web client is answered, as the deployments below name it.
+const CLAUDE: &str = "https://claude.ai/api/mcp/auth_callback";
+/// A list naming the two clients these cases connect — and no device.
+const ALLOWED: &str = "http://localhost:33418/, https://claude.ai/api/mcp/";
+
+/// A registration's refusal: its status, its OAuth error and what it says.
+fn registration_refused(base: &str, registration: Json) -> (u16, Json) {
+    let response = client()
+        .post(format!("{base}/oauth/register"))
+        .json(&registration)
+        .send()
+        .expect("register responds");
+    (response.status().as_u16(), body(response))
+}
+
+/// An authorization request for `client_id` answered at `redirect_uri`.
+fn authorization_query_at(client_id: &str, redirect_uri: &str) -> String {
+    format!(
+        "response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={CHALLENGE}\
+         &code_challenge_method=S256&state=client-state",
+        redirect_uri.replace(':', "%3A").replace('/', "%2F")
+    )
+}
+
+/// Every place an authorization request is checked, for a client the list
+/// does not name: each refuses it in place — no redirect, anywhere.
+fn assert_not_admitted(base: &str, session: &str, client_id: &str, redirect_uri: &str) {
+    let query = authorization_query_at(client_id, redirect_uri);
+    let authorize = client()
+        .get(format!("{base}/oauth/authorize?{query}"))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(authorize.status().as_u16(), 400, "{redirect_uri}");
+    assert!(
+        authorize.headers().get(reqwest::header::LOCATION).is_none(),
+        "refused in place"
+    );
+    let described = client()
+        .get(format!("{base}/oauth/client?{query}"))
+        .send()
+        .expect("client responds");
+    assert_eq!(described.status().as_u16(), 400);
+    assert_eq!(body(described)["error"], json!("unauthorized_client"));
+    let approved = client()
+        .post(format!("{base}/oauth/authorize"))
+        .header(reqwest::header::COOKIE, session)
+        .json(&json!({
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": CHALLENGE,
+            "code_challenge_method": "S256",
+            "state": "client-state",
+            "approve": true
+        }))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(approved.status().as_u16(), 400);
+    assert_eq!(body(approved)["error"], json!("unauthorized_client"));
+}
+
+/// A deployment that names the applications it admits connects those, the
+/// whole way, and refuses every other registration — including an address
+/// that merely begins with a named host's name.
+#[test]
+fn only_the_applications_a_deployment_names_may_connect() {
+    let s = suite(
+        "mcp_oauth_allowed_clients",
+        &[("DONAT_AUTH_ALLOWED_CLIENTS", ALLOWED)],
+    );
+    let base = s.base_url();
+
+    // A named application registers and connects as ever.
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let code = approved_code(&base, &session, &client_id);
+    let tokens = code_exchange(&base, &client_id, &code, VERIFIER);
+    assert_eq!(tokens.status().as_u16(), 200);
+    let access = body(tokens)["access_token"]
+        .as_str()
+        .expect("a session")
+        .to_string();
+    assert_eq!(
+        mcp(&base, Some(&access), "tools/list", json!({}))
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(register(&base, &[CLAUDE])["redirect_uris"], json!([CLAUDE]));
+
+    // Anybody else is refused at the door.
+    for redirect_uris in [
+        json!(["https://elsewhere.example/callback"]),
+        json!(["https://claude.ai.evil.example/api/mcp/auth_callback"]),
+        json!(["https://claude.ai/somewhere-else/callback"]),
+        json!(["http://127.0.0.1:33418/callback"]),
+        // One address the list does not name is enough.
+        json!([REDIRECT, "https://elsewhere.example/callback"]),
+    ] {
+        let (status, refused) =
+            registration_refused(&base, json!({ "redirect_uris": redirect_uris }));
+        assert_eq!(status, 400, "{redirect_uris}");
+        assert_eq!(refused["error"], json!("invalid_redirect_uri"), "{refused}");
+        assert!(
+            refused["error_description"]
+                .as_str()
+                .is_some_and(|said| said.contains("admits only named applications")),
+            "{refused}"
+        );
+    }
+    // A device is answered at no address, so nothing names it but `device`,
+    // which this list does not say.
+    let (status, refused) = registration_refused(
+        &base,
+        json!({ "grant_types": [DEVICE_GRANT, "refresh_token"] }),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(refused["error"], json!("invalid_redirect_uri"));
+    // A named application that also registers for the device grant connects
+    // through the browser, and is not handed device codes.
+    let both = registration_refused(
+        &base,
+        json!({
+            "redirect_uris": [REDIRECT],
+            "grant_types": ["authorization_code", DEVICE_GRANT, "refresh_token"]
+        }),
+    );
+    assert_eq!(both.0, 201, "{}", both.1);
+    let started = start_device(
+        &base,
+        &[("client_id", both.1["client_id"].as_str().expect("an id"))],
+    );
+    assert_eq!(started.status().as_u16(), 400);
+    assert_eq!(body(started)["error"], json!("unauthorized_client"));
+    let clients: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_client", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(clients, 3, "only the named applications were recorded");
+}
+
+/// The list is checked when a client is used, not only when it registers: a
+/// client recorded while registration was open — or under a list since
+/// changed — is refused once the deployment names who it admits.
+#[test]
+fn a_client_registered_before_the_list_is_refused_once_it_is_set() {
+    let mut s = suite("mcp_oauth_allowed_later", &[]);
+    let base = s.base_url();
+    let named = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let elsewhere = "https://elsewhere.example/callback";
+    let stranger = register(&base, &[elsewhere])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let device = register_device(&base, "Conformance CLI");
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    s.set_engine_env_for_restart("DONAT_AUTH_ALLOWED_CLIENTS", ALLOWED);
+    s.restart_with(|_| {});
+    let base = s.base_url();
+
+    assert_not_admitted(&base, &session, &stranger, elsewhere);
+    let started = start_device(&base, &[("client_id", &device)]);
+    assert_eq!(started.status().as_u16(), 400);
+    assert_eq!(body(started)["error"], json!("unauthorized_client"));
+    // The named one is still sent to the consent screen, and approved.
+    let authorize = client()
+        .get(format!(
+            "{base}/oauth/authorize?{}",
+            authorization_query(&named, "client-state")
+        ))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(authorize.status().as_u16(), 302);
+    assert!(location(&authorize).starts_with("/connect?"));
+    let code = approved_code(&base, &session, &named);
+    assert_eq!(
+        code_exchange(&base, &named, &code, VERIFIER)
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // A list that names devices connects them again.
+    s.set_engine_env_for_restart("DONAT_AUTH_ALLOWED_CLIENTS", &format!("{ALLOWED}, device"));
+    s.restart_with(|_| {});
+    let base = s.base_url();
+    assert_eq!(
+        start_device(&base, &[("client_id", &device)])
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(register_device(&base, "Another CLI").len(), 36);
+    assert_not_admitted(&base, &session, &stranger, elsewhere);
+}

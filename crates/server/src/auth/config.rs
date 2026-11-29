@@ -56,6 +56,7 @@ const VARIABLES: &[&str] = &[
     "DONAT_AUTH_SIGNUP_ROLE",
     "DONAT_AUTH_RECOVERY",
     "DONAT_AUTH_CLIENT_IP_HEADER",
+    "DONAT_AUTH_ALLOWED_CLIENTS",
     "DONAT_SSO_ALLOWED_EMAIL_DOMAINS",
     "DONAT_SSO_DEFAULT_ROLE",
     "DONAT_SSO_ROLE_MAPPINGS",
@@ -115,7 +116,102 @@ pub struct AuthConfig {
     /// The request header a trusted proxy in front of this engine writes the
     /// client's address to, lower-cased. Absent, the address is the peer's.
     pub client_ip_header: Option<String>,
+    /// Which client applications may connect through the authorization
+    /// server. Absent, any that registers itself may ask a person — which is
+    /// what dynamic registration is.
+    pub allowed_clients: Option<AllowedClients>,
     pub sso: Option<SsoConfig>,
+}
+
+/// The client applications a deployment admits (`DONAT_AUTH_ALLOWED_CLIENTS`).
+///
+/// Registration is open, so a client's name is whatever it chose to call
+/// itself. What does identify one is where its answers go: a code is only
+/// ever sent to an address the client registered. So an application is named
+/// here by the addresses it is answered at — a prefix of them — and a device
+/// connected with a typed code, which is answered at no address and so can be
+/// told from no other, by the word `device`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedClients {
+    /// Parsed, because they are compared part by part: a prefix that is a
+    /// string would let `https://claude.ai` admit `https://claude.ai.evil.com`.
+    prefixes: Vec<url::Url>,
+    /// Whether a client may connect through the device grant.
+    pub device: bool,
+}
+
+impl AllowedClients {
+    /// Read a comma-separated list of address prefixes and the word `device`.
+    fn parse(raw: &str) -> Result<Self, AuthConfigError> {
+        let mut prefixes = Vec::new();
+        let mut device = false;
+        for entry in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            if entry.eq_ignore_ascii_case("device") {
+                device = true;
+                continue;
+            }
+            match url::Url::parse(entry) {
+                Ok(url)
+                    if super::oauth::acceptable_redirect_uri(entry) && url.query().is_none() =>
+                {
+                    prefixes.push(url);
+                }
+                _ => {
+                    return refuse(format!(
+                        "DONAT_AUTH_ALLOWED_CLIENTS names {entry:?}, which is neither `device` \
+                         nor the beginning of an address a client could be answered at: https, \
+                         http on localhost, or an application's own scheme, without a query"
+                    ));
+                }
+            }
+        }
+        if prefixes.is_empty() && !device {
+            return refuse(
+                "DONAT_AUTH_ALLOWED_CLIENTS names nothing: list address prefixes such as \
+                 https://claude.ai/ or http://localhost, and `device` to connect devices",
+            );
+        }
+        Ok(AllowedClients { prefixes, device })
+    }
+
+    /// Whether a client may be answered at `uri`: it lies under one of the
+    /// prefixes.
+    ///
+    /// Under means the same scheme and the same host; the same port, or any
+    /// port on this machine where the prefix names none (a desktop client
+    /// listens on whichever it was given); and a path that is the prefix's or
+    /// continues it past a `/`. A prefix that is a scheme alone (`cursor:`)
+    /// admits every address of that scheme — an application's own scheme is
+    /// routed to that application.
+    pub fn admits_redirect_uri(&self, uri: &str) -> bool {
+        let Ok(uri) = url::Url::parse(uri) else {
+            return false;
+        };
+        self.prefixes.iter().any(|prefix| under(prefix, &uri))
+    }
+}
+
+fn under(prefix: &url::Url, uri: &url::Url) -> bool {
+    if prefix.scheme() != uri.scheme() {
+        return false;
+    }
+    if prefix.host().is_none() && prefix.path().is_empty() {
+        return true;
+    }
+    let port_agrees = match prefix.port() {
+        Some(port) => uri.port() == Some(port),
+        None => uri.port().is_none() || (prefix.scheme() == "http" && is_loopback(prefix)),
+    };
+    let (base, path) = (prefix.path(), uri.path());
+    let path_continues = base.is_empty()
+        || base == "/"
+        || path == base
+        || (path.starts_with(base) && (base.ends_with('/') || path[base.len()..].starts_with('/')));
+    prefix.host() == uri.host() && port_agrees && path_continues
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +618,10 @@ impl AuthConfig {
             None => None,
         };
 
+        let allowed_clients = get("DONAT_AUTH_ALLOWED_CLIENTS")
+            .map(|raw| AllowedClients::parse(&raw))
+            .transpose()?;
+
         Ok(Some(AuthConfig {
             redirect_uri: format!("{public_url}/sso/callback"),
             cookie: if cookie_secure {
@@ -543,6 +643,7 @@ impl AuthConfig {
             signup_role,
             recovery,
             client_ip_header,
+            allowed_clients,
             sso,
         }))
     }
@@ -1205,6 +1306,105 @@ mod tests {
             );
             assert!(message.contains("must be https"), "{message}");
         }
+    }
+
+    #[test]
+    fn any_client_is_admitted_until_a_deployment_names_the_ones_it_admits() {
+        assert_eq!(on(&minimal()).allowed_clients, None);
+        let mut env = minimal();
+        env.insert(
+            "DONAT_AUTH_ALLOWED_CLIENTS",
+            " https://claude.ai/api/mcp/ , http://localhost,cursor:, com.example.app:/oauth, \
+             DEVICE "
+                .to_string(),
+        );
+        let allowed = on(&env).allowed_clients.expect("a list");
+        assert!(allowed.device);
+        for admitted in [
+            "https://claude.ai/api/mcp/auth_callback",
+            "https://claude.ai/api/mcp/auth_callback?x=1",
+            // A desktop client listens on whichever port it was given.
+            "http://localhost:33418/callback",
+            "http://localhost/callback",
+            "cursor://anysphere.cursor-retrieval/oauth/callback",
+            "com.example.app:/oauth",
+            "com.example.app:/oauth/callback",
+        ] {
+            assert!(allowed.admits_redirect_uri(admitted), "{admitted}");
+        }
+        for refused in [
+            // A host that begins with the named one is somebody else's.
+            "https://claude.ai.evil.com/api/mcp/auth_callback",
+            "https://evil.com/https://claude.ai/api/mcp/",
+            // The same host, outside the named path, or on another port.
+            "https://claude.ai/other/callback",
+            "https://claude.ai/api/mcpx/callback",
+            "https://claude.ai:8443/api/mcp/auth_callback",
+            // A path that only looks as if it continues the prefix.
+            "https://claude.ai/api/mcp/../../evil",
+            "http://127.0.0.1:33418/callback",
+            "vscode://vendor.extension/callback",
+            "com.example.app:/oauthx",
+            "com.example.application:/oauth",
+            "not an address",
+        ] {
+            assert!(!allowed.admits_redirect_uri(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_without_a_path_admits_its_whole_origin_and_nothing_beside_it() {
+        let mut env = minimal();
+        env.insert(
+            "DONAT_AUTH_ALLOWED_CLIENTS",
+            "https://claude.ai,http://127.0.0.1:6274".to_string(),
+        );
+        let allowed = on(&env).allowed_clients.expect("a list");
+        assert!(!allowed.device, "devices only where `device` is listed");
+        assert!(allowed.admits_redirect_uri("https://claude.ai/api/mcp/auth_callback"));
+        assert!(allowed.admits_redirect_uri("https://claude.ai:443/cb"));
+        assert!(!allowed.admits_redirect_uri("https://claude.ai.evil.com/cb"));
+        assert!(!allowed.admits_redirect_uri("https://www.claude.ai/cb"));
+        assert!(!allowed.admits_redirect_uri("http://claude.ai/cb"));
+        // A port named is the port admitted.
+        assert!(allowed.admits_redirect_uri("http://127.0.0.1:6274/oauth/callback"));
+        assert!(!allowed.admits_redirect_uri("http://127.0.0.1:6275/oauth/callback"));
+    }
+
+    #[test]
+    fn an_allowed_client_the_engine_could_never_answer_refuses_the_boot() {
+        for (value, named) in [
+            ("http://example.com/", "http://example.com/"),
+            (
+                "https://claude.ai/,mailto:x@example.com",
+                "mailto:x@example.com",
+            ),
+            ("javascript:alert(1)", "javascript:alert(1)"),
+            (
+                "https://claude.ai/cb?tenant=a",
+                "https://claude.ai/cb?tenant=a",
+            ),
+            ("https://claude.ai/#x", "https://claude.ai/#x"),
+            ("devices", "devices"),
+            ("claude.ai", "claude.ai"),
+        ] {
+            let mut env = minimal();
+            env.insert("DONAT_AUTH_ALLOWED_CLIENTS", value.to_string());
+            let message = error(&env);
+            assert!(
+                message.contains("DONAT_AUTH_ALLOWED_CLIENTS") && message.contains(named),
+                "{value}: {message}"
+            );
+        }
+        let mut env = minimal();
+        env.insert("DONAT_AUTH_ALLOWED_CLIENTS", " , ,".to_string());
+        assert!(error(&env).contains("names nothing"));
+        // Without the login there is nothing for it to restrict.
+        let env = HashMap::from([(
+            "DONAT_AUTH_ALLOWED_CLIENTS",
+            "https://claude.ai/".to_string(),
+        )]);
+        assert!(error(&env).contains("DONAT_AUTH_ALLOWED_CLIENTS is set but the login is off"));
     }
 
     #[test]
