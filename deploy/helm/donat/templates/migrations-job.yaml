@@ -1,0 +1,154 @@
+{{- /* Contains adapted third-party material; see THIRD_PARTY_NOTICES.md. */ -}}
+{{- /*
+Deploy time, in the order it has to happen:
+
+  1. the engine's own `donat.*` schema, shipped in the image;
+  2. this application's schema;
+  3. the Process revisions and per-table event-trigger DDL the metadata
+     implies, which need the application's tables to exist;
+  4. `donat validate`: the metadata against the schema as it now is, and
+     every credential the metadata names resolved from this environment.
+
+Each `donat migrate` shares one history table, so a step that has nothing new
+to apply changes nothing. As a pre-install / pre-upgrade hook, a failure here
+stops the release before any running replica is replaced.
+*/ -}}
+{{- if .Values.migrations.enabled -}}
+{{- $hooked := include "donat.migrations.hooked" . -}}
+{{- $app := .Values.migrations.application -}}
+{{- $metadata := ne .Values.metadata.source "none" -}}
+{{- $validate := contains "job" (include "donat.validateWanted" .) -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "donat.migrations.jobName" . }}
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  {{- if or $hooked .Values.migrations.jobAnnotations }}
+  annotations:
+    {{- if $hooked }}
+    {{- with (include "donat.hookAnnotations" (dict "root" $ "weight" .Values.migrations.hooks.helm.weight "deletePolicy" "before-hook-creation")) }}{{ . | trim | nindent 4 }}{{- end }}
+    {{- end }}
+    {{- with .Values.migrations.jobAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  {{- if not .Values.migrations.hooks.argocd.enabled }}
+  ttlSecondsAfterFinished: {{ .Values.migrations.ttlSecondsAfterFinished }}
+  {{- end }}
+  {{- with .Values.migrations.activeDeadlineSeconds }}
+  activeDeadlineSeconds: {{ . }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml (merge (deepCopy .Values.migrations.podLabels) (dict "app.kubernetes.io/component" "migrations") (fromYaml (include "donat.commonLabels" .))) | nindent 8 }}
+      {{- with .Values.migrations.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "donat.migrations.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: {{ include "donat.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              # `donat migrate` reads DONAT_METADATA_DIR when no --metadata-dir
+              # is given, and would then check the metadata against a schema it
+              # has not applied yet. The chart never sets it here; a Secret or
+              # ConfigMap wired in whole might.
+              unset DONAT_METADATA_DIR
+              echo "donat: the engine's own schema"
+              donat migrate --migrations-dir {{ squote .Values.migrations.engineDir }}
+              {{- if ne $app.source "none" }}
+              echo "donat: the application's schema"
+              donat migrate --migrations-dir {{ squote $app.path }}
+              {{- end }}
+              {{- if and $metadata .Values.migrations.processRevisions }}
+              echo "donat: Process revisions and event-trigger DDL"
+              {{- if .Values.metadata.sources }}
+              {{- range .Values.metadata.sources }}
+              donat migrate --migrations-dir {{ squote $.Values.migrations.engineDir }} --metadata-dir {{ squote $.Values.metadata.path }} --source {{ squote . }}
+              {{- end }}
+              {{- else }}
+              donat migrate --migrations-dir {{ squote .Values.migrations.engineDir }} --metadata-dir {{ squote .Values.metadata.path }}
+              {{- end }}
+              {{- end }}
+              {{- if $validate }}
+              echo "donat: validate"
+              {{- if .Values.metadata.sources }}
+              {{- range .Values.metadata.sources }}
+              donat validate --metadata-dir {{ squote $.Values.metadata.path }} --source {{ squote . }}
+              {{- end }}
+              {{- else }}
+              donat validate --metadata-dir {{ squote .Values.metadata.path }}
+              {{- end }}
+              {{- end }}
+          env:
+            {{- include "donat.env" (dict "root" $ "serve" false) | nindent 12 }}
+          {{- with (include "donat.envFrom" .) }}{{ . | trim | nindent 10 }}{{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- with (include "donat.metadataMount" .) }}{{ . | trim | nindent 12 }}{{- end }}
+            {{- if eq $app.source "configMap" }}
+            - name: app-migrations
+              mountPath: {{ $app.path | quote }}
+              readOnly: true
+            {{- end }}
+            {{- with (include "donat.caMount" .) }}{{ . | trim | nindent 12 }}{{- end }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.tmpSizeLimit }}
+        {{- with (include "donat.metadataVolume" (dict "root" $ "hook" $hooked)) }}{{ . | trim | nindent 8 }}{{- end }}
+        {{- if eq $app.source "configMap" }}
+        - name: app-migrations
+          configMap:
+            {{- if $app.existingConfigMap }}
+            name: {{ $app.existingConfigMap | quote }}
+            {{- else }}
+            name: {{ include "donat.migrationsConfigMapName" . }}{{ if $hooked }}-hook{{ end }}
+            items:
+              {{- range $file := keys $app.files | sortAlpha }}
+              - key: {{ include "donat.fileKey" $file }}
+                path: {{ $file | quote }}
+              {{- end }}
+            {{- end }}
+        {{- end }}
+        {{- with (include "donat.caVolume" .) }}{{ . | trim | nindent 8 }}{{- end }}
+      {{- with .Values.migrations.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.migrations.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.migrations.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

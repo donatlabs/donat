@@ -1,0 +1,21 @@
+{{- /* Contains adapted third-party material; see THIRD_PARTY_NOTICES.md. */ -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "donat.fullname" . }}
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: engine
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "donat.selectorLabels" . | nindent 4 }}

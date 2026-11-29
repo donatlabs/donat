@@ -39,7 +39,7 @@ row per request: who, which key and team, which model or MCP tool, status,
 duration), queues rows in memory and flushes them on a timer, bounds the queue
 and each flush statement by rows and bytes and drops the oldest over budget,
 and rolls spend up per day. What was translated, and what was only read, is
-recorded under `LITELLM-SPEND-LOGS` and PORT-2026-023, 024 in
+recorded under `LITELLM-SPEND-LOGS` and PORT-2026-030, 031 in
 [[declarative-saas/reference-porting-register]].
 
 ## Decision

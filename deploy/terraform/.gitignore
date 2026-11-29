@@ -1,0 +1,8 @@
+# Working state of `terraform init` / `apply` in the module, its tests and its
+# examples. A module does not pin its callers' providers, so no lock file.
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log

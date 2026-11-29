@@ -1,0 +1,172 @@
+{{- /* Contains adapted third-party material; see THIRD_PARTY_NOTICES.md. */ -}}
+{{- include "donat.checks" . -}}
+{{- $validate := include "donat.validateWanted" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "donat.fullname" . }}
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: engine
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  {{- if not (kindIs "invalid" .Values.minReadySeconds) }}
+  minReadySeconds: {{ .Values.minReadySeconds }}
+  {{- end }}
+  {{- with .Values.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "donat.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- /* The engine reads its metadata and introspects the schema at boot
+             only, so a change to either has to roll the replicas. */}}
+      {{- if or .Values.metadata.files .Values.migrations.application.files .Values.podAnnotations }}
+      annotations:
+        {{- if .Values.metadata.files }}
+        checksum/metadata: {{ toJson .Values.metadata.files | sha256sum }}
+        {{- end }}
+        {{- if .Values.migrations.application.files }}
+        checksum/migrations: {{ toJson .Values.migrations.application.files | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "donat.selectorLabels" . | nindent 8 }}
+        {{- with (include "donat.podLabels" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "donat.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      terminationGracePeriodSeconds: {{ include "donat.terminationGracePeriodSeconds" . }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or (contains "init" $validate) .Values.extraInitContainers }}
+      initContainers:
+        {{- if contains "init" $validate }}
+        {{- /* The deploy gate, per pod: the metadata against the schema as it
+               is, and every credential the metadata names resolved from this
+               pod's own environment. */}}
+        - name: validate
+          image: {{ include "donat.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              {{- if .Values.metadata.sources }}
+              {{- range .Values.metadata.sources }}
+              donat validate --metadata-dir {{ squote $.Values.metadata.path }} --source {{ squote . }}
+              {{- end }}
+              {{- else }}
+              donat validate --metadata-dir {{ squote .Values.metadata.path }}
+              {{- end }}
+          env:
+            {{- include "donat.env" (dict "root" $ "serve" false) | nindent 12 }}
+          {{- with (include "donat.envFrom" .) }}{{ . | trim | nindent 10 }}{{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- with (include "donat.metadataMount" .) }}{{ . | trim | nindent 12 }}{{- end }}
+            {{- with (include "donat.caMount" .) }}{{ . | trim | nindent 12 }}{{- end }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+        {{- end }}
+        {{- with .Values.extraInitContainers }}
+        {{- tpl (toYaml .) $ | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: engine
+          image: {{ include "donat.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            - serve
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            {{- include "donat.env" (dict "root" $ "serve" true) | nindent 12 }}
+          {{- with (include "donat.envFrom" .) }}{{ . | trim | nindent 10 }}{{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- with (include "donat.metadataMount" .) }}{{ . | trim | nindent 12 }}{{- end }}
+            {{- with (include "donat.caMount" .) }}{{ . | trim | nindent 12 }}{{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+        {{- with .Values.extraContainers }}
+        {{- tpl (toYaml .) $ | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.tmpSizeLimit }}
+        {{- with (include "donat.metadataVolume" (dict "root" $ "hook" false)) }}{{ . | trim | nindent 8 }}{{- end }}
+        {{- with (include "donat.caVolume" .) }}{{ . | trim | nindent 8 }}{{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
