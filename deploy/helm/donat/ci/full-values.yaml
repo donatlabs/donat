@@ -39,6 +39,13 @@ metadata:
             database_url:
               from_env: DONAT_DATABASE_URL
         tables: "!include default/tables/tables.yaml"
+      - name: billing
+        kind: postgres
+        configuration:
+          connection_info:
+            database_url:
+              from_env: BILLING_DATABASE_URL
+        tables: []
     databases/default/tables/tables.yaml: |
       - "!include public_note.yaml"
     databases/default/tables/public_note.yaml: |
@@ -47,6 +54,7 @@ metadata:
         schema: public
   sources:
     - default
+    - billing
 
 migrations:
   application:
@@ -54,6 +62,10 @@ migrations:
     files:
       V20261129000000__note.sql: |
         create table public.note (id uuid primary key default gen_random_uuid(), body text not null);
+  # A second Postgres source, its schema baked into the image.
+  extraSources:
+    - name: billing
+      path: /etc/donat/migrations-billing
   podAnnotations:
     sidecar.istio.io/inject: "false"
 

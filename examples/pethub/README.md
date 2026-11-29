@@ -77,7 +77,7 @@ sixty-first table with neither fails `donat validate`, naming itself.
 ```sh
 donat migrate --migrations-dir ../petshop/migrations   # the store's DDL
 donat migrate --migrations-dir migrations              # the platform's
-donat validate --metadata-dir metadata
+donat validate --metadata-dir metadata    # with the engine's DONAT_* session settings
 ```
 
 `validate` is the gate. It introspects the database and proves that the column

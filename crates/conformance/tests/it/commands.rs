@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use donat_conformance::{Suite, engine_binary, pg_admin_url};
+use donat_conformance::{Suite, VALIDATE_SESSION_ENV, engine_binary, pg_admin_url};
 use donat_metadata::Metadata;
 use postgres::NoTls;
 use serde_json::json;
@@ -650,6 +650,7 @@ fn validate(database_url: &str, metadata_dir: &Path) -> (bool, String) {
     let output = Command::new(engine_binary())
         .args(["validate", "--metadata-dir"])
         .arg(metadata_dir)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
         .env("DONAT_DATABASE_URL", database_url)
         .output()
         .expect("run donat validate");

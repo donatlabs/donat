@@ -8,6 +8,13 @@ features:
 
 # A cluster deployment is a chart that refuses what the engine would
 
+> **Note, 2026-11-29.** The three engine gaps under Consequences — refusals
+> about sessions that only `serve` made, shutdown defaults that met
+> Kubernetes' grace exactly, and no way to migrate a second source — are closed
+> by [[009-the-gate-runs-serves-own-checks-and-a-stop-fits-the-default-grace]].
+> The chart's shutdown defaults are now 5 + 15, and `migrations.extraSources`
+> migrates further sources.
+
 ## Context
 
 The engine shipped as an image and a compose file. A platform team expects

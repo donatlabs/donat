@@ -20,8 +20,9 @@ Then:
    ownership column.
 5. Put per-role value rules in `validate` lists, one message per condition.
 6. Add a compose stand modelled on `examples/petshop-rest/docker-compose.yml`.
-7. Run `donat migrate`, then `donat validate --metadata-dir metadata`, and
-   paste both outputs. Show one request per role, including one proving the
+7. Run `donat migrate`, then `donat validate --metadata-dir metadata` with the
+   engine's session settings (the stand's `DONAT_GRAPHQL_JWT_SECRET`; it
+   refuses what `serve` would refuse to start with), and paste both outputs. Show one request per role, including one proving the
    wrong role sees nothing.
 
 No commands, processes or connectors in this pass.

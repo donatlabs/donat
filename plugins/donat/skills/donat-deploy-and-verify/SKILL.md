@@ -36,6 +36,16 @@ not hold, an MCP tool published for a role the table does not grant. It is the
 closest thing this architecture has to a compiler — treat a red `validate` the
 way you would treat a compile error.
 
+It also refuses what `serve` would refuse at start-up about how a session is
+resolved — the login settings without `DONAT_AUTH_SESSION_KEY`, an unusable
+`DONAT_GRAPHQL_JWT_SECRET`, one key for both, no way in at all — so run it with
+the same `DONAT_*` environment the engine gets, not just a database URL.
+Metadata served by a program that embeds the engine takes `--embedded`. A
+second Postgres source's schema goes to its own database with
+`donat migrate --schema-only --metadata-dir metadata --source <name>
+--migrations-dir <dir>`, before that source's Process revisions and
+`validate --source <name>`.
+
 It also proves what an agent is told (`knowledge/`, see `donat-api-surfaces`),
 once per role each file names: a rule's `applies_to` is something that role
 reaches through the tools published to it, and a worked example is a call its
@@ -329,6 +339,7 @@ permission, not a bypass.
 | Empty result where rows exist | the row filter, usually a session variable that is not what you think — echo it back in a query first |
 | `no authentication was supplied and this deployment sets no unauthorized role` | nothing verified the request, and no unauthorized-role configured |
 | `Authentication hook unauthorized this request` | the hook refused it, and no unauthorized-role configured |
+| `validate` says `serve would refuse to start: no session can be resolved` | it ran without the engine's session settings — give it the same environment as the engine (a JWT configuration, an auth hook or the engine's login). Never add `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` just to quiet it: that serves every unauthenticated request as that role |
 | `validate` fails on an expression | a nullable column read without `not_null:` / `when_present:` — see `donat-validators` |
 | Upsert rejected | `on_conflict.constraint` does not name a real unique constraint |
 | `revision ... is not deployed as active`, retrying forever | the Process deploy step was skipped — the `migrate` that also reads `--metadata-dir` |

@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use donat_conformance::{
-    FixtureColumn, FixtureColumnType, Running, Suite, TableFixture, Transport, engine_binary,
-    pg_admin_url,
+    FixtureColumn, FixtureColumnType, Running, Suite, TableFixture, Transport,
+    VALIDATE_SESSION_ENV, engine_binary, pg_admin_url,
 };
 use donat_metadata::McpMetadata;
 use serde_json::{Value as Json, json};
@@ -1244,6 +1244,7 @@ fn validate(dir: &Path, db: &str) -> (bool, String) {
         .args(["validate", "--metadata-dir"])
         .arg(dir)
         .env("DONAT_DATABASE_URL", db)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
         .output()
         .expect("run donat validate");
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();

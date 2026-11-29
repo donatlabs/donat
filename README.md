@@ -320,7 +320,8 @@ Restrict the mounted surfaces at deploy time, for example
 
 1. Apply versioned DDL with `donat migrate`.
 2. Deploy Process revisions and check the metadata against the migrated
-   database with `donat validate`.
+   database with `donat validate`, which also refuses whatever the engine
+   would refuse at start-up about how sessions are resolved.
 3. Start the engine: the official image `ghcr.io/donatlabs/donat`, Docker
    Compose, or the Helm chart and Terraform module for larger fleets. It runs
    self-hosted, multi-region or air-gapped.
@@ -337,7 +338,7 @@ traces and metrics export to OpenTelemetry, Datadog and Prometheus.
 | `DONAT_REQUEST_TIMEOUT_SECONDS` | 60 | Every request-response surface. |
 | `DONAT_UPSTREAM_MAX_BODY_BYTES` | 16 MiB | How much an action handler or remote schema may return. |
 | `DONAT_SHUTDOWN_READINESS_DELAY_SECONDS` | 5 | How long the replica keeps serving after reporting not ready. |
-| `DONAT_SHUTDOWN_GRACE_SECONDS` | 25 | How long draining may take before the process exits. |
+| `DONAT_SHUTDOWN_GRACE_SECONDS` | 15 | How long draining (requests in flight and worker items) may take before the process exits. With the delay, 10 s inside Kubernetes' default 30 s grace period. |
 | `DONAT_LOG_FORMAT` | human | `json` emits structured logs with the request span. |
 
 A stuck instance is read with `donat process inspect`, and

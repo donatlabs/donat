@@ -9,6 +9,19 @@
 # metadata/rest_endpoints.yaml and back onto saved queries in
 # metadata/query_collections.yaml. See README.md.
 
+# How the engine resolves a session. `validate` refuses what `serve` would
+# refuse at start-up, so the gate reads the same settings the engine does.
+x-sessions: &sessions
+  # A role reaches this engine from a verified token and from nothing
+  # else — no admin role, no header that names one. The full example
+  # (../petshop) runs a real identity provider; this one shows a single
+  # API surface, so it verifies tokens with a development key and
+  # ../mint-token.sh signs them. Replace both with your provider's JWKS
+  # for anything real.
+  DONAT_GRAPHQL_JWT_SECRET: '{"type":"HS256","key":"donat-example-dev-key-change-me-32bytes"}'
+  # Role-less requests fall back to the public catalogue role.
+  DONAT_GRAPHQL_UNAUTHORIZED_ROLE: anonymous
+
 services:
   postgres:
     image: postgres:16
@@ -52,6 +65,7 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
+      <<: *sessions
       DONAT_GRAPHQL_DATABASE_URL: postgresql://postgres:postgres@postgres:5432/petshop_rest
     volumes:
       - ./metadata:/metadata:ro
@@ -68,15 +82,7 @@ services:
       DONAT_PORT: "8080"
       # Expose only the REST surface.
       DONAT_GRAPHQL_ENABLED_APIS: rest
-      # A role reaches this engine from a verified token and from nothing
-      # else — no admin role, no header that names one. The full example
-      # (../petshop) runs a real identity provider; this one shows a single
-      # API surface, so it verifies tokens with a development key and
-      # ../mint-token.sh signs them. Replace both with your provider's JWKS
-      # for anything real.
-      DONAT_GRAPHQL_JWT_SECRET: '{"type":"HS256","key":"donat-example-dev-key-change-me-32bytes"}'
-      # Role-less requests fall back to the public catalogue role.
-      DONAT_GRAPHQL_UNAUTHORIZED_ROLE: anonymous
+      <<: *sessions
     volumes:
       - ./metadata:/metadata:ro
     ports:

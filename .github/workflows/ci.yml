@@ -398,8 +398,10 @@ jobs:
         env:
           URL: postgresql://postgres:postgres@127.0.0.1:15432/lending
           DONAT_GRAPHQL_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:15432/lending
+      # The Go program embeds the engine and hands it each session itself, so
+      # how `donat serve` would resolve one is not this deployment's question.
       - name: Metadata must be consistent with the database
-        run: ./target/debug/donat --database-url "$URL" validate --metadata-dir examples/lending-golang/metadata
+        run: ./target/debug/donat --database-url "$URL" validate --embedded --metadata-dir examples/lending-golang/metadata
         env:
           URL: postgresql://postgres:postgres@127.0.0.1:15432/lending
           DONAT_GRAPHQL_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:15432/lending

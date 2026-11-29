@@ -22,7 +22,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use donat_conformance::{Running, Suite, Transport, engine_binary, fixture_root, pg_admin_url};
+use donat_conformance::{
+    Running, Suite, Transport, VALIDATE_SESSION_ENV, engine_binary, fixture_root, pg_admin_url,
+};
 use donat_metadata::McpMetadata;
 use serde_json::{Value as Json, json};
 
@@ -197,6 +199,7 @@ fn validate(metadata_dir: &Path) -> (bool, String) {
     let output = Command::new(engine_binary())
         .args(["validate", "--metadata-dir"])
         .arg(metadata_dir)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
         .env("DONAT_DATABASE_URL", validate_db())
         .output()
         .expect("run donat validate");

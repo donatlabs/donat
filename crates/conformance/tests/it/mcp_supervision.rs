@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use donat_conformance::{engine_binary, fixture_root, pg_admin_url};
+use donat_conformance::{VALIDATE_SESSION_ENV, engine_binary, fixture_root, pg_admin_url};
 use serde_json::{Value as Json, json};
 
 /// Pets with a price and an owner, and an audit row a plain trigger writes
@@ -251,6 +251,7 @@ fn validate_against(metadata_dir: &Path, db: &str) -> (bool, String) {
     let output = Command::new(engine_binary())
         .args(["validate", "--metadata-dir"])
         .arg(metadata_dir)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
         .env("DONAT_DATABASE_URL", db)
         .output()
         .expect("run donat validate");
@@ -299,6 +300,7 @@ fn validate_with(metadata_dir: &Path, env: &[(&str, &str)]) -> (bool, String) {
     command
         .args(["validate", "--metadata-dir"])
         .arg(metadata_dir)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
         .env("DONAT_DATABASE_URL", validate_db())
         .env_remove("DONAT_GRAPHQL_ENABLED_APIS");
     for (key, value) in env {

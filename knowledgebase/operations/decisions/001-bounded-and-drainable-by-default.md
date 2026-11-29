@@ -8,6 +8,13 @@ features:
 
 # Every request is bounded, and stopping is something the engine does on purpose
 
+> **Note, 2026-11-29.** The 25-second default below, with the 5-second
+> readiness delay of [[003-a-replica-announces-its-own-readiness]], added up to
+> Kubernetes' 30 seconds exactly, and the requests in flight were waited for
+> outside it. The grace now defaults to 15 seconds and bounds the requests and
+> the workers together; see
+> [[009-the-gate-runs-serves-own-checks-and-a-stop-fits-the-default-grace]].
+
 ## Context
 
 The engine had no ceiling anywhere on the request path. There was no

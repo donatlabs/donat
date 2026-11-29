@@ -54,6 +54,13 @@ step while going stale in a way the engine cannot detect. Do not check it in.
 Metadata is compiled at `core_init`, so metadata that does not compile fails
 the **boot** rather than the first request.
 
+`donat validate` checks the metadata against the database here too, with
+`--embedded`: your program hands the engine each session itself, so how
+`donat serve` would resolve one (`DONAT_GRAPHQL_JWT_SECRET`, the auth hook,
+the unauthorized role) is not this deployment's question. Without the flag it
+refuses with `no session can be resolved`; never set a session variable just
+to quiet it.
+
 ## The three extension points
 
 ### 1. A function behind a declared action
