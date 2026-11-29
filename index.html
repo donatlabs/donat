@@ -112,7 +112,7 @@ function lpNavbar8(current) {
   return `<nav class="sticky top-0 isolate z-50 border-b border-border/60 bg-background/95 py-3 backdrop-blur supports-[backdrop-filter]:bg-background/75">
   <!-- @citrus/lp-navbar-8 -->
   <div class="navbar-wrapper"><div class="relative flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
-    <div class="relative z-10 flex items-center justify-between"><a href="#/" aria-label="Go to homepage" class="flex h-5 items-center gap-2 font-heading text-lg font-medium tracking-tight"><span class="relative inline-flex size-5 rounded-full bg-primary"><span class="m-auto size-2 rounded-full bg-foreground"></span></span>Donat</a></div>
+    <div class="relative z-10 flex items-center justify-between"><a href="#/" aria-label="Go to homepage" class="flex h-5 items-center gap-2 font-heading text-lg font-medium tracking-tight"><span class="relative inline-flex size-5 rounded-full bg-primary"><span class="m-auto size-2 rounded-full bg-foreground"></span></span>Donat</a><button type="button" id="mobile-trigger" class="btn btn-ghost flex size-9 items-center justify-center px-0 lg:hidden" onclick="toggleMobile()" aria-label="Open menu" aria-expanded="false">${ic("menu")}</button></div>
     <div class="pointer-events-none absolute inset-x-0 hidden justify-center lg:flex"><div class="pointer-events-auto relative" id="navmenu">
       <ul class="flex list-none items-center justify-center gap-0">${MENU.map(item => item.groups
         ? `<li class="relative"><button type="button" id="mega-trigger" class="${trigger}" ${productPages.includes(current) ? 'style="color:var(--color-foreground)"' : ""} onclick="toggleMega()">${item.label}${ic("chevron-down", "size-3.5 transition-transform")}</button></li>`
@@ -120,8 +120,24 @@ function lpNavbar8(current) {
       ${mega(MENU[0])}
     </div></div>
     <div class="relative z-10 hidden items-center gap-2 lg:flex">${link(L.contact, "Talk to us", "btn btn-ghost")}${link("#/rollout", "Get started", "btn btn-default")}</div>
+    <div id="mobile-menu" hidden class="flex flex-col gap-5 pb-2 lg:hidden">
+      <div class="-mx-3 flex flex-col gap-1">${MENU.map(item => item.groups
+        ? `<div class="w-full"><button type="button" class="btn btn-ghost w-full justify-between pr-5 pl-3 text-foreground/70 hover:text-foreground" aria-expanded="false" onclick="const d=this.nextElementSibling; d.hidden=!d.hidden; this.setAttribute('aria-expanded', String(!d.hidden)); this.querySelector('svg').classList.toggle('rotate-180')">${item.label}${ic("chevron-down", "size-4 transition-transform duration-200 stroke-[1.75]")}</button>
+          <div hidden class="space-y-4 px-3 py-2">${item.groups.map(g => `<div class="space-y-1.5"><p class="px-2 text-xs text-muted-foreground">${g.label}</p><div class="space-y-0.5">${g.links.map(([h, l]) => `<a href="${h}" class="flex w-full items-center gap-2 rounded-2xl px-2 py-2 text-sm text-foreground/70 transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">${l}</a>`).join("")}</div></div>`).join("")}
+            <a href="${item.featured.href}" class="flex items-center justify-between gap-3 rounded-2xl px-2 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"><span class="min-w-0 truncate"><span class="font-medium text-foreground">${item.featured.eyebrow}:</span> ${item.featured.label}</span>${ic("chevron-right", "size-3.5 shrink-0")}</a>
+          </div></div>`
+        : `<div class="w-full">${link(item.href, item.label, "btn btn-ghost w-full justify-start px-3 text-foreground/70 hover:text-foreground")}</div>`).join("")}</div>
+      <div role="presentation" class="h-px w-full shrink-0 bg-border"></div>
+      <div class="flex flex-col gap-2">${link(L.contact, "Talk to us", "btn btn-outline w-full")}${link("#/rollout", "Get started", "btn btn-default w-full")}</div>
+    </div>
   </div></div>
 </nav>`;
+}
+function toggleMobile() {
+  const m = document.getElementById("mobile-menu"), t = document.getElementById("mobile-trigger");
+  m.hidden = !m.hidden;
+  t.setAttribute("aria-expanded", String(!m.hidden)); t.setAttribute("aria-label", m.hidden ? "Open menu" : "Close menu");
+  t.innerHTML = `<i data-lucide="${m.hidden ? "menu" : "x"}"></i>`; lucide.createIcons();
 }
 function toggleMega(force) {
   const m = document.getElementById("mega"), t = document.getElementById("mega-trigger");
