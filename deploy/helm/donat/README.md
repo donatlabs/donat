@@ -193,9 +193,12 @@ Process transitions claim their rows with `FOR UPDATE SKIP LOCKED`.
 `podDisruptionBudget` a budget (`maxUnavailable: 1` when neither bound is
 given).
 
-The engine has no `/metrics` endpoint yet, so the chart ships no
-ServiceMonitor; logs are structured (`logFormat: json`) with the caller's
-`x-request-id` as a field.
+`metrics.enabled` serves what the engine counts — calls by surface, role and
+outcome, their duration, MCP tool calls — on a port of its own
+(`metrics.port`, never 8080, never through the Ingress), and
+`metrics.serviceMonitor.enabled` adds a Prometheus Operator ServiceMonitor for
+it. Datadog and an OpenTelemetry Collector scrape the same endpoint. Logs are
+structured (`logFormat: json`) with the caller's `x-request-id` as a field.
 
 ## Values
 

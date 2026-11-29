@@ -339,6 +339,20 @@ service:
   port: 8080
   annotations: {}
 
+# What the engine counts (calls by surface, role and outcome, their duration,
+# MCP tool calls), served for a Prometheus scrape on a port of its own
+# (`DONAT_METRICS_PORT`) — never beside the API, and never through the
+# Ingress. The Service carries it as port `metrics`.
+metrics:
+  enabled: false
+  port: 9090
+  # A Prometheus Operator ServiceMonitor for the `metrics` port. Needs the
+  # operator's CRDs in the cluster.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
 # ---------------------------------------------------------------------------
 # Optional
 # ---------------------------------------------------------------------------
