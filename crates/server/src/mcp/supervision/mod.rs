@@ -1,77 +1,809 @@
-//! Actions under supervision (spec 014): what a deployment that publishes a
-//! tool with `approval:` needs from the engine.
+//! Actions under supervision (spec 014): what a deployment that publishes
+//! `preview:` or a tool with `approval:` needs from the engine.
 //!
-//! A call that waits for a person is kept in `donat.approval_request`, a
-//! table the engine's own migrations create, in the database of the source
-//! the supervised tools write — so that claiming a request and making the
-//! call it holds can share one transaction. This module holds what only the
-//! engine can check about that: that the table is there.
+//! [`SupervisionCatalog`] is compiled with every engine snapshot. It says, for
+//! every published tool, whether a call of it can be previewed — run and
+//! rolled back — and if not, why; for every supervised tool, the condition its
+//! calls wait on, with the condition's rule and bindings proven against the
+//! rule catalog and the saved query's variables; which calls each approver
+//! role may decide; and the one source every waiting call is kept in.
+//!
+//! A call that waits for a person is kept in `donat.approval_request`, a table
+//! the engine's own migrations create, in the database of the source the
+//! supervised tools write — so that claiming a request and making the call it
+//! holds can share one transaction. A deployment the engine could not supervise
+//! as it declares does not start, and `donat validate` reports why.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use donat_catalog::Catalog;
-use donat_metadata::Metadata;
 use donat_metadata::supervision::{APPROVAL_TABLE_NAME, APPROVAL_TABLE_SCHEMA, supervised_tools};
+use donat_metadata::{McpApproval, McpTableOperationKind, Metadata, SourceKind, role_admitted};
+use donat_rules::{RuleCatalog, RuleType};
+use donat_schema::{CompiledMultiSourceSchema, MultiSourcePlanner, Session};
+use graphql_parser::query::{
+    Definition, OperationDefinition, Selection, Type as GraphqlType, Value as GraphqlValue,
+};
+use serde_json::Value as Json;
 
-/// The first supervised tool and the source its waiting calls are kept in,
-/// or nothing when no tool declares `approval:`.
-///
-/// The source is the tenanted source in a tenanted deployment, else the source
-/// that tracks the table of the first supervised table tool, else the only
-/// Postgres source, else `default`.
-fn approval_source(metadata: &Metadata) -> Option<(&str, &str)> {
-    let (tool, _, _) = supervised_tools(&metadata.mcp).next()?;
-    if let Some(tenancy) = &metadata.tenancy {
-        return Some((tool, tenancy.source.as_str()));
+/// The path a problem with an `approval:` block is reported under.
+const APPROVAL_PATH: &str = "$.mcp.approval";
+/// The path a problem with the `preview:` section is reported under.
+const PREVIEW_PATH: &str = "$.mcp.preview";
+
+/// What a call of one published tool does, as far as running it and undoing
+/// it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// A write of one Postgres source: a table insert, update or delete, or a
+    /// saved mutation whose every root is a table, function or command root
+    /// of that source. It can be previewed.
+    Write { source: String },
+    /// A write of a source that is not Postgres.
+    NotPostgres { source: String },
+    /// A table query, or a saved query that holds no mutation.
+    Reads,
+    /// An action, or a saved mutation with an action root.
+    Action,
+    /// A saved mutation a remote schema answers.
+    Remote,
+    /// A saved document the engine cannot tell the effect of without planning
+    /// it: one that does not parse, holds several operations, or names roots
+    /// of no source or of several. Planning it says what is wrong.
+    Unplannable,
+}
+
+/// One parameter of an approval condition, bound to an argument of the call.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConditionBinding {
+    pub(crate) parameter: String,
+    pub(crate) argument: String,
+    /// The value an omitted argument takes: the saved query's default, else
+    /// null for a nullable variable.
+    pub(crate) default: Json,
+}
+
+/// `approval.when`, proven: a boolean rule whose every parameter is bound to
+/// an argument of a type the parameter takes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Condition {
+    pub(crate) rule: String,
+    pub(crate) bindings: Vec<ConditionBinding>,
+    /// The rule's description as one line of visible text: what an agent and
+    /// an approver are told about why a call waits.
+    pub(crate) description: Option<String>,
+}
+
+/// One supervised tool's `approval:` block, compiled.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Approval {
+    /// The roles that decide, as the block lists them.
+    pub(crate) by: Vec<String>,
+    pub(crate) condition: Option<Condition>,
+}
+
+/// What the engine compiled about one published tool.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ToolSupervision {
+    pub(crate) effect: Effect,
+    pub(crate) approval: Option<Approval>,
+}
+
+/// Everything about supervision decided when the engine compiled its state.
+/// Empty for a deployment without `mcp.yaml`.
+#[derive(Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))] // `preview_call` reads it in the next slice.
+pub(crate) struct SupervisionCatalog {
+    /// Every published tool by name.
+    tools: BTreeMap<String, ToolSupervision>,
+    /// The roles `preview.permissions` names; empty without the section.
+    preview_permissions: Vec<String>,
+    /// The source every waiting call is kept in, when some tool is supervised
+    /// and its write source could be told.
+    approval_source: Option<String>,
+    /// For each approver role, the `(tool, requester role)` pairs it may
+    /// decide: the tool's `by` admits the approver, its `permissions` admit
+    /// the requester, and the two roles differ.
+    eligible: BTreeMap<String, Vec<(String, String)>>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // `preview_call` reads it in the next slice.
+impl SupervisionCatalog {
+    /// What the engine compiled about the published tool `name`.
+    pub(crate) fn tool(&self, name: &str) -> Option<&ToolSupervision> {
+        self.tools.get(name)
     }
-    let tracking = metadata
-        .mcp
-        .table_tools
-        .iter()
-        .find(|entry| entry.operations.iter().any(|op| op.approval.is_some()))
-        .and_then(|entry| {
-            metadata.sources.iter().find(|source| {
-                source.tables.iter().any(|table| {
-                    table.table.schema() == entry.table.schema()
-                        && table.table.name() == entry.table.name()
-                })
+
+    /// Whether `preview.permissions` admits `role`.
+    pub(crate) fn previews(&self, metadata: &Metadata, role: &str) -> bool {
+        !self.preview_permissions.is_empty()
+            && role_admitted(&self.preview_permissions, &metadata.inherited_roles, role)
+    }
+
+    /// The source every waiting call is kept in.
+    pub(crate) fn approval_source(&self) -> Option<&str> {
+        self.approval_source.as_deref()
+    }
+
+    /// The `(tool, requester role)` pairs `approver` may decide, as two
+    /// parallel lists — the shape the statements take them in.
+    pub(crate) fn eligible_pairs(&self, approver: &str) -> (Vec<String>, Vec<String>) {
+        self.eligible
+            .get(approver)
+            .map(|pairs| pairs.iter().cloned().unzip())
+            .unwrap_or_default()
+    }
+
+    /// The tools published to `role` that can be previewed, in `tools/list`
+    /// order: saved tools as `mcp.yaml` lists them, then table tool
+    /// operations.
+    pub(crate) fn previewable_tools<'a>(&self, metadata: &'a Metadata, role: &str) -> Vec<&'a str> {
+        published_tools(metadata)
+            .filter(|(_, permissions)| role_admitted(permissions, &metadata.inherited_roles, role))
+            .map(|(name, _)| name)
+            .filter(|name| {
+                self.tools
+                    .get(*name)
+                    .is_some_and(|tool| matches!(tool.effect, Effect::Write { .. }))
             })
-        });
-    if let Some(source) = tracking {
-        return Some((tool, source.name.as_str()));
-    }
-    let mut postgres = metadata
-        .sources
-        .iter()
-        .filter(|source| source.kind == donat_metadata::SourceKind::Postgres);
-    match (postgres.next(), postgres.next()) {
-        (Some(only), None) => Some((tool, only.name.as_str())),
-        _ => Some((tool, "default")),
+            .collect()
     }
 }
 
-/// Why a deployment that supervises a tool cannot keep a waiting call, when
-/// it cannot: the source the calls are kept in has no
-/// `donat.approval_request`.
-///
-/// Asked when the engine compiles its state and by `donat validate`. A source
-/// with no catalog here is one `validate` did not read — it introspects one
-/// database — and is held to nothing; a serving engine reads every source.
-pub(crate) fn approval_problem(
-    metadata: &Metadata,
-    catalogs: &HashMap<String, Catalog>,
-) -> Option<String> {
-    let (tool, source) = approval_source(metadata)?;
-    let catalog = catalogs.get(source)?;
-    if catalog
-        .table(APPROVAL_TABLE_SCHEMA, APPROVAL_TABLE_NAME)
-        .is_some()
-    {
+/// Every published tool as `(name, permissions)`, in `tools/list` order.
+fn published_tools(metadata: &Metadata) -> impl Iterator<Item = (&str, &[String])> {
+    let saved = metadata
+        .mcp
+        .tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool.permissions.as_slice()));
+    let table = metadata
+        .mcp
+        .table_tools
+        .iter()
+        .flat_map(|entry| &entry.operations)
+        .map(|operation| (operation.name.as_str(), operation.permissions.as_slice()));
+    saved.chain(table)
+}
+
+/// One variable a saved operation declares.
+#[derive(Debug)]
+struct Variable {
+    name: String,
+    /// The type as the document writes it, `Int!` or `[String]`.
+    written: String,
+    /// The named type when the variable is not a list.
+    named: Option<String>,
+    non_null: bool,
+    default: Option<Json>,
+}
+
+/// A saved document's one operation, as far as supervision reads it.
+#[derive(Debug)]
+struct SavedOperation {
+    mutation: bool,
+    /// The root field names, `__typename` left out; `None` when a root is a
+    /// fragment, whose fields are not read here.
+    roots: Option<Vec<String>>,
+    variables: Vec<Variable>,
+}
+
+fn written_type(ty: &GraphqlType<'_, String>) -> String {
+    match ty {
+        GraphqlType::NamedType(name) => name.clone(),
+        GraphqlType::ListType(inner) => format!("[{}]", written_type(inner)),
+        GraphqlType::NonNullType(inner) => format!("{}!", written_type(inner)),
+    }
+}
+
+fn constant_json(value: &GraphqlValue<'_, String>) -> Json {
+    match value {
+        GraphqlValue::Variable(_) | GraphqlValue::Null => Json::Null,
+        GraphqlValue::Int(number) => number.as_i64().map_or(Json::Null, Json::from),
+        GraphqlValue::Float(number) => {
+            serde_json::Number::from_f64(*number).map_or(Json::Null, Json::Number)
+        }
+        GraphqlValue::String(text) => Json::String(text.clone()),
+        GraphqlValue::Boolean(flag) => Json::Bool(*flag),
+        GraphqlValue::Enum(symbol) => Json::String(symbol.clone()),
+        GraphqlValue::List(items) => Json::Array(items.iter().map(constant_json).collect()),
+        GraphqlValue::Object(fields) => Json::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), constant_json(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// The one operation of a saved document, or nothing when the document does
+/// not parse or holds no operation or several.
+fn saved_operation(query: &str) -> Option<SavedOperation> {
+    let document = graphql_parser::parse_query::<String>(query).ok()?;
+    let mut operations = document
+        .definitions
+        .iter()
+        .filter_map(|definition| match definition {
+            Definition::Operation(operation) => Some(operation),
+            Definition::Fragment(_) => None,
+        });
+    let operation = operations.next()?;
+    if operations.next().is_some() {
         return None;
     }
-    Some(format!(
-        "approval on tool `{tool}` needs {APPROVAL_TABLE_SCHEMA}.{APPROVAL_TABLE_NAME} in source `{source}`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
-    ))
+    let (mutation, selection, declared) = match operation {
+        OperationDefinition::SelectionSet(selection) => (false, selection, &[][..]),
+        OperationDefinition::Query(query) => (
+            false,
+            &query.selection_set,
+            query.variable_definitions.as_slice(),
+        ),
+        OperationDefinition::Mutation(mutation) => (
+            true,
+            &mutation.selection_set,
+            mutation.variable_definitions.as_slice(),
+        ),
+        OperationDefinition::Subscription(subscription) => (
+            false,
+            &subscription.selection_set,
+            subscription.variable_definitions.as_slice(),
+        ),
+    };
+    let roots = selection
+        .items
+        .iter()
+        .map(|item| match item {
+            Selection::Field(field) => Some(field.name.clone()),
+            Selection::FragmentSpread(_) | Selection::InlineFragment(_) => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|roots| {
+            roots
+                .into_iter()
+                .filter(|name| name != "__typename")
+                .collect()
+        });
+    let variables = declared
+        .iter()
+        .map(|variable| {
+            let (named, non_null) = match &variable.var_type {
+                GraphqlType::NamedType(name) => (Some(name.clone()), false),
+                GraphqlType::NonNullType(inner) => match inner.as_ref() {
+                    GraphqlType::NamedType(name) => (Some(name.clone()), true),
+                    _ => (None, true),
+                },
+                GraphqlType::ListType(_) => (None, false),
+            };
+            Variable {
+                name: variable.name.clone(),
+                written: written_type(&variable.var_type),
+                named,
+                non_null,
+                default: variable.default_value.as_ref().map(constant_json),
+            }
+        })
+        .collect();
+    Some(SavedOperation {
+        mutation,
+        roots,
+        variables,
+    })
+}
+
+fn saved_query_text<'a>(
+    metadata: &'a Metadata,
+    source: &donat_metadata::McpSavedQuery,
+) -> Option<&'a str> {
+    crate::mcp::saved_query_text(metadata, source)
+}
+
+fn source_kind(metadata: &Metadata, source: &str) -> Option<SourceKind> {
+    metadata
+        .sources
+        .iter()
+        .find(|candidate| candidate.name == source)
+        .map(|candidate| candidate.kind)
+}
+
+/// The effect of a write of `source`.
+fn write_of(metadata: &Metadata, source: &str) -> Effect {
+    if source_kind(metadata, source) == Some(SourceKind::Postgres) {
+        Effect::Write {
+            source: source.to_string(),
+        }
+    } else {
+        Effect::NotPostgres {
+            source: source.to_string(),
+        }
+    }
+}
+
+/// What a saved document does: [`Effect`], told from its roots.
+fn saved_effect(
+    metadata: &Metadata,
+    compiled: &CompiledMultiSourceSchema,
+    operation: Option<&SavedOperation>,
+) -> Effect {
+    let Some(operation) = operation else {
+        return Effect::Unplannable;
+    };
+    if !operation.mutation {
+        return Effect::Reads;
+    }
+    let Some(roots) = &operation.roots else {
+        return Effect::Unplannable;
+    };
+    let mut sources = BTreeSet::new();
+    for root in roots {
+        if metadata.actions.iter().any(|action| action.name == *root) {
+            return Effect::Action;
+        }
+        let source = metadata
+            .commands
+            .iter()
+            .find(|command| command.name == *root)
+            .map(|command| command.source.as_str())
+            .or_else(|| compiled.standard_mutation_root_source(root));
+        match source {
+            Some(source) => {
+                sources.insert(source.to_string());
+            }
+            None if !metadata.remote_schemas.is_empty() => return Effect::Remote,
+            None => return Effect::Unplannable,
+        }
+    }
+    let mut sources = sources.into_iter();
+    match (sources.next(), sources.next()) {
+        (Some(source), None) => write_of(metadata, &source),
+        _ => Effect::Unplannable,
+    }
+}
+
+/// The source that tracks `table`.
+fn tracking_source<'a>(
+    metadata: &'a Metadata,
+    table: &donat_metadata::QualifiedTable,
+) -> Option<&'a str> {
+    metadata
+        .sources
+        .iter()
+        .find(|source| {
+            source.tables.iter().any(|entry| {
+                entry.table.schema() == table.schema() && entry.table.name() == table.name()
+            })
+        })
+        .map(|source| source.name.as_str())
+}
+
+/// The rule type a GraphQL variable of the named type binds as, exactly:
+/// spec 014 §4.2.
+fn rule_type_of(named: &str, rules: &RuleCatalog) -> Option<RuleType> {
+    Some(match named {
+        "Int" => RuleType::Int,
+        "bigint" => RuleType::Int64,
+        "Float" | "numeric" => RuleType::Decimal,
+        "String" => RuleType::String,
+        "Boolean" => RuleType::Bool,
+        "uuid" => RuleType::Uuid,
+        "date" => RuleType::Date,
+        "timestamptz" | "timestamp" => RuleType::Timestamp,
+        other => match rules.declared_type(other) {
+            Some(declared @ RuleType::Enum { .. }) => declared.clone(),
+            _ => return None,
+        },
+    })
+}
+
+/// Prove one tool's `approval.when` and compile it, or say the first thing
+/// wrong with it (E1–E7).
+fn compile_condition(
+    metadata: &Metadata,
+    rules: &RuleCatalog,
+    tool: &str,
+    approval: &McpApproval,
+    variables: Option<&[Variable]>,
+) -> Result<Option<Condition>, String> {
+    let Some(when) = &approval.when else {
+        return Ok(None);
+    };
+    let declared = metadata
+        .rules
+        .rules
+        .iter()
+        .find(|rule| rule.name == when.rule);
+    let (Some(declared), Some(compiled)) = (declared, rules.rule(&when.rule)) else {
+        return Err(format!(
+            "tool `{tool}`: approval.when names rule `{}`, which rules.yaml does not declare",
+            when.rule
+        ));
+    };
+    if compiled.result != RuleType::Bool {
+        return Err(format!(
+            "tool `{tool}`: approval.when rule `{}` returns {}; an approval condition returns bool!",
+            when.rule,
+            declared.result.trim()
+        ));
+    }
+    if let Some(parameter) = compiled
+        .bindings
+        .keys()
+        .find(|parameter| !when.with.contains_key(*parameter))
+    {
+        return Err(format!(
+            "tool `{tool}`: approval.when does not bind parameter `{parameter}` of rule `{}`",
+            when.rule
+        ));
+    }
+    if let Some(extra) = when
+        .with
+        .keys()
+        .find(|parameter| !compiled.bindings.contains_key(*parameter))
+    {
+        return Err(format!(
+            "tool `{tool}`: approval.when binds `{extra}`, which rule `{}` does not take",
+            when.rule
+        ));
+    }
+    // A saved document whose variables cannot be read declares nothing to
+    // check a binding against; the call path refuses it.
+    let variables = variables.unwrap_or(&[]);
+    let mut bindings = Vec::new();
+    for (parameter, reference) in &when.with {
+        let Some(variable) = variables
+            .iter()
+            .find(|variable| variable.name == reference.arg)
+        else {
+            let names = variables
+                .iter()
+                .map(|variable| variable.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "tool `{tool}`: approval.when binds parameter `{parameter}` to argument `{}`, which the saved query does not declare (declared: {names})",
+                reference.arg
+            ));
+        };
+        let expected = &compiled.bindings[parameter];
+        let (inner, parameter_nullable) = match expected {
+            RuleType::Nullable(inner) => (inner.as_ref(), true),
+            other => (other, false),
+        };
+        let spelled = declared
+            .parameters
+            .get(parameter)
+            .map_or_else(String::new, |spelling| spelling.trim().to_string());
+        let matches = variable
+            .named
+            .as_deref()
+            .and_then(|named| rule_type_of(named, rules))
+            .is_some_and(|bound| bound == *inner);
+        if !matches {
+            return Err(format!(
+                "tool `{tool}`: argument `{}` is {}, and parameter `{parameter}` of rule `{}` is {spelled}",
+                variable.name, variable.written, when.rule
+            ));
+        }
+        if !variable.non_null && !parameter_nullable {
+            return Err(format!(
+                "tool `{tool}`: argument `{}` may be null, and parameter `{parameter}` of rule `{}` is {spelled}",
+                variable.name, when.rule
+            ));
+        }
+        bindings.push(ConditionBinding {
+            parameter: parameter.clone(),
+            argument: variable.name.clone(),
+            default: variable.default.clone().unwrap_or(Json::Null),
+        });
+    }
+    Ok(Some(Condition {
+        rule: when.rule.clone(),
+        bindings,
+        description: declared
+            .description
+            .as_deref()
+            .and_then(crate::mcp::context::one_line),
+    }))
+}
+
+/// Whether `role` may call the mutation root `field`: what the planner checks
+/// before it plans the root's arguments. A root no source answers is not one
+/// the role may call.
+fn may_call_root(planner: Option<&MultiSourcePlanner<'_>>, role: &str, field: &str) -> bool {
+    let session = Session {
+        role: role.to_string(),
+        vars: HashMap::new(),
+        backend_request: false,
+    };
+    planner
+        .and_then(|planner| planner.mutation_root_permitted(field, &session))
+        .unwrap_or(false)
+}
+
+/// Whether `role` holds a permission in `list`: an entry of its own, or of a
+/// role it is composed of.
+fn holds<T>(metadata: &Metadata, list: &[donat_metadata::PermissionEntry<T>], role: &str) -> bool {
+    let roles: Vec<String> = list.iter().map(|entry| entry.role.clone()).collect();
+    role_admitted(&roles, &metadata.inherited_roles, role)
+}
+
+/// Compile the supervision catalog of one snapshot, or every reason the
+/// deployment cannot be supervised as it declares, each with the path it is
+/// reported under.
+///
+/// `compiled` is the snapshot's schema: which source a saved mutation's
+/// roots belong to, and which mutation fields an approver role's schema has,
+/// are read from it.
+pub(crate) fn compile(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    rules: &RuleCatalog,
+    compiled: &CompiledMultiSourceSchema,
+) -> Result<SupervisionCatalog, Vec<(&'static str, String)>> {
+    let mut problems = Vec::new();
+    let declared_roles = donat_metadata::declared_roles(metadata);
+    let inherited = &metadata.inherited_roles;
+    let mut tools = BTreeMap::new();
+    let mut operations: HashMap<&str, Option<SavedOperation>> = HashMap::new();
+
+    for tool in &metadata.mcp.tools {
+        let effect = if tool.source.action.is_some() {
+            Effect::Action
+        } else {
+            let operation = tool
+                .source
+                .saved_query
+                .as_ref()
+                .and_then(|source| saved_query_text(metadata, source))
+                .and_then(saved_operation);
+            let effect = saved_effect(metadata, compiled, operation.as_ref());
+            operations.insert(tool.name.as_str(), operation);
+            effect
+        };
+        tools.insert(
+            tool.name.clone(),
+            ToolSupervision {
+                effect,
+                approval: None,
+            },
+        );
+    }
+    for entry in &metadata.mcp.table_tools {
+        let source = tracking_source(metadata, &entry.table);
+        for operation in &entry.operations {
+            let effect = match (operation.operation, source) {
+                (McpTableOperationKind::Query, _) => Effect::Reads,
+                (_, Some(source)) => write_of(metadata, source),
+                (_, None) => Effect::Unplannable,
+            };
+            tools.insert(
+                operation.name.clone(),
+                ToolSupervision {
+                    effect,
+                    approval: None,
+                },
+            );
+        }
+    }
+
+    // Every supervised tool: its condition, the source it writes, and
+    // whether each of its approvers could make the call.
+    let mut written: Vec<(&str, String)> = Vec::new();
+    let planner = MultiSourcePlanner::from_compiled(metadata, catalogs, compiled).ok();
+    for (name, _, approval) in supervised_tools(&metadata.mcp) {
+        let variables = operations
+            .get(name)
+            .and_then(Option::as_ref)
+            .map(|operation| operation.variables.as_slice());
+        let condition = match compile_condition(metadata, rules, name, approval, variables) {
+            Ok(condition) => condition,
+            Err(problem) => {
+                problems.push((APPROVAL_PATH, problem));
+                None
+            }
+        };
+        let effect = tools.get(name).map(|tool| tool.effect.clone());
+        match &effect {
+            Some(Effect::Write { source }) => written.push((name, source.clone())),
+            Some(Effect::NotPostgres { source }) => problems.push((
+                APPROVAL_PATH,
+                format!(
+                    "tool `{name}` writes source `{source}`, which is not Postgres; a call that waits for approval is kept, and run, in Postgres"
+                ),
+            )),
+            Some(Effect::Remote) => problems.push((
+                APPROVAL_PATH,
+                format!(
+                    "tool `{name}` is answered by a remote schema; a call that waits for approval is kept, and run, in Postgres"
+                ),
+            )),
+            _ => {}
+        }
+        let approvers = declared_roles
+            .iter()
+            .filter(|role| role_admitted(&approval.by, inherited, role));
+        let table_operation = metadata.mcp.table_tools.iter().find_map(|entry| {
+            entry
+                .operations
+                .iter()
+                .find(|operation| operation.name == name)
+                .map(|operation| (entry, operation.operation))
+        });
+        for approver in approvers {
+            let refusal = if let Some((entry, kind)) = table_operation {
+                let table = metadata
+                    .sources
+                    .iter()
+                    .flat_map(|source| &source.tables)
+                    .find(|candidate| {
+                        candidate.table.schema() == entry.table.schema()
+                            && candidate.table.name() == entry.table.name()
+                    });
+                let (holds_it, word) = match (table, kind) {
+                    (Some(table), McpTableOperationKind::Insert) => (
+                        holds(metadata, &table.insert_permissions, approver),
+                        "insert",
+                    ),
+                    (Some(table), McpTableOperationKind::Update) => (
+                        holds(metadata, &table.update_permissions, approver),
+                        "update",
+                    ),
+                    (Some(table), McpTableOperationKind::Delete) => (
+                        holds(metadata, &table.delete_permissions, approver),
+                        "delete",
+                    ),
+                    _ => (true, ""),
+                };
+                (!holds_it).then(|| {
+                    format!(
+                        "table tool `{name}`: approver role `{approver}` may not make this call: it holds no {word} permission on `{}`",
+                        entry.table.name()
+                    )
+                })
+            } else if let Some(roots) = operations
+                .get(name)
+                .and_then(Option::as_ref)
+                .and_then(|operation| operation.roots.as_ref())
+            {
+                roots.iter().find(|root| !may_call_root(planner.as_ref(), approver, root)).map(|root| {
+                    format!(
+                        "tool `{name}`: approver role `{approver}` may not make this call: mutation field `{root}` is not in its schema"
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                problems.push((APPROVAL_PATH, refusal));
+            }
+        }
+        if let Some(tool) = tools.get_mut(name) {
+            tool.approval = Some(Approval {
+                by: approval.by.clone(),
+                condition,
+            });
+        }
+    }
+
+    // One source keeps every waiting call: the tenanted one, in a tenanted
+    // deployment.
+    let mut approval_source = None;
+    if let Some((first, source)) = written.first() {
+        if let Some((other, other_source)) =
+            written.iter().find(|(_, candidate)| candidate != source)
+        {
+            problems.push((
+                APPROVAL_PATH,
+                format!(
+                    "every tool with approval: writes one source: `{first}` writes `{source}` and `{other}` writes `{other_source}`"
+                ),
+            ));
+        } else if let Some(tenancy) = metadata
+            .tenancy
+            .as_ref()
+            .filter(|tenancy| tenancy.source != *source)
+        {
+            problems.push((
+                APPROVAL_PATH,
+                format!(
+                    "tool `{first}` writes source `{source}`; in a tenanted deployment a call that waits for approval is kept in the tenanted source `{}`",
+                    tenancy.source
+                ),
+            ));
+        } else {
+            approval_source = Some(source.clone());
+            if let Some(catalog) = catalogs.get(source.as_str())
+                && catalog
+                    .table(APPROVAL_TABLE_SCHEMA, APPROVAL_TABLE_NAME)
+                    .is_none()
+            {
+                problems.push((
+                    APPROVAL_PATH,
+                    format!(
+                        "approval on tool `{first}` needs {APPROVAL_TABLE_SCHEMA}.{APPROVAL_TABLE_NAME} in source `{source}`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // A role `preview:` names that could preview nothing was named for
+    // nothing.
+    let preview_permissions = metadata
+        .mcp
+        .preview
+        .as_ref()
+        .map(|preview| preview.permissions.clone())
+        .unwrap_or_default();
+    for role in &preview_permissions {
+        let previews_something = published_tools(metadata).any(|(name, permissions)| {
+            role_admitted(permissions, inherited, role)
+                && tools
+                    .get(name)
+                    .is_some_and(|tool| matches!(tool.effect, Effect::Write { .. }))
+        });
+        if !previews_something {
+            problems.push((
+                PREVIEW_PATH,
+                format!("preview role `{role}` is published no tool that can be previewed"),
+            ));
+        }
+    }
+
+    // Who may decide what.
+    let mut eligible: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for approver in &declared_roles {
+        for (name, permissions, approval) in supervised_tools(&metadata.mcp) {
+            if !role_admitted(&approval.by, inherited, approver) {
+                continue;
+            }
+            for requester in declared_roles
+                .iter()
+                .filter(|role| *role != approver && role_admitted(permissions, inherited, role))
+            {
+                eligible
+                    .entry(approver.clone())
+                    .or_default()
+                    .push((name.to_string(), requester.clone()));
+            }
+        }
+    }
+
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    Ok(SupervisionCatalog {
+        tools,
+        preview_permissions,
+        approval_source,
+        eligible,
+    })
+}
+
+/// Why a deployment may not start with `unauthorized_role` as the role its
+/// unauthenticated requests run as, when a supervised tool is published to it
+/// or an approver list admits it.
+///
+/// A request for approval belongs to a person, and so does a decision. A
+/// request nothing authenticated is nobody in particular.
+pub fn unauthorized_approval_role(
+    metadata: &Metadata,
+    unauthorized_role: Option<&str>,
+) -> Option<String> {
+    let role = unauthorized_role?;
+    let inherited = &metadata.inherited_roles;
+    for (name, permissions, approval) in supervised_tools(&metadata.mcp) {
+        if role_admitted(permissions, inherited, role) {
+            return Some(format!(
+                "tool `{name}` waits for approval and is published to `{role}`, the role an unauthenticated request runs as; a request for approval belongs to a person"
+            ));
+        }
+        if role_admitted(&approval.by, inherited, role) {
+            return Some(format!(
+                "approval.by of tool `{name}` admits `{role}`, the role an unauthenticated request runs as; an approval is a person's decision"
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -702,6 +702,11 @@ pub struct Engine {
     /// read. Compiled, and proven, with the snapshot; empty without a
     /// `context:` section in `mcp.yaml`.
     pub(crate) mcp_context: Arc<crate::mcp::ContextCatalog>,
+    /// Which published tools can be previewed, what each supervised tool's
+    /// calls wait on, who may decide them, and where they are kept. Compiled,
+    /// and proven, with the snapshot; empty without `mcp.yaml`.
+    #[allow(dead_code)] // `preview_call` reads it in the next slice.
+    pub(crate) mcp_supervision: Arc<crate::mcp::SupervisionCatalog>,
 }
 
 /// Stages 1-7 of Process candidate construction. The value contains only
@@ -715,6 +720,7 @@ pub struct PureEngineCandidate {
     pub process_effects: Arc<ProcessEffectContractCatalog>,
     pub compiled: Option<Arc<CompiledMultiSourceSchema>>,
     mcp_context: Arc<crate::mcp::ContextCatalog>,
+    mcp_supervision: Arc<crate::mcp::SupervisionCatalog>,
 }
 
 impl PureEngineCandidate {
@@ -815,11 +821,6 @@ fn compile_mcp_context(
     if let Some(problem) = crate::mcp::store_problem(metadata, catalogs) {
         return Err(PlanError::validation("$.mcp.context.store_query", problem));
     }
-    // A supervised tool needs somewhere to keep a call that waits: the table
-    // the engine's migrations create, in the source the calls are kept in.
-    if let Some(problem) = crate::mcp::approval_problem(metadata, catalogs) {
-        return Err(PlanError::validation("$.mcp.approval", problem));
-    }
     crate::mcp::compile_context(metadata, catalogs)
         .map(Arc::new)
         .map_err(|problems| {
@@ -827,6 +828,23 @@ fn compile_mcp_context(
                 "$.knowledge",
                 problems.into_iter().next().unwrap_or_default(),
             )
+        })
+}
+
+/// What the snapshot supervises — or the first reason the deployment cannot be
+/// supervised as it declares. `donat validate` reports every such reason; a
+/// boot needs only one to stop.
+fn compile_mcp_supervision(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    rule_catalog: &RuleCatalog,
+    compiled: &CompiledMultiSourceSchema,
+) -> Result<Arc<crate::mcp::SupervisionCatalog>, PlanError> {
+    crate::mcp::compile_supervision(metadata, catalogs, rule_catalog, compiled)
+        .map(Arc::new)
+        .map_err(|problems| {
+            let (path, message) = problems.into_iter().next().unwrap_or_default();
+            PlanError::validation(path, message)
         })
 }
 
@@ -887,6 +905,12 @@ pub fn compile_pure_engine_candidate(
         )?,
     ));
     let mcp_context = compile_mcp_context(metadata, catalogs)?;
+    let mcp_supervision = compile_mcp_supervision(
+        metadata,
+        catalogs,
+        rule_catalog.as_ref(),
+        compiled.as_deref().expect("the schema was compiled above"),
+    )?;
 
     Ok(PureEngineCandidate {
         rule_catalog,
@@ -896,6 +920,7 @@ pub fn compile_pure_engine_candidate(
         process_effects,
         compiled,
         mcp_context,
+        mcp_supervision,
     })
 }
 
@@ -932,6 +957,7 @@ impl Engine {
             rest_queries,
             remote_permission_schemas,
             mcp_context: Arc::default(),
+            mcp_supervision: Arc::default(),
         }
     }
 
@@ -981,6 +1007,8 @@ impl Engine {
             infer_function_permissions,
         )?);
         let mcp_context = compile_mcp_context(&metadata, &catalogs)?;
+        let mcp_supervision =
+            compile_mcp_supervision(&metadata, &catalogs, rule_catalog.as_ref(), &compiled)?;
         let allowed_queries = compile_allowed_queries(&metadata);
         let rest_queries = crate::rest::compile_saved_queries(&metadata);
         let remote_permission_schemas = crate::remote::compile_permission_schemas(&metadata);
@@ -998,6 +1026,7 @@ impl Engine {
             rest_queries,
             remote_permission_schemas,
             mcp_context,
+            mcp_supervision,
         })
     }
 
@@ -1025,6 +1054,7 @@ impl Engine {
             rest_queries,
             remote_permission_schemas,
             mcp_context: candidate.mcp_context,
+            mcp_supervision: candidate.mcp_supervision,
         }
     }
 }

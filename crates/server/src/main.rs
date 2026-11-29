@@ -1223,6 +1223,14 @@ async fn main() -> anyhow::Result<()> {
     {
         anyhow::bail!("{problem}");
     }
+    // A request for approval, and a decision, belong to a person: the role
+    // every unauthenticated request runs as may be neither a requester nor an
+    // approver of a supervised tool.
+    if let Some(problem) =
+        donat_server::mcp::unauthorized_approval_role(&metadata, unauthorized_role.as_deref())
+    {
+        anyhow::bail!("{problem}");
+    }
 
     ensure_default_source(&mut metadata);
 

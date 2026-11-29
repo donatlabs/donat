@@ -574,3 +574,79 @@ fn engine_refuses_to_boot_supervision_without_engine_migrations() {
         "{NEEDS_THE_TABLE}\n---\n{output}"
     );
 }
+
+#[test]
+fn validate_refuses_a_condition_naming_an_undeclared_rule() {
+    assert_refused(
+        &[(
+            "mcp.yaml",
+            &mcp_with("rule: sale_needs_a_manager", "rule: sale_needs_manager"),
+        )],
+        "$.mcp.approval: tool `sell_pet_tool`: approval.when names rule `sale_needs_manager`, which rules.yaml does not declare",
+    );
+}
+
+#[test]
+fn validate_refuses_a_condition_bound_to_an_argument_of_another_type() {
+    assert_refused(
+        &[(
+            "mcp.yaml",
+            &mcp_with("price: { arg: price }", "price: { arg: id }"),
+        )],
+        "$.mcp.approval: tool `sell_pet_tool`: argument `id` is Int!, and parameter `price` of rule `sale_needs_a_manager` is decimal!",
+    );
+}
+
+#[test]
+fn validate_refuses_an_approver_who_could_not_make_the_call() {
+    // `auditor` only reads: neither the saved mutation's root nor the table
+    // update is one it may make.
+    let mcp = mcp_with(
+        "    approval:\n      by: [manager]\n      when:",
+        "    approval:\n      by: [auditor]\n      when:",
+    );
+    assert_refused(
+        &[("mcp.yaml", &mcp)],
+        "$.mcp.approval: tool `sell_pet_tool`: approver role `auditor` may not make this call: mutation field `update_pet_by_pk` is not in its schema",
+    );
+    let mcp = mcp_with(
+        "        approval:\n          by: [manager]\n",
+        "        approval:\n          by: [auditor]\n",
+    );
+    assert_refused(
+        &[("mcp.yaml", &mcp)],
+        "$.mcp.approval: table tool `pets_update`: approver role `auditor` may not make this call: it holds no update permission on `pet`",
+    );
+}
+
+#[test]
+fn validate_refuses_a_preview_role_with_nothing_to_preview() {
+    assert_refused(
+        &[(
+            "mcp.yaml",
+            &mcp_with(
+                "preview:\n  permissions: [clerk]\n",
+                "preview:\n  permissions: [clerk, auditor]\n",
+            ),
+        )],
+        "$.mcp.preview: preview role `auditor` is published no tool that can be previewed",
+    );
+}
+
+#[test]
+fn engine_refuses_to_boot_with_an_anonymous_requester() {
+    let db = fresh_db("conf_mcp_supervision_requester", Some(&engine_migrations()));
+    // Every unauthenticated request of this deployment runs as `clerk`, and
+    // a call of clerk's may wait for approval: whose request would it be?
+    let output = refused_boot(&metadata_dir(&[]), &db, "clerk");
+    let expected = "tool `sell_pet_tool` waits for approval and is published to `clerk`, the role an unauthenticated request runs as; a request for approval belongs to a person";
+    assert!(output.contains(expected), "{expected}\n---\n{output}");
+}
+
+#[test]
+fn engine_refuses_to_boot_with_an_anonymous_approver() {
+    let db = fresh_db("conf_mcp_supervision_approver", Some(&engine_migrations()));
+    let output = refused_boot(&metadata_dir(&[]), &db, "manager");
+    let expected = "approval.by of tool `sell_pet_tool` admits `manager`, the role an unauthenticated request runs as; an approval is a person's decision";
+    assert!(output.contains(expected), "{expected}\n---\n{output}");
+}

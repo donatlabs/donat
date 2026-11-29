@@ -173,7 +173,13 @@ async fn check_consistency_inner(
 
     validate_tracked_objects(&validation_metadata, &catalog, &mut problems);
     validate_invoke_targets(&validation_metadata, &catalog, &mut problems);
-    validate_knowledge(&metadata, selected_source, &catalog, &mut problems);
+    validate_knowledge(
+        &metadata,
+        selected_source,
+        &catalog,
+        rule_catalog.as_ref(),
+        &mut problems,
+    );
 
     // The tenant column a table is *assumed* to carry is the one thing the
     // metadata loader cannot check, and the one whose absence would be a 500
@@ -504,6 +510,7 @@ fn validate_knowledge(
     metadata: &Metadata,
     selected_source: Option<&str>,
     catalog: &donat_catalog::Catalog,
+    rule_catalog: Option<&donat_rules::RuleCatalog>,
     problems: &mut Vec<String>,
 ) {
     let postgres_sources = metadata
@@ -521,8 +528,30 @@ fn validate_knowledge(
     if let Some(problem) = crate::mcp::store_problem(metadata, &catalogs) {
         problems.push(format!("$.mcp.context.store_query: {problem}"));
     }
-    if let Some(problem) = crate::mcp::approval_problem(metadata, &catalogs) {
-        problems.push(format!("$.mcp.approval: {problem}"));
+    // What a supervised tool needs is proven against the schema the engine
+    // would serve. A schema that does not compile here is a problem the
+    // checks above report; supervision is then held to nothing more.
+    if let Some(rules) = rule_catalog
+        && (metadata.mcp.preview.is_some()
+            || donat_metadata::supervision::supervised_tools(&metadata.mcp)
+                .next()
+                .is_some())
+        && let Ok(command_catalog) =
+            donat_schema::compile_command_catalog(metadata, &catalogs, rules, true)
+        && let Ok(compiled) = donat_schema::CompiledMultiSourceSchema::compile_with_command_catalog(
+            metadata,
+            &catalogs,
+            std::sync::Arc::new(command_catalog),
+            true,
+        )
+        && let Err(refusals) =
+            crate::mcp::compile_supervision(metadata, &catalogs, rules, &compiled)
+    {
+        problems.extend(
+            refusals
+                .into_iter()
+                .map(|(path, problem)| format!("{path}: {problem}")),
+        );
     }
     if let Err(unprovable) = crate::mcp::compile_context(metadata, &catalogs) {
         problems.extend(
@@ -884,18 +913,18 @@ mod knowledge_tests {
         // no source's tables are held to its columns: the rule cannot be
         // disproven, and is not.
         let mut problems = Vec::new();
-        validate_knowledge(&metadata, None, &archive, &mut problems);
+        validate_knowledge(&metadata, None, &archive, None, &mut problems);
         assert_eq!(problems, Vec::<String>::new());
 
         // `--source` says whose it was. The shop's `pet` is still unread,
         // and the archive's is not the one an agent's `pet` names.
         let mut problems = Vec::new();
-        validate_knowledge(&metadata, Some("archive"), &archive, &mut problems);
+        validate_knowledge(&metadata, Some("archive"), &archive, None, &mut problems);
         assert_eq!(problems, Vec::<String>::new());
 
         // Read as the shop's, the same catalog disproves the rule.
         let mut problems = Vec::new();
-        validate_knowledge(&metadata, Some("shop"), &archive, &mut problems);
+        validate_knowledge(&metadata, Some("shop"), &archive, None, &mut problems);
         assert_eq!(
             problems,
             [
@@ -907,7 +936,7 @@ mod knowledge_tests {
         let mut single = two_source_knowledge();
         single.sources.truncate(1);
         let mut problems = Vec::new();
-        validate_knowledge(&single, None, &archive, &mut problems);
+        validate_knowledge(&single, None, &archive, None, &mut problems);
         assert_eq!(
             problems,
             [

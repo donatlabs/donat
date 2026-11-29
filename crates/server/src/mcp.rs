@@ -43,7 +43,8 @@ pub(crate) use context::{
     ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
 };
 pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
-pub(crate) use supervision::approval_problem;
+pub use supervision::unauthorized_approval_role;
+pub(crate) use supervision::{SupervisionCatalog, compile as compile_supervision};
 
 /// MCP protocol version this server implements.
 const PROTOCOL_VERSION: &str = "2025-06-18";

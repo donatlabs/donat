@@ -66,6 +66,7 @@ pub(crate) use memory::{
     store_query_def, stores,
 };
 pub use memory::{spawn as spawn_stored_query_sweep, unauthorized_store_role};
+pub(crate) use schema_text::one_line;
 pub(crate) use tools::{call, tool_defs};
 // The envelope of a result that is deploy-time text: the metric tools that
 // read no row answer in it too.
