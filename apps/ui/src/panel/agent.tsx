@@ -7,6 +7,7 @@ import {
   ChartColumnIcon,
   ClipboardCheckIcon,
   LockIcon,
+  ScrollTextIcon,
   type LucideIcon,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -58,7 +59,7 @@ import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
 
 /** One agent screen: where it lives, and the tools that make it. */
 export interface AgentScreen {
-  key: 'knowledge' | 'memory' | 'numbers' | 'approvals';
+  key: 'knowledge' | 'memory' | 'numbers' | 'approvals' | 'journal';
   path: string;
   label: string;
   icon: LucideIcon;
@@ -102,6 +103,14 @@ export const AGENT_SCREENS: AgentScreen[] = [
     icon: ClipboardCheckIcon,
     all: [],
     any: ['list_pending_calls', 'list_my_calls'],
+  },
+  {
+    key: 'journal',
+    path: '/agent/calls',
+    label: 'Calls',
+    icon: ScrollTextIcon,
+    all: [],
+    any: ['list_calls', 'call_totals', 'describe_journal'],
   },
 ];
 
