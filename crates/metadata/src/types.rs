@@ -2093,6 +2093,14 @@ pub struct McpMetadata {
     /// is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<McpMetrics>,
+    /// Publishes the engine's `preview_call` tool. Absent means no role may
+    /// preview a call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<McpPreview>,
+    /// How a request for approval says who asked. Only meaningful, and only
+    /// accepted, where some tool declares `approval:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<McpApprovals>,
 }
 
 /// The `context:` section of `mcp.yaml`: who is served what the deployment
@@ -2140,6 +2148,71 @@ fn default_store_query_subject() -> String {
     crate::knowledge::DEFAULT_STORE_SUBJECT.to_string()
 }
 
+/// `approval:` on a published tool: some or all of its calls wait for a
+/// person's decision instead of being made.
+///
+/// It supervises this one tool on the MCP surface and is not a permission:
+/// the same write reached another way is not held by it.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpApproval {
+    /// The roles that decide, with the semantics of `permissions` on a
+    /// published tool. A call is never decided at the role it was asked at,
+    /// nor by the person who asked.
+    #[serde(default)]
+    pub by: Vec<String>,
+    /// Which calls wait. Absent, every call does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<McpApprovalCondition>,
+}
+
+/// `approval.when`: a boolean rule of `rules.yaml` over the call's arguments.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpApprovalCondition {
+    /// The rule's name; it returns `bool!`.
+    pub rule: String,
+    /// Every parameter of the rule, bound to one argument of the call.
+    #[serde(default)]
+    pub with: BTreeMap<String, McpArgumentRef>,
+}
+
+/// `{ arg: <name> }`: the value a call passes for one of its arguments, the
+/// spelling a command uses for its own.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpArgumentRef {
+    pub arg: String,
+}
+
+/// The `preview:` section of `mcp.yaml`: who may see what a call would do
+/// before making it.
+///
+/// A section of its own and not part of `context:`, because the context
+/// tools run no statement and `preview_call` runs a write — and rolls it back.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPreview {
+    /// The roles that get `preview_call`, with the semantics of `permissions`
+    /// on a published tool.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+/// The `approvals:` section of `mcp.yaml`: how a request for approval names
+/// the person who asked.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpApprovals {
+    /// The session variable that names a person.
+    #[serde(default = "default_approvals_subject")]
+    pub subject: String,
+}
+
+fn default_approvals_subject() -> String {
+    crate::supervision::DEFAULT_APPROVALS_SUBJECT.to_string()
+}
+
 /// The `metrics:` section of `mcp.yaml`: who is served the numbers the
 /// deployment declared.
 ///
@@ -2173,10 +2246,15 @@ impl McpMetadata {
             && self.resources.is_empty()
             && self.context.is_none()
             && self.metrics.is_none()
+            && self.preview.is_none()
+            && self.approvals.is_none()
     }
 }
 
+/// A published tool. Unknown keys are refused: a misspelled `approval:` would
+/// otherwise publish a write nobody supervises.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpTool {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2189,6 +2267,9 @@ pub struct McpTool {
     /// Human-facing descriptions keyed by GraphQL variable name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub arguments: BTreeMap<String, String>,
+    /// Which calls of this tool wait for a person's decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<McpApproval>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -2205,7 +2286,11 @@ pub struct McpSavedQuery {
     pub query: String,
 }
 
+/// A tracked table's published operations. Unknown keys are refused, for the
+/// reason [`McpTool`] refuses them: `approval:` written one level too high
+/// would otherwise supervise nothing.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpTableTool {
     pub table: QualifiedTable,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2214,13 +2299,20 @@ pub struct McpTableTool {
     pub operations: Vec<McpTableOperation>,
 }
 
+/// One published operation of a table tool. Unknown keys are refused, for the
+/// reason [`McpTool`] refuses them.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpTableOperation {
     pub operation: McpTableOperationKind,
     pub name: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
+    /// Which calls of this operation wait for a person's decision. Every
+    /// call does: a table tool takes no condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<McpApproval>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]

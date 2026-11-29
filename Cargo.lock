@@ -1155,6 +1155,7 @@ name = "donat-metadata"
 version = "0.1.0"
 dependencies = [
  "chrono-tz",
+ "graphql-parser",
  "phonenumber",
  "serde",
  "serde_json",

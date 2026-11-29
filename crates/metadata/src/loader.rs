@@ -334,7 +334,9 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
     }
     // Named after the directory the analyst has to open: the table is
     // tracked there, whatever `mcp.yaml` says.
-    if let Some(message) = crate::knowledge::tracked_store_table(metadata) {
+    if let Some(message) = crate::knowledge::tracked_store_table(metadata)
+        .or_else(|| crate::supervision::tracked_approval_table(metadata))
+    {
         return Err(LoadError::Mcp {
             path: dir.join("databases"),
             message,
@@ -721,14 +723,14 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    crate::supervision::validate_supervision(mcp)
 }
 
-/// The engine serves its context tools and its metric tools under fixed names,
-/// in the same list as the tools a deployment publishes. A published tool with
-/// one of those names would be two tools an agent cannot tell apart — and the
-/// names are the engine's whether or not this deployment has a `context:` or a
-/// `metrics:` section yet.
+/// The engine serves its context, metric and supervision tools under fixed
+/// names, in the same list as the tools a deployment publishes. A published
+/// tool with one of those names would be two tools an agent cannot tell apart
+/// — and the names are the engine's whether or not this deployment has a
+/// `context:`, `metrics:` or `preview:` section, or an `approval:`, yet.
 fn reserved_tool_name(name: &str) -> Result<(), String> {
     if crate::knowledge::is_context_tool_name(name) {
         return Err(format!(
@@ -738,6 +740,11 @@ fn reserved_tool_name(name: &str) -> Result<(), String> {
     if crate::cubes::METRIC_TOOL_NAMES.contains(&name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's metric tools"
+        ));
+    }
+    if crate::supervision::is_supervision_tool_name(name) {
+        return Err(format!(
+            "tool name `{name}` is reserved for the engine's supervision tools"
         ));
     }
     Ok(())
@@ -821,7 +828,8 @@ fn validate_mcp_references(metadata: &Metadata) -> Result<(), String> {
             ));
         }
     }
-    crate::knowledge::validate_store_query_references(metadata)
+    crate::knowledge::validate_store_query_references(metadata)?;
+    crate::supervision::validate_supervision_references(metadata)
 }
 
 fn action_output_has_relationships(

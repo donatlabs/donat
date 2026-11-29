@@ -630,6 +630,18 @@ pub(crate) fn validate_context(
 /// in, without their prefix.
 const ROLE_VARIABLES: [&str; 3] = ["role", "default-role", "allowed-roles"];
 
+/// Whether the session variable `name` says which role a request acts in, or
+/// may act in, rather than who is asking.
+pub(crate) fn names_a_role(name: &str) -> bool {
+    ROLE_VARIABLES.contains(&session_variable_name(name).as_str())
+}
+
+/// Whether `a` and `b` name one session variable, under either prefix and in
+/// any case.
+pub(crate) fn same_session_variable(a: &str, b: &str) -> bool {
+    session_variable_name(a) == session_variable_name(b)
+}
+
 /// A session variable's name without its prefix, in lower case: the same
 /// variable under `X-Donat-` and under `X-Hasura-`.
 fn session_variable_name(name: &str) -> String {
@@ -739,7 +751,7 @@ pub(crate) fn validate_store_query_references(metadata: &Metadata) -> Result<(),
 
 /// Whether `name` is a session variable: what a verified token or an
 /// authentication hook puts in a session, under either prefix.
-fn is_session_variable(name: &str) -> bool {
+pub(crate) fn is_session_variable(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["x-donat-", "x-hasura-"]
         .iter()

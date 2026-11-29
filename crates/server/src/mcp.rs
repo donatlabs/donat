@@ -2367,27 +2367,10 @@ fn saved_query_text<'a>(
 }
 
 /// Parse the saved operation for the MCP safety annotation. A parse failure,
-/// mutation, or subscription is conservatively treated as non-read-only.
+/// mutation, or subscription is conservatively treated as non-read-only. The
+/// rule is the metadata crate's, which refuses `approval:` by the same answer.
 fn saved_query_is_read_only(query: &str) -> bool {
-    use graphql_parser::query::{Definition, OperationDefinition};
-
-    let Ok(document) = graphql_parser::parse_query::<String>(query) else {
-        return false;
-    };
-    let mut found_operation = false;
-    for definition in document.definitions {
-        let Definition::Operation(operation) = definition else {
-            continue;
-        };
-        found_operation = true;
-        if !matches!(
-            operation,
-            OperationDefinition::SelectionSet(_) | OperationDefinition::Query(_)
-        ) {
-            return false;
-        }
-    }
-    found_operation
+    donat_metadata::supervision::saved_query_reads_only(query)
 }
 
 fn configured_saved_tool_definition(tool: &donat_metadata::McpTool, read_only: bool) -> Json {
@@ -9568,6 +9551,7 @@ mod tests {
             },
             permissions: vec!["user".to_string()],
             arguments: Default::default(),
+            approval: None,
         };
 
         let definition = configured_saved_tool_definition(&tool, true);
