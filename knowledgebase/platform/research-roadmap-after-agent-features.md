@@ -15,6 +15,10 @@ LiteLLM, the reference [[api-surfaces/decisions/014-the-engine-keeps-its-own-use
 already follows for login. Companion to [[research-wrenai-deep-read]] and
 [[research-what-a-platform-needs]].
 
+Every item ships with its panel screens, including a read-only view of what the
+deployment declares for it, each built from a block of the "Donat" design
+system ([[platform/decisions/005-the-panel-looks-like-the-design-system-and-its-screens-are-ours]]).
+
 Every item still obeys the blocking rules: no admin role, a role only from a
 verified token, configuration at deploy time, one statement per operation.
 Where an item seems to need a management API, the note says how it avoids one.
