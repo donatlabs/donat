@@ -3831,6 +3831,7 @@ mod tests {
             "actions",
             "agg_relay_introspection",
             "auth_env",
+            "auth_keys",
             "auth_login",
             "commands",
             "connectors",

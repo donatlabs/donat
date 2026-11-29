@@ -439,6 +439,24 @@ pub async fn find_by_id(
     Ok(row.map(|row| (User::from_row(&row), row.get(HASH))))
 }
 
+/// Every row with this address, the one with a password first.
+///
+/// For the deploy-time commands that act on "the user with this address":
+/// several rows may share one as long as at most one has a password, and a
+/// command that would have to guess between them says so instead.
+pub async fn by_email(client: &tokio_postgres::Client, email: &str) -> Result<Vec<User>, Error> {
+    let rows = client
+        .query(
+            &format!(
+                "select {COLUMNS} from donat.auth_user where lower(user_email) = lower($1) \
+                 order by (password_hash is not null) desc, user_id"
+            ),
+            &[&email],
+        )
+        .await?;
+    Ok(rows.iter().map(User::from_row).collect())
+}
+
 /// What registering somebody came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Registration {

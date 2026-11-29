@@ -10,6 +10,13 @@
 //!
 //! Neither command takes a password as an argument: an argument is in a shell
 //! history and a process list.
+//!
+//! An access key for a service account — a row with a role and no password,
+//! which `user` creates — is issued here too ([`key`]), for the same reason:
+//! issuing a key for somebody else over HTTP would be a management API. The
+//! key is signed with the deployment's session key and names its public URL
+//! as the issuer, so this command needs the same `DONAT_AUTH_*` settings the
+//! serving engine has.
 
 use anyhow::{Context, Result, bail};
 
@@ -149,6 +156,134 @@ pub async fn set_password(
         .await
         .context("storing the password")?;
     Ok(user_id)
+}
+
+/// What `donat auth key` issued, for printing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IssuedKey {
+    pub user_id: String,
+    pub key_id: String,
+    /// The key itself — shown once, and not kept anywhere.
+    pub key: String,
+    /// RFC 3339, UTC.
+    pub expires_at: String,
+}
+
+/// The one row an address names, for a command that acts on it.
+async fn the_user(client: &tokio_postgres::Client, email: &str) -> Result<super::users::User> {
+    let mut rows = super::users::by_email(client, email)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))
+        .with_context(|| format!("looking the user up ({SCHEMA_HINT})"))?;
+    match rows.len() {
+        0 => bail!("nobody has the address `{email}`; create them with `donat auth user`"),
+        1 => Ok(rows.remove(0)),
+        // Several rows may share an address as long as at most one of them
+        // has a password. Acting on "the" row would be a guess.
+        n => bail!("{n} users have the address `{email}`; this command will not guess which"),
+    }
+}
+
+/// Issue an access key for the row with this address: a session of theirs,
+/// for the role the row holds, that a program presents as a bearer.
+///
+/// For a service account — a row with a role and no password — that a script,
+/// CI or an agent acts as. The row must hold a role, and that role must be one
+/// the serving metadata declares when the key is used, or the key is refused
+/// like any session for it.
+///
+/// `tenancy` is what the metadata says about tenancy: `Some(Some(variable))`,
+/// the session variable `tenancy.yaml` scopes on; `Some(None)`, a deployment
+/// without tenancy; `None`, metadata not read. With metadata not read, a row
+/// that belongs to a tenant gets no key: the key could not carry the tenant
+/// where the permissions read it.
+pub async fn key(
+    database_url: &str,
+    config: &super::AuthConfig,
+    email: &str,
+    name: &str,
+    expires_in_days: Option<i64>,
+    tenancy: Option<Option<&str>>,
+) -> Result<IssuedKey> {
+    let email = normalized(email)?;
+    let Some(name) = super::keys::key_name(name) else {
+        bail!(
+            "a key needs a name of 1 to {} characters",
+            super::keys::NAME_MAX
+        );
+    };
+    let days = super::keys::lifetime_days(expires_in_days).map_err(anyhow::Error::msg)?;
+    let client = connect(database_url).await?;
+    let user = the_user(&client, &email).await?;
+    if user.blocked {
+        bail!("`{email}` is blocked; a key for them would be refused");
+    }
+    let Some(role) = user.user_role.clone() else {
+        bail!(
+            "`{email}` has no role, so there is nothing a key could carry; give them one with `donat auth user --role`"
+        );
+    };
+    let tenancy_variable = match (&user.tenant_id, tenancy) {
+        (Some(_), None) => bail!(
+            "`{email}` belongs to a tenant; pass --metadata-dir so the key carries the tenant \
+             under the variable tenancy.yaml scopes on"
+        ),
+        (_, Some(variable)) => variable,
+        (None, None) => None,
+    };
+    let issued_at = super::issue_time(&user);
+    let expires_at = issued_at + days * 86_400;
+    let created = match super::keys::issue(
+        &client,
+        &user.user_id,
+        &name,
+        &role,
+        issued_at,
+        expires_at,
+    )
+    .await
+    .with_context(|| format!("recording the key ({SCHEMA_HINT})"))?
+    {
+        super::keys::Issue::Created(created) => created,
+        super::keys::Issue::NameTaken => bail!(
+            "`{email}` already has a live key named `{name}`; revoke it with `donat auth revoke-key` \
+             or choose another name"
+        ),
+    };
+    let key = super::session::mint_key(
+        config,
+        &user,
+        &role,
+        tenancy_variable,
+        issued_at,
+        &super::session::Key {
+            id: &created.key_id,
+            expires_at,
+        },
+    );
+    Ok(IssuedKey {
+        user_id: user.user_id,
+        key_id: created.key_id,
+        key,
+        expires_at: created.expires_at,
+    })
+}
+
+/// Revoke the row's keys of this name now: the live one, and a rotated one
+/// still in its grace period. A serving replica that checked the key in the
+/// last few seconds learns it when it next looks — within the few seconds it
+/// remembers a key for.
+pub async fn revoke_key(database_url: &str, email: &str, name: &str) -> Result<String> {
+    let email = normalized(email)?;
+    let client = connect(database_url).await?;
+    let user = the_user(&client, &email).await?;
+    let revoked = super::keys::revoke_by_name(&client, &user.user_id, name.trim())
+        .await
+        .with_context(|| format!("revoking the key ({SCHEMA_HINT})"))?;
+    if revoked == 0 {
+        bail!("`{email}` has no live key named `{}`", name.trim());
+    }
+    Ok(user.user_id)
 }
 
 #[cfg(test)]

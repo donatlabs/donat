@@ -68,6 +68,24 @@ const GRANT_CLAIM: &str = "grant_id";
 /// A single sign-on, and a session handed to an application, never carry it.
 const PASSWORD_CHANGE_CLAIM: &str = "password_change";
 
+/// The claim naming the access key a session is: a row in `donat.auth_key`.
+///
+/// A key is a session for a program that acts without a browser — a script,
+/// CI, an agent running unattended. For every permission it is the person's
+/// session, as an application's is; and like an application's, it is not the
+/// person at their browser: the routes only a person may use take a session
+/// without this claim. It also ties the session to its row, so revoking the
+/// key, or the key expiring, ends it on the next request.
+const KEY_CLAIM: &str = "key_id";
+
+/// An access key's session: which row it is, and when it expires.
+#[derive(Debug, Clone, Copy)]
+pub struct Key<'a> {
+    pub id: &'a str,
+    /// Unix seconds: the token's `exp`, equal to the row's `expires_at`.
+    pub expires_at: u64,
+}
+
 /// A session handed to an application: which one, under which connection, and
 /// for how long.
 #[derive(Debug, Clone, Copy)]
@@ -148,8 +166,8 @@ pub fn mint_for(
     application: Option<&Application<'_>>,
     password_change: bool,
 ) -> String {
-    jsonwebtoken::encode(
-        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+    sign(
+        config,
         &claims_for(
             config,
             user,
@@ -159,6 +177,44 @@ pub fn mint_for(
             application,
             password_change,
         ),
+    )
+}
+
+/// The claims of an access key's session for `user` under `role`: a session
+/// like any other, expiring when the key's row does and naming that row.
+pub fn key_claims(
+    config: &AuthConfig,
+    user: &User,
+    role: &str,
+    tenancy_variable: Option<&str>,
+    issued_at: u64,
+    key: &Key<'_>,
+) -> Json {
+    let mut claims = claims(config, user, role, tenancy_variable, issued_at);
+    claims["exp"] = json!(key.expires_at);
+    claims[KEY_CLAIM] = json!(key.id);
+    claims
+}
+
+/// Sign an access key's session for `user` under `role`.
+pub fn mint_key(
+    config: &AuthConfig,
+    user: &User,
+    role: &str,
+    tenancy_variable: Option<&str>,
+    issued_at: u64,
+    key: &Key<'_>,
+) -> String {
+    sign(
+        config,
+        &key_claims(config, user, role, tenancy_variable, issued_at, key),
+    )
+}
+
+fn sign(config: &AuthConfig, claims: &Json) -> String {
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        claims,
         &jsonwebtoken::EncodingKey::from_secret(config.session_key()),
     )
     .expect("an HS256 token over a JSON object always encodes")
@@ -205,6 +261,8 @@ pub struct Issued {
     pub client: Option<String>,
     /// The connection an application's session belongs to.
     pub grant: Option<String>,
+    /// The access key this session is, or `None` for any other session.
+    pub key: Option<String>,
     /// The session may do nothing but change its password.
     pub password_change: bool,
 }
@@ -226,6 +284,8 @@ impl Issued {
             // there and unreadable is not read as absent.
             client: claims.get(CLIENT_CLAIM).map(text_of),
             grant: claims.get(GRANT_CLAIM).map(text_of),
+            // The same for a key: present in any form, the session is one.
+            key: claims.get(KEY_CLAIM).map(text_of),
             // Present in any form but `false`, the session is restricted: a
             // claim that is there and unreadable is not read as absent.
             password_change: claims
@@ -541,8 +601,111 @@ mod tests {
             issued_at: at,
             client: None,
             grant: None,
+            key: None,
             password_change: false,
         }
+    }
+
+    /// An access key is a session like any other — the ordinary verifier
+    /// takes it under its one role — that expires when its row does and
+    /// names that row. It is not an application's session.
+    #[test]
+    fn an_access_key_is_a_session_that_names_its_row_and_expires_with_it() {
+        let ours = config(URL, KEY);
+        let verifier = JwtConfig::from_env_value(&ours.verifier()).expect("a usable verifier");
+        let issued_at = now();
+        let expires_at = issued_at + 30 * 86_400;
+        let token = mint_key(
+            &ours,
+            &user(),
+            "operator",
+            None,
+            issued_at,
+            &Key {
+                id: "4b3f0c7e-1f7a-4f0e-9a51-0c6d1f3d7a22",
+                expires_at,
+            },
+        );
+        let payload = unverified_claims(&token).expect("claims");
+        assert_eq!(payload["exp"].as_u64(), Some(expires_at));
+        assert_eq!(payload["iat"].as_u64(), Some(issued_at));
+        assert_eq!(payload["iss"], json!(URL));
+        assert!(payload.get("client_id").is_none());
+        assert!(payload.get("grant_id").is_none());
+        assert!(payload.get("password_change").is_none());
+        assert_eq!(
+            verifier
+                .session(&token, None, false)
+                .expect("a verified session")
+                .role,
+            "operator"
+        );
+        let read = Issued::from_verified(&token, "operator").expect("a session");
+        assert_eq!(
+            read.key.as_deref(),
+            Some("4b3f0c7e-1f7a-4f0e-9a51-0c6d1f3d7a22")
+        );
+        assert_eq!(read.client, None);
+        assert_eq!(read.issued_at, i64::try_from(issued_at).expect("a time"));
+
+        // Any other session names no key.
+        let own = mint(&ours, &user(), "operator", None, now());
+        assert_eq!(
+            Issued::from_verified(&own, "operator")
+                .expect("a session")
+                .key,
+            None
+        );
+
+        // A claim that is there in a shape nobody expected is still there.
+        let mut odd = claims(&ours, &user(), "operator", None, now());
+        odd["key_id"] = json!({ "id": 7 });
+        let odd = sign(&ours, &odd);
+        assert!(
+            Issued::from_verified(&odd, "operator")
+                .expect("a session")
+                .key
+                .is_some()
+        );
+        let mut null = claims(&ours, &user(), "operator", None, now());
+        null["key_id"] = Json::Null;
+        let null = sign(&ours, &null);
+        assert!(
+            Issued::from_verified(&null, "operator")
+                .expect("a session")
+                .key
+                .is_some(),
+            "a null key claim is not read as no key"
+        );
+
+        // Signed with another key, or for another deployment, it is refused
+        // like any session.
+        let other = config("https://other.example.com", KEY);
+        let elsewhere = mint_key(
+            &other,
+            &user(),
+            "operator",
+            None,
+            issued_at,
+            &Key {
+                id: "4b3f0c7e-1f7a-4f0e-9a51-0c6d1f3d7a22",
+                expires_at,
+            },
+        );
+        assert!(verifier.session(&elsewhere, None, false).is_err());
+        // And past its expiry, refused by the verifier itself.
+        let expired = mint_key(
+            &ours,
+            &user(),
+            "operator",
+            None,
+            now() - 7_200,
+            &Key {
+                id: "4b3f0c7e-1f7a-4f0e-9a51-0c6d1f3d7a22",
+                expires_at: now() - 3_600,
+            },
+        );
+        assert!(verifier.session(&expired, None, false).is_err());
     }
 
     /// A session handed to an application says so, in a claim this engine

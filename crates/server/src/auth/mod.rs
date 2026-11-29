@@ -25,6 +25,7 @@ pub mod clients;
 pub mod config;
 pub mod device;
 pub mod flow;
+pub mod keys;
 pub mod oauth;
 pub mod password;
 pub mod session;
@@ -56,6 +57,9 @@ pub struct Auth {
     throttle: throttle::Throttle,
     standings: session::Standings,
     pub(crate) grants: session::Grants,
+    /// Whether each access key recently checked still stands, remembered the
+    /// way a connection's standing is.
+    pub(crate) keys: session::Grants,
 }
 
 impl Auth {
@@ -66,6 +70,7 @@ impl Auth {
             throttle: throttle::Throttle::default(),
             standings: session::Standings::default(),
             grants: session::Grants::default(),
+            keys: session::Grants::default(),
         })
     }
 }
@@ -90,6 +95,8 @@ pub struct OwnSession {
     /// The application the session was handed to, or `None` for one a person
     /// signed in for themselves.
     pub client: Option<String>,
+    /// The access key this session is ([`keys`]), or `None` for any other.
+    pub key: Option<String>,
     /// The session may do nothing but change its password. Only
     /// [`resolve_for_password_change`] ever answers with one.
     pub password_change: bool,
@@ -268,12 +275,46 @@ async fn resolve_session(
             return Some(Err(session_ended()));
         }
     }
+    // An access key ends with its row: revoked, past its grace period,
+    // expired — or issued for a role the metadata no longer declares.
+    if let Some(key_id) = &issued.key {
+        let stands = match auth.keys.recent(key_id) {
+            Some(stands) => stands,
+            None => {
+                let looked_up = match state.default_pool().await {
+                    Some(pool) => match pool.get().await {
+                        Ok(client) => keys::standing(&client, key_id)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                    None => Err("no Postgres default source".to_string()),
+                };
+                match looked_up {
+                    Ok(standing) => {
+                        let declared = declared_roles(state).await;
+                        let stands = keys::stands(standing.as_ref(), &issued, &declared);
+                        auth.keys.remember(key_id, stands);
+                        stands
+                    }
+                    Err(error) => {
+                        tracing::error!(target: LOG, "a key could not be checked: {error}");
+                        return Some(Err(session_ended()));
+                    }
+                }
+            }
+        };
+        if !stands {
+            return Some(Err(session_ended()));
+        }
+    }
     Some(Ok(OwnSession {
         role: verified.role,
         vars: verified.vars,
         user_id: issued.user_id,
         issued_at: issued.issued_at,
         client: issued.client,
+        key: issued.key,
         password_change: issued.password_change,
     }))
 }
@@ -294,7 +335,9 @@ async fn resolve_session(
 ///   deployment's screen.
 ///
 /// Without the second, an approved application could allow the next one with
-/// no person involved, and turn one day's session into a chain of them.
+/// no person involved, and turn one day's session into a chain of them. An
+/// access key is refused the same way, for the same reason: a key that could
+/// issue keys would outlive every one of them.
 pub(crate) async fn person(
     state: &crate::state::AppState,
     auth: &Auth,
@@ -306,9 +349,16 @@ pub(crate) async fn person(
         return None;
     }
     match resolve(state, headers, None, false).await {
-        Some(Ok(own)) if own.client.is_none() => Some(own),
+        Some(Ok(own)) if signed_in_for_themselves(&own) => Some(own),
         _ => None,
     }
+}
+
+/// Whether a session is one the person signed in for themselves: neither
+/// handed to an application nor an access key, each of which says so in a
+/// claim this engine signed.
+fn signed_in_for_themselves(own: &OwnSession) -> bool {
+    own.client.is_none() && own.key.is_none()
 }
 
 /// Whether these headers present a session of this deployment's that is no
@@ -377,7 +427,9 @@ pub(crate) async fn database(state: &SharedState) -> Option<deadpool_postgres::C
 /// Every role the metadata serving right now declares: one that holds a
 /// permission on a table, a function, a command or an action, or that an
 /// inherited role is built from.
-pub(crate) async fn declared_roles(state: &SharedState) -> std::collections::BTreeSet<String> {
+pub(crate) async fn declared_roles(
+    state: &crate::state::AppState,
+) -> std::collections::BTreeSet<String> {
     let engine = state.engine_snapshot().await;
     let mut roles = donat_schema::metadata_roles(&engine.metadata);
     // A role may exist only to call an action.
@@ -414,13 +466,7 @@ pub(crate) async fn session_token(
     application: Option<&session::Application<'_>>,
     password_change: bool,
 ) -> String {
-    let tenancy_variable = state
-        .engine_snapshot()
-        .await
-        .metadata
-        .tenancy
-        .as_ref()
-        .map(|tenancy| tenancy.variable_key());
+    let tenancy_variable = tenancy_variable(state).await;
     session::mint_for(
         &auth.config,
         user,
@@ -429,6 +475,38 @@ pub(crate) async fn session_token(
         issued_at,
         application,
         password_change,
+    )
+}
+
+/// The session variable the serving metadata's `tenancy.yaml` scopes on, if
+/// it declares tenancy.
+async fn tenancy_variable(state: &SharedState) -> Option<String> {
+    state
+        .engine_snapshot()
+        .await
+        .metadata
+        .tenancy
+        .as_ref()
+        .map(|tenancy| tenancy.variable_key())
+}
+
+/// Mint an access key's session for `user` under `role` ([`keys`]).
+pub(crate) async fn key_token(
+    state: &SharedState,
+    auth: &Auth,
+    user: &User,
+    role: &str,
+    issued_at: u64,
+    key: &session::Key<'_>,
+) -> String {
+    let tenancy_variable = tenancy_variable(state).await;
+    session::mint_key(
+        &auth.config,
+        user,
+        role,
+        tenancy_variable.as_deref(),
+        issued_at,
+        key,
     )
 }
 
@@ -1479,6 +1557,28 @@ mod tests {
         two_lines.append("x-forwarded-for", "6.6.6.6".parse().expect("a value"));
         two_lines.append("x-forwarded-for", "198.51.100.4".parse().expect("a value"));
         assert_eq!(client_address(&proxied, &two_lines, peer), "198.51.100.4");
+    }
+
+    fn own(client: Option<&str>, key: Option<&str>) -> OwnSession {
+        OwnSession {
+            role: "operator".to_string(),
+            vars: std::collections::HashMap::new(),
+            user_id: "user-1".to_string(),
+            issued_at: 1_000,
+            client: client.map(str::to_string),
+            key: key.map(str::to_string),
+            password_change: false,
+        }
+    }
+
+    /// The routes only a person may use take a session the person signed in
+    /// for, and refuse one handed to an application and an access key alike.
+    #[test]
+    fn only_a_session_signed_in_for_oneself_is_the_person() {
+        assert!(signed_in_for_themselves(&own(None, None)));
+        assert!(!signed_in_for_themselves(&own(Some("client"), None)));
+        assert!(!signed_in_for_themselves(&own(None, Some("key"))));
+        assert!(!signed_in_for_themselves(&own(Some("client"), Some("key"))));
     }
 
     #[test]

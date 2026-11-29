@@ -36,6 +36,7 @@
 mod actions;
 mod agg_relay_introspection;
 mod auth_env;
+mod auth_keys;
 mod auth_login;
 mod commands;
 mod connectors;
