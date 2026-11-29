@@ -31,6 +31,7 @@ mod decide;
 mod preview;
 mod request;
 mod store;
+mod sweep;
 
 pub(crate) use approve::approve_call_def;
 pub(crate) use decide::{
@@ -39,6 +40,8 @@ pub(crate) use decide::{
 pub(crate) use preview::{call as call_preview, tool_def as preview_tool_def};
 pub(crate) use request::{approval_sentence, hold};
 use store::ApprovalStore;
+pub use sweep::spawn as spawn_approval_sweep;
+pub(crate) use sweep::{Swept, remove_expired as remove_expired_approvals};
 
 /// The path a problem with an `approval:` block is reported under.
 const APPROVAL_PATH: &str = "$.mcp.approval";

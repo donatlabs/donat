@@ -1,0 +1,14 @@
+---
+source: crates/server/src/mcp/supervision/sweep.rs
+assertion_line: 178
+expression: REMOVE_STATEMENT
+---
+delete from donat.approval_request
+ where id in (select id from donat.approval_request
+               where (decided_at is not null
+                      and decided_at <= now() - make_interval(days => $2::int))
+                  or (status = 'expired'
+                      and expires_at <= now() - make_interval(days => $2::int))
+               order by created_at
+               limit $1::bigint
+               for update skip locked)

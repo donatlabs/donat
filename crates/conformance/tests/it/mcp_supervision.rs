@@ -805,6 +805,16 @@ fn served_with(suite: &str, mcp: String) -> donat_conformance::Running {
 /// The served deployment with `mcp` as its `mcp.yaml` and `databases` as its
 /// `databases.yaml`.
 fn served_variant(suite: &str, mcp: String, databases: String) -> donat_conformance::Running {
+    served_full(suite, mcp, databases, &[])
+}
+
+/// The served deployment, with `env` added to the engine's environment.
+fn served_full(
+    suite: &str,
+    mcp: String,
+    databases: String,
+    env: &[(&str, &str)],
+) -> donat_conformance::Running {
     let collections = format!("{QUERY_COLLECTIONS}{SERVED_QUERY_COLLECTIONS}");
     let dir = metadata_dir(&[
         ("databases/databases.yaml", &databases),
@@ -817,11 +827,14 @@ fn served_variant(suite: &str, mcp: String, databases: String) -> donat_conforma
     // Migrated with the metadata, so the process is deployed and the event
     // trigger installed; no process worker runs, so a started process stays
     // a request.
-    let s = donat_conformance::Suite::new(suite)
+    let mut suite = donat_conformance::Suite::new(suite)
         .initial_metadata(metadata)
         .with_migrations()
-        .env("DONAT_PROCESS_WORKERS_DISABLED", "true")
-        .start();
+        .env("DONAT_PROCESS_WORKERS_DISABLED", "true");
+    for (key, value) in env {
+        suite = suite.env(key, value);
+    }
+    let s = suite.start();
     postgres::Client::connect(s.db_url(), postgres::NoTls)
         .expect("connect to the suite database")
         .batch_execute(&format!("{TABLES}{SERVED_TABLES}"))
@@ -3284,4 +3297,318 @@ fn mcp_supervision_manager_tools_list_fixture() {
         &format!("{FIXTURES}/tools_list_manager.yaml"),
         donat_conformance::Transport::Http,
     );
+}
+
+// ---------------------------------------------------- expiry, history, erasure
+
+/// Every request as `(id, status)`, by id.
+fn statuses(s: &donat_conformance::Running) -> Vec<(String, String)> {
+    let mut statuses: Vec<(String, String)> = requests(s)
+        .into_iter()
+        .map(|request| (request.id, request.status))
+        .collect();
+    statuses.sort();
+    statuses
+}
+
+/// Five requests of alice's, each made to look its age: a fresh one, one
+/// past its expiry, one decided yesterday, one decided 31 days ago, and one
+/// that expired 31 days ago. Their ids, in that order.
+fn aged_requests(s: &donat_conformance::Running) -> [String; 5] {
+    let ids: Vec<String> = (1..=5)
+        .map(|n| {
+            waiting(&call_tool(
+                s,
+                "clerk",
+                "alice",
+                "sell_pet_tool",
+                json!({ "id": 2, "price": 400 + n }),
+            ))["id"]
+                .as_str()
+                .expect("an id")
+                .to_string()
+        })
+        .collect();
+    database(s)
+        .batch_execute(&format!(
+            "UPDATE donat.approval_request SET created_at = now() - interval '8 days', \
+                    expires_at = now() - interval '1 day' WHERE id = '{lapsed}';
+             UPDATE donat.approval_request SET status = 'rejected', rejection = 'no', \
+                    decided_at = now() - interval '1 day', decider_role = 'manager', \
+                    decider_subject = 'carol' WHERE id = '{recent}';
+             UPDATE donat.approval_request SET created_at = now() - interval '32 days', \
+                    status = 'rejected', rejection = 'no', \
+                    decided_at = now() - interval '31 days', decider_role = 'manager', \
+                    decider_subject = 'carol' WHERE id = '{decided}';
+             UPDATE donat.approval_request SET created_at = now() - interval '38 days', \
+                    status = 'expired', expires_at = now() - interval '31 days' \
+              WHERE id = '{expired}';",
+            lapsed = ids[1],
+            recent = ids[2],
+            decided = ids[3],
+            expired = ids[4],
+        ))
+        .expect("age the requests");
+    [
+        ids[0].clone(),
+        ids[1].clone(),
+        ids[2].clone(),
+        ids[3].clone(),
+        ids[4].clone(),
+    ]
+}
+
+#[test]
+fn an_expired_request_is_not_listed_and_the_sweep_removes_it() {
+    // S17: a request past its expiry is neither listed nor approvable, and
+    // the sweep marks it expired; a request decided or expired more than 30
+    // days ago is removed. What is fresh, or decided yesterday, stays.
+    let s = served_full(
+        "mcp_supervision_sweep",
+        served_mcp(),
+        served_databases(),
+        &[("DONAT_APPROVAL_SWEEP_SECONDS", "1")],
+    );
+    let [fresh, lapsed, recent, decided, expired] = aged_requests(&s);
+    assert_eq!(
+        pending_ids(&s, "manager", "carol"),
+        std::slice::from_ref(&fresh)
+    );
+    assert_eq!(
+        refusal(&approve(&s, "manager", "carol", &json!(lapsed))),
+        not_waiting(&json!(lapsed))
+    );
+
+    // The sweep runs every second here: wait for what it does, woken by each
+    // statement that changes the table, and not for the clock. The deadline
+    // only bounds a sweep that never comes.
+    use postgres::fallible_iterator::FallibleIterator;
+    let mut watcher = database(&s);
+    watcher
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION public.approval_request_swept() RETURNS trigger
+               LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM pg_notify('approval_request_swept', '');
+               RETURN NULL;
+             END $$;
+             CREATE TRIGGER approval_request_swept AFTER UPDATE OR DELETE ON donat.approval_request
+               FOR EACH STATEMENT EXECUTE FUNCTION public.approval_request_swept();
+             LISTEN approval_request_swept;",
+        )
+        .expect("listen for the sweep");
+    let mut wanted = vec![
+        (fresh.clone(), "pending".to_string()),
+        (lapsed.clone(), "expired".to_string()),
+        (recent.clone(), "rejected".to_string()),
+    ];
+    wanted.sort();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while statuses(&s) != wanted {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "the sweep did not run: {:?} (removed: {decided}, {expired})",
+            statuses(&s)
+        );
+        watcher
+            .notifications()
+            .timeout_iter(left)
+            .next()
+            .expect("wait for the sweep");
+    }
+    assert_eq!(pending_ids(&s, "manager", "carol"), [fresh]);
+}
+
+#[test]
+fn donat_approvals_forget_expired_and_subject() {
+    // The operator's side: list what is kept, forget what expired — the
+    // sweep's statements, once — and forget one person in every role and
+    // tenant. Deploy-time only.
+    let s = served("mcp_supervision_cli");
+    let [fresh, lapsed, recent, decided, expired] = aged_requests(&s);
+    let bobs = waiting(&call_tool(
+        &s,
+        "clerk",
+        "bob",
+        "sell_pet_tool",
+        json!({ "id": 3, "price": 500 }),
+    ))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listed = donat_ok(&s, &["approvals", "list", "--source", "default"]);
+    for id in [&fresh, &lapsed, &recent, &decided, &expired, &bobs] {
+        assert!(listed.contains(id.as_str()), "{id} is listed:\n{listed}");
+    }
+    assert!(listed.contains("sell_pet_tool"), "{listed}");
+    assert!(listed.contains("clerk alice"), "{listed}");
+    assert!(
+        !listed.contains("\"price\""),
+        "arguments only when asked:\n{listed}"
+    );
+    let with_arguments = donat_ok(
+        &s,
+        &[
+            "approvals",
+            "list",
+            "--source",
+            "default",
+            "--subject",
+            "bob",
+            "--arguments",
+        ],
+    );
+    assert!(with_arguments.contains(&bobs), "{with_arguments}");
+    assert!(
+        !with_arguments.contains(&fresh),
+        "only bob's:\n{with_arguments}"
+    );
+    assert!(
+        with_arguments.contains("{\"id\":3,\"price\":500}"),
+        "{with_arguments}"
+    );
+
+    let forgot = donat_ok(
+        &s,
+        &["approvals", "forget", "--source", "default", "--expired"],
+    );
+    assert!(forgot.contains("1 expired"), "{forgot}");
+    assert!(forgot.contains("2 removed"), "{forgot}");
+    let mut kept = vec![
+        (fresh.clone(), "pending".to_string()),
+        (lapsed.clone(), "expired".to_string()),
+        (recent.clone(), "rejected".to_string()),
+        (bobs.clone(), "pending".to_string()),
+    ];
+    kept.sort();
+    assert_eq!(statuses(&s), kept);
+
+    let refused = donat_refused(
+        &s,
+        &[
+            "approvals",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "alice",
+        ],
+    );
+    assert!(
+        refused.contains("`--confirm` has to repeat the subject"),
+        "{refused}"
+    );
+    let refused = donat_refused(&s, &["approvals", "forget", "--source", "default"]);
+    assert!(refused.contains("name what to forget"), "{refused}");
+    let forgot = donat_ok(
+        &s,
+        &[
+            "approvals",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "alice",
+            "--confirm",
+            "alice",
+        ],
+    );
+    assert!(forgot.contains("Forgot 3 request(s)."), "{forgot}");
+    assert_eq!(statuses(&s), [(bobs, "pending".to_string())]);
+}
+
+/// Run `donat` with `args` against the suite's metadata and database.
+fn donat_cli(s: &donat_conformance::Running, args: &[&str]) -> (bool, String) {
+    let output = Command::new(engine_binary())
+        .args(args)
+        .arg("--metadata-dir")
+        .arg(s.metadata_dir())
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_GRAPHQL_DATABASE_URL", s.db_url())
+        .output()
+        .expect("run donat");
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), combined)
+}
+
+#[track_caller]
+fn donat_ok(s: &donat_conformance::Running, args: &[&str]) -> String {
+    let (ok, output) = donat_cli(s, args);
+    assert!(ok, "donat {args:?} failed:\n{output}");
+    output
+}
+
+#[track_caller]
+fn donat_refused(s: &donat_conformance::Running, args: &[&str]) -> String {
+    let (ok, output) = donat_cli(s, args);
+    assert!(!ok, "donat {args:?} unexpectedly succeeded:\n{output}");
+    output
+}
+
+#[test]
+fn tenancy_erase_and_export_include_approval_requests() {
+    // S18: a tenant's export carries its requests for approval, and its
+    // erasure removes them in the same transaction as its rows. Another
+    // tenant's are untouched.
+    let s = tenanted("mcp_supervision_tenancy_cli");
+    let alpha = alpha_request(&s);
+    let beta = waiting(&call_in_shop(
+        &s,
+        in_shop("clerk", "bea", "beta"),
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 2 } }, "set": { "name": "Belle" } }),
+    ));
+
+    let out = std::env::temp_dir().join(format!(
+        "donat_tenancy_export_approvals_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&out);
+    donat_ok(
+        &s,
+        &[
+            "tenancy",
+            "export",
+            "--tenant",
+            "alpha",
+            "--out",
+            out.to_str().expect("a UTF-8 path"),
+        ],
+    );
+    let exported: Json = serde_json::from_str(
+        &std::fs::read_to_string(out.join("donat.approval_request.json"))
+            .expect("the requests are exported beside the tables"),
+    )
+    .expect("the export is JSON");
+    let exported = exported.as_array().expect("a list of rows");
+    assert_eq!(exported.len(), 1, "{exported:?}");
+    assert_eq!(exported[0]["id"], alpha["id"]);
+    assert_eq!(exported[0]["tenant"], json!("alpha"));
+    assert_eq!(exported[0]["requester_subject"], json!("alice"));
+    assert_eq!(requests(&s).len(), 2, "exporting removed nothing");
+
+    database(&s)
+        .execute("UPDATE shop SET status = 'closed' WHERE id = 'alpha'", &[])
+        .expect("stop serving alpha");
+    let erased = donat_ok(
+        &s,
+        &[
+            "tenancy",
+            "erase",
+            "--tenant",
+            "alpha",
+            "--confirm",
+            "alpha",
+        ],
+    );
+    let line = erased
+        .lines()
+        .find(|line| line.contains("donat.approval_request"))
+        .unwrap_or_else(|| panic!("the requests are reported:\n{erased}"));
+    assert_eq!(line.split_whitespace().last(), Some("1"), "{erased}");
+    let left: Vec<String> = requests(&s).into_iter().map(|request| request.id).collect();
+    assert_eq!(left, [beta["id"].as_str().unwrap()]);
 }

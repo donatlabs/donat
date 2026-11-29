@@ -164,6 +164,9 @@ enum Command {
     /// What agents stored through `store_query`: list, forget, dump.
     #[command(subcommand)]
     Memory(MemoryCommand),
+    /// Calls that waited for a person's approval: list, forget.
+    #[command(subcommand)]
+    Approvals(ApprovalsCommand),
     /// Run an application's `*_test.yaml` files against a fresh stand each.
     Test(TestArgs),
     /// Deploy-time side of the engine's own login: the first users.
@@ -312,6 +315,72 @@ struct MemoryDumpArgs {
     /// Only pairs stored in this tenant.
     #[arg(long)]
     tenant: Option<String>,
+    #[arg(long)]
+    metadata_dir: Option<PathBuf>,
+}
+
+/// The operator's side of calls that waited for a person's approval.
+///
+/// A request is kept with the session of the person who asked, and served to
+/// that person and to the approvers of their tenant, and to nobody else. No
+/// role reads the table, and there is no management API over HTTP to list or
+/// remove one: that would be an endpoint with authority over other people's
+/// requests. So the operator runs these here, with the database access every
+/// other deploy-time step already requires. Neither decides a request.
+#[derive(clap::Subcommand, Debug)]
+enum ApprovalsCommand {
+    /// Print requests, the most recent first. Read-only.
+    List(ApprovalsListArgs),
+    /// Remove everything one person asked, or sweep what expired.
+    Forget(ApprovalsForgetArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct ApprovalsListArgs {
+    /// Metadata source whose database holds the requests.
+    #[arg(long)]
+    source: String,
+    /// Only requests asked as this role.
+    #[arg(long)]
+    role: Option<String>,
+    /// Only requests this person asked.
+    #[arg(long)]
+    subject: Option<String>,
+    /// Only requests asked in this tenant.
+    #[arg(long)]
+    tenant: Option<String>,
+    /// Only requests in this status: pending, executed, rejected, failed or
+    /// expired.
+    #[arg(long)]
+    status: Option<String>,
+    #[arg(long, default_value_t = 20)]
+    limit: i64,
+    #[arg(long, default_value_t = 0)]
+    offset: i64,
+    /// Also what each call was asked with. It may hold a person's data.
+    #[arg(long)]
+    arguments: bool,
+    #[arg(long)]
+    metadata_dir: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+struct ApprovalsForgetArgs {
+    /// Metadata source whose database holds the requests.
+    #[arg(long)]
+    source: String,
+    /// Remove everything this person asked, in every role and tenant.
+    #[arg(long)]
+    subject: Option<String>,
+    /// Repeat the subject. A bare flag would be too easy to paste.
+    #[arg(long)]
+    confirm: Option<String>,
+    /// Mark what waited past its expiry expired, and remove what was decided
+    /// or expired more than 30 days ago: what the engine's sweep does. For a
+    /// database no engine sweeps — a deployment that no longer declares
+    /// approval:.
+    #[arg(long)]
+    expired: bool,
     #[arg(long)]
     metadata_dir: Option<PathBuf>,
 }
@@ -1046,6 +1115,9 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Memory(command)) => {
             return run_memory_command(&args, command).await;
         }
+        Some(Command::Approvals(command)) => {
+            return run_approvals_command(&args, command).await;
+        }
         _ => {}
     }
 
@@ -1344,6 +1416,12 @@ async fn main() -> anyhow::Result<()> {
     // What agents stored expires. Reads never serve an expired pair; this
     // removes it, and runs only where a role may store.
     donat_server::mcp::spawn_stored_query_sweep(state.clone(), shutdown.stopping.clone(), &workers)
+        .await;
+    // Calls that waited for a person expire after seven days and are kept
+    // thirty days after a decision. Every statement already treats a lapsed
+    // request as expired; this writes it down and removes the history, and
+    // runs only where some tool declares `approval:`.
+    donat_server::mcp::spawn_approval_sweep(state.clone(), shutdown.stopping.clone(), &workers)
         .await;
     workers.close();
     // Liveness/readiness/version are not data APIs — always mounted.
@@ -1769,6 +1847,72 @@ async fn run_memory_command(args: &Args, command: &MemoryCommand) -> anyhow::Res
                 &dump.out,
             )
             .await
+        }
+    }
+}
+
+/// List or forget calls that waited for approval, resolved as the memory
+/// commands are: the metadata directory names the source, and the source
+/// names its database.
+async fn run_approvals_command(args: &Args, command: &ApprovalsCommand) -> anyhow::Result<()> {
+    use donat_server::approvals_cli::{self, Filter};
+
+    let selection = |metadata_dir: Option<&PathBuf>, source: &str| {
+        let metadata_dir = metadata_dir
+            .cloned()
+            .or_else(|| args.metadata_dir.clone())
+            .ok_or_else(|| anyhow::anyhow!("approvals commands need --metadata-dir"))?;
+        resolve_metadata_source(args, metadata_dir, Some(source), &|name| {
+            std::env::var(name)
+        })
+    };
+
+    match command {
+        ApprovalsCommand::List(list) => {
+            let selected = selection(list.metadata_dir.as_ref(), &list.source)?;
+            approvals_cli::list(
+                &selected.database_url,
+                &selected.source_name,
+                &Filter {
+                    role: list.role.clone(),
+                    subject: list.subject.clone(),
+                    tenant: list.tenant.clone(),
+                    status: list.status.clone(),
+                },
+                list.limit,
+                list.offset,
+                list.arguments,
+            )
+            .await
+        }
+        ApprovalsCommand::Forget(forget) => {
+            // What to forget is named one way or the other, before anything
+            // is connected to.
+            match (forget.subject.is_some(), forget.expired) {
+                (false, false) => anyhow::bail!(
+                    "name what to forget: --subject <id> --confirm <id>, or --expired"
+                ),
+                (true, true) => anyhow::bail!(
+                    "--subject forgets a person and --expired sweeps what expired: pass one of them"
+                ),
+                _ => {}
+            }
+            let selected = selection(forget.metadata_dir.as_ref(), &forget.source)?;
+            match &forget.subject {
+                Some(subject) => {
+                    approvals_cli::forget_subject(
+                        &selected.database_url,
+                        &selected.source_name,
+                        subject,
+                        forget.confirm.as_deref(),
+                    )
+                    .await
+                }
+                None => {
+                    approvals_cli::forget_expired(&selected.database_url, &selected.source_name)
+                        .await
+                }
+            }
         }
     }
 }

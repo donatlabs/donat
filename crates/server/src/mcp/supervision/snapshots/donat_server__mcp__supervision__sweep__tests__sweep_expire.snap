@@ -1,0 +1,11 @@
+---
+source: crates/server/src/mcp/supervision/sweep.rs
+assertion_line: 177
+expression: EXPIRE_STATEMENT
+---
+update donat.approval_request set status = 'expired'
+ where id in (select id from donat.approval_request
+               where status = 'pending' and expires_at <= now()
+               order by expires_at
+               limit $1::bigint
+               for update skip locked)
