@@ -2,11 +2,15 @@
 # ratchet for scripts/check_app_tests.py: remove a line once its table gains a
 # test; the gate fails while a tested table is still listed.
 #
-# This example mounts only /mcp, and no tool in mcp.yaml reaches these four
-# tables, so today there is no request for a test to see turned away. The day
-# a tool is published over one of them, its test is written with it and its
-# line leaves this file.
+# This example mounts only /mcp, and no tool in mcp.yaml reaches `category` or
+# `customer`, so today there is no request for a test to see turned away. The
+# day a tool is published over one of them, its test is written with it and
+# its line leaves this file.
+#
+# `orders` is read by the `order_lines` cube, through the `order` relationship
+# of an order line and only for a line the caller may already read; what each
+# role is refused there is proven beside the cube, in metadata/cubes_test.yaml.
+# The cube's own table, `order_item`, has its test beside it and is not here.
 databases/default/tables/public_category.yaml
 databases/default/tables/public_customer.yaml
-databases/default/tables/public_order_item.yaml
 databases/default/tables/public_orders.yaml

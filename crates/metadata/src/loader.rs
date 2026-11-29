@@ -69,6 +69,8 @@ pub enum LoadError {
     PermissionBounds { path: PathBuf, message: String },
     #[error("invalid knowledge file {path}: {message}")]
     Knowledge { path: PathBuf, message: String },
+    #[error("invalid cube metadata ({path}): {message}")]
+    Cubes { path: PathBuf, message: String },
 }
 
 /// Compose one metadata directory onto another.
@@ -243,6 +245,7 @@ fn load_one_metadata_dir(
         tenancy: load_section(dir, "tenancy.yaml")?,
         iam: load_section(dir, "iam.yaml")?,
         quotas: load_section(dir, "quotas.yaml")?,
+        cubes: load_section(dir, "cubes.yaml")?,
         knowledge,
     };
     // A pin is derived, so a declared one is refused here rather than
@@ -345,6 +348,16 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
     // a base, so the pair is judged here and not while a directory is read.
     crate::knowledge::validate_knowledge(metadata)?;
     crate::knowledge::validate_knowledge_references(metadata)?;
+    // Cubes are served by `mcp.yaml`'s `metrics:`, name tables, relationships
+    // and roles other sections declared, and either file may come from a base.
+    crate::cubes::validate_cubes(metadata).map_err(|refusal| LoadError::Cubes {
+        path: dir.join(if refusal.in_mcp {
+            "mcp.yaml"
+        } else {
+            "cubes.yaml"
+        }),
+        message: refusal.message,
+    })?;
     validate_storage(metadata).map_err(|message| LoadError::Storage {
         path: dir.join("storage.yaml"),
         message,
@@ -662,7 +675,10 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
         return Err("MCP schema resources are not supported".to_string());
     }
     if let Some(context) = &mcp.context {
-        crate::knowledge::validate_context(context)?;
+        crate::knowledge::validate_context(context, mcp.metrics.is_some())?;
+    }
+    if let Some(metrics) = &mcp.metrics {
+        crate::cubes::validate_metrics(metrics)?;
     }
     let mut names = HashSet::new();
     for tool in &mcp.tools {
@@ -708,14 +724,20 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
     Ok(())
 }
 
-/// The engine serves its context tools under fixed names, in the same list as
-/// the tools a deployment publishes. A published tool with one of those names
-/// would be two tools an agent cannot tell apart — and the names are the
-/// engine's whether or not this deployment has a `context:` section yet.
+/// The engine serves its context tools and its metric tools under fixed names,
+/// in the same list as the tools a deployment publishes. A published tool with
+/// one of those names would be two tools an agent cannot tell apart — and the
+/// names are the engine's whether or not this deployment has a `context:` or a
+/// `metrics:` section yet.
 fn reserved_tool_name(name: &str) -> Result<(), String> {
     if crate::knowledge::is_context_tool_name(name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's context tools"
+        ));
+    }
+    if crate::cubes::METRIC_TOOL_NAMES.contains(&name) {
+        return Err(format!(
+            "tool name `{name}` is reserved for the engine's metric tools"
         ));
     }
     Ok(())
@@ -1351,6 +1373,7 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
         tenancy,
         iam,
         quotas,
+        cubes,
         knowledge,
     } = base;
 
@@ -1507,6 +1530,10 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
         (Some(_), None) => {}
     }
     merged.knowledge.merge_base(knowledge);
+    // The overlay's cubes are added to the base's, base first. The same name
+    // twice is refused where every other rule about a cube is, over the union.
+    let overlay_cubes = std::mem::replace(&mut merged.cubes, cubes);
+    merged.cubes.extend(overlay_cubes);
 
     Ok(merged)
 }
@@ -1939,6 +1966,58 @@ table_tools:
             load(&"a".repeat(1_501)).unwrap_err(),
             "context.instructions is 1501 bytes; at most 1500 are allowed"
         );
+        // Beside `metrics:` the engine's workflow is a step longer, and the
+        // deployment's text is held to less so the whole stays within 2,000.
+        let beside_metrics = |instructions: &str| {
+            let root = tempdir("context_instructions_metrics");
+            app_dir(
+                &root,
+                &format!(
+                    "context:\n  permissions: [staff]\n  instructions: {instructions}\nmetrics:\n  permissions: [staff]\n"
+                ),
+                &[],
+            );
+            match load_metadata_dir(&root) {
+                Err(LoadError::Mcp { message, .. }) => Err(message),
+                Err(other) => Ok(other.to_string()),
+                Ok(_) => Ok(String::new()),
+            }
+        };
+        assert_eq!(
+            beside_metrics(&"a".repeat(1_401)),
+            Err(
+                "context.instructions beside metrics: is 1401 bytes; at most 1400 are allowed"
+                    .to_string()
+            )
+        );
+        // At the bound `mcp.yaml` loads; what refuses the directory is a
+        // later check — a metrics section with no cube — not the text.
+        assert!(beside_metrics(&"a".repeat(1_400)).is_ok());
+        // `context.store_query` gives a role a tool and adds no text to
+        // `initialize`, so the bound beside `metrics:` is the same with it.
+        let storing_beside_metrics = |instructions: &str| {
+            let root = tempdir("context_instructions_store_metrics");
+            app_dir(
+                &root,
+                &format!(
+                    "context:\n  permissions: [staff]\n  instructions: {instructions}\n  store_query:\n    permissions: [staff]\nmetrics:\n  permissions: [staff]\n"
+                ),
+                &[],
+            );
+            match load_metadata_dir(&root) {
+                Err(LoadError::Mcp { message, .. }) => Err(message),
+                Err(other) => Ok(other.to_string()),
+                Ok(_) => Ok(String::new()),
+            }
+        };
+        assert_eq!(
+            storing_beside_metrics(&"a".repeat(1_401)),
+            Err(
+                "context.instructions beside metrics: is 1401 bytes; at most 1400 are allowed"
+                    .to_string()
+            )
+        );
+        assert!(storing_beside_metrics(&"a".repeat(1_400)).is_ok());
         // Several lines are fine; a tab, another control character or a
         // direction override is not.
         assert!(load("\"Pet shop.\\nPrices are US dollars.\"").is_ok());

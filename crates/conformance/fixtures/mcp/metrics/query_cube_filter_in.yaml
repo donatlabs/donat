@@ -1,0 +1,29 @@
+description: >
+  `in` takes its values separated by commas. Delivered and placed sales are all
+  but the cancelled one.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 36
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      filters: ["status:in:delivered,placed"]
+response:
+  jsonrpc: "2.0"
+  id: 36
+  result:
+    isError: false
+    structuredContent:
+      columns: ["revenue"]
+      rows:
+        - revenue: 240.5
+      row_count: 1
+      truncated: false

@@ -66,3 +66,23 @@ runs when no `mcp.yaml` exists is unchanged and gets none of them. The context
 tools execute no GraphQL, so they grant no data permission and are no bypass;
 what they describe is bounded by the tools the same file publishes to the
 caller's role.
+
+## Later, 2026-11-29: `metrics:` is one more publication entry, and one tool that is not GraphQL
+
+`mcp.yaml` gained a `metrics:` section that publishes three engine-owned,
+read-only tools — `list_cubes`, `describe_cube`, `query_cube` — to the roles
+its `permissions` list names, over the cubes `cubes.yaml` declares
+([[017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]).
+The file is still an allowlist: the section publishes the tools, with the same
+role semantics as every other entry, and they exist in no mode without it.
+
+One sentence of this decision now has an exception. "Execution still goes
+through GraphQL" does not hold for `query_cube`: it is the first engine-owned
+tool that executes a statement, and it plans through `Planner::plan_metric`
+into the IR, not through a GraphQL document, because its result keys are
+computed per request and the v2 surface has no grouping. The invariant that
+sentence protected is kept. `mcp.yaml` grants no data permission — who may
+aggregate a table and which columns a role may read are the table's
+permissions, proven for every role a cube lists before the deployment starts —
+and there is no bypass: every row a number is computed over passed the same
+`permission_predicate` a GraphQL read passes.

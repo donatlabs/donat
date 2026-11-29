@@ -1,0 +1,27 @@
+description: >
+  Five sales were made by three customers.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 42
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["customers"]
+response:
+  jsonrpc: "2.0"
+  id: 42
+  result:
+    isError: false
+    structuredContent:
+      columns: ["customers"]
+      rows:
+        - customers: 3
+      row_count: 1
+      truncated: false

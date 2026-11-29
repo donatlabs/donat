@@ -24,7 +24,9 @@
 //!
 //! - **What it is for** is answering a question: only a call that reads can
 //!   be stored. A tool that inserts, updates, deletes or runs an action is
-//!   refused as a tool the role was not published, and writes nothing.
+//!   refused as a tool the role was not published, and writes nothing. Of the
+//!   engine's own tools only `query_cube` can be stored — the one a worked
+//!   example may name — by a role the `metrics:` section admits.
 //!
 //! The write is one statement. The same question from the same caller
 //! addresses the same row, because the row's id is derived from the caller
@@ -62,7 +64,7 @@ use donat_metadata::knowledge::{
     self, MAX_QUESTION_BYTES, STORE_QUERY_TOOL, STORE_TABLE_NAME, STORE_TABLE_SCHEMA,
     is_context_tool_name, stored_query_source,
 };
-use donat_metadata::{Metadata, TenancyMetadata};
+use donat_metadata::{METRIC_TOOL_NAMES, Metadata, QUERY_CUBE, TenancyMetadata};
 use donat_schema::Session;
 use serde_json::{Map as JsonMap, Value as Json, json};
 use tokio_util::sync::CancellationToken;
@@ -491,7 +493,8 @@ pub(super) fn split_tags(tags: &str) -> Vec<String> {
 }
 
 /// The definition of `store_query` as `tools/list` gives it to a role that may
-/// store: after the five context tools that read, before the published ones.
+/// store: after the five context tools that read, before the metric tools and
+/// the published ones.
 pub(crate) fn store_query_def() -> Json {
     json!({
         "name": STORE_QUERY_TOOL,
@@ -693,16 +696,38 @@ async fn stored_pairs(
 /// tool is published to the role and still only reads, and the proof it
 /// passed when it was stored passes again. Asked on every read, of every row.
 fn serves(engine: &Engine, view: &RoleView, row: &StoredRow) -> bool {
-    view.tools.contains(&row.tool)
-        && crate::mcp::published_tool_reads_only(&engine.metadata, &row.tool)
+    serves_call(engine, view, &row.tool, &row.arguments)
+}
+
+/// [`serves`], asked of a call rather than of a row read back.
+pub(super) fn serves_call(
+    engine: &Engine,
+    view: &RoleView,
+    tool: &str,
+    arguments: &JsonMap<String, Json>,
+) -> bool {
+    storable(engine, view, tool)
         && examples::prove_call(
             &engine.metadata,
             &engine.catalogs,
-            &row.tool,
-            &row.arguments,
+            tool,
+            arguments,
             &view.role,
         )
         .is_empty()
+}
+
+/// Whether a call of `tool` is one the caller's role may keep: a tool it is
+/// published that only reads. That is a business tool in its view whose
+/// `readOnlyHint` is true, or `query_cube` — which only reads, and which a
+/// worked example may name too — when the `metrics:` section admits the role.
+/// Which cube the call may ask for is the proof's to say.
+fn storable(engine: &Engine, view: &RoleView, tool: &str) -> bool {
+    if tool == QUERY_CUBE {
+        return crate::mcp::metrics::admits(&engine.metadata, &view.role);
+    }
+    view.tools.iter().any(|published| published == tool)
+        && crate::mcp::published_tool_reads_only(&engine.metadata, tool)
 }
 
 /// One live row of `donat.stored_query`, as the read statement returns it.
@@ -803,6 +828,14 @@ impl<'a> Pair<'a> {
                 "tool `{tool}` is one of the engine's context tools; name a published business tool"
             ));
         }
+        // Of the metric tools, only the one that computes answers a question
+        // the way a business tool does: the two that describe cubes say what
+        // the deployment declared, as the context tools do.
+        if METRIC_TOOL_NAMES.contains(&tool) && tool != QUERY_CUBE {
+            return Err(format!(
+                "tool `{tool}` is one of the engine's metric tools; name a published business tool"
+            ));
+        }
         // One answer for a tool published to another role and for a tool
         // nobody published: this is not a way to ask which tools exist.
         //
@@ -812,9 +845,7 @@ impl<'a> Pair<'a> {
         // them, and an agent can be talked into storing exactly that. A
         // person who writes an example may name such a tool; an agent that
         // stores one may not.
-        if !view.tools.iter().any(|published| published == tool)
-            || !crate::mcp::published_tool_reads_only(&engine.metadata, tool)
-        {
+        if !storable(engine, view, tool) {
             return Err(format!(
                 "tool `{tool}` is not published to role `{}`",
                 view.role

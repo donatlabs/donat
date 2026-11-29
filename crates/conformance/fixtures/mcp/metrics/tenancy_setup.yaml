@@ -1,0 +1,59 @@
+# A tenanted deployment for the metric tools: a registry of two shops, and
+# sales that carry the shop they belong to. Nothing in the permission below
+# mentions a tenant — `filter: {}` — and nothing in the cube the test module
+# declares does either.
+type: bulk
+args:
+
+- type: run_sql
+  args:
+    sql: |
+      CREATE TABLE shop (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL
+      );
+
+      INSERT INTO shop VALUES
+        ('tenant-alpha', 'active'),
+        ('tenant-beta', 'active');
+
+      CREATE TABLE sale (
+        id INT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES shop,
+        status TEXT NOT NULL,
+        amount NUMERIC(10,2) NOT NULL
+      );
+
+      INSERT INTO sale VALUES
+        (1, 'tenant-alpha', 'delivered', 100.00),
+        (2, 'tenant-alpha', 'delivered',  50.00),
+        (3, 'tenant-alpha', 'cancelled',  30.00),
+        (4, 'tenant-beta',  'delivered',  20.00),
+        (5, 'tenant-beta',  'placed',     70.50);
+
+- type: track_table
+  args:
+    schema: public
+    name: shop
+
+- type: track_table
+  args:
+    schema: public
+    name: sale
+
+- type: create_select_permission
+  args:
+    table: shop
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+
+- type: create_select_permission
+  args:
+    table: sale
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+      allow_aggregations: true

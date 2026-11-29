@@ -142,6 +142,28 @@ only through a reviewed pull request — and `donat tenancy erase` and `export`
 cover the table. See
 [[decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]].
 
+**What the agent can count.** A deployment may declare *cubes* in
+`cubes.yaml` — measures over one tracked table, grouped by dimensions and by
+time dimensions at a grain — and publish them with a `metrics:` section of
+`mcp.yaml`, which names the roles that get `list_cubes`, `describe_cube` and
+`query_cube`. A measure is typed (one of six aggregate functions over a
+column, an optional filter, or a ratio of two measures) and never SQL. Every
+role a cube lists must be allowed to aggregate the table and to select every
+column the cube reaches, and says whether a number counts the caller's own
+rows or everybody's; the load and the boot check both. `query_cube` is the one
+MCP tool that does not execute a GraphQL document: it is planned into the IR
+as a `Metric` root and rendered as one Postgres statement, under the same
+`permission_predicate` — role filter, tenant, grants — every other read
+passes. See
+[[decisions/017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]].
+`list_cubes` and `describe_cube` read no row and answer in the context tools'
+envelope; `query_cube` returns its rows in `structuredContent` only, takes no
+`sql_only`, and refuses every call while the query allowlist is on. Where the
+deployment also has `context:`, a role's cubes are described after its tables
+by `describe_schema` and `get_context`, and a worked example may name
+`query_cube` — as may a pair `store_query` keeps, for a role `metrics:` admits,
+proven against that role's cubes when it is stored and on every read.
+
 **Tool names.** The engine accepts any unique tool name, a dot included. The
 examples and the skills use only letters, digits and underscores, at most 64
 characters (`catalogue_search`), because at least one widely used client

@@ -1,0 +1,67 @@
+description: >
+  describe_cube returns the whole cube: each member with a readable rendering
+  of its declaration and the type computed from the catalog — `sum` of a
+  numeric is numeric, `sum` of an int4 is int8, a count is int8, a ratio is
+  numeric, a dimension has its column's type. `rows` is what the cube declares
+  for the caller's role: every manager gets the same numbers.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 20
+  method: tools/call
+  params:
+    name: describe_cube
+    arguments:
+      name: sales
+response:
+  jsonrpc: "2.0"
+  id: 20
+  result:
+    isError: false
+    structuredContent:
+      name: sales
+      description: Sales and what they earned.
+      base_object: sale
+      rows: shared
+      measures:
+      - name: revenue
+        expression: sum(amount)
+        type: numeric
+      - name: units
+        expression: sum(quantity)
+        type: int8
+      - name: sale_count
+        expression: count(*)
+        type: int8
+      - name: customers
+        expression: count_distinct(customer_id)
+        type: int8
+      - name: big_sales
+        expression: 'count(*) where {"quantity":{"_gt":1}}'
+        type: int8
+      - name: average_sale
+        expression: revenue / sale_count
+        type: numeric
+      dimensions:
+      - name: status
+        expression: status
+        type: text
+      - name: region
+        expression: region.name
+        type: text
+      time_dimensions:
+      - name: sold_at
+        expression: sold_at
+        type: timestamptz
+        time_zone: America/New_York
+      - name: sold_at_utc
+        expression: sold_at
+        type: timestamptz
+        time_zone: UTC
+      - name: sold_on
+        expression: sold_on
+        type: date

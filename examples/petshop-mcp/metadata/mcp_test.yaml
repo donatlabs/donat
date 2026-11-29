@@ -139,6 +139,109 @@ tests:
             question: Which pets have we sold?
             tool: inventory_lookup
 
+  - name: staff's assistant stores a number it asked for, and only a number it may ask for
+    steps:
+      - description: >-
+          `query_cube` only reads, so a call of it is kept like a lookup is,
+          and proven like a worked example that names it: against the cubes
+          `staff` may query.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: store_query
+            arguments:
+              nl_query: What have we earned by order status?
+              tool: query_cube
+              arguments:
+                cube: order_lines
+                measures: [revenue]
+                dimensions: [status]
+              tags: revenue
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              path: stored_queries/72b3ad72-723a-8679-a4c6-ec61342da7ec
+      - description: It is handed back as the agent's, the call as it was stored.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: list_stored_queries
+            arguments: { source: agent }
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              queries:
+                - nl_query: What have we earned by order status?
+                  tool: query_cube
+                  arguments:
+                    cube: order_lines
+                    measures: [revenue]
+                    dimensions: [status]
+                  tags: revenue
+                  source: agent
+                  path: stored_queries/72b3ad72-723a-8679-a4c6-ec61342da7ec
+      # Each is refused before anything is written: a measure the cube does
+      # not have, a cube nobody declared, and the two metric tools that only
+      # say what the shop declared.
+      - for:
+          - tool: query_cube
+            arguments: { cube: order_lines, measures: [profit] }
+          - tool: query_cube
+            arguments: { cube: margins, measures: [revenue] }
+          - tool: list_cubes
+            arguments: {}
+          - tool: describe_cube
+            arguments: { cube: order_lines }
+        do:
+          - url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: staff
+              X-Donat-User-Id: alice
+            body:
+              jsonrpc: "2.0"
+              id: 3
+              method: tools/call
+              params:
+                name: store_query
+                arguments:
+                  nl_query: What have we earned this year?
+                  tool: ${item.tool}
+                  arguments: ${item.arguments}
+            response:
+              jsonrpc: "2.0"
+              id: 3
+              result:
+                isError: true
+      - sql: select subject, question, tool from donat.stored_query
+        expect:
+          - subject: alice
+            question: What have we earned by order status?
+            tool: query_cube
+
   - name: another person in the same role is not shown what was stored
     steps:
       - url: /mcp

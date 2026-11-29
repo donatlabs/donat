@@ -1,0 +1,27 @@
+description: >
+  An enum's labels are in the catalog, so a value that is none of them is
+  refused in the sentence a value of any other type gets, before a statement
+  is sent.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 81
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "readings"
+      measures: ["readings"]
+      filters: ["mood:in:happy,elated"]
+response:
+  jsonrpc: "2.0"
+  id: 81
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "Filter value 'elated' for dimension 'mood' is not a valid mood"

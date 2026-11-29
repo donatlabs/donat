@@ -1,0 +1,34 @@
+description: >
+  A time dimension over a `date` column has no zone to declare. Its bucket is
+  rendered like every other: the start of the month as a wall-clock time.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 33
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      time_dimension: "sold_on:month"
+response:
+  jsonrpc: "2.0"
+  id: 33
+  result:
+    isError: false
+    structuredContent:
+      columns: ["sold_on__month", "revenue"]
+      rows:
+        - sold_on__month: "2024-01-01T00:00:00"
+          revenue: 150.0
+        - sold_on__month: "2024-02-01T00:00:00"
+          revenue: 30.0
+        - sold_on__month: "2024-03-01T00:00:00"
+          revenue: 90.5
+      row_count: 3
+      truncated: false

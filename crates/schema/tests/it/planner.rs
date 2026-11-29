@@ -205,6 +205,7 @@ fn catalog() -> Catalog {
         },
     );
     Catalog {
+        enums: Default::default(),
         tables,
         functions: BTreeMap::new(),
     }
@@ -1744,6 +1745,7 @@ fn phone_catalog() -> Catalog {
         },
     );
     Catalog {
+        enums: Default::default(),
         tables,
         functions: BTreeMap::new(),
     }

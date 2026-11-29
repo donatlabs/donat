@@ -1,0 +1,25 @@
+description: >
+  `analyst` may call the metric tools and is listed by no cube. A cube outside
+  its view is refused in the words an unknown cube is.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: analyst
+body:
+  jsonrpc: "2.0"
+  id: 57
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+response:
+  jsonrpc: "2.0"
+  id: 57
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "Cube 'sales' not found."

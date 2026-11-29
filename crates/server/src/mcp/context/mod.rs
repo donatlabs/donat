@@ -53,6 +53,7 @@ use reach::{TableRef, Tables};
 use schema_text::IndexedItem;
 use tools::StoredExample;
 
+mod cubes;
 mod examples;
 mod memory;
 mod reach;
@@ -66,6 +67,9 @@ pub(crate) use memory::{
 };
 pub use memory::{spawn as spawn_stored_query_sweep, unauthorized_store_role};
 pub(crate) use tools::{call, tool_defs};
+// The envelope of a result that is deploy-time text: the metric tools that
+// read no row answer in it too.
+pub(in crate::mcp) use tools::tool_result;
 
 /// The most `get_instructions` returns: the rules one role may read, rendered.
 pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 262_144;
@@ -92,6 +96,9 @@ pub(crate) struct ContextCatalog {
     /// Every worked example of the deployment as the tools return it, in the
     /// order of `Metadata.knowledge.examples`: a view names its own by index.
     examples: Vec<StoredExample>,
+    /// Whether the deployment publishes the metric tools, so that a schema
+    /// item may be a cube or one of its members.
+    cubes: bool,
     /// What `store_query` needs, when `context.store_query` lets a role store
     /// and the store source's database was read.
     store: Option<memory::StoreConfig>,
@@ -114,6 +121,12 @@ impl ContextCatalog {
     /// Whether one role may call them is [`view`](Self::view).
     pub(crate) fn is_published(&self) -> bool {
         self.instructions.is_some()
+    }
+
+    /// The kinds a schema item of this deployment can be: what `get_context`
+    /// accepts as an `item_type`, and lists when it refuses one.
+    pub(crate) fn item_types(&self) -> &'static [&'static str] {
+        schema_text::ItemType::names(self.cubes)
     }
 
     /// The `instructions` of the `initialize` result, when the context tools
@@ -272,7 +285,7 @@ pub(crate) fn compile(
         examples::prove(metadata, catalogs, example, &mut problems);
         for view in views.values_mut() {
             if surface.admits(&example.roles, &view.role)
-                && view.tools.contains(&example.tool)
+                && (view.tools.contains(&example.tool) || examples::asks_a_cube(example))
                 && examples::admissible(metadata, catalogs, example, &view.role)
             {
                 view.examples.push(index);
@@ -329,8 +342,12 @@ pub(crate) fn compile(
     if problems.is_empty() {
         Ok(ContextCatalog {
             views,
-            instructions: Some(tools::initialize_instructions(context)),
+            instructions: Some(tools::initialize_instructions(
+                context,
+                metadata.mcp.metrics.is_some(),
+            )),
             examples,
+            cubes: metadata.mcp.metrics.is_some(),
             store,
         })
     } else {
@@ -506,7 +523,13 @@ impl<'a> Surface<'a> {
             })
             .collect();
         let schema = schema_text::build(&self.tables, &tables);
-        let schema_text = schema_text::describe_schema(&schema);
+        // The numbers the role may ask for, when the deployment publishes the
+        // metric tools to it: described after the tables, and searched with
+        // them.
+        let cubes = cubes::cubes_of(self.metadata, self.catalogs, role);
+        let schema_text = cubes::describe(schema_text::describe_schema(&schema), &cubes);
+        let mut schema_items = schema_text::index(&schema);
+        schema_items.extend(schema_text::index_items(cubes::records(&cubes)));
         RoleView {
             role: role.to_string(),
             tools,
@@ -515,7 +538,7 @@ impl<'a> Surface<'a> {
             examples: Vec::new(),
             instructions: String::new(),
             schema_whole: schema_text::served_whole(&schema_text),
-            schema_items: schema_text::index(&schema),
+            schema_items,
             schema_text,
         }
     }

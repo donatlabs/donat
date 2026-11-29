@@ -1,0 +1,24 @@
+description: >
+  A measure the cube does not declare.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 50
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["profit"]
+response:
+  jsonrpc: "2.0"
+  id: 50
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "Unknown measure 'profit' in cube 'sales'"

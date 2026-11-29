@@ -75,10 +75,18 @@ Follow this workflow to answer a question with this server's tools:
 /// The `instructions` of the `initialize` result: the engine's workflow, then
 /// what the deployment added. `initialize` is answered before a session is
 /// resolved, so every word of it is public.
-pub(super) fn initialize_instructions(context: &McpContext) -> String {
+///
+/// A deployment that also publishes the metric tools has one more step, after
+/// these four. Without them the text is the same, byte for byte.
+pub(super) fn initialize_instructions(context: &McpContext, metrics: bool) -> String {
+    let workflow = if metrics {
+        format!("{WORKFLOW}\n5. {}", crate::mcp::metrics::WORKFLOW_STEP)
+    } else {
+        WORKFLOW.to_string()
+    };
     match context.instructions.as_deref() {
-        Some(own) if !own.is_empty() => format!("{WORKFLOW}\n\n{own}"),
-        _ => WORKFLOW.to_string(),
+        Some(own) if !own.is_empty() => format!("{workflow}\n\n{own}"),
+        _ => workflow,
     }
 }
 
@@ -131,11 +139,16 @@ fn example_properties() -> JsonMap<String, Json> {
 /// The definitions of the five tools as `tools/list` gives them, in the order
 /// they are listed: before every tool the deployment published.
 ///
+/// `cubes` is whether the deployment publishes the metric tools: where it
+/// does, a schema item may be one of the four kinds a cube adds, and
+/// `get_context` says so. Without them the definitions are what they were.
+///
 /// `stores` is whether the role's agent may store. What a row looks like does
 /// not depend on it — every match and every listed query has a `source` —
 /// but only such a role is told of the source `agent`: a role that cannot
 /// store is never served a row that has it.
-pub(crate) fn tool_defs(stores: bool) -> Vec<Json> {
+pub(crate) fn tool_defs(cubes: bool, stores: bool) -> Vec<Json> {
+    let item_types = ItemType::names(cubes);
     let mut recalled = example_properties();
     recalled.insert("score".to_string(), json!({ "type": "integer" }));
     let stored = example_properties();
@@ -246,7 +259,7 @@ pub(crate) fn tool_defs(stores: bool) -> Vec<Json> {
                     },
                     "item_type": {
                         "type": "string",
-                        "enum": ItemType::NAMES,
+                        "enum": item_types,
                         "description": "Only search results of this kind."
                     },
                     "model_name": {
@@ -265,7 +278,7 @@ pub(crate) fn tool_defs(stores: bool) -> Vec<Json> {
                         "items": object_schema(
                             json!({
                                 "text": { "type": "string" },
-                                "item_type": { "type": "string", "enum": ItemType::NAMES },
+                                "item_type": { "type": "string", "enum": item_types },
                                 "model_name": { "type": "string" },
                                 "item_name": { "type": "string" },
                                 "data_type": { "type": "string" },
@@ -478,7 +491,7 @@ pub(super) fn sent_bytes(result: Json) -> usize {
 
 /// A successful result, or a refusal when both copies of it together are
 /// over the ceiling every tool result is under.
-pub(super) fn tool_result(result: Json) -> Json {
+pub(in crate::mcp) fn tool_result(result: Json) -> Json {
     let envelope = envelope(result);
     if json_encoded_len(&envelope) > MCP_MAX_TOOL_RESULT_BYTES {
         return tool_err(
@@ -634,13 +647,17 @@ fn answer(
             let args = tool_arguments(params, &["question", "limit", "item_type", "model_name"])?;
             let question = question_arg(&args)?;
             let limit = limit_arg(&args, MAX_SEARCH_LIMIT)?.unwrap_or(DEFAULT_CONTEXT_LIMIT);
+            // A kind the deployment has no item of is not one to narrow by:
+            // without the metric tools there is no cube to find.
+            let kinds = catalog.item_types();
             let item_type = match args.get("item_type").filter(|value| !value.is_null()) {
                 None => None,
                 Some(value) => Some(
                     value
                         .as_str()
+                        .filter(|name| kinds.contains(name))
                         .and_then(ItemType::parse)
-                        .ok_or("item_type must be one of model, column, relationship")?,
+                        .ok_or_else(|| format!("item_type must be one of {}", kinds.join(", ")))?,
                 ),
             };
             let model_name = optional_string_arg(&args, "model_name")?;
@@ -721,13 +738,15 @@ fn item_row(item: &SchemaItem) -> Json {
 
 #[cfg(test)]
 mod tests {
-    use donat_metadata::knowledge::MAX_CONTEXT_INSTRUCTIONS_BYTES;
+    use donat_metadata::knowledge::{
+        MAX_CONTEXT_INSTRUCTIONS_BYTES, MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES,
+    };
 
     use super::*;
 
     #[test]
     fn the_five_tools_are_defined_in_the_order_their_names_are_reserved_in() {
-        let defs = tool_defs(false);
+        let defs = tool_defs(false, false);
         let names: Vec<&str> = defs
             .iter()
             .map(|def| def["name"].as_str().expect("a tool has a name"))
@@ -753,16 +772,93 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_get_context_lists_are_the_ones_the_deployment_has() {
+        let kinds = |cubes: bool| {
+            let defs = tool_defs(cubes, false);
+            let get_context = defs
+                .iter()
+                .find(|def| def["name"] == json!("get_context"))
+                .expect("get_context is defined")
+                .clone();
+            let input = get_context["inputSchema"]["properties"]["item_type"]["enum"].clone();
+            let output = get_context["outputSchema"]["properties"]["results"]["items"]
+                ["properties"]["item_type"]["enum"]
+                .clone();
+            // A result is of a kind a call may ask for.
+            assert_eq!(input, output);
+            input
+        };
+        // Without the metric tools a deployment has no cube to find, and the
+        // definition is the one it always had.
+        assert_eq!(kinds(false), json!(["model", "column", "relationship"]));
+        assert_eq!(
+            kinds(true),
+            json!([
+                "model",
+                "column",
+                "relationship",
+                "cube",
+                "measure",
+                "cube_dimension",
+                "time_dimension"
+            ])
+        );
+        // Nothing else in the five definitions depends on it.
+        let mut with = tool_defs(true, false);
+        let without = tool_defs(false, false);
+        with[4] = without[4].clone();
+        assert_eq!(with, without);
+    }
+
+    #[test]
+    fn the_metric_tools_and_a_storing_role_change_different_definitions() {
+        // Whether the deployment publishes the metric tools decides what
+        // `get_context` lists; whether the role's agent stores decides what
+        // `recall_queries` and `list_stored_queries` say of the source
+        // `agent`. Neither reaches the other's definitions, in any of the
+        // four combinations.
+        let by_name = |defs: Vec<Json>| -> std::collections::BTreeMap<String, Json> {
+            defs.into_iter()
+                .map(|def| (def["name"].as_str().expect("a name").to_string(), def))
+                .collect()
+        };
+        for stores in [false, true] {
+            let (with, without) = (
+                by_name(tool_defs(true, stores)),
+                by_name(tool_defs(false, stores)),
+            );
+            for name in CONTEXT_TOOL_NAMES {
+                assert_eq!(with[name] == without[name], name != "get_context", "{name}");
+            }
+        }
+        for cubes in [false, true] {
+            let (storing, plain) = (
+                by_name(tool_defs(cubes, true)),
+                by_name(tool_defs(cubes, false)),
+            );
+            for name in CONTEXT_TOOL_NAMES {
+                let told_of_agent = name == RECALL_QUERIES || name == LIST_STORED_QUERIES;
+                assert_eq!(storing[name] == plain[name], !told_of_agent, "{name}");
+            }
+            // The kinds a storing role may narrow by are the deployment's.
+            assert_eq!(
+                storing["get_context"]["inputSchema"]["properties"]["item_type"]["enum"],
+                json!(ItemType::names(cubes))
+            );
+        }
+    }
+
+    #[test]
     fn initialize_instructions_are_the_workflow_then_the_deployments_own() {
         let context = |instructions: Option<&str>| McpContext {
             permissions: vec!["user".to_string()],
             instructions: instructions.map(str::to_string),
             store_query: None,
         };
-        assert_eq!(initialize_instructions(&context(None)), WORKFLOW);
-        assert_eq!(initialize_instructions(&context(Some(""))), WORKFLOW);
+        assert_eq!(initialize_instructions(&context(None), false), WORKFLOW);
+        assert_eq!(initialize_instructions(&context(Some("")), false), WORKFLOW);
         assert_eq!(
-            initialize_instructions(&context(Some("Pets are identified by id."))),
+            initialize_instructions(&context(Some("Pets are identified by id.")), false),
             format!("{WORKFLOW}\n\nPets are identified by id.")
         );
         // Every context tool is named in the workflow.
@@ -781,12 +877,64 @@ mod tests {
             instructions: Some(longest),
             store_query: None,
         };
-        let bytes = initialize_instructions(&context).len();
+        let bytes = initialize_instructions(&context, false).len();
         assert!(bytes <= 2_000, "initialize.instructions is {bytes} bytes");
         assert!(
             WORKFLOW.len() <= 498,
             "the workflow is {} bytes",
             WORKFLOW.len()
+        );
+    }
+
+    #[test]
+    fn the_metric_step_is_the_fifth_and_comes_before_the_deployments_own_text() {
+        let context = |instructions: Option<&str>| McpContext {
+            permissions: vec!["user".to_string()],
+            instructions: instructions.map(str::to_string),
+            store_query: None,
+        };
+        let step = "5. For named metrics, call `list_cubes` and `describe_cube`, then `query_cube`, instead of fetching rows and adding them up.";
+        assert_eq!(
+            initialize_instructions(&context(None), true),
+            format!("{WORKFLOW}\n{step}")
+        );
+        assert_eq!(
+            initialize_instructions(&context(Some("Pets are identified by id.")), true),
+            format!("{WORKFLOW}\n{step}\n\nPets are identified by id.")
+        );
+        // The step is 125 bytes with its line break. Beside `metrics:` the
+        // loader holds a deployment's own text to less, so the longest it
+        // allows still leaves the whole within 2,000 bytes.
+        let longest = "x".repeat(MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES);
+        let bytes = initialize_instructions(&context(Some(&longest)), true).len();
+        assert_eq!(
+            bytes,
+            WORKFLOW.len() + 125 + 2 + MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES
+        );
+        assert!(bytes <= 2_000, "initialize.instructions is {bytes} bytes");
+    }
+
+    #[test]
+    fn a_storing_role_adds_nothing_to_initialize_beside_the_metric_step() {
+        // `context.store_query` gives a role one more tool and the
+        // `initialize` text nothing: with it, beside `metrics:` and with the
+        // longest text the loader allows there, the whole is what it is
+        // without it, and within 2,000 bytes.
+        let longest = "x".repeat(MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES);
+        let context = |store_query: Option<donat_metadata::McpStoreQuery>| McpContext {
+            permissions: vec!["user".to_string()],
+            instructions: Some(longest.clone()),
+            store_query,
+        };
+        let storing = serde_json::from_value(json!({ "permissions": ["user"] }))
+            .expect("store_query deserializes");
+        let with = initialize_instructions(&context(Some(storing)), true);
+        assert_eq!(with, initialize_instructions(&context(None), true));
+        assert!(!with.contains("store_query"), "{with}");
+        assert!(
+            with.len() <= 2_000,
+            "initialize.instructions is {} bytes",
+            with.len()
         );
     }
 

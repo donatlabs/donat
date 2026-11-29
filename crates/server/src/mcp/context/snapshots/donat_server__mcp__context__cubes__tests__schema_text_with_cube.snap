@@ -1,0 +1,27 @@
+---
+source: crates/server/src/mcp/context/cubes.rs
+expression: "schema_text(&deployment(), \"staff\")"
+---
+### Model: orders
+  Primary key: id
+  Columns:
+    - id (int4) NOT NULL PRIMARY KEY
+    - customer_id (text) NOT NULL
+    - status (text) NOT NULL
+    - created_at (timestamptz) NOT NULL
+
+### Cube: baskets (base: order_item)
+  Measures:
+    - units (int8): sum(quantity)
+
+### Cube: order_lines (base: order_item)
+  Measures:
+    - revenue (numeric): sum(line_total)
+    - line_count (int8): count(*)
+    - big_lines (int8): count(*) where {"quantity":{"_gt":1}}
+    - average_line (numeric): revenue / line_count
+  Dimensions:
+    - status (text): order.status
+    - quantity (int4)
+  Time dimensions:
+    - ordered_at (timestamptz): order.created_at

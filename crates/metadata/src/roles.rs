@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::types::{InheritedRole, Metadata, Source};
+use crate::types::{InheritedRole, Metadata, PermissionEntry, SelectPermission, Source};
 
 /// Every role that holds a permission anywhere in the deployment: a table
 /// permission of any kind in any source, a command permission, an action
@@ -82,6 +82,43 @@ pub fn role_admitted(
     permissions
         .iter()
         .any(|allowed| parents.iter().any(|parent| parent == allowed))
+}
+
+/// The select permissions a role holds through one table's list: its own
+/// entry, or for an inherited role with none of its own, the entries of the
+/// roles it is composed of. Empty when the role may not select the table.
+///
+/// This is the planner's rule for a role's view of a table — a direct
+/// permission overrides the inherited combination — stated over metadata, so
+/// that a load-time check and a request agree on which permissions apply.
+pub fn select_permissions<'a>(
+    inherited_roles: &[InheritedRole],
+    list: &'a [PermissionEntry<SelectPermission>],
+    role: &str,
+) -> Vec<&'a SelectPermission> {
+    fn visit<'a>(
+        inherited_roles: &[InheritedRole],
+        list: &'a [PermissionEntry<SelectPermission>],
+        role: &str,
+        visiting: &mut HashSet<String>,
+    ) -> Vec<&'a SelectPermission> {
+        if let Some(entry) = list.iter().find(|entry| entry.role == role) {
+            return vec![&entry.permission];
+        }
+        if !visiting.insert(role.to_string()) {
+            return Vec::new();
+        }
+        let mut permissions = Vec::new();
+        if let Some(inherited) = inherited_roles.iter().find(|r| r.role_name == role) {
+            for parent in &inherited.role_set {
+                permissions.extend(visit(inherited_roles, list, parent, visiting));
+            }
+        }
+        visiting.remove(role);
+        permissions
+    }
+
+    visit(inherited_roles, list, role, &mut HashSet::new())
 }
 
 /// The roles an inherited role is composed of, followed down to roles that are

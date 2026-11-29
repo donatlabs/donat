@@ -1,0 +1,31 @@
+description: >
+  With a `metrics:` section in mcp.yaml, the initialize result carries
+  `instructions`. This deployment has no `context:` section, so the workflow
+  is the one step about metrics, numbered first. initialize is answered before
+  a session is resolved, so this text is public.
+url: /mcp
+method: POST
+status: 200
+body:
+  jsonrpc: "2.0"
+  id: 1
+  method: initialize
+  params:
+    protocolVersion: "2025-06-18"
+    capabilities: {}
+    clientInfo:
+      name: conformance
+      version: "0"
+response:
+  jsonrpc: "2.0"
+  id: 1
+  result:
+    protocolVersion: "2025-06-18"
+    capabilities:
+      tools: {}
+    serverInfo:
+      name: donat
+      version: "0.1.0"
+    instructions: |-
+      Follow this workflow to answer a question with this server's tools:
+      1. For named metrics, call `list_cubes` and `describe_cube`, then `query_cube`, instead of fetching rows and adding them up.

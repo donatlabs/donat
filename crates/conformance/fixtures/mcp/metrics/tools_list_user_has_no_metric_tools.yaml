@@ -1,0 +1,18 @@
+description: >
+  `user` holds a permission and is not in `metrics.permissions`: it is listed
+  no metric tool. Nothing else is published, so its catalogue is empty.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 3
+  method: tools/list
+  params: {}
+response:
+  jsonrpc: "2.0"
+  id: 3
+  result:
+    tools: []

@@ -163,9 +163,10 @@ is described four:
 ```
 
 Staff are described all six. `category`, `customer`, `orders` and `order_item`
-are tracked and permitted, and no published tool reaches them, so they are
-described to nobody: publishing a tool stays the one decision that shows data
-to an agent.
+are tracked and permitted, and no published tool returns their rows, so they
+are described as tables to nobody: publishing a tool stays the one decision
+that shows data to an agent. After the tables, each role is described the
+cubes it may query — see [The shop's numbers](#the-shops-numbers).
 
 **The tests sit beside the files.**
 [`knowledge/knowledge_test.yaml`](metadata/knowledge/knowledge_test.yaml) calls
@@ -216,8 +217,11 @@ What that block does, and what it cannot be made to do:
   `staff` takes the pairs that used it out of every answer at once — and a
   redeploy back returns them.
 - **Only a call that reads.** What is stored is the answer to a question, so
-  the tool has to be one that only reads: `inventory_lookup` or
-  `catalogue_search`. `inventory_create` and `inventory_update` are published
+  the tool has to be one that only reads: `inventory_lookup`,
+  `catalogue_search`, or `query_cube` — which asks for one of
+  [the shop's numbers](#the-shops-numbers) and is proven, like a worked
+  example that names it, against the cubes `staff` may query.
+  `inventory_create` and `inventory_update` are published
   to `staff` and are refused all the same — a remembered "show the sold pets"
   must never come back as the call that marks them sold. An analyst may still
   write an example that names such a tool, as
@@ -276,6 +280,120 @@ for the roles it names like every other. Promotion is a pull request.
 refusals: another person does not see a stored pair, a call the role's tool
 refuses — or a call that writes — is not stored, and a role the block does not
 name cannot store.
+
+## The shop's numbers
+
+"Staff see revenue by month and by order status; a customer sees their own."
+An agent could answer that by fetching order lines and adding them up — if a
+tool returned order lines, which none here does, and if a model could be
+trusted to add. Instead the shop declares the number, and the engine computes
+it:
+
+```
+migrations/
+  V20261129000000__order_item_line_total.sql   # revenue of a line, as a column
+metadata/
+  mcp.yaml                # gains a `metrics:` section
+  cubes.yaml              # - "!include cubes/order_lines.yaml"
+  cubes/
+    order_lines.yaml      # the cube
+  cubes_test.yaml         # the tests beside it
+```
+
+**A cube is measures over one table.**
+[`cubes/order_lines.yaml`](metadata/cubes/order_lines.yaml):
+
+```yaml
+name: order_lines
+description: Order lines sold, and what they earned.
+table: { schema: public, name: order_item }
+measures:
+  - name: revenue
+    description: What the lines earned, in US dollars.
+    aggregate: sum
+    column: line_total
+  - name: line_count
+    aggregate: count
+  - name: big_lines
+    description: Lines of more than one unit.
+    aggregate: count
+    filter: { quantity: { _gt: 1 } }
+  - name: average_line
+    description: Revenue per order line.
+    ratio: { numerator: revenue, denominator: line_count }
+dimensions:
+  - name: status
+    column: order.status
+time_dimensions:
+  - name: ordered_at
+    column: order.created_at
+    time_zone: UTC
+permissions:
+  - role: staff
+    rows: shared     # every staff member gets the same numbers
+  - role: customer
+    rows: own        # each customer gets the numbers over their own lines
+```
+
+There is no SQL in it. A measure is one of `count`, `count_distinct`, `sum`,
+`avg`, `min`, `max` over a column, optionally with a `filter` on the table's
+own columns, or a `ratio` of two measures. A dimension is a column — of this
+table, or reached through an object relationship: `order.status` is the status
+of the line's order. A time dimension over a `timestamptz` column says which
+zone its days and months are counted in, because an order placed late on the
+31st in one zone is on the 1st in another.
+
+**A derived quantity is a column.** Revenue of a line is quantity times unit
+price. That product is not written in the cube; it is a generated column in
+[a migration](migrations/V20261129000000__order_item_line_total.sql), where
+the rest of the schema is, and the measure sums it:
+
+```sql
+ALTER TABLE order_item
+    ADD COLUMN line_total numeric(12, 2)
+        GENERATED ALWAYS AS (quantity * unit_price) STORED;
+```
+
+**The table's permission decides who may ask, and over which rows.** A role a
+cube lists needs `allow_aggregations: true` in its select permission on the
+cube's table, and must be able to select every column the cube reaches — there
+is no way to add up a column a role cannot read, and a cube that would need
+one stops the deployment. The row filter is the select permission's, applied
+before anything is added up; `rows:` says, in a word the engine checks against
+that filter, what it makes of the number. For `staff`, `filter: {}` — the
+shop's revenue, `shared`. For `customer`, the lines of their own orders —
+their own spend, `own`.
+
+**The `metrics:` section publishes the tools.** In
+[`metadata/mcp.yaml`](metadata/mcp.yaml):
+
+```yaml
+metrics:
+  permissions: [staff, customer]
+```
+
+With it, `staff` and `customer` are listed three more read-only tools the
+engine owns, after the context tools (and, for `staff`, after `store_query`):
+
+| Tool | What the agent gets |
+|---|---|
+| `list_cubes` | The cubes its role may query, with the names of their members |
+| `describe_cube` | One cube whole: each member's type and declaration, and `rows` for its role |
+| `query_cube` | The numbers: measures, grouped, filtered, ordered, at most `limit` rows |
+
+`query_cube` takes names and short strings, never a query: `time_dimension` is
+`name:granularity[:start,end]`, a filter is `dim:op[:value]`, an order is
+`member:direction`. The engine plans one statement from them, under the
+caller's row filter, and returns `{columns, rows, row_count, truncated}`.
+
+**The tests sit beside the cube.**
+[`cubes_test.yaml`](metadata/cubes_test.yaml) asks as each role and pins the
+whole answer. Staff get the shop's revenue by status; the very same request
+gives a customer only their own; a pet a shopper may no longer see is a group
+with no name rather than a name; and `anonymous`, which the metric tools are
+not published to, is given no number and no cube.
+[`public_order_item_test.yaml`](metadata/databases/default/tables/public_order_item_test.yaml)
+says the same about the table the cube is over.
 
 ## Auth
 
@@ -400,6 +518,22 @@ curl -s localhost:8080/mcp \
                      "returning":["id","name"]}}}'
 # result.structuredContent: {"affected_rows":1,"returning":[{"id":7,"name":"Milo"}]}
 ```
+
+Ask for a number by name — revenue by order status, as staff:
+
+```bash
+curl -s localhost:8080/mcp \
+  -H 'content-type: application/json' \
+  -H "authorization: Bearer $STAFF" \
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{
+        "name":"query_cube",
+        "arguments":{"cube":"order_lines","measures":["revenue"],"dimensions":["status"]}}}'
+# result.structuredContent: {"columns":["status","revenue"],
+#   "rows":[{"status":"placed","revenue":420.0},{"status":"shipped","revenue":90.0}],
+#   "row_count":2,"truncated":false}
+```
+
+The same call with a `customer` token returns only that customer's own lines.
 
 A mutating call under a role without permission is absent from discovery and
 returns `isError: true` if called directly; it writes nothing.

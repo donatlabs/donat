@@ -1,0 +1,71 @@
+# What each role is refused on `order_item`, through the one door this example
+# opens onto it: the `order_lines` cube (../../../cubes/order_lines.yaml). No
+# tool returns an order line as a row; the table is reached only as numbers
+# over it, which is what `allow_aggregations: true` in its select permissions
+# admits a role to.
+#
+# The select permission is still what decides which lines a number counts. A
+# shopper's filter walks the `order` relationship back to the owning customer,
+# so a shopper's count is of their own lines; staff's `filter: {}` counts them
+# all; and the public role holds no select permission here and is told nothing.
+tests:
+  - name: a number over order lines counts only the lines the role may read
+    steps:
+      # Three lines in the seed: two on customer 1's order, one on customer 2's.
+      - for:
+          - { role: staff, user: "staff-1", lines: 3, units: 4 }
+          - { role: customer, user: "1", lines: 2, units: 3 }
+          - { role: customer, user: "2", lines: 1, units: 1 }
+          - { role: customer, user: "nobody", lines: 0, units: null }
+        do:
+          - url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: ${item.role}
+              X-Donat-User-Id: ${item.user}
+            body:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params:
+                name: query_cube
+                arguments:
+                  cube: order_lines
+                  measures: [line_count, units]
+            response:
+              jsonrpc: "2.0"
+              id: 1
+              result:
+                isError: false
+                structuredContent:
+                  columns: [line_count, units]
+                  rows:
+                    - { line_count: "${item.lines}", units: "${item.units}" }
+                  row_count: 1
+                  truncated: false
+
+  - name: the public role is told nothing about order lines
+    steps:
+      - description: >-
+          `anonymous` holds no select permission on `order_item` and is not
+          published the metric tools: the same call is refused.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: anonymous
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [line_count, units]
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: true

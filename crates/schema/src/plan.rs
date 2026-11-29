@@ -1820,7 +1820,7 @@ impl<'a> Planner<'a> {
     /// the plain-column and the file-column branch call this, so the rule
     /// cannot be applied in one place and forgotten in the other — which is
     /// exactly how a signed URL once escaped it.
-    fn inherited_column_guard(
+    pub(crate) fn inherited_column_guard(
         &self,
         ctx: &TableCtx<'a>,
         db_name: &str,
@@ -2649,7 +2649,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Resolve an object relationship to (remote table, join pairs).
-    fn object_rel_target(
+    pub(crate) fn object_rel_target(
         &self,
         ctx: &TableCtx,
         rel: &donat_metadata::ObjectRelationship,

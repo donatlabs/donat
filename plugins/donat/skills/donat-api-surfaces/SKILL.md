@@ -176,7 +176,7 @@ does not load.
 ```yaml
 context:
   permissions: [customer, staff]   # who gets the context tools; same meaning as on a tool
-  instructions: >-                 # optional and public, at most 1,500 bytes
+  instructions: >-                 # optional and public, at most 1,500 bytes (1,400 beside metrics:)
     A pet shop. Prices are US dollars with two decimals.
 ```
 
@@ -232,7 +232,10 @@ What holds for both:
   published tools and `arguments` is what you would send it. `donat validate`
   and the boot build that call for every role the file names, and refuse the
   deployment if the tool would refuse it — a filter on a column the role
-  cannot select, an argument the saved query does not declare.
+  cannot select, an argument the saved query does not declare. The one
+  engine-owned tool an example may name is `query_cube` (below): the example
+  then points at a declared number instead of restating how to compute it,
+  and it is held to the cube the same way.
 - **Name only the roles the file is true for.** The same tool returns different
   rows to different roles. "Which pets are for sale?" → `catalogue_search` is
   right for `customer`, who is shown only available pets, and wrong for
@@ -356,7 +359,10 @@ What the block means, none of which you declare:
   permission, and the pairs that needed it leave every answer at once.
 - **Only a call that reads.** What is stored is the answer to a question, so
   the tool must be a table tool's `query` operation or a saved query that is
-  a `query` — the tools listed with `readOnlyHint: true`. An insert, update or
+  a `query` — the tools listed with `readOnlyHint: true` — or `query_cube`,
+  for a role `metrics:` admits too, held to the role's cubes the way a worked
+  example that names it is. `list_cubes` and `describe_cube` are refused, as
+  the context tools are. An insert, update or
   delete tool, a saved mutation and an action are refused in the words an
   unpublished tool is, even though the role holds them: recalled later, such a
   pair would be offered as the way to answer. An example *you* write may name
@@ -441,6 +447,161 @@ role holds that writes — is not stored (assert the table with a `sql:` step on
 `donat.stored_query`); a role the block does not name cannot call
 `store_query`.
 
+### Numbers an agent can ask for: `cubes.yaml` and `metrics:`
+
+"Revenue by month, per order status, for staff; a customer sees their own" is
+not a tool that returns rows for a model to add up, not a saved aggregate
+query per question, and not a knowledge rule explaining the arithmetic. It is
+a **cube**: measures over one table, grouped by dimensions and by a time
+dimension at a grain. You declare it; the engine computes it.
+
+```
+metadata/
+  mcp.yaml              # gains a `metrics:` section
+  cubes.yaml            # a list: - "!include cubes/order_lines.yaml"
+  cubes/order_lines.yaml
+  cubes_test.yaml       # the tests beside them
+```
+
+```yaml
+# cubes/order_lines.yaml
+name: order_lines
+description: Order lines sold, and what they earned.
+table: { schema: public, name: order_item }
+measures:
+  - name: revenue
+    description: What the lines earned, in US dollars.
+    aggregate: sum                 # count | count_distinct | sum | avg | min | max
+    column: line_total
+  - name: line_count
+    aggregate: count               # count needs no column
+  - name: big_lines
+    aggregate: count
+    filter: { quantity: { _gt: 1 } }   # this table's own columns only
+  - name: average_line
+    ratio: { numerator: revenue, denominator: line_count }
+dimensions:
+  - name: status
+    column: order.status           # through an object relationship, up to three
+time_dimensions:
+  - name: ordered_at
+    column: order.created_at
+    time_zone: UTC                 # required on a timestamptz column
+permissions:
+  - role: staff
+    rows: shared                   # every staff member gets the same numbers
+  - role: customer
+    rows: own                      # each customer gets numbers over their own rows
+```
+
+```yaml
+# mcp.yaml
+metrics:
+  permissions: [staff, customer]   # who gets the three tools; a cube lists only these
+```
+
+With the section, those roles are listed three more read-only tools the engine
+owns. You declare none of them and may not name a tool after one:
+
+| Tool | What the agent gets |
+|---|---|
+| `list_cubes` | the cubes its role may query, with their members' names |
+| `describe_cube` | one cube whole: each member's type and declaration, and `rows` for its role |
+| `query_cube` | the numbers: `{columns, rows, row_count, truncated}` |
+
+What holds for a cube:
+
+- **There is no SQL in it, and no arithmetic.** A measure is one of the six
+  aggregates over a column, optionally with a `filter` that compares the
+  table's own columns with constants (`{status: {_eq: cancelled}}`, never
+  `_ceq` and its siblings, a relationship or a session variable), or one
+  `ratio` of two such measures. A quantity made of several columns — revenue is quantity
+  times unit price — is a `GENERATED ALWAYS AS (…) STORED` column in a
+  migration, and the measure sums it. See `donat-schema-and-migrations`.
+- **A cube grants nothing.** Each role it lists needs `allow_aggregations:
+  true` in its select permission on the cube's table, and must be able to
+  select every column the cube reaches — measure columns, filter columns,
+  dimensions, and the table at every relationship hop. There is no
+  "aggregate-only" access to a column a role cannot read, because a count
+  grouped by it, or a sum over one row, hands the value back. A cube that
+  would need one stops the deployment; `donat validate` names the member, the
+  role and the column.
+- **`rows:` says whose rows a role's number counts, and the engine checks
+  it.** `own` when the role's select filter on the cube's table bounds rows to
+  the caller, `shared` when every caller holding the role gets the same
+  number. Where the filter's shape proves it — the caller on every arm, or no
+  session variable at all — the wrong word refuses the load, naming the right
+  one. A filter between the two (`_or` with a public arm, `_not`, an
+  `_exists` gate, an inherited role whose parents differ) takes the word you
+  write, so write the true one: does a second caller get a different number?
+  A role served through in-tenant grants (`iam.yaml`) is always `own`. The
+  row filter itself is never repeated in the cube: it is applied before
+  anything is added up, as is the tenant where `tenancy.yaml` exists.
+- **A cube lists roles by exact name.** An inherited role that should query it
+  is listed itself.
+- **A day is counted in a declared zone.** A time dimension over `timestamptz`
+  needs `time_zone:` (an IANA name); over `date` or `timestamp` it must not
+  have one. Ask which zone the business closes its day in — do not default it.
+- **A dimension through a relationship must be an object relationship.** An
+  array relationship would multiply rows and inflate every sum; it is refused.
+- **Names are letters, digits and `_`**, at most 64, and a member name has no
+  `__`: a time bucket comes back under the key `<name>__<grain>`.
+
+What the agent sends `query_cube` is names and short strings, never a query:
+`cube`, `measures`, `dimensions`, `time_dimension` as
+`name:granularity[:start,end]` (year, quarter, month, week, day, hour,
+minute; the range includes its start and excludes its end), `filters` as
+`dim:op[:value]`, `order_by` as `member:direction`, `limit` (1,000 by
+default, 10,000 at most), `offset`. A filter may name only a declared
+dimension or time dimension. While the query allowlist is on, `query_cube`
+refuses every call.
+
+Where the deployment also has `context:`, `describe_schema` and `get_context`
+describe each role's cubes after its tables, and a worked example — or a pair
+`store_query` keeps — may name `query_cube`.
+
+**The test is `cubes_test.yaml`**, beside `cubes.yaml`, and the cases that
+matter are the two refusals: the same request giving a narrower role its own
+rows only, and a role outside `metrics.permissions` getting nothing.
+
+```yaml
+tests:
+  - name: a customer sees their own
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: customer, X-Donat-User-Id: "1" }
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: query_cube
+            arguments: { cube: order_lines, measures: [revenue], dimensions: [status] }
+        response:                       # compared exactly: staff would get two rows
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              columns: [status, revenue]
+              rows:
+                - { status: placed, revenue: 420.0 }
+              row_count: 1
+              truncated: false
+  - name: the wrong role gets nothing
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: anonymous }     # not in metrics.permissions
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: query_cube
+            arguments: { cube: order_lines, measures: [revenue] }
+        response: { jsonrpc: "2.0", id: 1, result: { isError: true } }
+```
+
 ## The publishing checklist
 
 1. The permission exists and is right — publication does not grant anything.
@@ -457,6 +618,9 @@ role holds that writes — is not stored (assert the table with a `sql:` step on
    `knowledge/knowledge_test.yaml` asks as a role a file does not name and is
    not told it. Where `context.store_query` lets a role's agent remember,
    `mcp_test.yaml` stores as one person and asks as another.
+7. For a number: a cube names its roles and says `rows: own` or `shared` for
+   each, `metrics:` publishes the tools to them, and `cubes_test.yaml` proves
+   the wrong role gets nothing and a narrower role gets only its own rows.
 
 ## Files to read
 
@@ -467,5 +631,8 @@ role holds that writes — is not stored (assert the table with a `sql:` step on
   and `knowledge_test.yaml`, which asks the five context tools as each role
 - [`examples/petshop-mcp/metadata/mcp_test.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop-mcp/metadata/mcp_test.yaml) — `store_query` for
   `staff`: who is handed a stored pair back, and who is not
+- [`examples/petshop-mcp/metadata/cubes/order_lines.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop-mcp/metadata/cubes/order_lines.yaml)
+  and `cubes_test.yaml` beside `cubes.yaml` — one cube, and who gets which
+  number from it
 - `examples/petshop/metadata/{query_collections,rest_endpoints}.yaml`
-- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context}.rs`
+- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context,mcp_metrics}.rs`

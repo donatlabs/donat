@@ -81,6 +81,30 @@ call a named role cannot reach; what it cannot judge is below.
 - A published tool name with a dot or any character outside letters, digits
   and `_`: some MCP clients refuse it and some drop the tool without a word.
 
+**Numbers**, where `cubes.yaml` exists. The engine already refuses a cube
+that reaches a column a listed role cannot select, and a `rows:` that
+disagrees with the role's filter; what it cannot judge is below.
+- A select permission whose `columns` or `allow_aggregations` was widened so
+  that a cube would deploy. The cube did not grant anything — the permission
+  did, to every other door as well. Was the role meant to read that column
+  row by row, and to run `<table>_aggregate` over GraphQL?
+- A cube listing roles with different column sets, where the narrower role
+  is admitted only because the cube was cut down to what it can read — or
+  the wider role lost a member it needed. Two cubes may be the honest answer.
+- `rows: shared` on a role whose filter admits *some* rows to everyone
+  (`{status: {_eq: paid}}`): correct for the engine, and misleading unless
+  the cube's `description` says what the number leaves out.
+- A `description` on a cube or a measure that claims more than the
+  declaration computes — "net revenue" over a column that includes tax —
+  or none at all on a measure an agent will have to choose between.
+- A `time_zone` nobody chose: `UTC` on a business that closes its day
+  somewhere else moves every late order into the next day and month.
+- A role in `metrics.permissions` that no cube lists, or the unauthenticated
+  role in it — deliberate, or forgotten?
+- No case in `cubes_test.yaml` where a role outside `metrics.permissions`
+  asks and gets nothing, or where a `rows: own` role is shown to get only its
+  own rows from the request a `shared` role gets everything from.
+
 **Tenancy**, where `tenancy.yaml` exists
 - A permission bounded only by tenant on a table whose rows belong to someone
   *inside* the tenant — a seller's orders, a member's documents. The tenant

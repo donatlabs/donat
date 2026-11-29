@@ -59,9 +59,10 @@ jobs:
       - name: Connector processor boundary policy
         run: python3 scripts/check_connector_processor_boundary.py
       # The examples are the proof that an application needs no code, tests
-      # included: a table that grants a role something, and a knowledge file
-      # that names the roles that may read it, each has a test beside it.
-      - name: Every permission-bearing example table, and every example's knowledge, has a test beside it
+      # included: a table that grants a role something, a knowledge file that
+      # names the roles that may read it, and a cube that names the roles
+      # that may ask for its numbers, each has a test beside it.
+      - name: Every permission-bearing example table, and every example's knowledge and cubes, has a test beside it
         run: |
           python3 scripts/check_app_tests.py --self-test
           python3 scripts/check_app_tests.py examples/petshop/metadata \

@@ -1,0 +1,53 @@
+# "Staff see revenue by month and by order status; a customer sees their own."
+#
+# A cube is measures over one table, grouped by dimensions and by a time
+# dimension at a grain. It holds no SQL: a measure is an aggregate of a
+# column, and a dimension is a column, of this table or reached through an
+# object relationship (`order.status` is the status of the line's order).
+name: order_lines
+description: Order lines sold, and what they earned.
+table: { schema: public, name: order_item }
+measures:
+  - name: revenue
+    description: What the lines earned, in US dollars.
+    aggregate: sum
+    # units times unit price, declared as a generated column in
+    # migrations/V20261129000000__order_item_line_total.sql
+    column: line_total
+  - name: units
+    aggregate: sum
+    column: quantity
+  - name: line_count
+    aggregate: count
+  - name: orders
+    aggregate: count_distinct
+    column: order_id
+  - name: big_lines
+    description: Lines of more than one unit.
+    aggregate: count
+    filter: { quantity: { _gt: 1 } }
+  - name: average_line
+    description: Revenue per order line.
+    ratio: { numerator: revenue, denominator: line_count }
+dimensions:
+  - name: status
+    column: order.status
+  - name: pet
+    column: pet.name
+time_dimensions:
+  - name: ordered_at
+    column: order.created_at
+    # The zone a day and a month are counted in. `created_at` is a
+    # timestamptz, so the cube has to say: an order placed late on the 31st
+    # in one zone is on the 1st in another.
+    time_zone: UTC
+# Who may ask, and whose rows each role's numbers count. The engine checks
+# the word against the role's select permission on order_item: `shared` is the
+# same number for everyone holding the role, `own` a number over the caller's
+# own rows. Every role here needs `allow_aggregations: true` on the table and
+# may select every column above, or the deployment does not start.
+permissions:
+  - role: staff
+    rows: shared     # every staff member gets the same numbers
+  - role: customer
+    rows: own        # each customer gets the numbers over their own lines

@@ -15,6 +15,12 @@ pub struct Catalog {
     pub tables: BTreeMap<String, TableInfo>,
     /// Keyed by "schema.function". Overloads are not supported.
     pub functions: BTreeMap<String, FunctionInfo>,
+    /// The labels of each enum type, in declaration order, keyed by the name
+    /// a column of that type reports as its [`ColumnInfo::pg_type`]. A name
+    /// two schemas both give an enum is left out: which labels it has depends
+    /// on the column, and the database is left to say.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enums: BTreeMap<String, Vec<String>>,
 }
 
 impl Catalog {

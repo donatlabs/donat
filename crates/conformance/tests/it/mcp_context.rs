@@ -1025,6 +1025,12 @@ fn context_tools_refuse_bad_arguments_by_name() {
             "item_type must be one of model, column, relationship",
         ),
         (
+            // A deployment without the metric tools has no cube to narrow to.
+            "get_context",
+            json!({ "question": "pets", "item_type": "cube" }),
+            "item_type must be one of model, column, relationship",
+        ),
+        (
             "get_context",
             json!({ "question": "pets", "item_type": 1 }),
             "item_type must be one of model, column, relationship",

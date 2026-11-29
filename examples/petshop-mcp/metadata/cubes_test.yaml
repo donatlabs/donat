@@ -1,0 +1,489 @@
+# The shop's numbers, role by role. `metrics:` in mcp.yaml publishes the
+# engine's three metric tools to `staff` and `customer`; cubes/order_lines.yaml
+# is the one cube they serve. The requirement it was written from: "staff see
+# revenue by month and by order status; a customer sees their own."
+#
+# The seed holds three order lines. Customer 1's order is placed and has two:
+# one Rex at 350.00 and two Tweety at 35.00, 420.00 together. Customer 2's
+# order is shipped and has one: one Whiskers at 90.00.
+#
+# The refusals that matter: a customer's numbers count only their own lines,
+# from the very request that gives staff the shop's; and the public role,
+# which the metric tools are not published to, is given no number at all.
+#
+# Each answer is pinned whole: the keys of a row in order, the rows, how many
+# there are, and whether the row cap cut any off. The runner does not compare
+# `content`, and for a refusal it compares only `isError: true`.
+tests:
+  - name: staff see revenue by status
+    steps:
+      - description: >-
+          Every order line, grouped by the status of its order. Staff read
+          every row, so these are the shop's numbers.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue]
+              dimensions: [status]
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              columns: [status, revenue]
+              rows:
+                - { status: placed, revenue: 420.0 }
+                - { status: shipped, revenue: 90.0 }
+              row_count: 2
+              truncated: false
+      - description: >-
+          Every measure the cube declares, over the whole shop: 510.00 from
+          four units on three lines of two orders, one line of more than one
+          unit, 170.00 a line.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue, units, line_count, orders, big_lines, average_line]
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              columns: [revenue, units, line_count, orders, big_lines, average_line]
+              rows:
+                - revenue: 510.0
+                  units: 4
+                  line_count: 3
+                  orders: 2
+                  big_lines: 1
+                  average_line: 170.0
+              row_count: 1
+              truncated: false
+      # The seed stamps its orders with the moment the stand is built. A test
+      # about months says which months: customer 1 ordered late on 31 January
+      # in UTC, customer 2 in February.
+      - sql: |
+          UPDATE orders SET created_at = '2024-01-31T23:30:00Z' WHERE id = 1;
+          UPDATE orders SET created_at = '2024-02-14T09:00:00Z' WHERE id = 2;
+      - description: >-
+          Revenue by month. A bucket's key is `<time dimension>__<grain>` and
+          its value the first instant of the month, in UTC: the zone the cube
+          says its days and months are counted in, whatever zone the database
+          server is in.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue]
+              time_dimension: ordered_at:month
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              columns: [ordered_at__month, revenue]
+              rows:
+                - { ordered_at__month: "2024-01-01T00:00:00", revenue: 420.0 }
+                - { ordered_at__month: "2024-02-01T00:00:00", revenue: 90.0 }
+              row_count: 2
+              truncated: false
+      - description: >-
+          A range includes its start and excludes its end: February alone.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 4
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue, line_count]
+              time_dimension: ordered_at:month:2024-02-01,2024-03-01
+        response:
+          jsonrpc: "2.0"
+          id: 4
+          result:
+            isError: false
+            structuredContent:
+              columns: [ordered_at__month, revenue, line_count]
+              rows:
+                - { ordered_at__month: "2024-02-01T00:00:00", revenue: 90.0, line_count: 1 }
+              row_count: 1
+              truncated: false
+      - description: >-
+          The best-selling pet: an order by a measure with a limit is a
+          genuine top one, and `truncated` says there were more.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 5
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue]
+              dimensions: [pet]
+              order_by: ["revenue:desc"]
+              limit: 1
+        response:
+          jsonrpc: "2.0"
+          id: 5
+          result:
+            isError: false
+            structuredContent:
+              columns: [pet, revenue]
+              rows:
+                - { pet: Rex, revenue: 350.0 }
+              row_count: 1
+              truncated: true
+
+  - name: a customer sees their own
+    steps:
+      # The request staff got the shop's numbers from, sent by two customers.
+      - for:
+          - { user: "1", rows: [{ status: placed, revenue: 420.0 }] }
+          - { user: "2", rows: [{ status: shipped, revenue: 90.0 }] }
+        do:
+          - description: >-
+              A customer reads only the lines of their own orders, so the same
+              request counts only those.
+            url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: customer
+              X-Donat-User-Id: ${item.user}
+            body:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params:
+                name: query_cube
+                arguments:
+                  cube: order_lines
+                  measures: [revenue]
+                  dimensions: [status]
+            response:
+              jsonrpc: "2.0"
+              id: 1
+              result:
+                isError: false
+                structuredContent:
+                  columns: [status, revenue]
+                  rows: ${item.rows}
+                  row_count: 1
+                  truncated: false
+      - description: >-
+          A filter cannot reach past it: customer 1 asking for shipped orders
+          gets no group, not customer 2's.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue]
+              dimensions: [status]
+              filters: ["status:eq:shipped"]
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              columns: [status, revenue]
+              rows: []
+              row_count: 0
+              truncated: false
+      - description: >-
+          A customer with no order has no lines. A total over no rows is one
+          row: nothing counted, nothing to add up.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "3"
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue, line_count]
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              columns: [revenue, line_count]
+              rows:
+                - { revenue: null, line_count: 0 }
+              row_count: 1
+              truncated: false
+
+  - name: a number never names a pet the shopper may no longer see
+    steps:
+      # A shopper is shown only the pets that are for sale. Rex, on customer
+      # 1's order, has since been sold.
+      - sql: UPDATE pet SET status = 'sold' WHERE id = 1
+      - description: >-
+          The line still counts — it is the customer's own — and its pet is a
+          group with no name: a value reached through a relationship is read
+          under the related table's own permission, and is null where the
+          role may not read the row. Nulls come last.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue]
+              dimensions: [pet]
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              columns: [pet, revenue]
+              rows:
+                - { pet: Tweety, revenue: 70.0 }
+                - { pet: null, revenue: 350.0 }
+              row_count: 2
+              truncated: false
+      - description: Staff read every pet, and are told the name.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue]
+              dimensions: [pet]
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              columns: [pet, revenue]
+              rows:
+                - { pet: Rex, revenue: 350.0 }
+                - { pet: Tweety, revenue: 70.0 }
+                - { pet: Whiskers, revenue: 90.0 }
+              row_count: 3
+              truncated: false
+
+  - name: the wrong role gets nothing
+    steps:
+      # Each call is one staff or a customer makes successfully above, so the
+      # role is the only reason it is refused.
+      - for:
+          - { name: list_cubes, arguments: {} }
+          - { name: describe_cube, arguments: { name: order_lines } }
+          - name: query_cube
+            arguments: { cube: order_lines, measures: [revenue], dimensions: [status] }
+          - name: query_cube
+            arguments: { cube: order_lines, measures: [line_count] }
+        do:
+          - description: >-
+              `anonymous` is not in `metrics.permissions`: the metric tools
+              are not published to it, and it is told no number and no cube.
+            url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: anonymous
+            body:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params: ${item}
+            response:
+              jsonrpc: "2.0"
+              id: 1
+              result:
+                isError: true
+      # Nor is it listed them: knowledge/knowledge_test.yaml pins the whole
+      # catalogue `anonymous` is given, and it is still the one tool that was
+      # published to it.
+
+  - name: the agent can find the metric
+    steps:
+      - for:
+          - { role: staff }
+          - { role: customer }
+        do:
+          - description: list_cubes names the cube and what can be asked of it.
+            url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: ${item.role}
+              X-Donat-User-Id: "1"
+            body:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params:
+                name: list_cubes
+                arguments: {}
+            response:
+              jsonrpc: "2.0"
+              id: 1
+              result:
+                isError: false
+                structuredContent:
+                  cubes:
+                    - name: order_lines
+                      base_object: order_item
+                      measures: [revenue, units, line_count, orders, big_lines, average_line]
+                      dimensions: [status, pet]
+                      time_dimensions: [ordered_at]
+      # `rows` is what the cube declares for the caller's role, so the agent
+      # can say "your orders" to a customer and "the shop's orders" to staff.
+      - for:
+          - { role: staff, rows: shared }
+          - { role: customer, rows: own }
+        do:
+          - description: describe_cube says whose rows the caller's numbers count.
+            url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: ${item.role}
+              X-Donat-User-Id: "1"
+            body:
+              jsonrpc: "2.0"
+              id: 2
+              method: tools/call
+              params:
+                name: describe_cube
+                arguments: { name: order_lines }
+            response:
+              jsonrpc: "2.0"
+              id: 2
+              result:
+                isError: false
+                structuredContent:
+                  name: order_lines
+                  description: Order lines sold, and what they earned.
+                  base_object: order_item
+                  rows: ${item.rows}
+                  measures:
+                    - name: revenue
+                      description: What the lines earned, in US dollars.
+                      expression: sum(line_total)
+                      type: numeric
+                    - { name: units, expression: sum(quantity), type: int8 }
+                    - { name: line_count, expression: count(*), type: int8 }
+                    - { name: orders, expression: count_distinct(order_id), type: int8 }
+                    - name: big_lines
+                      description: Lines of more than one unit.
+                      expression: 'count(*) where {"quantity":{"_gt":1}}'
+                      type: int8
+                    - name: average_line
+                      description: Revenue per order line.
+                      expression: revenue / line_count
+                      type: numeric
+                  dimensions:
+                    - { name: status, expression: order.status, type: text }
+                    - { name: pet, expression: pet.name, type: text }
+                  time_dimensions:
+                    - name: ordered_at
+                      expression: order.created_at
+                      type: timestamptz
+                      time_zone: UTC
+      - description: >-
+          A request the cube does not accept is refused before anything runs:
+          `unit_price` is a column of the table, and not a dimension the cube
+          declares.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: query_cube
+            arguments:
+              cube: order_lines
+              measures: [revenue]
+              filters: ["unit_price:gt:100"]
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: true

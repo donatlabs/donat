@@ -98,16 +98,44 @@ pub(super) enum ItemType {
     Column,
     Model,
     Relationship,
+    Cube,
+    Measure,
+    CubeDimension,
+    TimeDimension,
 }
 
 impl ItemType {
-    pub(super) const NAMES: [&'static str; 3] = ["model", "column", "relationship"];
+    /// Every kind, the three a table gives first and then the four a cube
+    /// does.
+    pub(super) const NAMES: [&'static str; 7] = [
+        "model",
+        "column",
+        "relationship",
+        "cube",
+        "measure",
+        "cube_dimension",
+        "time_dimension",
+    ];
+
+    /// The kinds a deployment's items can be: a cube's four only where the
+    /// deployment publishes the metric tools.
+    pub(super) fn names(cubes: bool) -> &'static [&'static str] {
+        if cubes {
+            &Self::NAMES
+        } else {
+            &Self::NAMES[..3]
+        }
+    }
 
     pub(super) fn parse(name: &str) -> Option<Self> {
         match name {
             "model" => Some(Self::Model),
             "column" => Some(Self::Column),
             "relationship" => Some(Self::Relationship),
+            "cube" => Some(Self::Cube),
+            "measure" => Some(Self::Measure),
+            "cube_dimension" => Some(Self::CubeDimension),
+            "time_dimension" => Some(Self::TimeDimension),
             _ => None,
         }
     }
@@ -117,6 +145,10 @@ impl ItemType {
             Self::Model => "model",
             Self::Column => "column",
             Self::Relationship => "relationship",
+            Self::Cube => "cube",
+            Self::Measure => "measure",
+            Self::CubeDimension => "cube_dimension",
+            Self::TimeDimension => "time_dimension",
         }
     }
 }
@@ -128,14 +160,18 @@ pub(super) struct SchemaItem {
     pub(super) text: String,
     pub(super) item_type: ItemType,
     /// The model itself, the model a column belongs to, or the model a
-    /// relationship starts from.
+    /// relationship starts from. For a cube, the table it is over; for a
+    /// cube's member, the cube.
     pub(super) model_name: String,
     pub(super) item_name: String,
-    /// A column's type. Empty for anything else.
+    /// A column's type, or the type of a cube member's result. Empty for
+    /// anything else.
     pub(super) data_type: String,
-    /// A relationship's join condition. Empty for anything else.
+    /// A relationship's join condition, or a cube member's declaration.
+    /// Empty for anything else.
     pub(super) expression: String,
-    /// Always false: nothing here is computed from an expression.
+    /// True for a cube's measure, which is computed from rows; false for
+    /// everything else.
     pub(super) is_calculated: bool,
 }
 
@@ -149,7 +185,12 @@ pub(crate) struct IndexedItem {
 
 /// Every item of a schema, ready to be searched.
 pub(super) fn index(schema: &Schema) -> Vec<IndexedItem> {
-    schema_items(schema)
+    index_items(schema_items(schema))
+}
+
+/// Items ready to be searched: each with the words it is found by.
+pub(super) fn index_items(items: Vec<SchemaItem>) -> Vec<IndexedItem> {
+    items
         .into_iter()
         .map(|item| IndexedItem {
             document: Document::of(&item.text),
@@ -326,7 +367,7 @@ fn one_line(comment: &str) -> Option<String> {
 /// A catalog name is whatever the database was given, and a quoted identifier
 /// may hold a line break. Printed as it is, a column named
 /// `x\n### Model: secrets` would start a model the schema does not have.
-fn name(text: &str) -> String {
+pub(super) fn name(text: &str) -> String {
     let visible: String = text
         .chars()
         .filter(|&ch| ch.is_whitespace() || !(ch.is_control() || is_hidden_format_character(ch)))

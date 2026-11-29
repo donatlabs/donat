@@ -45,6 +45,7 @@ fn foreign_key(column: &str, referenced_table: &str) -> ForeignKey {
 /// `pet` references `category`; `order_item` and `audit_log` stand alone.
 fn catalogs() -> HashMap<String, Catalog> {
     let catalog = Catalog {
+        enums: Default::default(),
         tables: BTreeMap::from([
             table("category", &["id", "name"], vec![]),
             table(
@@ -1874,7 +1875,7 @@ fn an_examples_notes_are_returned_when_it_has_any() {
         ("recall_queries", "matches"),
         ("list_stored_queries", "queries"),
     ] {
-        let def = tool_defs(false)
+        let def = tool_defs(false, false)
             .into_iter()
             .find(|def| def["name"] == json!(tool))
             .expect("the tool is defined");
@@ -2449,6 +2450,7 @@ fn two_tables_of_one_name_are_one_model_the_first_sources() {
     catalogs.insert(
         "archive".to_string(),
         Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([table("pet", &["id", "archived_on"], vec![])]),
             functions: BTreeMap::new(),
         },
@@ -2498,6 +2500,7 @@ fn migrated(source: &str) -> HashMap<String, Catalog> {
     let catalog = catalogs.entry(source.to_string()).or_insert(Catalog {
         tables: BTreeMap::new(),
         functions: BTreeMap::new(),
+        enums: Default::default(),
     });
     catalog.tables.insert(
         "donat.stored_query".to_string(),
@@ -2546,6 +2549,7 @@ fn store_query_needs_its_table_in_the_store_source() {
         Catalog {
             tables: BTreeMap::new(),
             functions: BTreeMap::new(),
+            enums: Default::default(),
         },
     );
     assert_eq!(
@@ -2892,7 +2896,7 @@ fn the_write_tool_says_what_it_does() {
     // It is not one of the five read tools, and is never listed among them.
     for stores in [false, true] {
         assert!(
-            tool_defs(stores)
+            tool_defs(false, stores)
                 .iter()
                 .all(|def| def["name"] != json!("store_query"))
         );
@@ -3141,7 +3145,7 @@ fn every_row_has_a_source_and_only_a_storing_role_is_told_of_the_agents() {
             .expect("the tool is defined")
             .clone()
     };
-    let (plain, storing) = (tool_defs(false), tool_defs(true));
+    let (plain, storing) = (tool_defs(false, false), tool_defs(false, true));
     for defs in [&plain, &storing] {
         // What a match looks like does not depend on who may store.
         let recall = find(defs, "recall_queries");
@@ -3501,4 +3505,359 @@ fn a_full_memory_of_the_largest_pairs_is_refused_whole_and_fits_with_a_limit() {
             .map(Vec::len),
         Some(20)
     );
+}
+
+// ---------------------------------------- stored queries beside the metrics
+
+/// `orders` and `order_item`, typed so that a cube over the lines can sum,
+/// with the engine's own table for stored pairs.
+fn counting_catalogs() -> HashMap<String, Catalog> {
+    let typed = |name: &str, columns: &[(&str, &str)], foreign_keys: Vec<ForeignKey>| {
+        (
+            format!("public.{name}"),
+            TableInfo {
+                schema: "public".to_string(),
+                name: name.to_string(),
+                relation_kind: RelationKind::Table,
+                columns: columns
+                    .iter()
+                    .map(|(name, pg_type)| column(name, pg_type))
+                    .collect(),
+                primary_key: vec!["id".to_string()],
+                unique_keys: vec![],
+                foreign_keys,
+            },
+        )
+    };
+    let mut tables = BTreeMap::from([
+        typed(
+            "orders",
+            &[("id", "int4"), ("customer_id", "text"), ("status", "text")],
+            vec![],
+        ),
+        typed(
+            "order_item",
+            &[
+                ("id", "int4"),
+                ("order_id", "int4"),
+                ("quantity", "int4"),
+                ("line_total", "numeric"),
+            ],
+            vec![foreign_key("order_id", "orders")],
+        ),
+    ]);
+    let (_, stored) = migrated("default")
+        .remove("default")
+        .and_then(|mut catalog| catalog.tables.remove_entry("donat.stored_query"))
+        .expect("the engine's table");
+    tables.insert("donat.stored_query".to_string(), stored);
+    HashMap::from([(
+        "default".to_string(),
+        Catalog {
+            tables,
+            functions: BTreeMap::new(),
+            enums: Default::default(),
+        },
+    )])
+}
+
+/// A deployment that both remembers and counts.
+///
+/// `staff` is told the context, may store, may query both cubes and is
+/// published a tool over orders. `clerk` is told the context and may store,
+/// and the `metrics:` section does not admit it. `customer` is told the
+/// context and queries its own lines, and stores nothing. `guest` has the
+/// metric tools and nothing else.
+fn counting() -> Metadata {
+    let own = json!({ "customer_id": { "_eq": "X-Donat-User-Id" } });
+    let mut metadata: Metadata = serde_json::from_value(json!({
+        "version": 3,
+        "sources": [{
+            "name": "default",
+            "kind": "postgres",
+            "configuration": {},
+            "tables": [
+                {
+                    "table": { "schema": "public", "name": "orders" },
+                    "select_permissions": [
+                        { "role": "staff", "permission": { "columns": "*", "filter": {} } },
+                        { "role": "customer", "permission": { "columns": "*", "filter": own } },
+                        { "role": "clerk", "permission": { "columns": ["id"], "filter": {} } }
+                    ]
+                },
+                {
+                    "table": { "schema": "public", "name": "order_item" },
+                    "object_relationships": [{
+                        "name": "order",
+                        "using": { "foreign_key_constraint_on": "order_id" }
+                    }],
+                    "select_permissions": [
+                        { "role": "staff", "permission": {
+                            "columns": "*", "filter": {}, "allow_aggregations": true
+                        } },
+                        { "role": "customer", "permission": {
+                            "columns": "*", "filter": { "order": own }, "allow_aggregations": true
+                        } },
+                        { "role": "guest", "permission": {
+                            "columns": "*", "filter": {}, "allow_aggregations": true
+                        } }
+                    ]
+                }
+            ]
+        }],
+        "cubes": [
+            {
+                "name": "order_lines",
+                "table": { "schema": "public", "name": "order_item" },
+                "measures": [
+                    { "name": "revenue", "aggregate": "sum", "column": "line_total" },
+                    { "name": "line_count", "aggregate": "count" }
+                ],
+                "dimensions": [{ "name": "status", "column": "order.status" }],
+                "permissions": [
+                    { "role": "staff", "rows": "shared" },
+                    { "role": "customer", "rows": "own" },
+                    { "role": "guest", "rows": "shared" }
+                ]
+            },
+            {
+                "name": "baskets",
+                "table": { "schema": "public", "name": "order_item" },
+                "measures": [{ "name": "units", "aggregate": "sum", "column": "quantity" }],
+                "permissions": [{ "role": "staff", "rows": "shared" }]
+            }
+        ],
+        "mcp": {
+            "table_tools": [{
+                "table": { "schema": "public", "name": "orders" },
+                "operations": [{
+                    "operation": "query", "name": "orders_lookup",
+                    "description": "Search orders.", "permissions": ["staff"]
+                }]
+            }],
+            "context": {
+                "permissions": ["staff", "customer", "clerk"],
+                "store_query": { "permissions": ["staff", "clerk"] }
+            },
+            "metrics": { "permissions": ["staff", "customer", "guest"] }
+        }
+    }))
+    .expect("metadata deserializes");
+    metadata.mcp.mark_configured();
+    metadata
+}
+
+#[tokio::test]
+async fn tools_list_orders_the_context_tools_store_query_the_metric_tools_then_the_published() {
+    let state = state_of(counting(), counting_catalogs(), None);
+    let context: Vec<String> = donat_metadata::knowledge::CONTEXT_TOOL_NAMES
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let metric: Vec<String> = donat_metadata::METRIC_TOOL_NAMES
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let store = vec!["store_query".to_string()];
+    let published = vec!["orders_lookup".to_string()];
+    let expected = |parts: &[&Vec<String>]| -> Vec<String> {
+        parts.iter().flat_map(|part| part.iter().cloned()).collect()
+    };
+    for (role, tools) in [
+        ("staff", expected(&[&context, &store, &metric, &published])),
+        ("clerk", expected(&[&context, &store])),
+        ("customer", expected(&[&context, &metric])),
+        ("guest", expected(&[&metric])),
+    ] {
+        assert_eq!(
+            listed(&state, &session(role, Some("alice"))).await,
+            tools,
+            "{role}"
+        );
+    }
+
+    // Each feature changes the definitions it owns, for the roles it admits:
+    // `get_context` lists a cube's kinds for every role of this deployment,
+    // and only a role that stores is told of the source `agent`.
+    for (role, stores) in [("staff", true), ("clerk", true), ("customer", false)] {
+        let defs = crate::mcp::configured_tool_defs(&state, &session(role, Some("alice"))).await;
+        let defs = defs.as_array().expect("a list of tools");
+        let def = |name: &str| {
+            defs.iter()
+                .find(|def| def["name"] == json!(name))
+                .unwrap_or_else(|| panic!("`{name}` is listed to `{role}`"))
+        };
+        assert_eq!(
+            def("get_context")["inputSchema"]["properties"]["item_type"]["enum"],
+            json!(schema_text::ItemType::names(true)),
+            "{role}"
+        );
+        let recall = def("recall_queries")["description"]
+            .as_str()
+            .expect("a description");
+        assert_eq!(recall.contains("\"agent\""), stores, "{role}: {recall}");
+    }
+}
+
+#[tokio::test]
+async fn store_query_keeps_a_query_cube_call_for_a_role_the_metrics_section_admits() {
+    // Nothing here is connected: a call that passes every check reaches the
+    // statement and is told it could not be stored, and a refusal is said
+    // before any statement would run.
+    let state = state_of(counting(), counting_catalogs(), None);
+    let store = |role: &str, tool: &str, arguments: Json| {
+        let state = state.clone();
+        let role = role.to_string();
+        let tool = tool.to_string();
+        async move {
+            let params = json!({ "arguments": {
+                "nl_query": "What did we earn by order status?",
+                "tool": tool,
+                "arguments": arguments,
+            } });
+            let answer = memory::call(
+                &state,
+                &session(&role, Some("alice")),
+                "store_query",
+                &params,
+            )
+            .await
+            .expect("the name is the engine's");
+            assert_eq!(answer["isError"], json!(true), "{answer}");
+            answer["content"][0]["text"]
+                .as_str()
+                .expect("a sentence")
+                .to_string()
+        }
+    };
+
+    // `query_cube` only reads, so a call of it is kept like a lookup is.
+    let revenue =
+        json!({ "cube": "order_lines", "measures": ["revenue"], "dimensions": ["status"] });
+    assert_eq!(
+        store("staff", "query_cube", revenue.clone()).await,
+        "the query could not be stored"
+    );
+    assert_eq!(
+        store(
+            "staff",
+            "query_cube",
+            json!({ "cube": "baskets", "measures": ["units"] })
+        )
+        .await,
+        "the query could not be stored"
+    );
+
+    // It is proven as a worked example that names it is, for the role that
+    // calls: a measure the cube does not have, and a cube outside the role's
+    // view, are refused in the words `query_cube` would answer.
+    let unknown_measure = store(
+        "staff",
+        "query_cube",
+        json!({ "cube": "order_lines", "measures": ["profit"] }),
+    )
+    .await;
+    assert!(
+        unknown_measure.starts_with("tool `query_cube` refuses these arguments for role `staff`: "),
+        "{unknown_measure}"
+    );
+    assert!(unknown_measure.contains("profit"), "{unknown_measure}");
+    assert_eq!(
+        store(
+            "staff",
+            "query_cube",
+            json!({ "cube": "margins", "measures": ["revenue"] })
+        )
+        .await,
+        "tool `query_cube` refuses these arguments for role `staff`: Cube 'margins' not found."
+    );
+
+    // A role the `metrics:` section does not admit is not published the tool,
+    // and is told so as it is told of any tool it does not hold.
+    assert_eq!(
+        store("clerk", "query_cube", revenue).await,
+        "tool `query_cube` is not published to role `clerk`"
+    );
+
+    // The two metric tools that describe cubes say what the deployment
+    // declared, as the context tools do, and are not a call to keep.
+    for (tool, arguments) in [
+        ("list_cubes", json!({})),
+        ("describe_cube", json!({ "cube": "order_lines" })),
+    ] {
+        assert_eq!(
+            store("staff", tool, arguments).await,
+            format!(
+                "tool `{tool}` is one of the engine's metric tools; name a published business tool"
+            )
+        );
+    }
+
+    // What the tool says of itself is what lets it be kept.
+    let query_cube = crate::mcp::metrics::tool_defs()
+        .into_iter()
+        .find(|def| def["name"] == json!("query_cube"))
+        .expect("query_cube is defined");
+    assert_eq!(query_cube["annotations"]["readOnlyHint"], json!(true));
+}
+
+#[tokio::test]
+async fn a_stored_query_cube_call_is_proven_again_against_the_readers_cubes() {
+    let revenue =
+        json!({ "cube": "order_lines", "measures": ["revenue"], "dimensions": ["status"] });
+    let units = json!({ "cube": "baskets", "measures": ["units"] });
+    let serves = |engine: &crate::state::Engine, role: &str, arguments: &Json| {
+        let view = engine.mcp_context.view(role).expect("the role has a view");
+        memory::serves_call(
+            engine,
+            view,
+            "query_cube",
+            arguments.as_object().expect("an object"),
+        )
+    };
+
+    let engine = state_of(counting(), counting_catalogs(), None)
+        .engine_snapshot()
+        .await;
+    assert!(serves(&engine, "staff", &revenue));
+    assert!(serves(&engine, "staff", &units));
+    // A reader whose role may query one cube and not the other.
+    assert!(serves(&engine, "customer", &revenue));
+    assert!(!serves(&engine, "customer", &units));
+    // A reader `metrics:` does not admit is served no call of it.
+    assert!(!serves(&engine, "clerk", &revenue));
+    // A call the cube no longer fits is left out.
+    assert!(!serves(
+        &engine,
+        "staff",
+        &json!({ "cube": "order_lines", "measures": ["profit"] })
+    ));
+
+    // A redeploy that takes a cube from the role leaves the pair out of
+    // every answer; one that takes the metric tools away leaves out them all.
+    let mut narrowed = counting();
+    narrowed.cubes[1].permissions.clear();
+    narrowed.cubes[1].permissions.push(
+        serde_json::from_value(json!({ "role": "guest", "rows": "shared" }))
+            .expect("a cube permission"),
+    );
+    let engine = state_of(narrowed, counting_catalogs(), None)
+        .engine_snapshot()
+        .await;
+    assert!(serves(&engine, "staff", &revenue));
+    assert!(!serves(&engine, "staff", &units));
+
+    let mut unpublished = counting();
+    unpublished.mcp.metrics = None;
+    let engine = state_of(unpublished, counting_catalogs(), None)
+        .engine_snapshot()
+        .await;
+    assert!(!serves(&engine, "staff", &revenue));
+    // And a call of a published lookup is unaffected by either.
+    assert!(memory::serves_call(
+        &engine,
+        engine.mcp_context.view("staff").expect("a view"),
+        "orders_lookup",
+        json!({}).as_object().expect("an object"),
+    ));
 }

@@ -139,6 +139,13 @@ pub struct Metadata {
     )]
     pub limits: crate::limits::LimitsMetadata,
 
+    /// Declared metrics from the optional `cubes.yaml` section: measures over
+    /// one tracked table, grouped by dimensions and time grains. A deployment
+    /// that declares one must also declare `metrics:` in `mcp.yaml`, the
+    /// section that publishes the tools that serve it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cubes: Vec<crate::cubes::Cube>,
+
     /// Business knowledge from the optional `knowledge/` directory: prose
     /// rules and worked examples, each naming the roles that may read it.
     ///
@@ -2081,6 +2088,11 @@ pub struct McpMetadata {
     /// listed or callable, and a `knowledge/` directory is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<McpContext>,
+    /// Publishes the engine-owned metric tools over the cubes `cubes.yaml`
+    /// declares. Absent means none of them is listed or callable, and a cube
+    /// is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<McpMetrics>,
 }
 
 /// The `context:` section of `mcp.yaml`: who is served what the deployment
@@ -2128,6 +2140,21 @@ fn default_store_query_subject() -> String {
     crate::knowledge::DEFAULT_STORE_SUBJECT.to_string()
 }
 
+/// The `metrics:` section of `mcp.yaml`: who is served the numbers the
+/// deployment declared.
+///
+/// A section of its own beside `context:`, because the context tools read no
+/// row and one of these does.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpMetrics {
+    /// The roles that get the metric tools, with the semantics of
+    /// `permissions` on a published tool. A cube may only list roles this
+    /// admits.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
 impl McpMetadata {
     pub fn is_configured(&self) -> bool {
         self.configured
@@ -2145,6 +2172,7 @@ impl McpMetadata {
             && self.table_tools.is_empty()
             && self.resources.is_empty()
             && self.context.is_none()
+            && self.metrics.is_none()
     }
 }
 

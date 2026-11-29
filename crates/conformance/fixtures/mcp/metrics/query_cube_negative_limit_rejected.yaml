@@ -1,0 +1,25 @@
+description: >
+  A limit is zero or more.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 54
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      limit: -1
+response:
+  jsonrpc: "2.0"
+  id: 54
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "query_cube limit must be non-negative, got -1."

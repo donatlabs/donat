@@ -147,9 +147,9 @@ with `core/`.
 | `agent_service.py:411-424`, `1225-1255` | Hint catalogue and `{error, code, hint}` assembly | Re-implement | MCP tool errors; the wording pattern is what transfers |
 | `agent_service.py:374-408` | Attempt budgets counted by the host | Re-implement | later slice |
 | `agent_service.py:481-498`, `service_presets.py:23-67` | Capability schema; narrow-only presets | Re-implement | `mcp.yaml` |
-| `core/wren-core/core/src/mdl/cube.rs:25-153`, `196-263`, `587-639` | Metric request types, request validation and messages, filter-value rules | Translate | a later metrics slice |
-| `core/wren-core/core/src/mdl/cube.rs:641-1585` | Cube tests as behaviour fixtures | Translate selectively | conformance fixtures for that slice |
-| `core/wren-core/core/src/mdl/cube.rs:410-585` | SQL generation for a cube | **Do not port** | `crates/ir` + `crates/sqlgen`; keep only the contract (select order, `name__grain`, half-open range) |
+| `core/wren-core/core/src/mdl/cube.rs:25-153`, `196-263`, `587-639` | Metric request types, request validation and messages, filter-value rules | Translate | `crates/schema/src/metrics.rs`; register `PORT-2026-014` ([[declarative-saas/reference-porting-register]]) |
+| `core/wren-core/core/src/mdl/cube.rs:641-1585` | Cube tests as behaviour fixtures | Translate selectively | `crates/sqlgen` and `crates/schema` tests, `crates/conformance/fixtures/mcp/metrics`; register `PORT-2026-020` |
+| `core/wren-core/core/src/mdl/cube.rs:410-585` | SQL generation for a cube | **Do not port** | `crates/ir` + `crates/sqlgen`; keep only the contract (select order, `name__grain`, half-open range); register `WRENAI-METRICS-SQL`, behaviour only |
 | `core/wren-context-loader/src/digest.rs:118-217` | Content digest over path, length, bytes | Skip for now | donat loads once at boot |
 | `context.py:997-1668` | Project validation | Skip | donat's `validate` already owns this |
 

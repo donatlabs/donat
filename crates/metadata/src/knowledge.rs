@@ -49,6 +49,10 @@ pub const MAX_TAGS: usize = 16;
 pub const MAX_TAG_CHARS: usize = 32;
 /// `context.instructions` in `mcp.yaml`.
 pub const MAX_CONTEXT_INSTRUCTIONS_BYTES: usize = 1_500;
+/// `context.instructions` in an `mcp.yaml` that also has a `metrics:` section:
+/// the engine's workflow gains a step about the metric tools, and the whole of
+/// `initialize.instructions` stays within 2,000 bytes.
+pub const MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES: usize = 1_400;
 
 /// The tools the engine serves knowledge and the schema description through,
 /// in the order they are listed. A deployment publishes all of them with
@@ -412,6 +416,9 @@ impl References<'_> {
 
     fn example(&self, example: &KnowledgeExample) -> Result<(), String> {
         self.roles(&example.roles)?;
+        if example.tool == crate::cubes::QUERY_CUBE {
+            return self.metric_example(example);
+        }
         let tool = self.tool(&example.tool, &example.roles)?;
         // A table tool's arguments are a fixed list. A saved query's and an
         // action's are their own variables, which the engine checks.
@@ -443,6 +450,44 @@ impl References<'_> {
         Ok(())
     }
 
+    /// An example that asks a cube: `query_cube` is published by the
+    /// `metrics:` section to every role the example names, and the call names
+    /// only arguments the tool takes, a cube and a measure among them.
+    ///
+    /// Whether the cube is one each role may query, and whether the request
+    /// fits it, the engine proves with the call's own parser and validator.
+    fn metric_example(&self, example: &KnowledgeExample) -> Result<(), String> {
+        let tool = &example.tool;
+        let Some(metrics) = &self.metadata.mcp.metrics else {
+            return Err(format!("tool `{tool}` is not published in mcp.yaml"));
+        };
+        if let Some(role) = example
+            .roles
+            .iter()
+            .find(|role| !self.admits(&metrics.permissions, role))
+        {
+            return Err(format!("tool `{tool}` is not published to role `{role}`"));
+        }
+        let accepted = crate::cubes::QUERY_CUBE_ARGUMENTS;
+        if let Some(argument) = example
+            .arguments
+            .keys()
+            .find(|key| !accepted.contains(&key.as_str()))
+        {
+            return Err(format!(
+                "argument `{argument}` is not accepted by tool `{tool}` (accepted: {})",
+                accepted.join(", ")
+            ));
+        }
+        if let Some(argument) = ["cube", "measures"]
+            .iter()
+            .find(|name| !example.arguments.contains_key(**name))
+        {
+            return Err(format!("tool `{tool}` requires argument `{argument}`"));
+        }
+        Ok(())
+    }
+
     /// Every role a file names is one the deployment declares and one the
     /// context tools are published to.
     fn roles(&self, roles: &[String]) -> Result<(), String> {
@@ -467,6 +512,11 @@ impl References<'_> {
         if is_context_tool_name(name) {
             return Err(format!(
                 "tool `{name}` is one of the engine's context tools; name a published business tool"
+            ));
+        }
+        if crate::cubes::METRIC_TOOL_NAMES.contains(&name) {
+            return Err(format!(
+                "tool `{name}` is one of the engine's metric tools; name a published business tool"
             ));
         }
         let mcp = &self.metadata.mcp;
@@ -521,11 +571,24 @@ pub fn split_column(entry: &str) -> Option<(&str, &str)> {
 
 /// The shape of the `context:` section of `mcp.yaml`, as a message for the
 /// loader's own error.
-pub(crate) fn validate_context(context: &crate::types::McpContext) -> Result<(), String> {
+///
+/// `metrics` is whether the same file has a `metrics:` section, which leaves
+/// the deployment's own text less room.
+pub(crate) fn validate_context(
+    context: &crate::types::McpContext,
+    metrics: bool,
+) -> Result<(), String> {
     if context.permissions.is_empty() {
         return Err("context must declare at least one role".to_string());
     }
     if let Some(instructions) = &context.instructions {
+        if metrics {
+            ceiling(
+                "context.instructions beside metrics:",
+                instructions.len(),
+                MAX_CONTEXT_INSTRUCTIONS_WITH_METRICS_BYTES,
+            )?;
+        }
         ceiling(
             "context.instructions",
             instructions.len(),
@@ -1208,7 +1271,7 @@ fn ceiling(field: &str, bytes: usize, max: usize) -> Result<(), String> {
 }
 
 /// A field that is shown on one line: present, one line, within its ceiling.
-fn one_line(field: &str, value: &str, max: usize) -> Result<(), String> {
+pub(crate) fn one_line(field: &str, value: &str, max: usize) -> Result<(), String> {
     if value.trim().is_empty() || value.chars().any(is_line_ending) {
         return Err(format!("{field} must be one line of at most {max} bytes"));
     }
@@ -2051,13 +2114,13 @@ source: analyst, interview with the shop manager
             instructions: Some(instructions.to_string()),
             store_query: None,
         };
-        assert!(validate_context(&context("Prices are in dollars.")).is_ok());
+        assert!(validate_context(&context("Prices are in dollars."), false).is_ok());
         assert_eq!(
-            validate_context(&context("Prices are in\u{2060} dollars.")).unwrap_err(),
+            validate_context(&context("Prices are in\u{2060} dollars."), false).unwrap_err(),
             "context.instructions contains an invisible character (U+2060)"
         );
         assert_eq!(
-            validate_context(&context("Prices are in\u{202e} dollars.")).unwrap_err(),
+            validate_context(&context("Prices are in\u{202e} dollars."), false).unwrap_err(),
             "context.instructions contains a control or bidirectional formatting character"
         );
     }
@@ -2138,9 +2201,9 @@ source: analyst, interview with the shop manager
             instructions: Some(instructions),
             store_query: None,
         };
-        assert!(validate_context(&context(e(750))).is_ok());
+        assert!(validate_context(&context(e(750)), false).is_ok());
         assert_eq!(
-            validate_context(&context(e(751))).unwrap_err(),
+            validate_context(&context(e(751)), false).unwrap_err(),
             "context.instructions is 1502 bytes; at most 1500 are allowed"
         );
     }

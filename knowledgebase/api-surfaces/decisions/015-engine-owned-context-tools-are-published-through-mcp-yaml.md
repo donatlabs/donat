@@ -406,3 +406,31 @@ The work lands in slices behind this decision — knowledge files that load or
 refuse first, then their cross-references to roles and published tools, then
 the tools themselves — and the register says which translated function has
 landed with green evidence and which is only planned.
+
+## Later, 2026-11-29: cubes are part of what an agent is told
+
+A deployment may now declare metrics
+([[017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]).
+Where it publishes both `context:` and `metrics:` and the caller is admitted to
+both, the context tools describe the caller's cubes: `describe_schema` renders
+one block per cube in the caller's view after the relationships, `get_context`
+gains the four record kinds `cube`, `measure`, `cube_dimension` and
+`time_dimension`, the `initialize` text gains a step that points at the metric
+tools, and a worked example may name `query_cube`, its arguments proven for
+every role it names without being executed. Nothing in this decision moved:
+the context tools still run no SQL, no GraphQL and read no row — the cube
+blocks are deploy-time declarations and catalog types, cut to the role — and
+the three metric tools are published by their own section because one of them
+does read rows. This lands with the tools; the register says when.
+
+Two details of how it landed. `get_context` accepts the seven kinds for
+`item_type` in every deployment and names all seven when it refuses one, and
+its definition in `tools/list` lists the four cube kinds only where the
+deployment has a `metrics:` section: a deployment without one is listed the
+tool it was always listed, byte for byte. And the `initialize` text is no
+longer under 2,000 bytes in every deployment. The step about metrics is 125
+bytes, so `context:` and `metrics:` together with the longest
+`context.instructions` the loader allows come to 2,098; the bound on
+`context.instructions` was not lowered for deployments that publish both, and
+a client that cuts instructions at 2,000 bytes cuts the end of the
+deployment's own text there.

@@ -54,9 +54,9 @@ context:
   # back to the person whose agent stored it — nobody else, not even another
   # member of staff — for ninety days after it was last stored.
   #
-  # Only a call that reads can be stored: `inventory_lookup` and
-  # `catalogue_search`, never `inventory_create` or `inventory_update`. What
-  # is remembered is the answer to a question.
+  # Only a call that reads can be stored: `inventory_lookup`,
+  # `catalogue_search` and `query_cube`, never `inventory_create` or
+  # `inventory_update`. What is remembered is the answer to a question.
   #
   # `customer` is left out on purpose: a shopper's assistant remembers
   # nothing. `anonymous` could not be named here at all — a pair belongs to a
@@ -64,3 +64,13 @@ context:
   # request runs as may store.
   store_query:
     permissions: [staff]
+
+# The shop's numbers. This section publishes the engine's three read-only
+# metric tools — list_cubes, describe_cube, query_cube — to the roles it
+# names. cubes.yaml declares the cubes they serve, and a cube may list only
+# roles this section admits.
+#
+# `anonymous` is left out here too: a caller nobody signed in is given no
+# number about the shop's orders.
+metrics:
+  permissions: [staff, customer]

@@ -1,0 +1,5 @@
+# The shop's numbers: what an agent may ask for by name instead of fetching
+# rows and adding them up. One cube a file. mcp.yaml's `metrics:` section
+# publishes the three tools that serve them; cubes_test.yaml proves who gets
+# which number.
+- "!include cubes/order_lines.yaml"

@@ -1,0 +1,85 @@
+# More of the deployment, for the cases the shop of `setup.yaml` cannot hold.
+#
+# Applied after `setup.yaml`, by the test that serves the cubes over these
+# tables (`tests/it/mcp_metrics.rs`).
+#
+# `reading` has a column of each type whose filter values the database, not
+# the engine, has the last word on: an enum, an `inet` and a domain over one,
+# an `interval`, a `time`, a `jsonb` and a `float8`. Reading 2 was taken at an
+# instant whose wall-clock time in Tokyo no timestamp can hold, so a month
+# counted in Tokyo fails on it — a failure that is not about the request.
+#
+# `label_sale` holds 3,000 sales whose labels are 400 bytes each: grouped by
+# label, the answer is more than a tool result may carry.
+#
+# `desk` is `customer` and `analyst` at once: every sale, as `analyst` sees
+# them, and a region only on the sales `customer` sees.
+type: bulk
+args:
+
+- type: run_sql
+  args:
+    sql: |
+      CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+      CREATE DOMAIN address AS inet;
+
+      CREATE TABLE reading (
+        id INT PRIMARY KEY,
+        mood mood NOT NULL,
+        host inet NOT NULL,
+        gateway address NOT NULL,
+        lasted INTERVAL NOT NULL,
+        at_time TIME NOT NULL,
+        payload JSONB NOT NULL,
+        ratio FLOAT8 NOT NULL,
+        taken_at TIMESTAMPTZ NOT NULL
+      );
+
+      INSERT INTO reading VALUES
+        (1, 'happy', '10.0.0.1', '10.0.0.254', '1 hour', '08:00', '{"a": 1}', 0.5,
+         '2024-01-15T10:00:00Z'),
+        (2, 'sad', '10.0.0.2', '10.0.0.254', '2 hours', '09:30', '{"a": 2}', 1.5,
+         '294276-12-31T20:00:00Z');
+
+      CREATE TABLE label_sale (
+        id INT PRIMARY KEY,
+        label TEXT NOT NULL
+      );
+
+      INSERT INTO label_sale
+        SELECT n, repeat('x', 400) || n FROM generate_series(1, 3000) AS n;
+
+- type: track_table
+  args:
+    schema: public
+    name: reading
+
+- type: track_table
+  args:
+    schema: public
+    name: label_sale
+
+- type: create_select_permission
+  args:
+    table: reading
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+      allow_aggregations: true
+
+- type: create_select_permission
+  args:
+    table: label_sale
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+      allow_aggregations: true
+
+- type: add_inherited_role
+  args:
+    role_name: desk
+    role_set:
+    - customer
+    - analyst
