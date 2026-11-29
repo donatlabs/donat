@@ -126,6 +126,10 @@ export function queryArguments(ask: Ask, cube: CubeSummary, grouped: boolean): R
   const time = cube.time_dimensions[0];
   if (time && ask.grain !== NONE) {
     args.time_dimension = `${time}:${ask.grain}`;
+    // The newest periods first, so a cube with more groups than the engine
+    // returns shows the latest of them rather than the oldest; `inOrder`
+    // puts them back in time order for the chart and the table.
+    args.order_by = [`${time}:desc`];
   } else if (ask.dimension !== NONE) {
     // A genuine top-N: the biggest groups first.
     args.order_by = [`${ask.measures[0]}:desc`];
@@ -213,7 +217,8 @@ function Cube({ cube }: { cube: CubeSummary }): ReactElement {
   };
   const [draft, setDraft] = useState<Ask>(initial);
   const [asked, setAsked] = useState<Ask>(initial);
-  const grouped = useToolCall<CubeResult>('query_cube', queryArguments(asked, cube, true));
+  const answer = useToolCall<CubeResult>('query_cube', queryArguments(asked, cube, true));
+  const grouped = answer.status === 'ready' ? { ...answer, data: inOrder(answer.data, cube) } : answer;
   const totals = useToolCall<CubeResult>('query_cube', queryArguments(asked, cube, false));
   const members = definition.status === 'ready' ? definition.data : null;
   const describe = (name: string) => members?.measures.find((measure) => measure.name === name);
@@ -367,6 +372,22 @@ function Cube({ cube }: { cube: CubeSummary }): ReactElement {
 }
 
 /** The column `query_cube` names a time dimension's period with. */
+/**
+ * The rows in time order, oldest first, when the result has a time column —
+ * the engine was asked for the newest first. Rows of one period keep the
+ * order the engine gave them.
+ */
+export function inOrder(result: CubeResult, cube: CubeSummary): CubeResult {
+  const time = timeColumn(result, cube);
+  if (!time) return result;
+  const at = (row: Record<string, unknown>) => String(row[time] ?? '');
+  const rows = result.rows
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => (at(a.row) < at(b.row) ? -1 : at(a.row) > at(b.row) ? 1 : a.index - b.index))
+    .map(({ row }) => row);
+  return { ...result, rows };
+}
+
 function timeColumn(result: CubeResult, cube: CubeSummary): string | undefined {
   const time = cube.time_dimensions[0];
   return time ? result.columns.find((column) => column.startsWith(`${time}__`)) : undefined;
