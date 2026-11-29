@@ -319,6 +319,24 @@ function comparisonSection2(p) {
   </div></section>`;
 }
 
+
+function pricingSection1(p) {
+  return `<section class="relative bg-background" aria-labelledby="pricing-section-1-heading">${tag("pricing-section-1")}
+  <div class="wrapper"><div class="flex flex-col items-center gap-8">
+    <div class="flex max-w-3xl flex-col items-center text-center"><div class="tagline">${p.tagline}</div><h2 id="pricing-section-1-heading" class="heading-lg">${p.title}</h2><p class="mb-6 sm:mb-8 paragraph">${p.description}</p></div>
+    <div class="grid w-full grid-cols-1 gap-4 lg:max-w-5xl lg:grid-cols-3">${p.plans.map((plan, i) => `<div class="card rounded-xl p-6 shadow-xs lg:p-8 ${plan.highlighted ? "border-2 border-primary" : ""}">
+      <div class="flex flex-col gap-8 p-0">
+        <div class="flex flex-col gap-6">
+          <div class="relative flex flex-col gap-3">${plan.badge ? `<span class="badge badge-default absolute top-0 right-0">${plan.badge}</span>` : ""}<h3 class="font-medium ${plan.highlighted ? "text-ring" : ""}">${plan.name}</h3><p class="text-muted-foreground">${plan.description}</p></div>
+          <div class="flex items-end gap-0.5"><span class="text-5xl font-medium tracking-tight">${plan.price}</span><span class="text-base text-muted-foreground">${plan.suffix}</span></div>
+          ${link(plan.cta[1], plan.cta[0], "btn btn-lg w-full " + (plan.highlighted ? "btn-default" : "btn-outline"))}
+        </div>
+        <div class="flex flex-col gap-4"><p class="text-sm font-medium">${plan.heading}</p>
+          <div class="flex flex-col gap-4">${plan.features.map(f => `<div class="flex items-center gap-2">${ic("check", "size-5 shrink-0 text-primary")}<span class="flex-1 text-sm leading-5 font-medium text-muted-foreground">${f}</span></div>`).join("")}</div></div>
+      </div></div>`).join("")}</div>
+  </div></div></section>`;
+}
+
 function featureSection13(p) {
   return `<section class="relative bg-background">${tag("feature-section-13")}
   <div class="flex flex-col gap-10 md:gap-12 lg:flex-row wrapper">
@@ -691,6 +709,8 @@ const pages = {
       ],
       cta: ["Talk to us", L.contact],
     }),
+    statsSection2({ tagline: "Proof, not promises", title: "Checked on every change.", description: "Donat is open source, and the evidence is in the repository.",
+      stats: [["720+", "conformance fixtures the engine must pass on every change."], ["4", "databases tested in CI on every pull request."], ["177", "declared tests in the example store, each beside the rule it proves."], ["0", "telemetry. Nothing is sent back to us."]] }),
     faqSection3({
       tagline: "FAQ", title: "Frequently asked questions", description: "What leaders ask before rolling assistants out to the whole company.",
       items: [
@@ -785,6 +805,7 @@ const pages = {
       ["Refused before sending", "A call with a missing credential or a wrong input never leaves the building."],
       ["Every step on record", "What was sent and what came back is kept for every workflow."],
       ["Act as yourself" + RM, "Each person connects their own Google, Microsoft or Slack account; the assistant acts with exactly their access."],
+      ["Your existing MCP servers, governed" + RM, "Put the MCP servers teams already run behind Donat: one sign-in, one set of roles, one log."],
       ["Apps as ready-made tools" + RM, "Publish an app operation straight to assistants, no workflow needed for a simple lookup."],
     ] }),
     CTA_BOTTOM("Connect the systems you already run."),
@@ -865,6 +886,15 @@ const pages = {
       ["Keys stay in the deployment", "Connector credentials come from the environment or are sealed; no response ever contains one."],
       ["Change only through review", "No runtime admin API: schema and rules change through reviewed migrations and configuration."],
     ] }),
+    comparisonSection4({ tagline: "For your security review", title: "What a security review checks.", description: "The controls your security team will ask about, in one place.",
+      cards: [
+        { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("id-card")}</span><div><div class="heading-xs mb-0">Identity</div><div class="text-xs text-muted-foreground">who is asking</div></div></div>`,
+          features: [["SSO: Google, Entra, any OIDC", true], ["Verified tokens only", true], ["One role per session", true], ["Rate limits per role and company", true], ["SCIM provisioning" + RM, true]] },
+        { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("lock")}</span><div><div class="heading-xs mb-0">Data and secrets</div><div class="text-xs text-muted-foreground">what stays where</div></div></div>`,
+          features: [["Self-hosted, no telemetry", true], ["Credentials sealed, never returned", true], ["Fields hidden per role", true], ["Sensitive data masking" + RM, true], ["Vault, AWS, Azure secrets" + RM, true]] },
+        { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("shield-check")}</span><div><div class="heading-xs mb-0">Operations</div><div class="text-xs text-muted-foreground">how it is run</div></div></div>`,
+          features: [["Official container image", true], ["Dependency advisories gated in CI", true], ["Verifiable workflow history", true], ["Journal of every call", true], ["OpenTelemetry and Datadog" + RM, true]] },
+      ] }),
     comparisonSection6({ tagline: "Threats we design out", title: "Why it can’t happen here.", description: "Each line is enforced by the engine, not by a policy someone has to remember.", ourTitle: "With Donat", theirTitle: "The usual way",
       items: [
         ["key-round", "A leaked shared key", "There is no shared key to leak; every call carries a person’s verified session.", "One service account behind every assistant; whoever finds the key has everything."],
@@ -876,7 +906,7 @@ const pages = {
       ["Where does our data live?", "In your own Postgres. Donat is one open-source binary you run next to it; nothing is sent to us."],
       ["Does Donat see our model prompts?", "No. The assistant and its model are your provider’s. Donat answers tool calls and nothing else."],
       ["How are connector credentials stored?", "Taken from the deployment’s environment or, for OAuth, sealed with a key only the deployment holds and refreshed by the engine."],
-      ["Can we audit what an assistant did?", "Every workflow keeps a verifiable step-by-step history, every approval records who asked, who decided and why, and every tool call is logged" + RM + "."],
+      ["Can we audit what an assistant did?", "Every workflow keeps a verifiable step-by-step history, every approval records who asked, who decided and why, and every call is journalled with who made it, what it called and how it ended."],
       ["Is the code available?", "Yes. Donat is open source under Apache-2.0, and it runs without us."],
       ["Can we separate customers or subsidiaries?", "Yes. Tenants are declared once and applied to every answer and write."],
     ] }),
@@ -890,6 +920,7 @@ const pages = {
     ...CASES.map((c, i) => (i % 2 ? featureSection2 : featureSection1)({ tagline: c.team, title: c.title, description: c.afterShort + " " + c.rule, media: BEFORE_AFTER(c) })),
     CTA_BOTTOM("Which team goes first?"),
   ],
+
 
   "#/approvals": () => [
     heroSection6({ tagline: "Approvals", title: "Agents act. People decide.", description: "Your rules decide which actions wait for a second person. The approver sees exactly what was asked; the action then runs once, as the person who asked.", cta: ["Plan a rollout", "#/rollout"] }),
@@ -938,14 +969,17 @@ const pages = {
       ["Separate companies, separate data", "Tenants are declared once and applied to every answer."],
       ["Runs where your data is", "One open-source binary next to your database, or let us run it" + RM + "."],
       ["Users from your directory" + RM, "People and groups provisioned from your identity provider with SCIM."],
-      ["Adoption and usage" + RM, "Which teams use assistants, for what, and which questions went unanswered, so you know what to teach next."],
+      ["Limits per role and company", "A ceiling on requests per minute, so one team or customer never slows everyone else."],
+      ["Deploy your way", "An official container image and Docker Compose, a Helm chart and a Terraform module for larger fleets."],
+      ["Adoption and usage", "Every call counted per person, team, tool and day, so you see who uses assistants and for what."],
     ] }),
     faqSection3({ tagline: "Rollout FAQ", title: "Questions from IT and security", description: "What usually comes up before a company-wide rollout.", items: [
       ["Do employees need new accounts?", "No. They sign in with the company login; Donat issues a session for exactly one role."],
       ["Can we start with one team?", "Yes. Roles decide who gets what; a pilot is a role with a few people in it."],
       ["What happens when someone leaves?", "Blocking them in your login ends their sessions, including their assistant’s."],
-      ["Can we see what assistants did?" + RM, "Yes. Every tool call is logged with who asked, from which assistant and what came back, searchable in the panel."],
+      ["Can we see what assistants did?", "Yes. Every call is journalled, with who made it, what it called, how it ended and how long it took, and the panel lists and counts them. What a call asked and returned is never kept."],
       ["Is there an admin backdoor?", "No. There is no admin role and no shared secret; every access goes through a declared permission."],
+      ["How can our developers try it?", "Clone the repository and run docker compose up in examples/petshop-mcp: a whole store served to assistants, with its tests."],
     ] }),
     ctaSection12({ tagline: "Get started", title: "Connect the first assistant today.", description: "Start from the example application to see the whole setup working, then describe your own business.",
       highlights: [["database", "Open source, runs on your Postgres"], ["key-round", "Your SSO, your roles, your rules"], ["shield-check", "No admin role, no shared key"]],
