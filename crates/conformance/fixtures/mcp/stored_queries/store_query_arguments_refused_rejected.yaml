@@ -1,0 +1,32 @@
+description: >
+  The call is proven before it is stored, by what a live call goes through:
+  `pets_lookup` refuses a filter on a name `pet` has neither a column nor a
+  relationship for, so the pair is refused with the tool's own words and
+  nothing is written.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 63
+  method: tools/call
+  params:
+    name: store_query
+    arguments:
+      nl_query: Which pets are in an order?
+      tool: pets_lookup
+      arguments:
+        where:
+          order_item_id:
+            _eq: 1
+response:
+  jsonrpc: "2.0"
+  id: 63
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "tool `pets_lookup` refuses these arguments for role `user`: 'where' contains unknown relationship"

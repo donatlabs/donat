@@ -1,21 +1,67 @@
 //! What an agent stores: a question paired with the published tool call that
 //! answered it.
 //!
-//! `context.store_query` in `mcp.yaml` names the roles whose agents may store.
-//! The pairs are kept in `donat.stored_query`, a table the engine's own
-//! migrations create and no role reads as a resource. This module holds what
-//! only the engine can check about that declaration: that the table is there,
-//! and that the role an unauthenticated request runs as is not among the
-//! roles that store.
+//! `context.store_query` in `mcp.yaml` names the roles whose agents may store,
+//! and those roles are listed one more context tool, `store_query` — the only
+//! one that writes. A pair is kept in `donat.stored_query`, a table the
+//! engine's own migrations create and no role reads as a resource.
+//!
+//! A stored pair is untrusted: an agent wrote it, nobody reviewed it, and a
+//! later call will hand it to a model. So nothing about it is taken on trust.
+//!
+//! - **Whose it is** comes from the verified session and from nowhere else:
+//!   the role, the person (the session variable the declaration names) and
+//!   the tenant (the variable `tenancy.yaml` declares). The tool has no
+//!   argument that names any of them.
+//! - **What it holds** is bounded and visible: one line of question, a
+//!   ceiling on the encoded arguments and on the tags, and no control,
+//!   bidirectional or invisible character — the rule a knowledge file is
+//!   refused by, applied by the same functions.
+//! - **What it calls** is proven before anything is written, by the proof a
+//!   hand-written example passes at deploy time ([`super::examples`]): a tool
+//!   published to the caller's role, with arguments that tool accepts from
+//!   that role now.
+//!
+//! The write is one statement. The same question from the same caller
+//! addresses the same row, because the row's id is derived from the caller
+//! and the question; the call a store replaces is kept once, superseded and
+//! never served; an identical store keeps no copy; and at the caller's
+//! ceiling the pair stored longest ago makes room.
+//!
+//! This module also holds what only the engine can check about the
+//! declaration: that the table is there, and that the role an unauthenticated
+//! request runs as is not among the roles that store.
+// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
+use donat_backend::{Dialect, PostgresDialect};
 use donat_catalog::Catalog;
-use donat_metadata::{Metadata, knowledge::stored_query_source};
+use donat_metadata::knowledge::{
+    self, MAX_QUESTION_BYTES, STORE_QUERY_TOOL, is_context_tool_name, stored_query_source,
+};
+use donat_metadata::{Metadata, TenancyMetadata};
+use donat_schema::Session;
+use serde_json::{Map as JsonMap, Value as Json, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{RoleView, examples, tools};
+use crate::mcp::{tool_arguments, tool_err};
+use crate::state::{Engine, SharedState, SourceRuntime};
 
 /// The table the engine's migrations create for stored pairs.
 const STORE_SCHEMA: &str = "donat";
 const STORE_TABLE: &str = "stored_query";
+
+/// The most live pairs one caller holds. The next question displaces the one
+/// stored longest ago.
+const MAX_PAIRS_PER_CALLER: i64 = 200;
+/// How long a pair is kept after it was last stored.
+const EXPIRY_DAYS: i32 = 90;
+/// What a served pair's `path` starts with. There is no file behind it: it is
+/// the pair's handle, stable for as long as the question is the caller's.
+const PATH_PREFIX: &str = "stored_queries/";
 
 /// Why a deployment that lets a role store cannot keep what is stored, when
 /// it cannot: its store source has no `donat.stored_query`.
@@ -55,4 +101,551 @@ pub fn unauthorized_store_role(
             "context.store_query is published to `{role}`, the role an unauthenticated request runs as; a stored query belongs to a person"
         )
     })
+}
+
+/// What a `store_query` call needs that was decided when the engine compiled
+/// its state: who may store, how the person is named, where the pairs are
+/// kept, and the one statement that keeps them.
+#[derive(Debug)]
+pub(crate) struct StoreConfig {
+    /// The roles with a view that `context.store_query.permissions` admits.
+    roles: BTreeSet<String>,
+    /// The session variable that names the person, as a session spells it.
+    subject: String,
+    /// The Postgres source whose database holds `donat.stored_query`.
+    source: String,
+    /// The registry statuses a tenant is served in, in a tenanted deployment.
+    /// They are the statement's last parameter; without tenancy it has none.
+    serving: Option<Vec<String>>,
+    statement: String,
+}
+
+impl StoreConfig {
+    /// What the declaration compiles to, or nothing when the deployment lets
+    /// nobody store — or when the store source's database was not read, as in
+    /// a `donat validate` of another source, where no call is ever answered.
+    ///
+    /// A tenanted deployment whose registry cannot be read is refused in the
+    /// planner's words for the same registry: without its key's type the
+    /// serving gate cannot be written, and a store without the gate would be
+    /// a write a suspended tenant can still make.
+    pub(super) fn compile<'a>(
+        metadata: &Metadata,
+        catalogs: &HashMap<String, Catalog>,
+        roles_with_a_view: impl Iterator<Item = &'a String>,
+    ) -> Result<Option<Self>, String> {
+        let Some(store) = metadata
+            .mcp
+            .context
+            .as_ref()
+            .and_then(|context| context.store_query.as_ref())
+        else {
+            return Ok(None);
+        };
+        let Some(source) = stored_query_source(metadata) else {
+            return Ok(None);
+        };
+        let Some(catalog) = catalogs.get(source) else {
+            return Ok(None);
+        };
+        let gate = metadata
+            .tenancy
+            .as_ref()
+            .map(|tenancy| ServingGate::resolve(tenancy, catalog))
+            .transpose()?;
+        Ok(Some(Self {
+            roles: roles_with_a_view
+                .filter(|role| {
+                    crate::mcp::mcp_role_allowed(
+                        &store.permissions,
+                        &metadata.inherited_roles,
+                        role,
+                    )
+                })
+                .cloned()
+                .collect(),
+            subject: store.subject.to_ascii_lowercase(),
+            source: source.to_string(),
+            serving: metadata
+                .tenancy
+                .as_ref()
+                .map(|tenancy| tenancy.registry.status.serving.clone()),
+            statement: store_statement(gate.as_ref()),
+        }))
+    }
+
+    pub(super) fn admits(&self, role: &str) -> bool {
+        self.roles.contains(role)
+    }
+
+    #[cfg(test)]
+    pub(super) fn source(&self) -> &str {
+        &self.source
+    }
+
+    #[cfg(test)]
+    pub(super) fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    #[cfg(test)]
+    pub(super) fn serving_statuses(&self) -> Option<&[String]> {
+        self.serving.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn statement(&self) -> &str {
+        &self.statement
+    }
+}
+
+/// The tenant registry as the store statement names it: where a tenant's row
+/// is, and the type its key is compared in.
+struct ServingGate {
+    /// `"schema"."table"`.
+    registry: String,
+    key: String,
+    /// The key column's type, quoted for a cast.
+    key_type: String,
+    status: String,
+}
+
+impl ServingGate {
+    /// Every name here is deploy-time: the registry and its columns are
+    /// declared in `tenancy.yaml`, and the key's type is read from the
+    /// catalog. They are written as quoted identifiers; no value of a request
+    /// is ever part of the statement's text.
+    fn resolve(tenancy: &TenancyMetadata, catalog: &Catalog) -> Result<Self, String> {
+        let registry = &tenancy.registry;
+        let Some(info) = catalog.table(registry.table.schema(), registry.table.name()) else {
+            return Err(format!(
+                "the tenant registry `{}` does not exist",
+                registry.table
+            ));
+        };
+        let column = |name: &str| {
+            info.columns
+                .iter()
+                .find(|column| column.name == name)
+                .ok_or_else(|| format!("the registry `{}` has no column `{name}`", registry.table))
+        };
+        let key = column(&registry.key)?;
+        column(&registry.status.column)?;
+        let dialect = PostgresDialect;
+        Ok(Self {
+            registry: format!(
+                "{}.{}",
+                dialect.quote_ident(registry.table.schema()),
+                dialect.quote_ident(registry.table.name())
+            ),
+            key: dialect.quote_ident(&registry.key),
+            key_type: dialect.quote_type_name(key.sql_type()),
+            status: dialect.quote_ident(&registry.status.column),
+        })
+    }
+}
+
+/// The one statement a store is.
+///
+/// Parameters: `$1` the pair's id, `$2` role, `$3` subject, `$4` tenant, `$5`
+/// question, `$6` tool, `$7` arguments, `$8` tags, `$9` the caller's ceiling,
+/// `$10` the days to expiry and, with a serving gate, `$11` the statuses a
+/// tenant is served in. Every value is a parameter.
+///
+/// What it does, in the order the data flows:
+///
+/// - `old` is the caller's row for this question, locked, so that two stores
+///   of one question take turns;
+/// - `serving` is whether the caller's tenant is being served — the gate
+///   every tenanted write passes — and is simply true without tenancy;
+/// - `history` keeps the call this one replaces as a superseded copy, unless
+///   the two are identical: storing the same pair again keeps nothing;
+/// - `written` updates the pair in place or inserts it. It reads `history`
+///   first, on purpose: the row must be locked and copied before it is
+///   changed, and a statement's parts otherwise run in no promised order;
+/// - `pruned` removes the question's earlier superseded copies — one version
+///   back and no more — and cannot see the copy `history` just made;
+/// - `evicted` removes the caller's least recently stored pair when a
+///   question that is not already live arrives at the ceiling.
+///
+/// No row is touched by two parts: `written` has the pair's own id, `history`
+/// a fresh one, `pruned` only rows superseded before the statement began, and
+/// `evicted` a live row of another question.
+fn store_statement(gate: Option<&ServingGate>) -> String {
+    let serving = match gate {
+        Some(gate) => format!(
+            "select exists (\n        select 1 from {registry} r\n        where r.{key} = ($4::text)::{key_type}\n          and r.{status}::text = any ($11::text[])\n    ) as ok",
+            registry = gate.registry,
+            key = gate.key,
+            key_type = gate.key_type,
+            status = gate.status,
+        ),
+        None => "select true as ok".to_string(),
+    };
+    format!(
+        "\
+with old as (
+    select tool, arguments, tags, created_at, stored_at, expires_at
+    from donat.stored_query
+    where id = $1::uuid
+    for update
+),
+serving as (
+    {serving}
+),
+live as (
+    select count(*) as n
+    from donat.stored_query
+    where role = $2::text and subject = $3::text and tenant = $4::text
+      and superseded_at is null and expires_at > now()
+),
+history as (
+    insert into donat.stored_query
+        (id, role, subject, tenant, question, tool, arguments, tags,
+         created_at, stored_at, expires_at, superseded_at)
+    select gen_random_uuid(), $2::text, $3::text, $4::text, $5::text,
+           o.tool, o.arguments, o.tags,
+           o.created_at, o.stored_at, o.expires_at, now()
+    from old o, serving s
+    where s.ok
+      and (o.tool, o.arguments, o.tags)
+          is distinct from ($6::text, $7::jsonb, $8::text[])
+    returning id
+),
+written as (
+    insert into donat.stored_query
+        (id, role, subject, tenant, question, tool, arguments, tags,
+         stored_at, expires_at)
+    select $1::uuid, $2::text, $3::text, $4::text, $5::text,
+           $6::text, $7::jsonb, $8::text[],
+           now(), now() + make_interval(days => $10::int)
+    from serving s
+    where s.ok
+      and (select count(*) from history) >= 0
+    on conflict (id) do update
+        set tool = excluded.tool,
+            arguments = excluded.arguments,
+            tags = excluded.tags,
+            stored_at = excluded.stored_at,
+            expires_at = excluded.expires_at
+    returning id
+),
+pruned as (
+    delete from donat.stored_query
+    where role = $2::text and subject = $3::text and tenant = $4::text
+      and question = $5::text
+      and superseded_at is not null
+      and exists (select 1 from history)
+),
+evicted as (
+    delete from donat.stored_query
+    where id = (
+            select id from donat.stored_query
+            where role = $2::text and subject = $3::text and tenant = $4::text
+              and superseded_at is null and expires_at > now()
+            order by stored_at, id
+            limit 1)
+      and not exists (select 1 from old o where o.expires_at > now())
+      and (select n from live) >= $9::bigint
+      and (select ok from serving)
+)
+select exists (select 1 from written) as stored,
+       (select ok from serving) as serving"
+    )
+}
+
+/// The id of a caller's live pair for a question.
+///
+/// Derived, so that the same question from the same caller is always the same
+/// row and storing it again is an update: SHA-256 over a label and the four
+/// values, each framed by its length so that adjacent values cannot slide
+/// into each other, with the first sixteen bytes shaped as a version 8 UUID.
+pub(super) fn stored_query_id(role: &str, subject: &str, tenant: &str, question: &str) -> Uuid {
+    let mut digest = Sha256::new();
+    for value in [STORE_TABLE, role, subject, tenant, question] {
+        // A value here is a role name, a claim or a bounded question: far
+        // below what four bytes count.
+        digest.update(u32::try_from(value.len()).unwrap_or(u32::MAX).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    let digest = digest.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// The tags of a call: one string, split on commas, each part trimmed and the
+/// empty ones dropped.
+pub(super) fn split_tags(tags: &str) -> Vec<String> {
+    tags.split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The definition of `store_query` as `tools/list` gives it to a role that may
+/// store: after the five context tools that read, before the published ones.
+pub(crate) fn store_query_def() -> Json {
+    json!({
+        "name": STORE_QUERY_TOOL,
+        "description": "Store a question you answered and the tool call that answered it, so that recall_queries and list_stored_queries return it to you next time. Store by default once a call answered a clear question and the user confirmed the answer, went on to a follow-up, or said nothing against it. Do not store when the call failed, the user said the answer is wrong, the call was exploratory with no question behind it, or the user asked you not to. `nl_query` is the user's original question, not a paraphrase. The call is checked as if you made it now and is refused if your role could not make it. What you store is yours alone: no other person, role or tenant is shown it, and it expires 90 days after you last stored it. Storing the same question again replaces the call paired with it. Returns {\"path\": \"...\"}.",
+        "annotations": {
+            "title": "Store Query",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nl_query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_QUESTION_BYTES,
+                    "description": "The user's original question, in their own words. One line."
+                },
+                "tool": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The tool you called to answer it: one of the tools listed for you here."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "The arguments you called it with."
+                },
+                "tags": {
+                    "type": "string",
+                    "description": "Optional labels, separated by commas."
+                }
+            },
+            "required": ["nl_query", "tool", "arguments"],
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Whether `role` is listed, and may call, `store_query` in this engine.
+///
+/// The role an unauthenticated request runs as never is. The server refuses
+/// to boot on a declaration that hands it the tool; this is the same rule
+/// where a request is answered, for a host that builds its engine another
+/// way.
+pub(crate) fn stores(state: &SharedState, engine: &Engine, role: &str) -> bool {
+    engine.mcp_context.may_store(role) && state.unauthorized_role.as_deref() != Some(role)
+}
+
+/// Answer a call to `store_query`, or nothing when `name` is another tool —
+/// or when the deployment lets nobody store, in which case the name is
+/// nobody's and the call is an unknown tool like any other.
+///
+/// A role the declaration does not admit is told what a business tool hidden
+/// from it says: the role is looked at before the arguments are.
+pub(crate) async fn call(
+    state: &SharedState,
+    session: &Session,
+    name: &str,
+    params: &Json,
+) -> Option<Json> {
+    if name != STORE_QUERY_TOOL {
+        return None;
+    }
+    // A snapshot, not the lock: nothing below holds the engine while the
+    // database is waited on, and a redeploy does not wait for a store.
+    let engine = state.engine_snapshot().await;
+    let store = engine.mcp_context.store()?;
+    Some(
+        match store_pair(state, &engine, store, session, params).await {
+            Ok(result) => tools::tool_result(result),
+            Err(message) => tool_err(message, None),
+        },
+    )
+}
+
+/// A pair as it will be kept, once everything about it has been checked.
+struct Pair<'a> {
+    question: &'a str,
+    tool: &'a str,
+    arguments: &'a JsonMap<String, Json>,
+    tags: Vec<String>,
+}
+
+impl<'a> Pair<'a> {
+    /// The pair `args` describe, when the caller's role could make that call
+    /// now. Every refusal is a sentence for the caller; the checks run in a
+    /// fixed order, and nothing has been written when one fails.
+    fn check(engine: &Engine, view: &RoleView, args: &'a Json) -> Result<Self, String> {
+        let question = knowledge::check_stored_question(
+            args.get("nl_query").and_then(Json::as_str).unwrap_or(""),
+        )?;
+
+        let tool = args
+            .get("tool")
+            .and_then(Json::as_str)
+            .filter(|tool| !tool.is_empty())
+            .ok_or("tool must be a non-empty string")?;
+        // Before the name is repeated to the caller in any refusal.
+        knowledge::check_stored_tool(tool)?;
+        if is_context_tool_name(tool) {
+            return Err(format!(
+                "tool `{tool}` is one of the engine's context tools; name a published business tool"
+            ));
+        }
+        // One answer for a tool published to another role and for a tool
+        // nobody published: this is not a way to ask which tools exist.
+        if !view.tools.iter().any(|published| published == tool) {
+            return Err(format!(
+                "tool `{tool}` is not published to role `{}`",
+                view.role
+            ));
+        }
+
+        let arguments = args
+            .get("arguments")
+            .and_then(Json::as_object)
+            .ok_or("arguments must be an object")?;
+        knowledge::check_stored_arguments(arguments)?;
+
+        let tags = match args.get("tags").filter(|tags| !tags.is_null()) {
+            None => Vec::new(),
+            Some(tags) => split_tags(tags.as_str().ok_or("tags must be a string")?),
+        };
+        knowledge::check_stored_tags(&tags)?;
+
+        // The proof a hand-written example passes when it is deployed, for
+        // the one role that is calling.
+        let refused = examples::prove_call(
+            &engine.metadata,
+            &engine.catalogs,
+            tool,
+            arguments,
+            &view.role,
+        );
+        if !refused.is_empty() {
+            return Err(refused.join("; "));
+        }
+        Ok(Self {
+            question,
+            tool,
+            arguments,
+            tags,
+        })
+    }
+}
+
+/// Check a call and keep its pair: the result object, or the caller's refusal.
+async fn store_pair(
+    state: &SharedState,
+    engine: &Engine,
+    store: &StoreConfig,
+    session: &Session,
+    params: &Json,
+) -> Result<Json, String> {
+    let role = session.role.as_str();
+    let view = engine
+        .mcp_context
+        .view(role)
+        .filter(|_| stores(state, engine, role))
+        .ok_or("tool is not available for this role")?;
+    let args = tool_arguments(params, &["nl_query", "tool", "arguments", "tags"])?;
+    let pair = Pair::check(engine, view, &args)?;
+
+    // Whose it is: the session's word, and nothing the call said.
+    let subject = session
+        .var(&store.subject)
+        .filter(|subject| !subject.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "store_query needs to know who is storing: the request carries no {}",
+                store.subject
+            )
+        })?;
+    let tenant = match &engine.metadata.tenancy {
+        // The planner's sentence for the same request: one refusal for a
+        // tenanted deployment asked by nobody's tenant.
+        Some(tenancy) => crate::gql::session_tenant(engine, session).ok_or_else(|| {
+            format!(
+                "this deployment is tenanted and the request carries no {}. A tenant is read from a verified token and from nothing else.",
+                tenancy.variable_key()
+            )
+        })?,
+        None => String::new(),
+    };
+
+    let id = stored_query_id(role, subject, &tenant, pair.question);
+    let outcome = write(engine, store, id, role, subject, &tenant, &pair)
+        .await
+        .map_err(|error| {
+            // What the database said is the operator's to read, not the
+            // caller's: it may name a table, a type or a value.
+            tracing::warn!(target: "donat::mcp", %error, "a stored query could not be written");
+            "the query could not be stored".to_string()
+        })?;
+    match outcome {
+        Outcome::Stored => Ok(json!({ "path": format!("{PATH_PREFIX}{id}") })),
+        Outcome::NotServed => {
+            Err("nothing was stored: your tenant is not being served".to_string())
+        }
+    }
+}
+
+enum Outcome {
+    Stored,
+    /// The registry does not hold the caller's tenant in a serving status.
+    NotServed,
+}
+
+/// Run the store statement on the store source.
+async fn write(
+    engine: &Engine,
+    store: &StoreConfig,
+    id: Uuid,
+    role: &str,
+    subject: &str,
+    tenant: &str,
+    pair: &Pair<'_>,
+) -> Result<Outcome, String> {
+    let Some(SourceRuntime::Postgres { pool, .. }) = engine.runtimes.get(&store.source) else {
+        return Err(format!("source `{}` has no Postgres pool", store.source));
+    };
+    let client = pool.get().await.map_err(|error| error.to_string())?;
+    let arguments = Json::Object(pair.arguments.clone());
+    let mut values: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+        &id,
+        &role,
+        &subject,
+        &tenant,
+        &pair.question,
+        &pair.tool,
+        &arguments,
+        &pair.tags,
+        &MAX_PAIRS_PER_CALLER,
+        &EXPIRY_DAYS,
+    ];
+    if let Some(serving) = &store.serving {
+        values.push(serving);
+    }
+    let row = client
+        .query_one(store.statement.as_str(), &values)
+        .await
+        .map_err(|error| match error.as_db_error() {
+            Some(database) => format!("{}: {}", database.code().code(), database.message()),
+            None => error.to_string(),
+        })?;
+    let stored: bool = row.get("stored");
+    let serving: bool = row.get("serving");
+    match (stored, serving) {
+        (true, _) => Ok(Outcome::Stored),
+        (false, false) => Ok(Outcome::NotServed),
+        (false, true) => Err("the store statement wrote no row".to_string()),
+    }
 }

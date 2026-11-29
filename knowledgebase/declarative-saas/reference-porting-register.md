@@ -182,10 +182,15 @@ register does not waive upstream obligations.
   description and not by `initialize`, which Donat answers before it knows the
   caller.
 - Destination: `crates/server/src/mcp/context/memory.rs` (`store_query_def`,
-  `call`), published by `context.store_query` in `mcp.yaml`. **Planned** — the
-  record precedes the code, as the admission rule requires.
+  `split_tags`, `call`), published by `context.store_query` in `mcp.yaml`.
+  **Landed**; this record preceded the code, as the admission rule requires.
 - First Donat test: fixture
-  `fixtures/mcp/stored_queries/tools_list_store_query_user.yaml`.
+  `fixtures/mcp/stored_queries/tools_list_store_query_user.yaml`, run by
+  donat-conformance `mcp_stored_queries::mcp_stored_queries_tool`, and
+  `mcp_stored_queries::store_query_is_listed_after_the_read_tools_for_a_role_that_may_store`.
+  Both failed in the red run recorded under PORT-2026-010: the role was
+  listed the five read tools and its three business tools, and no
+  `store_query`.
 
 ### WRENAI-STORE-SOURCE — behavior-only
 
@@ -621,10 +626,36 @@ they test, not before it, and are green evidence only.
   as one superseded row, and an earlier superseded row of the question is
   removed; a ceiling per caller, at which the least recently stored pair is
   evicted; an expiry; the registry's serving gate in a tenanted deployment.
-  The embedding (390-392) is not ported.
+  The embedding (390-392) is not ported. One thing the SQL form needed that
+  the source does not: the parts of a statement with several writes run in no
+  promised order, and a row one part has changed is skipped by a later part
+  that tries to lock it — so the upsert is made to read the part that copies
+  the old call, which reads the part that locks it. Without that the copy was
+  never kept (measured against Postgres 16 before the statement was written
+  this way).
 - Red test: donat-conformance
-  `mcp_stored_queries::the_same_question_updates_in_place_and_keeps_one_previous_call`
-- Green evidence: **planned** — recorded when the statement lands.
+  `mcp_stored_queries::the_same_question_updates_in_place_and_keeps_one_previous_call`.
+  Red run, on 2026-11-29, against the engine as the previous slice left it —
+  the declaration loaded and checked, no tool: `cargo test -p
+  donat-conformance --test it mcp_stored_queries:: -- --test-threads=4` —
+  `test result: FAILED. 9 passed; 13 failed`. The nine were the deploy-time
+  cases and `store_query_is_absent_without_the_block`; every test that calls
+  the tool failed on its first call with `unknown tool`, and the listing test
+  on a list without `store_query`.
+- Green evidence: the same command on 2026-11-29 — `test result: ok. 22
+  passed; 0 failed; 0 ignored; 0 measured; 368 filtered out`, among them
+  `the_same_question_updates_in_place_and_keeps_one_previous_call`,
+  `an_identical_store_keeps_no_copy`,
+  `two_concurrent_first_stores_make_one_pair`,
+  `the_two_hundred_and_first_question_evicts_the_oldest` and
+  `a_suspended_tenant_stores_nothing`; and `cargo test -p donat-server --lib
+  mcp::context` — `test result: ok. 98 passed; 0 failed; 0 ignored; 0
+  measured; 513 filtered out`, among them the reviewed snapshots
+  `the_store_statement_untenanted` and `the_store_statement_tenanted`; and
+  the whole contract binary, which a new engine migration touches, `cargo
+  test -p donat-conformance --test it -- --test-threads=8` — `test result:
+  ok. 390 passed; 0 failed`. The unit tests of the statement were written
+  before it and first run after it; they are green evidence only.
 - Reviewer: pending — the independent review of the whole feature range
   (CLAUDE.md, "Quality Review at Feature Completion")
 
@@ -678,16 +709,20 @@ they test, not before it, and are green evidence only.
   (SHA-256: 9bb6297d03dc5f4e8b8f40b73482c384a9049d6b4c77c166881f590dbb10b25f)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
 - Destination: the `store_query` description in
-  crates/server/src/mcp/context/memory.rs; later,
-  plugins/donat/skills/donat-api-surfaces/SKILL.md
+  crates/server/src/mcp/context/memory.rs (`store_query_def`) — **landed**;
+  plugins/donat/skills/donat-api-surfaces/SKILL.md — **planned**, with the
+  skills of the stored queries
 - Adaptation: prose, re-expressed for a tool call — store by default once a
   call answered a clear question; not when it failed, the answer was wrong,
   the call was exploratory, there was no question, or the user declined; the
   question in the user's own words. No sentence is copied. The automatic
   detection of an exploratory query is not ported: it reads SQL.
 - Red test: fixture
-  `fixtures/mcp/stored_queries/tools_list_store_query_user.yaml`
-- Green evidence: **planned** — recorded when the tool definition lands.
+  `fixtures/mcp/stored_queries/tools_list_store_query_user.yaml`, which pins
+  the description word for word (the red run recorded under PORT-2026-010).
+- Green evidence: the conformance run recorded under PORT-2026-010, in which
+  `mcp_stored_queries_tool` checks that fixture; and donat-server
+  `mcp::context::tests::the_write_tool_says_what_it_does`.
 - Reviewer: pending — as PORT-2026-010
 
 ### Not ported

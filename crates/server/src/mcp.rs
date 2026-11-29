@@ -2240,6 +2240,11 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     } else {
         Vec::new()
     };
+    // The one context tool that writes, for a role `context.store_query`
+    // admits: after the five that read, before what the deployment published.
+    if context::stores(state, &engine, &session.role) {
+        tools.push(context::store_query_def());
+    }
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
@@ -2649,6 +2654,11 @@ async fn call_configured_tool(
     name: &str,
     params: &Json,
 ) -> Json {
+    // The one context tool that writes waits on the database, so it takes its
+    // own snapshot of the engine and is answered before the lock below is.
+    if let Some(result) = context::call_store_query(state, session, name, params).await {
+        return result;
+    }
     let (saved, table_operation, inherited_roles) = {
         let engine = state.engine.read().await;
         let metadata = &engine.metadata;

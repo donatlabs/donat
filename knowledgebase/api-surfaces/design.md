@@ -115,6 +115,19 @@ is not refused at load for a line break or a hidden character, it is folded
 and cleaned where it is served. See
 [[decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]].
 
+**What the agent remembers.** `context.store_query` in the same section names
+the roles that get a sixth tool, `store_query`, and its only write: it records
+a question with the published tool call that answered it. The call is proven
+for the caller's role before anything is written, by the proof a worked
+example passes at deploy time. The pair is kept in the engine's own table,
+`donat.stored_query`, keyed by the role, the person and the tenant the
+verified session names — no argument names any of them — in one statement
+that updates the same question in place, keeps the call it replaces once,
+and makes room at the caller's ceiling. Serving stored pairs back through
+`recall_queries` and `list_stored_queries`, their expiry sweep and the
+operator's commands are the slices after this one. See
+[[decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]].
+
 **Tool names.** The engine accepts any unique tool name, a dot included. The
 examples and the skills use only letters, digits and underscores, at most 64
 characters (`catalogue_search`), because at least one widely used client

@@ -1,0 +1,33 @@
+description: >
+  A stored pair belongs to a person. A request whose session carries no
+  X-Donat-User-Id — the variable `context.store_query.subject` names by
+  default — has nobody to keep it for, and stores nothing.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 66
+  method: tools/call
+  params:
+    name: store_query
+    arguments:
+      nl_query: Which pets have we sold?
+      tool: pets_lookup
+      arguments:
+        columns: [id, name]
+        where:
+          status:
+            _eq: sold
+        order_by:
+          id: asc
+response:
+  jsonrpc: "2.0"
+  id: 66
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "store_query needs to know who is storing: the request carries no x-donat-user-id"

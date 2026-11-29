@@ -1,0 +1,75 @@
+---
+source: crates/server/src/mcp/context/tests.rs
+expression: store.statement()
+---
+with old as (
+    select tool, arguments, tags, created_at, stored_at, expires_at
+    from donat.stored_query
+    where id = $1::uuid
+    for update
+),
+serving as (
+    select exists (
+        select 1 from "public"."store" r
+        where r."id" = ($4::text)::"uuid"
+          and r."state"::text = any ($11::text[])
+    ) as ok
+),
+live as (
+    select count(*) as n
+    from donat.stored_query
+    where role = $2::text and subject = $3::text and tenant = $4::text
+      and superseded_at is null and expires_at > now()
+),
+history as (
+    insert into donat.stored_query
+        (id, role, subject, tenant, question, tool, arguments, tags,
+         created_at, stored_at, expires_at, superseded_at)
+    select gen_random_uuid(), $2::text, $3::text, $4::text, $5::text,
+           o.tool, o.arguments, o.tags,
+           o.created_at, o.stored_at, o.expires_at, now()
+    from old o, serving s
+    where s.ok
+      and (o.tool, o.arguments, o.tags)
+          is distinct from ($6::text, $7::jsonb, $8::text[])
+    returning id
+),
+written as (
+    insert into donat.stored_query
+        (id, role, subject, tenant, question, tool, arguments, tags,
+         stored_at, expires_at)
+    select $1::uuid, $2::text, $3::text, $4::text, $5::text,
+           $6::text, $7::jsonb, $8::text[],
+           now(), now() + make_interval(days => $10::int)
+    from serving s
+    where s.ok
+      and (select count(*) from history) >= 0
+    on conflict (id) do update
+        set tool = excluded.tool,
+            arguments = excluded.arguments,
+            tags = excluded.tags,
+            stored_at = excluded.stored_at,
+            expires_at = excluded.expires_at
+    returning id
+),
+pruned as (
+    delete from donat.stored_query
+    where role = $2::text and subject = $3::text and tenant = $4::text
+      and question = $5::text
+      and superseded_at is not null
+      and exists (select 1 from history)
+),
+evicted as (
+    delete from donat.stored_query
+    where id = (
+            select id from donat.stored_query
+            where role = $2::text and subject = $3::text and tenant = $4::text
+              and superseded_at is null and expires_at > now()
+            order by stored_at, id
+            limit 1)
+      and not exists (select 1 from old o where o.expires_at > now())
+      and (select n from live) >= $9::bigint
+      and (select ok from serving)
+)
+select exists (select 1 from written) as stored,
+       (select ok from serving) as serving

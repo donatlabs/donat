@@ -1,0 +1,27 @@
+description: >
+  A tool nobody published is refused in the words a tool published to another
+  role is refused in, so store_query cannot be asked which tools exist.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 62
+  method: tools/call
+  params:
+    name: store_query
+    arguments:
+      nl_query: Which pets are called Rex?
+      tool: pets_archive
+      arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 62
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "tool `pets_archive` is not published to role `user`"

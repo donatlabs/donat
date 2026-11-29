@@ -19,7 +19,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use donat_conformance::{engine_binary, fixture_root, pg_admin_url};
+use donat_conformance::{
+    FixtureColumn, FixtureColumnType, Running, Suite, TableFixture, Transport, engine_binary,
+    fixture_root, pg_admin_url,
+};
+use donat_metadata::McpMetadata;
+use serde_json::{Value as Json, json};
 
 /// `user` reads everything, `viewer` reads a pet's id and name.
 const TABLES: &str = "
@@ -470,4 +475,1112 @@ fn engine_refuses_to_publish_store_query_to_the_unauthorized_role() {
     let output = refused_boot(&dir, &db, "user");
     let expected = "context.store_query is published to `user`, the role an unauthenticated request runs as; a stored query belongs to a person";
     assert!(output.contains(expected), "{expected}\n---\n{output}");
+}
+
+// --------------------------------------------------------- the store tool
+
+/// Where the stored-query fixtures live, under the fixture root.
+const STORED: &str = "mcp/stored_queries";
+
+/// What the served deployment publishes: a saved query for both roles, a
+/// second saved query and a table tool for `user`, a table tool for `viewer`,
+/// the context tools for both — and `store_query` for `user` alone.
+const SERVED_MCP: &str = "\
+tools:
+  - name: pets_available
+    description: List available pets by id.
+    source: { saved_query: { collection: agent, query: AvailablePets } }
+    permissions: [user, viewer]
+    arguments: { limit: Maximum number of pets. }
+  - name: pets_by_category
+    description: List the pets of one category.
+    source: { saved_query: { collection: agent, query: PetsByCategory } }
+    permissions: [user]
+    arguments: { category: The category's name. }
+table_tools:
+  - table: { schema: public, name: pet }
+    operations:
+      - { operation: query, name: pets_lookup, description: Search pets with a filter., permissions: [user] }
+      - { operation: query, name: pets_lookup_viewer, description: Search pets by name., permissions: [viewer] }
+context:
+  permissions: [user, viewer]
+  instructions: Pets are identified by id.
+  store_query:
+    permissions: [user]
+";
+
+/// The deployment the stored-query fixtures run against, with `mcp` as its
+/// `mcp.yaml`, not yet started.
+fn served_with(suite: &str, mcp: &str) -> Running {
+    let s = Suite::new(suite).start();
+    s.setup_v1q(&format!("{STORED}/setup.yaml"));
+    s.set_mcp_metadata(serde_yaml::from_str::<McpMetadata>(mcp).expect("mcp.yaml parses"));
+    s
+}
+
+fn served(suite: &str) -> Running {
+    served_with(suite, SERVED_MCP)
+}
+
+/// A request as `role`, made by the person `subject` when there is one.
+fn as_person(role: &str, subject: Option<&str>) -> Vec<(String, String)> {
+    let mut headers = vec![("X-Donat-Role".to_string(), role.to_string())];
+    if let Some(subject) = subject {
+        headers.push(("X-Donat-User-Id".to_string(), subject.to_string()));
+    }
+    headers
+}
+
+/// Call `store_query` with `headers` and return the JSON-RPC `result`.
+#[track_caller]
+fn store_with(s: &Running, headers: &[(String, String)], arguments: Json) -> Json {
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "store_query", "arguments": arguments }
+        }),
+        headers,
+    );
+    assert_eq!(status, 200, "{response}");
+    assert!(response.get("error").is_none(), "{response}");
+    response["result"].clone()
+}
+
+/// The path of a pair `role`, as `subject`, stores: the call must succeed.
+#[track_caller]
+fn stored_path(s: &Running, role: &str, subject: &str, arguments: Json) -> String {
+    let result = store_with(s, &as_person(role, Some(subject)), arguments);
+    assert_eq!(result["isError"], json!(false), "{result}");
+    result["structuredContent"]["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a store returns its path: {result}"))
+        .to_string()
+}
+
+/// The message of a refusal: the call must fail, with no structured result.
+#[track_caller]
+fn message_of(result: &Json) -> String {
+    assert_eq!(result["isError"], json!(true), "{result}");
+    assert!(
+        result.get("structuredContent").is_none(),
+        "a refusal carries no structured result: {result}"
+    );
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a refusal carries its message as text: {result}"))
+        .to_string()
+}
+
+/// What `role`, as `subject`, is refused with.
+#[track_caller]
+fn refusal(s: &Running, role: &str, subject: Option<&str>, arguments: Json) -> String {
+    message_of(&store_with(s, &as_person(role, subject), arguments))
+}
+
+/// A question, the call `pets_lookup` accepts from `user`, and no tags.
+fn sold(question: &str) -> Json {
+    json!({
+        "nl_query": question,
+        "tool": "pets_lookup",
+        "arguments": { "where": { "status": { "_eq": "sold" } } }
+    })
+}
+
+fn database(s: &Running) -> postgres::Client {
+    postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect to the suite database")
+}
+
+/// How many rows `donat.stored_query` holds, live and superseded.
+fn rows(s: &Running) -> i64 {
+    database(s)
+        .query_one("SELECT count(*) FROM donat.stored_query", &[])
+        .expect("count the stored queries")
+        .get(0)
+}
+
+/// One row of `donat.stored_query` as the tests read it.
+#[derive(Debug, PartialEq)]
+struct Pair {
+    path: String,
+    role: String,
+    subject: String,
+    tenant: String,
+    question: String,
+    tool: String,
+    arguments: Json,
+    tags: Vec<String>,
+    superseded: bool,
+}
+
+/// Every row, live ones first, then by question and by the call.
+fn pairs(s: &Running) -> Vec<Pair> {
+    database(s)
+        .query(
+            "SELECT id::text, role, subject, tenant, question, tool, arguments::text, tags, \
+                    superseded_at IS NOT NULL \
+             FROM donat.stored_query \
+             ORDER BY superseded_at IS NOT NULL, question, arguments::text",
+            &[],
+        )
+        .expect("read the stored queries")
+        .into_iter()
+        .map(|row| Pair {
+            path: format!("stored_queries/{}", row.get::<_, String>(0)),
+            role: row.get(1),
+            subject: row.get(2),
+            tenant: row.get(3),
+            question: row.get(4),
+            tool: row.get(5),
+            arguments: serde_json::from_str(&row.get::<_, String>(6)).expect("arguments are JSON"),
+            tags: row.get(7),
+            superseded: row.get(8),
+        })
+        .collect()
+}
+
+/// The names `tools/list` gives `role`, in order.
+#[track_caller]
+fn listed_tools(s: &Running, role: &str) -> Vec<String> {
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        &as_person(role, None),
+    );
+    assert_eq!(status, 200, "{response}");
+    response["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list returns a list: {response}"))
+        .iter()
+        .map(|tool| {
+            tool["name"]
+                .as_str()
+                .expect("a tool has a name")
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn mcp_stored_queries_tool() {
+    let s = served("mcp_stored_queries_tool");
+
+    for fixture in [
+        "tools_list_store_query_user.yaml",
+        "tools_list_store_query_viewer.yaml",
+        "store_query_tool_not_published_rejected.yaml",
+        "store_query_unknown_tool_rejected.yaml",
+        "store_query_arguments_refused_rejected.yaml",
+        "store_query_context_tool_rejected.yaml",
+        "store_query_unknown_argument_rejected.yaml",
+        "store_query_without_subject_rejected.yaml",
+        "store_query_role_without_tool_rejected.yaml",
+    ] {
+        s.check_query_f(&format!("{STORED}/{fixture}"), Transport::Http);
+    }
+    // Every case so far was a refusal, and a refusal writes nothing.
+    assert_eq!(rows(&s), 0);
+
+    s.check_query_f(
+        &format!("{STORED}/store_query_stores.yaml"),
+        Transport::Http,
+    );
+    // What was kept is what was sent, for the caller the session named: the
+    // question, the call, the tags split on commas — and nothing an argument
+    // could have said about whose it is.
+    assert_eq!(
+        pairs(&s),
+        [Pair {
+            path: "stored_queries/714e864d-94d8-8f43-af9a-5824add3a658".to_string(),
+            role: "user".to_string(),
+            subject: "alice".to_string(),
+            tenant: String::new(),
+            question: "Which pets have we sold?".to_string(),
+            tool: "pets_lookup".to_string(),
+            arguments: json!({
+                "columns": ["id", "name"],
+                "where": { "status": { "_eq": "sold" } },
+                "order_by": { "id": "asc" }
+            }),
+            tags: vec!["inventory".to_string(), "sales".to_string()],
+            superseded: false,
+        }]
+    );
+    // It expires ninety days after it was stored.
+    let days: f64 = database(&s)
+        .query_one(
+            "SELECT extract(epoch FROM expires_at - stored_at)::float8 / 86400 \
+             FROM donat.stored_query",
+            &[],
+        )
+        .expect("read the expiry")
+        .get(0);
+    assert!((days - 90.0).abs() < 0.1, "expires after {days} days");
+
+    s.teardown_v1q(&format!("{STORED}/teardown.yaml"));
+}
+
+#[test]
+fn store_query_is_listed_after_the_read_tools_for_a_role_that_may_store() {
+    let s = served("mcp_stored_queries_listing");
+    assert_eq!(
+        listed_tools(&s, "user"),
+        [
+            "get_instructions",
+            "recall_queries",
+            "list_stored_queries",
+            "describe_schema",
+            "get_context",
+            "store_query",
+            "pets_available",
+            "pets_by_category",
+            "pets_lookup",
+        ]
+    );
+    assert_eq!(
+        listed_tools(&s, "viewer"),
+        [
+            "get_instructions",
+            "recall_queries",
+            "list_stored_queries",
+            "describe_schema",
+            "get_context",
+            "pets_available",
+            "pets_lookup_viewer",
+        ]
+    );
+    assert_eq!(listed_tools(&s, "status_viewer"), Vec::<String>::new());
+}
+
+#[test]
+fn store_query_is_absent_without_the_block() {
+    // The context tools are published and nobody may store: the name is not
+    // a tool at all, for any role, as it is not in a deployment with no
+    // `context:` section.
+    let without = SERVED_MCP.replace("  store_query:\n    permissions: [user]\n", "");
+    assert_ne!(without, SERVED_MCP);
+    let s = served_with("mcp_stored_queries_absent", &without);
+    for role in ["user", "viewer"] {
+        assert!(
+            !listed_tools(&s, role).contains(&"store_query".to_string()),
+            "{role}"
+        );
+        assert_eq!(
+            refusal(&s, role, Some("alice"), sold("Which pets have we sold?")),
+            "unknown tool",
+            "{role}"
+        );
+    }
+    assert_eq!(rows(&s), 0);
+}
+
+#[test]
+fn every_store_query_refusal_says_why() {
+    let s = served("mcp_stored_queries_refusals");
+    let question = "Which pets have we sold?";
+    let call = |change: &dyn Fn(&mut Json)| {
+        let mut arguments = sold(question);
+        change(&mut arguments);
+        arguments
+    };
+    let cases: Vec<(Json, String)> = vec![
+        // An argument the tool does not declare — a scope least of all.
+        (
+            call(&|a| a["role"] = json!("viewer")),
+            "unknown argument".to_string(),
+        ),
+        (
+            call(&|a| a["tenant"] = json!("tenant-beta")),
+            "unknown argument".to_string(),
+        ),
+        // The question.
+        (
+            json!({ "tool": "pets_lookup", "arguments": {} }),
+            "nl_query must be a non-empty string".to_string(),
+        ),
+        (
+            call(&|a| a["nl_query"] = json!(7)),
+            "nl_query must be a non-empty string".to_string(),
+        ),
+        (
+            call(&|a| a["nl_query"] = json!("  \t ")),
+            "nl_query must be a non-empty string".to_string(),
+        ),
+        (
+            call(&|a| a["nl_query"] = json!("Which pets\nhave we sold?")),
+            "nl_query must be one line".to_string(),
+        ),
+        (
+            call(&|a| a["nl_query"] = json!("Which pets\u{2028}have we sold?")),
+            "nl_query must be one line".to_string(),
+        ),
+        (
+            call(&|a| a["nl_query"] = json!("x".repeat(513))),
+            "nl_query must be at most 512 bytes".to_string(),
+        ),
+        (
+            call(&|a| a["nl_query"] = json!("Which pets\u{202e} have we sold?")),
+            "nl_query contains a control or bidirectional formatting character".to_string(),
+        ),
+        (
+            call(&|a| a["nl_query"] = json!("Which pets\thave we sold?")),
+            "nl_query contains a control or bidirectional formatting character".to_string(),
+        ),
+        (
+            call(&|a| a["nl_query"] = json!("Which pets\u{200b} have we sold?")),
+            "nl_query contains an invisible character (U+200B)".to_string(),
+        ),
+        // The tool.
+        (
+            json!({ "nl_query": question, "arguments": {} }),
+            "tool must be a non-empty string".to_string(),
+        ),
+        (
+            call(&|a| a["tool"] = json!("")),
+            "tool must be a non-empty string".to_string(),
+        ),
+        (
+            call(&|a| a["tool"] = json!(["pets_lookup"])),
+            "tool must be a non-empty string".to_string(),
+        ),
+        (
+            call(&|a| a["tool"] = json!("pets\u{202e}lookup")),
+            "tool contains a control or bidirectional formatting character".to_string(),
+        ),
+        (
+            call(&|a| a["tool"] = json!("pets\u{e0041}lookup")),
+            "tool contains an invisible character (U+E0041)".to_string(),
+        ),
+        (
+            call(&|a| a["tool"] = json!("get_context")),
+            "tool `get_context` is one of the engine's context tools; name a published business tool"
+                .to_string(),
+        ),
+        (
+            call(&|a| a["tool"] = json!("store_query")),
+            "tool `store_query` is one of the engine's context tools; name a published business tool"
+                .to_string(),
+        ),
+        (
+            call(&|a| a["tool"] = json!("pets_lookup_viewer")),
+            "tool `pets_lookup_viewer` is not published to role `user`".to_string(),
+        ),
+        // The arguments.
+        (
+            json!({ "nl_query": question, "tool": "pets_lookup" }),
+            "arguments must be an object".to_string(),
+        ),
+        (
+            call(&|a| a["arguments"] = json!("where status is sold")),
+            "arguments must be an object".to_string(),
+        ),
+        (
+            call(&|a| a["arguments"] = json!([{ "limit": 1 }])),
+            "arguments must be an object".to_string(),
+        ),
+        (
+            // `{"where":{"name":{"_eq":"…"}}}` is 29 bytes around the value.
+            call(&|a| a["arguments"] = json!({ "where": { "name": { "_eq": "x".repeat(4_068) } } })),
+            "arguments is 4097 bytes; at most 4096 are allowed".to_string(),
+        ),
+        (
+            call(&|a| a["arguments"] = json!({ "where": { "name": { "_eq": "a\u{202e}b" } } })),
+            "arguments contains a control or bidirectional formatting character".to_string(),
+        ),
+        (
+            call(&|a| a["arguments"] = json!({ "where": { "name": { "_eq": "a\u{2060}b" } } })),
+            "arguments contains an invisible character (U+2060)".to_string(),
+        ),
+        // The tags.
+        (
+            call(&|a| a["tags"] = json!(["sales"])),
+            "tags must be a string".to_string(),
+        ),
+        (
+            call(&|a| {
+                a["tags"] = json!((0..17).map(|n| format!("t{n}")).collect::<Vec<_>>().join(","))
+            }),
+            "tags holds 17 tags; at most 16 are allowed".to_string(),
+        ),
+        (
+            call(&|a| a["tags"] = json!("sales, two words")),
+            "tag `two words` must be 1 to 32 letters, digits, `-` or `_`".to_string(),
+        ),
+        // The proof: what the tool itself would answer the caller's role.
+        (
+            call(&|a| a["arguments"] = json!({ "where": { "order_item_id": { "_eq": 1 } } })),
+            "tool `pets_lookup` refuses these arguments for role `user`: 'where' contains unknown relationship"
+                .to_string(),
+        ),
+        (
+            call(&|a| a["arguments"] = json!({ "page": 2 })),
+            "tool `pets_lookup` refuses these arguments for role `user`: unknown argument"
+                .to_string(),
+        ),
+        (
+            json!({
+                "nl_query": "Which pets are available?",
+                "tool": "pets_available",
+                "arguments": { "limit": "two", "status": "available" }
+            }),
+            "tool `pets_available` has no argument `status` (declared: limit); argument `limit` of tool `pets_available` must be an integer"
+                .to_string(),
+        ),
+        (
+            json!({
+                "nl_query": "Which dogs do we have?",
+                "tool": "pets_by_category",
+                "arguments": {}
+            }),
+            "tool `pets_by_category` requires argument `category`".to_string(),
+        ),
+    ];
+    for (arguments, expected) in &cases {
+        assert_eq!(
+            &refusal(&s, "user", Some("alice"), arguments.clone()),
+            expected,
+            "{arguments}"
+        );
+    }
+
+    // What follows the colon in a proof's refusal is what the tool itself
+    // answers the same call: the proof is the call path, not a copy of it.
+    let (status, live) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "pets_lookup",
+                "arguments": { "where": { "order_item_id": { "_eq": 1 } } }
+            }
+        }),
+        &as_person("user", Some("alice")),
+    );
+    assert_eq!(status, 200, "{live}");
+    assert_eq!(
+        message_of(&live["result"]),
+        "'where' contains unknown relationship"
+    );
+
+    // A call nothing above refuses still needs somebody to keep it for.
+    for nobody in [None, Some("")] {
+        assert_eq!(
+            refusal(&s, "user", nobody, sold(question)),
+            "store_query needs to know who is storing: the request carries no x-donat-user-id",
+            "{nobody:?}"
+        );
+    }
+    // A role that was not given the tool is told that and nothing else,
+    // whatever it sends.
+    for arguments in [sold(question), json!({ "role": "user" }), json!({})] {
+        assert_eq!(
+            refusal(&s, "viewer", Some("alice"), arguments.clone()),
+            "tool is not available for this role",
+            "{arguments}"
+        );
+    }
+
+    // None of it wrote a row.
+    assert_eq!(rows(&s), 0);
+
+    // The widest question and the largest arguments are stored.
+    stored_path(
+        &s,
+        "user",
+        "alice",
+        json!({
+            "nl_query": "é".repeat(256),
+            "tool": "pets_lookup",
+            "arguments": { "where": { "name": { "_eq": "x".repeat(4_067) } } },
+            "tags": " a, ,b ,"
+        }),
+    );
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].tags, ["a", "b"]);
+    // An optional argument given as null is one that was not given.
+    let mut untagged = sold(question);
+    untagged["tags"] = Json::Null;
+    stored_path(&s, "user", "alice", untagged);
+    assert_eq!(rows(&s), 2);
+}
+
+#[test]
+fn an_unknown_tool_and_a_hidden_one_are_refused_alike() {
+    let s = served("mcp_stored_queries_oracle");
+    let attempt = |tool: &str| {
+        store_with(
+            &s,
+            &as_person("user", Some("alice")),
+            json!({ "nl_query": "Which pets are called Rex?", "tool": tool, "arguments": {} }),
+        )
+    };
+    // `pets_lookup_viewer` is published to another role; `pets_archive` to
+    // nobody. The two answers differ in the name the caller sent and in
+    // nothing else, so the tool cannot be used to ask which tools exist.
+    let hidden = attempt("pets_lookup_viewer");
+    let unknown = attempt("pets_archive");
+    assert_eq!(
+        message_of(&hidden),
+        "tool `pets_lookup_viewer` is not published to role `user`"
+    );
+    assert_eq!(
+        message_of(&unknown),
+        "tool `pets_archive` is not published to role `user`"
+    );
+    let renamed: Json = serde_json::from_str(
+        &serde_json::to_string(&hidden)
+            .expect("a result serializes")
+            .replace("pets_lookup_viewer", "pets_archive"),
+    )
+    .expect("a result parses");
+    assert_eq!(renamed, unknown);
+    assert_eq!(rows(&s), 0);
+}
+
+#[test]
+fn store_query_text_is_the_json_of_the_structured_result() {
+    let s = served("mcp_stored_queries_text");
+    let result = store_with(
+        &s,
+        &as_person("user", Some("alice")),
+        sold("Which pets have we sold?"),
+    );
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(
+        result["structuredContent"],
+        json!({ "path": "stored_queries/714e864d-94d8-8f43-af9a-5824add3a658" })
+    );
+    let content = result["content"].as_array().expect("content");
+    assert_eq!(content.len(), 1, "{result}");
+    assert_eq!(content[0]["type"], json!("text"));
+    let text = content[0]["text"].as_str().expect("text");
+    assert_eq!(
+        serde_json::from_str::<Json>(text).expect("the text is JSON"),
+        result["structuredContent"]
+    );
+}
+
+#[test]
+fn a_pair_is_kept_for_the_role_and_the_person_the_session_names() {
+    let s = served("mcp_stored_queries_owner");
+    let question = "Which pets have we sold?";
+    let alice = stored_path(&s, "user", "alice", sold(question));
+    let bob = stored_path(&s, "user", "bob", sold(question));
+    // The same question from two people is two pairs, each its owner's.
+    assert_ne!(alice, bob);
+    assert_eq!(alice, "stored_queries/714e864d-94d8-8f43-af9a-5824add3a658");
+    let kept = pairs(&s);
+    let owners: Vec<(&str, &str, &str, &str)> = kept
+        .iter()
+        .map(|pair| {
+            (
+                pair.path.as_str(),
+                pair.role.as_str(),
+                pair.subject.as_str(),
+                pair.tenant.as_str(),
+            )
+        })
+        .collect();
+    let mut expected = vec![
+        (alice.as_str(), "user", "alice", ""),
+        (bob.as_str(), "user", "bob", ""),
+    ];
+    expected.sort();
+    let mut actual = owners.clone();
+    actual.sort();
+    assert_eq!(actual, expected);
+    // The space around a question is not part of it: the same pair.
+    assert_eq!(
+        stored_path(&s, "user", "alice", sold(&format!("  {question} \n"))),
+        alice
+    );
+    assert_eq!(rows(&s), 2);
+}
+
+#[test]
+fn the_same_question_updates_in_place_and_keeps_one_previous_call() {
+    let s = served("mcp_stored_queries_supersede");
+    let question = "Which pets have we sold?";
+    let with_status = |status: &str| {
+        json!({
+            "nl_query": question,
+            "tool": "pets_lookup",
+            "arguments": { "where": { "status": { "_eq": status } } },
+            "tags": status
+        })
+    };
+    let arguments = |status: &str| json!({ "where": { "status": { "_eq": status } } });
+
+    let path = stored_path(&s, "user", "alice", with_status("sold"));
+    assert_eq!(rows(&s), 1);
+
+    // Another call for the same question: the pair is updated where it is,
+    // and the call it replaces is kept beside it, superseded.
+    assert_eq!(
+        stored_path(&s, "user", "alice", with_status("pending")),
+        path
+    );
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(
+        (&kept[0].path, &kept[0].arguments, kept[0].superseded),
+        (&path, &arguments("pending"), false)
+    );
+    assert_eq!(kept[0].tags, ["pending"]);
+    assert_eq!(
+        (&kept[1].arguments, kept[1].superseded),
+        (&arguments("sold"), true)
+    );
+    assert_eq!(kept[1].tags, ["sold"]);
+    assert_ne!(kept[1].path, path, "a superseded copy has an id of its own");
+    assert_eq!(
+        (
+            kept[1].role.as_str(),
+            kept[1].subject.as_str(),
+            kept[1].question.as_str()
+        ),
+        ("user", "alice", question)
+    );
+
+    // A third: one version back and no more. The first call is gone.
+    assert_eq!(
+        stored_path(&s, "user", "alice", with_status("available")),
+        path
+    );
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(
+        (&kept[0].path, &kept[0].arguments, kept[0].superseded),
+        (&path, &arguments("available"), false)
+    );
+    assert_eq!(
+        (&kept[1].arguments, kept[1].superseded),
+        (&arguments("pending"), true)
+    );
+
+    // The pair keeps the day it was first stored.
+    let (first, last): (f64, f64) = {
+        let row = database(&s)
+            .query_one(
+                "SELECT extract(epoch FROM created_at)::float8, \
+                        extract(epoch FROM stored_at)::float8 \
+                 FROM donat.stored_query WHERE superseded_at IS NULL",
+                &[],
+            )
+            .expect("read the live pair");
+        (row.get(0), row.get(1))
+    };
+    assert!(first < last, "created {first}, last stored {last}");
+
+    // Another person's pair for the same question is nothing to do with it.
+    stored_path(&s, "user", "bob", with_status("sold"));
+    assert_eq!(rows(&s), 3);
+}
+
+#[test]
+fn an_identical_store_keeps_no_copy() {
+    let s = served("mcp_stored_queries_identical");
+    let question = "Which pets have we sold?";
+    let path = stored_path(&s, "user", "alice", sold(question));
+    let stored_at = |s: &Running| -> f64 {
+        database(s)
+            .query_one(
+                "SELECT extract(epoch FROM stored_at)::float8 FROM donat.stored_query",
+                &[],
+            )
+            .expect("read the pair")
+            .get(0)
+    };
+    let first = stored_at(&s);
+
+    assert_eq!(stored_path(&s, "user", "alice", sold(question)), path);
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(!kept[0].superseded);
+    // Nothing was copied, and the pair is as fresh as its last store.
+    assert!(stored_at(&s) > first);
+
+    // The tags are part of what is stored: other tags are another version.
+    let mut tagged = sold(question);
+    tagged["tags"] = json!("sales");
+    assert_eq!(stored_path(&s, "user", "alice", tagged), path);
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(kept[0].tags, ["sales"]);
+    assert!(kept[1].superseded && kept[1].tags.is_empty(), "{kept:?}");
+}
+
+#[test]
+fn two_concurrent_first_stores_make_one_pair() {
+    let s = served("mcp_stored_queries_concurrent");
+    let url = format!("{}/mcp", s.base_url());
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "store_query", "arguments": sold("Which pets have we sold?") }
+    });
+    let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let callers: Vec<_> = (0..8)
+        .map(|_| {
+            let (url, body, start) = (url.clone(), body.clone(), start.clone());
+            std::thread::spawn(move || {
+                let http = reqwest::blocking::Client::new();
+                start.wait();
+                let response: Json = http
+                    .post(url)
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2025-06-18")
+                    .header("X-Donat-Role", "user")
+                    .header("X-Donat-User-Id", "alice")
+                    .json(&body)
+                    .send()
+                    .expect("the request is answered")
+                    .json()
+                    .expect("the answer is JSON");
+                response["result"].clone()
+            })
+        })
+        .collect();
+    for caller in callers {
+        let result = caller.join().expect("a caller finishes");
+        // Whoever came second met the first on the pair's id and updated it:
+        // nobody is refused.
+        assert_eq!(result["isError"], json!(false), "{result}");
+        assert_eq!(
+            result["structuredContent"]["path"],
+            json!("stored_queries/714e864d-94d8-8f43-af9a-5824add3a658")
+        );
+    }
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(!kept[0].superseded);
+}
+
+#[test]
+fn the_two_hundred_and_first_question_evicts_the_oldest() {
+    let s = served("mcp_stored_queries_ceiling");
+    let question = |n: usize| format!("Which pets have we sold, asked for the {n}th time?");
+    for n in 0..200 {
+        stored_path(&s, "user", "alice", sold(&question(n)));
+    }
+    assert_eq!(rows(&s), 200);
+    // Bob's pairs are not Alice's ceiling.
+    stored_path(&s, "user", "bob", sold(&question(0)));
+    assert_eq!(rows(&s), 201);
+
+    // Storing a question Alice already holds displaces nothing.
+    let mut again = sold(&question(7));
+    again["tags"] = json!("again");
+    stored_path(&s, "user", "alice", again);
+    let alices = |s: &Running| -> Vec<String> {
+        database(s)
+            .query(
+                "SELECT question FROM donat.stored_query \
+                 WHERE subject = 'alice' AND superseded_at IS NULL ORDER BY stored_at, id",
+                &[],
+            )
+            .expect("read Alice's pairs")
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+    assert_eq!(alices(&s).len(), 200);
+    assert_eq!(alices(&s)[0], question(0));
+
+    // The 201st question takes the place of the one stored longest ago.
+    stored_path(&s, "user", "alice", sold(&question(200)));
+    let held = alices(&s);
+    assert_eq!(held.len(), 200);
+    assert!(!held.contains(&question(0)), "the oldest pair was evicted");
+    assert_eq!(held[0], question(1));
+    assert_eq!(held[199], question(200));
+    // Bob still holds his.
+    let bobs: i64 = database(&s)
+        .query_one(
+            "SELECT count(*) FROM donat.stored_query WHERE subject = 'bob'",
+            &[],
+        )
+        .expect("count Bob's pairs")
+        .get(0);
+    assert_eq!(bobs, 1);
+}
+
+// ---------------------------------------------------------------- tenancy
+
+const SECRET: &str = "stored-queries-conformance-secret-32b+";
+const ALPHA: &str = "tenant-alpha";
+const BETA: &str = "tenant-beta";
+
+/// A token for `subject` acting as `role` in `tenant`. The claim is left out
+/// entirely when there is no tenant, which is what a misconfigured mapping
+/// produces.
+fn token_for(role: &str, tenant: Option<&str>, subject: &str) -> Vec<(String, String)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is past 1970")
+        .as_secs();
+    let mut claims = json!({
+        "sub": subject,
+        "iat": now,
+        "exp": now + 3600,
+        "roles": [role],
+    });
+    if let Some(tenant) = tenant {
+        claims["tenant"] = json!(tenant);
+    }
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .expect("signing jwt");
+    vec![("Authorization".to_string(), format!("Bearer {token}"))]
+}
+
+const STORE: &[FixtureColumn] = &[
+    FixtureColumn {
+        name: "id",
+        ty: FixtureColumnType::Text,
+        nullable: false,
+        primary_key: true,
+    },
+    FixtureColumn {
+        name: "status",
+        ty: FixtureColumnType::Text,
+        nullable: false,
+        primary_key: false,
+    },
+];
+
+const PRODUCT: &[FixtureColumn] = &[
+    FixtureColumn {
+        name: "id",
+        ty: FixtureColumnType::BigInt,
+        nullable: false,
+        primary_key: true,
+    },
+    FixtureColumn {
+        name: "tenant_id",
+        ty: FixtureColumnType::Text,
+        nullable: false,
+        primary_key: false,
+    },
+    FixtureColumn {
+        name: "name",
+        ty: FixtureColumnType::Text,
+        nullable: false,
+        primary_key: false,
+    },
+];
+
+/// Two tenants, both served, each with products; `staff` searches them
+/// through a published tool and may store.
+fn tenanted(name: &str) -> Running {
+    let s = Suite::new(name)
+        .env(
+            "DONAT_GRAPHQL_JWT_SECRET",
+            &json!({
+                "type": "HS256",
+                "key": SECRET,
+                "claims_map": {
+                    "x-donat-allowed-roles": { "path": "$.roles" },
+                    "x-donat-default-role": { "path": "$.roles[0]" },
+                    "x-donat-tenant-id": { "path": "$.tenant", "default": "" },
+                    "x-donat-user-id": { "path": "$.sub", "default": "" }
+                }
+            })
+            .to_string(),
+        )
+        .start();
+    s.install_table(&TableFixture {
+        name: "store",
+        columns: STORE,
+        rows: vec![
+            vec![json!(ALPHA), json!("active")],
+            vec![json!(BETA), json!("active")],
+        ],
+        role: "staff",
+        allow_aggregations: false,
+        mutations: false,
+    });
+    s.install_table(&TableFixture {
+        name: "product",
+        columns: PRODUCT,
+        rows: vec![
+            vec![json!(1), json!(ALPHA), json!("alpha-one")],
+            vec![json!(2), json!(BETA), json!("beta-one")],
+        ],
+        role: "staff",
+        allow_aggregations: false,
+        mutations: false,
+    });
+    s.set_tenancy(json!({
+        "source": "default",
+        "variable": "X-Donat-Tenant-Id",
+        "key": "tenant_id",
+        "registry": {
+            "table": { "schema": "{schema}", "name": "store" },
+            "key": "id",
+            "status": { "column": "status", "serving": ["active"] }
+        },
+        "keys": [{ "table": { "schema": "{schema}", "name": "store" }, "key": "id" }]
+    }));
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&format!(
+            "\
+table_tools:
+  - table: {{ schema: {schema}, name: product }}
+    operations:
+      - {{ operation: query, name: products_lookup, description: Search products., permissions: [staff] }}
+context:
+  permissions: [staff]
+  store_query:
+    permissions: [staff]
+",
+            schema = s.schema
+        ))
+        .expect("mcp.yaml parses"),
+    );
+    s
+}
+
+/// A question and the call `products_lookup` accepts from `staff`.
+fn products(question: &str) -> Json {
+    json!({
+        "nl_query": question,
+        "tool": "products_lookup",
+        "arguments": { "columns": ["id", "name"], "order_by": { "id": "asc" } }
+    })
+}
+
+#[test]
+fn a_tenanted_store_is_kept_for_the_tenant_the_token_names() {
+    let s = tenanted("mcp_stored_queries_tenants");
+    let question = "Which products do we sell?";
+    let in_tenant = |tenant: &str| {
+        let result = store_with(
+            &s,
+            &token_for("staff", Some(tenant), "person-a"),
+            products(question),
+        );
+        assert_eq!(result["isError"], json!(false), "{result}");
+        result["structuredContent"]["path"]
+            .as_str()
+            .expect("a store returns its path")
+            .to_string()
+    };
+    // The same person, the same role, the same question, in two tenants: two
+    // pairs. Neither was told which tenant by anything but the token.
+    let alpha = in_tenant(ALPHA);
+    let beta = in_tenant(BETA);
+    assert_ne!(alpha, beta);
+    let mut owners: Vec<(String, String, String)> = pairs(&s)
+        .into_iter()
+        .map(|pair| (pair.path, pair.subject, pair.tenant))
+        .collect();
+    owners.sort();
+    let mut expected = vec![
+        (alpha.clone(), "person-a".to_string(), ALPHA.to_string()),
+        (beta, "person-a".to_string(), BETA.to_string()),
+    ];
+    expected.sort();
+    assert_eq!(owners, expected);
+    // Storing it again in one tenant is that tenant's pair, updated.
+    assert_eq!(in_tenant(ALPHA), alpha);
+    assert_eq!(rows(&s), 2);
+}
+
+#[test]
+fn a_tenanted_store_without_a_tenant_claim_is_refused() {
+    let s = tenanted("mcp_stored_queries_no_tenant");
+    let result = store_with(
+        &s,
+        &token_for("staff", None, "person-a"),
+        products("Which products do we sell?"),
+    );
+    assert_eq!(
+        message_of(&result),
+        "this deployment is tenanted and the request carries no x-donat-tenant-id. A tenant is read from a verified token and from nothing else."
+    );
+    // Nor does an argument or a header stand in for the claim.
+    let mut headers = token_for("staff", None, "person-a");
+    headers.push(("X-Donat-Tenant-Id".to_string(), ALPHA.to_string()));
+    let result = store_with(&s, &headers, products("Which products do we sell?"));
+    assert_eq!(
+        message_of(&result),
+        "this deployment is tenanted and the request carries no x-donat-tenant-id. A tenant is read from a verified token and from nothing else."
+    );
+    assert_eq!(rows(&s), 0);
+}
+
+#[test]
+fn a_suspended_tenant_stores_nothing() {
+    let s = tenanted("mcp_stored_queries_suspended");
+    let question = "Which products do we sell?";
+    // While it is served, the tenant stores.
+    let result = store_with(
+        &s,
+        &token_for("staff", Some(BETA), "person-b"),
+        products(question),
+    );
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(rows(&s), 1);
+
+    database(&s)
+        .execute(
+            &format!(
+                "UPDATE {}.store SET status = 'suspended' WHERE id = $1",
+                s.schema
+            ),
+            &[&BETA],
+        )
+        .expect("suspend the tenant");
+
+    // Suspended, it stores nothing: not a new question, and not a new call
+    // for the one it holds.
+    for arguments in [
+        products("Which products are new?"),
+        json!({
+            "nl_query": question,
+            "tool": "products_lookup",
+            "arguments": { "columns": ["id"] }
+        }),
+    ] {
+        let result = store_with(&s, &token_for("staff", Some(BETA), "person-b"), arguments);
+        assert_eq!(
+            message_of(&result),
+            "nothing was stored: your tenant is not being served"
+        );
+    }
+    // A tenant the registry has never heard of is not served either.
+    let result = store_with(
+        &s,
+        &token_for("staff", Some("tenant-gamma"), "person-c"),
+        products(question),
+    );
+    assert_eq!(
+        message_of(&result),
+        "nothing was stored: your tenant is not being served"
+    );
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        kept[0].arguments,
+        json!({ "columns": ["id", "name"], "order_by": { "id": "asc" } })
+    );
+    assert!(!kept[0].superseded);
+
+    // The other tenant is unaffected.
+    let result = store_with(
+        &s,
+        &token_for("staff", Some(ALPHA), "person-a"),
+        products(question),
+    );
+    assert_eq!(result["isError"], json!(false), "{result}");
 }

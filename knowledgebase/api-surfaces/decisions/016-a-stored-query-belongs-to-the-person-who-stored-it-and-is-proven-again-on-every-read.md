@@ -139,8 +139,10 @@ and would still leave a window between deploy and sweep.
 **Only structural rules are applied to what an agent writes.** The question is
 one line of at most 512 bytes; the encoded arguments are at most 4,096 bytes;
 there are at most sixteen tags of one to thirty-two letters, digits, `-` or
-`_`; and none of it may hold a control, bidirectional formatting or invisible
-character — the set a knowledge file is refused for. Nothing reads the prose
+`_`; and none of it — the tool's name included, before any refusal repeats
+it — may hold a control, bidirectional formatting or invisible character: the
+set a knowledge file is refused for, applied by the loader's own functions. A
+question, being one line, may not hold a tab either. Nothing reads the prose
 for intent: a classifier that guesses whether a sentence is an injection is
 wrong in both directions, and a refusal the agent cannot predict is worse than
 a rule it can.
@@ -178,7 +180,8 @@ An operator can read the superseded row; no tool returns it.
 
 **At the ceiling the oldest pair is evicted, not the store refused.** A caller
 holds at most 200 live pairs. The 201st question displaces the pair stored
-longest ago, with its superseded copy. A refusal would leave an employee with
+longest ago; a superseded copy that pair had stays, unserved, until it
+expires. A refusal would leave an employee with
 a memory nobody but an operator can empty, and pairs that no longer prove
 would count against it invisibly; eviction keeps the store self-maintaining.
 The ceiling, the 90 days and the one kept version are constants of the engine,
@@ -201,7 +204,11 @@ byte.
 **The write is one statement; the read is one statement and a ranking in
 Rust.** A store is one parameterised statement that locks the existing row,
 checks the serving gate, keeps the superseded copy, prunes, evicts and
-upserts. A recall or a list is one statement that returns at most 200 rows of
+upserts. The parts of such a statement run in no promised order, and a row
+that one part has already changed is invisible to a later part that tries to
+lock it — so the upsert reads the part that copies the old call, which reads
+the part that locks it, and the order is the data's and not the executor's. A
+recall or a list is one statement that returns at most 200 rows of
 one caller; the proof and the ranking then run in Rust over those rows. They
 cannot run in SQL: the proof is the call path's own validators, and the
 ranking merges the rows with hand-written examples that live in process
@@ -284,8 +291,13 @@ What we pay:
 - **Eviction is silent.** The 201st question removes the oldest pair without
   telling the agent which.
 - **Two concurrent new questions at the ceiling may leave a caller one or two
-  pairs over it** until the next store. That is bounded by the caller's own
-  concurrency and accepted.
+  pairs over it** until the next store, and two concurrent stores of one
+  question with different calls may leave two superseded copies until the
+  next store of that question: each statement sees the table as it was when
+  it began. Both are bounded by the caller's own concurrency and accepted.
+- **A superseded copy can outlive its pair.** An evicted pair's superseded
+  copy stays until it expires — at most 90 days — visible to an operator and
+  to no tool.
 - **A subject is whatever the deployment's tokens put in the session
   variable.** A shared or kiosk login is one subject, and everyone behind it
   shares one memory; the review skill names that as a finding.

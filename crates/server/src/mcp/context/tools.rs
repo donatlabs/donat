@@ -366,7 +366,7 @@ pub(super) fn sent_bytes(result: Json) -> usize {
 
 /// A successful result, or a refusal when both copies of it together are
 /// over the ceiling every tool result is under.
-fn tool_result(result: Json) -> Json {
+pub(super) fn tool_result(result: Json) -> Json {
     let envelope = envelope(result);
     if json_encoded_len(&envelope) > MCP_MAX_TOOL_RESULT_BYTES {
         return tool_err(

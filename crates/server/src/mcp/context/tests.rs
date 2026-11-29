@@ -2602,3 +2602,308 @@ fn store_query_may_not_be_published_to_the_unauthorized_role() {
         )
     );
 }
+
+#[test]
+fn prove_call_matches_prove_without_the_id() {
+    // Every kind of refusal an example can meet, and calls that meet none:
+    // what `store_query` tells a caller is what `donat validate` tells an
+    // analyst about the same call, without the file's id in front.
+    let cases: Vec<(&[&str], &str, Json)> = vec![
+        (&["user"], "pets_lookup", json!({})),
+        (
+            &["viewer"],
+            "pets_lookup_viewer",
+            json!({ "where": { "status": { "_eq": "available" } } }),
+        ),
+        (&["viewer"], "pets_lookup_viewer", json!({ "limit": 6 })),
+        (&["user"], "pets_lookup", json!({ "columns": ["colour"] })),
+        (&["user"], "pets_lookup", json!({ "page": 2 })),
+        (
+            &["writer", "viewer", "writer"],
+            "audit_append",
+            json!({ "objects": [{ "id": 1, "message": "created" }], "returning": ["id"] }),
+        ),
+        (&["user", "viewer"], "pets_available", json!({ "limit": 2 })),
+        (
+            &["user", "viewer"],
+            "pets_available",
+            json!({ "limit": "two", "status": "sold" }),
+        ),
+        (&["user"], "pets_by_category", json!({})),
+        (
+            &["user"],
+            "pets_by_category",
+            json!({ "category": 7, "ids": [1, "two"], "page": null }),
+        ),
+        // A tool nothing publishes is not this proof's to refuse.
+        (&["user"], "pets_archive", json!({})),
+    ];
+    let metadata = deployment();
+    let catalogs = catalogs();
+    let mut refused = 0;
+    for (roles, tool, arguments) in cases {
+        let example = example("case", roles, tool, arguments.clone());
+        let mut expected = Vec::new();
+        examples::prove(&metadata, &catalogs, &example, &mut expected);
+
+        // A saved query's variables are the same for every role, and are
+        // reported once; a table tool is asked once for each role named.
+        let saved = metadata.mcp.tools.iter().any(|saved| saved.name == tool);
+        let mut asked: Vec<&str> = Vec::new();
+        for role in roles {
+            if !asked.contains(role) && !(saved && !asked.is_empty()) {
+                asked.push(role);
+            }
+        }
+        let actual: Vec<String> = asked
+            .iter()
+            .flat_map(|role| {
+                examples::prove_call(&metadata, &catalogs, tool, &example.arguments, role)
+            })
+            .map(|problem| format!("example:case: {problem}"))
+            .collect();
+        assert_eq!(actual, expected, "{tool} {arguments}");
+        refused += usize::from(!expected.is_empty());
+    }
+    assert_eq!(refused, 8, "the cases cover refusals and acceptances");
+
+    // The words a caller is sent.
+    assert_eq!(
+        examples::prove_call(
+            &metadata,
+            &catalogs,
+            "pets_lookup_viewer",
+            json!({ "where": { "status": { "_eq": "available" } } })
+                .as_object()
+                .expect("an object"),
+            "viewer"
+        ),
+        [
+            "tool `pets_lookup_viewer` refuses these arguments for role `viewer`: 'where' contains non-selectable column"
+        ]
+    );
+}
+
+/// `storing(["user"])`, tenanted: `store` is the registry, keyed by a uuid.
+fn tenanted_storing() -> (Metadata, HashMap<String, Catalog>) {
+    let mut metadata = storing(&["user"]);
+    metadata.tenancy = Some(
+        serde_json::from_value(json!({
+            "source": "default",
+            "variable": "X-Donat-Tenant-Id",
+            "key": "tenant_id",
+            "registry": {
+                "table": { "schema": "public", "name": "store" },
+                "key": "id",
+                "status": { "column": "state", "serving": ["active", "trial"] }
+            }
+        }))
+        .expect("tenancy deserializes"),
+    );
+    let mut catalogs = migrated("default");
+    let catalog = catalogs.get_mut("default").expect("the default source");
+    let (key, mut registry) = table("store", &["id", "state"], vec![]);
+    registry.columns[0].pg_type = "uuid".to_string();
+    catalog.tables.insert(key, registry);
+    (metadata, catalogs)
+}
+
+#[test]
+fn a_store_role_is_one_the_block_admits() {
+    let catalog = compile(&storing(&["user"]), &migrated("default")).expect("compiles");
+    assert!(catalog.may_store("user"));
+    // In the context, and not in the block.
+    assert!(!catalog.may_store("viewer"));
+    assert!(!catalog.may_store("writer"));
+    // Outside the context, and a role nothing declares.
+    assert!(!catalog.may_store("status_viewer"));
+    assert!(!catalog.may_store("stranger"));
+
+    // Without the block nobody stores.
+    let catalog = compile(&deployment(), &catalogs()).expect("compiles");
+    assert!(!catalog.may_store("user"));
+    assert!(catalog.store().is_none());
+
+    // The matching is a published tool's: an inherited role over a store role
+    // stores too.
+    let mut inherited = storing(&["user"]);
+    inherited.inherited_roles.push(
+        serde_json::from_value(json!({ "role_name": "lead", "role_set": ["user", "viewer"] }))
+            .expect("inherited role deserializes"),
+    );
+    let catalog = compile(&inherited, &migrated("default")).expect("compiles");
+    assert!(catalog.may_store("lead"));
+
+    // What a call needs is fixed here, once: where the pairs are kept and
+    // which session variable says whose they are, as a session spells it.
+    let mut named = storing(&["user"]);
+    named
+        .mcp
+        .context
+        .as_mut()
+        .and_then(|context| context.store_query.as_mut())
+        .expect("store_query")
+        .subject = "X-Donat-Employee-Id".to_string();
+    let catalog = compile(&named, &migrated("default")).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    assert_eq!(store.source(), "default");
+    assert_eq!(store.subject(), "x-donat-employee-id");
+}
+
+#[test]
+fn the_store_statement_untenanted() {
+    let catalog = compile(&storing(&["user"]), &migrated("default")).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    assert!(store.serving_statuses().is_none());
+    insta::assert_snapshot!(store.statement());
+}
+
+#[test]
+fn the_store_statement_tenanted() {
+    let (metadata, catalogs) = tenanted_storing();
+    let catalog = compile(&metadata, &catalogs).expect("compiles");
+    let store = catalog.store().expect("the deployment stores");
+    assert_eq!(
+        store.serving_statuses(),
+        Some(&["active".to_string(), "trial".to_string()][..])
+    );
+    insta::assert_snapshot!(store.statement());
+}
+
+#[test]
+fn a_tenanted_store_needs_the_registry_it_is_gated_by() {
+    let (metadata, mut catalogs) = tenanted_storing();
+    let catalog = catalogs.get_mut("default").expect("the default source");
+    let registry = catalog
+        .tables
+        .get_mut("public.store")
+        .expect("the registry");
+    registry.columns.retain(|column| column.name != "state");
+    assert_eq!(
+        compile(&metadata, &catalogs).expect_err("the status column is gone"),
+        ["the registry `public.store` has no column `state`"]
+    );
+    catalog_without(&mut catalogs, "public.store");
+    assert_eq!(
+        compile(&metadata, &catalogs).expect_err("the registry is gone"),
+        ["the tenant registry `public.store` does not exist"]
+    );
+}
+
+fn catalog_without(catalogs: &mut HashMap<String, Catalog>, table: &str) {
+    catalogs
+        .get_mut("default")
+        .expect("the default source")
+        .tables
+        .remove(table);
+}
+
+#[test]
+fn stored_query_id_is_stable() {
+    // The id the conformance fixture pins: `user`, as `alice`, with no
+    // tenant, asking this question.
+    assert_eq!(
+        memory::stored_query_id("user", "alice", "", "Which pets have we sold?").to_string(),
+        "714e864d-94d8-8f43-af9a-5824add3a658"
+    );
+    // It is a version 8 UUID of the RFC 9562 variant.
+    let id = memory::stored_query_id("user", "alice", "", "Which pets have we sold?");
+    assert_eq!(id.get_version_num(), 8);
+    assert_eq!(id.as_bytes()[8] & 0xc0, 0x80);
+    // Each of the four is part of it.
+    let ids = [
+        memory::stored_query_id("user", "alice", "", "Which pets have we sold?"),
+        memory::stored_query_id("viewer", "alice", "", "Which pets have we sold?"),
+        memory::stored_query_id("user", "bob", "", "Which pets have we sold?"),
+        memory::stored_query_id("user", "alice", "tenant-alpha", "Which pets have we sold?"),
+        memory::stored_query_id("user", "alice", "", "Which pets have we sold"),
+    ];
+    for (index, id) in ids.iter().enumerate() {
+        assert!(!ids[..index].contains(id), "{id}");
+    }
+}
+
+#[test]
+fn stored_query_id_frames_its_fields() {
+    // Adjacent fields cannot slide into each other: each is framed by its
+    // length, so `ab` + `c` is not `a` + `bc`.
+    assert_eq!(
+        memory::stored_query_id("ab", "c", "", "q").to_string(),
+        "24779f83-0be5-834f-ae48-68ea36e22d92"
+    );
+    assert_eq!(
+        memory::stored_query_id("a", "bc", "", "q").to_string(),
+        "b6ce5c3e-3a69-8201-9616-0c1cd0db9c92"
+    );
+    assert_ne!(
+        memory::stored_query_id("user", "alice", "", "q"),
+        memory::stored_query_id("user", "", "alice", "q")
+    );
+}
+
+#[test]
+fn tags_are_split_on_commas_and_the_empty_ones_dropped() {
+    assert_eq!(memory::split_tags(" a, ,b "), ["a", "b"]);
+    assert_eq!(memory::split_tags("sales"), ["sales"]);
+    assert_eq!(
+        memory::split_tags("inventory, sales,"),
+        ["inventory", "sales"]
+    );
+    assert_eq!(memory::split_tags(""), Vec::<String>::new());
+    assert_eq!(memory::split_tags(" , ,"), Vec::<String>::new());
+    // Only a comma separates: a space inside a tag is the tag's, and is what
+    // the tag rule then refuses.
+    assert_eq!(memory::split_tags("two words,x"), ["two words", "x"]);
+}
+
+#[test]
+fn the_write_tool_says_what_it_does() {
+    let def = memory::store_query_def();
+    assert_eq!(def["name"], json!("store_query"));
+    // Not read-only, and nothing is destroyed: the call a store replaces is
+    // kept. Storing the same pair twice is storing it once.
+    assert_eq!(
+        def["annotations"],
+        json!({
+            "title": "Store Query",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(
+        def["inputSchema"]["required"],
+        json!(["nl_query", "tool", "arguments"])
+    );
+    assert_eq!(def["inputSchema"]["additionalProperties"], json!(false));
+    // No argument names whose the pair is.
+    let arguments: Vec<&String> = def["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties")
+        .keys()
+        .collect();
+    assert_eq!(arguments, ["nl_query", "tool", "arguments", "tags"]);
+    assert_eq!(
+        def["outputSchema"],
+        json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"],
+            "additionalProperties": false
+        })
+    );
+    // The ceilings it states are the ones it applies.
+    assert_eq!(
+        def["inputSchema"]["properties"]["nl_query"]["maxLength"],
+        json!(512)
+    );
+    let description = def["description"].as_str().expect("description");
+    assert!(description.contains("expires 90 days"), "{description}");
+    // It is not one of the five read tools, and is never listed among them.
+    assert!(
+        tool_defs()
+            .iter()
+            .all(|def| def["name"] != json!("store_query"))
+    );
+}
