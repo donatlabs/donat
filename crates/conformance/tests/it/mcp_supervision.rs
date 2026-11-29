@@ -1818,3 +1818,236 @@ fn a_decimal_argument_is_compared_with_a_numeric_column_in_a_guard() {
         "{sold}"
     );
 }
+
+// ------------------------------------------------------------ list_my_calls
+
+/// `list_my_calls` as `role`/`subject` with `arguments`: the JSON-RPC result.
+#[track_caller]
+fn my_calls(s: &donat_conformance::Running, role: &str, subject: &str, arguments: Json) -> Json {
+    call_tool(s, role, subject, "list_my_calls", arguments)
+}
+
+/// The calls a `list_my_calls` that succeeded lists.
+#[track_caller]
+fn listed(result: &Json) -> Vec<Json> {
+    assert_eq!(result["isError"], json!(false), "{result}");
+    result["structuredContent"]["calls"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of calls: {result}"))
+        .clone()
+}
+
+#[test]
+fn list_my_calls_is_the_callers_own() {
+    // S20: a person sees the calls they asked at this desk, newest first, and
+    // nobody else's.
+    let s = served("mcp_supervision_my_calls");
+    let first = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    let second = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Rexy" } }),
+    ));
+    let bobs = waiting(&call_tool(
+        &s,
+        "clerk",
+        "bob",
+        "sell_pet_tool",
+        json!({ "id": 3, "price": 500 }),
+    ));
+
+    let mine = listed(&my_calls(&s, "clerk", "alice", json!({})));
+    assert_eq!(mine.len(), 2, "{mine:#?}");
+    assert_eq!(mine[0]["id"], second["id"], "newest first");
+    assert_eq!(mine[1]["id"], first["id"]);
+    let call = &mine[1];
+    assert_eq!(call["tool"], json!("sell_pet_tool"));
+    assert_eq!(call["arguments"], json!({ "id": 2, "price": 420 }));
+    assert_eq!(call["status"], json!("pending"));
+    assert_eq!(call["expires_at"], first["expires_at"]);
+    let requested_at = call["requested_at"].as_str().expect("a time");
+    assert!(
+        requested_at.ends_with('Z') && requested_at.len() == 20,
+        "{requested_at}"
+    );
+    for empty in ["decided_at", "decided_by", "rejection", "result", "error"] {
+        assert_eq!(call[empty], Json::Null, "{empty}: {call}");
+    }
+    assert!(call.get("result_omitted").is_none(), "{call}");
+    let mut keys = call.as_object().expect("a call").keys().collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "arguments",
+            "decided_at",
+            "decided_by",
+            "error",
+            "expires_at",
+            "id",
+            "rejection",
+            "requested_at",
+            "result",
+            "status",
+            "tool"
+        ]
+    );
+
+    // Bob sees his; alice's are not his.
+    let his = listed(&my_calls(&s, "clerk", "bob", json!({})));
+    assert_eq!(his.len(), 1);
+    assert_eq!(his[0]["id"], bobs["id"]);
+    // One call by id, and an id that is somebody else's is no call of hers.
+    let one = listed(&my_calls(
+        &s,
+        "clerk",
+        "alice",
+        json!({ "id": first["id"] }),
+    ));
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0]["id"], first["id"]);
+    assert_eq!(
+        listed(&my_calls(&s, "clerk", "alice", json!({ "id": bobs["id"] }))),
+        Vec::<Json>::new()
+    );
+    // By status, and at most `limit`.
+    assert_eq!(
+        listed(&my_calls(
+            &s,
+            "clerk",
+            "alice",
+            json!({ "status": "pending", "limit": 1 })
+        ))
+        .len(),
+        1
+    );
+    assert_eq!(
+        listed(&my_calls(
+            &s,
+            "clerk",
+            "alice",
+            json!({ "status": "executed" })
+        )),
+        Vec::<Json>::new()
+    );
+}
+
+#[test]
+fn list_my_calls_shows_a_lapsed_request_as_expired() {
+    // A request past its expiry is expired whether or not anything swept it.
+    let s = served("mcp_supervision_my_lapsed");
+    let request = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    database(&s)
+        .execute(
+            "UPDATE donat.approval_request SET created_at = now() - interval '8 days', \
+                    expires_at = now() - interval '1 day'",
+            &[],
+        )
+        .expect("backdate the request");
+    let mine = listed(&my_calls(&s, "clerk", "alice", json!({})));
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0]["id"], request["id"]);
+    assert_eq!(mine[0]["status"], json!("expired"));
+    assert_eq!(
+        listed(&my_calls(
+            &s,
+            "clerk",
+            "alice",
+            json!({ "status": "expired" })
+        ))
+        .len(),
+        1
+    );
+    assert_eq!(
+        listed(&my_calls(
+            &s,
+            "clerk",
+            "alice",
+            json!({ "status": "pending" })
+        )),
+        Vec::<Json>::new()
+    );
+    assert_eq!(requests(&s)[0].status, "pending", "nothing was written");
+}
+
+#[test]
+fn list_my_calls_refusals_say_why() {
+    let s = served("mcp_supervision_my_refusals");
+    let message = |role: &str, arguments: Json| refusal(&my_calls(&s, role, "alice", arguments));
+    // Neither the auditor nor the manager is published a supervised tool.
+    assert_eq!(
+        message("auditor", json!({})),
+        "tool is not available for this role"
+    );
+    assert_eq!(
+        message("manager", json!({})),
+        "tool is not available for this role"
+    );
+    assert_eq!(
+        message("clerk", json!({ "who": "bob" })),
+        "unknown argument"
+    );
+    assert_eq!(
+        message("clerk", json!({ "id": "seven" })),
+        "id must be a UUID"
+    );
+    assert_eq!(message("clerk", json!({ "id": 7 })), "id must be a UUID");
+    assert_eq!(
+        message("clerk", json!({ "status": "done" })),
+        "status must be one of pending, executed, rejected, failed, expired"
+    );
+    for limit in [json!(0), json!(201), json!(1.5), json!("10")] {
+        assert_eq!(
+            message("clerk", json!({ "limit": limit })),
+            "limit must be an integer from 1 to 200"
+        );
+    }
+    assert_eq!(
+        refusal(&call_tool_with(
+            &s,
+            &[("X-Donat-Role", "clerk")],
+            "list_my_calls",
+            json!({})
+        )),
+        "list_my_calls needs to know who is asking: the request carries no x-donat-user-id"
+    );
+}
+
+#[test]
+fn tools_list_lists_list_my_calls_to_who_may_ask() {
+    let s = served("mcp_supervision_my_calls_listed");
+    let names = |role: &str| {
+        let (status, response) = s.post(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+            &as_person(role, "someone"),
+        );
+        assert_eq!(status, 200, "{response}");
+        response["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name").to_string())
+            .collect::<Vec<_>>()
+    };
+    let clerk = names("clerk");
+    assert_eq!(
+        &clerk[..3],
+        ["preview_call", "list_my_calls", "sell_pet_tool"]
+    );
+    assert!(!names("auditor").contains(&"list_my_calls".to_string()));
+}

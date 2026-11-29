@@ -57,6 +57,8 @@ pub(crate) struct ApprovalStore {
     /// §6.3 (3): the request that already waits, and whether the caller's
     /// tenant is served at all.
     pub(super) waiting: String,
+    /// §8: one person's own requests at one desk, newest first.
+    pub(super) list_mine: String,
 }
 
 impl ApprovalStore {
@@ -99,6 +101,7 @@ impl ApprovalStore {
             expire_lapsed: expire_lapsed_statement(gate),
             keep: keep_statement(gate),
             waiting: waiting_statement(gate),
+            list_mine: list_mine_statement(gate),
         }))
     }
 
@@ -195,6 +198,36 @@ select exists (select 1 from c) as serving, r.id, {expires} as expires_at
     )
 }
 
+/// A request's status as the tools report it: a waiting request past its
+/// expiry is expired, whether or not the sweep has reached it.
+const STATUS: &str =
+    "case when r.status = 'pending' and r.expires_at <= now() then 'expired' else r.status end";
+
+/// §8. Parameters: `$1` role, `$2` subject, `$3` tenant claim, `$4` one
+/// request's id or null, `$5` one status or null, `$6` the most rows and, with
+/// a serving gate, `$7` the serving statuses.
+///
+/// Scoped by the role, the person and the tenant of the session: the role is
+/// a desk, as it is for what an agent stores.
+fn list_mine_statement(gate: Option<&ServingGate>) -> String {
+    format!(
+        "\
+select r.id, r.tool, r.arguments, {STATUS} as status,
+       {created} as requested_at, {expires} as expires_at, {decided} as decided_at,
+       r.decider_role, r.decider_subject, r.rejection, r.result, r.result_omitted, r.error
+  from donat.approval_request r, ({caller}) c
+ where r.requester_role = $1::text and r.requester_subject = $2::text and r.tenant = c.tenant
+   and ($4::uuid is null or r.id = $4::uuid)
+   and ($5::text is null or {STATUS} = $5::text)
+ order by r.created_at desc, r.id desc
+ limit $6::bigint",
+        caller = caller(gate, 3, 7, "        "),
+        created = utc("r.created_at"),
+        expires = utc("r.expires_at"),
+        decided = utc("r.decided_at"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +269,17 @@ mod tests {
         insta::assert_snapshot!("expire_lapsed", expire_lapsed_statement(None));
         insta::assert_snapshot!("keep", keep_statement(None));
         insta::assert_snapshot!("waiting", waiting_statement(None));
+    }
+
+    #[test]
+    fn the_list_statements_without_tenancy() {
+        insta::assert_snapshot!("list_mine", list_mine_statement(None));
+    }
+
+    #[test]
+    fn the_list_statements_through_the_serving_gate() {
+        let gate = gate();
+        insta::assert_snapshot!("list_mine_gated", list_mine_statement(Some(&gate)));
     }
 
     #[test]

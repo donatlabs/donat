@@ -2286,6 +2286,12 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
             tools.push(supervision::preview_tool_def(&previewable));
         }
     }
+    // Then `list_my_calls`, for a role whose calls can wait for approval.
+    if engine.mcp_supervision.store().is_some()
+        && engine.mcp_supervision.asks(metadata, &session.role)
+    {
+        tools.push(supervision::list_my_calls_def());
+    }
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
@@ -2742,6 +2748,11 @@ async fn call_configured_tool(
     // `preview_call` runs a published write and rolls it back; it waits on
     // the database, so it takes its own snapshot of the engine.
     if let Some(result) = supervision::call_preview(state, session, name, params).await {
+        return result;
+    }
+    // What became of the calls that waited for a person: read from, and
+    // decided in, the database.
+    if let Some(result) = supervision::call_decision(state, session, name, params).await {
         return result;
     }
     // What an agent stores is kept in the database. The context tool that

@@ -26,10 +26,12 @@ use graphql_parser::query::{
 };
 use serde_json::Value as Json;
 
+mod decide;
 mod preview;
 mod request;
 mod store;
 
+pub(crate) use decide::{call as call_decision, list_my_calls_def};
 pub(crate) use preview::{call as call_preview, tool_def as preview_tool_def};
 pub(crate) use request::{approval_sentence, hold};
 use store::ApprovalStore;
@@ -194,6 +196,13 @@ impl SupervisionCatalog {
     /// Where waiting calls are kept, and how.
     pub(crate) fn store(&self) -> Option<&ApprovalStore> {
         self.store.as_ref()
+    }
+
+    /// Whether a call by `role` can wait for approval: some supervised tool
+    /// is published to it. Such a role is listed `list_my_calls`.
+    pub(crate) fn asks(&self, metadata: &Metadata, role: &str) -> bool {
+        supervised_tools(&metadata.mcp)
+            .any(|(_, permissions, _)| role_admitted(permissions, &metadata.inherited_roles, role))
     }
 
     /// The `(tool, requester role)` pairs `approver` may decide, as two

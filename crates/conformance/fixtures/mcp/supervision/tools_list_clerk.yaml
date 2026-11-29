@@ -1,6 +1,7 @@
 description: >
   preview: names the clerk, so the clerk is listed preview_call — after the
-  context and metric tools, of which it has none — before its own business
+  context and metric tools, of which it has none — and, because calls of two
+  of its tools can wait for a manager, list_my_calls, before its own business
   tools. Its `tool` argument names
   the tools the clerk may preview, in the order they are listed: the writes
   of one Postgres source. The two reads and the action are not among them.
@@ -59,6 +60,41 @@ response:
             description: The arguments you would call it with.
         required:
         - tool
+        additionalProperties: false
+    - name: list_my_calls
+      description: >-
+        List the calls you made that had to wait for a person's approval, newest
+        first, with what became of each: pending (waiting), executed (approved and
+        made; `result` is what it returned), rejected (`rejection` says why), failed
+        (approved, and refused when it ran; `error` says why) or expired (nobody
+        decided within 7 days; it was not made). Give `id` to see one call. Only
+        your own calls are listed. Returns {"calls": [...]}.
+      annotations:
+        title: List My Calls
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          id:
+            type: string
+            format: uuid
+            description: One call's id.
+          status:
+            type: string
+            enum:
+            - pending
+            - executed
+            - rejected
+            - failed
+            - expired
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 200
+            description: At most this many; 50 when left out.
         additionalProperties: false
     - name: sell_pet_tool
       description: Sell one pet at a price. A call waits for approval by manager
