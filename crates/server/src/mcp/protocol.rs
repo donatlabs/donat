@@ -107,6 +107,15 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     first.to_str().ok()
 }
 
+/// Whether a parsed request carries the 2026-07-28 `_meta` version: what
+/// makes it modern, whatever else is wrong with it.
+pub fn is_modern_shaped(req: &Json) -> bool {
+    req.get("params")
+        .and_then(|params| params.get("_meta"))
+        .and_then(|meta| meta.get(META_VERSION))
+        .is_some()
+}
+
 /// The era of a parsed request that is not `initialize`, and whether its
 /// headers agree with it.
 ///

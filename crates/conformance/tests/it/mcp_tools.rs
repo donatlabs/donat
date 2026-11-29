@@ -2284,7 +2284,7 @@ fn mcp_initialize_negotiates_future_client_protocol_version() {
             "id": 123,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-11-25",
+                "protocolVersion": "2027-01-01",
                 "capabilities": { "roots": {}, "sampling": {} },
                 "clientInfo": { "name": "future-client", "version": "1" }
             }
@@ -2296,7 +2296,8 @@ fn mcp_initialize_negotiates_future_client_protocol_version() {
     let body: Json = resp.json().expect("json response");
     assert_eq!(body["id"], json!(123));
     assert!(body.get("error").is_none(), "{body}");
-    assert_eq!(body["result"]["protocolVersion"], json!("2025-06-18"));
+    // A handshake settles on the newest legacy revision served (spec 015).
+    assert_eq!(body["result"]["protocolVersion"], json!("2025-11-25"));
     assert!(
         body["result"]["capabilities"]["tools"].is_object(),
         "{body}"

@@ -600,6 +600,15 @@ pub async fn dispatch(
     // The era decides which checks apply and how the answer is shaped. A
     // handshake is legacy; any other request is modern when its params carry
     // the 2026-07-28 `_meta` (spec 015).
+    //
+    // A request that is not modern-shaped has its session id checked first,
+    // as every request had before there were eras: its refusals keep their
+    // order.
+    if !protocol::is_modern_shaped(&req)
+        && let Err(msg) = mcp_session_id_header(&headers)
+    {
+        return mcp_json_response(StatusCode::BAD_REQUEST, rpc_error(Json::Null, -32600, &msg));
+    }
     let era = if method == "initialize" {
         protocol::Era::Legacy
     } else {
@@ -608,11 +617,6 @@ pub async fn dispatch(
             Err(refusal) => return mcp_json_response(refusal.status, refusal.body(id)),
         }
     };
-    if !era.is_modern()
-        && let Err(msg) = mcp_session_id_header(&headers)
-    {
-        return mcp_json_response(StatusCode::BAD_REQUEST, rpc_error(Json::Null, -32600, &msg));
-    }
     // A method the modern revision does not have is not found, at the HTTP
     // level too.
     let not_found = |id: Json| {
