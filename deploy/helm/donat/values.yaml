@@ -143,9 +143,9 @@ metadata:
   existingConfigMapItems: []
   # Metadata sources the Job deploys Process revisions for and `validate`
   # checks. Empty means the only Postgres source, which is every single-source
-  # application. The SQL migrations (the engine's and the application's) are
-  # applied to `DONAT_DATABASE_URL` only; a second database gets its schema
-  # some other way.
+  # application. The engine's and the application's SQL migrations go to
+  # `DONAT_DATABASE_URL`; a second Postgres source's schema is
+  # `migrations.extraSources`.
   sources: []
 
 # ---------------------------------------------------------------------------
@@ -163,6 +163,21 @@ migrations:
     path: /etc/donat/migrations
     files: {}
     existingConfigMap: ""
+  # Further Postgres metadata sources whose schema the Job applies to their
+  # own database, right after the application's: the engine's `donat.*`
+  # schema, then the SQL migrations at `path` (`donat migrate --schema-only
+  # --source <name>`). The engine finds each database from the source's
+  # `connection_info` in the metadata, as `validate` does, so the variable it
+  # names (`from_env`) must be in the Job's environment too. `path` is a
+  # directory in the image (your own, `FROM ghcr.io/donatlabs/donat`); leave
+  # it out for a source that needs only the engine's schema. Each name must
+  # also be listed in `metadata.sources`, so its Process revisions are
+  # deployed and `validate` checks it.
+  #
+  #   extraSources:
+  #     - name: billing
+  #       path: /etc/donat/migrations-billing
+  extraSources: []
   # After the schema, deploy the Process revisions and per-table event-trigger
   # DDL the metadata implies (`donat migrate --metadata-dir`). Only when
   # `metadata.source` is not `none`.
@@ -212,7 +227,9 @@ migrations:
 # ---------------------------------------------------------------------------
 validate:
   # Where `donat validate` runs. It checks the metadata against the schema as
-  # it actually is, and resolves every credential the metadata names:
+  # it actually is, resolves every credential the metadata names, and refuses
+  # whatever `serve` would refuse at start-up about how sessions are resolved
+  # (the login settings against the session key, the JWT configuration):
   #   job            last step of the migration Job: a failure aborts the
   #                  release before any replica is replaced (default)
   #   initContainer  in every engine pod, before `serve`
@@ -248,13 +265,15 @@ extraArgs: []
 # Stopping happens in two phases. On SIGTERM the engine answers `/readyz` with
 # 503 and keeps serving for `readinessDelaySeconds`, so the balancer can take
 # it out; then it stops accepting and drains in-flight requests and worker
-# items for up to `graceSeconds`. Kubernetes sends SIGKILL after
-# `terminationGracePeriodSeconds`, so that has to cover both: leave it empty
-# and the chart sets delay + grace + 10. A value that does not exceed
-# delay + grace is refused.
+# items for up to `graceSeconds`, one deadline for both. Kubernetes sends
+# SIGKILL after `terminationGracePeriodSeconds`, so that has to cover both:
+# leave it empty and the chart sets delay + grace + 10. A value that does not
+# exceed delay + grace is refused. The defaults are the engine's own (5 + 15),
+# which also leave 10 s inside Kubernetes' default 30 s for a manifest that
+# sets no grace period at all.
 shutdown:
   readinessDelaySeconds: 5
-  graceSeconds: 25
+  graceSeconds: 15
   terminationGracePeriodSeconds: null
 
 # `/readyz` answers 200 until SIGTERM and 503 after it; `/healthz` answers 200

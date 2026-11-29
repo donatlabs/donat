@@ -131,6 +131,17 @@
             "existingConfigMap": { "type": "string" }
           }
         },
+        "extraSources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "path": { "type": "string" }
+            }
+          }
+        },
         "processRevisions": { "type": "boolean" },
         "hooks": {
           "type": "object",

@@ -3,7 +3,8 @@
 Deploy time, in the order it has to happen:
 
   1. the engine's own `donat.*` schema, shipped in the image;
-  2. this application's schema;
+  2. this application's schema, and then each of `migrations.extraSources`
+     (the engine's schema and its own) in that source's database;
   3. the Process revisions and per-table event-trigger DDL the metadata
      implies, which need the application's tables to exist;
   4. `donat validate`: the metadata against the schema as it now is, and
@@ -83,6 +84,13 @@ spec:
               {{- if ne $app.source "none" }}
               echo "donat: the application's schema"
               donat migrate --migrations-dir {{ squote $app.path }}
+              {{- end }}
+              {{- range .Values.migrations.extraSources }}
+              echo "donat: the schema of source {{ .name }}"
+              donat migrate --schema-only --metadata-dir {{ squote $.Values.metadata.path }} --source {{ squote .name }} --migrations-dir {{ squote $.Values.migrations.engineDir }}
+              {{- if .path }}
+              donat migrate --schema-only --metadata-dir {{ squote $.Values.metadata.path }} --source {{ squote .name }} --migrations-dir {{ squote .path }}
+              {{- end }}
               {{- end }}
               {{- if and $metadata .Values.migrations.processRevisions }}
               echo "donat: Process revisions and event-trigger DDL"
