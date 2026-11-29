@@ -189,7 +189,13 @@ not keys of `mcp.yaml`.
 
 **A pair expires 90 days after it was last stored.** Reads filter on the
 expiry, so correctness never waits on anything; a drainable sweep removes
-expired rows so that personal data does not outlive its use.
+expired rows so that personal data does not outlive its use. The sweep runs
+as the engine starts and then hourly, only in a deployment that lets a role
+store, in batches that skip rows another transaction holds. It removes what
+no read serves and nothing will serve again: a row that expired; a superseded
+call whose pair is gone, evicted or forgotten; and a superseded call that is
+not the latest of its question. It never removes a pair for failing its proof
+— that is the read's to leave out and a redeploy's to bring back.
 
 **When to store is said in the tool's description, not in `initialize`.** The
 reference adds a last workflow step only where writing is enabled. donat
@@ -233,6 +239,26 @@ review, not by a tool. For the same reason there is no tool through which an
 agent forgets a pair, and no platform-UI surface in this work: the operator's
 lifecycle is deploy-time commands in the family of `donat connector
 credentials` and `donat tenancy`.
+
+A dumped file names the role and nothing about the person or the tenant, and
+carries `source: stored query` — never `agent`, which a file may not claim.
+One question is one file: where several people or roles stored the same call
+for it, the file names every such role; where they stored different calls,
+the one stored last is written and the command says how many there were,
+because that is a reviewer's decision and not the tool's. A file that already
+asks the question is rewritten where it is and keeps the notes a person added;
+a file that asks another question is never taken over. There is no command
+that writes a file back into an agent's memory: that is the reverse of the
+only direction a pair may travel.
+
+**An operator reads and removes pairs at deploy time.** `donat memory list`
+prints whose each pair is, what it asks and what it calls — not what it was
+called with, unless asked, because arguments may hold a person's data.
+`donat memory forget --id` removes a pair and the call it replaced; `--subject`
+with `--confirm` repeating it removes everything one person stored, in every
+role and tenant. `donat tenancy erase` removes a tenant's pairs in the
+transaction that removes its rows, and `donat tenancy export` writes them out.
+None of these changes a permission, and none is reachable over HTTP.
 
 **Where the behaviour came from is recorded in three places and nowhere
 else.** The tool's name, its `nl_query` and `tags` arguments and its `path`
@@ -293,11 +319,22 @@ What we pay:
 - **Two concurrent new questions at the ceiling may leave a caller one or two
   pairs over it** until the next store, and two concurrent stores of one
   question with different calls may leave two superseded copies until the
-  next store of that question: each statement sees the table as it was when
-  it began. Both are bounded by the caller's own concurrency and accepted.
-- **A superseded copy can outlive its pair.** An evicted pair's superseded
-  copy stays until it expires — at most 90 days — visible to an operator and
-  to no tool.
+  next store of that question or the next sweep, whichever comes first: each
+  statement sees the table as it was when it began. Both are bounded by the
+  caller's own concurrency and accepted.
+- **A superseded copy can outlive its pair, until the next sweep.** An
+  evicted pair's superseded copy is unserved from the moment its pair is
+  gone, and removed by the sweep — within the hour where an engine is
+  running.
+- **The engine sweeps as it starts.** A deployment that lets a role store
+  deletes expired rows on every start, from a table no declaration names.
+  Nothing else in the engine removes application-visible state on boot; this
+  removes only what no read would serve.
+- **A full memory of the largest pairs cannot be listed whole.** Two hundred
+  pairs at the ceilings are more than a tool result may be, and
+  `list_stored_queries` then refuses in the words every oversized result is
+  refused in. `limit`, or `source: agent` with a `limit`, lists the most
+  recently stored; `recall_queries` returns at most twenty and always fits.
 - **A subject is whatever the deployment's tokens put in the session
   variable.** A shared or kiosk login is one subject, and everyone behind it
   shares one memory; the review skill names that as a finding.

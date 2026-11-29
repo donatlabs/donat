@@ -123,9 +123,18 @@ example passes at deploy time. The pair is kept in the engine's own table,
 `donat.stored_query`, keyed by the role, the person and the tenant the
 verified session names — no argument names any of them — in one statement
 that updates the same question in place, keeps the call it replaces once,
-and makes room at the caller's ceiling. Serving stored pairs back through
-`recall_queries` and `list_stored_queries`, their expiry sweep and the
-operator's commands are the slices after this one. See
+and makes room at the caller's ceiling. For a role that may store,
+`recall_queries` and `list_stored_queries` read the caller's own pairs back
+with one statement, prove each again for the reader — a pair whose tool was
+unpublished or whose call the role can no longer make is left out, not
+deleted — and rank them on one scale with the examples an analyst wrote, a
+hand-written example first on a tie; every row says which it is in `source`,
+and `agent` is a source no file may claim. A pair expires ninety days after it
+was last stored; a drainable sweep, running only where a role may store,
+removes what expired. The operator's side is deploy-time: `donat memory list`,
+`forget` and `dump` — the last writes knowledge example files, so that a pair
+reaches anyone but its writer only through a reviewed pull request — and
+`donat tenancy erase` and `export` cover the table. See
 [[decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]].
 
 **Tool names.** The engine accepts any unique tool name, a dot included. The

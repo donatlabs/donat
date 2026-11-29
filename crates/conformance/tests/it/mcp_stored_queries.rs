@@ -18,6 +18,10 @@
 //! table is seeded with rows that must not be served — expired, superseded,
 //! no longer provable, another person's, another role's — beside the ones
 //! that must, so each fixture pins an absence as exactly as a presence.
+//!
+//! Last is what happens to a pair without its writer: the sweep that removes
+//! what expired, the operator's `donat memory list | forget | dump`, and the
+//! tenant commands that erase and export a tenant's pairs with its rows.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1377,6 +1381,31 @@ fn remembering(suite: &str) -> Running {
     s
 }
 
+/// Keep the seeded pair that has expired in the table for as long as the
+/// returned connection lives.
+///
+/// A deployment that lets a role store sweeps expired rows as it starts, and
+/// the sweep skips a row another transaction holds. The read must leave an
+/// expired pair out whether or not the sweep has reached it, so the cases
+/// that pin that hold the row: it is there, and it is not served.
+#[must_use]
+fn expired_pair_held(s: &Running) -> postgres::Client {
+    let mut holder = database(s);
+    holder
+        .batch_execute("BEGIN")
+        .expect("open the transaction that holds the row");
+    let held = holder
+        .query(
+            "SELECT id FROM donat.stored_query \
+             WHERE id = '00000000-0000-8000-8000-000000000003' AND expires_at <= now() \
+             FOR UPDATE",
+            &[],
+        )
+        .expect("hold the expired pair");
+    assert_eq!(held.len(), 1, "the seed holds one expired pair");
+    holder
+}
+
 /// Call a tool with `headers` and return the JSON-RPC `result`.
 #[track_caller]
 fn call_with(s: &Running, headers: &[(String, String)], tool: &str, arguments: Json) -> Json {
@@ -1446,6 +1475,7 @@ fn recalled(s: &Running, headers: &[(String, String)], question: &str) -> Vec<(S
 #[test]
 fn mcp_stored_queries_recall_and_list() {
     let s = remembering("mcp_stored_queries_recall");
+    let _held = expired_pair_held(&s);
     for fixture in [
         "recall_queries_merges_stored.yaml",
         "recall_queries_stored_outranks.yaml",
@@ -1457,7 +1487,8 @@ fn mcp_stored_queries_recall_and_list() {
         s.check_query_f(&format!("{STORED}/{fixture}"), Transport::Http);
     }
     // Reading wrote nothing and removed nothing: what is not served is not
-    // swept by being asked for.
+    // removed by being asked for, and the expired pair was in the table for
+    // every one of those reads.
     assert_eq!(rows(&s), 9);
     s.teardown_v1q(&format!("{STORED}/teardown.yaml"));
 }
@@ -2162,4 +2193,727 @@ fn another_tenant_does_not_see_my_pair() {
     let mut claimed = token_for("staff", None, "person-a");
     claimed.push(("X-Donat-Tenant-Id".to_string(), ALPHA.to_string()));
     assert_eq!(stored_questions(&s, &claimed), Vec::<String>::new());
+}
+
+// -------------------------------------------------------------- lifecycle
+
+/// Run a deploy-time command of the engine binary against the suite: its
+/// metadata directory and its database. Returns whether it succeeded and
+/// everything it printed.
+fn donat(s: &Running, args: &[&str]) -> (bool, String) {
+    let output = Command::new(engine_binary())
+        .args(args)
+        .arg("--metadata-dir")
+        .arg(s.metadata_dir())
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_GRAPHQL_DATABASE_URL", s.db_url())
+        .output()
+        .expect("run donat");
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), combined)
+}
+
+/// What a command that must succeed printed.
+#[track_caller]
+fn donat_ok(s: &Running, args: &[&str]) -> String {
+    let (ok, output) = donat(s, args);
+    assert!(ok, "donat {args:?} failed:\n{output}");
+    output
+}
+
+/// What a command that must be refused printed.
+#[track_caller]
+fn donat_refused(s: &Running, args: &[&str]) -> String {
+    let (ok, output) = donat(s, args);
+    assert!(!ok, "donat {args:?} unexpectedly succeeded:\n{output}");
+    output
+}
+
+/// The id of a seeded row: every one ends in its number.
+fn seeded(number: u32) -> String {
+    format!("00000000-0000-8000-8000-{number:012}")
+}
+
+/// The ids of every row the table holds, in id order.
+fn ids(s: &Running) -> Vec<String> {
+    database(s)
+        .query("SELECT id::text FROM donat.stored_query ORDER BY id", &[])
+        .expect("read the ids")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[test]
+fn the_sweep_removes_expired_pairs() {
+    let s = Suite::new("mcp_stored_queries_sweep")
+        .env("DONAT_STORED_QUERY_SWEEP_SECONDS", "1")
+        .start();
+    s.setup_v1q(&format!("{STORED}/setup.yaml"));
+    s.set_mcp_metadata(serde_yaml::from_str::<McpMetadata>(SERVED_MCP).expect("mcp.yaml parses"));
+
+    // Before the engine starts: rows that have outlived their use, and rows
+    // that have not. Every id ends in its number.
+    //   1  live                                         stays
+    //   2  the call 1 replaced, superseded              stays
+    //   3  an earlier superseded call of 1's question   goes: one version back
+    //   4  live, expired a minute ago                   goes
+    //   5  superseded, expired                          goes
+    //   6  superseded, its live pair gone (evicted)     goes
+    //   7  another person's live pair                   stays
+    let mut db = database(&s);
+    db.batch_execute(
+        "INSERT INTO donat.stored_query
+           (id, role, subject, tenant, question, tool, arguments,
+            created_at, stored_at, expires_at, superseded_at)
+         VALUES
+           ('00000000-0000-8000-8000-000000000001', 'user', 'alice', '', 'Kept?', 'pets_lookup', '{}',
+            now() - interval '9 days', now() - interval '1 day', now() + interval '89 days', NULL),
+           ('00000000-0000-8000-8000-000000000002', 'user', 'alice', '', 'Kept?', 'pets_lookup', '{\"limit\": 2}',
+            now() - interval '9 days', now() - interval '5 days', now() + interval '85 days', now() - interval '1 day'),
+           ('00000000-0000-8000-8000-000000000003', 'user', 'alice', '', 'Kept?', 'pets_lookup', '{\"limit\": 3}',
+            now() - interval '9 days', now() - interval '9 days', now() + interval '81 days', now() - interval '5 days'),
+           ('00000000-0000-8000-8000-000000000004', 'user', 'alice', '', 'Expired?', 'pets_lookup', '{}',
+            now() - interval '91 days', now() - interval '90 days', now() - interval '1 minute', NULL),
+           ('00000000-0000-8000-8000-000000000005', 'user', 'alice', '', 'Expired?', 'pets_lookup', '{\"limit\": 5}',
+            now() - interval '91 days', now() - interval '91 days', now() - interval '1 day', now() - interval '90 days'),
+           ('00000000-0000-8000-8000-000000000006', 'user', 'alice', '', 'Evicted?', 'pets_lookup', '{\"limit\": 6}',
+            now() - interval '9 days', now() - interval '9 days', now() + interval '81 days', now() - interval '2 days'),
+           ('00000000-0000-8000-8000-000000000007', 'user', 'bob', '', 'Kept?', 'pets_lookup', '{}',
+            now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL);
+
+         -- The event the test waits on: a pass that removed something says so.
+         CREATE FUNCTION public.stored_query_swept() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM pg_notify('stored_query_swept', '');
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER stored_query_swept AFTER DELETE ON donat.stored_query
+           FOR EACH STATEMENT EXECUTE FUNCTION public.stored_query_swept();
+         LISTEN stored_query_swept;",
+    )
+    .expect("seed the table and listen for the sweep");
+
+    // Wait until the table holds exactly `expected`, woken by each pass that
+    // removed a row: on the event, never on the clock. The deadline only
+    // bounds a sweep that never comes.
+    let mut swept_to = |expected: &[u32], what: &str| {
+        use postgres::fallible_iterator::FallibleIterator;
+        let expected: Vec<String> = expected.iter().map(|number| seeded(*number)).collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let held = ids(&s);
+            if held == expected {
+                return;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "{what}: the table still holds {held:?}");
+            db.notifications()
+                .timeout_iter(left)
+                .next()
+                .expect("wait for the sweep");
+        }
+    };
+
+    // The first request starts the engine, and the engine sweeps as it
+    // starts. Reads never waited for it: the expired pair was not served.
+    assert_eq!(
+        stored_questions(&s, &as_person("user", Some("alice"))),
+        ["Kept?"]
+    );
+    swept_to(&[1, 2, 7], "the first pass");
+
+    // The sweep keeps running: a pair that expires later goes on a later
+    // pass, and what is still in use stays.
+    database(&s)
+        .execute(
+            "UPDATE donat.stored_query SET expires_at = now() - interval '1 second' WHERE id = $1::text::uuid",
+            &[&seeded(7)],
+        )
+        .expect("expire bob's pair");
+    swept_to(&[1, 2], "a later pass");
+    assert_eq!(
+        stored_questions(&s, &as_person("user", Some("alice"))),
+        ["Kept?"]
+    );
+}
+
+#[test]
+fn memory_list_prints_no_arguments_by_default() {
+    let s = remembering("mcp_stored_queries_cli_list");
+    let _held = expired_pair_held(&s);
+    let listed = donat_ok(&s, &["memory", "list", "--source", "default"]);
+    // The live pairs, expired or not, the most recently stored first; the
+    // superseded call is not among them.
+    let position = |number: u32| {
+        listed
+            .find(&seeded(number))
+            .unwrap_or_else(|| panic!("pair {number} is listed:\n{listed}"))
+    };
+    for recent in [2, 5, 6, 7, 11, 21] {
+        assert!(position(recent) < position(1), "{listed}");
+    }
+    assert!(position(1) < position(3), "{listed}");
+    assert!(!listed.contains(&seeded(4)), "{listed}");
+    assert!(listed.contains("Showing 1-8 of 8 pairs."), "{listed}");
+    // Whose each is, what it asks and what it calls.
+    for expected in [
+        "role       user",
+        "role       viewer",
+        "subject    alice",
+        "subject    bob",
+        "question   Which dogs have we sold?",
+        "tool       pets_lookup",
+        "stored     ",
+        "expires    ",
+    ] {
+        assert!(listed.contains(expected), "{expected}\n---\n{listed}");
+    }
+    // What a call was made with may be a person's data: it is not printed
+    // unless it is asked for.
+    for argument in ["order_item_id", "\"category\"", "_eq", "arguments"] {
+        assert!(!listed.contains(argument), "{argument}\n---\n{listed}");
+    }
+    let with_arguments = donat_ok(
+        &s,
+        &["memory", "list", "--source", "default", "--with-arguments"],
+    );
+    assert!(
+        with_arguments.contains(r#"arguments  {"category":"cat"}"#),
+        "{with_arguments}"
+    );
+
+    // With the superseded calls, which no tool serves.
+    let all = donat_ok(
+        &s,
+        &[
+            "memory",
+            "list",
+            "--source",
+            "default",
+            "--include-superseded",
+        ],
+    );
+    assert!(all.contains(&seeded(4)), "{all}");
+    assert!(all.contains("superseded "), "{all}");
+    assert!(all.contains("Showing 1-9 of 9 pairs."), "{all}");
+
+    // By person, by role, by page.
+    let bobs = donat_ok(
+        &s,
+        &["memory", "list", "--source", "default", "--subject", "bob"],
+    );
+    assert!(bobs.contains(&seeded(11)), "{bobs}");
+    assert!(!bobs.contains("alice"), "{bobs}");
+    assert!(bobs.contains("Showing 1-1 of 1 pairs."), "{bobs}");
+    let viewers = donat_ok(
+        &s,
+        &["memory", "list", "--source", "default", "--role", "viewer"],
+    );
+    assert!(viewers.contains(&seeded(21)), "{viewers}");
+    assert!(viewers.contains("Showing 1-1 of 1 pairs."), "{viewers}");
+    let page = donat_ok(
+        &s,
+        &[
+            "memory", "list", "--source", "default", "--limit", "2", "--offset", "6",
+        ],
+    );
+    assert!(page.contains(&seeded(1)), "{page}");
+    assert!(page.contains(&seeded(3)), "{page}");
+    assert!(page.contains("Showing 7-8 of 8 pairs."), "{page}");
+    let nobody = donat_ok(
+        &s,
+        &[
+            "memory",
+            "list",
+            "--source",
+            "default",
+            "--subject",
+            "carol",
+        ],
+    );
+    assert!(nobody.contains("No pairs found."), "{nobody}");
+    let elsewhere = donat_ok(
+        &s,
+        &[
+            "memory",
+            "list",
+            "--source",
+            "default",
+            "--tenant",
+            "tenant-alpha",
+        ],
+    );
+    assert!(elsewhere.contains("No pairs found."), "{elsewhere}");
+
+    // Listing read: nothing changed.
+    assert_eq!(rows(&s), 9);
+}
+
+#[test]
+fn memory_forget_by_subject_requires_confirmation_and_erases_every_role() {
+    let s = remembering("mcp_stored_queries_cli_forget");
+    // The engine sweeps the expired pair as it starts; whether it has by now
+    // is not this test's business, so the pair is gone either way.
+    database(&s)
+        .execute(
+            "DELETE FROM donat.stored_query WHERE id = $1::text::uuid",
+            &[&seeded(3)],
+        )
+        .expect("remove the expired pair");
+    let alice = as_person("user", Some("alice"));
+    assert_eq!(stored_questions(&s, &alice).len(), 2);
+    assert_eq!(rows(&s), 8);
+
+    // What to forget has to be named, one way or the other.
+    let unnamed = donat_refused(&s, &["memory", "forget", "--source", "default"]);
+    assert!(
+        unnamed.contains(
+            "name what to forget: --id <uuid>, as often as needed, or --subject <id> --confirm <id>"
+        ),
+        "{unnamed}"
+    );
+    let both = donat_refused(
+        &s,
+        &[
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--id",
+            &seeded(11),
+            "--subject",
+            "bob",
+            "--confirm",
+            "bob",
+        ],
+    );
+    assert!(
+        both.contains("--id forgets pairs and --subject forgets a person: pass one of them"),
+        "{both}"
+    );
+
+    // A person is erased only when the command says who twice.
+    let confirm = "`--confirm` has to repeat the subject. A flag that is merely present is a flag that gets pasted.";
+    for arguments in [
+        vec![
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "alice",
+        ],
+        vec![
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "alice",
+            "--confirm",
+            "bob",
+        ],
+    ] {
+        let refused = donat_refused(&s, &arguments);
+        assert!(refused.contains(confirm), "{refused}");
+    }
+    assert_eq!(rows(&s), 8);
+
+    // By id: the pair, and the call it replaced — a forgotten pair leaves no
+    // earlier version of itself behind.
+    let forgot = donat_ok(
+        &s,
+        &[
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--id",
+            &seeded(1),
+        ],
+    );
+    assert!(forgot.contains("Forgot 2 pair(s)."), "{forgot}");
+    assert!(!ids(&s).contains(&seeded(1)) && !ids(&s).contains(&seeded(4)));
+    // Several at once; an id the table does not hold is nobody's pair.
+    let forgot = donat_ok(
+        &s,
+        &[
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--id",
+            &seeded(5),
+            "--id",
+            &seeded(6),
+            "--id",
+            &seeded(99),
+        ],
+    );
+    assert!(forgot.contains("Forgot 2 pair(s)."), "{forgot}");
+    assert_eq!(rows(&s), 4);
+    // The serving engine reads the table on every call: what was forgotten is
+    // not recalled.
+    assert_eq!(stored_questions(&s, &alice), ["How many cats are pending?"]);
+
+    // By person: every row of that subject, whatever the role — `alice`
+    // stored as `user` and as `viewer` — and nobody else's.
+    let forgot = donat_ok(
+        &s,
+        &[
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "alice",
+            "--confirm",
+            "alice",
+        ],
+    );
+    assert!(forgot.contains("Forgot 3 pair(s)."), "{forgot}");
+    assert_eq!(ids(&s), [seeded(11)]);
+    assert_eq!(stored_questions(&s, &alice), Vec::<String>::new());
+    assert_eq!(
+        stored_questions(&s, &as_person("user", Some("bob"))),
+        ["Which dogs did we sell last?"]
+    );
+    let forgot = donat_ok(
+        &s,
+        &[
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "alice",
+            "--confirm",
+            "alice",
+        ],
+    );
+    assert!(forgot.contains("Forgot 0 pair(s)."), "{forgot}");
+}
+
+#[test]
+fn memory_dump_writes_loadable_example_files() {
+    let s = with_examples("mcp_stored_queries_cli_dump");
+    let weekly = "Which pets were sold this week?";
+    let mut tagged = sold(weekly);
+    tagged["tags"] = json!("weekly, sales");
+    stored_path(&s, "user", "alice", tagged);
+    stored_path(
+        &s,
+        "user",
+        "alice",
+        json!({ "nl_query": "Dogs?", "tool": "pets_by_category", "arguments": { "category": "dog" } }),
+    );
+    // The same question with the same call, from another person: one example.
+    stored_path(&s, "user", "bob", sold(weekly));
+    stored_path(
+        &s,
+        "user",
+        "bob",
+        json!({ "nl_query": "???", "tool": "pets_available", "arguments": {} }),
+    );
+
+    // Into the deployment's own examples, where a reviewer will read them.
+    let out = s.metadata_dir().join("knowledge/examples");
+    let before: Vec<String> = file_names(&out);
+    assert_eq!(before, ["available-pets.md", "dogs.md", "sold-pets.md"]);
+    let out_arg = out.to_str().expect("a UTF-8 path");
+    let dumped = donat_ok(
+        &s,
+        &["memory", "dump", "--source", "default", "--out", out_arg],
+    );
+    assert!(
+        dumped.contains(&format!("Dumped 4 pair(s) to {out_arg}")),
+        "{dumped}"
+    );
+    // A question is its file's name; one with no letter or digit is `query`;
+    // and a name an analyst's file already has, for another question, is not
+    // taken from it.
+    assert_eq!(
+        file_names(&out),
+        [
+            "available-pets.md",
+            "dogs-2.md",
+            "dogs.md",
+            "query.md",
+            "sold-pets.md",
+            "which-pets-were-sold-this-week.md",
+        ]
+    );
+    let weekly_file = out.join("which-pets-were-sold-this-week.md");
+    assert_eq!(
+        std::fs::read_to_string(&weekly_file).expect("read the dumped file"),
+        "\
+---
+question: Which pets were sold this week?
+tool: pets_lookup
+arguments:
+  where:
+    status:
+      _eq: sold
+roles:
+- user
+tags:
+- weekly
+- sales
+source: stored query
+---
+"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("dogs.md")).expect("read the analyst's file"),
+        DOGS,
+        "an analyst's file is not rewritten for another question"
+    );
+    // Nothing a file says is about the person or the tenant.
+    for name in file_names(&out) {
+        let text = std::fs::read_to_string(out.join(&name)).expect("read a file");
+        assert!(
+            !text.contains("alice") && !text.contains("bob"),
+            "{name}:\n{text}"
+        );
+    }
+
+    // What was dumped is an ordinary example: the deployment validates with
+    // it, proven for the role it names like any an analyst wrote.
+    let (ok, output) = validate_against(&s.metadata_dir(), s.db_url());
+    assert!(ok, "the dumped examples must validate:\n{output}");
+
+    // A reviewer adds a note; the question is stored again with another
+    // call; the next dump rewrites the same file and keeps the note.
+    std::fs::write(
+        &weekly_file,
+        format!(
+            "{}\nChecked against the till report.\n",
+            std::fs::read_to_string(&weekly_file).expect("read the dumped file")
+        ),
+    )
+    .expect("add a note");
+    let mut newer = sold(weekly);
+    newer["arguments"] = json!({ "where": { "status": { "_eq": "sold" } }, "limit": 7 });
+    stored_path(&s, "user", "alice", newer);
+    let dumped = donat_ok(
+        &s,
+        &["memory", "dump", "--source", "default", "--out", out_arg],
+    );
+    // Two calls for one question now: Bob's and Alice's newer one. The one
+    // stored last is written, and the dump says there were two.
+    assert!(
+        dumped.contains(
+            "`Which pets were sold this week?` was stored with 2 different calls; the most recently stored is written"
+        ),
+        "{dumped}"
+    );
+    assert_eq!(file_names(&out).len(), 6, "no file was added");
+    assert_eq!(
+        std::fs::read_to_string(&weekly_file).expect("read the dumped file"),
+        "\
+---
+question: Which pets were sold this week?
+tool: pets_lookup
+arguments:
+  limit: 7
+  where:
+    status:
+      _eq: sold
+roles:
+- user
+source: stored query
+---
+
+Checked against the till report.
+"
+    );
+    let (ok, output) = validate_against(&s.metadata_dir(), s.db_url());
+    assert!(ok, "the dumped examples must validate:\n{output}");
+
+    // One person's pairs, somewhere else.
+    let bobs = std::env::temp_dir().join(format!("donat_memory_dump_bob_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bobs);
+    let dumped = donat_ok(
+        &s,
+        &[
+            "memory",
+            "dump",
+            "--source",
+            "default",
+            "--subject",
+            "bob",
+            "--out",
+            bobs.to_str().expect("a UTF-8 path"),
+        ],
+    );
+    assert!(dumped.contains("Dumped 2 pair(s) to "), "{dumped}");
+    assert_eq!(
+        file_names(&bobs),
+        ["query.md", "which-pets-were-sold-this-week.md"]
+    );
+    let nothing = donat_ok(
+        &s,
+        &[
+            "memory",
+            "dump",
+            "--source",
+            "default",
+            "--subject",
+            "carol",
+            "--out",
+            bobs.to_str().expect("a UTF-8 path"),
+        ],
+    );
+    assert!(nothing.contains("No pairs to dump."), "{nothing}");
+
+    // A dump shares nothing by itself: the engine serves what it was started
+    // on, and Bob is still not shown Alice's pair.
+    assert_eq!(
+        stored_questions(&s, &as_person("user", Some("bob"))),
+        ["???", weekly]
+    );
+}
+
+/// The names of the files in `dir`, sorted.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read the directory")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Two tenants that have each stored a pair, and stored one of them twice so
+/// that a superseded call is kept: `tenant-beta` is then suspended, as a
+/// tenant is before it is removed.
+fn two_tenants_with_pairs(name: &str) -> Running {
+    let s = tenanted(name);
+    let question = "Which products do we sell?";
+    for (tenant, person) in [(ALPHA, "person-a"), (BETA, "person-b")] {
+        let headers = token_for("staff", Some(tenant), person);
+        let result = store_with(&s, &headers, products(question));
+        assert_eq!(result["isError"], json!(false), "{result}");
+        let result = store_with(
+            &s,
+            &headers,
+            json!({
+                "nl_query": question,
+                "tool": "products_lookup",
+                "arguments": { "columns": ["id"] }
+            }),
+        );
+        assert_eq!(result["isError"], json!(false), "{result}");
+    }
+    assert_eq!(rows(&s), 4);
+    database(&s)
+        .execute(
+            &format!(
+                "UPDATE {}.store SET status = 'suspended' WHERE id = $1",
+                s.schema
+            ),
+            &[&BETA],
+        )
+        .expect("suspend the tenant");
+    s
+}
+
+/// How many rows the table holds for each tenant.
+fn rows_by_tenant(s: &Running) -> Vec<(String, i64)> {
+    database(s)
+        .query(
+            "SELECT tenant, count(*) FROM donat.stored_query GROUP BY tenant ORDER BY tenant",
+            &[],
+        )
+        .expect("count the stored queries by tenant")
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+#[test]
+fn tenancy_erase_removes_the_tenants_stored_queries() {
+    let s = two_tenants_with_pairs("mcp_stored_queries_erase");
+    let erased = donat_ok(
+        &s,
+        &["tenancy", "erase", "--tenant", BETA, "--confirm", BETA],
+    );
+    // Said like a table's rows, and counted with them: the pair and the call
+    // it replaced.
+    let line = erased
+        .lines()
+        .find(|line| line.contains("donat.stored_query"))
+        .unwrap_or_else(|| panic!("the stored queries are reported:\n{erased}"));
+    assert_eq!(line.split_whitespace().last(), Some("2"), "{erased}");
+    assert_eq!(rows_by_tenant(&s), [(ALPHA.to_string(), 2)]);
+    // The other tenant still recalls what it stored.
+    assert_eq!(
+        stored_questions(&s, &token_for("staff", Some(ALPHA), "person-a")),
+        ["Which products do we sell?"]
+    );
+}
+
+#[test]
+fn tenancy_export_writes_them() {
+    let s = two_tenants_with_pairs("mcp_stored_queries_export");
+    let out = std::env::temp_dir().join(format!("donat_tenancy_export_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    donat_ok(
+        &s,
+        &[
+            "tenancy",
+            "export",
+            "--tenant",
+            BETA,
+            "--out",
+            out.to_str().expect("a UTF-8 path"),
+        ],
+    );
+    let exported: Json = serde_json::from_str(
+        &std::fs::read_to_string(out.join("donat.stored_query.json"))
+            .expect("the stored queries are exported beside the tables"),
+    )
+    .expect("the export is JSON");
+    let exported = exported.as_array().expect("a list of rows");
+    // The live pair and the superseded call, of this tenant and no other.
+    assert_eq!(exported.len(), 2, "{exported:?}");
+    for row in exported {
+        assert_eq!(row["tenant"], json!(BETA));
+        assert_eq!(row["subject"], json!("person-b"));
+        assert_eq!(row["question"], json!("Which products do we sell?"));
+    }
+    assert_eq!(
+        exported
+            .iter()
+            .filter(|row| row["superseded_at"].is_null())
+            .count(),
+        1
+    );
+    // Exporting read: nothing was removed.
+    assert_eq!(rows(&s), 4);
+
+    // A tenant that stored nothing gets no file for it.
+    let empty =
+        std::env::temp_dir().join(format!("donat_tenancy_export_none_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&empty);
+    donat_ok(
+        &s,
+        &[
+            "tenancy",
+            "export",
+            "--tenant",
+            "tenant-gamma",
+            "--out",
+            empty.to_str().expect("a UTF-8 path"),
+        ],
+    );
+    assert!(!empty.join("donat.stored_query.json").exists());
 }

@@ -60,8 +60,8 @@ mod schema_text;
 mod search;
 mod tools;
 
-pub use memory::unauthorized_store_role;
 pub(crate) use memory::{call as call_memory, store_problem, store_query_def, stores};
+pub use memory::{spawn as spawn_stored_query_sweep, unauthorized_store_role};
 pub(crate) use tools::{call, tool_defs};
 
 /// The most `get_instructions` returns: the rules one role may read, rendered.

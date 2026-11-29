@@ -63,6 +63,7 @@ conformance harness (`crates/conformance`).
 | Inspect one Process instance | `donat process inspect --source <name> --instance <uuid>` (read-only) |
 | Check one instance's history | `donat process verify-history --source <name> --instance <uuid>` (read-only, non-zero exit on inconsistency) |
 | Authorize an OAuth2 connector instance | `donat connector authorize --source <name> --instance <name>` (deploy-time only; needs `DONAT_CREDENTIAL_KEY`) |
+| What agents stored through `store_query` | `donat memory list --source <name>` (read-only; `--subject`, `--role`, `--tenant`, `--include-superseded`, `--with-arguments`), `donat memory forget --source <name> --id <uuid>` or `--subject <id> --confirm <id>`, `donat memory dump --source <name> --out <dir>` (writes knowledge example files for review; shares nothing by itself) |
 | Inspect / remove stored credentials | `donat connector credentials list --source <name>` (read-only, non-zero exit when a configured instance has none), `... credentials revoke --source <name> --instance <name> --subject <id>` |
 
 The conformance harness needs Postgres (`postgis/postgis:16-3.4`) at

@@ -161,8 +161,102 @@ enum Command {
     /// Derive the schema `tenancy.yaml` implies, instead of writing it.
     #[command(subcommand)]
     Tenancy(TenancyCommand),
+    /// What agents stored through `store_query`: list, forget, dump.
+    #[command(subcommand)]
+    Memory(MemoryCommand),
     /// Run an application's `*_test.yaml` files against a fresh stand each.
     Test(TestArgs),
+}
+
+/// The operator's side of what agents remember.
+///
+/// A pair an agent stored is served to the person it was stored for and to
+/// nobody else, and no role reads the table it is kept in. There is no
+/// management API to list or remove one over HTTP, and there will not be:
+/// that would be an endpoint with authority over other people's rows. So the
+/// operator runs these here, with the database access every other
+/// deploy-time step already requires.
+///
+/// `list` reads. `forget` removes rows and changes nothing else. `dump`
+/// writes files and touches no row: it is the only way a pair reaches anyone
+/// but its writer, and only after a person has reviewed and committed what
+/// it wrote.
+#[derive(clap::Subcommand, Debug)]
+enum MemoryCommand {
+    /// Print stored pairs, the most recently stored first. Read-only.
+    List(MemoryListArgs),
+    /// Remove pairs by id, or everything one person stored.
+    Forget(MemoryForgetArgs),
+    /// Write stored pairs as knowledge example files, for review.
+    Dump(MemoryDumpArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct MemoryListArgs {
+    /// Metadata source whose database holds the stored pairs.
+    #[arg(long)]
+    source: String,
+    /// Only pairs stored as this role.
+    #[arg(long)]
+    role: Option<String>,
+    /// Only pairs stored by this person.
+    #[arg(long)]
+    subject: Option<String>,
+    /// Only pairs stored in this tenant.
+    #[arg(long)]
+    tenant: Option<String>,
+    #[arg(long, default_value_t = 20)]
+    limit: i64,
+    #[arg(long, default_value_t = 0)]
+    offset: i64,
+    /// Also the calls a later store replaced, which no tool serves.
+    #[arg(long)]
+    include_superseded: bool,
+    /// Also what each call was made with. It may hold a person's data.
+    #[arg(long)]
+    with_arguments: bool,
+    #[arg(long)]
+    metadata_dir: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+struct MemoryForgetArgs {
+    /// Metadata source whose database holds the stored pairs.
+    #[arg(long)]
+    source: String,
+    /// A pair to remove, by the id `list` prints. Repeatable.
+    #[arg(long)]
+    id: Vec<uuid::Uuid>,
+    /// Remove everything this person stored, in every role and tenant.
+    #[arg(long)]
+    subject: Option<String>,
+    /// Repeat the subject. A bare flag would be too easy to paste.
+    #[arg(long)]
+    confirm: Option<String>,
+    #[arg(long)]
+    metadata_dir: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+struct MemoryDumpArgs {
+    /// Metadata source whose database holds the stored pairs.
+    #[arg(long)]
+    source: String,
+    /// Where to write one example file per question: normally the
+    /// deployment's `knowledge/examples`.
+    #[arg(long)]
+    out: PathBuf,
+    /// Only pairs stored as this role.
+    #[arg(long)]
+    role: Option<String>,
+    /// Only pairs stored by this person.
+    #[arg(long)]
+    subject: Option<String>,
+    /// Only pairs stored in this tenant.
+    #[arg(long)]
+    tenant: Option<String>,
+    #[arg(long)]
+    metadata_dir: Option<PathBuf>,
 }
 
 /// The tenancy migration, derived.
@@ -889,6 +983,9 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Tenancy(command)) => {
             return run_tenancy_command(&args, command).await;
         }
+        Some(Command::Memory(command)) => {
+            return run_memory_command(&args, command).await;
+        }
         _ => {}
     }
 
@@ -1225,6 +1322,10 @@ async fn main() -> anyhow::Result<()> {
     // request: a mutation stores an id, and the bytes it orphans are collected
     // here, on the deployment's own schedule.
     donat_server::files::spawn(state.clone(), shutdown.stopping.clone(), &workers);
+    // What agents stored expires. Reads never serve an expired pair; this
+    // removes it, and runs only where a role may store.
+    donat_server::mcp::spawn_stored_query_sweep(state.clone(), shutdown.stopping.clone(), &workers)
+        .await;
     workers.close();
     // Liveness/readiness/version are not data APIs — always mounted.
     let mut app = Router::new()
@@ -1517,6 +1618,93 @@ async fn run_connector_command(args: &Args, command: &ConnectorCommand) -> anyho
                     connector: revoke.connector.clone(),
                 },
                 &revoke.subject,
+            )
+            .await
+        }
+    }
+}
+
+/// List, forget or dump what agents stored.
+///
+/// Each needs what a connector-credential command needs — the metadata
+/// directory that names the source, and that source's database — and they
+/// are resolved the same way.
+async fn run_memory_command(args: &Args, command: &MemoryCommand) -> anyhow::Result<()> {
+    use donat_server::memory_cli::{self, Filter};
+
+    let selection = |metadata_dir: Option<&PathBuf>, source: &str| {
+        let metadata_dir = metadata_dir
+            .cloned()
+            .or_else(|| args.metadata_dir.clone())
+            .ok_or_else(|| anyhow::anyhow!("memory commands need --metadata-dir"))?;
+        resolve_metadata_source(args, metadata_dir, Some(source), &|name| {
+            std::env::var(name)
+        })
+    };
+
+    match command {
+        MemoryCommand::List(list) => {
+            let selected = selection(list.metadata_dir.as_ref(), &list.source)?;
+            memory_cli::list(
+                &selected.database_url,
+                &selected.source_name,
+                &Filter {
+                    role: list.role.clone(),
+                    subject: list.subject.clone(),
+                    tenant: list.tenant.clone(),
+                },
+                list.limit,
+                list.offset,
+                list.include_superseded,
+                list.with_arguments,
+            )
+            .await
+        }
+        MemoryCommand::Forget(forget) => {
+            // What to forget is named one way or the other, before anything
+            // is connected to.
+            match (forget.id.is_empty(), &forget.subject) {
+                (true, None) => anyhow::bail!(
+                    "name what to forget: --id <uuid>, as often as needed, or --subject <id> \
+                     --confirm <id>"
+                ),
+                (false, Some(_)) => anyhow::bail!(
+                    "--id forgets pairs and --subject forgets a person: pass one of them"
+                ),
+                _ => {}
+            }
+            let selected = selection(forget.metadata_dir.as_ref(), &forget.source)?;
+            match &forget.subject {
+                Some(subject) => {
+                    memory_cli::forget_subject(
+                        &selected.database_url,
+                        &selected.source_name,
+                        subject,
+                        forget.confirm.as_deref(),
+                    )
+                    .await
+                }
+                None => {
+                    memory_cli::forget_ids(
+                        &selected.database_url,
+                        &selected.source_name,
+                        &forget.id,
+                    )
+                    .await
+                }
+            }
+        }
+        MemoryCommand::Dump(dump) => {
+            let selected = selection(dump.metadata_dir.as_ref(), &dump.source)?;
+            memory_cli::dump(
+                &selected.database_url,
+                &selected.source_name,
+                &Filter {
+                    role: dump.role.clone(),
+                    subject: dump.subject.clone(),
+                    tenant: dump.tenant.clone(),
+                },
+                &dump.out,
             )
             .await
         }

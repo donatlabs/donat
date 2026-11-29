@@ -686,9 +686,29 @@ they test, not before it, and are green evidence only.
 - Adaptation: used by `donat memory dump` at deploy time and never by a
   request; the front matter is a knowledge example's (`question`, `tool`,
   `arguments`, `roles`, `tags`, `source: stored query`); no `created_at`, no
-  `datasource`.
-- Red test: donat-server `memory_cli::tests::slug_matches_the_reference_rule`
-- Green evidence: **planned** — no code of this record exists yet.
+  `datasource`. The slug rule is translated unchanged: lower-cased, every run
+  outside `[a-z0-9]` one `-`, trimmed, cut to 60 and trimmed on the right
+  again, `query` when empty. The resolve rule is translated unchanged — a file
+  asking the same question is rewritten in place and keeps its body, another
+  question takes `-2`, `-3`, … — with two differences: "the same question" is
+  read by the knowledge loader's own front-matter split
+  (`knowledge::example_question_and_notes`), and the suffix stops at `-999`
+  with an error, so that every name stays a knowledge id. A file of the name
+  that is no example at all is left alone, as upstream's is.
+- Red test: donat-server `memory_cli::tests::slug_matches_the_reference_rule`.
+  The writer and its unit tests were written together, so the red run is a
+  mutation: with the trim after the cut removed and a file asking another
+  question taken over, `cargo test -p donat-server --lib memory_cli::` on
+  2026-11-29 gave `test result: FAILED. 4 passed; 2 failed` —
+  `slug_matches_the_reference_rule` and `colliding_slug_takes_a_numeric_suffix`.
+- Green evidence: the same command on 2026-11-29 — `test result: ok. 6 passed;
+  0 failed; 0 ignored; 0 measured; 617 filtered out`: the two above,
+  `same_question_rewrites_the_file_and_keeps_its_body`,
+  `an_example_file_is_what_an_analyst_would_have_written`,
+  `one_question_is_one_example_naming_every_role_that_stored_the_call` and
+  `a_control_character_is_printed_as_its_escape`. End to end:
+  donat-conformance `mcp_stored_queries::memory_dump_writes_loadable_example_files`,
+  in which the dumped directory passes `donat validate`.
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-012 — list, forget and dump of stored pairs
@@ -708,10 +728,32 @@ they test, not before it, and are green evidence only.
   shifts under concurrent writes; forget by subject, confirmed by repeating
   it; no interactive mode; `--source` is the metadata source, as in every
   other donat command; dump writes knowledge files, not one YAML document;
-  `load` is not ported.
+  `load` is not ported. Kept: the listing is newest first, a page of 20 by
+  default, with the footer `Showing {a}-{b} of {n} pairs.` and `No pairs
+  found.`; `Forgot {n} pair(s).`; the dump is oldest first, with `Dumped {n}
+  pair(s) to {out}` and `No pairs to dump.`; `--id` and the bulk mode exclude
+  each other. Changed beyond the above: "newest" and "oldest" are by when a
+  pair was last stored, the column an update refreshes, where upstream sorts
+  by the one timestamp it has; the listing filters by role, subject and
+  tenant, never by a source tag; it prints no arguments unless asked, because
+  they may hold a person's data; a superseded call is listed only with
+  `--include-superseded`; forgetting a live pair by id also removes the call
+  it replaced, and the count is every row removed; and a dump makes one
+  example of one question — every role that stored the same call is named in
+  it, and where the calls differ the one stored last is written and the dump
+  says how many there were.
 - Red test: donat-conformance
-  `mcp_stored_queries::memory_forget_by_subject_requires_confirmation_and_erases_every_role`
-- Green evidence: **planned** — no code of this record exists yet.
+  `mcp_stored_queries::memory_forget_by_subject_requires_confirmation_and_erases_every_role`.
+  Red run, on 2026-11-29, against the engine as the previous slice left it:
+  `cargo test -p donat-conformance --test it -- --test-threads=8
+  mcp_stored_queries::the_sweep mcp_stored_queries::memory_
+  mcp_stored_queries::tenancy_` — `test result: FAILED. 0 passed; 6 failed`:
+  the three `memory_*` tests on `error: unrecognized subcommand 'memory'`,
+  the two tenancy tests on a removal and an export that did not name
+  `donat.stored_query`, and the sweep test on a table that still held every
+  row after its deadline.
+- Green evidence: the same command on 2026-11-29 — `test result: ok. 6 passed;
+  0 failed; 0 ignored; 0 measured; 398 filtered out`.
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-013 — when an agent stores a pair (prose)

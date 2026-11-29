@@ -36,8 +36,8 @@ use crate::{gql, state::SharedState};
 
 mod context;
 
-pub use context::unauthorized_store_role;
 pub(crate) use context::{ContextCatalog, compile as compile_context, store_problem};
+pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
 
 /// MCP protocol version this server implements.
 const PROTOCOL_VERSION: &str = "2025-06-18";

@@ -139,9 +139,10 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ### WrenAI (Apache-2.0)
 
-Parts of `crates/metadata/src/knowledge.rs` and of
+Parts of `crates/metadata/src/knowledge.rs`, of
 `crates/server/src/mcp/context/` (`mod.rs`, `search.rs`, `schema_text.rs`,
-`tools.rs`, `memory.rs`) are Rust translations of functions from WrenAI
+`tools.rs`, `memory.rs`) and of `crates/server/src/memory_cli.rs` are Rust
+translations of functions from WrenAI
 (<https://github.com/Canner/WrenAI>, commit
 `7ec42c34e26ae883d7a8dbed8423a936463b592d`), which is licensed under the
 Apache License, Version 2.0. The engine-owned context tools that the `context:`
@@ -149,9 +150,9 @@ section of `mcp.yaml` publishes, `store_query` among them, take their names,
 arguments and result keys from the same project's MCP server
 (`core/wren/src/wren/mcp_server.py`), and the text the `initialize` result
 carries follows the order of that file's workflow prompt. The commands that
-list, forget and dump what `store_query` recorded are planned as translations
-from the same project, into `crates/server/src/memory_cli.rs`; the register
-says which have landed.
+list, forget and dump what `store_query` recorded (`donat memory`) follow the
+same project's memory commands, and the file writer of the dump is a
+translation of its.
 
 - Copyright 2024 Canner, Inc.
 - License: Apache License, Version 2.0 — the same text as this repository's

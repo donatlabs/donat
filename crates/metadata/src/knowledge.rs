@@ -872,6 +872,24 @@ fn parse_example(id: String, path: &Path, text: &str) -> Result<KnowledgeExample
     })
 }
 
+/// The question an example file asks and the notes below its front matter,
+/// as the loader reads them — or nothing when `text` is not a file the loader
+/// could read a question from.
+///
+/// For a writer that must not clobber a file: `donat memory dump` rewrites an
+/// example only where the file already asks the same question, and keeps the
+/// notes a person added to it. The split is the loader's own, so "the same
+/// file" means the same thing to both.
+pub fn example_question_and_notes(text: &str) -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Asked {
+        question: String,
+    }
+    let FrontMatter { yaml, body, .. } = split_front_matter(text).ok()?;
+    let asked: Asked = serde_yaml::from_str(&yaml).ok()?;
+    Some((asked.question, body))
+}
+
 /// One knowledge file as its typed front matter and its body.
 fn parse_file<T: serde::de::DeserializeOwned>(text: &str) -> Result<(T, String), String> {
     // The raw text first, so that the refusal can name a line, and so that
@@ -1265,6 +1283,43 @@ source: analyst, interview with the shop manager
         let knowledge = load_knowledge(&root).expect("nothing to load");
         assert!(!knowledge.is_declared());
         assert!(knowledge.rules.is_empty() && knowledge.examples.is_empty());
+    }
+
+    #[test]
+    fn an_example_files_question_and_notes_are_read_as_the_loader_reads_them() {
+        let file = "---\nquestion: Which pets have we sold?\ntool: inventory_lookup\narguments: {}\nroles: [staff]\n---\n\nCount refunds as sold.\n";
+        assert_eq!(
+            example_question_and_notes(file),
+            Some((
+                "Which pets have we sold?".to_string(),
+                "Count refunds as sold.".to_string()
+            ))
+        );
+        // The split is the loader's: a byte-order mark and blank lines before
+        // the fence, CRLF line endings, a quoted question.
+        assert_eq!(
+            example_question_and_notes(
+                "\u{feff}\r\n---\r\nquestion: \"yes: or #no?\"\r\ntool: t\r\n---\r\n"
+            ),
+            Some(("yes: or #no?".to_string(), String::new()))
+        );
+        // Only the question is asked for: a file with keys an example does
+        // not have still says what it asks.
+        assert_eq!(
+            example_question_and_notes("---\nquestion: q\nowner: somebody\n---\nnotes"),
+            Some(("q".to_string(), "notes".to_string()))
+        );
+        // What is not a file with a question says nothing.
+        for text in [
+            "",
+            "Notes, with no front matter.\n",
+            "---\nquestion: never closed\n",
+            "---\ndescription: a rule\nroles: [staff]\n---\nbody\n",
+            "---\nquestion: [not, text]\n---\n",
+            "---\n: : :\n---\n",
+        ] {
+            assert_eq!(example_question_and_notes(text), None, "{text:?}");
+        }
     }
 
     #[test]

@@ -3229,3 +3229,100 @@ fn the_read_statement_tenanted() {
     let store = catalog.store().expect("the deployment stores");
     insta::assert_snapshot!(store.read_statement());
 }
+
+// ------------------------------------------------------------------ expiry
+
+/// An engine state serving `metadata` over `catalogs`, connected to nothing:
+/// enough to ask what a request would be listed and told before any
+/// statement runs.
+fn state_of(
+    metadata: Metadata,
+    catalogs: HashMap<String, Catalog>,
+    unauthorized_role: Option<&str>,
+) -> crate::state::SharedState {
+    // A pool connects when it is first asked for a connection; nothing here
+    // listens, so a statement that did run would fail rather than hang.
+    let url = "postgres://nobody@127.0.0.1:1/unused";
+    let runtimes = metadata
+        .sources
+        .iter()
+        .map(|source| {
+            (
+                source.name.clone(),
+                crate::state::SourceRuntime::Postgres {
+                    url: url.to_string(),
+                    pool: crate::state::make_pool(url).expect("a lazy pool"),
+                    settings: Default::default(),
+                },
+            )
+        })
+        .collect();
+    let engine = crate::state::Engine::compiled(metadata, catalogs, runtimes, true)
+        .expect("the engine snapshot compiles");
+    std::sync::Arc::new(crate::state::AppState {
+        rate_limiter: Default::default(),
+        engine: tokio::sync::RwLock::new(std::sync::Arc::new(engine)),
+        connectors: std::sync::Arc::new(crate::connectors::ConnectorRegistry::empty()),
+        default_url: "postgres://unused".to_string(),
+        unauthorized_role: unauthorized_role.map(str::to_string),
+        oidc: None,
+        stringify_numerics: false,
+        infer_function_permissions: true,
+        jwt: None,
+        auth_hook: None,
+        http: reqwest::Client::new(),
+        allowlist_enabled: false,
+        subscription_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1_000)),
+        subscription_poll_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
+        storage: std::sync::Arc::new(donat_storage::StorageRegistry::default()),
+        external_base_url: String::new(),
+    })
+}
+
+#[test]
+fn the_sweep_waits_an_hour_unless_told_otherwise() {
+    use std::time::Duration;
+    assert_eq!(memory::sweep_interval(None), Duration::from_secs(3_600));
+    assert_eq!(memory::sweep_interval(Some("5")), Duration::from_secs(5));
+    assert_eq!(
+        memory::sweep_interval(Some(" 90 ")),
+        Duration::from_secs(90)
+    );
+    // Never a loop that does not wait.
+    assert_eq!(memory::sweep_interval(Some("0")), Duration::from_secs(1));
+    // What is not a number of seconds is not an instruction.
+    for raw in ["", "soon", "-1", "1.5"] {
+        assert_eq!(
+            memory::sweep_interval(Some(raw)),
+            Duration::from_secs(3_600),
+            "{raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_runs_only_where_a_role_may_store() {
+    let spawned = |metadata: Metadata, catalogs: HashMap<String, Catalog>| async move {
+        let tasks = tokio_util::task::TaskTracker::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        memory::spawn(state_of(metadata, catalogs, None), shutdown.clone(), &tasks).await;
+        let spawned = tasks.len();
+        // Whatever was started stops when it is told to: the loop waits on
+        // the token, and a drain does not wait out an hour.
+        shutdown.cancel();
+        tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(10), tasks.wait())
+            .await
+            .expect("the sweep stops when the deployment is stopping");
+        spawned
+    };
+    // The context tools are published and nobody may store: no loop.
+    assert_eq!(spawned(deployment(), catalogs()).await, 0);
+    // No `context:` section at all: no loop.
+    let mut bare = deployment();
+    bare.mcp.context = None;
+    bare.knowledge = Default::default();
+    assert_eq!(spawned(bare, catalogs()).await, 0);
+    // A role may store: one loop, and it is drainable.
+    assert_eq!(spawned(storing(&["user"]), migrated("default")).await, 1);
+}

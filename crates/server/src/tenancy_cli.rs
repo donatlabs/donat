@@ -228,6 +228,24 @@ fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// What an agent stored through `store_query`, kept by the engine in a table
+/// of its own. It is not tracked, so the walk over tracked tables does not
+/// reach it; it carries the tenant in a column, as the engine wrote it from
+/// the caller's claim, and a tenant's export and removal include it by name.
+const STORED_QUERIES: &str = "donat.stored_query";
+
+/// Whether this database holds the table at all: one the engine's migrations
+/// have not reached has nothing of the tenant's in it.
+async fn holds_stored_queries<C: tokio_postgres::GenericClient>(
+    client: &C,
+) -> anyhow::Result<bool> {
+    Ok(client
+        .query_one("SELECT to_regclass('donat.stored_query') IS NOT NULL", &[])
+        .await
+        .context("looking for donat.stored_query")?
+        .get(0))
+}
+
 /// Read one tenant's rows out, in the reverse of the removal order — parents
 /// before children, which is how a person reads them.
 pub async fn export(
@@ -259,6 +277,26 @@ pub async fn export(
         let path = out.join(format!("{}.json", step.table));
         std::fs::write(&path, serde_json::to_vec_pretty(&rows)?)
             .with_context(|| format!("writing {}", path.display()))?;
+    }
+    // What the tenant's agents stored: the live pairs and the calls they
+    // replaced, beside the tables' files.
+    if holds_stored_queries(&client).await? {
+        let rows: serde_json::Value = client
+            .query_one(
+                "SELECT coalesce(json_agg(t ORDER BY t.stored_at, t.id), '[]'::json) \
+                 FROM donat.stored_query AS t WHERE t.tenant = $1::text",
+                &[&tenant],
+            )
+            .await
+            .with_context(|| format!("reading {STORED_QUERIES}"))?
+            .get(0);
+        let count = rows.as_array().map(Vec::len).unwrap_or_default();
+        total += count;
+        if count > 0 {
+            let path = out.join(format!("{STORED_QUERIES}.json"));
+            std::fs::write(&path, serde_json::to_vec_pretty(&rows)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
     }
     println!("wrote {total} row(s) for `{tenant}` to {}", out.display());
     println!(
@@ -339,6 +377,21 @@ pub async fn erase(
             .with_context(|| format!("removing from {}", step.table))?;
         if removed > 0 {
             println!("  {:<40} {removed}", step.table);
+        }
+        total += removed;
+    }
+    // What the tenant's agents stored goes in the same transaction: a tenant
+    // is not removed while something it asked is kept.
+    if holds_stored_queries(&transaction).await? {
+        let removed = transaction
+            .execute(
+                "DELETE FROM donat.stored_query WHERE tenant = $1::text",
+                &[&tenant],
+            )
+            .await
+            .with_context(|| format!("removing from {STORED_QUERIES}"))?;
+        if removed > 0 {
+            println!("  {STORED_QUERIES:<40} {removed}");
         }
         total += removed;
     }

@@ -38,12 +38,18 @@
 //! reader is not told of a call its role may no longer make. Nothing is
 //! deleted for failing: a redeploy back serves the pair again.
 //!
+//! A pair expires ninety days after it was last stored. No read waits for
+//! that to be acted on — every statement leaves an expired pair out — and a
+//! drainable sweep removes what expired, so that what a person asked does not
+//! outlive its use. The sweep runs only where a role may store.
+//!
 //! This module also holds what only the engine can check about the
 //! declaration: that the table is there, and that the role an unauthenticated
 //! request runs as is not among the roles that store.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
 use donat_backend::{Dialect, PostgresDialect};
 use donat_catalog::Catalog;
@@ -54,6 +60,8 @@ use donat_metadata::{Metadata, TenancyMetadata};
 use donat_schema::Session;
 use serde_json::{Map as JsonMap, Value as Json, json};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use super::{RoleView, examples, tools};
@@ -887,4 +895,120 @@ async fn write(
         (false, false) => Ok(Outcome::NotServed),
         (false, true) => Err("the store statement wrote no row".to_string()),
     }
+}
+
+// ------------------------------------------------------------------ expiry
+
+/// How often the sweep runs unless the deployment says otherwise.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(3_600);
+/// The environment variable that says otherwise, in seconds: a test needs to
+/// watch a pass finish.
+const SWEEP_INTERVAL_VARIABLE: &str = "DONAT_STORED_QUERY_SWEEP_SECONDS";
+/// How many rows one statement of a pass removes. A batch shorter than this
+/// is the end of the pass.
+const SWEEP_BATCH: i64 = 1_000;
+
+/// One batch of a pass: `$1` is the most rows it removes.
+///
+/// What goes is what no read serves and nothing will serve again:
+///
+/// - a row that expired, live or superseded;
+/// - a superseded call whose pair is gone — evicted at the ceiling, or
+///   forgotten — and so has nothing left to be the earlier version of;
+/// - a superseded call that is not the latest of its question: one version
+///   back is kept and no more, and two stores of one question that ran at
+///   the same moment can each have kept one.
+///
+/// Rows another transaction holds are skipped, not waited for, so several
+/// replicas sweep one table without queueing behind each other.
+const SWEEP_STATEMENT: &str = "\
+delete from donat.stored_query
+where id in (
+    select s.id
+    from donat.stored_query s
+    where s.expires_at <= now()
+       or (s.superseded_at is not null
+           and (not exists (
+                    select 1 from donat.stored_query live
+                    where live.role = s.role and live.subject = s.subject
+                      and live.tenant = s.tenant and live.question = s.question
+                      and live.superseded_at is null)
+                or exists (
+                    select 1 from donat.stored_query later
+                    where later.role = s.role and later.subject = s.subject
+                      and later.tenant = s.tenant and later.question = s.question
+                      and later.superseded_at is not null
+                      and (later.superseded_at, later.id) > (s.superseded_at, s.id))))
+    order by s.expires_at
+    limit $1::bigint
+    for update of s skip locked)";
+
+/// How long the sweep waits between passes: an hour, or what the environment
+/// names in seconds — at least one.
+pub(super) fn sweep_interval(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|seconds| Duration::from_secs(seconds.max(1)))
+        .unwrap_or(SWEEP_INTERVAL)
+}
+
+/// Start the sweep, or nothing when the deployment lets nobody store: there
+/// is no table to sweep that it promised to keep.
+pub async fn spawn(state: SharedState, shutdown: CancellationToken, tasks: &TaskTracker) {
+    if state.engine_snapshot().await.mcp_context.store().is_none() {
+        return;
+    }
+    tasks.spawn(async move { run(state, shutdown).await });
+}
+
+async fn run(state: SharedState, shutdown: CancellationToken) {
+    let interval = sweep_interval(std::env::var(SWEEP_INTERVAL_VARIABLE).ok().as_deref());
+    tracing::info!(
+        target: "donat::mcp",
+        interval_seconds = interval.as_secs(),
+        "stored query sweep started"
+    );
+    loop {
+        match sweep(&state, &shutdown).await {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::info!(target: "donat::mcp", removed, "stored queries swept");
+            }
+            Err(error) => {
+                tracing::warn!(target: "donat::mcp", %error, "the stored query sweep failed");
+            }
+        }
+        // A row a pass did not reach is still left out of every read, and
+        // the next start sweeps it. Nothing is lost by stopping here.
+        if !crate::shutdown::idle(interval, &shutdown).await {
+            tracing::info!(target: "donat::mcp", "stored query sweep stopped");
+            return;
+        }
+    }
+}
+
+/// One pass: batches until one is short, or until the deployment is
+/// stopping. Returns how many rows it removed.
+async fn sweep(state: &SharedState, shutdown: &CancellationToken) -> Result<u64, String> {
+    // The engine as it is now: a redeploy may have moved the store, or
+    // taken it away.
+    let engine = state.engine_snapshot().await;
+    let Some(store) = engine.mcp_context.store() else {
+        return Ok(0);
+    };
+    let client = store_pool(&engine, store)?
+        .get()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut removed = 0;
+    while !shutdown.is_cancelled() {
+        let batch = client
+            .execute(SWEEP_STATEMENT, &[&SWEEP_BATCH])
+            .await
+            .map_err(database_error)?;
+        removed += batch;
+        if batch < SWEEP_BATCH.unsigned_abs() {
+            break;
+        }
+    }
+    Ok(removed)
 }
