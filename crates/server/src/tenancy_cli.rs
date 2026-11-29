@@ -279,10 +279,16 @@ const APPROVAL_REQUESTS: &str = "donat.approval_request";
 /// key — exactly as `donat.stored_query`.
 const CALL_LOG: &str = "donat.call_log";
 
+/// The facts the tenant's agents remembered (ADR api-surfaces/030), current
+/// and replaced: untracked, the tenant in a text column as the registry spells
+/// the key — exactly as `donat.stored_query`.
+const AGENT_FACTS: &str = "donat.agent_fact";
+
 /// The engine's own tables a tenant's rows are kept in besides the tracked
 /// ones, each with the column its export is ordered by.
-const ENGINE_TABLES: [(&str, &str); 3] = [
+const ENGINE_TABLES: [(&str, &str); 4] = [
     (STORED_QUERIES, "t.stored_at, t.id"),
+    (AGENT_FACTS, "t.valid_at, t.id"),
     (APPROVAL_REQUESTS, "t.created_at, t.id"),
     (CALL_LOG, "t.started_at, t.id"),
 ];

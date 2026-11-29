@@ -414,6 +414,16 @@ same person next time, with `source: "agent"`. An example you wrote keeps its
 own `source` (`user` when its file names none) and comes first when the two
 score alike.
 
+The same roles are also listed `remember_fact` and `recall_facts`: a fact the
+user told the agent or confirmed — what it is about (`customer 42`), its topic
+(`payment`), one sentence (`pays by bank transfer`). A newer fact on the same
+topic about the same thing replaces the older one, which is kept closed as
+history, and `recall_facts` returns what is true now. Facts follow every rule
+below for pairs — the person's own, kept 90 days, removed by `donat memory
+forget --subject` and with the tenant — and need nothing declared beyond the
+block. "Remember that this customer pays by transfer" is this, never a notes
+column or a table of your own.
+
 What the block means, none of which you declare:
 
 - **A pair belongs to the person who stored it.** It is kept for the role, the
@@ -949,6 +959,29 @@ so wait for the first row before reading it, and filter what you list by
 a `shared` role counts it with `call_totals`; a role not named is refused
 `list_calls` and its refusal is journalled as `refused`; with `tenancy.yaml`,
 a `shared` reader of another tenant is listed nothing.
+
+### A company's own MCP servers: `upstreams:`
+
+When someone says "our agents should also reach Jira through donat", publish
+the server's chosen tools under your names and roles. Nothing is ever called
+with the person's donat session.
+
+```yaml
+# mcp.yaml
+upstreams:
+  - name: jira                              # a-z, digits, '_'
+    url: https://mcp.atlassian.example/mcp  # https (http only for localhost)
+    transport: streamable_http
+    credential:
+      header: { name: Authorization, scheme: Bearer, value_from_env: JIRA_MCP_TOKEN }
+    tools:
+      - { upstream: searchIssues, name: jira_search, title: Search Jira, reads_only: true, permissions: [staff] }
+```
+
+Then run `donat mcp pin --metadata-dir metadata --upstream jira`. It writes
+`metadata/mcp_upstreams/jira.yaml` with what each published tool says; review
+it and commit it. The engine serves exactly that, and refuses to start
+without it. `credential: none` is for a server that needs nothing.
 
 ## The publishing checklist
 

@@ -35,6 +35,7 @@ use donat_schema::Session;
 use crate::{gql, state::SharedState};
 
 mod context;
+pub(crate) mod gateway;
 mod journal;
 mod metrics;
 pub(crate) mod protocol;
@@ -42,7 +43,8 @@ mod supervision;
 pub(crate) mod tenant_gate;
 
 pub(crate) use context::{
-    ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
+    ContextCatalog, compile as compile_context, remove_expired_facts,
+    remove_expired_stored_queries, store_problem,
 };
 pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
 pub(crate) use supervision::{
@@ -2464,6 +2466,8 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     };
     if stores {
         tools.push(context::store_query_def());
+        // What the agent remembers about things, beside what it stored.
+        tools.extend(context::facts::tool_defs());
     }
     // Then the metric tools, for a role the `metrics:` section admits.
     if metrics::admits(metadata, &session.role) {
@@ -2528,6 +2532,8 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
             tools.push(definition);
         }
     }
+    // Then the tools of a company's MCP servers, as they were pinned.
+    tools.extend(gateway::tool_defs(metadata, &session.role));
     Json::Array(tools)
 }
 
@@ -2962,11 +2968,18 @@ async fn call_configured_tool(
     if let Some(result) = journal::call(state, session, name, params).await {
         return result;
     }
+    // A tool of a company's MCP server, called by the engine as a client.
+    if let Some(result) = gateway::call(state, session, name, params).await {
+        return result;
+    }
     // What an agent stores is kept in the database. The context tool that
     // writes it, and — for a role whose agent may store — the two that read it
     // back, wait on a statement, so they take their own snapshot of the engine
     // and are answered before the lock below is.
     if let Some(result) = context::call_memory(state, session, name, params).await {
+        return result;
+    }
+    if let Some(result) = context::facts::call(state, session, name, params).await {
         return result;
     }
     let (saved, table_operation, inherited_roles) = {

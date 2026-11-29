@@ -654,7 +654,12 @@ pub fn is_context_tool_name(name: &str) -> bool {
     CONTEXT_TOOL_NAMES.contains(&name)
         || name == STORE_QUERY_TOOL
         || crate::skills::SKILL_TOOL_NAMES.contains(&name)
+        || FACT_TOOL_NAMES.contains(&name)
 }
+
+/// The engine's tools over the facts an agent remembers (ADR
+/// api-surfaces/030), served to the roles `context.store_query` admits.
+pub const FACT_TOOL_NAMES: [&str; 2] = ["remember_fact", "recall_facts"];
 
 /// `<table>.<column>` as its two names, or nothing when the entry is not one
 /// table and one column.

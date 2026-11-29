@@ -34,6 +34,7 @@
 //! pass by never running.
 
 mod actions;
+mod agent_facts;
 mod agg_relay_introspection;
 mod auth_env;
 mod auth_keys;
@@ -52,6 +53,7 @@ mod jwk;
 mod jwt;
 mod jwt_claims_map;
 mod mcp_context;
+mod mcp_gateway;
 mod mcp_journal;
 mod mcp_metrics;
 mod mcp_oauth;

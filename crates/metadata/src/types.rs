@@ -2110,6 +2110,10 @@ pub struct McpMetadata {
     /// means no call is journalled and no journal tool is listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<crate::journal::McpJournal>,
+    /// Existing MCP servers whose chosen tools are published under this
+    /// deployment's names and roles (spec 021).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<crate::upstreams::McpUpstream>,
 }
 
 /// The `context:` section of `mcp.yaml`: who is served what the deployment
@@ -2258,6 +2262,7 @@ impl McpMetadata {
             && self.preview.is_none()
             && self.approvals.is_none()
             && self.journal.is_none()
+            && self.upstreams.is_empty()
     }
 }
 
