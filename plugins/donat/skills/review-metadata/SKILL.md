@@ -62,12 +62,16 @@ call a named role cannot reach; what it cannot judge is below.
   service account, one token for a team. A stored pair belongs to a subject,
   so everyone behind that subject shares one memory, and what one of them
   asked is recalled for the others. Check what the block's `subject` variable
-  (default `X-Donat-User-Id`) really holds for that role.
+  (default `X-Donat-User-Id`) really holds for that role: the loader refuses
+  a role variable and the tenant variable there, and can see no further — a
+  department, a device or a team id loads, and is the same finding.
 - A knowledge example whose `source` passes for agent-written — `Agent`,
-  `agent-stored`, `assistant` — or one dumped from memory (`source: stored
-  query`) and committed as written: `roles:` wider than who stored it, a
-  person's name or id left in `question` or `arguments`. The loader refuses
-  only the exact label `agent`.
+  `agent-stored`, `assistant` — or one dumped from memory and reviewed in name
+  only: its `source` changed and nothing else — `roles:` wider than who stored
+  it, a person's name or id left in `question` or `arguments`, a `source` that
+  is the dump's marker respelled (`Stored Query`, `stored-query`). The loader
+  refuses the exact label `agent` and an untouched `source: stored query`; it
+  cannot tell whether the file was read.
 - `context.store_query` with no case in `mcp_test.yaml` where another person
   in the same role asks and is not shown the pair, or no such file.
 - Notes under an example's front matter that say more than the example's

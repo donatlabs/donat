@@ -119,22 +119,27 @@ and cleaned where it is served. See
 the roles that get a sixth tool, `store_query`, and its only write: it records
 a question with the published tool call that answered it. The call is proven
 for the caller's role before anything is written, by the proof a worked
-example passes at deploy time. The pair is kept in the engine's own table,
-`donat.stored_query`, keyed by the role, the person and the tenant the
-verified session names — no argument names any of them — in one statement
-that updates the same question in place, keeps the call it replaces once,
-and makes room at the caller's ceiling. For a role that may store,
-`recall_queries` and `list_stored_queries` read the caller's own pairs back
-with one statement, prove each again for the reader — a pair whose tool was
+example passes at deploy time, and it has to be a call that only reads: a
+stored pair is the answer to a question. The pair is kept in the engine's own
+table, `donat.stored_query` — which no deployment may track — keyed by the
+role, the person and the tenant the verified session names — no argument
+names any of them, and the tenant is kept as the registry spells its key — in
+one statement that updates the same question in place, keeps the call it
+replaces once, and evicts whatever it finds beyond the caller's ceiling. For
+a role that may store, `recall_queries` and `list_stored_queries` read the
+caller's own pairs back with one statement, prove each again for the reader —
+a pair whose tool was
 unpublished or whose call the role can no longer make is left out, not
 deleted — and rank them on one scale with the examples an analyst wrote, a
 hand-written example first on a tie; every row says which it is in `source`,
 and `agent` is a source no file may claim. A pair expires ninety days after it
 was last stored; a drainable sweep, running only where a role may store,
 removes what expired. The operator's side is deploy-time: `donat memory list`,
-`forget` and `dump` — the last writes knowledge example files, so that a pair
-reaches anyone but its writer only through a reviewed pull request — and
-`donat tenancy erase` and `export` cover the table. See
+`forget` and `dump` — the last writes knowledge example files that do not
+load until a person has replaced the source the dump gave them, and never
+writes to a file a person wrote, so that a pair reaches anyone but its writer
+only through a reviewed pull request — and `donat tenancy erase` and `export`
+cover the table. See
 [[decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]].
 
 **Tool names.** The engine accepts any unique tool name, a dot included. The

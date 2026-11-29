@@ -75,8 +75,12 @@ other way.
 
 **The pairs live in an engine-owned table, not an application table.**
 `donat.stored_query` ships as an engine migration, like `donat.file_uploads`
-and the command and process journals. It is not tracked, and no GraphQL, REST
-or MCP surface reads it as a resource: the only caller-reachable write path is
+and the command and process journals. It is not tracked — and may not be: a
+deployment whose metadata tracks `donat.stored_query` is refused when it is
+loaded, whether or not it lets anyone store, because a select permission on
+it would read what the tools prove before they serve and an insert permission
+would be a second way in that proves nothing. No GraphQL, REST or MCP surface
+reads it as a resource: the only caller-reachable write path is
 `store_query`, and its statement takes the role, the subject and the tenant
 from the verified session. That is what makes provenance unforgeable by
 construction, what keeps an unproven pair from arriving through an ordinary
@@ -112,14 +116,35 @@ person at the `customer` desk, even where the proof would pass. A request
 without a subject stores nothing, and the role an unauthenticated request runs
 as may not be given the tool at all — a stored query belongs to a person.
 
+**The subject has to be a person, and the load checks what it can.** `subject:`
+may not name a variable that says which role a request acts in
+(`X-Donat-Role`, `-Default-Role`, `-Allowed-Roles`, under either prefix) nor
+the variable `tenancy.yaml` declares: either would key the memory by a desk or
+by a tenant, which is the pooled tier under another name, and the deployment
+is refused when it is loaded. And a subject that is there and says nothing is
+no subject: a session carries every claim as text, so a token's `"sub": null`
+arrives as the text `null`, and without this rule every such token would be
+one person. A missing, empty or `null` subject stores nothing and is read only
+what the deployment declared.
+
 **The tenant is carried by the engine's statement, for this one table.**
 `tenancy.yaml` stays the only place a tenant is declared. The statement
 compares the claim to the registry's key, cast to the key's catalog type, and
 admits the write only while the registry row has a serving status — the gate
 every tenanted read and write already passes — so a suspended tenant stores
-nothing. What the table does not get is the planner's choke point, because it
-is not tracked: the same position as the command replay journal and the
-process instance table. The store source must be the tenanted source, so that
+nothing. What it keeps in the `tenant` column is not the claim but the
+registry's own text for that key. A claim is compared as a key, so `0B9D…`,
+`{0b9d…}` and `0b9d…` are one tenant of a `uuid` registry and ` 42 ` and
+`+042` one of an integer registry — the deployment serves them all — and if
+the table kept the claim as it was spelled, the operator who erases or exports
+tenant `0b9d…` would be told it was done while that tenant's questions stayed
+behind under another spelling. One tenant has one spelling in the table: every
+statement — the store, the read, the eviction — is keyed by it, the pair's id
+is derived from it, and `donat tenancy erase` and `export` bring the
+operator's own spelling to the same text through the key's type. What the
+table does not get is the planner's choke point, because it is not tracked:
+the same position as the command replay journal and the process instance
+table. The store source must be the tenanted source, so that
 erasing a tenant can erase what it stored on one connection.
 
 **A pair is proven when it is stored and again every time it is read; nothing
@@ -135,6 +160,24 @@ redeploy that unpublishes a tool or narrows a permission hides the pairs that
 depend on it at once, and a redeploy back restores them. A sweep would delete
 what a rollback needed, would need a per-role proof loop in the background,
 and would still leave a window between deploy and sweep.
+
+**Only a call that reads can be stored.** A stored pair is the answer to a
+question, and what `recall_queries` returns for a question is offered to a
+model as the way to answer it. Publication and the proof say only that the
+role *could* make the call; they do not say the call answers anything. One
+injected document is enough to make an agent store "show my orders" paired
+with the tool that deletes them, and for ninety days that call would be the
+first match for the question. So `store_query` accepts a table tool's `query`
+operation and a saved query whose every operation is a query — the tools
+`tools/list` annotates `readOnlyHint: true`, decided by the same function —
+and nothing else: an insert, an update, a delete, a saved mutation, an action,
+a document the engine cannot read. Such a tool is refused in the words a tool
+the role was not published is refused in, so the tool still is no oracle, and
+nothing is written. The read applies the same rule, so a redeploy that turns a
+saved query into a mutation under the same name takes its pairs out of every
+answer. A hand-written example may still name a tool that writes — the shop's
+"mark pet 4 as sold" does — because a person reviewed it; that asymmetry is
+the point of the two sources.
 
 **Only structural rules are applied to what an agent writes.** The question is
 one line of at most 512 bytes; the encoded arguments are at most 4,096 bytes;
@@ -166,7 +209,9 @@ the hand-written example comes first.
 **The same question addresses the same row.** The id of a live pair is derived
 from the role, the subject, the tenant and the trimmed question — SHA-256 over
 the four, each framed by its length so that adjacent fields cannot slide into
-each other, shaped as a version 8 UUID. Storing a question again therefore
+each other, shaped as a version 8 UUID. It is derived inside the store
+statement, from the tenant as the registry spells it, so that it is the same
+row however a token spells the tenant. Storing a question again therefore
 updates the pair in place and returns the same path; two concurrent first
 stores meet on the primary key, and one inserts while the other updates. This
 is the reference's "same question, same file, updated in place" without a
@@ -178,14 +223,36 @@ superseded row with a random id; an earlier superseded row of that question is
 removed. Storing an identical call keeps no copy and only renews the expiry.
 An operator can read the superseded row; no tool returns it.
 
-**At the ceiling the oldest pair is evicted, not the store refused.** A caller
-holds at most 200 live pairs. The 201st question displaces the pair stored
-longest ago; a superseded copy that pair had stays, unserved, until it
-expires. A refusal would leave an employee with
-a memory nobody but an operator can empty, and pairs that no longer prove
-would count against it invisibly; eviction keeps the store self-maintaining.
-The ceiling, the 90 days and the one kept version are constants of the engine,
-not keys of `mcp.yaml`.
+**At the ceiling the oldest pairs are evicted, not the store refused — and
+every store brings the caller back to the ceiling.** A caller holds at most
+200 live pairs. A store evicts every live pair of the caller beyond the
+ceiling, counting its own: the caller's other pairs from the 200th most
+recently stored on. In the ordinary case that is one pair — the 201st question
+displaces the one stored longest ago — and storing a question the caller
+already holds displaces nothing. It is "every pair beyond" and not "one pair"
+because stores that run at the same moment each see the table without the
+others' pairs: K new questions at once pick the same victim and leave the
+caller K−1 over, and a store that evicted one pair for each one it added would
+never bring that back down. This way the overage lasts until the caller's
+next store, of any question.
+
+An evicted pair takes the call it had replaced with it, in the same statement:
+a superseded copy whose pair is gone is something no read can serve again.
+
+Eviction never takes a pair that is in use at that moment. The pairs beyond
+the ceiling are locked before they are removed, and one another statement
+holds — being stored again, or being evicted by a store that ran at the same
+time — is passed over, not waited for; and a pair that was stored again after
+this statement began is no longer the row it ranked, and stays. So a store
+that was acknowledged is never undone by an eviction that had already chosen
+its pair as the oldest, and stores of one caller do not queue behind each
+other or deadlock over who evicts what. The price is that such a pair leaves
+the caller one over until the next store.
+
+A refusal would leave an employee with a memory nobody but an operator can
+empty, and pairs that no longer prove would count against it invisibly;
+eviction keeps the store self-maintaining. The ceiling, the 90 days and the
+one kept version are constants of the engine, not keys of `mcp.yaml`.
 
 **A pair expires 90 days after it was last stored.** Reads filter on the
 expiry, so correctness never waits on anything; a drainable sweep removes
@@ -193,9 +260,17 @@ expired rows so that personal data does not outlive its use. The sweep runs
 as the engine starts and then hourly, only in a deployment that lets a role
 store, in batches that skip rows another transaction holds. It removes what
 no read serves and nothing will serve again: a row that expired; a superseded
-call whose pair is gone, evicted or forgotten; and a superseded call that is
-not the latest of its question. It never removes a pair for failing its proof
-— that is the read's to leave out and a redeploy's to bring back.
+call whose pair is gone, forgotten or evicted by an engine that did not take
+it along; and a superseded call that is not the latest of its question. It
+never removes a pair for failing its proof — that is the read's to leave out
+and a redeploy's to bring back.
+
+A deployment that takes `context.store_query` out again runs no sweep: there
+is no table it promised to keep. What was stored while the block was there
+would then stay past its expiry for good, so the same removal is an
+operator's command, `donat memory forget --expired` — the sweep's own
+statement, run once. It is a flag on `forget` and not a command of its own
+because removing rows is what `forget` already is.
 
 **When to store is said in the tool's description, not in `initialize`.** The
 reference adds a last workflow step only where writing is enabled. donat
@@ -208,14 +283,15 @@ declined, and in the user's own words. `initialize` is unchanged byte for
 byte.
 
 **The write is one statement; the read is one statement and a ranking in
-Rust.** A store is one parameterised statement that locks the existing row,
-checks the serving gate, keeps the superseded copy, prunes, evicts and
-upserts. The parts of such a statement run in no promised order, and a row
-that one part has already changed is invisible to a later part that tries to
-lock it — so the upsert reads the part that copies the old call, which reads
-the part that locks it, and the order is the data's and not the executor's. A
-recall or a list is one statement that returns at most 200 rows of
-one caller; the proof and the ranking then run in Rust over those rows. They
+Rust.** A store is one parameterised statement that resolves the tenant through
+the serving gate, derives the pair's id, locks the existing row, keeps the
+superseded copy, prunes, upserts, and evicts what is beyond the ceiling with
+the copies it leaves. The parts of such a statement run in no promised order,
+and a row that one part has already changed is invisible to a later part that
+tries to lock it — so the upsert reads the part that copies the old call,
+which reads the part that locks it, and the order is the data's and not the
+executor's. A recall or a list is one statement that returns at most 200 rows
+of one caller; the proof and the ranking then run in Rust over those rows. They
 cannot run in SQL: the proof is the call path's own validators, and the
 ranking merges the rows with hand-written examples that live in process
 memory. This is not the case the one-statement invariant targets — a response
@@ -245,20 +321,39 @@ carries `source: stored query` — never `agent`, which a file may not claim.
 One question is one file: where several people or roles stored the same call
 for it, the file names every such role; where they stored different calls,
 the one stored last is written and the command says how many there were,
-because that is a reviewer's decision and not the tool's. A file that already
-asks the question is rewritten where it is and keeps the notes a person added;
-a file that asks another question is never taken over. There is no command
+because that is a reviewer's decision and not the tool's. There is no command
 that writes a file back into an agent's memory: that is the reverse of the
 only direction a pair may travel.
+
+**Review is a rung that refuses, not a habit.** `source: stored query` is a
+marker, not a label: the loader refuses a knowledge example that still carries
+it, with a sentence that tells the reviewer to read the file and set a source
+of their own. That edit is the review, and until it is made the directory
+does not load — not for the engine, not for `donat validate`, not for another
+`donat memory` command. Without it "a person reviews them" was a sentence in
+this document and a dumped file loaded exactly as an agent wrote it.
+
+**A dump writes only to files a dump wrote.** A file that still carries the
+marker and asks the same question is rewritten where it is and keeps the notes
+added below its front matter. Every other file is a person's — an analyst's
+example, or a dumped one a reviewer has made their own — and is never written
+to, whatever it asks: a pair that asks what such a file asks is written
+beside it under the next free name, and the command names the file it left
+alone; a pair that repeats such a file's call exactly is already an example
+and is not written at all. The first version rewrote any file that asked the
+question: an analyst's example for two roles became the agent's call for one,
+with the analyst's notes underneath it, and nothing said so.
 
 **An operator reads and removes pairs at deploy time.** `donat memory list`
 prints whose each pair is, what it asks and what it calls — not what it was
 called with, unless asked, because arguments may hold a person's data.
 `donat memory forget --id` removes a pair and the call it replaced; `--subject`
 with `--confirm` repeating it removes everything one person stored, in every
-role and tenant. `donat tenancy erase` removes a tenant's pairs in the
-transaction that removes its rows, and `donat tenancy export` writes them out.
-None of these changes a permission, and none is reachable over HTTP.
+role and tenant; `--expired` removes what the sweep would. `donat tenancy
+erase` removes a tenant's pairs in the transaction that removes its rows, and
+`donat tenancy export` writes them out — both naming the tenant by the
+registry's key, in whatever spelling the operator types it. None of these
+changes a permission, and none is reachable over HTTP.
 
 **Where the behaviour came from is recorded in three places and nowhere
 else.** The tool's name, its `nl_query` and `tags` arguments and its `path`
@@ -285,6 +380,13 @@ configuration key names the upstream.
 | A content classifier over what the agent stores | Fails in both directions, and gives the agent a refusal it cannot predict. Structural bounds and the proof are checkable by the caller. |
 | Overwrite the previous call | An operator investigating a bad answer could not see what the pair said before. One superseded version is kept; more would be a history nobody reads. |
 | Refuse a store at the ceiling | An employee's memory would fill and stay full until an operator emptied it. |
+| Evict one pair for each new question | Stores at the same moment pick the same victim, so K of them leave the caller K−1 over, and one-out-one-in never recovers it: measured, a ceiling of 3 held 17 pairs after five bursts of six. A ceiling that is only true for a caller who never does two things at once is not a ceiling. |
+| Wait for a pair another statement holds, then evict it | The pair was held because it was being stored again: waiting and then removing it undoes a store that was acknowledged. Waiting is also how two stores of one caller deadlock over each other's victims. |
+| Store any call the role could make | Publication says the role may make the call, not that the call answers a question. A pair that pairs a question with a tool that writes turns recall into a way to run it. |
+| Keep the tenant claim as the token spelled it | The registry compares keys, so several spellings are one tenant; kept as text they are several, and an erasure by the registry's spelling leaves the others behind while reporting success. |
+| Let a dump rewrite any file that asks the question | An analyst's example would be replaced by an agent's call — its tool, its arguments, its roles — under the analyst's own notes. |
+| Leave review of a dumped file to the reviewer's care | A file that loads as it was dumped is a file nobody has to read. The marker the loader refuses is the only form of "a person reviews it" that survives a hurried merge. |
+| A `donat memory purge` command | The smaller surface is a flag on the command that already removes rows. |
 | Make the ceiling, the expiry and the kept versions keys of `mcp.yaml` | Three numbers no deployment has asked to change, each a way to declare a memory that never expires. Constants until one does. |
 | Add the store step to `initialize.instructions` | `initialize` is answered before authentication, so every role would be told to call a tool most do not have. |
 | A random id per store | The same question would accumulate rows, an update could not be one upsert, and a successful store could not be pinned by an exact fixture. |
@@ -296,8 +398,9 @@ configuration key names the upstream.
 An agent that answered a question can find its own answer again, in any
 client, without the analyst writing an example for it — and the analyst reads
 one block of `mcp.yaml` to know which roles remember. What an agent remembers
-is bounded by what its role may call today, visible only to the person it was
-stored for, labelled as agent-written, and gone after 90 days without use.
+is bounded by what its role may call today — and only a call that reads —
+visible only to the person it was stored for, labelled as agent-written, and
+gone after 90 days without use.
 
 What we pay:
 
@@ -316,16 +419,44 @@ What we pay:
   memory.
 - **Eviction is silent.** The 201st question removes the oldest pair without
   telling the agent which.
-- **Two concurrent new questions at the ceiling may leave a caller one or two
-  pairs over it** until the next store, and two concurrent stores of one
-  question with different calls may leave two superseded copies until the
-  next store of that question or the next sweep, whichever comes first: each
-  statement sees the table as it was when it began. Both are bounded by the
-  caller's own concurrency and accepted.
-- **A superseded copy can outlive its pair, until the next sweep.** An
-  evicted pair's superseded copy is unserved from the moment its pair is
-  gone, and removed by the sweep — within the hour where an engine is
-  running.
+- **Stores at the same moment can leave a caller over the ceiling until that
+  caller's next store.** Each statement sees the table as it was when it
+  began, so K new questions at once leave up to K−1 pairs too many; and a
+  pair that was being stored again while another store wanted to evict it is
+  left, which is one more. Any later store of that caller — a new question or
+  one it already holds — evicts everything beyond the ceiling, so the overage
+  is bounded by the caller's own concurrency and ends with its next store. It
+  does not accumulate. (This paragraph first said "one or two pairs over it
+  until the next store"; neither half was true of the statement it described,
+  which evicted exactly one pair per new question and so never recovered.)
+- **Two concurrent stores of one question with different calls may leave more
+  than one superseded copy** until the next store of that question or the
+  next sweep, whichever comes first: each prunes only the copies that existed
+  when it began. Every replaced call is kept exactly once in the meantime.
+- **A superseded copy outlives its pair only where no store removed it.** An
+  eviction takes the copy with the pair. `donat memory forget --id` does too.
+  What is left for the sweep is what expired, and the extra copies two
+  concurrent stores of one question each kept.
+- **A store is refused for a tool that is published to the role.** An agent
+  that tries to store an insert or an action is told the tool is not
+  published to it, which is not literally so; the alternative is an answer
+  that says which tools write.
+- **Two refusals reach deployments that never declared `store_query`.** A
+  published tool named `store_query`, and a knowledge example with `source:
+  agent`, both loaded before this work and now stop the load. The first
+  protects a name the engine serves a tool under, the second keeps the label
+  honest for every reader of `source`; both are kept, and a deployment that
+  used either has one line to change. Tracking `donat.stored_query` is refused
+  the same way, with or without the block.
+- **An unreviewed dump stops the directory it is in.** A dump written into
+  the deployment's own `knowledge/examples` makes that directory one that
+  does not load until every dumped file has been reviewed or removed — for
+  the engine and for every deploy-time command pointed at it, another dump
+  included. Dumping into a directory of its own and moving in what is kept
+  avoids it.
+- **A subject that is literally `null` is nobody.** A deployment whose user
+  ids are text and that has a user named `null` cannot give that user a
+  memory.
 - **The engine sweeps as it starts.** A deployment that lets a role store
   deletes expired rows on every start, from a table no declaration names.
   Nothing else in the engine removes application-visible state on boot; this
@@ -335,6 +466,10 @@ What we pay:
   `list_stored_queries` then refuses in the words every oversized result is
   refused in. `limit`, or `source: agent` with a `limit`, lists the most
   recently stored; `recall_queries` returns at most twenty and always fits.
+- **Whose a pair is is decided in SQL as well as in Rust.** The pair's id is
+  computed by the store statement, because only the statement knows the
+  registry's spelling of the tenant; the conformance suite pins the ids, and
+  no unit test can.
 - **A tenant claim that cannot be the registry's key fails the statement.**
   The claim is compared cast to the key's type, so a claim that is not of
   that type — text where the key is a number — is a database error, not "not
@@ -343,8 +478,10 @@ What we pay:
   fails every tenanted request in the deployment the same way; it is a
   misconfigured claim mapping, and the log says so.
 - **A subject is whatever the deployment's tokens put in the session
-  variable.** A shared or kiosk login is one subject, and everyone behind it
-  shares one memory; the review skill names that as a finding.
+  variable.** The load refuses the variables that are plainly not a person —
+  a role, the tenant — and can see no further: a shared or kiosk login is one
+  subject, and everyone behind it shares one memory; the review skill names
+  that as a finding.
 - **Provenance is a maintained record**, as for the read tools: a change to a
   translated function has to update its register entry.
 
@@ -354,3 +491,25 @@ tool first; then the read side over both sources, the lifecycle (expiry sweep,
 `donat memory`, tenant erasure and export), the example application and the
 skills. The register says which translated function has landed with green
 evidence and which is only planned.
+
+## After the independent review
+
+One independent review of the whole feature range was run before the work
+was offered for merge (CLAUDE.md, "Quality Review at Feature Completion").
+Each finding was reproduced by a test that failed for the stated reason
+before the change, and landed on the lowest rung that holds it:
+
+| Finding | What changed | Rung |
+|---|---|---|
+| The ceiling was not a bound under the caller's own concurrency, and never recovered | A store evicts every pair beyond the ceiling | test |
+| `tenancy erase` and `export` missed pairs kept under another spelling of the key | The registry's text for the key is what is kept; the operator's spelling is cast to it | test |
+| A dump overwrote a hand-written example, and a dumped file loaded unreviewed | A dump writes only to files a dump wrote; the loader refuses the dump's marker | test, and a refusal of the loader |
+| Any published tool could be stored | Only a tool that reads | test |
+| Two load-time refusals reach deployments without the block | Kept; recorded under "What we pay" | test, this record |
+| An eviction could remove a pair that had just been stored again | A held or re-stored pair is passed over | test |
+| The subject could be a role, the tenant, or the text `null` | Refused at load; `null` is nobody | test, and a refusal of the loader |
+| Nothing refused tracking `donat.stored_query` | Refused at load | test, and a refusal of the loader |
+| Superseded copies and undeclared deployments were not cleaned up | The eviction takes the copy; `donat memory forget --expired` | test |
+| The app-test gate missed `store_query` written in flow style | The key is found however the YAML writes it | the gate's own self-test |
+| Tests that did not prove what they named | Concurrent different calls, a held row under the sweep, the start-up pass, the role as part of the key, a custom `subject`, an inherited role | test |
+

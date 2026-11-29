@@ -26,7 +26,8 @@ finding regardless of how it is spelled.
    `mcp.yaml` publishes to that role beside you: the question is what this
    role is being told, and whether its tools could have told it. Where the
    section has `store_query:`, ask of each role it names who the subject
-   variable identifies: a person, or a login several people share.
+   variable identifies: a person, or a login several people share. (A role
+   variable or the tenant variable there does not load; anything else does.)
 3. Cross-check against `migrations/` — the most common structural defect is a
    constraint in the wrong layer.
 4. Where a migrated database is reachable, run
@@ -76,9 +77,10 @@ Rank by severity and give `file:line` for each.
   kiosk, a service account, a token a team shares. What one of them asked is
   recalled for all of them: a stored pair is kept per subject, and the engine
   cannot see that a subject is several people.
-- A knowledge example dumped from what agents stored (`source: stored query`)
-  that still carries a person's name or id in its `question` or `arguments`,
-  or whose `roles:` are wider than the role that stored it.
+- A knowledge example dumped from what agents stored and reviewed in name
+  only: its `source: stored query` was replaced — the loader refuses a file
+  that still carries it — and it still has a person's name or id in its
+  `question` or `arguments`, or `roles:` wider than the role that stored it.
 
 **Medium**
 - `columns: "*"` on a table whose columns will grow, or `filter: {}` broader
@@ -98,8 +100,10 @@ Rank by severity and give `file:line` for each.
 - `context.store_query` with no `mcp_test.yaml` case in which another person
   in the same role asks and is not shown a stored pair.
 - A knowledge example whose `source` passes for agent-written (`Agent`,
-  `assistant`, `agent-stored`). The loader refuses only the exact label
-  `agent`, which is the engine's for what an agent stored.
+  `assistant`, `agent-stored`), or is the dump's marker respelled (`Stored
+  Query`). The loader refuses only the exact labels: `agent`, which is the
+  engine's for what an agent stored, and `stored query`, which marks a dumped
+  file nobody has reviewed.
 - A worked example that is true for only one of the roles it names, because
   its tool returns different rows to each; or notes under an example's front
   matter — served to every role the file names — that tell a role more than

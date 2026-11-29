@@ -345,12 +345,23 @@ What the block means, none of which you declare:
   verified session. No argument names any of them, and no other person, role
   or tenant is shown the pair. The person is the session variable
   `X-Donat-User-Id`; a deployment whose tokens name people in another variable
-  says so with `subject:` in the block. A request that names nobody stores
-  nothing.
+  says so with `subject:` in the block. It has to be a variable that names a
+  person: `X-Donat-Role` and the variable `tenancy.yaml` declares are refused
+  at load, because either would give a whole role or a whole tenant one
+  memory. A request that names nobody — no value, an empty one, or a token
+  whose subject is `null` — stores nothing.
 - **Only a call the role could make now.** A tool not published to the role,
   or arguments it would refuse from that role, is refused and nothing is
   written. The check runs again on every read: unpublish a tool or narrow a
   permission, and the pairs that needed it leave every answer at once.
+- **Only a call that reads.** What is stored is the answer to a question, so
+  the tool must be a table tool's `query` operation or a saved query that is
+  a `query` — the tools listed with `readOnlyHint: true`. An insert, update or
+  delete tool, a saved mutation and an action are refused in the words an
+  unpublished tool is, even though the role holds them: recalled later, such a
+  pair would be offered as the way to answer. An example *you* write may name
+  a tool that writes; an agent's may not. Do not look for a key that allows
+  it.
 - **It expires** ninety days after it was last stored. The numbers are the
   engine's; there is no key for them.
 - **The engine's own migrations must be applied.** The pairs are kept in
@@ -359,6 +370,9 @@ What the block means, none of which you declare:
 
 What it may not become:
 
+- **Never a tracked table.** `donat.stored_query` is the engine's. Tracking it
+  — to show the pairs in a screen, to let a role insert one — is refused at
+  load: a permission on it would be a second way in that proves nothing.
 - **Never the unauthenticated role.** A pair belongs to a person; the engine
   refuses to start when `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` is a role in the
   block. A shared or kiosk login is the same mistake the engine cannot see:
@@ -366,11 +380,18 @@ What it may not become:
 - **Nothing is shared at run time.** There is no key that shows one person's
   pair to a role or a tenant, and do not build one — no table of "shared
   queries", no tool that copies a pair. A pair becomes everybody's the way any
-  example does: `donat memory dump --source <name> --out
-  metadata/knowledge/examples` writes each as an example file (`source: stored
-  query`, the role and nothing about the person); a person reads them, keeps
-  what is right, narrows `roles:`, commits, and the deploy proves them.
-  **Promotion is a pull request.**
+  example does: `donat memory dump --source <name> --out <dir>` writes each as
+  an example file (`source: stored query`, the role and nothing about the
+  person); a person reads them, keeps what is right, narrows `roles:`,
+  **replaces `source: stored query` with a source of their own**, commits, and
+  the deploy proves them. **Promotion is a pull request.**
+- **A dumped file does not load until it is reviewed.** `source: stored query`
+  is the dump's marker and the loader refuses it — `validate`, the engine and
+  every `donat` command on that directory. Changing that line is the review;
+  never change it for the person without them reading the question and the
+  call, and never script it. A dump does not rewrite a file a person wrote or
+  reviewed: a pair that asks the same question is written beside it
+  (`<name>-2.md`) and the command names the file it left alone.
 - **A file may not pose as memory.** `source: agent` in a knowledge example is
   refused: that label is the engine's, for what an agent stored.
 
@@ -415,9 +436,10 @@ tests:
 ```
 
 Write four cases: the writer recalls its pair, labelled `agent`; another
-person does not; a call the role's tool refuses is not stored (assert the
-table with a `sql:` step on `donat.stored_query`); a role the block does not
-name cannot call `store_query`.
+person does not; a call the role's tool refuses — and a call to a tool the
+role holds that writes — is not stored (assert the table with a `sql:` step on
+`donat.stored_query`); a role the block does not name cannot call
+`store_query`.
 
 ## The publishing checklist
 

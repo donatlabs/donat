@@ -64,7 +64,9 @@ carries the tenant today because
 [[097-a-tenant-is-a-compiler-layer-not-a-filter-somebody-remembered]] put it
 there; erasure is the first thing that reads them back for that purpose. The
 queries its agents stored belong on that list: `donat.stored_query` is keyed
-by the tenant claim, and
+by the tenant — kept as the registry spells its key, whatever spelling a
+token claimed it in, so that the id an operator erases by reaches every row —
+and
 [[api-surfaces/decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]]
 requires the store to be the tenanted source so that erasing and exporting a
 tenant can cover them on the same connection. `donat tenancy erase` deletes

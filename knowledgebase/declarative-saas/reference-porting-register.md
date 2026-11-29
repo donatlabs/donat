@@ -180,7 +180,10 @@ register does not waive upstream obligations.
   hints, where upstream sets only `readOnlyHint: false` and leaves the
   protocol's defaults for the rest. The workflow step is carried by the tool's
   description and not by `initialize`, which Donat answers before it knows the
-  caller.
+  caller. Added after the independent review of 2026-11-29: only a published
+  tool that reads can be stored — a table tool's `query` operation or a saved
+  query that is a query — where upstream stores whatever query it is handed;
+  a tool that writes is refused as an unpublished one is.
 - Destination: `crates/server/src/mcp/context/memory.rs` (`store_query_def`,
   `split_tags`, `call`), published by `context.store_query` in `mcp.yaml`.
   **Landed**; this record preceded the code, as the admission rule requires.
@@ -647,6 +650,16 @@ they test, not before it, and are green evidence only.
   the old call, which reads the part that locks it. Without that the copy was
   never kept (measured against Postgres 16 before the statement was written
   this way).
+  Changed after the independent review of 2026-11-29, each with no
+  counterpart upstream: a store evicts every live pair of the caller beyond
+  the ceiling, not one, so that stores at the same moment cannot leave an
+  overage that never recovers; the pairs to evict are locked first, and one
+  that another statement holds, or that was stored again since the statement
+  began, is passed over; an evicted pair's superseded copy goes in the same
+  statement; the tenant kept is the registry's own text for the claimed key;
+  and the pair's id — the same derivation, pinned to the same values — is
+  computed inside the statement from that text, where it was computed in Rust
+  from the claim.
 - Red test: donat-conformance
   `mcp_stored_queries::the_same_question_updates_in_place_and_keeps_one_previous_call`.
   Red run, on 2026-11-29, against the engine as the previous slice left it —
@@ -670,8 +683,23 @@ they test, not before it, and are green evidence only.
   test -p donat-conformance --test it -- --test-threads=8` — `test result:
   ok. 390 passed; 0 failed`. The unit tests of the statement were written
   before it and first run after it; they are green evidence only.
-- Reviewer: pending — the independent review of the whole feature range
-  (CLAUDE.md, "Quality Review at Feature Completion")
+  For the changes after the review: red, on 2026-11-29, against the engine as
+  it was reviewed, `cargo test -p donat-conformance --test it --
+  --test-threads=8 mcp_stored_queries::` — `test result: FAILED. 42 passed;
+  15 failed`, among them
+  `a_burst_of_new_questions_at_the_ceiling_is_undone_by_the_next_store` ("the
+  caller held 210; one store later it must be back at the ceiling"),
+  `a_pair_being_renewed_is_not_evicted_by_a_new_question`,
+  `an_evicted_pair_takes_the_call_it_replaced_with_it` and
+  `a_tenant_claim_spelled_another_way_is_the_same_tenant`; green, the same
+  command after the change — `test result: ok. 58 passed; 0 failed`. The ids
+  the statement derives are pinned by
+  `the_id_of_a_pair_frames_what_it_is_derived_from`, which replaces the unit
+  tests of the Rust derivation.
+- Reviewer: one independent review of the whole feature range, run on
+  2026-11-29 (CLAUDE.md, "Quality Review at Feature Completion"); its
+  findings and where each landed are in decision 016, "After the independent
+  review"
 
 ### PORT-2026-011 — knowledge file writer for dumped pairs
 
@@ -681,8 +709,8 @@ they test, not before it, and are green evidence only.
   142-176 (`write_query_markdown`)
   (SHA-256: d11221419a23b3ea4ce2503064aafd7ccc6fad386d29ae36d2275fe680e87154)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
-- Destination: crates/server/src/memory_cli.rs (`slugify`, `resolve_slug`,
-  `render_example_file`, `write_example_file`)
+- Destination: crates/server/src/memory_cli.rs (`slugify`, `place` — first
+  landed as `resolve_slug` — `render_example_file`, `write_example_file`)
 - Adaptation: used by `donat memory dump` at deploy time and never by a
   request; the front matter is a knowledge example's (`question`, `tool`,
   `arguments`, `roles`, `tags`, `source: stored query`); no `created_at`, no
@@ -692,9 +720,20 @@ they test, not before it, and are green evidence only.
   asking the same question is rewritten in place and keeps its body, another
   question takes `-2`, `-3`, … — with two differences: "the same question" is
   read by the knowledge loader's own front-matter split
-  (`knowledge::example_question_and_notes`), and the suffix stops at `-999`
-  with an error, so that every name stays a knowledge id. A file of the name
-  that is no example at all is left alone, as upstream's is.
+  (`knowledge::example_on_disk`, first landed as
+  `example_question_and_notes`), and the suffix stops at `-999` with an error,
+  so that every name stays a knowledge id. A file of the name that is no
+  example at all is left alone, as upstream's is.
+  A third difference, made after the independent review of 2026-11-29 and
+  deliberate: upstream rewrites any file that asks the same question, because
+  every such file there was written by the tool. Here an analyst writes
+  examples by hand in the same directory, so only a file that still carries
+  the dump's marker (`source: stored query`) is rewritten in place; a file a
+  person wrote or reviewed that asks the question is left byte for byte, the
+  stored call is written beside it under the next free name and the command
+  says so, and a pair that repeats such a file's call exactly is not written.
+  The marker is also refused by the knowledge loader, so that a dumped file
+  cannot load before a person has replaced it.
 - Red test: donat-server `memory_cli::tests::slug_matches_the_reference_rule`.
   The writer and its unit tests were written together, so the red run is a
   mutation: with the trim after the cut removed and a file asking another
@@ -709,7 +748,15 @@ they test, not before it, and are green evidence only.
   `a_control_character_is_printed_as_its_escape`. End to end:
   donat-conformance `mcp_stored_queries::memory_dump_writes_loadable_example_files`,
   in which the dumped directory passes `donat validate`.
-- Reviewer: pending — as PORT-2026-010
+  For the change after the review: that test became
+  `memory_dump_writes_example_files_that_load_once_reviewed`, red against the
+  engine as it was reviewed (the analyst's `which-pets-can-i-buy.md` was
+  taken over: no `which-pets-can-i-buy-2.md` in the directory), green after;
+  and donat-server `memory_cli::tests::a_file_a_person_wrote_is_never_rewritten`
+  and donat-metadata
+  `knowledge::tests::a_dumped_example_is_refused_until_a_person_sets_its_source`,
+  the latter red before the loader refused the marker.
+- Reviewer: as PORT-2026-010
 
 ### PORT-2026-012 — list, forget and dump of stored pairs
 
@@ -741,7 +788,10 @@ they test, not before it, and are green evidence only.
   it replaced, and the count is every row removed; and a dump makes one
   example of one question — every role that stored the same call is named in
   it, and where the calls differ the one stored last is written and the dump
-  says how many there were.
+  says how many there were. Added after the independent review of 2026-11-29:
+  `forget --expired`, which runs the engine's sweep once for a database no
+  engine sweeps — no counterpart upstream, which has no expiry — so that
+  `--id`, `--subject` and `--expired` exclude one another.
 - Red test: donat-conformance
   `mcp_stored_queries::memory_forget_by_subject_requires_confirmation_and_erases_every_role`.
   Red run, on 2026-11-29, against the engine as the previous slice left it:
@@ -754,7 +804,7 @@ they test, not before it, and are green evidence only.
   row after its deadline.
 - Green evidence: the same command on 2026-11-29 — `test result: ok. 6 passed;
   0 failed; 0 ignored; 0 measured; 398 filtered out`.
-- Reviewer: pending — as PORT-2026-010
+- Reviewer: as PORT-2026-010
 
 ### PORT-2026-013 — when an agent stores a pair (prose)
 
@@ -774,14 +824,16 @@ they test, not before it, and are green evidence only.
   call answered a clear question; not when it failed, the answer was wrong,
   the call was exploratory, there was no question, or the user declined; the
   question in the user's own words. No sentence is copied. The automatic
-  detection of an exploratory query is not ported: it reads SQL.
+  detection of an exploratory query is not ported: it reads SQL. One sentence
+  is Donat's own, added after the independent review of 2026-11-29: only a
+  call that reads can be stored.
 - Red test: fixture
   `fixtures/mcp/stored_queries/tools_list_store_query_user.yaml`, which pins
   the description word for word (the red run recorded under PORT-2026-010).
 - Green evidence: the conformance run recorded under PORT-2026-010, in which
   `mcp_stored_queries_tool` checks that fixture; and donat-server
   `mcp::context::tests::the_write_tool_says_what_it_does`.
-- Reviewer: pending — as PORT-2026-010
+- Reviewer: as PORT-2026-010
 
 ### Not ported
 

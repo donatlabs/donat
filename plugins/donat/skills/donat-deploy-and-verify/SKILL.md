@@ -252,8 +252,10 @@ For what an agent stores (`mcp_test.yaml`, beside an `mcp.yaml` that declares
 
 - the person who stored a pair recalls it, with `source: agent`,
 - another person in the same role asks the same question and is not shown it,
-- a call the role's tool would refuse is not stored — a `sql:` step on
-  `donat.stored_query` after the refusal,
+- a call the role's tool would refuse is not stored, and neither is a call
+  to a tool the role holds that writes (an insert, an update, a saved
+  mutation, an action) — a `sql:` step on `donat.stored_query` after the
+  refusals,
 - a role the block does not name cannot call `store_query`.
 
 Store one accepted call first in each refusal case: without it the refusals
@@ -285,14 +287,27 @@ something, a `knowledge/` directory, or an `mcp.yaml` that declares
 donat memory list   --source default [--subject <id>] [--role <r>] [--tenant <t>]
 donat memory forget --source default --id <uuid>            # the pair, and the call it replaced
 donat memory forget --source default --subject <id> --confirm <id>   # everything one person stored
-donat memory dump   --source default --out metadata/knowledge/examples
+donat memory forget --source default --expired              # what expired; for a deployment that no longer declares store_query
+donat memory dump   --source default --out review/          # example files to review; see below
 ```
 
 Deploy-time commands over `donat.stored_query`; there is no HTTP surface for
 it and no role reads it. `list` prints no arguments unless given
-`--with-arguments`: they may hold a person's data. `dump` writes example files
-and shares nothing by itself — review them, commit, redeploy. Expired pairs
-are removed by the engine on its own; nothing here needs scheduling.
+`--with-arguments`: they may hold a person's data. Expired pairs are removed
+by the engine on its own while the block is declared; nothing here needs
+scheduling. `forget --expired` is for a deployment that took the block out,
+where nothing sweeps any more.
+
+`dump` writes example files and shares nothing by itself. Every file it
+writes carries `source: stored query`, and **a directory holding such a file
+does not load** — not for `validate`, not for the engine, not for another
+`donat` command. The person reads each file and replaces that line with a
+source of their own; that edit is the review, and it is theirs to make, never
+yours to make for them. A dump never rewrites a file a person wrote or
+reviewed: a stored call for a question such a file already asks is written
+beside it as `<name>-2.md`, and the command says which file it left alone.
+Dump into a directory of its own and move in what is kept, or dump into
+`metadata/knowledge/examples` and review before anything else.
 
 ## Inspecting a running process
 
@@ -324,7 +339,11 @@ permission, not a bypass.
 | `tool ... is not published to role ...`, naming a knowledge file | the file's `roles:` include one its tool is not published to — narrow `roles:`, or publish the tool to that role on purpose |
 | `context.store_query needs donat.stored_query in source ...` | the engine's own migrations were not applied to that database — run the `migrate` against `/usr/share/donat/migrations` |
 | `context.store_query is published to ..., the role an unauthenticated request runs as` | the block names the role `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` sets; a stored pair belongs to a person — name only roles a token grants |
-| `store_query needs to know who is storing` | the request carries no `X-Donat-User-Id` — map the token's subject to it, or name the variable that holds it with `subject:` in the block |
+| `store_query needs to know who is storing` | the request carries no `X-Donat-User-Id`, or an empty or `null` one — map the token's subject to it, or name the variable that holds it with `subject:` in the block |
+| `tool ... is not published to role ...`, from `store_query`, for a tool the role is listed | the tool writes — an insert, update or delete tool, a saved mutation, an action. Only a call that reads can be stored; nothing to declare |
+| `source ... marks a file ... wrote from what an agent stored, and nobody has reviewed it` | a dumped example nobody has reviewed is in `knowledge/examples` — the person reads it and replaces the `source:` line with their own, or the file is removed |
+| `context.store_query.subject ... names a role, not a person` / `... is the tenant of tenancy.yaml` | `subject:` must be the variable that holds a person's id; a role or the tenant would give everyone in it one memory |
+| `table ... is tracked in source ...`, naming `donat.stored_query` | the engine's own table was added to a source's tables — remove it; the pairs are read with `donat memory list` |
 | A published MCP tool is missing or refused in one client and fine in another | its name has a dot or another character outside letters, digits and `_` — the engine accepts it, some clients do not |
 
 ## Files to read
