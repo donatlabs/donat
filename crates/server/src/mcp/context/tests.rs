@@ -3326,3 +3326,192 @@ async fn the_sweep_runs_only_where_a_role_may_store() {
     // A role may store: one loop, and it is drainable.
     assert_eq!(spawned(storing(&["user"]), migrated("default")).await, 1);
 }
+
+// --------------------------------------------------------------- hardening
+
+/// A session of `role`, as `subject` when there is one.
+fn session(role: &str, subject: Option<&str>) -> donat_schema::Session {
+    donat_schema::Session {
+        role: role.to_string(),
+        vars: subject
+            .map(|subject| ("x-donat-user-id".to_string(), subject.to_string()))
+            .into_iter()
+            .collect(),
+        backend_request: false,
+    }
+}
+
+/// The names `tools/list` gives a session, in order.
+async fn listed(state: &crate::state::SharedState, session: &donat_schema::Session) -> Vec<String> {
+    crate::mcp::configured_tool_defs(state, session)
+        .await
+        .as_array()
+        .expect("a list of tools")
+        .iter()
+        .map(|def| def["name"].as_str().expect("a name").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_role_an_unauthenticated_request_runs_as_never_stores_at_request_time() {
+    // The server refuses to boot on this declaration. A host that builds its
+    // engine another way gets the same rule where a request is answered:
+    // `user` is the role nobody-in-particular runs as, and the block names
+    // it. Nothing here is connected, so a statement that ran would fail.
+    let params = |arguments: Json| json!({ "arguments": arguments });
+    let sold = json!({
+        "nl_query": "Which pets have we sold?",
+        "tool": "pets_lookup",
+        "arguments": {}
+    });
+    let public = state_of(storing(&["user"]), migrated("default"), Some("user"));
+    let user = session("user", Some("alice"));
+
+    // It is not listed the write tool, nor told of a source it is never
+    // served.
+    let tools = listed(&public, &user).await;
+    assert!(!tools.contains(&"store_query".to_string()), "{tools:?}");
+    assert!(tools.contains(&"recall_queries".to_string()), "{tools:?}");
+    let defs = crate::mcp::configured_tool_defs(&public, &user).await;
+    assert!(!defs.to_string().contains("\\\"agent\\\""), "{defs}");
+
+    // Calling it anyway is refused as a tool hidden from the role is,
+    // before the arguments are looked at and before anything is written.
+    let refused = memory::call(&public, &user, "store_query", &params(sold.clone()))
+        .await
+        .expect("the name is the engine's");
+    assert_eq!(refused["isError"], json!(true));
+    assert_eq!(
+        refused["content"][0]["text"],
+        json!("tool is not available for this role")
+    );
+    let refused = memory::call(&public, &user, "store_query", &params(json!({ "x": 1 })))
+        .await
+        .expect("the name is the engine's");
+    assert_eq!(
+        refused["content"][0]["text"],
+        json!("tool is not available for this role")
+    );
+
+    // And the two read tools are not answered from the table: they are left
+    // to the tools that read nothing.
+    for name in ["recall_queries", "list_stored_queries"] {
+        let arguments = json!({ "question": "pets" });
+        assert!(
+            memory::call(&public, &user, name, &params(arguments))
+                .await
+                .is_none(),
+            "{name}"
+        );
+    }
+
+    // The same declaration where `user` is a role a token grants: it is
+    // listed the tool, and a call gets as far as the statement — which here
+    // has nothing to run on, and says so without saying what.
+    let private = state_of(storing(&["user"]), migrated("default"), Some("anonymous"));
+    let tools = listed(&private, &user).await;
+    assert_eq!(
+        tools.iter().position(|name| name == "store_query"),
+        Some(5),
+        "{tools:?}"
+    );
+    let failed = memory::call(&private, &user, "store_query", &params(sold))
+        .await
+        .expect("the name is the engine's");
+    assert_eq!(
+        failed["content"][0]["text"],
+        json!("the query could not be stored")
+    );
+    let failed = memory::call(
+        &private,
+        &user,
+        "recall_queries",
+        &params(json!({ "question": "pets" })),
+    )
+    .await
+    .expect("a role that may store is answered where the pairs are read");
+    assert_eq!(
+        failed["content"][0]["text"],
+        json!("stored queries could not be read")
+    );
+    // A role that may not store is not answered there, whoever it is.
+    assert!(
+        memory::call(
+            &private,
+            &session("viewer", Some("alice")),
+            "recall_queries",
+            &params(json!({ "question": "pets" })),
+        )
+        .await
+        .is_none()
+    );
+    // Nor is any other tool, for anyone.
+    assert!(
+        memory::call(&private, &user, "describe_schema", &params(json!({})))
+            .await
+            .is_none()
+    );
+}
+
+#[test]
+fn a_full_memory_of_the_largest_pairs_is_refused_whole_and_fits_with_a_limit() {
+    let metadata = with_examples();
+    let catalog = compile(&metadata, &typed_catalogs()).expect("compiles");
+    let view = catalog.view("user").expect("a view");
+    // Two hundred pairs, each with arguments at the ceiling a store accepts.
+    let filler = "x".repeat(4_000);
+    let pairs: Vec<tools::StoredPair> = (0..200)
+        .map(|n| {
+            stored(
+                &n.to_string(),
+                &format!("Question {n}?"),
+                "pets_lookup",
+                json!({ "where": { "name": { "_eq": filler } } }),
+                &[],
+            )
+        })
+        .collect();
+    let list = |source: Option<&str>, limit: usize| {
+        tools::tool_result(tools::stored_queries_result(
+            &catalog.examples,
+            view,
+            &pairs,
+            source,
+            limit,
+        ))
+    };
+    // Everything at once is more than a tool result may be, and is refused
+    // in the words every oversized result is: nothing is cut silently.
+    let whole = list(None, usize::MAX);
+    assert_eq!(whole["isError"], json!(true));
+    assert_eq!(
+        whole["content"][0]["text"],
+        json!("tool result omitted because it exceeded 1048576 bytes")
+    );
+    // A limit lists the most recently stored, and fits.
+    let recent = list(Some("agent"), 100);
+    assert_eq!(recent["isError"], json!(false));
+    assert_eq!(
+        recent["structuredContent"]["queries"]
+            .as_array()
+            .map(Vec::len),
+        Some(100)
+    );
+    // What recall returns is bounded by its own limit, and always fits.
+    let asked =
+        tools::Recall::parse(&json!({ "arguments": { "question": "question", "limit": 20 } }))
+            .expect("the arguments are accepted");
+    let recalled = tools::tool_result(tools::recall_result(
+        &catalog.examples,
+        view,
+        &pairs,
+        &asked,
+    ));
+    assert_eq!(recalled["isError"], json!(false));
+    assert_eq!(
+        recalled["structuredContent"]["matches"]
+            .as_array()
+            .map(Vec::len),
+        Some(20)
+    );
+}

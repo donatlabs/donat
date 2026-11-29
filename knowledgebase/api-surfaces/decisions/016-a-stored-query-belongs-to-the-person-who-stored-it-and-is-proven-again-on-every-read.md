@@ -335,6 +335,13 @@ What we pay:
   `list_stored_queries` then refuses in the words every oversized result is
   refused in. `limit`, or `source: agent` with a `limit`, lists the most
   recently stored; `recall_queries` returns at most twenty and always fits.
+- **A tenant claim that cannot be the registry's key fails the statement.**
+  The claim is compared cast to the key's type, so a claim that is not of
+  that type — text where the key is a number — is a database error, not "not
+  served": the store is refused as a store that failed and the read as a read
+  that failed, in the engine's words, and nothing is written. Such a token
+  fails every tenanted request in the deployment the same way; it is a
+  misconfigured claim mapping, and the log says so.
 - **A subject is whatever the deployment's tokens put in the session
   variable.** A shared or kiosk login is one subject, and everyone behind it
   shares one memory; the review skill names that as a finding.

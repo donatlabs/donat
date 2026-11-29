@@ -2917,3 +2917,241 @@ fn tenancy_export_writes_them() {
     );
     assert!(!empty.join("donat.stored_query.json").exists());
 }
+
+// --------------------------------------------------------------- hardening
+
+const NUMBERED_STORE: &[FixtureColumn] = &[
+    FixtureColumn {
+        name: "id",
+        ty: FixtureColumnType::BigInt,
+        nullable: false,
+        primary_key: true,
+    },
+    FixtureColumn {
+        name: "status",
+        ty: FixtureColumnType::Text,
+        nullable: false,
+        primary_key: false,
+    },
+];
+
+const NUMBERED_PRODUCT: &[FixtureColumn] = &[
+    FixtureColumn {
+        name: "id",
+        ty: FixtureColumnType::BigInt,
+        nullable: false,
+        primary_key: true,
+    },
+    FixtureColumn {
+        name: "tenant_id",
+        ty: FixtureColumnType::BigInt,
+        nullable: false,
+        primary_key: false,
+    },
+    FixtureColumn {
+        name: "name",
+        ty: FixtureColumnType::Text,
+        nullable: false,
+        primary_key: false,
+    },
+];
+
+#[test]
+fn a_tenant_claim_that_is_not_a_registry_key_stores_and_recalls_nothing() {
+    // The registry's key is a number here, where a claim is always text: the
+    // statement compares the claim cast to the key's type. Tenant 1 is
+    // served.
+    let s = Suite::new("mcp_stored_queries_numbered")
+        .env(
+            "DONAT_GRAPHQL_JWT_SECRET",
+            &json!({
+                "type": "HS256",
+                "key": SECRET,
+                "claims_map": {
+                    "x-donat-allowed-roles": { "path": "$.roles" },
+                    "x-donat-default-role": { "path": "$.roles[0]" },
+                    "x-donat-tenant-id": { "path": "$.tenant", "default": "" },
+                    "x-donat-user-id": { "path": "$.sub", "default": "" }
+                }
+            })
+            .to_string(),
+        )
+        .start();
+    s.install_table(&TableFixture {
+        name: "store",
+        columns: NUMBERED_STORE,
+        rows: vec![
+            vec![json!(1), json!("active")],
+            vec![json!(2), json!("suspended")],
+        ],
+        role: "staff",
+        allow_aggregations: false,
+        mutations: false,
+    });
+    s.install_table(&TableFixture {
+        name: "product",
+        columns: NUMBERED_PRODUCT,
+        rows: vec![vec![json!(1), json!(1), json!("one")]],
+        role: "staff",
+        allow_aggregations: false,
+        mutations: false,
+    });
+    s.set_tenancy(json!({
+        "source": "default",
+        "variable": "X-Donat-Tenant-Id",
+        "key": "tenant_id",
+        "registry": {
+            "table": { "schema": "{schema}", "name": "store" },
+            "key": "id",
+            "status": { "column": "status", "serving": ["active"] }
+        },
+        "keys": [{ "table": { "schema": "{schema}", "name": "store" }, "key": "id" }]
+    }));
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&format!(
+            "\
+table_tools:
+  - table: {{ schema: {schema}, name: product }}
+    operations:
+      - {{ operation: query, name: products_lookup, description: Search products., permissions: [staff] }}
+context:
+  permissions: [staff]
+  store_query:
+    permissions: [staff]
+",
+            schema = s.schema
+        ))
+        .expect("mcp.yaml parses"),
+    );
+    let question = "Which products do we sell?";
+
+    // A claim that is a key of the registry, in a serving status: stored
+    // under the claim as the token spelled it, and read back.
+    let served = token_for("staff", Some("1"), "person-a");
+    let result = store_with(&s, &served, products(question));
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(stored_questions(&s, &served), [question]);
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].tenant, "1");
+
+    // A key the registry holds in another status: not served.
+    let suspended = token_for("staff", Some("2"), "person-b");
+    assert_eq!(
+        message_of(&store_with(&s, &suspended, products(question))),
+        "nothing was stored: your tenant is not being served"
+    );
+    assert_eq!(stored_questions(&s, &suspended), Vec::<String>::new());
+
+    // A claim that cannot be a key at all. The comparison fails in the
+    // database; the caller is told the store failed and the read failed, in
+    // the engine's words and none of the database's, and nothing is written
+    // — least of all under a tenant that does not exist.
+    for claim in ["tenant-alpha", "1 or 1=1", "1; drop table x", "1.5"] {
+        let malformed = token_for("staff", Some(claim), "person-c");
+        assert_eq!(
+            message_of(&store_with(&s, &malformed, products(question))),
+            "the query could not be stored",
+            "{claim}"
+        );
+        for (tool, arguments) in [
+            ("recall_queries", json!({ "question": question })),
+            ("list_stored_queries", json!({})),
+        ] {
+            assert_eq!(
+                message_of(&call_with(&s, &malformed, tool, arguments)),
+                "stored queries could not be read",
+                "{claim} {tool}"
+            );
+        }
+    }
+    assert_eq!(rows(&s), 1);
+    // The tenant that is served was not disturbed by any of it.
+    assert_eq!(stored_questions(&s, &served), [question]);
+}
+
+#[test]
+fn memory_commands_need_the_engine_migrations() {
+    // A database migrated before the table existed. The deployment would not
+    // start on it; an operator's command says the same thing, and which
+    // command creates the table, rather than a missing relation.
+    let db = fresh_db(
+        "conf_mcp_stored_queries_cli_unmigrated",
+        Some(migrations_before_stored_queries()),
+    );
+    let dir = metadata_dir(&[]);
+    let expected = "source `default` has no donat.stored_query, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations";
+    let out = dir.join("dumped");
+    for arguments in [
+        vec!["memory", "list", "--source", "default"],
+        vec![
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "alice",
+            "--confirm",
+            "alice",
+        ],
+        vec![
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--id",
+            "00000000-0000-8000-8000-000000000001",
+        ],
+        vec![
+            "memory",
+            "dump",
+            "--source",
+            "default",
+            "--out",
+            out.to_str().expect("a UTF-8 path"),
+        ],
+    ] {
+        let output = Command::new(engine_binary())
+            .args(&arguments)
+            .arg("--metadata-dir")
+            .arg(&dir)
+            .env("DONAT_DATABASE_URL", &db)
+            .output()
+            .expect("run donat");
+        let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&output.stderr));
+        assert!(!output.status.success(), "{arguments:?} succeeded:\n{said}");
+        assert!(said.contains(expected), "{arguments:?}:\n{said}");
+    }
+    assert!(!out.exists(), "a dump that read nothing wrote nothing");
+
+    // A source that is not this deployment's, and an id that is not one.
+    let output = Command::new(engine_binary())
+        .args(["memory", "list", "--source", "elsewhere", "--metadata-dir"])
+        .arg(&dir)
+        .env("DONAT_DATABASE_URL", &db)
+        .output()
+        .expect("run donat");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("source `elsewhere` was not found in metadata"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new(engine_binary())
+        .args([
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--id",
+            "not-an-id",
+            "--metadata-dir",
+        ])
+        .arg(&dir)
+        .env("DONAT_DATABASE_URL", &db)
+        .output()
+        .expect("run donat");
+    assert!(!output.status.success());
+}
