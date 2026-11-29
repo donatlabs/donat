@@ -76,6 +76,16 @@ jobs:
         run: |
           python3 scripts/check_test_modules.py --self-test
           python3 scripts/check_test_modules.py
+      # A client reading the Agent Plugins format rejects the whole builder
+      # plugin over one manifest error and skips a skill whose front matter
+      # breaks the Agent Skills spec, without telling its author. The manifest
+      # is validated against the vendored published schema, every skill's
+      # front matter against the spec, and the five manifests must agree on
+      # name and version.
+      - name: The builder plugin is a valid Agent Plugin
+        run: |
+          python3 scripts/check_agent_plugin.py --self-test
+          python3 scripts/check_agent_plugin.py
       # The durable Process journals, the command claim ledger and catalog
       # introspection are all contracts against a real database, so their
       # tests need one. They live in the ordinary crates rather than in the

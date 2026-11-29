@@ -1,8 +1,9 @@
 ---
 name: set-goal
 description: Use when the user runs /donat:set-goal, or at the start of a piece of donat work, to fix what "done" means in one sentence. Once fixed, drive toward it and stop asking at every step.
-argument-hint: [what you are trying to end up with]
-allowed-tools: [Read, Write, Edit, Glob, Grep, Bash]
+allowed-tools: Read Write Edit Glob Grep Bash
+metadata:
+  argument-hint: "[what you are trying to end up with]"
 ---
 
 # Fix the goal, then drive to it

@@ -69,15 +69,18 @@ jobs:
       - name: The plugin manifests and the chart must agree with it
         env:
           VERSION: ${{ inputs.version }}
-        # The three manifests are read by different consumers and drift
+        # The five manifests are read by different consumers and drift
         # independently — bumping one and not the others has already happened.
-        # A release is the moment that drift becomes permanent, so it is the
-        # moment to refuse.
+        # CI's check_agent_plugin.py holds them equal to each other; this holds
+        # them equal to the tag. A release is the moment that drift becomes
+        # permanent, so it is the moment to refuse.
         run: |
           bare="${VERSION#v}"
           fail=0
           for probe in \
+            "plugins/donat/plugin.json:.version" \
             "plugins/donat/.claude-plugin/plugin.json:.version" \
+            "plugins/donat/gemini-extension.json:.version" \
             "plugins/donat/.codex-plugin/plugin.json:.version" \
             ".claude-plugin/marketplace.json:.plugins[0].version"; do
             file="${probe%%:*}"; path="${probe#*:}"
