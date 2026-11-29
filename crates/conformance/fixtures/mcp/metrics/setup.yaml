@@ -1,0 +1,122 @@
+# The deployment the metric fixtures run against.
+#
+# Five sales in two regions; one sale has no region. Sale 2 was made at 23:30
+# on 31 January in New York, which is 04:30 on 1 February in UTC, so a month
+# is a different month depending on the zone a cube counts it in.
+#
+# `manager` reads every sale and every region and may aggregate. `customer`
+# reads their own sales, may aggregate them, and reads a region's id and name
+# but not its code. `analyst` reads three columns of every sale and may not
+# aggregate. `user` reads regions only.
+#
+# The cubes, and the `metrics:` section that publishes them, are declared by
+# the test module (`tests/it/mcp_metrics.rs`): `cubes.yaml` and `mcp.yaml` are
+# files beside the metadata, not operations on it.
+type: bulk
+args:
+
+- type: run_sql
+  args:
+    sql: |
+      CREATE TABLE region (
+        id INT PRIMARY KEY,
+        name TEXT NOT NULL,
+        code TEXT NOT NULL
+      );
+
+      INSERT INTO region VALUES
+        (1, 'North', 'N-7'),
+        (2, 'South', 'S-3');
+
+      CREATE TABLE sale (
+        id INT PRIMARY KEY,
+        customer_id TEXT NOT NULL,
+        region_id INT REFERENCES region,
+        status TEXT NOT NULL,
+        amount NUMERIC(10,2) NOT NULL,
+        quantity INT NOT NULL,
+        sold_at TIMESTAMPTZ NOT NULL,
+        sold_on DATE NOT NULL
+      );
+
+      INSERT INTO sale VALUES
+        (1, 'c1', 1,    'delivered', 100.00, 1, '2024-01-15T10:00:00Z', '2024-01-15'),
+        (2, 'c1', 2,    'delivered',  50.00, 2, '2024-02-01T04:30:00Z', '2024-01-31'),
+        (3, 'c2', 1,    'cancelled',  30.00, 1, '2024-02-10T12:00:00Z', '2024-02-10'),
+        (4, 'c2', NULL, 'delivered',  20.00, 4, '2024-03-05T09:00:00Z', '2024-03-05'),
+        (5, 'c3', 2,    'placed',     70.50, 1, '2024-03-20T18:00:00Z', '2024-03-20');
+
+- type: track_table
+  args:
+    schema: public
+    name: region
+
+- type: track_table
+  args:
+    schema: public
+    name: sale
+
+- type: create_object_relationship
+  args:
+    table: sale
+    name: region
+    using:
+      foreign_key_constraint_on: region_id
+
+- type: create_select_permission
+  args:
+    table: region
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+      allow_aggregations: true
+
+- type: create_select_permission
+  args:
+    table: region
+    role: customer
+    permission:
+      filter: {}
+      columns:
+      - id
+      - name
+
+- type: create_select_permission
+  args:
+    table: region
+    role: user
+    permission:
+      filter: {}
+      columns: '*'
+
+- type: create_select_permission
+  args:
+    table: sale
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+      allow_aggregations: true
+
+- type: create_select_permission
+  args:
+    table: sale
+    role: customer
+    permission:
+      filter:
+        customer_id:
+          _eq: X-Donat-User-Id
+      columns: '*'
+      allow_aggregations: true
+
+- type: create_select_permission
+  args:
+    table: sale
+    role: analyst
+    permission:
+      filter: {}
+      columns:
+      - id
+      - status
+      - amount

@@ -4,7 +4,7 @@
 //! point never reuses that catalog for another metadata source; this is the
 //! same source boundary used by Process reconciliation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -135,6 +135,24 @@ async fn check_consistency_inner(
     let catalog = donat_catalog::introspect(&client)
         .await
         .context("introspecting database")?;
+    // The loader checked each cube's zone against the names compiled into the
+    // engine; the statement will run against this database's own copy, and
+    // the two can differ. Asked while the connection is still open.
+    let declared_zones = cube_time_zones(&metadata);
+    let known_zones: HashSet<String> = if declared_zones.is_empty() {
+        HashSet::new()
+    } else {
+        client
+            .query(
+                "SELECT name FROM pg_timezone_names WHERE name = ANY($1)",
+                &[&declared_zones],
+            )
+            .await
+            .context("reading the database's time zone names")?
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect()
+    };
     connection.abort();
 
     if let Some(rule_catalog) = rule_catalog.as_ref() {
@@ -206,6 +224,37 @@ async fn check_consistency_inner(
         (None, _) => {}
     }
 
+    // Cubes are proven the same way and against the same database: every
+    // column a member reads exists, has a type its function accepts, and is
+    // selectable by every role the cube lists.
+    match (selected_source, postgres_sources.as_slice()) {
+        (Some(name), _) => {
+            validate_cubes(
+                &validation_metadata,
+                name,
+                &catalog,
+                &known_zones,
+                &mut problems,
+            );
+        }
+        (None, [only]) => {
+            validate_cubes(
+                &validation_metadata,
+                only,
+                &catalog,
+                &known_zones,
+                &mut problems,
+            );
+        }
+        (None, _) if !metadata.cubes.is_empty() => problems.push(
+            "cubes are declared and this deployment has more than one Postgres source, so \
+             `validate` cannot tell which database to check them against. Re-run with `--source \
+             <name>`."
+                .to_string(),
+        ),
+        (None, _) => {}
+    }
+
     // Inherited-role mutation permission conflicts are evaluated only for the
     // selected source view, never against an introspection snapshot borrowed
     // from another source.
@@ -218,6 +267,63 @@ async fn check_consistency_inner(
     problems.extend(planner.validator_problems(&validation_metadata.commands));
 
     Ok(problems)
+}
+
+/// Every zone a cube declares, once each.
+fn cube_time_zones(metadata: &Metadata) -> Vec<String> {
+    let mut zones: Vec<String> = metadata
+        .cubes
+        .iter()
+        .flat_map(|cube| &cube.time_dimensions)
+        .filter_map(|dimension| dimension.time_zone.clone())
+        .collect();
+    zones.sort();
+    zones.dedup();
+    zones
+}
+
+/// The cubes of one source against the database that was introspected: what
+/// the catalog has to say about them, and whether the database knows each
+/// zone they name.
+fn validate_cubes(
+    metadata: &Metadata,
+    source_name: &str,
+    catalog: &donat_catalog::Catalog,
+    known_zones: &HashSet<String>,
+    problems: &mut Vec<String>,
+) {
+    let catalogs = HashMap::from([(source_name.to_string(), catalog.clone())]);
+    for error in donat_schema::validate_metric_catalog(metadata, &catalogs) {
+        push_plan_error(problems, error);
+    }
+    problems.extend(unknown_cube_zones(metadata, source_name, known_zones));
+}
+
+/// One problem per time dimension whose zone the database does not know.
+fn unknown_cube_zones(
+    metadata: &Metadata,
+    source_name: &str,
+    known_zones: &HashSet<String>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for cube in &metadata.cubes {
+        let in_source = donat_metadata::cube_table(metadata, cube)
+            .is_some_and(|(source, _)| source.name == source_name);
+        if !in_source {
+            continue;
+        }
+        for dimension in &cube.time_dimensions {
+            if let Some(zone) = &dimension.time_zone
+                && !known_zones.contains(zone)
+            {
+                problems.push(format!(
+                    "cubes: cube '{}' time dimension '{}': time_zone '{zone}' is not known to this database",
+                    cube.name, dimension.name
+                ));
+            }
+        }
+    }
+    problems
 }
 
 fn select_metadata(metadata: &Metadata, source_name: Option<&str>) -> Result<Metadata> {
@@ -791,5 +897,79 @@ mod knowledge_tests {
                 "$.knowledge: rule:status: applies_to.columns names `pet.status`, which is not a column of `pet`"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod cube_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Two Postgres sources, a cube in each, each with two zoned time
+    /// dimensions.
+    fn two_sources() -> Metadata {
+        let source = |name: &str, table: &str| {
+            json!({
+                "name": name,
+                "kind": "postgres",
+                "configuration": {},
+                "tables": [{
+                    "table": { "schema": "public", "name": table },
+                    "select_permissions": [{
+                        "role": "manager",
+                        "permission": { "columns": "*", "filter": {}, "allow_aggregations": true }
+                    }]
+                }]
+            })
+        };
+        let cube = |name: &str, table: &str| {
+            json!({
+                "name": name,
+                "table": { "schema": "public", "name": table },
+                "measures": [{ "name": "rows", "aggregate": "count" }],
+                "time_dimensions": [
+                    { "name": "local", "column": "at", "time_zone": "America/Coyhaique" },
+                    { "name": "utc", "column": "at", "time_zone": "UTC" },
+                    { "name": "day", "column": "on" }
+                ],
+                "permissions": [{ "role": "manager", "rows": "shared" }]
+            })
+        };
+        serde_json::from_value(json!({
+            "version": 3,
+            "sources": [source("default", "sale"), source("warehouse", "shipment")],
+            "mcp": { "metrics": { "permissions": ["manager"] } },
+            "cubes": [cube("sales", "sale"), cube("shipments", "shipment")],
+        }))
+        .expect("fixture metadata")
+    }
+
+    #[test]
+    fn every_declared_zone_is_asked_for_once() {
+        assert_eq!(
+            cube_time_zones(&two_sources()),
+            ["America/Coyhaique", "UTC"]
+        );
+    }
+
+    #[test]
+    fn a_zone_the_database_does_not_know_is_named_per_time_dimension() {
+        let metadata = two_sources();
+        let known = HashSet::from(["UTC".to_string()]);
+        assert_eq!(
+            unknown_cube_zones(&metadata, "default", &known),
+            [
+                "cubes: cube 'sales' time dimension 'local': time_zone 'America/Coyhaique' is not known to this database"
+            ]
+        );
+        // Only the cubes of the source whose database was asked.
+        assert_eq!(
+            unknown_cube_zones(&metadata, "warehouse", &known),
+            [
+                "cubes: cube 'shipments' time dimension 'local': time_zone 'America/Coyhaique' is not known to this database"
+            ]
+        );
+        let all = HashSet::from(["UTC".to_string(), "America/Coyhaique".to_string()]);
+        assert!(unknown_cube_zones(&metadata, "default", &all).is_empty());
     }
 }

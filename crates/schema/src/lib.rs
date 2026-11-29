@@ -14,6 +14,7 @@
 mod commands;
 mod iam;
 mod introspection;
+mod metrics;
 mod multi_source;
 mod naming;
 mod plan;
@@ -34,6 +35,7 @@ pub use commands::{
     validate_command_catalog, validate_command_source_catalog,
 };
 pub use introspection::execute_introspection;
+pub use metrics::validate_metric_catalog;
 pub use multi_source::{
     CompiledMultiSourceSchema, MultiSourcePlan, MultiSourcePlanner, QueryResponseSlot,
     SourceQueryPlan, execute_multi_source_introspection,

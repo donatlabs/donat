@@ -2287,6 +2287,13 @@ impl Running {
             )
             .unwrap();
         }
+        if !md.cubes.is_empty() {
+            std::fs::write(
+                dir.join("cubes.yaml"),
+                serde_yaml::to_string(&md.cubes).expect("serialize cubes"),
+            )
+            .unwrap();
+        }
         if md.mcp.is_configured() {
             std::fs::write(
                 dir.join("mcp.yaml"),
@@ -2625,6 +2632,26 @@ impl Running {
         let quotas: donat_metadata::QuotaMetadata =
             serde_json::from_value(filled).expect("fixture quotas");
         self.metadata.borrow_mut().quotas = Some(quotas);
+    }
+
+    /// Declare cubes before the engine starts: the list a `cubes.yaml` holds.
+    /// `{schema}` is filled in the same way `set_tenancy` fills it. The
+    /// `metrics:` section that publishes them goes in with
+    /// [`Suite::set_mcp_metadata`].
+    pub fn set_cubes(&self, cubes: Json) {
+        assert!(
+            self.engine.borrow().is_none(),
+            "set_cubes must be called before the engine spawns"
+        );
+        let filled: Json = serde_json::from_str(
+            &serde_json::to_string(&cubes)
+                .expect("cube declarations serialize")
+                .replace("{schema}", &self.schema),
+        )
+        .expect("cube declarations parse");
+        let cubes: Vec<donat_metadata::Cube> =
+            serde_json::from_value(filled).expect("fixture cubes");
+        self.metadata.borrow_mut().cubes = cubes;
     }
 
     /// Declare a file column on a tracked table before the engine starts.
@@ -3739,6 +3766,7 @@ mod tests {
             "jwt",
             "jwt_claims_map",
             "mcp_context",
+            "mcp_metrics",
             "mcp_tools",
             "migrate",
             "oidc_login",
