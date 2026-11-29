@@ -178,6 +178,7 @@ describe('skills on the Knowledge screen', () => {
   it('reads a skill without its front matter', () => {
     expect(skillBody(SKILL_MD)).toBe('# Selling a pet\n\n1. Find it with `catalogue_search`.');
     expect(skillBody('No front matter.')).toBe('No front matter.');
+    expect(skillBody('See [what a sale needs](references/what-a-sale-needs.md).')).toBe('See what a sale needs.');
   });
 });
 

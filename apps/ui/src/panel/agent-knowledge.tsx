@@ -513,10 +513,15 @@ interface SkillFileRead {
   files?: { uri: string; size: number }[];
 }
 
-/** A skill file's text without its front matter: what a person reads. */
+/**
+ * A skill file's text as a person reads it: without its front matter, and a
+ * Markdown link as its words. The panel's Markdown makes no link of anything
+ * (it renders deployment text, never a URL); the skill's files are the
+ * buttons above it.
+ */
 export function skillBody(text: string): string {
   const match = /^\uFEFF?---\r?\n[\s\S]*?\r?\n---[ \t]*(\r?\n|$)/.exec(text);
-  return (match ? text.slice(match[0].length) : text).trim();
+  return (match ? text.slice(match[0].length) : text).trim().replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, '$1');
 }
 
 /** The path of a file within its skill: `references/x.md`. */
