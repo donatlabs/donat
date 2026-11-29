@@ -59,6 +59,8 @@ pub enum LoadError {
     Processes { path: PathBuf, message: String },
     #[error("invalid tenancy metadata ({path}): {message}")]
     Tenancy { path: PathBuf, message: String },
+    #[error("invalid scim metadata ({path}): {message}")]
+    Scim { path: PathBuf, message: String },
     #[error("invalid extends ({path}): {message}")]
     Extends { path: PathBuf, message: String },
     #[error("invalid iam metadata ({path}): {message}")]
@@ -247,6 +249,7 @@ fn load_one_metadata_dir(
         tenancy: load_section(dir, "tenancy.yaml")?,
         iam: load_section(dir, "iam.yaml")?,
         quotas: load_section(dir, "quotas.yaml")?,
+        scim: load_section(dir, "scim.yaml")?,
         cubes: load_section(dir, "cubes.yaml")?,
         knowledge,
     };
@@ -411,6 +414,15 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("; "),
+        });
+    }
+    // What SCIM reads and writes is a role's permissions on the users
+    // table, so it is checked once the tables are (ADR api-surfaces/032).
+    let scim_errors = crate::scim::problems(metadata);
+    if !scim_errors.is_empty() {
+        return Err(LoadError::Scim {
+            path: dir.join("scim.yaml"),
+            message: scim_errors.join("; "),
         });
     }
     let iam_errors = crate::iam::validate_iam_declaration(metadata);
@@ -1455,6 +1467,7 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
         tenancy,
         iam,
         quotas,
+        scim,
         cubes,
         knowledge,
     } = base;
@@ -1604,6 +1617,11 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
     match (&merged.iam, iam) {
         (Some(_), Some(_)) => return Err("both directories declare iam".to_string()),
         (None, base_iam) => merged.iam = base_iam,
+        (Some(_), None) => {}
+    }
+    match (&merged.scim, scim) {
+        (Some(_), Some(_)) => return Err("both directories declare scim".to_string()),
+        (None, base_scim) => merged.scim = base_scim,
         (Some(_), None) => {}
     }
     match (&merged.tenancy, tenancy) {

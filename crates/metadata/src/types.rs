@@ -123,6 +123,10 @@ pub struct Metadata {
     /// the ceilings, and which writes consume which.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quotas: Option<crate::quotas::QuotaMetadata>,
+    /// The optional `scim.yaml`: the role an identity provider provisions
+    /// people as (ADR api-surfaces/032). Absent, no `/scim` route is served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scim: Option<crate::scim::ScimMetadata>,
 
     /// Deployment-wide permission policy from the optional `permissions.yaml`.
     /// Absent means the default, which is what unconverted v2 metadata gets.
