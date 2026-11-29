@@ -592,11 +592,19 @@ pub(crate) fn build_schema_json(planner: &Planner, session: &Session) -> Json {
                     non_null(named("OBJECT", &file_type))
                 };
                 fields.push(field_desc(&gql_name, vec![], ty, description));
-                select_columns.push(gql_name);
+                // A masked column is read, never selected by: no distinct_on or
+                // count(columns:) over a value the role does not see.
+                if ctx.column_raw_allowed(&col.name) {
+                    select_columns.push(gql_name);
+                }
                 continue;
             }
             fields.push(field_desc(&gql_name, vec![], ty, description));
-            select_columns.push(gql_name);
+            // A masked column is read, never selected by: no distinct_on or
+            // count(columns:) over a value the role does not see.
+            if ctx.column_raw_allowed(&col.name) {
+                select_columns.push(gql_name);
+            }
         }
         for rel in &entry.object_relationships {
             if let Some((remote, _)) = planner.relationship_target(&ctx, &rel.name, "$")
@@ -647,7 +655,9 @@ pub(crate) fn build_schema_json(planner: &Planner, session: &Session) -> Json {
         ];
         let mut order_by_fields = vec![];
         for col in &ctx.info.columns {
-            if !ctx.column_allowed(&col.name) {
+            // Filtering or sorting by a masked column would give its value
+            // back one comparison at a time.
+            if !ctx.column_raw_allowed(&col.name) {
                 continue;
             }
             let scalar = scalar_name(&col.pg_type).to_string();

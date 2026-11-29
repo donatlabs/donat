@@ -281,9 +281,32 @@ impl<'a> TableCtx<'a> {
                 if is_permission {
                     self.info.column(&db_name).is_some()
                 } else {
-                    self.column_allowed(&db_name)
+                    self.column_raw_allowed(&db_name)
                 }
             })
+    }
+
+    /// How the role reads `name`, when it reads it masked: when every
+    /// permission that grants the column masks it. A role that also holds a
+    /// permission granting it plainly reads it plainly.
+    pub(crate) fn column_mask(&self, name: &str) -> Option<donat_metadata::ColumnMask> {
+        let granting: Vec<_> = self
+            .perms
+            .iter()
+            .filter(|p| perm_grants_column(p, name))
+            .collect();
+        let first = granting.first()?;
+        let mask = *first.masks.get(name)?;
+        granting
+            .iter()
+            .all(|p| p.masks.contains_key(name))
+            .then_some(mask)
+    }
+
+    /// Whether the role may use the raw value of `name`: read it unmasked,
+    /// and so filter, sort, group and aggregate by it.
+    pub(crate) fn column_raw_allowed(&self, name: &str) -> bool {
+        self.column_allowed(name) && self.column_mask(name).is_none()
     }
 
     pub(crate) fn column_info(&self, name: &str) -> Option<&'a ColumnInfo> {
@@ -1419,7 +1442,11 @@ impl<'a> Planner<'a> {
                     // the role may select every primary-key column.
                     if kind == RootKind::ByPk
                         && (ctx.info.primary_key.is_empty()
-                            || !ctx.info.primary_key.iter().all(|c| ctx.column_allowed(c)))
+                            || !ctx
+                                .info
+                                .primary_key
+                                .iter()
+                                .all(|c| ctx.column_raw_allowed(c)))
                     {
                         return Err(not_found());
                     }
@@ -1601,7 +1628,7 @@ impl<'a> Planner<'a> {
                         return Err(unexpected_arg(path, col));
                     };
                     if !ctx.info.primary_key.iter().any(|c| c == &db_col)
-                        || !ctx.column_allowed(&db_col)
+                        || !ctx.column_raw_allowed(&db_col)
                     {
                         return Err(unexpected_arg(path, col));
                     }
@@ -2062,7 +2089,7 @@ impl<'a> Planner<'a> {
             // already be allowed to read; what changes is only its shape.
             if let Some(db_name) = ctx
                 .column_db_name(&field.name)
-                .filter(|c| ctx.column_allowed(c))
+                .filter(|c| ctx.column_raw_allowed(c))
                 && Self::attachment_of(ctx.entry, &db_name).is_some()
             {
                 if !field.arguments.is_empty() {
@@ -2090,6 +2117,17 @@ impl<'a> Planner<'a> {
                     return Err(unexpected_arg(&fpath, &field.arguments[0].0));
                 }
                 let col = ctx.info.column(&db_name).unwrap();
+                if let Some(mask) = ctx.column_mask(&db_name) {
+                    out.push(OutputField {
+                        alias,
+                        value: FieldValue::ColumnMasked {
+                            column: col.name.clone(),
+                            pg_type: col.sql_type().to_string(),
+                            mask,
+                        },
+                    });
+                    continue;
+                }
                 let guard = self.inherited_column_guard(ctx, &db_name, session, &fpath)?;
                 out.push(OutputField {
                     alias,
@@ -2491,7 +2529,7 @@ impl<'a> Planner<'a> {
                             .unwrap_or_else(|| col_field.name.clone());
                         let Some(db_name) = ctx
                             .column_db_name(&col_field.name)
-                            .filter(|c| ctx.column_allowed(c))
+                            .filter(|c| ctx.column_raw_allowed(c))
                         else {
                             return Err(field_not_found(&fpath, &col_field.name, &ctx.type_name));
                         };
@@ -2542,7 +2580,10 @@ impl<'a> Planner<'a> {
                 return Err(PlanError::validation(path, "expected an order_by object"));
             };
             for (key, dir_value) in map {
-                if let Some(db_key) = ctx.column_db_name(key).filter(|c| ctx.column_allowed(c)) {
+                if let Some(db_key) = ctx
+                    .column_db_name(key)
+                    .filter(|c| ctx.column_raw_allowed(c))
+                {
                     let (direction, nulls) = parse_order_direction(dir_value, path)?;
                     out.push(OrderBy {
                         target: OrderByTarget::Column(db_key),
@@ -2610,7 +2651,7 @@ impl<'a> Planner<'a> {
                             for (col, dir_value) in cols {
                                 let Some(db_col) = remote
                                     .column_db_name(col)
-                                    .filter(|c| remote.column_allowed(c))
+                                    .filter(|c| remote.column_raw_allowed(c))
                                 else {
                                     return Err(field_not_found(path, col, &remote.type_name));
                                 };
@@ -2652,7 +2693,7 @@ impl<'a> Planner<'a> {
                     for (col, dir_value) in inner {
                         let Some(db_col) = remote
                             .column_db_name(col)
-                            .filter(|c| remote.column_allowed(c))
+                            .filter(|c| remote.column_raw_allowed(c))
                         else {
                             return Err(field_not_found(path, col, &remote.type_name));
                         };
@@ -3325,7 +3366,10 @@ fn parse_columns_arg(value: &Json, ctx: &TableCtx, path: &str) -> Result<Vec<Str
         let Some(name) = item.as_str() else {
             return Err(PlanError::validation(path, "expected a column name"));
         };
-        let Some(db_name) = ctx.column_db_name(name).filter(|c| ctx.column_allowed(c)) else {
+        let Some(db_name) = ctx
+            .column_db_name(name)
+            .filter(|c| ctx.column_raw_allowed(c))
+        else {
             return Err(field_not_found(path, name, &ctx.type_name));
         };
         out.push(db_name);

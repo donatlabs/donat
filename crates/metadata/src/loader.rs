@@ -69,6 +69,8 @@ pub enum LoadError {
     PermissionBounds { path: PathBuf, message: String },
     #[error("invalid knowledge file {path}: {message}")]
     Knowledge { path: PathBuf, message: String },
+    #[error("invalid column mask ({path}): {message}")]
+    Masks { path: PathBuf, message: String },
     #[error("invalid cube metadata ({path}): {message}")]
     Cubes { path: PathBuf, message: String },
 }
@@ -332,6 +334,12 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
                 .join("; "),
         });
     }
+    if let Some(message) = mask_problem(metadata) {
+        return Err(LoadError::Masks {
+            path: dir.join("databases"),
+            message,
+        });
+    }
     // Named after the directory the analyst has to open: the table is
     // tracked there, whatever `mcp.yaml` says.
     if let Some(message) = crate::knowledge::tracked_store_table(metadata)
@@ -451,6 +459,45 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
 ///
 /// The cron expression itself is not parsed here: `croner` lives in the
 /// serving binary, and this crate stays free of it.
+/// A select permission's `masks` name columns the permission grants, on a
+/// Postgres source: a mask is computed in the database, by its SQL.
+fn mask_problem(metadata: &Metadata) -> Option<String> {
+    for source in &metadata.sources {
+        for entry in &source.tables {
+            for permission in &entry.select_permissions {
+                let masks = &permission.permission.masks;
+                if masks.is_empty() {
+                    continue;
+                }
+                let at = format!(
+                    "{}.{} select permission for role `{}`",
+                    entry.table.schema(),
+                    entry.table.name(),
+                    permission.role
+                );
+                if source.kind != crate::types::SourceKind::Postgres {
+                    return Some(format!(
+                        "{at}: masks are computed by Postgres, and source `{}` is not a Postgres source",
+                        source.name
+                    ));
+                }
+                for column in masks.keys() {
+                    let granted = match &permission.permission.columns {
+                        crate::types::Columns::Star => true,
+                        crate::types::Columns::List(columns) => columns.iter().any(|c| c == column),
+                    };
+                    if !granted {
+                        return Some(format!(
+                            "{at}: masks `{column}`, which the permission's columns do not grant"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn validate_cron_triggers(metadata: &Metadata) -> Result<(), String> {
     for trigger in &metadata.cron_triggers {
         match (&trigger.timezone, &trigger.dst) {
@@ -2875,5 +2922,59 @@ context:
                 "role `auditor` holds no permission anywhere in this deployment"
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod mask_load_tests {
+    fn load(permission: &str, kind: &str) -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "donat_masks_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("databases")).unwrap();
+        std::fs::write(root.join("version.yaml"), "version: 3\n").unwrap();
+        std::fs::write(
+            root.join("databases/databases.yaml"),
+            format!("- name: default\n  kind: {kind}\n  configuration:\n    connection_info:\n      database_url:\n        from_env: DONAT_DATABASE_URL\n  tables:\n    - table: {{ schema: public, name: card }}\n      select_permissions:\n        - role: clerk\n          permission: {permission}\n"),
+        )
+        .unwrap();
+        match crate::load_metadata_dir(&root) {
+            Ok(_) => "loaded".to_string(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_mask_names_a_granted_column_of_a_postgres_source() {
+        assert_eq!(
+            load(
+                "{ columns: [id, number], filter: {}, masks: { number: last4 } }",
+                "postgres"
+            ),
+            "loaded"
+        );
+        let said = load(
+            "{ columns: [id], filter: {}, masks: { number: last4 } }",
+            "postgres",
+        );
+        assert!(
+            said.contains("masks `number`, which the permission's columns do not grant"),
+            "{said}"
+        );
+        let said = load(
+            "{ columns: '*', filter: {}, masks: { number: last4 } }",
+            "sqlite",
+        );
+        assert!(said.contains("masks are computed by Postgres"), "{said}");
+        let said = load(
+            "{ columns: '*', filter: {}, masks: { number: first2 } }",
+            "postgres",
+        );
+        assert!(said.contains("unknown variant"), "{said}");
     }
 }

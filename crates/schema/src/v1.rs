@@ -115,7 +115,7 @@ impl<'a> Planner<'a> {
             match item {
                 Json::String(name) if name == "*" => {
                     for col in &ctx.info.columns {
-                        if ctx.column_allowed(&col.name) {
+                        if ctx.column_raw_allowed(&col.name) {
                             out.push(OutputField {
                                 alias: col.name.clone(),
                                 value: FieldValue::Column {
@@ -127,7 +127,7 @@ impl<'a> Planner<'a> {
                     }
                 }
                 Json::String(name) => {
-                    if !ctx.column_allowed(name) {
+                    if !ctx.column_raw_allowed(name) {
                         // Donat distinguishes hidden vs unknown columns.
                         if ctx.info.column(name).is_some() {
                             return Err(PlanError::new(
@@ -863,7 +863,7 @@ fn v1_order_by(ctx: &TableCtx, value: &Json, path: &str) -> Result<Vec<OrderBy>,
             }
             _ => return Err(PlanError::validation(path, "bad order_by")),
         };
-        if !ctx.column_allowed(&column) {
+        if !ctx.column_raw_allowed(&column) {
             return Err(PlanError::validation(
                 path,
                 format!("column \"{column}\" not found"),

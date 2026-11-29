@@ -968,6 +968,15 @@ impl Ctx {
                     FieldValue::Column { column, pg_type } => {
                         self.column_output(table_alias, column, pg_type)
                     }
+                    FieldValue::ColumnMasked { column, mask, .. } => {
+                        use donat_backend::Dialect;
+                        let raw = format!(
+                            "{}.{}::text",
+                            dialect.quote_ident(table_alias),
+                            dialect.quote_ident(column)
+                        );
+                        masked_expr(&raw, *mask)
+                    }
                     FieldValue::Typename { value } => typename_literal(&dialect, value),
                     FieldValue::Object { query, join } => {
                         self.select_expr(query, Some((join, table_alias)))
@@ -5022,6 +5031,9 @@ impl Ctx {
                         };
                         format!("CASE WHEN {cond} THEN {col} ELSE NULL END")
                     }
+                    // Masks are Postgres-only (refused at load elsewhere); a
+                    // RETURNING here shows nothing of the value.
+                    FieldValue::ColumnMasked { .. } => "'[redacted]'".to_string(),
                     FieldValue::Typename { value } => typename_literal(&dialect, value),
                     other => panic!(
                         "field {:?} is not expressible in a sqlite/mysql bare RETURNING",
@@ -6484,5 +6496,40 @@ mod dialect_dispatch_tests {
             !sql.contains("varianceOrNull"),
             "unsupported function: {sql}"
         );
+    }
+}
+
+/// A masked column's value, computed by Postgres from `raw` (the column as
+/// text): the raw value never leaves the database. NULL stays NULL.
+pub fn masked_expr(raw: &str, mask: donat_ir::ColumnMask) -> String {
+    use donat_ir::ColumnMask;
+    let shown = match mask {
+        ColumnMask::Last4 => {
+            format!("CASE WHEN length({raw}) > 4 THEN '••••' || right({raw}, 4) ELSE '••••' END")
+        }
+        ColumnMask::EmailDomain => format!(
+            "CASE WHEN position('@' in {raw}) > 0 THEN '•••@' || split_part({raw}, '@', 2) ELSE '•••' END"
+        ),
+        ColumnMask::Hash => format!("encode(sha256(convert_to({raw}, 'UTF8')), 'hex')"),
+        ColumnMask::Redact => "'[redacted]'".to_string(),
+    };
+    format!("CASE WHEN {raw} IS NULL THEN NULL ELSE {shown} END")
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::masked_expr;
+    use donat_ir::ColumnMask;
+
+    #[test]
+    fn a_mask_keeps_null_and_shows_only_what_it_says() {
+        let last4 = masked_expr("t.\"card\"::text", ColumnMask::Last4);
+        assert_eq!(
+            last4,
+            "CASE WHEN t.\"card\"::text IS NULL THEN NULL ELSE CASE WHEN length(t.\"card\"::text) > 4 THEN '••••' || right(t.\"card\"::text, 4) ELSE '••••' END END"
+        );
+        assert!(masked_expr("x", ColumnMask::EmailDomain).contains("split_part(x, '@', 2)"));
+        assert!(masked_expr("x", ColumnMask::Hash).contains("sha256(convert_to(x, 'UTF8'))"));
+        assert!(masked_expr("x", ColumnMask::Redact).ends_with("ELSE '[redacted]' END"));
     }
 }
