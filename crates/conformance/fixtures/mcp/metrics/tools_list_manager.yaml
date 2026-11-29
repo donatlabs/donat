@@ -1,0 +1,144 @@
+description: >
+  With a `metrics:` section that admits the role, tools/list gives the
+  engine's metric tools, in a fixed order and with full definitions. This
+  deployment has no `context:` section and publishes no tool of its own, so
+  they are the whole catalogue. Every one is read-only and takes only the
+  arguments its inputSchema declares.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 2
+  method: tools/list
+  params: {}
+response:
+  jsonrpc: "2.0"
+  id: 2
+  result:
+    tools:
+    - name: list_cubes
+      description: >-
+        List the cubes (declared metrics) you may query, with their measures,
+        dimensions and time dimensions. Returns {"cubes": [...]}.
+      annotations:
+        title: List Cubes
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties: {}
+        additionalProperties: false
+      outputSchema:
+        type: object
+        properties:
+          cubes:
+            type: array
+            items:
+              type: object
+              properties:
+                name:
+                  type: string
+                base_object:
+                  type: string
+                measures:
+                  type: array
+                  items:
+                    type: string
+                dimensions:
+                  type: array
+                  items:
+                    type: string
+                time_dimensions:
+                  type: array
+                  items:
+                    type: string
+              required: [name, base_object, measures, dimensions, time_dimensions]
+              additionalProperties: false
+        required: [cubes]
+        additionalProperties: false
+    - name: describe_cube
+      description: Return the full definition of a cube (measures, dimensions, etc).
+      annotations:
+        title: Describe Cube
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          name:
+            type: string
+            description: The cube's name, as list_cubes gives it.
+        required: [name]
+        additionalProperties: false
+      outputSchema:
+        type: object
+        properties:
+          name:
+            type: string
+          description:
+            type: string
+          base_object:
+            type: string
+          rows:
+            type: string
+            enum: [own, shared]
+            description: >-
+              Whose rows the numbers count for your role: `own` is the
+              caller's own rows, `shared` is the same rows for every caller
+              holding the role.
+          measures:
+            type: array
+            items:
+              type: object
+              properties:
+                name:
+                  type: string
+                description:
+                  type: string
+                expression:
+                  type: string
+                type:
+                  type: string
+              required: [name, expression, type]
+              additionalProperties: false
+          dimensions:
+            type: array
+            items:
+              type: object
+              properties:
+                name:
+                  type: string
+                description:
+                  type: string
+                expression:
+                  type: string
+                type:
+                  type: string
+              required: [name, expression, type]
+              additionalProperties: false
+          time_dimensions:
+            type: array
+            items:
+              type: object
+              properties:
+                name:
+                  type: string
+                description:
+                  type: string
+                expression:
+                  type: string
+                type:
+                  type: string
+                time_zone:
+                  type: string
+              required: [name, expression, type]
+              additionalProperties: false
+        required: [name, base_object, rows, measures, dimensions, time_dimensions]
+        additionalProperties: false

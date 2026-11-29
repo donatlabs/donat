@@ -716,7 +716,10 @@ executed.
   workflow sentence)
   (SHA-256: dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
-- Destination: crates/server/src/mcp/metrics.rs — **planned, not landed**. The
+- Destination: crates/server/src/mcp/metrics.rs. Landed there: `list_cubes`
+  and `describe_cube` (`list_cubes_result`, `describe_cube_result`,
+  `tool_defs`) and the workflow sentence (`WORKFLOW_STEP`); `query_cube` is
+  **planned, not landed**. The
   half of the probe that is arithmetic has landed: the default of 1,000 and
   the maximum of 10,000 applied to a requested limit, with zero a limit and
   not "no limit", in crates/schema/src/metrics.rs (`plan_metric`,
@@ -729,8 +732,17 @@ executed.
 - Adaptation: D7, D8; translated for the probe and the argument checks, taken
   as interface for the tool names, arguments and result keys. To be completed
   when the tools land.
-- Red test: donat-conformance fixture `mcp/metrics/query_cube_order_and_truncated.yaml`
-- Green evidence: pending
+- Red test: donat-conformance fixture `mcp/metrics/query_cube_order_and_truncated.yaml`;
+  for the two tools that read no row, `mcp_metrics::mcp_metric_tools`
+  (`list_cubes_manager.yaml`, `describe_cube_manager.yaml`)
+- Green evidence: for `list_cubes`, `describe_cube` and the workflow sentence,
+  `cargo test -p donat-conformance --test it mcp_metrics::` on 2026-11-29 —
+  `test result: ok. 19 passed; 0 failed`, among them `mcp_metric_tools`,
+  `an_unknown_and_a_forbidden_cube_are_refused_alike` and
+  `list_and_describe_text_is_the_json_of_the_result`. Red: the same command
+  against an engine without the tools failed those three — `unknown tool` for
+  each call, and an `initialize` result without `instructions`. For
+  `query_cube`: pending
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-014 — metric request string grammars

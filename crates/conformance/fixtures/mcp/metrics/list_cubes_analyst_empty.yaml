@@ -1,0 +1,23 @@
+description: >
+  `analyst` is admitted to the metric tools by `metrics.permissions` and is
+  listed by no cube: the answer is an empty list, not a refusal, and it names
+  nothing.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: analyst
+body:
+  jsonrpc: "2.0"
+  id: 11
+  method: tools/call
+  params:
+    name: list_cubes
+    arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 11
+  result:
+    isError: false
+    structuredContent:
+      cubes: []

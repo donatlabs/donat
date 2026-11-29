@@ -1,17 +1,20 @@
 //! Conformance for declared metrics — `cubes.yaml` beside the metadata and
 //! `metrics:` in `mcp.yaml`.
 //!
-//! These are Donat-owned cases about deploy time: each is a small metadata
-//! directory and the sentence `donat validate` — or the engine at boot —
-//! refuses it with. A cube either deploys with every role it lists able to
+//! These are Donat-owned cases, in two halves. The first is deploy time: each
+//! case is a small metadata directory and the sentence `donat validate` — or
+//! the engine at boot — refuses it with. A cube either deploys with every role it lists able to
 //! aggregate its table and to select every column it reaches, or the
 //! deployment does not start. There is no aggregate-only form of a column a
 //! role cannot select: grouping by it, a group of one row, or a threshold
 //! filter on it each hand the value back.
 //!
-//! The deployment is the one `fixtures/mcp/metrics/setup.yaml` builds, so the
-//! cases about the tools that serve a cube can be added against the same
-//! tables.
+//! The second half is the tools that serve a cube, called over `/mcp` as a
+//! role against the deployment `fixtures/mcp/metrics/setup.yaml` builds. The
+//! fixtures hold the exact structured results; the tests here hold what a
+//! fixture cannot — the harness drops `result.content` before it compares, so
+//! every refusal's message, and the text a client without `structuredContent`
+//! gives its model, are asserted in Rust.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,9 +22,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use donat_conformance::{Suite, engine_binary, fixture_root, pg_admin_url};
+use donat_conformance::{Running, Suite, Transport, engine_binary, fixture_root, pg_admin_url};
 use donat_metadata::McpMetadata;
-use serde_json::json;
+use serde_json::{Value as Json, json};
 
 /// Where the metric fixtures live, under the fixture root.
 const METRICS: &str = "mcp/metrics";
@@ -578,25 +581,201 @@ fn served_cubes() -> serde_json::Value {
     }])
 }
 
-#[test]
-fn an_engine_boots_with_a_cube_it_can_prove() {
-    // The same deployment through the harness: `cubes.yaml` is written beside
-    // the metadata, the engine loads it, proves it against the catalog and
-    // serves. Until the metric tools are there to ask, an ordinary aggregate
-    // over the cube's table is the evidence that it came up.
-    let s = Suite::new("mcp_metrics").start();
+/// The deployment the metric fixtures run against, not yet started.
+fn served(suite: &str) -> Running {
+    let s = Suite::new(suite).start();
     s.setup_v1q(&format!("{METRICS}/setup.yaml"));
     s.set_mcp_metadata(serde_yaml::from_str::<McpMetadata>(MCP).expect("mcp.yaml parses"));
     s.set_cubes(served_cubes());
-    let (status, body) = s.post(
-        "/v1/graphql",
-        &json!({ "query": "{ sale_aggregate { aggregate { count } } }" }),
-        &[("X-Donat-Role".to_string(), "manager".to_string())],
+    s
+}
+
+fn as_role(role: &str) -> Vec<(String, String)> {
+    vec![("X-Donat-Role".to_string(), role.to_string())]
+}
+
+/// Call one tool as `role` and return the JSON-RPC `result`.
+#[track_caller]
+fn call(s: &Running, role: &str, tool: &str, arguments: Json) -> Json {
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }),
+        &as_role(role),
     );
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200, "{response}");
+    assert!(response.get("error").is_none(), "{response}");
+    response["result"].clone()
+}
+
+/// The message of a call that must be refused before anything runs: it
+/// carries no structured result.
+#[track_caller]
+fn refusal(s: &Running, role: &str, tool: &str, arguments: Json) -> String {
+    let result = call(s, role, tool, arguments);
+    assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+    assert!(
+        result.get("structuredContent").is_none(),
+        "a refusal carries no structured result: {result}"
+    );
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a refusal carries its message as text: {result}"))
+        .to_string()
+}
+
+#[test]
+fn mcp_metric_tools() {
+    let s = served("mcp_metrics");
+
+    for fixture in [
+        "initialize_instructions.yaml",
+        "tools_list_manager.yaml",
+        "tools_list_user_has_no_metric_tools.yaml",
+        "list_cubes_manager.yaml",
+        "list_cubes_analyst_empty.yaml",
+        "describe_cube_manager.yaml",
+        "describe_cube_customer.yaml",
+        "describe_cube_forbidden_rejected.yaml",
+        "describe_cube_unknown_rejected.yaml",
+    ] {
+        s.check_query_f(&format!("{METRICS}/{fixture}"), Transport::Http);
+    }
+
+    s.teardown_v1q(&format!("{METRICS}/teardown.yaml"));
+}
+
+#[test]
+fn an_unknown_and_a_forbidden_cube_are_refused_alike() {
+    let s = served("mcp_metrics_not_found");
+    // `analyst` may call the tools and is listed by no cube; `ghost` is a
+    // cube nothing declares. Each answer names what was asked for and nothing
+    // that exists, so the two cannot be told apart.
     assert_eq!(
-        body,
-        json!({ "data": { "sale_aggregate": { "aggregate": { "count": 5 } } } })
+        refusal(&s, "analyst", "describe_cube", json!({ "name": "sales" })),
+        "Cube 'sales' not found."
+    );
+    assert_eq!(
+        refusal(&s, "manager", "describe_cube", json!({ "name": "ghost" })),
+        "Cube 'ghost' not found."
+    );
+    // What is reflected is a name: anything else is refused by its shape,
+    // before a cube is looked for.
+    assert_eq!(
+        refusal(
+            &s,
+            "manager",
+            "describe_cube",
+            json!({ "name": "sales' OR '1'='1" })
+        ),
+        "'name' must match [A-Za-z0-9_]{1,64}"
+    );
+    assert_eq!(
+        refusal(&s, "manager", "describe_cube", json!({})),
+        "missing required argument 'name'"
+    );
+    assert_eq!(
+        refusal(&s, "manager", "describe_cube", json!({ "name": 7 })),
+        "'name' must be a string"
+    );
+    for (tool, arguments) in [
+        ("list_cubes", json!({ "name": "sales" })),
+        ("describe_cube", json!({ "name": "sales", "verbose": true })),
+    ] {
+        assert_eq!(refusal(&s, "manager", tool, arguments), "unknown argument");
+    }
+    // A role `metrics.permissions` does not admit is told what a hidden
+    // published tool says, before its arguments are read.
+    for (tool, arguments) in [
+        ("list_cubes", json!({})),
+        ("describe_cube", json!({ "name": "sales" })),
+        ("describe_cube", json!({ "nonsense": 1 })),
+    ] {
+        assert_eq!(
+            refusal(&s, "user", tool, arguments),
+            "tool is not available for this role"
+        );
+    }
+}
+
+#[test]
+fn list_and_describe_text_is_the_json_of_the_result() {
+    let s = served("mcp_metrics_text");
+    let calls = [
+        ("list_cubes", json!({})),
+        ("describe_cube", json!({ "name": "sales" })),
+    ];
+    for role in ["manager", "customer"] {
+        for (tool, arguments) in &calls {
+            let result = call(&s, role, tool, arguments.clone());
+            assert_eq!(
+                result["isError"],
+                json!(false),
+                "{tool} as {role}: {result}"
+            );
+            let content = result["content"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{tool} as {role} has content: {result}"));
+            assert_eq!(content.len(), 1, "{tool} as {role}: {result}");
+            assert_eq!(content[0]["type"], json!("text"), "{tool} as {role}");
+            let text = content[0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} as {role} has text: {result}"));
+            let parsed: Json = serde_json::from_str(text).unwrap_or_else(|error| {
+                panic!("{tool} as {role}: text is not JSON ({error}): {text}")
+            });
+            assert!(parsed.is_object(), "{tool} as {role}: {text}");
+            assert_eq!(
+                parsed, result["structuredContent"],
+                "{tool} as {role}: the text is the structured result"
+            );
+        }
+    }
+    // What a model without `structuredContent` reads names the cube.
+    let result = call(&s, "manager", "list_cubes", json!({}));
+    let text = result["content"][0]["text"].as_str().expect("text");
+    assert!(text.contains("\"name\":\"sales\""), "{text}");
+}
+
+#[test]
+fn metric_tools_are_absent_without_a_metrics_section() {
+    // An `mcp.yaml` without `metrics:` publishes none of the three, and their
+    // names are nobody's: a call is an unknown tool like any other, and
+    // `initialize` says nothing about metrics.
+    let s = Suite::new("mcp_metrics_absent").start();
+    s.setup_v1q(&format!("{METRICS}/setup.yaml"));
+    s.set_mcp_metadata(McpMetadata::default());
+    for role in ["manager", "user"] {
+        for tool in ["list_cubes", "describe_cube", "query_cube"] {
+            assert_eq!(
+                refusal(&s, role, tool, json!({})),
+                "unknown tool",
+                "{tool} as {role}"
+            );
+        }
+    }
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "conformance", "version": "0" }
+            }
+        }),
+        &[],
+    );
+    assert_eq!(status, 200, "{response}");
+    assert!(
+        response["result"].get("instructions").is_none(),
+        "{response}"
     );
     s.teardown_v1q(&format!("{METRICS}/teardown.yaml"));
 }

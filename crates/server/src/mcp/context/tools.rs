@@ -50,10 +50,18 @@ Follow this workflow to answer a question with this server's tools:
 /// The `instructions` of the `initialize` result: the engine's workflow, then
 /// what the deployment added. `initialize` is answered before a session is
 /// resolved, so every word of it is public.
-pub(super) fn initialize_instructions(context: &McpContext) -> String {
+///
+/// A deployment that also publishes the metric tools has one more step, after
+/// these four. Without them the text is the same, byte for byte.
+pub(super) fn initialize_instructions(context: &McpContext, metrics: bool) -> String {
+    let workflow = if metrics {
+        format!("{WORKFLOW}\n5. {}", crate::mcp::metrics::WORKFLOW_STEP)
+    } else {
+        WORKFLOW.to_string()
+    };
     match context.instructions.as_deref() {
-        Some(own) if !own.is_empty() => format!("{WORKFLOW}\n\n{own}"),
-        _ => WORKFLOW.to_string(),
+        Some(own) if !own.is_empty() => format!("{workflow}\n\n{own}"),
+        _ => workflow,
     }
 }
 
@@ -366,7 +374,7 @@ pub(super) fn sent_bytes(result: Json) -> usize {
 
 /// A successful result, or a refusal when both copies of it together are
 /// over the ceiling every tool result is under.
-fn tool_result(result: Json) -> Json {
+pub(in crate::mcp) fn tool_result(result: Json) -> Json {
     let envelope = envelope(result);
     if json_encoded_len(&envelope) > MCP_MAX_TOOL_RESULT_BYTES {
         return tool_err(
@@ -578,10 +586,10 @@ mod tests {
             permissions: vec!["user".to_string()],
             instructions: instructions.map(str::to_string),
         };
-        assert_eq!(initialize_instructions(&context(None)), WORKFLOW);
-        assert_eq!(initialize_instructions(&context(Some(""))), WORKFLOW);
+        assert_eq!(initialize_instructions(&context(None), false), WORKFLOW);
+        assert_eq!(initialize_instructions(&context(Some("")), false), WORKFLOW);
         assert_eq!(
-            initialize_instructions(&context(Some("Pets are identified by id."))),
+            initialize_instructions(&context(Some("Pets are identified by id.")), false),
             format!("{WORKFLOW}\n\nPets are identified by id.")
         );
         // Every context tool is named in the workflow.
@@ -599,13 +607,41 @@ mod tests {
             permissions: vec!["user".to_string()],
             instructions: Some(longest),
         };
-        let bytes = initialize_instructions(&context).len();
+        let bytes = initialize_instructions(&context, false).len();
         assert!(bytes <= 2_000, "initialize.instructions is {bytes} bytes");
         assert!(
             WORKFLOW.len() <= 498,
             "the workflow is {} bytes",
             WORKFLOW.len()
         );
+    }
+
+    #[test]
+    fn the_metric_step_is_the_fifth_and_comes_before_the_deployments_own_text() {
+        let context = |instructions: Option<&str>| McpContext {
+            permissions: vec!["user".to_string()],
+            instructions: instructions.map(str::to_string),
+        };
+        let step = "5. For named metrics, call `list_cubes` and `describe_cube`, then `query_cube`, instead of fetching rows and adding them up.";
+        assert_eq!(
+            initialize_instructions(&context(None), true),
+            format!("{WORKFLOW}\n{step}")
+        );
+        assert_eq!(
+            initialize_instructions(&context(Some("Pets are identified by id.")), true),
+            format!("{WORKFLOW}\n{step}\n\nPets are identified by id.")
+        );
+        // The step is 125 bytes with its line break. A deployment that
+        // publishes both sections and writes the longest text of its own
+        // sends 2,098 bytes: over the 2,000 the context tools alone stay
+        // under.
+        let longest = "x".repeat(MAX_CONTEXT_INSTRUCTIONS_BYTES);
+        let bytes = initialize_instructions(&context(Some(&longest)), true).len();
+        assert_eq!(
+            bytes,
+            WORKFLOW.len() + 125 + 2 + MAX_CONTEXT_INSTRUCTIONS_BYTES
+        );
+        assert_eq!(bytes, 2_098);
     }
 
     #[test]

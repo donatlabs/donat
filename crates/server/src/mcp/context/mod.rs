@@ -51,6 +51,9 @@ mod search;
 mod tools;
 
 pub(crate) use tools::{call, tool_defs};
+// The envelope of a result that is deploy-time text: the metric tools that
+// read no row answer in it too.
+pub(in crate::mcp) use tools::tool_result;
 
 /// The most `get_instructions` returns: the rules one role may read, rendered.
 pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 262_144;
@@ -290,7 +293,10 @@ pub(crate) fn compile(
     if problems.is_empty() {
         Ok(ContextCatalog {
             views,
-            instructions: Some(tools::initialize_instructions(context)),
+            instructions: Some(tools::initialize_instructions(
+                context,
+                metadata.mcp.metrics.is_some(),
+            )),
             examples,
         })
     } else {

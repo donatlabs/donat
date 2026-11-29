@@ -1,0 +1,26 @@
+description: >
+  list_cubes names every cube in the caller's view with its members, in
+  declaration order. `base_object` is the name the cube's table goes by.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 10
+  method: tools/call
+  params:
+    name: list_cubes
+response:
+  jsonrpc: "2.0"
+  id: 10
+  result:
+    isError: false
+    structuredContent:
+      cubes:
+      - name: sales
+        base_object: sale
+        measures: [revenue, units, sale_count, customers, big_sales, average_sale]
+        dimensions: [status, region]
+        time_dimensions: [sold_at, sold_at_utc, sold_on]

@@ -35,6 +35,7 @@ use donat_schema::Session;
 use crate::{gql, state::SharedState};
 
 mod context;
+mod metrics;
 
 pub(crate) use context::{ContextCatalog, compile as compile_context};
 
@@ -573,12 +574,12 @@ pub async fn dispatch(
             if let Err(msg) = initialize_params_arg(req.get("params")) {
                 return mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &msg));
             }
-            // With a `context:` section the result says how to use the
-            // context tools. It is answered before a session is resolved, so
-            // what it says is public.
+            // With a `context:` or a `metrics:` section the result says how
+            // to use the engine's own tools. It is answered before a session
+            // is resolved, so what it says is public.
             let result = {
                 let engine = state.engine.read().await;
-                initialize_result(engine.mcp_context.initialize_instructions())
+                initialize_result(metrics::initialize_instructions(&engine).as_deref())
             };
             mcp_json_response(StatusCode::OK, rpc_result(id, result))
         }
@@ -2001,7 +2002,8 @@ fn ping_result() -> Json {
 }
 
 /// The `initialize` result: protocol version, capabilities, server info, and
-/// — when the deployment publishes the context tools — how to use them.
+/// — when the deployment publishes the context tools or the metric tools —
+/// how to use them.
 fn initialize_result(instructions: Option<&str>) -> Json {
     let mut result = json!({
         "protocolVersion": PROTOCOL_VERSION,
@@ -2239,6 +2241,10 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     } else {
         Vec::new()
     };
+    // Then the metric tools, for a role the `metrics:` section admits.
+    if metrics::admits(metadata, &session.role) {
+        tools.extend(metrics::tool_defs());
+    }
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
@@ -2648,6 +2654,11 @@ async fn call_configured_tool(
     name: &str,
     params: &Json,
 ) -> Json {
+    // The engine's metric tools, when the deployment publishes them; no
+    // published tool may take their names either.
+    if let Some(result) = metrics::call(state, session, name, params).await {
+        return result;
+    }
     let (saved, table_operation, inherited_roles) = {
         let engine = state.engine.read().await;
         let metadata = &engine.metadata;
