@@ -10,7 +10,9 @@
 # stored nothing.
 #
 # The runner does not compare `content`, and for a refusal it compares only
-# `isError: true`.
+# `isError: true`. So every refusal below is followed by a step that reads
+# what it left behind, and the sentence each refusal of a supervised call
+# says is pinned word for word by the conformance suite (`mcp_supervision`).
 tests:
   - name: staff's assistant stores the call that answered a question and recalls it
     steps:
@@ -666,6 +668,7 @@ tests:
                   requested_at: ${requested_at}
                   expires_at: ${expires_at}
                   condition: the pet is sold at 400 dollars or more
+              next: null
       - description: >-
           She approves it. The sale is made now, once, as Alice: the manager
           is told it was made, not what it returned.
@@ -783,6 +786,7 @@ tests:
             isError: false
             structuredContent:
               calls: []
+              next: null
       - url: /mcp
         method: POST
         status: 200
@@ -993,9 +997,9 @@ tests:
           id: 4
           result:
             isError: true
-      - sql: select status from pet where id = 2
+      - sql: select p.status, r.status as request from pet p, donat.approval_request r where p.id = 2
         expect:
-          - status: available
+          - { status: available, request: rejected }
 
   - name: a sale at a price that changed while it waited is refused when it runs
     steps:
@@ -1119,3 +1123,86 @@ tests:
       - sql: select status from pet where id = 2
         expect:
           - status: available
+
+  - name: staff cannot re-price a pet to sell it without a manager
+    steps:
+      - description: >-
+          Bella is listed at 420.00. Re-pricing her to 399.00 would let a sale
+          at 399.00 pass the guard and stay under the threshold. A pet listed
+          at 400 or more is not one staff's ordinary update reaches: the
+          re-pricing changes nothing.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: inventory_update
+            arguments:
+              where: { id: { _eq: 2 } }
+              set: { price: 399.00 }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              affected_rows: 0
+      - sql: select price::text from pet where id = 2
+        expect:
+          - price: "420.00"
+      - description: >-
+          Nor may staff raise a pet to 400 or more: the round trip back would
+          be the same route the other way.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: inventory_update
+            arguments:
+              where: { id: { _eq: 1 } }
+              set: { price: 450.00 }
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: true
+      - sql: select price::text from pet where id = 1
+        expect:
+          - price: "350.00"
+      - description: >-
+          A sale of Bella at 399.00 names a price she is not listed at: the
+          guard refuses it, it does not wait, and nothing is sold.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: mark_pet_sold
+            arguments: { pet_id: 2, price: 399.00 }
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: true
+      - sql: select p.status, (select count(*)::int from donat.approval_request) as requests from pet p where p.id = 2
+        expect:
+          - { status: available, requests: 0 }

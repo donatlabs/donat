@@ -29,7 +29,7 @@ or column permission.
 | `catalogue_search` | `anonymous`, `customer`, `staff` | The pets the caller may see, in catalogue order |
 | `inventory_lookup` | `staff` | Search the inventory with a filter and an order |
 | `inventory_create` | `staff` | Add a pet |
-| `inventory_update` | `staff` | Change the pets a filter matches — never their `status` |
+| `inventory_update` | `staff` | Change the pets a filter matches — never their `status`, and only pets listed under 400 dollars, to a price under 400 |
 | `mark_pet_sold` | `staff` | Sell one pet at its listed price; at 400 dollars or more the sale [waits for a manager](#what-waits-for-a-manager) |
 
 A tool name is letters, digits and underscores, at most 64 characters. A dot is
@@ -442,7 +442,13 @@ sale that names any price but the one the pet is listed at — a sale of Bella
 `inventory_update` still able to set `status`, the assistant would sell Bella
 through it and no manager would hear of it. So staff's ordinary update
 permission on `pet` leaves `status` out, and only the command's own
-`command_update_permissions` may set it.
+`command_update_permissions` may set it. Nor can a price be moved round the
+threshold: were staff able to re-price Bella from 420.00 to 399.00, sell her at
+399.00 and re-price her back, the guard would pass and no manager would hear of
+it. So staff's update reaches only pets listed under 400 and may not raise one
+to 400 or more (`filter` and `check` on `price`). The engine serves only MCP
+here; with GraphQL served, staff could call `mark_pet_sold` there, and
+`donat validate` warns about exactly that.
 
 **A preview runs the sale and undoes it.** `preview_call` runs a staff tool's
 write exactly as the call would, as the caller, in a transaction that is
@@ -456,7 +462,8 @@ previews a sale and finds nothing sold, sells Rex at once, refuses Bella "at
 approve Bella's sale and Alice see what it returned, refuses Alice approving
 her own sale as a manager, refuses a second approval, carries a rejection's
 reason back to Alice, records as failed a sale whose price changed while it
-waited, and refuses `inventory_update` setting `status`. The person who
+waited, refuses `inventory_update` setting `status`, and refuses re-pricing
+Bella under the threshold to sell her. The person who
 operates the shop reads and clears the kept requests from the command line
 (`donat approvals list`, `donat approvals forget`).
 

@@ -17,8 +17,12 @@ tools:
       limit: Maximum number of catalogue items to return.
 
   # Selling a pet. `inventory_update` cannot set `status` — staff's ordinary
-  # update permission on `pet` leaves it out — so this tool is the only way an
-  # agent marks a pet sold, and the approval below cannot be routed around.
+  # update permission on `pet` leaves it out — and cannot move a price across
+  # 400 dollars either way, so this tool is the only way an agent marks a pet
+  # sold, and a pet cannot be re-priced under the threshold to be sold without
+  # a manager. The engine serves only MCP here (DONAT_GRAPHQL_ENABLED_APIS=mcp):
+  # with GraphQL served, staff could call the command mark_pet_sold there, and
+  # `donat validate` would warn.
   - name: mark_pet_sold
     title: Mark a pet sold
     description: >-

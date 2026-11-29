@@ -79,7 +79,12 @@ insert_permissions:
         - status
         - description
 # `status` is left out: a pet is marked sold by the command mark_pet_sold and
-# by nothing else, so the approval on that tool cannot be routed around.
+# by nothing else. And a pet listed at 400 dollars or more is not staff's to
+# change, nor may staff list a pet up to that price: the sale's guard holds
+# the price a sale names to the price the pet is listed at, so a member of
+# staff who could re-price Bella from 420.00 to 399.00, sell her and re-price
+# her back would sell her without a manager. Who may list a pet, and at what
+# price, is the insert permission's business; the approval is about the sale.
 update_permissions:
   - role: staff
     permission:
@@ -88,8 +93,12 @@ update_permissions:
         - category_id
         - price
         - description
-      filter: {}
-      check: {}
+      filter:
+        price:
+          _lt: 400
+      check:
+        price:
+          _lt: 400
 # What only a command may write: mark_pet_sold sets `status` to sold, on a
 # pet that is not sold yet. No generic tool sees this permission.
 command_update_permissions:
