@@ -104,6 +104,7 @@ Name the primitive **before** you write anything.
 | "show revenue by month" / "how many orders per status" | a cube in `cubes.yaml`, published by `metrics:` — not a knowledge rule about how to add rows up, and not a saved aggregate query per question |
 | "revenue is quantity times price" | a generated column in a migration, then a `sum` measure over it — a cube holds no expression |
 | "the assistant must ask a manager before …" / "a refund over 5,000 needs a manager" | `approval: { by, when }` on that published tool in `mcp.yaml`, with the threshold as a rule in `rules.yaml` — never a status column, an approvals table and a process of your own; and the tool must be the only route to that write |
+| "the user must confirm before the assistant asks a manager" / "say why you need it" | nothing: a client that can ask its user (MCP form elicitation) is asked by the engine before a call waits for approval, with room for a reason the approver sees — never a `confirmed` argument or a reason column of your own |
 | "show me what it would do first" | `preview:` in `mcp.yaml`, naming the roles — `preview_call` runs the call and rolls it back |
 | "the assistant should remember what worked" | `context.store_query.permissions` in `mcp.yaml`, naming the roles — never a table, a role and a tool of your own, and never shared between people at run time |
 | "the assistant should remember what the customer told it" | the same `context.store_query` block: its roles get `remember_fact` and `recall_facts` — never a notes column or a facts table of your own |

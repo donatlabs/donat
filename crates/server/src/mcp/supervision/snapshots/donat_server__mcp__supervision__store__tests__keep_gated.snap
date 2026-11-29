@@ -1,6 +1,6 @@
 ---
 source: crates/server/src/mcp/supervision/store.rs
-assertion_line: 465
+assertion_line: 470
 expression: keep_statement(Some(&gate))
 ---
 with c as (
@@ -13,10 +13,10 @@ with c as (
 insert into donat.approval_request
        (tool, arguments, call_hash, requester_role, requester_subject, tenant,
         session_json, expires_at, engine_user_id, engine_issued_at, engine_tenant,
-        engine_grant_id, engine_key_id)
+        engine_grant_id, engine_key_id, reason)
 select $4::text, $5::jsonb, sha256(convert_to($5::jsonb::text, 'UTF8')), $1::text, $2::text,
        c.tenant, $6::jsonb, now() + make_interval(days => $7::int),
-       $8::text, $9::bigint, $10::text, $11::text::uuid, $12::text::uuid
+       $8::text, $9::bigint, $10::text, $11::text::uuid, $12::text::uuid, $15::text
   from c
  where (select count(*) from donat.approval_request w
          where w.requester_subject = $2::text and w.tenant = c.tenant
