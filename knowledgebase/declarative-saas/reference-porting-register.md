@@ -650,8 +650,16 @@ executed.
   the slice before and the vocabulary test. End to end, `cargo test -p donat-sqlgen
   --test metric planned` plans requests for a role, renders them and runs
   them against Postgres: `test result: ok. 5 passed`.
-- Reviewer: pending — the independent review of the whole feature range
-  (CLAUDE.md, "Quality Review at Feature Completion")
+- Reviewer: one independent review of the whole feature range was run
+  (CLAUDE.md, "Quality Review at Feature Completion"). Its findings changed
+  behaviour this record and the six after it describe — measure filters with a
+  column comparison are refused, nulls sort last in both directions, the
+  `rows` check refuses only what a filter's shape proves, request filters never
+  run on a row the predicate hides, an offset is at most the largest `bigint`,
+  enum and float values are checked before a statement and a database's value
+  refusal is answered in the typed sentence, and a zone is asked of the
+  database at boot — each with its regression test; ADR 016 holds the
+  decisions
 
 ### PORT-2026-011 — cube load checks
 
@@ -680,7 +688,7 @@ executed.
   the ten that passed assert parsing only. The two tests added since, about a
   role served through grants and a cross-tenant read, were written beside the
   code they test and are green evidence only.
-- Reviewer: pending — as PORT-2026-010
+- Reviewer: as PORT-2026-010
 
 ### PORT-2026-012 — cube declaration shape
 
@@ -705,7 +713,7 @@ executed.
   These assert the shape of the types and were green as soon as the types
   existed; before `crates/metadata/src/cubes.rs` existed the crate did not
   compile them.
-- Reviewer: pending — as PORT-2026-010
+- Reviewer: as PORT-2026-010
 
 ### PORT-2026-013 — metric tool interface and the row-cap probe
 
@@ -765,7 +773,7 @@ executed.
   `a_cube_is_scoped_by_the_tenant`. Red: the same command with the tool's
   dispatch switched off failed seven of the twenty-four with `unknown tool`.
   That run was made after the fact, in a finished implementation
-- Reviewer: pending — as PORT-2026-010
+- Reviewer: as PORT-2026-010
 
 ### PORT-2026-014 — metric request string grammars
 
@@ -803,7 +811,7 @@ executed.
   failed one, a bound the test had counted a byte short. End to end, each
   grammar's refusal is asserted byte for byte over `/mcp` by donat-conformance
   `mcp_metrics::query_cube_refusals_have_exact_text`
-- Reviewer: pending — as PORT-2026-010
+- Reviewer: as PORT-2026-010
 
 ### PORT-2026-015 — schema text and search items for cubes
 
@@ -841,7 +849,7 @@ executed.
   (`describe_schema_with_cube.yaml`). Red: the unit tests were written with
   the module they test; the conformance test failed before it, the engine
   refusing to start on a worked example that named `query_cube`
-- Reviewer: pending — as PORT-2026-010
+- Reviewer: as PORT-2026-010
 
 ### PORT-2026-016 — selected metric test cases
 
@@ -869,7 +877,7 @@ executed.
   `WRENAI-METRICS-SQL` — `metric_literals_go_through_quote_lit` (a date-range
   bound carrying a quote), `metric_measures_only`,
   `metric_time_bucket_timestamptz_zone`, `metric_order_ties_and_probe`,
-  `metric_offset`, `metric_request_filters_after_predicate` and
+  `metric_offset`, `metric_request_filters_are_written_outside_the_predicate` (formerly `metric_request_filters_after_predicate`) and
   `a_date_range_is_half_open_in_the_declared_zone`. The cases about the
   request — the default and explicit order, the refusals — are the planner's,
   and are recorded under PORT-2026-010. End to end, over `/mcp`: the run
@@ -877,7 +885,7 @@ executed.
   `query_cube_time_dimension_in_dimensions.yaml`,
   `query_cube_order_and_truncated.yaml`, and the refusals of
   `query_cube_refusals_have_exact_text`.
-- Reviewer: pending — as PORT-2026-010
+- Reviewer: as PORT-2026-010
 
 ### Not ported
 

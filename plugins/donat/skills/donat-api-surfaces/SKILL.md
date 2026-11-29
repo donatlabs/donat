@@ -175,7 +175,7 @@ does not load.
 ```yaml
 context:
   permissions: [customer, staff]   # who gets the context tools; same meaning as on a tool
-  instructions: >-                 # optional and public, at most 1,500 bytes
+  instructions: >-                 # optional and public, at most 1,500 bytes (1,400 beside metrics:)
     A pet shop. Prices are US dollars with two decimals.
 ```
 
@@ -385,8 +385,10 @@ owns. You declare none of them and may not name a tool after one:
 What holds for a cube:
 
 - **There is no SQL in it, and no arithmetic.** A measure is one of the six
-  aggregates over a column, optionally with a `filter`, or one `ratio` of two
-  such measures. A quantity made of several columns — revenue is quantity
+  aggregates over a column, optionally with a `filter` that compares the
+  table's own columns with constants (`{status: {_eq: cancelled}}`, never
+  `_ceq` and its siblings, a relationship or a session variable), or one
+  `ratio` of two such measures. A quantity made of several columns — revenue is quantity
   times unit price — is a `GENERATED ALWAYS AS (…) STORED` column in a
   migration, and the measure sums it. See `donat-schema-and-migrations`.
 - **A cube grants nothing.** Each role it lists needs `allow_aggregations:
@@ -400,7 +402,11 @@ What holds for a cube:
 - **`rows:` says whose rows a role's number counts, and the engine checks
   it.** `own` when the role's select filter on the cube's table bounds rows to
   the caller, `shared` when every caller holding the role gets the same
-  number. Write the wrong word and the load is refused, naming the right one.
+  number. Where the filter's shape proves it — the caller on every arm, or no
+  session variable at all — the wrong word refuses the load, naming the right
+  one. A filter between the two (`_or` with a public arm, `_not`, an
+  `_exists` gate, an inherited role whose parents differ) takes the word you
+  write, so write the true one: does a second caller get a different number?
   A role served through in-tenant grants (`iam.yaml`) is always `own`. The
   row filter itself is never repeated in the cube: it is applied before
   anything is added up, as is the tenant where `tenancy.yaml` exists.

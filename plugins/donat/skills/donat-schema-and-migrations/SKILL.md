@@ -133,6 +133,13 @@ them is on that expression:
 CREATE INDEX orders_created_at_utc ON orders ((created_at AT TIME ZONE 'UTC'));
 ```
 
+It serves a role whose select filter is `{}`. For a role with a row filter,
+or any role under `tenancy.yaml`, the engine applies the filter first and the
+range after it, because a zoned conversion can fail on a row the role may not
+see; no index serves that range. Keep such a role's rows few, or give the cube
+a `date` column (a generated one will do): its ranges are compared on the
+column itself and use a plain index.
+
 ## Constraints a command depends on
 
 A command's guard runs inside its transaction, but a guard is not a lock. When
