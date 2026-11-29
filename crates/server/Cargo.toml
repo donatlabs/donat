@@ -73,3 +73,5 @@ insta = { workspace = true }
 # that reached the wire, including the applied credential header. The feature is
 # dev-only, so the stub's HTTP server stays out of the `donat` binary.
 donat-connectors = { path = "../connectors", features = ["testing"] }
+# Paused time, so the shutdown tests prove a 15-second bound without waiting it.
+tokio = { workspace = true, features = ["test-util"] }

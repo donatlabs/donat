@@ -24,6 +24,13 @@ import shutil
 import subprocess
 import sys
 
+# Metadata in the operator's image, declaring a second source to migrate.
+EXTRA_SOURCE_BASE = [
+    "--set", "metadata.source=image",
+    "--set", "metadata.sources[0]=default",
+    "--set", "metadata.sources[1]=billing",
+]
+
 # (arguments, words the failure message must contain)
 REFUSALS: list[tuple[list[str], str]] = [
     (["--set", "env.DONAT_AUTH_SESSION_KEY=x"], "looks like a credential"),
@@ -40,7 +47,7 @@ REFUSALS: list[tuple[list[str], str]] = [
         ["--set", "readinessProbe.httpGet=null", "--set", "readinessProbe.tcpSocket.port=http"],
         "readinessProbe must be an httpGet on /readyz",
     ),
-    (["--set", "shutdown.terminationGracePeriodSeconds=30"], "must exceed readinessDelaySeconds + graceSeconds"),
+    (["--set", "shutdown.terminationGracePeriodSeconds=20"], "must exceed readinessDelaySeconds + graceSeconds"),
     (["--set", "login.enabled=true"], "login.enabled needs the origin"),
     (
         [
@@ -80,6 +87,44 @@ REFUSALS: list[tuple[list[str], str]] = [
     (["--set", "metadata.source=bogus"], "configMap"),
     (["--set", "validate.where=sometimes"], "validate"),
     (["--set", "ingress.enabled=true"], "ingress.enabled needs at least one entry"),
+    # A second source's schema: the engine finds its database in the metadata,
+    # the Job applies it, and a source migrated but never validated would pass
+    # the gate unchecked.
+    (["--set", "migrations.extraSources[0].name=billing"], "migrations.extraSources needs metadata"),
+    (
+        [*EXTRA_SOURCE_BASE, "--set", "migrations.enabled=false", "--set", "validate.where=none",
+         "--set", "migrations.extraSources[0].name=billing"],
+        "migrations.enabled turns off",
+    ),
+    ([*EXTRA_SOURCE_BASE, "--set", "migrations.extraSources[0].path=/x"], "migrations.extraSources[0] has no name"),
+    (
+        [*EXTRA_SOURCE_BASE, "--set", "migrations.extraSources[0].name=bill'ing"],
+        "is not a source name",
+    ),
+    (
+        [*EXTRA_SOURCE_BASE, "--set", "migrations.extraSources[0].name=billing",
+         "--set", "migrations.extraSources[1].name=billing"],
+        "names billing twice",
+    ),
+    (
+        [*EXTRA_SOURCE_BASE, "--set", "migrations.extraSources[0].name=billing",
+         "--set", "migrations.extraSources[0].path=migrations/billing"],
+        "must be an absolute directory",
+    ),
+    # A line break would end the Job's script block and start YAML of its own.
+    (
+        [*EXTRA_SOURCE_BASE, "--set-json", 'migrations.extraSources=[{"name":"billing","path":"/x\\nkind: y"}]'],
+        "must be an absolute directory",
+    ),
+    (
+        [*EXTRA_SOURCE_BASE, "--set", "migrations.extraSources[0].name=ledger"],
+        "which metadata.sources does not list",
+    ),
+    (
+        [*EXTRA_SOURCE_BASE, "--set", "migrations.extraSources[0].name=billing",
+         "--set", "migrations.extraSources[0].paths=/x"],
+        "paths",
+    ),
 ]
 
 # (arguments, text the rendered output must contain)
@@ -87,8 +132,20 @@ RENDERS: list[tuple[list[str], str]] = [
     # What the engine counts is on its own port, and only when asked for.
     (["--set", "metrics.enabled=true"], "name: DONAT_METRICS_PORT"),
     (["--set", "metrics.enabled=true", "--set", "metrics.serviceMonitor.enabled=true"], "kind: ServiceMonitor"),
-    # The drain finishes before SIGKILL: delay + grace + 10.
-    ([], "terminationGracePeriodSeconds: 40"),
+    # The drain finishes before SIGKILL: delay + grace + 10, which with the
+    # engine's own defaults (5 + 15) is Kubernetes' default 30.
+    ([], "terminationGracePeriodSeconds: 30"),
+    (["--show-only", "templates/deployment.yaml"], 'name: DONAT_SHUTDOWN_GRACE_SECONDS\n              value: "15"'),
+    # A second source gets the engine's schema and its own, in its database.
+    ([*EXTRA_SOURCE_BASE, "--set", "migrations.extraSources[0].name=billing",
+      "--set", "migrations.extraSources[0].path=/etc/donat/migrations-billing",
+      "--show-only", "templates/migrations-job.yaml"],
+     "donat migrate --schema-only --metadata-dir '/etc/donat/metadata' --source 'billing' "
+     "--migrations-dir '/etc/donat/migrations-billing'"),
+    ([*EXTRA_SOURCE_BASE, "--set", "migrations.extraSources[0].name=billing",
+      "--show-only", "templates/migrations-job.yaml"],
+     "donat migrate --schema-only --metadata-dir '/etc/donat/metadata' --source 'billing' "
+     "--migrations-dir '/usr/share/donat/migrations'"),
     ([], "path: /readyz"),
     ([], "readOnlyRootFilesystem: true"),
     # The Job never gets DONAT_METADATA_DIR, or `donat migrate` would check the

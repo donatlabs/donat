@@ -6,7 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use donat_conformance::{apply_sql_migration_dir, engine_binary, pg_admin_url};
+use donat_conformance::{
+    VALIDATE_SESSION_ENV, apply_sql_migration_dir, engine_binary, pg_admin_url,
+};
 
 fn with_db(admin_url: &str, db: &str) -> String {
     let (prefix, _) = admin_url.rsplit_once('/').expect("PG_URL has a db path");
@@ -360,7 +362,7 @@ fn validate_passes_when_consistent_and_fails_when_not() {
     let (ok, out) = run_with_env(
         &db,
         &["validate", "--metadata-dir", md.to_str().unwrap()],
-        &[("DONAT_GRAPHQL_DATABASE_URL", &db)],
+        &[("DONAT_GRAPHQL_DATABASE_URL", &db), VALIDATE_SESSION_ENV],
     );
     assert!(ok, "validate should pass for consistent metadata:\n{out}");
     assert!(
@@ -376,7 +378,7 @@ fn validate_passes_when_consistent_and_fails_when_not() {
     let (ok, out) = run_with_env(
         &db,
         &["validate", "--metadata-dir", md.to_str().unwrap()],
-        &[("DONAT_GRAPHQL_DATABASE_URL", &db)],
+        &[("DONAT_GRAPHQL_DATABASE_URL", &db), VALIDATE_SESSION_ENV],
     );
     assert!(!ok, "validate should fail for a missing table:\n{out}");
     assert!(
@@ -447,5 +449,369 @@ fn migrate_with_metadata_rejects_invalid_command_before_event_reconciliation() {
     assert_eq!(
         reconciled_trigger_count, 0,
         "invalid metadata must not create event-trigger DDL during reconciliation"
+    );
+}
+
+// ------------------------------------------------- the gate in front of serve
+
+/// Variables that decide how a session is resolved. Whatever this machine has
+/// set must not leak into a case that names exactly the ones it is about.
+fn is_session_variable(name: &str) -> bool {
+    name.starts_with("DONAT_AUTH_")
+        || name.starts_with("DONAT_SSO_")
+        || name.starts_with("DONAT_OIDC")
+        || matches!(
+            name,
+            "DONAT_GRAPHQL_JWT_SECRET"
+                | "DONAT_GRAPHQL_AUTH_HOOK"
+                | "DONAT_GRAPHQL_AUTH_HOOK_MODE"
+                | "DONAT_GRAPHQL_UNAUTHORIZED_ROLE"
+        )
+}
+
+fn donat_with_sessions(db_url: &str, environment: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(engine_binary());
+    for (name, _) in std::env::vars() {
+        if is_session_variable(&name) || name == "DONAT_METADATA_DIR" {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("DONAT_DATABASE_URL", db_url)
+        .envs(environment.iter().copied());
+    command
+}
+
+fn combined(output: &std::process::Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text
+}
+
+/// `donat serve` with `environment`, which must refuse to start. Waits a
+/// bounded time: an engine that started instead is killed and the case fails,
+/// rather than the suite hanging on a server that is happily serving.
+fn serve_refusal(db_url: &str, metadata_dir: &Path, environment: &[(&str, &str)]) -> String {
+    let child = donat_with_sessions(db_url, environment)
+        .args(["--metadata-dir", metadata_dir.to_str().unwrap()])
+        .args(["serve", "--server-port", "0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn donat serve");
+    let pid = child.id();
+    let (sent, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(child.wait_with_output());
+    });
+    let output = match exited.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(output) => output.expect("collect donat serve"),
+        Err(_) => {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("serve started with {environment:?} instead of refusing");
+        }
+    };
+    assert!(
+        !output.status.success(),
+        "serve exited cleanly with {environment:?}"
+    );
+    combined(&output)
+}
+
+/// A consistent database and metadata directory, so that whatever `validate`
+/// refuses below is about the environment and nothing else.
+fn consistent_widget_deployment(tag: &str) -> (String, PathBuf) {
+    let db = fresh_db(&format!("conf_gate_{tag}"));
+    let migrations = tmpdir(&format!("gate_{tag}_migrations"));
+    write(
+        &migrations.join("V1__create_widget.sql"),
+        "CREATE TABLE widget (id serial primary key, name text not null);\n",
+    );
+    let (ok, out) = run(
+        &db,
+        &["migrate", "--migrations-dir", migrations.to_str().unwrap()],
+    );
+    assert!(ok, "migrate failed:\n{out}");
+    let md = tmpdir(&format!("gate_{tag}_metadata"));
+    write(&md.join("version.yaml"), "version: 3\n");
+    write(
+        &md.join("databases/databases.yaml"),
+        "- name: default\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url:\n        from_env: DONAT_DATABASE_URL\n  tables:\n    - table:\n        schema: public\n        name: widget\n      select_permissions:\n        - role: user\n          permission:\n            columns: \"*\"\n            filter: {}\n",
+    );
+    (db, md)
+}
+
+/// What a case is about, the environment it runs with, and the words both
+/// commands must say.
+type SessionCase<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+
+const SESSION_KEY: &str = "conformance-session-signing-key-0123456789abcdef";
+const PUBLIC_URL: &str = "https://app.example.com";
+
+/// `validate` is the deploy gate in front of `serve`. Everything `serve`
+/// refuses at start-up about how a session is resolved, `validate` refuses
+/// too, in the same words — otherwise a deployment passes the gate, its new
+/// replicas never become ready, and the old ones go on serving.
+#[test]
+fn validate_refuses_what_serve_refuses_about_sessions() {
+    let (db, md) = consistent_widget_deployment("sessions");
+    let shared_key = format!(r#"{{"type":"HS256","key":"{SESSION_KEY}"}}"#);
+    let cases: Vec<SessionCase> = vec![
+        (
+            "no way to resolve a session",
+            vec![],
+            "no session can be resolved",
+        ),
+        (
+            "a login setting without a session key",
+            vec![
+                ("DONAT_AUTH_PUBLIC_URL", PUBLIC_URL),
+                ("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous"),
+            ],
+            "DONAT_AUTH_PUBLIC_URL is set but the login is off",
+        ),
+        (
+            "a single sign-on setting without a session key",
+            vec![
+                ("DONAT_SSO_DEFAULT_ROLE", "viewer"),
+                ("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous"),
+            ],
+            "DONAT_SSO_DEFAULT_ROLE is set but the login is off",
+        ),
+        (
+            "a session key too short to sign with",
+            vec![
+                ("DONAT_AUTH_SESSION_KEY", "too-short"),
+                ("DONAT_AUTH_PUBLIC_URL", PUBLIC_URL),
+            ],
+            "DONAT_AUTH_SESSION_KEY must be at least",
+        ),
+        (
+            "an unusable JWT configuration",
+            vec![("DONAT_GRAPHQL_JWT_SECRET", "not json")],
+            "DONAT_GRAPHQL_JWT_SECRET is unusable",
+        ),
+        (
+            "one key for the engine's sessions and an outside issuer's tokens",
+            vec![
+                ("DONAT_AUTH_SESSION_KEY", SESSION_KEY),
+                ("DONAT_AUTH_PUBLIC_URL", PUBLIC_URL),
+                ("DONAT_GRAPHQL_JWT_SECRET", &shared_key),
+            ],
+            "two issuers and need two keys",
+        ),
+        (
+            "a variable of the login that was removed",
+            vec![
+                ("DONAT_OIDC_CLIENT_ID", "panel"),
+                ("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous"),
+            ],
+            "DONAT_OIDC_CLIENT_ID is set",
+        ),
+    ];
+    for (what, environment, words) in cases {
+        let output = donat_with_sessions(&db, &environment)
+            .args(["validate", "--metadata-dir", md.to_str().unwrap()])
+            .output()
+            .expect("run donat validate");
+        let gate = combined(&output);
+        assert!(!output.status.success(), "validate passed {what}:\n{gate}");
+        assert!(
+            gate.contains(words),
+            "validate on {what} did not say {words:?}:\n{gate}"
+        );
+        assert!(
+            gate.contains("serve would refuse to start"),
+            "validate on {what} does not say it is serve's refusal:\n{gate}"
+        );
+        assert!(
+            !gate.contains("too-short"),
+            "a key is never echoed:\n{gate}"
+        );
+        assert!(
+            !gate.contains(SESSION_KEY),
+            "a key is never echoed:\n{gate}"
+        );
+
+        let boot = serve_refusal(&db, &md, &environment);
+        assert!(
+            boot.contains(words),
+            "serve on {what} did not say {words:?}:\n{boot}"
+        );
+    }
+}
+
+/// Each way in is enough on its own — the engine's own login included — and
+/// a deployment served by a program that embeds the engine is not asked how
+/// `serve` would resolve sessions, because that program hands it each one.
+#[test]
+fn validate_passes_any_one_way_to_resolve_a_session() {
+    let (db, md) = consistent_widget_deployment("sessions_ok");
+    for environment in [
+        vec![VALIDATE_SESSION_ENV],
+        vec![("DONAT_GRAPHQL_AUTH_HOOK", "http://hook.invalid/session")],
+        vec![("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")],
+        vec![
+            ("DONAT_AUTH_SESSION_KEY", SESSION_KEY),
+            ("DONAT_AUTH_PUBLIC_URL", PUBLIC_URL),
+        ],
+    ] {
+        let output = donat_with_sessions(&db, &environment)
+            .args(["validate", "--metadata-dir", md.to_str().unwrap()])
+            .output()
+            .expect("run donat validate");
+        assert!(
+            output.status.success(),
+            "validate refused {environment:?}:\n{}",
+            combined(&output)
+        );
+    }
+
+    let output = donat_with_sessions(&db, &[])
+        .args([
+            "validate",
+            "--embedded",
+            "--metadata-dir",
+            md.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run donat validate --embedded");
+    assert!(
+        output.status.success(),
+        "an embedded host resolves its own sessions:\n{}",
+        combined(&output)
+    );
+}
+
+// ------------------------------------------------------ a second source
+
+fn two_source_metadata(tag: &str, billing_variable: &str) -> PathBuf {
+    let md = tmpdir(tag);
+    write(&md.join("version.yaml"), "version: 3\n");
+    write(
+        &md.join("databases/databases.yaml"),
+        &format!(
+            "- name: default\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url:\n        from_env: DONAT_DATABASE_URL\n  tables: []\n- name: billing\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url:\n        from_env: {billing_variable}\n  tables:\n    - table:\n        schema: public\n        name: invoice\n      select_permissions:\n        - role: user\n          permission:\n            columns: \"*\"\n            filter: {{}}\n"
+        ),
+    );
+    md
+}
+
+fn has_invoice_table(url: &str) -> bool {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .query_one("SELECT to_regclass('public.invoice') IS NOT NULL", &[])
+        .unwrap()
+        .get(0)
+}
+
+/// A second Postgres source's schema is applied by `donat migrate`, to that
+/// source's own database, resolved from its `connection_info` — not by hand.
+/// `--schema-only` applies the SQL and nothing else, so it runs before the
+/// source's tables exist for its metadata to be checked against.
+#[test]
+fn migrate_schema_only_applies_a_second_sources_schema_to_its_own_database() {
+    let primary = fresh_db("conf_migrate_second_primary");
+    let billing = fresh_db("conf_migrate_second_billing");
+    let md = two_source_metadata("second_source_metadata", "BILLING_DATABASE_URL");
+    let migrations = tmpdir("second_source_migrations");
+    write(
+        &migrations.join("V1__create_invoice.sql"),
+        "CREATE TABLE invoice (id serial primary key, total numeric not null);\n",
+    );
+    let validate_billing = [
+        "validate",
+        "--metadata-dir",
+        md.to_str().unwrap(),
+        "--source",
+        "billing",
+    ];
+    let migrate_billing = [
+        "migrate",
+        "--schema-only",
+        "--metadata-dir",
+        md.to_str().unwrap(),
+        "--source",
+        "billing",
+        "--migrations-dir",
+        migrations.to_str().unwrap(),
+    ];
+
+    let (ok, out) = run_with_env(
+        &primary,
+        &validate_billing,
+        &[("BILLING_DATABASE_URL", &billing), VALIDATE_SESSION_ENV],
+    );
+    assert!(!ok, "the invoice table does not exist yet:\n{out}");
+
+    let (ok, out) = run_with_env(
+        &primary,
+        &migrate_billing,
+        &[("BILLING_DATABASE_URL", &billing)],
+    );
+    assert!(ok, "migrating the second source failed:\n{out}");
+    assert!(out.contains("applied migration"), "{out}");
+    assert!(
+        has_invoice_table(&billing),
+        "the schema went to the billing database"
+    );
+    assert!(
+        !has_invoice_table(&primary),
+        "and not to DONAT_DATABASE_URL"
+    );
+
+    let (ok, out) = run_with_env(
+        &primary,
+        &validate_billing,
+        &[("BILLING_DATABASE_URL", &billing), VALIDATE_SESSION_ENV],
+    );
+    assert!(ok, "the second source validates once migrated:\n{out}");
+
+    let (ok, out) = run_with_env(
+        &primary,
+        &migrate_billing,
+        &[("BILLING_DATABASE_URL", &billing)],
+    );
+    assert!(ok && out.contains("up to date"), "{out}");
+}
+
+/// A source whose database variable is unset is refused by name. It is never
+/// migrated into `DONAT_DATABASE_URL` instead, and a source the metadata does
+/// not declare is not guessed at.
+#[test]
+fn migrate_schema_only_refuses_a_source_it_cannot_resolve() {
+    let primary = fresh_db("conf_migrate_second_unresolved");
+    let md = two_source_metadata(
+        "second_source_unresolved_metadata",
+        "CONF_UNSET_BILLING_DATABASE_URL",
+    );
+    let migrations = tmpdir("second_source_unresolved_migrations");
+    write(
+        &migrations.join("V1__create_invoice.sql"),
+        "CREATE TABLE invoice (id serial primary key);\n",
+    );
+    for (source, words) in [
+        ("billing", "CONF_UNSET_BILLING_DATABASE_URL"),
+        ("ledger", "source `ledger` was not found in metadata"),
+    ] {
+        let (ok, out) = run(
+            &primary,
+            &[
+                "migrate",
+                "--schema-only",
+                "--metadata-dir",
+                md.to_str().unwrap(),
+                "--source",
+                source,
+                "--migrations-dir",
+                migrations.to_str().unwrap(),
+            ],
+        );
+        assert!(!ok, "migrate --source {source} should refuse:\n{out}");
+        assert!(out.contains(words), "{out}");
+    }
+    assert!(
+        !has_invoice_table(&primary),
+        "nothing reached DONAT_DATABASE_URL"
     );
 }

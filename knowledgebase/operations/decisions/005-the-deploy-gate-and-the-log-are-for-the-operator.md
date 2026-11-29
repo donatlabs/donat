@@ -8,6 +8,10 @@ features:
 
 # The deploy gate checks what starting needs, and the log is readable by a machine
 
+> **Note, 2026-11-29.** The gate now also refuses what `serve` refuses about
+> how sessions are resolved, through the same function `serve` calls; see
+> [[009-the-gate-runs-serves-own-checks-and-a-stop-fits-the-default-grace]].
+
 ## Context
 
 Two small gaps, both of them the engine expecting an operator to make up the

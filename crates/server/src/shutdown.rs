@@ -19,19 +19,38 @@
 //!
 //! After the gap the HTTP server stops accepting and finishes what it has; the
 //! background workers finish the item they are on and decline to claim
-//! another. Both are bounded — a drain that never ends is a deploy that never
-//! finishes — after which the process exits regardless.
+//! another. Both share one bound — a drain that never ends is a deploy that
+//! never finishes — after which the process exits regardless. So the longest
+//! a stop takes is the readiness delay plus the grace, and that sum is what an
+//! orchestrator's own grace period has to exceed.
 
+use std::future::Future;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
-/// How long the deployment gets to finish what it started.
+/// Kubernetes' default `terminationGracePeriodSeconds`: what a manifest that
+/// does not set one gives the process before `SIGKILL`.
+pub const KUBERNETES_DEFAULT_GRACE_SECONDS: u64 = 30;
+
+/// Headroom the defaults leave inside [`KUBERNETES_DEFAULT_GRACE_SECONDS`].
 ///
-/// Chosen to sit under a typical orchestrator's own grace period (Kubernetes
-/// defaults to 30s) so the drain completes before `SIGKILL` arrives rather
-/// than being cut off by it.
-const DEFAULT_DRAIN_SECONDS: u64 = 25;
+/// The engine's clock starts when it receives `SIGTERM`, the orchestrator's
+/// when it decides to stop the pod; a `preStop` hook, a slow signal delivery
+/// and the process's own exit all come out of the difference. Defaults that
+/// add up to exactly the orchestrator's period race `SIGKILL` on every stop.
+pub const DEFAULT_HEADROOM_SECONDS: u64 = 10;
+
+/// How long the deployment gets to finish what it started once the listener
+/// has closed: the requests still in flight and the item each worker holds.
+///
+/// With the readiness delay this leaves [`DEFAULT_HEADROOM_SECONDS`] inside
+/// Kubernetes' default 30 s, so the drain completes before `SIGKILL` arrives
+/// rather than being cut off by it. Fifteen seconds is still half of the
+/// default statement ceiling: an item that needs longer is one the process
+/// cannot finish on a stop, and its lease expires for another replica.
+const DEFAULT_DRAIN_SECONDS: u64 = 15;
 
 /// How long the process keeps serving after saying it is not ready.
 ///
@@ -168,9 +187,175 @@ pub async fn idle(interval: Duration, shutdown: &CancellationToken) -> bool {
     }
 }
 
+/// What a stop managed to finish within its grace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drained {
+    /// Every request in flight when the listener closed was answered.
+    pub requests: bool,
+    /// Every background worker finished the item it held.
+    pub workers: bool,
+    /// What runs once the requests are answered (the journal's last flush)
+    /// finished.
+    pub after_requests: bool,
+}
+
+/// Run `server` until it ends, and once `stopping` fires give it and the
+/// `workers` one shared `grace` to finish, then return regardless.
+///
+/// The requests in flight and the background items drain at the same time,
+/// against the same deadline, which starts when the listener closes. Waiting
+/// for the requests first and only then starting the workers' clock would
+/// make a stop last the readiness delay plus however long the slowest request
+/// took plus the grace — a sum no orchestrator's grace period can be sized
+/// against.
+///
+/// `after_requests` runs once the requests in flight are answered (or the
+/// grace runs out on them), beside the workers' wait and under the same
+/// deadline: the calls those last requests made are written, and a worker
+/// slow to drain cannot cost them.
+pub async fn drain<S, A>(
+    server: S,
+    stopping: &CancellationToken,
+    grace: Duration,
+    workers: &TaskTracker,
+    after_requests: A,
+) -> std::io::Result<Drained>
+where
+    S: Future<Output = std::io::Result<()>>,
+    A: Future<Output = ()>,
+{
+    tokio::pin!(server);
+    let (deadline, requests) = tokio::select! {
+        result = &mut server => {
+            // The server ended without being asked to. The workers have not
+            // been told yet, and waiting for them without telling them would
+            // spend the whole grace on work they go on claiming.
+            stopping.cancel();
+            result?;
+            (tokio::time::Instant::now() + grace, true)
+        }
+        _ = stopping.cancelled() => {
+            let deadline = tokio::time::Instant::now() + grace;
+            match tokio::time::timeout_at(deadline, &mut server).await {
+                Ok(result) => {
+                    result?;
+                    (deadline, true)
+                }
+                Err(_) => (deadline, false),
+            }
+        }
+    };
+    let (workers, after_requests) = tokio::join!(
+        tokio::time::timeout_at(deadline, workers.wait()),
+        tokio::time::timeout_at(deadline, after_requests),
+    );
+    Ok(Drained {
+        requests,
+        workers: workers.is_ok(),
+        after_requests: after_requests.is_ok(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The defaults are what a bare manifest gets, and a bare manifest gets
+    /// Kubernetes' 30 s before `SIGKILL`. Delay and grace together must leave
+    /// room inside it, or every stop races the kill.
+    #[test]
+    fn the_defaults_leave_headroom_inside_kubernetes_default_grace() {
+        let stop = parse_readiness_delay(None) + parse_drain_grace(None);
+        assert!(
+            stop + Duration::from_secs(DEFAULT_HEADROOM_SECONDS)
+                <= Duration::from_secs(KUBERNETES_DEFAULT_GRACE_SECONDS),
+            "a default stop takes {stop:?}, leaving less than {DEFAULT_HEADROOM_SECONDS}s of \
+             Kubernetes' {KUBERNETES_DEFAULT_GRACE_SECONDS}s"
+        );
+        assert!(
+            parse_readiness_delay(None) > Duration::ZERO,
+            "the balancer still needs a moment to see the replica go"
+        );
+    }
+
+    /// A request that outlives the grace does not hold the process past it,
+    /// and the workers' clock is the same clock — not a second grace that
+    /// starts once the requests are done.
+    #[tokio::test(start_paused = true)]
+    async fn requests_and_workers_share_one_grace() {
+        let stopping = CancellationToken::new();
+        let workers = TaskTracker::new();
+        workers.spawn(tokio::time::sleep(Duration::from_secs(60)));
+        workers.close();
+        let server = {
+            let stopping = stopping.clone();
+            async move {
+                stopping.cancelled().await;
+                // A request still being answered long after the listener
+                // closed.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(())
+            }
+        };
+        stopping.cancel();
+        let started = tokio::time::Instant::now();
+        let drained = drain(
+            server,
+            &stopping,
+            Duration::from_secs(15),
+            &workers,
+            tokio::time::sleep(Duration::from_secs(60)),
+        )
+        .await
+        .expect("the server did not fail");
+        assert_eq!(
+            drained,
+            Drained {
+                requests: false,
+                workers: false,
+                after_requests: false
+            }
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(15));
+    }
+
+    /// What finishes in time is reported as finished, and the drain does not
+    /// wait out the grace once there is nothing left.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_that_finishes_returns_at_once() {
+        let stopping = CancellationToken::new();
+        let workers = TaskTracker::new();
+        workers.spawn(tokio::time::sleep(Duration::from_secs(2)));
+        workers.close();
+        let server = {
+            let stopping = stopping.clone();
+            async move {
+                stopping.cancelled().await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(())
+            }
+        };
+        stopping.cancel();
+        let started = tokio::time::Instant::now();
+        let drained = drain(
+            server,
+            &stopping,
+            Duration::from_secs(15),
+            &workers,
+            tokio::time::sleep(Duration::from_millis(500)),
+        )
+        .await
+        .expect("the server did not fail");
+        assert_eq!(
+            drained,
+            Drained {
+                requests: true,
+                workers: true,
+                after_requests: true
+            }
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+    }
 
     /// The order is the whole point: report not ready first, keep serving, and
     /// only then close the listener. Reversed, the balancer routes into a
@@ -218,12 +403,12 @@ mod tests {
 
     #[test]
     fn drain_grace_defaults_and_parses() {
-        assert_eq!(parse_drain_grace(None), Duration::from_secs(25));
+        assert_eq!(parse_drain_grace(None), Duration::from_secs(15));
         assert_eq!(parse_drain_grace(Some(" 5 ")), Duration::from_secs(5));
         // "Do not wait" is a legitimate deployment choice.
         assert_eq!(parse_drain_grace(Some("0")), Duration::ZERO);
         // Anything unreadable keeps the default rather than becoming zero.
-        assert_eq!(parse_drain_grace(Some("soon")), Duration::from_secs(25));
+        assert_eq!(parse_drain_grace(Some("soon")), Duration::from_secs(15));
     }
 
     /// A stopping deployment must not wait out the interval it happened to be

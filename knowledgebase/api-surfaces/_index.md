@@ -102,6 +102,7 @@ separate branches and merge independently).
   why sign-ins, connections and keys are journaled in a table under ordinary
   permissions rather than an audit API
 - [[decisions/025-every-call-leaves-one-row-and-the-journal-is-read-through-tools-a-deployment-names]]
+- [[decisions/026-mcp-is-served-in-two-eras-and-a-request-says-which]]
   — why `journal:` in `mcp.yaml` keeps one row per GraphQL, REST and MCP call
   in `donat.call_log` and publishes `list_calls`, `call_totals` and
   `describe_journal`, why a row comes only from the verified session and keeps

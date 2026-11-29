@@ -36,6 +36,11 @@ close gaps between the internal-component threat model recorded in
   period matched to the two-phase stop, credentials only by Secret reference,
   and render-time refusals for the combinations the engine would refuse or
   get quietly wrong
+- [[decisions/009-the-gate-runs-serves-own-checks-and-a-stop-fits-the-default-grace]]
+  — `validate` refuses what `serve` refuses about sessions through the same
+  function, a stop is bounded by delay + grace (5 + 15 by default, inside
+  Kubernetes' 30 s), and `migrate --schema-only --source` applies a second
+  Postgres source's schema to its own database
 
 ## Related
 
