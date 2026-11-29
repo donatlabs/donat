@@ -17,7 +17,7 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { cn } from '@/lib/utils';
 import type { Presentation, StatusTone } from '../stands/types';
 import { useStand } from '../stands/stand-context';
-import { recordName, type FieldKind } from './resource-meta';
+import { fieldsOf, recordName, type FieldKind } from './resource-meta';
 
 /**
  * The pieces every record is drawn with, on the "Donat" blocks they come
@@ -42,7 +42,15 @@ export function recordTitles(
     const value = field ? record[field] : undefined;
     return value === undefined || value === null || value === '' ? undefined : String(value);
   };
-  const title = pick(presentation.title) ?? recordName(record, def);
+  // A relation names the record through the related row (shown by the
+  // caller); as text — labels, a missing relation — it is the line under it
+  // or the display field, never the related row's raw id.
+  const byRelation =
+    presentation.title !== undefined &&
+    fieldsOf(def).find((field) => field.name === presentation.title)?.kind === 'relation';
+  const title = byRelation
+    ? (pick(presentation.subtitle) ?? recordName(record, def))
+    : (pick(presentation.title) ?? recordName(record, def));
   const subtitle = pick(presentation.subtitle);
   return { title, subtitle: subtitle && subtitle !== title ? subtitle : undefined };
 }

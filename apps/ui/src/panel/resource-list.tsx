@@ -602,7 +602,7 @@ function ListRow({
   const actions = itemActions(list.def, record, 'row', visibility);
   const editHref = canDo(list.def, 'edit') ? hrefFor(app.registry, resource, { action: 'edit', id }) : undefined;
   const nameContent =
-    titleField?.kind === 'relation' ? (
+    titleField?.kind === 'relation' && record[titleField.name] != null && record[titleField.name] !== '' ? (
       <FieldValue field={titleField} value={record[titleField.name]} link={false} />
     ) : (
       title

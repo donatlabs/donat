@@ -43,5 +43,15 @@ export function FieldValue({
     );
   }
   if (field.kind === 'number') return <span className="tabular-nums">{String(value)}</span>;
+  // A JSON column (an event's details): its keys and values, not "[object Object]".
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (!entries.length) return <span className="text-muted-foreground">—</span>;
+    return (
+      <span className="break-words">
+        {entries.map(([key, item]) => `${key}: ${typeof item === 'object' ? JSON.stringify(item) : String(item)}`).join(' · ')}
+      </span>
+    );
+  }
   return <span className="break-words">{String(value)}</span>;
 }
