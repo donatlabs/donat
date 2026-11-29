@@ -1,8 +1,9 @@
 ---
 name: add-table
 description: Use when the user runs /donat:add-table, or asks to add a table, entity or per-role permissions to a donat application — produces the migration, the tracking file, relationships, permissions and validators.
-argument-hint: <table name> [columns and who may see it]
-allowed-tools: [Read, Write, Edit, Glob, Grep, Bash]
+allowed-tools: Read Write Edit Glob Grep Bash
+metadata:
+  argument-hint: "<table name> [columns and who may see it]"
 ---
 
 Add the table `$1` to this donat application. Details: $ARGUMENTS

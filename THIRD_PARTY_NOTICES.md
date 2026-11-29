@@ -135,6 +135,29 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
+## Vendored schemas
+
+These are not compiled into the binary. They are copied verbatim so a check in
+CI can validate against them without fetching anything.
+
+| Path | Upstream | Version | License | SHA-256 |
+| --- | --- | --- | --- | --- |
+| `scripts/vendor/agent-plugins/1.0.0/plugin.schema.json` | [agentplugins/agent-plugins-spec](https://github.com/agentplugins/agent-plugins-spec) `schemas/1.0.0/plugin.schema.json`, commit `6395e8906b30e2f333b792bfaa981d790993d56f` (identical to <https://agent-plugins.org/schemas/1.0.0/plugin.schema.json>) | Agent Plugins 1.0.0 | Apache-2.0 | `0a4aad95ce337878ad38802ebf0daa3fde76abe3f65400c86bcbb1ec0b3ab883` |
+| `scripts/vendor/agent-plugins/1.0.0/mcp.schema.json` | the same repository and commit, `schemas/1.0.0/mcp.schema.json` | Agent Plugins 1.0.0 | Apache-2.0 | `6539175bfcdf43085855183e86da40ea94b166547a72b47ae9a0a390516d3acb` |
+
+- Copyright: Agent Plugins contributors. The upstream `LICENSE.md` puts
+  schemas, source code and scripts under the Apache License, Version 2.0, and
+  specification text under CC BY 4.0. Only the schemas were copied. No
+  specification text was copied; it is linked.
+- License: Apache License, Version 2.0. The upstream copy of the text is
+  `scripts/vendor/agent-plugins/LICENSE`, the same text as this repository's
+  `LICENSE`. The upstream repository ships no `NOTICE` file.
+- The files are unmodified. `scripts/check_agent_plugin.py` checks the SHA-256
+  above before it uses them. Source and hashes are also in
+  `scripts/vendor/agent-plugins/SOURCE`. Register entry:
+  `AGENT-PLUGINS-SCHEMAS-1.0.0` in
+  `knowledgebase/declarative-saas/reference-porting-register.md`.
+
 ## Source-level ports
 
 ### WrenAI (Apache-2.0)

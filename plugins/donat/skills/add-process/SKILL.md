@@ -1,8 +1,9 @@
 ---
 name: add-process
 description: Use when the user runs /donat:add-process, or asks to add a durable process, long-running flow, saga or workflow to a donat application — produces states, connector requests, waits, timers, branching and terminals.
-argument-hint: <process name> [the flow it models]
-allowed-tools: [Read, Write, Edit, Glob, Grep, Bash]
+allowed-tools: Read Write Edit Glob Grep Bash
+metadata:
+  argument-hint: "<process name> [the flow it models]"
 ---
 
 Add the durable process `$1` to this donat application. The flow: $ARGUMENTS

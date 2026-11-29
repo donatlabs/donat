@@ -1,8 +1,9 @@
 ---
 name: add-command
 description: Use when the user runs /donat:add-command, or asks to add a domain command, transactional operation or guarded multi-write to a donat application — produces the steps, rule guards, idempotency key and any process effect.
-argument-hint: <command name> [what it does]
-allowed-tools: [Read, Write, Edit, Glob, Grep, Bash]
+allowed-tools: Read Write Edit Glob Grep Bash
+metadata:
+  argument-hint: "<command name> [what it does]"
 ---
 
 Add the command `$1` to this donat application. What it should do: $ARGUMENTS
