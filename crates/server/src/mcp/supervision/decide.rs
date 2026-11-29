@@ -13,7 +13,7 @@
 //! the answer.
 
 use donat_metadata::knowledge;
-use donat_metadata::supervision::{LIST_MY_CALLS, LIST_PENDING_CALLS, REJECT_CALL};
+use donat_metadata::supervision::{APPROVE_CALL, LIST_MY_CALLS, LIST_PENDING_CALLS, REJECT_CALL};
 use donat_schema::Session;
 use serde_json::{Map as JsonMap, Value as Json, json};
 use uuid::Uuid;
@@ -75,13 +75,16 @@ pub(crate) async fn call(
     name: &str,
     params: &Json,
 ) -> Option<Json> {
-    if ![LIST_MY_CALLS, LIST_PENDING_CALLS, REJECT_CALL].contains(&name) {
+    if ![LIST_MY_CALLS, LIST_PENDING_CALLS, APPROVE_CALL, REJECT_CALL].contains(&name) {
         return None;
     }
     // A snapshot, not the lock: nothing below holds the engine while the
     // database is waited on.
     let engine = state.engine_snapshot().await;
     engine.mcp_supervision.store()?;
+    if name == APPROVE_CALL {
+        return Some(super::approve::approve_call(state, &engine, session, params).await);
+    }
     let answer = match name {
         LIST_MY_CALLS => list_my_calls(&engine, session, params).await,
         LIST_PENDING_CALLS => list_pending_calls(&engine, session, params).await,
@@ -250,7 +253,7 @@ async fn list_my_calls(engine: &Engine, session: &Session, params: &Json) -> Res
 }
 
 /// The required `id` argument of a decision.
-fn required_id(args: &Json) -> Result<Uuid, String> {
+pub(super) fn required_id(args: &Json) -> Result<Uuid, String> {
     id_argument(args)?.ok_or_else(|| "id must be a UUID".to_string())
 }
 
@@ -286,17 +289,17 @@ fn reason_argument(args: &Json) -> Result<String, String> {
 
 /// Who is deciding, once an approver tool's arguments were read: the person,
 /// the tenant, and the pairs the role may decide.
-struct Decider<'a> {
-    store: &'a ApprovalStore,
-    role: &'a str,
-    subject: &'a str,
-    tenant: String,
-    tools: Vec<String>,
-    roles: Vec<String>,
+pub(super) struct Decider<'a> {
+    pub(super) store: &'a ApprovalStore,
+    pub(super) role: &'a str,
+    pub(super) subject: &'a str,
+    pub(super) tenant: String,
+    pub(super) tools: Vec<String>,
+    pub(super) roles: Vec<String>,
 }
 
 /// Whether the caller's role decides anything: some `approval.by` admits it.
-fn admitted(engine: &Engine, session: &Session) -> Result<(), String> {
+pub(super) fn admitted(engine: &Engine, session: &Session) -> Result<(), String> {
     if engine
         .mcp_supervision
         .decides(&engine.metadata, &session.role)
@@ -308,7 +311,7 @@ fn admitted(engine: &Engine, session: &Session) -> Result<(), String> {
 }
 
 /// The session's word on who decides, for the approver tool `tool`.
-fn decider<'a>(
+pub(super) fn decider<'a>(
     engine: &'a Engine,
     session: &'a Session,
     tool: &str,

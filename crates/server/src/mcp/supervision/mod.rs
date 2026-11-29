@@ -26,11 +26,13 @@ use graphql_parser::query::{
 };
 use serde_json::Value as Json;
 
+mod approve;
 mod decide;
 mod preview;
 mod request;
 mod store;
 
+pub(crate) use approve::approve_call_def;
 pub(crate) use decide::{
     call as call_decision, list_my_calls_def, list_pending_calls_def, reject_call_def,
 };
@@ -90,22 +92,21 @@ pub(crate) struct Condition {
     pub(crate) description: Option<String>,
 }
 
+/// Why a condition could not be judged.
+enum Unjudged {
+    /// The rule is not in the deployment's rule catalog.
+    NoRule,
+    Rule(donat_rules::RuleError),
+}
+
 impl Condition {
-    /// Whether a call with `arguments` waits: the rule over the bound
-    /// arguments, an omitted one taking its default. An error is never read
-    /// as false — a condition that cannot be judged refuses the call, with a
-    /// sentence that says nothing was done.
-    pub(crate) fn holds(
+    /// The rule over the call's arguments, an omitted one taking its default.
+    fn evaluate(
         &self,
         rules: &RuleCatalog,
         arguments: &serde_json::Map<String, Json>,
-    ) -> Result<bool, String> {
-        let Some(rule) = rules.rule(&self.rule) else {
-            return Err(format!(
-                "approval rule `{}` is not in this deployment. Nothing was done.",
-                self.rule
-            ));
-        };
+    ) -> Result<bool, Unjudged> {
+        let rule = rules.rule(&self.rule).ok_or(Unjudged::NoRule)?;
         let mut bindings = donat_rules::RuleBindings::new();
         for binding in &self.bindings {
             if let Some(value) = arguments
@@ -116,31 +117,72 @@ impl Condition {
                 bindings.insert(binding.parameter.clone(), value);
             }
         }
+        rules.evaluate_bool(rule, &bindings).map_err(Unjudged::Rule)
+    }
+
+    /// Whether a call with `arguments` waits: the rule over the bound
+    /// arguments, an omitted one taking its default. An error is never read
+    /// as false — a condition that cannot be judged refuses the call, with a
+    /// sentence that says nothing was done.
+    pub(crate) fn holds(
+        &self,
+        rules: &RuleCatalog,
+        arguments: &serde_json::Map<String, Json>,
+    ) -> Result<bool, String> {
         let argument = |parameter: &str| {
             self.bindings
                 .iter()
                 .find(|binding| binding.parameter == parameter)
         };
-        rules.evaluate_bool(rule, &bindings).map_err(|error| match &error {
-            donat_rules::RuleError::InvalidBinding { name, .. } => match argument(name) {
-                Some(binding) => format!(
-                    "argument `{}` cannot be read by approval rule `{}`: it must be {}. Nothing was done.",
-                    binding.argument, self.rule, binding.expected
-                ),
-                None => format!("approval rule `{}` could not be judged: {error}. Nothing was done.", self.rule),
-            },
-            donat_rules::RuleError::MissingBinding { name } => match argument(name) {
-                Some(binding) => format!(
-                    "argument `{}` is required by approval rule `{}`. Nothing was done.",
-                    binding.argument, self.rule
-                ),
-                None => format!("approval rule `{}` could not be judged: {error}. Nothing was done.", self.rule),
-            },
-            _ => format!(
+        self.evaluate(rules, arguments).map_err(|unjudged| match &unjudged {
+            Unjudged::NoRule => format!(
+                "approval rule `{}` is not in this deployment. Nothing was done.",
+                self.rule
+            ),
+            Unjudged::Rule(error @ donat_rules::RuleError::InvalidBinding { name, .. }) => {
+                match argument(name) {
+                    Some(binding) => format!(
+                        "argument `{}` cannot be read by approval rule `{}`: it must be {}. Nothing was done.",
+                        binding.argument, self.rule, binding.expected
+                    ),
+                    None => format!(
+                        "approval rule `{}` could not be judged: {error}. Nothing was done.",
+                        self.rule
+                    ),
+                }
+            }
+            Unjudged::Rule(error @ donat_rules::RuleError::MissingBinding { name }) => {
+                match argument(name) {
+                    Some(binding) => format!(
+                        "argument `{}` is required by approval rule `{}`. Nothing was done.",
+                        binding.argument, self.rule
+                    ),
+                    None => format!(
+                        "approval rule `{}` could not be judged: {error}. Nothing was done.",
+                        self.rule
+                    ),
+                }
+            }
+            Unjudged::Rule(error) => format!(
                 "approval rule `{}` could not be judged: {error}. Nothing was done.",
                 self.rule
             ),
         })
+    }
+
+    /// Whether the condition can still be judged for `arguments`, and if not,
+    /// what the rule said. Its value does not matter here: asked when a call
+    /// is approved, where only an error stops it.
+    pub(crate) fn judgeable(
+        &self,
+        rules: &RuleCatalog,
+        arguments: &serde_json::Map<String, Json>,
+    ) -> Result<(), String> {
+        match self.evaluate(rules, arguments) {
+            Ok(_) => Ok(()),
+            Err(Unjudged::NoRule) => Err(format!("rule `{}` is not in this deployment", self.rule)),
+            Err(Unjudged::Rule(error)) => Err(error.to_string()),
+        }
     }
 }
 
@@ -239,6 +281,27 @@ impl SupervisionCatalog {
     }
 }
 
+/// Whether `metadata` publishes the tool `tool` to `role`.
+pub(super) fn published_to(metadata: &Metadata, tool: &str, role: &str) -> bool {
+    let inherited = &metadata.inherited_roles;
+    metadata
+        .mcp
+        .tools
+        .iter()
+        .filter(|saved| saved.name == tool)
+        .map(|saved| saved.permissions.as_slice())
+        .chain(
+            metadata
+                .mcp
+                .table_tools
+                .iter()
+                .flat_map(|entry| &entry.operations)
+                .filter(|operation| operation.name == tool)
+                .map(|operation| operation.permissions.as_slice()),
+        )
+        .any(|permissions| crate::mcp::mcp_role_allowed(permissions, inherited, role))
+}
+
 /// One call of a published tool, once its tool and arguments were checked:
 /// the GraphQL document it runs.
 pub(super) struct Call {
@@ -316,13 +379,24 @@ impl Call {
             crate::mcp::tool_err("graphql error", Some(body))
         }
     }
+
+    /// What `tools/call` puts in `structuredContent` for the GraphQL `data`
+    /// this call returned: a table tool's one root's value, a saved tool's
+    /// `data`.
+    pub(super) fn result_of(&self, data: Json) -> Json {
+        if self.table_tool {
+            return data
+                .as_object()
+                .and_then(|data| data.values().next().cloned())
+                .unwrap_or(Json::Null);
+        }
+        data
+    }
 }
 
 /// A call planned as one Postgres write: the roots of one source, rendered by
 /// the caller inside a transaction it holds.
-#[allow(dead_code)] // The roots are run when a call is approved (slice 8).
 pub(super) struct PlannedWrite {
-    pub(super) engine: crate::state::EngineSnapshot,
     pub(super) source: String,
     pub(super) roots: Vec<donat_ir::MutationRoot>,
     pub(super) response: Vec<donat_schema::QueryResponseSlot>,
@@ -391,7 +465,6 @@ pub(super) async fn plan_write(
         return Err(Unplanned::NotAWrite);
     }
     Ok(PlannedWrite {
-        engine,
         source,
         roots,
         response,

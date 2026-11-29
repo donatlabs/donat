@@ -63,6 +63,9 @@ pub(crate) struct ApprovalStore {
     pub(super) list_pending: String,
     /// §9.2: reject one waiting request.
     pub(super) reject: String,
+    /// §9.4 (2): claim one waiting request, locking it until the approval's
+    /// transaction ends.
+    pub(super) claim: String,
 }
 
 impl ApprovalStore {
@@ -108,6 +111,7 @@ impl ApprovalStore {
             list_mine: list_mine_statement(gate),
             list_pending: list_pending_statement(gate),
             reject: reject_statement(gate),
+            claim: claim_statement(gate),
         }))
     }
 
@@ -290,6 +294,46 @@ returning r.id",
     )
 }
 
+/// §9.4 (2). Parameters: `$1` id, `$2` the approver's subject, `$3` and `$4`
+/// the tools and requester roles the approver's role may decide, `$5` tenant
+/// claim and, with a serving gate, `$6` the serving statuses.
+///
+/// The row is locked until the approval's transaction ends. A second approval
+/// or a rejection of the same id waits for that lock and then, under `READ
+/// COMMITTED`, re-checks its predicate on the row as the first left it — no
+/// longer waiting — and finds nothing.
+fn claim_statement(gate: Option<&ServingGate>) -> String {
+    format!(
+        "\
+select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.session_json
+  from donat.approval_request r, ({caller}) c
+ where r.id = $1::uuid
+   and {decidable}
+   for update of r",
+        caller = caller(gate, 5, 6, "        "),
+        decidable = decidable(2, 3, 4),
+    )
+}
+
+/// §9.4 (6a), in the approval's transaction, after the call ran. Parameters:
+/// `$1` id, `$2` the decider's role, `$3` the decider's subject, `$4` what the
+/// call returned, or null when it was too large to keep, `$5` whether it was.
+/// Reports one row: the claim holds the row.
+pub(super) const MARK_EXECUTED: &str = "\
+update donat.approval_request
+   set status = 'executed', decided_at = now(), decider_role = $2::text,
+       decider_subject = $3::text, result = $4::jsonb, result_omitted = $5::bool
+ where id = $1::uuid and status = 'pending'";
+
+/// §9.4 (6b), in the approval's transaction, after the call was refused and
+/// rolled back to its savepoint. Parameters: `$1` id, `$2` the decider's
+/// role, `$3` the decider's subject, `$4` `{code, message}`.
+pub(super) const MARK_FAILED: &str = "\
+update donat.approval_request
+   set status = 'failed', decided_at = now(), decider_role = $2::text,
+       decider_subject = $3::text, error = $4::jsonb
+ where id = $1::uuid and status = 'pending'";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,12 +386,16 @@ mod tests {
     #[test]
     fn the_decision_statements_without_tenancy() {
         insta::assert_snapshot!("reject", reject_statement(None));
+        insta::assert_snapshot!("claim", claim_statement(None));
+        insta::assert_snapshot!("mark_executed", MARK_EXECUTED);
+        insta::assert_snapshot!("mark_failed", MARK_FAILED);
     }
 
     #[test]
     fn the_decision_statements_through_the_serving_gate() {
         let gate = gate();
         insta::assert_snapshot!("reject_gated", reject_statement(Some(&gate)));
+        insta::assert_snapshot!("claim_gated", claim_statement(Some(&gate)));
     }
 
     #[test]

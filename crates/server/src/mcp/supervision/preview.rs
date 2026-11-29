@@ -28,7 +28,7 @@ use donat_metadata::{METRIC_TOOL_NAMES, Metadata, knowledge};
 use donat_schema::{MultiSourcePlan, Session};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
-use super::{Call, Effect, build_call, not_published};
+use super::{Call, Effect, build_call, not_published, published_to};
 use crate::gql::{self, PlannedOperation, PostgresMutation};
 use crate::mcp::{tool_arguments, tool_err, tool_ok};
 use crate::state::{SharedState, SourceRuntime};
@@ -86,27 +86,6 @@ fn is_engine_tool(name: &str) -> bool {
     knowledge::is_context_tool_name(name)
         || METRIC_TOOL_NAMES.contains(&name)
         || is_supervision_tool_name(name)
-}
-
-/// Whether `metadata` publishes the tool `tool` to `role`.
-fn published_to(metadata: &Metadata, tool: &str, role: &str) -> bool {
-    let inherited = &metadata.inherited_roles;
-    metadata
-        .mcp
-        .tools
-        .iter()
-        .filter(|saved| saved.name == tool)
-        .map(|saved| saved.permissions.as_slice())
-        .chain(
-            metadata
-                .mcp
-                .table_tools
-                .iter()
-                .flat_map(|entry| &entry.operations)
-                .filter(|operation| operation.name == tool)
-                .map(|operation| operation.permissions.as_slice()),
-        )
-        .any(|permissions| crate::mcp::mcp_role_allowed(permissions, inherited, role))
 }
 
 /// The refusal for a tool whose effect cannot be previewed, or nothing when

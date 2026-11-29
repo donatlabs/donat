@@ -799,8 +799,13 @@ fn served(suite: &str) -> donat_conformance::Running {
 
 /// The served deployment with `mcp` as its `mcp.yaml`.
 fn served_with(suite: &str, mcp: String) -> donat_conformance::Running {
+    served_variant(suite, mcp, served_databases())
+}
+
+/// The served deployment with `mcp` as its `mcp.yaml` and `databases` as its
+/// `databases.yaml`.
+fn served_variant(suite: &str, mcp: String, databases: String) -> donat_conformance::Running {
     let collections = format!("{QUERY_COLLECTIONS}{SERVED_QUERY_COLLECTIONS}");
-    let databases = served_databases();
     let dir = metadata_dir(&[
         ("databases/databases.yaml", &databases),
         ("query_collections.yaml", &collections),
@@ -2628,5 +2633,655 @@ fn another_tenants_approver_sees_nothing_and_is_told_nothing() {
             json!({})
         )),
         "this deployment is tenanted and the request carries no x-donat-tenant-id. A tenant is read from a verified token and from nothing else."
+    );
+}
+
+// -------------------------------------------------------------- approve_call
+
+/// `approve_call` of `id` as `role`/`subject`.
+#[track_caller]
+fn approve(s: &donat_conformance::Running, role: &str, subject: &str, id: &Json) -> Json {
+    call_tool(s, role, subject, "approve_call", json!({ "id": id }))
+}
+
+/// How many audit rows a pet has: one per change the database made to it.
+fn audits(s: &donat_conformance::Running, pet: i32) -> i64 {
+    database(s)
+        .query_one("SELECT count(*) FROM audit WHERE pet_id = $1", &[&pet])
+        .expect("count the audit rows")
+        .get(0)
+}
+
+/// The same tool call made at once by each `(role, subject, name, arguments)`,
+/// each on its own connection: the JSON-RPC result of each, in order.
+fn calls_at_once(
+    s: &donat_conformance::Running,
+    calls: Vec<(&str, String, &str, Json)>,
+) -> Vec<Json> {
+    let url = format!("{}/mcp", s.base_url());
+    let barrier = std::sync::Barrier::new(calls.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = calls
+            .into_iter()
+            .map(|(role, subject, name, arguments)| {
+                let (url, barrier) = (&url, &barrier);
+                scope.spawn(move || {
+                    let client = reqwest::blocking::Client::builder()
+                        .timeout(std::time::Duration::from_secs(60))
+                        .build()
+                        .expect("an HTTP client");
+                    let request = client
+                        .post(url)
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("MCP-Protocol-Version", "2025-06-18")
+                        .header("X-Donat-Role", role)
+                        .header("X-Donat-User-Id", subject.as_str())
+                        .json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": { "name": name, "arguments": arguments }
+                        }));
+                    barrier.wait();
+                    let response: Json = request
+                        .send()
+                        .expect("a tools/call request")
+                        .json()
+                        .expect("a JSON-RPC response");
+                    response["result"].clone()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a caller thread"))
+            .collect()
+    })
+}
+
+/// The decider of request `id`, as `(status, decider_role, decider_subject)`.
+fn decision(s: &donat_conformance::Running, id: &Json) -> (String, Option<String>, Option<String>) {
+    database(s)
+        .query_one(
+            "SELECT status, decider_role, decider_subject FROM donat.approval_request \
+              WHERE id = $1::text::uuid",
+            &[&id.as_str().expect("an id")],
+        )
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .expect("read the decision")
+}
+
+#[test]
+fn an_approved_call_runs_as_the_requester() {
+    // The manager approves Bella's sale; it is made, once, as alice asked it.
+    // The manager is not handed what it returned — it was read under alice's
+    // permissions — and alice is.
+    let s = served("mcp_supervision_approve");
+    let (sale, renaming) = two_requests(&s);
+    let audited = audits(&s, 2);
+    let approved = approve(&s, "manager", "carol", &sale["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    assert_eq!(
+        approved["structuredContent"],
+        json!({ "id": sale["id"], "status": "executed" })
+    );
+    let after = pets(&s);
+    assert_eq!(
+        (after[1].2.as_str(), after[1].3.as_str()),
+        ("420.00", "sold")
+    );
+    assert_eq!(audits(&s, 2), audited + 1, "made once");
+    assert_eq!(
+        decision(&s, &sale["id"]),
+        (
+            "executed".to_string(),
+            Some("manager".to_string()),
+            Some("carol".to_string())
+        )
+    );
+    let mine = listed(&my_calls(&s, "clerk", "alice", json!({ "id": sale["id"] })));
+    assert_eq!(mine[0]["status"], json!("executed"));
+    assert_eq!(
+        mine[0]["result"]["update_pet_by_pk"]["status"],
+        json!("sold"),
+        "{mine:?}"
+    );
+    assert_eq!(
+        mine[0]["decided_by"],
+        json!({ "role": "manager", "subject": "carol" })
+    );
+    // A table tool's call is made as the table tool makes it.
+    let approved = approve(&s, "manager", "carol", &renaming["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    assert_eq!(pets(&s)[0].1, "Rexy");
+    let mine = listed(&my_calls(
+        &s,
+        "clerk",
+        "alice",
+        json!({ "id": renaming["id"] }),
+    ));
+    assert_eq!(mine[0]["result"], json!({ "affected_rows": 1 }), "{mine:?}");
+    // Decided once.
+    assert_eq!(
+        refusal(&approve(&s, "manager", "dave", &sale["id"])),
+        not_waiting(&sale["id"])
+    );
+    assert_eq!(audits(&s, 2), audited + 1);
+}
+
+#[test]
+fn an_approved_call_takes_the_requesters_session_variables() {
+    // An insert presets the pet's owner from the person's id. Approved by
+    // carol, the pet is alice's: the call ran with alice's session.
+    let mcp = served_mcp().replace(
+        "      - { operation: insert, name: pets_insert, description: Add a pet., permissions: [clerk] }\n",
+        "      - operation: insert\n        name: pets_insert\n        description: Add a pet.\n        permissions: [clerk]\n        approval: { by: [manager] }\n",
+    );
+    assert_ne!(mcp, served_mcp());
+    let databases = served_databases().replace(
+        "      update_permissions:\n",
+        "        - role: manager\n          permission:\n            columns: [id, name, price, status]\n            check: {}\n            set: { owner: x-donat-user-id }\n      update_permissions:\n",
+    );
+    assert_ne!(databases, served_databases());
+    let s = served_variant("mcp_supervision_approve_preset", mcp, databases);
+    let request = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "pets_insert",
+        json!({ "objects": [{ "id": 4, "name": "Kit", "price": 80, "status": "available" }] }),
+    ));
+    assert_eq!(pets(&s).len(), 3, "nothing was inserted yet");
+    let approved = approve(&s, "manager", "carol", &request["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    assert_eq!(
+        pets(&s)[3],
+        (
+            4,
+            "Kit".to_string(),
+            "80.00".to_string(),
+            "available".to_string(),
+            "alice".to_string()
+        )
+    );
+}
+
+#[test]
+fn an_approved_call_runs_under_the_requesters_row_filter() {
+    // S9: bob may change only his own pets. His request to sell alice's Bella
+    // is approved by a manager who may change any pet — and changes nothing:
+    // the call runs under bob's permissions, which an approval does not
+    // widen.
+    let s = served("mcp_supervision_approve_filter");
+    let before = pets(&s);
+    let request = waiting(&call_tool(
+        &s,
+        "clerk",
+        "bob",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    let approved = approve(&s, "manager", "carol", &request["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    assert_eq!(pets(&s), before, "bob's filter does not reach Bella");
+    let his = listed(&my_calls(&s, "clerk", "bob", json!({})));
+    assert_eq!(his[0]["status"], json!("executed"));
+    assert_eq!(his[0]["result"], json!({ "update_pet_by_pk": null }));
+}
+
+#[test]
+fn eight_concurrent_approvals_run_the_call_once() {
+    // S6: eight managers approve one call at the same moment. One makes it;
+    // seven are refused as for a call that is not waiting; the pet is changed
+    // once, as its audit row count says.
+    let s = served("mcp_supervision_eight_approvals");
+    let (sale, _) = two_requests(&s);
+    let audited = audits(&s, 2);
+    let results = calls_at_once(
+        &s,
+        (0..8)
+            .map(|n| {
+                (
+                    "manager",
+                    format!("manager-{n}"),
+                    "approve_call",
+                    json!({ "id": sale["id"] }),
+                )
+            })
+            .collect(),
+    );
+    let executed: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| result["isError"] == json!(false))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(executed.len(), 1, "{results:#?}");
+    for (n, result) in results.iter().enumerate() {
+        if n == executed[0] {
+            assert_eq!(
+                result["structuredContent"],
+                json!({ "id": sale["id"], "status": "executed" })
+            );
+        } else {
+            assert_eq!(refusal(result), not_waiting(&sale["id"]), "{result}");
+        }
+    }
+    assert_eq!(audits(&s, 2), audited + 1, "the pet was changed once");
+    assert_eq!(
+        decision(&s, &sale["id"]),
+        (
+            "executed".to_string(),
+            Some("manager".to_string()),
+            Some(format!("manager-{}", executed[0]))
+        )
+    );
+}
+
+#[test]
+fn approve_then_reject_and_reject_then_approve_decide_once() {
+    let s = served("mcp_supervision_decide_once");
+    let (sale, renaming) = two_requests(&s);
+    assert_eq!(
+        approve(&s, "manager", "carol", &sale["id"])["isError"],
+        json!(false)
+    );
+    assert_eq!(
+        refusal(&reject(&s, "manager", "dave", &sale["id"], "too late")),
+        not_waiting(&sale["id"])
+    );
+    assert_eq!(
+        reject(&s, "manager", "carol", &renaming["id"], "no")["isError"],
+        json!(false)
+    );
+    assert_eq!(
+        refusal(&approve(&s, "manager", "dave", &renaming["id"])),
+        not_waiting(&renaming["id"])
+    );
+    assert_eq!(pets(&s)[0].1, "Rex", "the rejected renaming was never made");
+
+    // Four approvals and four rejections of one call at once: one decision.
+    let request = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 1, "price": 500 }),
+    ));
+    let audited = audits(&s, 1);
+    let results = calls_at_once(
+        &s,
+        (0..8)
+            .map(|n| {
+                if n % 2 == 0 {
+                    (
+                        "manager",
+                        format!("manager-{n}"),
+                        "approve_call",
+                        json!({ "id": request["id"] }),
+                    )
+                } else {
+                    (
+                        "manager",
+                        format!("manager-{n}"),
+                        "reject_call",
+                        json!({ "id": request["id"], "reason": "no" }),
+                    )
+                }
+            })
+            .collect(),
+    );
+    let decided = results
+        .iter()
+        .filter(|result| result["isError"] == json!(false))
+        .count();
+    assert_eq!(decided, 1, "{results:#?}");
+    let (status, _, _) = decision(&s, &request["id"]);
+    let expected_audits = if status == "executed" {
+        audited + 1
+    } else {
+        audited
+    };
+    assert!(status == "executed" || status == "rejected", "{status}");
+    assert_eq!(audits(&s, 1), expected_audits);
+}
+
+#[test]
+fn an_approved_call_the_database_refuses_is_failed_and_wrote_nothing() {
+    // S7: between the request and the approval the database came to refuse
+    // the renaming. The approval runs it, it fails, nothing of it remains,
+    // and the request is decided `failed` — a second approver does not retry
+    // it. The person who asked is told why.
+    let s = served("mcp_supervision_approve_failed");
+    let (_, renaming) = two_requests(&s);
+    database(&s)
+        .batch_execute("ALTER TABLE pet ADD CONSTRAINT not_rexy CHECK (name <> 'Rexy')")
+        .expect("refuse the renaming");
+    let before = pets(&s);
+    let audited = audits(&s, 1);
+    let failed = approve(&s, "manager", "carol", &renaming["id"]);
+    assert_eq!(
+        refusal(&failed),
+        format!(
+            "call `{}` was approved and refused when it ran; the person who asked is told why, and it will not run again",
+            renaming["id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(
+        failed["structuredContent"],
+        json!({ "id": renaming["id"], "status": "failed" })
+    );
+    assert_eq!(pets(&s), before);
+    assert_eq!(audits(&s, 1), audited);
+    assert_eq!(decision(&s, &renaming["id"]).0, "failed");
+    let mine = listed(&my_calls(
+        &s,
+        "clerk",
+        "alice",
+        json!({ "id": renaming["id"] }),
+    ));
+    assert_eq!(mine[0]["status"], json!("failed"));
+    assert_eq!(mine[0]["result"], Json::Null);
+    assert_eq!(
+        mine[0]["error"]["code"],
+        json!("permission-error"),
+        "{mine:?}"
+    );
+    assert_eq!(
+        mine[0]["error"]["message"],
+        json!("new row for relation \"pet\" violates check constraint \"not_rexy\"")
+    );
+    assert!(mine[0]["error"]["message"].is_string(), "{mine:?}");
+    assert_eq!(
+        refusal(&approve(&s, "manager", "dave", &renaming["id"])),
+        not_waiting(&renaming["id"])
+    );
+}
+
+#[test]
+fn an_approved_call_after_a_redeploy_that_unpublished_it_does_not_run() {
+    // S8: the sale was unpublished after it was asked. It is not listed, an
+    // approval is refused as for a call that does not wait, and it stays as
+    // it is: a redeploy back lists it, and it can be approved then.
+    let mut s = served("mcp_supervision_unpublished");
+    let (sale, _) = two_requests(&s);
+    let mut published = None;
+    s.restart_with(|metadata| {
+        published = Some(metadata.mcp.clone());
+        metadata
+            .mcp
+            .tools
+            .retain(|tool| tool.name != "sell_pet_tool");
+    });
+    assert!(
+        !pending_ids(&s, "manager", "carol").contains(&sale["id"].as_str().unwrap().to_string())
+    );
+    assert_eq!(
+        refusal(&approve(&s, "manager", "carol", &sale["id"])),
+        not_waiting(&sale["id"])
+    );
+    assert_eq!(decision(&s, &sale["id"]).0, "pending");
+    assert_eq!(pets(&s)[1].3, "available");
+
+    s.restart_with(|metadata| metadata.mcp = published.expect("the published tools"));
+    assert!(
+        pending_ids(&s, "manager", "carol").contains(&sale["id"].as_str().unwrap().to_string())
+    );
+    let approved = approve(&s, "manager", "carol", &sale["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    assert_eq!(pets(&s)[1].3, "sold");
+}
+
+/// The deployment without its commands, and without the tool that runs one:
+/// both commands set a pet's price, and a role a command runs as must be
+/// able to.
+fn without_commands(metadata: &mut donat_metadata::Metadata) {
+    metadata.commands.clear();
+    metadata
+        .mcp
+        .tools
+        .retain(|tool| tool.name != "sell_pet_command");
+}
+
+/// `edit` applied to the update permission of `role` on `pet`.
+fn edit_pet_update(
+    metadata: &mut donat_metadata::Metadata,
+    role: &str,
+    edit: impl FnOnce(&mut donat_metadata::UpdatePermission),
+) {
+    let pet = metadata.sources[0]
+        .tables
+        .iter_mut()
+        .find(|table| table.table.name() == "pet")
+        .expect("pet is tracked");
+    let entry = pet
+        .update_permissions
+        .iter_mut()
+        .find(|entry| entry.role == role)
+        .expect("the role may update pets");
+    edit(&mut entry.permission);
+}
+
+#[test]
+fn an_approved_call_after_the_requester_was_narrowed_does_not_run() {
+    // A redeploy took the price out of what a clerk may set. The sale was
+    // asked before; approved now, it is planned as the clerk who asked and
+    // refused, and it stays waiting.
+    let mut s = served("mcp_supervision_narrowed");
+    let (sale, _) = two_requests(&s);
+    s.restart_with(|metadata| {
+        without_commands(metadata);
+        edit_pet_update(metadata, "clerk", |permission| {
+            permission.columns =
+                serde_json::from_value(json!(["name", "status"])).expect("columns");
+        });
+    });
+    let message = refusal(&approve(&s, "manager", "carol", &sale["id"]));
+    let expected = format!(
+        "call `{}` cannot run as role `clerk` any more: ",
+        sale["id"].as_str().unwrap()
+    );
+    assert!(message.starts_with(&expected), "{message}");
+    assert!(
+        message.len() > expected.len(),
+        "the planner says why: {message}"
+    );
+    assert_eq!(decision(&s, &sale["id"]).0, "pending");
+    assert_eq!(pets(&s)[1].3, "available");
+}
+
+#[test]
+fn an_approver_who_cannot_plan_the_call_is_refused() {
+    // S10: a redeploy took the price out of what a manager may set. The
+    // manager may still update pets — so the deployment starts — but could
+    // not make this sale, and so may not approve it.
+    let mut s = served("mcp_supervision_approver_narrowed");
+    let (sale, _) = two_requests(&s);
+    s.restart_with(|metadata| {
+        without_commands(metadata);
+        edit_pet_update(metadata, "manager", |permission| {
+            permission.columns =
+                serde_json::from_value(json!(["name", "status"])).expect("columns");
+        });
+    });
+    let message = refusal(&approve(&s, "manager", "carol", &sale["id"]));
+    let expected = format!(
+        "you could not make call `{}` yourself, so you may not approve it: ",
+        sale["id"].as_str().unwrap()
+    );
+    assert!(message.starts_with(&expected), "{message}");
+    assert!(
+        message.len() > expected.len(),
+        "the planner says why: {message}"
+    );
+    assert_eq!(decision(&s, &sale["id"]).0, "pending");
+    assert_eq!(pets(&s)[1].3, "available");
+}
+
+#[test]
+fn an_approver_removed_from_by_is_told_the_call_does_not_exist() {
+    // The sale was decided by a manager or an owner; a redeploy left only the
+    // owner. The manager, still the approver of other calls, is told the sale
+    // does not wait for them; the owner may approve it.
+    let mcp = served_mcp().replace(
+        "    approval:\n      by: [manager]\n      when:",
+        "    approval:\n      by: [manager, owner]\n      when:",
+    );
+    assert_ne!(mcp, served_mcp());
+    let databases = served_databases().replace(
+        "        - role: manager\n          permission: { columns: [name, price, status], filter: {}, check: {} }\n",
+        "        - role: manager\n          permission: { columns: [name, price, status], filter: {}, check: {} }\n        - role: owner\n          permission: { columns: [name, price, status], filter: {}, check: {} }\n",
+    )
+    .replace(
+        "        - role: auditor\n          permission: { columns: '*', filter: {} }\n      insert_permissions:\n",
+        "        - role: auditor\n          permission: { columns: '*', filter: {} }\n        - role: owner\n          permission: { columns: '*', filter: {} }\n      insert_permissions:\n",
+    );
+    assert_ne!(databases, served_databases());
+    let mut s = served_variant("mcp_supervision_removed_approver", mcp, databases);
+    let (sale, _) = two_requests(&s);
+    s.restart_with(|metadata| {
+        let tool = metadata
+            .mcp
+            .tools
+            .iter_mut()
+            .find(|tool| tool.name == "sell_pet_tool")
+            .expect("the sale is published");
+        tool.approval.as_mut().expect("supervised").by = vec!["owner".to_string()];
+    });
+    assert_eq!(
+        refusal(&approve(&s, "manager", "carol", &sale["id"])),
+        not_waiting(&sale["id"])
+    );
+    assert_eq!(decision(&s, &sale["id"]).0, "pending");
+    let approved = approve(&s, "owner", "olga", &sale["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    assert_eq!(pets(&s)[1].3, "sold");
+}
+
+#[test]
+fn approve_call_is_refused_where_reject_call_is() {
+    // The halves of S2, S3 and S5 that approve: the same sentence, and
+    // nothing runs.
+    let s = served("mcp_supervision_approve_alike");
+    let (sale, renaming) = two_requests(&s);
+    let before = pets(&s);
+    // S2: alice at the manager's desk.
+    assert_eq!(
+        refusal(&approve(&s, "manager", "alice", &sale["id"])),
+        not_waiting(&sale["id"])
+    );
+    // S5: unknown, decided, expired.
+    let unknown = json!("4f1c2a8e-0000-4000-8000-000000000000");
+    assert_eq!(
+        refusal(&approve(&s, "manager", "carol", &unknown)),
+        not_waiting(&unknown)
+    );
+    assert_eq!(
+        reject(&s, "manager", "carol", &renaming["id"], "no")["isError"],
+        json!(false)
+    );
+    assert_eq!(
+        refusal(&approve(&s, "manager", "carol", &renaming["id"])),
+        not_waiting(&renaming["id"])
+    );
+    database(&s)
+        .execute(
+            "UPDATE donat.approval_request SET created_at = now() - interval '8 days', \
+                    expires_at = now() - interval '1 day' WHERE id = $1::text::uuid",
+            &[&sale["id"].as_str().unwrap()],
+        )
+        .expect("backdate the sale");
+    assert_eq!(
+        refusal(&approve(&s, "manager", "carol", &sale["id"])),
+        not_waiting(&sale["id"])
+    );
+    assert_eq!(pets(&s), before);
+    // The argument checks.
+    let message = |role: &str, arguments: Json| {
+        refusal(&call_tool(&s, role, "carol", "approve_call", arguments))
+    };
+    assert_eq!(
+        message("clerk", json!({ "id": sale["id"] })),
+        "tool is not available for this role"
+    );
+    assert_eq!(message("manager", json!({})), "id must be a UUID");
+    assert_eq!(
+        message("manager", json!({ "id": "x" })),
+        "id must be a UUID"
+    );
+    assert_eq!(
+        message("manager", json!({ "id": sale["id"], "as": "alice" })),
+        "unknown argument"
+    );
+    assert_eq!(
+        refusal(&call_tool_with(
+            &s,
+            &[("X-Donat-Role", "manager")],
+            "approve_call",
+            json!({ "id": sale["id"] })
+        )),
+        "approve_call needs to know who is deciding: the request carries no x-donat-user-id"
+    );
+}
+
+#[test]
+fn a_manager_asked_call_is_approved_at_another_desk_only() {
+    // The half of S3 that approves.
+    let s = served_with("mcp_supervision_two_desks_approve", both_desks_mcp());
+    let by_manager = waiting(&call_tool(
+        &s,
+        "manager",
+        "dave",
+        "sell_pet_tool",
+        json!({ "id": 3, "price": 500 }),
+    ));
+    assert_eq!(
+        refusal(&approve(&s, "manager", "carol", &by_manager["id"])),
+        not_waiting(&by_manager["id"])
+    );
+    assert_eq!(
+        approve(&s, "clerk", "alice", &by_manager["id"])["isError"],
+        json!(false)
+    );
+    assert_eq!(pets(&s)[2].3, "sold");
+}
+
+#[test]
+fn another_tenants_approver_cannot_approve() {
+    // The half of S4 that approves: refused in another shop, made in the
+    // shop it was asked in — and made there only.
+    let s = tenanted("mcp_supervision_tenants_approve");
+    let request = alpha_request(&s);
+    assert_eq!(
+        refusal(&call_in_shop(
+            &s,
+            in_shop("manager", "carol", "beta"),
+            "approve_call",
+            json!({ "id": request["id"] })
+        )),
+        not_waiting(&request["id"])
+    );
+    let approved = call_in_shop(
+        &s,
+        in_shop("manager", "carol", "alpha"),
+        "approve_call",
+        json!({ "id": request["id"] }),
+    );
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    let names: Vec<(i32, String)> = database(&s)
+        .query("SELECT id, name FROM pet ORDER BY id", &[])
+        .expect("read the pets")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(names, [(1, "Rexy".to_string()), (2, "Bella".to_string())]);
+}
+
+#[test]
+fn mcp_supervision_manager_tools_list_fixture() {
+    let s = served("mcp_supervision_manager_list");
+    s.check_query_f(
+        &format!("{FIXTURES}/tools_list_manager.yaml"),
+        donat_conformance::Transport::Http,
     );
 }

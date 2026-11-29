@@ -2297,6 +2297,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         && engine.mcp_supervision.decides(metadata, &session.role)
     {
         tools.push(supervision::list_pending_calls_def());
+        tools.push(supervision::approve_call_def());
         tools.push(supervision::reject_call_def());
     }
     for tool in &metadata.mcp.tools {
