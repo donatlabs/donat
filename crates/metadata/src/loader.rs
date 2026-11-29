@@ -336,6 +336,7 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
     // tracked there, whatever `mcp.yaml` says.
     if let Some(message) = crate::knowledge::tracked_store_table(metadata)
         .or_else(|| crate::supervision::tracked_approval_table(metadata))
+        .or_else(|| crate::journal::tracked_journal_table(metadata))
     {
         return Err(LoadError::Mcp {
             path: dir.join("databases"),
@@ -682,6 +683,7 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
     if let Some(metrics) = &mcp.metrics {
         crate::cubes::validate_metrics(metrics)?;
     }
+    crate::journal::validate_journal(mcp)?;
     let mut names = HashSet::new();
     for tool in &mcp.tools {
         if tool.name.is_empty() {
@@ -745,6 +747,11 @@ fn reserved_tool_name(name: &str) -> Result<(), String> {
     if crate::supervision::is_supervision_tool_name(name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's supervision tools"
+        ));
+    }
+    if crate::journal::is_journal_tool_name(name) {
+        return Err(format!(
+            "tool name `{name}` is reserved for the engine's journal tools"
         ));
     }
     Ok(())
@@ -829,6 +836,7 @@ fn validate_mcp_references(metadata: &Metadata) -> Result<(), String> {
         }
     }
     crate::knowledge::validate_store_query_references(metadata)?;
+    crate::journal::validate_journal_references(metadata)?;
     crate::supervision::validate_supervision_references(metadata)
 }
 

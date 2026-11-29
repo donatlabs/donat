@@ -22,6 +22,7 @@ pub mod files;
 pub mod gql;
 pub mod help;
 pub mod invoke;
+pub mod journal;
 pub mod jwt;
 pub mod local;
 pub mod mcp;

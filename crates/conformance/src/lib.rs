@@ -2539,6 +2539,36 @@ impl Running {
         *self.metadata.get_mut() = metadata;
     }
 
+    /// Ask the running engine to stop the way an orchestrator does — `SIGTERM`
+    /// — and wait for it to exit, at most `within`. Returns how it exited.
+    ///
+    /// Dropping a suite kills the child outright, which is the one stop a
+    /// drain cannot observe; a case about what the engine finishes before it
+    /// leaves needs this one. Set `DONAT_SHUTDOWN_READINESS_DELAY_SECONDS=0`
+    /// on the suite unless the case is about that delay.
+    pub fn stop_engine(&self, within: Duration) -> std::process::ExitStatus {
+        let mut engine = self
+            .engine
+            .borrow_mut()
+            .take()
+            .expect("stop_engine requires a running engine");
+        let pid = engine.child.id().to_string();
+        let sent = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill -TERM {pid} failed");
+        // The exit is the event waited on; `within` only bounds an engine
+        // that never leaves.
+        let (exited, exit) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = exited.send(engine.child.wait());
+        });
+        exit.recv_timeout(within)
+            .unwrap_or_else(|_| panic!("the engine did not exit within {within:?} of SIGTERM"))
+            .expect("wait for the engine")
+    }
+
     /// Stop the current child, if one is running, and redeploy what it served
     /// with one change: `edit` is applied to the metadata the engine was
     /// started with, and the knowledge files beside it are kept. The next
@@ -3848,6 +3878,7 @@ mod tests {
             "jwt",
             "jwt_claims_map",
             "mcp_context",
+            "mcp_journal",
             "mcp_metrics",
             "mcp_oauth",
             "mcp_stored_queries",

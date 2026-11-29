@@ -39,6 +39,7 @@ register does not waive upstream obligations.
 | INNGEST-DOCS | [Inngest concurrency](https://www.inngest.com/docs/guides/concurrency) and [throttling](https://www.inngest.com/docs/guides/throttling), accessed 2026-07-28 | deployment-wide concurrency and throttling concepts | documentation | behavior-only reference for shared operation capacity; no code, fixture, or text copy | two-worker capacity integration tests |
 | LITELLM-SSO | [BerriAI/litellm](https://github.com/BerriAI/litellm) ccb97776b12b23392c77c0837d471b6dbcb3f5bd | `litellm/proxy/management_endpoints/ui_sso.py`, `litellm/proxy/auth/auth_checks.py`, `litellm/rust/crates/repositories/src/user/` and the files listed in `knowledgebase/api-surfaces/research-sso-reference-behaviour.md` §0 | MIT; `litellm/enterprise/` is under a commercial license and was not read | behavior only: sign-in flow, user resolution order, claim and role mapping, admission rules; no source, fixture, or text copy, and the weak spots in §12.2 of the research note are deliberately not reproduced | `crates/conformance/tests/it/sso_login.rs`, `crates/conformance/tests/it/auth_login.rs` |
 | LITELLM-AUTH | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/proxy/mcp_server/gateway_dcr_flow.py` (refresh grant, RFC 7009 revocation), `litellm/proxy/auth/password_policy.py`, `litellm/proxy/auth/login_utils.py`, and the files each PORT-2026-02x record below names | MIT (root `LICENSE`); `litellm/enterprise/` is under a commercial license and was not read | source-level translation of the functions in PORT-2026-021, PORT-2026-022…; behaviour reference for connections and revocation (`gateway_dcr_flow.py`) and for access keys — expiry, rotation grace, revocation, service accounts (`litellm/proxy/management_endpoints/key_management_endpoints.py`), with no code translated; no file copied verbatim; no identifier, comment, message, key or environment variable in donat names the upstream | `crates/conformance/tests/it/mcp_oauth.rs`, `crates/conformance/tests/it/auth_login.rs` |
+| LITELLM-SPEND-LOGS | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/proxy/db/spend_log_batching.py`; behaviour only: `litellm/proxy/schema.prisma` (`model LiteLLM_SpendLogs`, the `LiteLLM_Daily*Spend` models), `litellm/proxy/db/db_spend_update_writer.py`, `litellm/proxy/db/db_transaction_queue/spend_log_cleanup.py`; read and not ported: `litellm/proxy/db/daily_spend_bulk_upsert.py`, `litellm/proxy/db/spend_log_tool_index.py` | MIT, "Copyright (c) 2023 Berri AI" (root `LICENSE`); `litellm/enterprise/` is under a commercial license and was not opened; the `premium_user` run-time gate in some of these files does not change their license | source-level translation of the functions in PORT-2026-023 and 024; the table's shape, the timed flush, the re-queue of a failed flush and the bounded retention deletes taken as behaviour; no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/server/src/journal` tests; `crates/conformance/tests/it/mcp_journal.rs` |
 | RYU-JS-1.0.2 | [boa-dev/ryu-js](https://github.com/boa-dev/ryu-js) b8e8098f350af02a1ad7d21488ed41ab71ec5438 | `src/pretty/mod.rs`, `tests/d2s_test.rs`, crates.io package `ryu-js` 1.0.2 | Apache-2.0 OR BSL-1.0; Donat selects Apache-2.0 | compiled dependency for RFC 8785 / ECMAScript finite-binary64 formatting only; no upstream source is copied | `crates/connector-catalog/tests/it/remediation_red.rs` |
 | MEDUSA-PETSHOP-BEHAVIOR | [medusajs/medusa](https://github.com/medusajs/medusa) 5b732d40ee78e4c9973fdb1e0ac247b319611f51 | store catalogue, cart, checkout, payment, fulfilment, cancellation, and refund behavior | MIT; behavior-only reference | no upstream bytes are copied; independently author Donat-owned executable store behavior | `examples/petshop/metadata/**/*_test.yaml` |
 | SALEOR-PETSHOP-BEHAVIOR | [saleor/saleor](https://github.com/saleor/saleor) 8e6164e3d12327496660f91f836d5c3222d8d2b6 | product catalogue, checkout, order, payment, fulfilment, and refund behavior | BSD-3-Clause; behavior-only reference | no upstream bytes are copied; independently author Donat-owned executable store behavior | `examples/petshop/metadata/**/*_test.yaml` |
@@ -1264,6 +1265,109 @@ executed.
   passed, `sso_login::` 20 passed; `cargo test -p donat-server --lib` 767
   passed
 - Reviewer: pending — the independent review of the whole feature range
+### The journal ports, PORT-2026-023 … 024
+
+The call journal of
+[[api-surfaces/decisions/025-every-call-leaves-one-row-and-the-journal-is-read-through-tools-a-deployment-names]]
+translates the two functions of one upstream file; `LITELLM-SPEND-LOGS` in
+"Active references" is the reference they share, and lists what was only read.
+Both records were written in the same change as the code, after the red run
+below and before the code was reviewed. Line ranges are against the commit
+named; every hash was taken from that checkout on 2026-11-29, which was read
+and hashed only, never executed. As for the WrenAI ports, a Rust file holding
+translated code carries the single line
+`// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.`, and
+this register, decision 025 and `THIRD_PARTY_NOTICES.md` are the only places
+that name the upstream.
+
+How both were seen to fail: the conformance suite was written first and run
+against the engine with the declaration loaded and nothing behind it, on
+2026-11-29: `cargo test -p donat-conformance --test it mcp_journal:: --
+--test-threads=6` — `test result: FAILED. 1 passed; 14 failed`. The one that
+passed was `validate_refuses_a_tracked_call_log`, a metadata check written
+with the declaration; among the fourteen,
+`the_queue_drops_the_oldest_calls_over_its_budget_and_says_so` (`left: 0,
+right: 2` — nothing was written) and
+`the_queue_is_flushed_once_more_when_the_engine_stops` (`left: 0, right: 3`).
+
+### PORT-2026-023 — the queue's budget and drop-oldest
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/proxy/db/spend_log_batching.py:35-67
+  (`_row_payload_bytes`, `spend_log_row_bytes`), 70-101
+  (`spend_log_queue_within_budget`)
+  (SHA-256: 717bee97b1131a729a805b672d7226a33b5f180d3ca0ef29ca8bee5a309b8a42)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/journal/queue.rs (`CallQueue::push`,
+  `CallQueue::put_back`, `CallQueue::trim`, `CallQueue::take_dropped`)
+- Adaptation: a row is measured by its encoded length, as upstream measures a
+  row by serializing it — but here the row is queued already encoded, as the
+  JSON object the insert statement reads, so the measure is the bytes that go
+  on the wire and nothing is serialized twice; upstream's refusal of an
+  unserializable row (counted as zero) has no counterpart, because an encoded
+  row cannot fail to measure. The drop is the same rule — oldest first, until
+  the queue is within budget, the newest kept whatever it costs — kept as a
+  running total so a push measures only what it adds and what it drops. Added,
+  with no counterpart upstream: a row budget beside the byte budget (upstream
+  argues against a row cap on a queue whose rows may carry prompts; a journal
+  row here never carries an argument or a result and is a few hundred bytes,
+  so a row cap is the knob an operator can reason about, and the byte budget
+  still bounds memory); `put_back`, which returns a batch a flush could not
+  write to the front of the queue and drops from it first (the re-queue is
+  behaviour taken from `db_spend_update_writer.py`'s "re-queued for retry on
+  next tick"); and the count of what was dropped, which the next flush logs.
+- Red test: donat-conformance
+  `mcp_journal::the_queue_drops_the_oldest_calls_over_its_budget_and_says_so`
+  (the red run above)
+- Green evidence: the same suite on 2026-11-29 — `test result: ok. 15 passed;
+  0 failed`, and after the review's four cases were added `19 passed; 0
+  failed`; and `cargo test -p donat-server --lib journal` — among them
+  `the_oldest_rows_go_first_over_the_row_budget`,
+  `the_oldest_rows_go_first_over_the_byte_budget`,
+  `the_newest_row_is_kept_whatever_it_costs` and
+  `rows_put_back_are_older_than_what_arrived_since_and_go_first`, written with
+  the implementation and green evidence only.
+- Reviewer: one independent review of the whole feature range, run on
+  2026-11-29 (CLAUDE.md, "Quality Review at Feature Completion"); its findings
+  and where each landed are in decision 025, "After the independent review"
+
+### PORT-2026-024 — cutting a flush into bounded statements
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/proxy/db/spend_log_batching.py:31-32
+  (`_STATEMENT_FRAMING_BYTES`, `_ROW_SEPARATOR_BYTES`), 104-144
+  (`spend_log_write_batches`)
+  (SHA-256: 717bee97b1131a729a805b672d7226a33b5f180d3ca0ef29ca8bee5a309b8a42)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/journal/queue.rs (`write_batches`,
+  `payload`)
+- Adaptation: the loop is translated unchanged — consecutive slices, each
+  within a row cap and a byte budget that counts the framing and one separator
+  per row after the first, a row over the byte budget yielded alone rather than
+  dropped. Changed: the framing constants are those of the payload this engine
+  sends, a JSON array (`[]` and `,`), written down rather than derived from a
+  serializer, because the payload is joined by hand from encoded rows;
+  `payload` joins them, so what is measured and what is sent are one string;
+  slices are returned as index ranges; the caps are this engine's (500 rows,
+  1 MiB). The statement each slice becomes — one `INSERT ... SELECT ... FROM
+  jsonb_to_recordset($1)`, with the tenant mapped through the registry and
+  `on conflict (id) do nothing` — has no counterpart upstream.
+  Changed after the independent review of 2026-11-29, with no counterpart
+  upstream: a batch the database refuses for its data (SQLSTATE class 22 or
+  23) is written again row by row and a row refused alone is dropped and
+  counted, so one row cannot hold back every flush after it; red first as
+  `mcp_journal::a_name_the_caller_wrote_neither_stops_the_journal_nor_is_kept`
+  (the review's red run: `test result: FAILED. 15 passed; 4 failed`), green
+  in the same suite afterwards (`19 passed`).
+- Red test: donat-conformance
+  `mcp_journal::the_queue_is_flushed_once_more_when_the_engine_stops` (the red
+  run above)
+- Green evidence: the run recorded under PORT-2026-023; and
+  `batches_cover_every_row_once_within_both_budgets`,
+  `a_row_over_the_byte_budget_is_written_alone` and
+  `the_byte_budget_measures_the_payload_exactly`, written with the
+  implementation and green evidence only.
+- Reviewer: as PORT-2026-023
 
 ### Not ported
 
@@ -1304,6 +1408,21 @@ test builders, behaviour only; and `core/wren-mdl/mdl.schema.json:124-229`,
 `docs/core/guides/cubes.md` (SHA-256:
 `91cf243e261b0db37a4441867bdeee0aa6351612180f7978f6ccac57d1de0a1f`; CC BY 4.0),
 the field reference and its prose, read for behaviour with no text copied.
+
+From the journal (`LITELLM-SPEND-LOGS`), for the same reason:
+`litellm/proxy/db/daily_spend_bulk_upsert.py` (SHA-256:
+`9b5b5115b73a5588c8875ff6209080ba723581ce1aa948630b8c323d35369e44`), the daily rollup upsert, because totals are one statement
+over the raw rows and were measured fast enough (decision 025);
+`litellm/proxy/db/spend_log_tool_index.py` (SHA-256:
+`b4c1984deae894a9622166e9da318311b5fb0b00696bdf9cf879e7d1500ec093`), the per-tool index, because a journal row is one call of
+one tool and `operation` is indexed per tenant; and, read as behaviour only,
+`litellm/proxy/schema.prisma` (SHA-256: `de72b0ecb7f4cb2d76141d4167506ced050b0d81bda8d022cbe15757625ed1be`; `model
+LiteLLM_SpendLogs` at 930-973 and the `LiteLLM_Daily*Spend` models),
+`litellm/proxy/db/db_spend_update_writer.py` (SHA-256: `fde39ce81b70ae8b3f6abb0d41e21cd6f140716c2014b719e5a361a691c46973`;
+the timed flush and the re-queue of what a flush could not write), and
+`litellm/proxy/db/db_transaction_queue/spend_log_cleanup.py` (SHA-256:
+`59082d4492d174448c4cf3b55cd4ddebf89d9ea41c7effca1e5b69cd64a012d9`; retention as bounded batch deletes, oldest first), with no
+code translated from any of them.
 
 ## Per-port record template
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::SinkExt;
 use futures_util::stream::{SplitSink, StreamExt};
@@ -132,6 +132,7 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
             Some("start") => {
                 let id = frame.get("id").cloned().unwrap_or(Json::Null);
                 let payload = frame.get("payload").cloned().unwrap_or(Json::Null);
+                let started = crate::journal::CallStart::now();
                 let session = match gql::resolve_session(&state, &session_headers).await {
                     Ok(session) => session,
                     Err((_, errors)) => {
@@ -153,18 +154,25 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                         let _ = old.handle.await;
                     }
                     if subscriptions.len() >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
+                        let refusal = json!({
+                            "errors": [{
+                                "extensions": { "path": "$", "code": "unexpected" },
+                                "message": "subscription limit exceeded"
+                            }]
+                        });
+                        crate::journal::record_graphql(
+                            &state,
+                            &session,
+                            &started,
+                            &session_headers,
+                            &payload,
+                            StatusCode::OK,
+                            &refusal,
+                        )
+                        .await;
                         let _ = send(
                             &sender,
-                            json!({
-                                "type": "data",
-                                "id": id,
-                                "payload": {
-                                    "errors": [{
-                                        "extensions": { "path": "$", "code": "unexpected" },
-                                        "message": "subscription limit exceeded"
-                                    }]
-                                }
-                            }),
+                            json!({ "type": "data", "id": id, "payload": refusal }),
                         )
                         .await;
                         let _ = send(&sender, json!({ "type": "complete", "id": id })).await;
@@ -173,18 +181,25 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                     let permit = match state.subscription_permits.clone().try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => {
+                            let refusal = json!({
+                                "errors": [{
+                                    "extensions": { "path": "$", "code": "unexpected" },
+                                    "message": "server subscription capacity exhausted"
+                                }]
+                            });
+                            crate::journal::record_graphql(
+                                &state,
+                                &session,
+                                &started,
+                                &session_headers,
+                                &payload,
+                                StatusCode::OK,
+                                &refusal,
+                            )
+                            .await;
                             let _ = send(
                                 &sender,
-                                json!({
-                                    "type": "data",
-                                    "id": id,
-                                    "payload": {
-                                        "errors": [{
-                                            "extensions": { "path": "$", "code": "unexpected" },
-                                            "message": "server subscription capacity exhausted"
-                                        }]
-                                    }
-                                }),
+                                json!({ "type": "data", "id": id, "payload": refusal }),
                             )
                             .await;
                             let _ = send(&sender, json!({ "type": "complete", "id": id })).await;
@@ -204,6 +219,10 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                         // it is released immediately on normal exit or abort.
                         let _permit = permit;
                         let mut last: Option<Json> = None;
+                        // A subscription is one call, journalled with how its
+                        // first answer ended; its later polls are not calls of
+                        // their own.
+                        let mut journalled = false;
                         tokio::time::sleep(initial_poll_delay).await;
                         loop {
                             // A subscription is answered as the session it
@@ -239,6 +258,19 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                             .await
                             .1;
                             drop(poll_permit);
+                            if !journalled {
+                                journalled = true;
+                                crate::journal::record_graphql(
+                                    &state,
+                                    &session,
+                                    &started,
+                                    &headers_task,
+                                    &payload,
+                                    StatusCode::OK,
+                                    &response,
+                                )
+                                .await;
+                            }
                             if last.as_ref() != Some(&response) {
                                 last = Some(response.clone());
                                 if send(
@@ -256,7 +288,18 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                     });
                     subscriptions.insert(id_key, ActiveSubscription { handle });
                 } else {
-                    let response = gql::execute_with(&state, &session, &payload, relay).await.1;
+                    let (status, response) =
+                        gql::execute_with(&state, &session, &payload, relay).await;
+                    crate::journal::record_graphql(
+                        &state,
+                        &session,
+                        &started,
+                        &session_headers,
+                        &payload,
+                        status,
+                        &response,
+                    )
+                    .await;
                     if send(
                         &sender,
                         json!({ "type": "data", "id": id, "payload": response }),

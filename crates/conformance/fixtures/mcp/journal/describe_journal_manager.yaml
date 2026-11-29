@@ -1,0 +1,37 @@
+description: 'describe_journal answers what the deployment declared: thirty days by default, the person
+  variable, the recorded team, both readers, and that a manager reads every call of its tenant.'
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+  X-Donat-User-Id: carol
+  X-Donat-Team-Id: t1
+body:
+  jsonrpc: '2.0'
+  id: 33
+  method: tools/call
+  params:
+    name: describe_journal
+    arguments: {}
+response:
+  jsonrpc: '2.0'
+  id: 33
+  result:
+    isError: false
+    structuredContent:
+      retention_days: 30
+      subject: x-donat-user-id
+      recorded:
+      - x-donat-team-id
+      readers:
+      - role: staff
+        rows: own
+      - role: manager
+        rows: shared
+      your_rows: shared
+      surfaces:
+      - graphql
+      - mcp
+      - rest
+      tenanted: false

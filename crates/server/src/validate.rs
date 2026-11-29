@@ -528,6 +528,9 @@ fn validate_knowledge(
     if let Some(problem) = crate::mcp::store_problem(metadata, &catalogs) {
         problems.push(format!("$.mcp.context.store_query: {problem}"));
     }
+    if let Some(problem) = crate::journal::journal_problem(metadata, &catalogs) {
+        problems.push(format!("$.mcp.journal: {problem}"));
+    }
     // What a supervised tool needs is proven against the schema the engine
     // would serve. A schema that does not compile here is a problem the
     // checks above report; supervision is then held to nothing more.

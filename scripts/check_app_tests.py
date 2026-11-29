@@ -38,6 +38,11 @@ declares `approval:` on a tool holds some of its calls for a decision, and
 `mcp_test.yaml` beside it is where the person who asked is shown not to
 decide their own call: it must hold a test case that calls `approve_call`.
 A test file written for `store_query` does not excuse it.
+
+So is the journal, with no baseline. An `mcp.yaml` that declares `journal:`
+keeps every call and lets the roles it names read them, each its own calls or
+everybody's, and `mcp_test.yaml` beside it is where a reader is shown what it
+may read and nothing more: it must hold a test case that calls `list_calls`.
 """
 
 from __future__ import annotations
@@ -77,6 +82,11 @@ APPROVAL_KEY = re.compile(
 )
 # The decision an approval test exercises, named as a tool in a test step.
 APPROVE_CALL = re.compile(r"(?<![\w.-])approve_call(?![\w.-])")
+# `journal` as a top-level key of `mcp.yaml`: at the start of a line, quoted or
+# not, in block or flow style.
+JOURNAL_KEY = re.compile(r"""^["']?journal["']?[ \t]*:(?=[ \t]|$)""", re.MULTILINE)
+# The read a journal test exercises, named as a tool in a test step.
+LIST_CALLS = re.compile(r"(?<![\w.-])list_calls(?![\w.-])")
 
 
 def tables_with_permissions(metadata_dir: Path) -> list[Path]:
@@ -140,6 +150,23 @@ def declares_approval(metadata_dir: Path) -> bool:
     mcp = metadata_dir / MCP_FILE
     return mcp.exists() and (
         APPROVAL_KEY.search(without_comments(mcp.read_text(encoding="utf-8")))
+        is not None
+    )
+
+
+def declares_journal(metadata_dir: Path) -> bool:
+    mcp = metadata_dir / MCP_FILE
+    return mcp.exists() and (
+        JOURNAL_KEY.search(without_comments(mcp.read_text(encoding="utf-8")))
+        is not None
+    )
+
+
+def tests_the_journal(test_file: Path) -> bool:
+    return (
+        test_file.exists()
+        and has_test_cases(test_file)
+        and LIST_CALLS.search(without_comments(test_file.read_text(encoding="utf-8")))
         is not None
     )
 
@@ -216,6 +243,12 @@ def check(metadata_dir: Path, baseline_path: Path | None) -> list[str]:
             f"{MCP_FILE}: approval: holds a tool's calls for a person's decision, but "
             f"no {MCP_TEST} test case calls approve_call to show that the person who "
             "asked cannot decide their own call"
+        )
+    if declares_journal(metadata_dir) and not tests_the_journal(metadata_dir / MCP_TEST):
+        problems.append(
+            f"{MCP_FILE}: journal: keeps every call and lets roles read them, but no "
+            f"{MCP_TEST} test case calls list_calls to show that a reader is listed "
+            "what it may read and nothing more"
         )
     return problems
 
@@ -315,6 +348,16 @@ def self_test() -> int:
     both = "context:\n  permissions: [r]\n  store_query:\n    permissions: [r]\n" + waits
     case("a store test does not excuse an approval", {"mcp.yaml": both, "mcp_test.yaml": tests}, None, 1)
     case("a store and an approval with a decision test pass", {"mcp.yaml": both, "mcp_test.yaml": decides}, None, 0)
+    journal = "journal:\n  permissions:\n    - { role: r, rows: own }\n"
+    reads = "tests:\n  - name: a colleague is listed nothing\n    steps:\n      - url: /mcp\n        body: { params: { name: list_calls } }\n"
+    case("a journal with no test fails", {"mcp.yaml": journal}, None, 1)
+    case("an mcp test that reads no journal does not excuse it", {"mcp.yaml": journal, "mcp_test.yaml": tests}, None, 1)
+    case("an mcp test that only mentions list_calls in a comment does not count", {"mcp.yaml": journal, "mcp_test.yaml": tests + "# list_calls later\n"}, None, 1)
+    case("a journal with a list_calls test passes", {"mcp.yaml": journal, "mcp_test.yaml": reads}, None, 0)
+    case("an empty flow-style journal with no test fails", {"mcp.yaml": "journal: {}\n"}, None, 1)
+    case("a comment that mentions journal declares nothing", {"mcp.yaml": "# journal: later\ntools: []\n"}, None, 0)
+    case("an indented journal key is not the section", {"mcp.yaml": "tools:\n  - name: t\n    journal: x\n"}, None, 0)
+    case("the baseline does not excuse a journal", {"mcp.yaml": journal}, "mcp.yaml\n", 2)
 
     for line in failures:
         print(f"self-test FAILED: {line}", file=sys.stderr)
@@ -348,6 +391,7 @@ def main() -> int:
         + (", and so do its cubes" if declares_cubes(args.metadata_dir) else "")
         + (", and what its agents store" if declares_store_query(args.metadata_dir) else "")
         + (", and who decides a call that waits" if declares_approval(args.metadata_dir) else "")
+        + (", and who reads the journal" if declares_journal(args.metadata_dir) else "")
     )
     return 0
 

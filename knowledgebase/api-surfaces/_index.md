@@ -101,6 +101,13 @@ separate branches and merge independently).
   deployment may admit only MCP clients answered at addresses it names, and
   why sign-ins, connections and keys are journaled in a table under ordinary
   permissions rather than an audit API
+- [[decisions/025-every-call-leaves-one-row-and-the-journal-is-read-through-tools-a-deployment-names]]
+  — why `journal:` in `mcp.yaml` keeps one row per GraphQL, REST and MCP call
+  in `donat.call_log` and publishes `list_calls`, `call_totals` and
+  `describe_journal`, why a row comes only from the verified session and keeps
+  no argument or result, why the writer is a bounded queue flushed by a
+  drainable loop and not the call's own transaction, why `own` and `shared`
+  are declared, and why totals are one statement with no rollups
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 

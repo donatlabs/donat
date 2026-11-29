@@ -182,6 +182,14 @@ under the MIT License. Nothing under `enterprise/` was read. The engine's own
 login follows the same project's sign-in behaviour, recorded as a behaviour
 reference only.
 
+Parts of `crates/server/src/journal/queue.rs` — the call journal's queue
+budget, its drop of the oldest rows over budget, and the cutting of one flush
+into bounded statements — are Rust translations of functions from the same
+commit, from files outside `litellm/enterprise/`. The shape of the journal
+table, its timed flush and its retention follow the same project's spend logs
+as behaviour, with no code translated; what was taken and what was only read
+is register entry `LITELLM-SPEND-LOGS`.
+
 - Copyright (c) 2023 Berri AI
 - License: MIT —
 
@@ -203,6 +211,6 @@ reference only.
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 - What was taken, from which files and lines, each file's SHA-256, and what
-  was changed: register entries `LITELLM-SSO`, `LITELLM-AUTH` and
-  `PORT-2026-021` onward in
+  was changed: register entries `LITELLM-SSO`, `LITELLM-AUTH`,
+  `LITELLM-SPEND-LOGS` and `PORT-2026-021` onward in
   `knowledgebase/declarative-saas/reference-porting-register.md`.
