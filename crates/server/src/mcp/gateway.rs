@@ -502,7 +502,8 @@ pub(crate) async fn call(
             return Some(tool_err(message, None));
         }
         let result = describe(&engine.metadata, &session.role);
-        return Some(crate::mcp::context::tools::tool_result(result));
+        // As data only: a server's name and version are its own words.
+        return Some(super::tool_ok(result));
     }
     let (upstream, tool, allowed) = {
         let engine = state.engine.read().await;
