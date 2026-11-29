@@ -30,6 +30,12 @@
 //!   machine cannot keep one.
 //! - **Codes and refresh tokens work once**, are stored hashed, and a refresh
 //!   re-reads the person's row every time.
+//!
+//! A client with no browser and no address to be answered at — a command-line
+//! tool, an agent on a machine nobody sits at — is connected through the
+//! device grant instead (RFC 8628, [`super::device`]): the person types a
+//! short code into the panel on a device they are signed in on. Everything
+//! after their approval is the same as here.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -42,7 +48,7 @@ use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::{Auth, LOG, clients, flow, throttle};
+use super::{Auth, LOG, clients, device, flow, throttle};
 use crate::state::SharedState;
 
 /// The panel route a person approves a connection on. A path on this origin:
@@ -69,6 +75,10 @@ const EDITOR_SCHEMES: &[&str] = &[
     "claude",
 ];
 
+/// The grants a client may register for, by the names RFC 7591 gives them.
+pub(super) const AUTHORIZATION_CODE: &str = "authorization_code";
+pub(super) const REFRESH_TOKEN: &str = "refresh_token";
+
 /// RFC 7636 §4.1: a verifier is 43 to 128 characters.
 const VERIFIER_LENGTH: std::ops::RangeInclusive<usize> = 43..=128;
 
@@ -81,7 +91,7 @@ fn metadata(body: Json) -> Response {
 }
 
 /// A refusal in the shape OAuth gives one (RFC 6749 §5.2).
-fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
+pub(super) fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
     (
         status,
         [no_store()],
@@ -90,7 +100,23 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
         .into_response()
 }
 
-fn not_configured() -> Response {
+/// Refused for now: too many of these from one client address.
+pub(super) fn too_many_requests(retry_after: u64, description: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [
+            (header::RETRY_AFTER, retry_after.to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        axum::Json(json!({
+            "error": "too_many_requests",
+            "error_description": description,
+        })),
+    )
+        .into_response()
+}
+
+pub(super) fn not_configured() -> Response {
     oauth_error(
         StatusCode::NOT_FOUND,
         "not_configured",
@@ -206,8 +232,9 @@ pub async fn authorization_server(State(state): State<SharedState>) -> Response 
         "registration_endpoint": format!("{base}/oauth/register"),
         "revocation_endpoint": format!("{base}/oauth/revoke"),
         "revocation_endpoint_auth_methods_supported": ["none"],
+        "device_authorization_endpoint": format!("{base}/oauth/device_authorization"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": [AUTHORIZATION_CODE, REFRESH_TOKEN, device::GRANT_TYPE],
         "code_challenge_methods_supported": ["S256"],
         // Public clients only: PKCE stands in for a secret.
         "token_endpoint_auth_methods_supported": ["none"],
@@ -222,6 +249,37 @@ pub struct Registration {
     redirect_uris: Vec<String>,
     #[serde(default)]
     client_name: Option<String>,
+    #[serde(default)]
+    grant_types: Option<Vec<String>>,
+}
+
+/// The grants a registration asks for, as they are recorded: each named once,
+/// in the order given.
+///
+/// Absent means the code flow and its refresh tokens, which is what every
+/// client asked for before the device grant existed. Otherwise only the three
+/// grants this server speaks, and at least one that starts a connection — a
+/// refresh token alone continues nothing.
+pub fn registered_grant_types(requested: Option<&[String]>) -> Option<Vec<String>> {
+    let Some(requested) = requested else {
+        return Some(vec![
+            AUTHORIZATION_CODE.to_string(),
+            REFRESH_TOKEN.to_string(),
+        ]);
+    };
+    let mut granted: Vec<String> = Vec::new();
+    for grant_type in requested {
+        if ![AUTHORIZATION_CODE, REFRESH_TOKEN, device::GRANT_TYPE].contains(&grant_type.as_str()) {
+            return None;
+        }
+        if !granted.contains(grant_type) {
+            granted.push(grant_type.clone());
+        }
+    }
+    granted
+        .iter()
+        .any(|grant_type| grant_type == AUTHORIZATION_CODE || grant_type == device::GRANT_TYPE)
+        .then_some(granted)
 }
 
 /// Whether a client may ask for codes to be sent to `uri`.
@@ -281,21 +339,23 @@ pub async fn register(
         &[(&client_key, throttle::CLIENT_LIMIT)],
         super::now_seconds(),
     ) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [
-                (header::RETRY_AFTER, retry_after.to_string()),
-                (header::CACHE_CONTROL, "no-store".to_string()),
-            ],
-            axum::Json(json!({
-                "error": "too_many_requests",
-                "error_description": "too many registrations from this address",
-            })),
-        )
-            .into_response();
+        return too_many_requests(retry_after, "too many registrations from this address");
     }
-    if registration.redirect_uris.is_empty()
-        || registration.redirect_uris.len() > MAX_REDIRECT_URIS
+    let Some(grant_types) = registered_grant_types(registration.grant_types.as_deref()) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+            "grant_types may name authorization_code, refresh_token and \
+             urn:ietf:params:oauth:grant-type:device_code, and must name the first or the last",
+        );
+    };
+    // A client answered at an address needs one. A client registered for the
+    // device grant only is never answered at an address, so it may name none
+    // — and whatever it does name is held to the same rules, and still never
+    // used: it cannot be sent through the consent screen.
+    let answered_at_an_address = grant_types.iter().any(|g| g == AUTHORIZATION_CODE);
+    let fewest = usize::from(answered_at_an_address);
+    if !(fewest..=MAX_REDIRECT_URIS).contains(&registration.redirect_uris.len())
         || !registration
             .redirect_uris
             .iter()
@@ -304,8 +364,13 @@ pub async fn register(
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_redirect_uri",
-            "redirect_uris must be one to five addresses: https, http on localhost, or an \
-             application's own scheme",
+            if answered_at_an_address {
+                "redirect_uris must be one to five addresses: https, http on localhost, or an \
+                 application's own scheme"
+            } else {
+                "redirect_uris may be at most five addresses: https, http on localhost, or an \
+                 application's own scheme"
+            },
         );
     }
     let name = registration
@@ -326,7 +391,14 @@ pub async fn register(
             "the registration could not be recorded",
         );
     };
-    match clients::register(&database, name.as_deref(), &registration.redirect_uris).await {
+    match clients::register(
+        &database,
+        name.as_deref(),
+        &registration.redirect_uris,
+        &grant_types,
+    )
+    .await
+    {
         Ok(client) => (
             StatusCode::CREATED,
             [no_store()],
@@ -334,8 +406,12 @@ pub async fn register(
                 "client_id": client.client_id,
                 "client_name": client.client_name,
                 "redirect_uris": client.redirect_uris,
-                "grant_types": ["authorization_code", "refresh_token"],
-                "response_types": ["code"],
+                "response_types": if client.may_use(AUTHORIZATION_CODE) {
+                    vec!["code"]
+                } else {
+                    vec![]
+                },
+                "grant_types": client.grant_types,
                 "token_endpoint_auth_method": "none",
             })),
         )
@@ -447,8 +523,11 @@ async fn check(
     // Exact, as a string: an address that merely resembles a registered one
     // is somebody else's. And acceptable *now*, not only when it was
     // registered: a row written some other way does not get to name an
-    // address this server would not have taken.
-    if !client.redirect_uris.contains(&request.redirect_uri)
+    // address this server would not have taken. A client that did not
+    // register for the code flow — a device, connected with a typed code — is
+    // never answered at an address, whatever it named.
+    if !client.may_use(AUTHORIZATION_CODE)
+        || !client.redirect_uris.contains(&request.redirect_uri)
         || !acceptable_redirect_uri(&request.redirect_uri)
     {
         return Err(NOT_ITS_ADDRESS);
@@ -557,8 +636,12 @@ pub async fn describe(
 /// The whole address short of its query — host, port and path — because the
 /// host alone says too little: a page on a site that hosts anybody's pages
 /// is not that site. A client listening on the person's own machine is said
-/// to be exactly that.
+/// to be exactly that, and a device connected with a typed code — which was
+/// answered at no address at all — is said to be that.
 pub(crate) fn answer_address(redirect_uri: &str) -> String {
+    if redirect_uri.is_empty() {
+        return DEVICE_ADDRESS.to_string();
+    }
     let Ok(url) = url::Url::parse(redirect_uri) else {
         return String::new();
     };
@@ -576,6 +659,9 @@ pub(crate) fn answer_address(redirect_uri: &str) -> String {
         (scheme, None) => format!("{scheme}:{}", url.path()),
     }
 }
+
+/// What a connection made through the device grant is said to be answered at.
+const DEVICE_ADDRESS: &str = "a device (signed in with a code)";
 
 #[derive(Deserialize)]
 pub struct Decision {
@@ -721,7 +807,24 @@ fn invalid_grant() -> Response {
     )
 }
 
-/// `POST /oauth/token` — a code, or a refresh token, for a session.
+/// What a grant presented at the token endpoint stands for, once it checked
+/// out: who the session would be for, under which role, approved by which
+/// session — and, for a refresh, the connection it continues.
+struct Redeemed {
+    client_id: String,
+    user_id: String,
+    granted_role: String,
+    session_issued_at: i64,
+    /// The connection a refresh token continues; `None` for an approval that
+    /// starts one.
+    continuing: Option<String>,
+    /// Where the approval was answered: the address a code was sent to, or
+    /// nothing for a device that typed its way in.
+    redirect_uri: String,
+}
+
+/// `POST /oauth/token` — a code, a device code, or a refresh token, for a
+/// session.
 pub async fn token(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -742,21 +845,10 @@ pub async fn token(
         .throttle
         .attempt(&[(&client_key, throttle::CLIENT_LIMIT)], now)
     {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [
-                (header::RETRY_AFTER, retry_after.to_string()),
-                (header::CACHE_CONTROL, "no-store".to_string()),
-            ],
-            axum::Json(json!({
-                "error": "too_many_requests",
-                "error_description": "too many token requests from this address",
-            })),
-        )
-            .into_response();
+        return too_many_requests(retry_after, "too many token requests from this address");
     }
     let field = |name: &str| form.get(name).map(String::as_str).unwrap_or("");
-    let Some(database) = super::database(&state).await else {
+    let Some(mut database) = super::database(&state).await else {
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -773,63 +865,117 @@ pub async fn token(
     };
 
     // Who the token would be for, and under which role, as the grant says —
-    // and, for a refresh, which connection it continues. A code starts one
-    // once everything below agrees.
-    let (client_id, user_id, granted_role, session_issued_at, continuing, redirect_uri) =
-        match field("grant_type") {
-            "authorization_code" => {
-                let grant = match clients::redeem_code(&database, field("code")).await {
-                    Ok(Some(grant)) => grant,
+    // and, for a refresh, which connection it continues. A code or a device
+    // code starts one once everything below agrees.
+    let redeemed = match field("grant_type") {
+        AUTHORIZATION_CODE => {
+            let grant = match clients::redeem_code(&database, field("code")).await {
+                Ok(Some(grant)) => grant,
+                Ok(None) => return invalid_grant(),
+                Err(error) => return failed(error),
+            };
+            if grant.client_id != field("client_id")
+                || grant.redirect_uri != field("redirect_uri")
+                || !pkce_matches(field("code_verifier"), &grant.code_challenge)
+            {
+                return invalid_grant();
+            }
+            // A code is an approval given under the sessions the person had
+            // then. One given before those sessions were ended — a password
+            // changed in the minute between — is as dead as they are. The
+            // row's own trigger deletes such a code; the checks below are the
+            // same rule for one that reached the table some other way.
+            Redeemed {
+                client_id: grant.client_id,
+                user_id: grant.user_id,
+                granted_role: grant.user_role,
+                session_issued_at: grant.session_issued_at,
+                continuing: None,
+                redirect_uri: grant.redirect_uri,
+            }
+        }
+        device::GRANT_TYPE => {
+            let polled =
+                match device::poll(&mut database, field("device_code"), field("client_id")).await {
+                    Ok(polled) => polled,
+                    Err(error) => return failed(error),
+                };
+            let refused = |error: &str, description: &str| {
+                // A real device code, polled by its own client: whatever the
+                // answer, this was not a guess. A device polls every few
+                // seconds for up to ten minutes, which is more requests than
+                // the guessing bound admits.
+                auth.throttle.forgive(&client_key, now);
+                oauth_error(StatusCode::BAD_REQUEST, error, description)
+            };
+            match polled {
+                device::Polled::Unknown => return invalid_grant(),
+                device::Polled::Pending => {
+                    return refused(
+                        "authorization_pending",
+                        "the person has not answered yet; ask again after the interval",
+                    );
+                }
+                device::Polled::SlowDown => {
+                    return refused(
+                        "slow_down",
+                        "asked too soon; wait five seconds longer between requests from now on",
+                    );
+                }
+                device::Polled::Denied => {
+                    return refused("access_denied", "the person refused this device");
+                }
+                device::Polled::Expired => {
+                    return refused(
+                        "expired_token",
+                        "nobody answered in time; start again with a new code",
+                    );
+                }
+                device::Polled::Approved(approval) => Redeemed {
+                    client_id: approval.client_id,
+                    user_id: approval.user_id,
+                    granted_role: approval.user_role,
+                    session_issued_at: approval.session_issued_at,
+                    continuing: None,
+                    redirect_uri: String::new(),
+                },
+            }
+        }
+        REFRESH_TOKEN => {
+            let refresh =
+                match clients::redeem_refresh_token(&database, field("refresh_token")).await {
+                    Ok(Some(refresh)) => refresh,
                     Ok(None) => return invalid_grant(),
                     Err(error) => return failed(error),
                 };
-                if grant.client_id != field("client_id")
-                    || grant.redirect_uri != field("redirect_uri")
-                    || !pkce_matches(field("code_verifier"), &grant.code_challenge)
-                {
-                    return invalid_grant();
-                }
-                // A code is an approval given under the sessions the person had
-                // then. One given before those sessions were ended — a password
-                // changed in the minute between — is as dead as they are. The
-                // row's own trigger deletes such a code; this is the same rule
-                // for one that reached the table some other way.
-                (
-                    grant.client_id,
-                    grant.user_id,
-                    grant.user_role,
-                    grant.session_issued_at,
-                    None,
-                    grant.redirect_uri,
-                )
+            if refresh.client_id != field("client_id") {
+                return invalid_grant();
             }
-            "refresh_token" => {
-                let refresh =
-                    match clients::redeem_refresh_token(&database, field("refresh_token")).await {
-                        Ok(Some(refresh)) => refresh,
-                        Ok(None) => return invalid_grant(),
-                        Err(error) => return failed(error),
-                    };
-                if refresh.client_id != field("client_id") {
-                    return invalid_grant();
-                }
-                (
-                    refresh.client_id,
-                    refresh.user_id,
-                    refresh.user_role,
-                    refresh.session_issued_at,
-                    Some(refresh.grant_id),
-                    String::new(),
-                )
+            Redeemed {
+                client_id: refresh.client_id,
+                user_id: refresh.user_id,
+                granted_role: refresh.user_role,
+                session_issued_at: refresh.session_issued_at,
+                continuing: Some(refresh.grant_id),
+                redirect_uri: String::new(),
             }
-            _ => {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "unsupported_grant_type",
-                    "this server exchanges an authorization code or a refresh token",
-                );
-            }
-        };
+        }
+        _ => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported_grant_type",
+                "this server exchanges an authorization code, a device code or a refresh token",
+            );
+        }
+    };
+    let Redeemed {
+        client_id,
+        user_id,
+        granted_role,
+        session_issued_at,
+        continuing,
+        redirect_uri,
+    } = redeemed;
 
     // The grant is a note that somebody approved; the session is for the
     // person as their row stands now. Blocked, gone, given another role, or
@@ -1193,6 +1339,53 @@ mod tests {
             answer_address("com.example.app:/oauth2redirect"),
             "com.example.app:/oauth2redirect"
         );
+        // A device typed its way in and was answered at no address.
+        assert_eq!(answer_address(""), "a device (signed in with a code)");
+    }
+
+    #[test]
+    fn a_registration_asks_for_the_grants_this_server_speaks_and_one_that_starts_a_connection() {
+        let owned = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            registered_grant_types(None),
+            Some(owned(&[AUTHORIZATION_CODE, REFRESH_TOKEN]))
+        );
+        for (requested, recorded) in [
+            (vec![device::GRANT_TYPE], vec![device::GRANT_TYPE]),
+            (
+                vec![device::GRANT_TYPE, REFRESH_TOKEN, device::GRANT_TYPE],
+                vec![device::GRANT_TYPE, REFRESH_TOKEN],
+            ),
+            (vec![AUTHORIZATION_CODE], vec![AUTHORIZATION_CODE]),
+            (
+                vec![REFRESH_TOKEN, AUTHORIZATION_CODE, device::GRANT_TYPE],
+                vec![REFRESH_TOKEN, AUTHORIZATION_CODE, device::GRANT_TYPE],
+            ),
+        ] {
+            assert_eq!(
+                registered_grant_types(Some(&owned(&requested))),
+                Some(owned(&recorded)),
+                "{requested:?}"
+            );
+        }
+        for refused in [
+            vec![],
+            vec![REFRESH_TOKEN],
+            vec!["implicit"],
+            vec!["client_credentials", device::GRANT_TYPE],
+            vec!["password", AUTHORIZATION_CODE],
+        ] {
+            assert_eq!(
+                registered_grant_types(Some(&owned(&refused))),
+                None,
+                "{refused:?}"
+            );
+        }
     }
 
     fn browser(pairs: &[(&str, &str)]) -> HeaderMap {

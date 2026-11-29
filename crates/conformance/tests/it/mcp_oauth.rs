@@ -22,6 +22,8 @@ const PUBLIC_URL: &str = "http://127.0.0.1:0";
 const COOKIE: &str = "donat_session";
 const PASSWORD: &str = "correct horse battery staple";
 const REDIRECT: &str = "http://localhost:33418/callback";
+/// RFC 8628 §3.4: the grant type a device polls the token endpoint with.
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// RFC 7636 appendix B: a verifier and the S256 challenge made from it.
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -274,8 +276,9 @@ fn a_client_goes_from_a_challenge_to_a_tool_call_answered_as_the_person() {
             "registration_endpoint": format!("{PUBLIC_URL}/oauth/register"),
             "revocation_endpoint": format!("{PUBLIC_URL}/oauth/revoke"),
             "revocation_endpoint_auth_methods_supported": ["none"],
+            "device_authorization_endpoint": format!("{PUBLIC_URL}/oauth/device_authorization"),
             "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none"]
         })
@@ -288,6 +291,10 @@ fn a_client_goes_from_a_challenge_to_a_tool_call_answered_as_the_person() {
         .expect("a client id")
         .to_string();
     assert_eq!(registered["token_endpoint_auth_method"], json!("none"));
+    assert_eq!(
+        registered["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
     assert!(registered.get("client_secret").is_none());
 
     // 4. It sends the person to approve it. That request issues nothing: it
@@ -1863,4 +1870,647 @@ fn the_fixture_verifier_and_challenge_are_a_pair() {
             .encode(Sha256::digest(VERIFIER.as_bytes())),
         CHALLENGE
     );
+}
+
+// ------------------------------------------------------------ device grant
+//
+// RFC 8628: a command-line tool or an agent on a machine with no browser shows
+// a short code; the person types it into the panel on another device, signed
+// in there, and approves. The device polls the token endpoint until they have.
+
+/// Register a client for the device grant only: no address to be answered at.
+fn register_device(base: &str, name: &str) -> String {
+    let response = client()
+        .post(format!("{base}/oauth/register"))
+        .json(&json!({ "client_name": name, "grant_types": [DEVICE_GRANT, "refresh_token"] }))
+        .send()
+        .expect("register responds");
+    assert_eq!(response.status().as_u16(), 201, "registered");
+    let registered = body(response);
+    assert_eq!(
+        registered["grant_types"],
+        json!([DEVICE_GRANT, "refresh_token"])
+    );
+    assert_eq!(registered["redirect_uris"], json!([]));
+    assert_eq!(registered["response_types"], json!([]));
+    registered["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string()
+}
+
+fn start_device(base: &str, form: &[(&str, &str)]) -> reqwest::blocking::Response {
+    client()
+        .post(format!("{base}/oauth/device_authorization"))
+        .form(form)
+        .send()
+        .expect("device authorization responds")
+}
+
+/// Start a device authorization: the device code and the user code.
+fn started_device(base: &str, client_id: &str) -> (String, String) {
+    let response = start_device(base, &[("client_id", client_id)]);
+    assert_eq!(response.status().as_u16(), 200, "started");
+    let started = body(response);
+    (
+        started["device_code"]
+            .as_str()
+            .expect("a device code")
+            .to_string(),
+        started["user_code"]
+            .as_str()
+            .expect("a user code")
+            .to_string(),
+    )
+}
+
+fn poll(base: &str, client_id: &str, device_code: &str) -> reqwest::blocking::Response {
+    exchange(
+        base,
+        &[
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", device_code),
+            ("client_id", client_id),
+        ],
+    )
+}
+
+/// The OAuth error a poll is answered with, asserting it is a `400`.
+fn poll_refused(base: &str, client_id: &str, device_code: &str) -> String {
+    let response = poll(base, client_id, device_code);
+    assert_eq!(response.status().as_u16(), 400);
+    body(response)["error"]
+        .as_str()
+        .expect("an OAuth error")
+        .to_string()
+}
+
+/// Pretend the device waited its interval since its last poll.
+fn waited(s: &Running) {
+    database(s)
+        .execute(
+            "update donat.auth_device_code set last_polled_at = now() - interval '1 hour'",
+            &[],
+        )
+        .expect("move the last poll back");
+}
+
+/// What the device page asks about a code it was given.
+fn describe_device(base: &str, user_code: &str) -> reqwest::blocking::Response {
+    client()
+        .get(format!("{base}/oauth/device"))
+        .query(&[("user_code", user_code)])
+        .send()
+        .expect("device responds")
+}
+
+/// The person's answer on the device page, posted from it with whatever
+/// `headers` the request carries.
+fn device_decide(
+    base: &str,
+    headers: &[(&str, &str)],
+    user_code: &str,
+    approve: bool,
+) -> reqwest::blocking::Response {
+    let mut request = client()
+        .post(format!("{base}/oauth/device"))
+        .json(&json!({ "user_code": user_code, "approve": approve }));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.send().expect("device responds")
+}
+
+/// What the device page sends: the person's cookie, from this origin.
+fn from_the_device_page(session: &str) -> Vec<(&str, &str)> {
+    vec![
+        ("cookie", session),
+        ("origin", PUBLIC_URL),
+        ("sec-fetch-site", "same-origin"),
+    ]
+}
+
+fn device_status(s: &Running) -> Vec<String> {
+    database(s)
+        .query("select status from donat.auth_device_code", &[])
+        .expect("read device codes")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// The whole path of a device with no browser: it is given two codes, polls,
+/// is told to wait and then to slow down, the person approves on another
+/// device, and the next poll is a session of theirs — once.
+#[test]
+fn a_device_without_a_browser_is_connected_by_a_person_signed_in_elsewhere() {
+    use sha2::{Digest, Sha256};
+    let s = suite("mcp_oauth_device", &[]);
+    let base = s.base_url();
+    let client_id = register_device(&base, "Conformance CLI");
+
+    // 1. The device asks to be connected, and is given a code to poll with
+    //    and a short one for the person to type.
+    let response = start_device(&base, &[("client_id", &client_id)]);
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let started = body(response);
+    let device_code = started["device_code"]
+        .as_str()
+        .expect("a device code")
+        .to_string();
+    let user_code = started["user_code"]
+        .as_str()
+        .expect("a user code")
+        .to_string();
+    assert!(device_code.len() >= 43, "{started}");
+    assert!(
+        user_code.len() == 9
+            && user_code.chars().enumerate().all(|(index, c)| {
+                if index == 4 {
+                    c == '-'
+                } else {
+                    "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(c)
+                }
+            }),
+        "{user_code}"
+    );
+    assert_eq!(
+        started,
+        json!({
+            "device_code": device_code,
+            "user_code": user_code,
+            "verification_uri": format!("{PUBLIC_URL}/device"),
+            "verification_uri_complete": format!("{PUBLIC_URL}/device?user_code={user_code}"),
+            "expires_in": 600,
+            "interval": 5
+        })
+    );
+    // The device code is kept only as its SHA-256.
+    let stored: Vec<String> = database(&s)
+        .query("select device_code_hash from donat.auth_device_code", &[])
+        .expect("read device codes")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let hashed: String = Sha256::digest(device_code.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(stored, vec![hashed]);
+
+    // 2. Nobody has answered yet: wait. Asked again at once: slow down, and
+    //    the interval it must keep grows by five seconds.
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "authorization_pending"
+    );
+    assert_eq!(poll_refused(&base, &client_id, &device_code), "slow_down");
+    let interval: i32 = database(&s)
+        .query_one("select interval_seconds from donat.auth_device_code", &[])
+        .expect("read the interval")
+        .get(0);
+    assert_eq!(interval, 10);
+
+    // 3. The device page is told who is asking, for the code as a person
+    //    might type it — lower case, without the dash.
+    let typed = user_code.replace('-', "").to_lowercase();
+    let described = describe_device(&base, &typed);
+    assert_eq!(described.status().as_u16(), 200);
+    assert_eq!(
+        body(described),
+        json!({ "client_name": "Conformance CLI", "user_code": user_code })
+    );
+
+    // 4. The person, signed in on another device, approves.
+    let session = signed_in(&s, &base, "ada@example.test");
+    let approved = device_decide(&base, &from_the_device_page(&session), &typed, true);
+    assert_eq!(approved.status().as_u16(), 200);
+    assert_eq!(body(approved), json!({ "status": "approved" }));
+    // A code that was answered is not shown again.
+    let spent = describe_device(&base, &user_code);
+    assert_eq!(spent.status().as_u16(), 404);
+    assert_eq!(body(spent)["error"], json!("invalid_user_code"));
+
+    // 5. The next poll — after the interval — is a session of the person's.
+    waited(&s);
+    let issued = poll(&base, &client_id, &device_code);
+    assert_eq!(issued.status().as_u16(), 200);
+    let issued = body(issued);
+    assert_eq!(issued["token_type"], json!("Bearer"));
+    assert_eq!(issued["expires_in"], json!(60 * 60));
+    let access_token = issued["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let listed = mcp(&base, Some(&access_token), "tools/list", json!({}));
+    assert_eq!(listed.status().as_u16(), 200);
+    assert!(body(listed)["result"]["tools"].is_array());
+
+    // 6. A device code works once.
+    waited(&s);
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "invalid_grant"
+    );
+    assert!(device_status(&s).is_empty(), "the code is gone");
+
+    // 7. It renews like any connected application.
+    let refreshed = exchange(
+        &base,
+        &[
+            ("grant_type", "refresh_token"),
+            (
+                "refresh_token",
+                issued["refresh_token"].as_str().expect("a refresh token"),
+            ),
+            ("client_id", &client_id),
+        ],
+    );
+    assert_eq!(refreshed.status().as_u16(), 200);
+
+    // 8. The person sees it among their applications, said the way it was
+    //    connected: there is no address it was answered at.
+    let applications = body(
+        client()
+            .get(format!("{base}/auth/applications"))
+            .header(reqwest::header::COOKIE, &session)
+            .send()
+            .expect("responds"),
+    );
+    let entries = applications["applications"]
+        .as_array()
+        .expect("a list")
+        .clone();
+    assert_eq!(entries.len(), 1, "{applications}");
+    assert_eq!(entries[0]["client_name"], json!("Conformance CLI"));
+    assert_eq!(
+        entries[0]["redirect_address"],
+        json!("a device (signed in with a code)")
+    );
+}
+
+/// A person who says no: the device is told so once, and then the code is
+/// nothing at all.
+#[test]
+fn a_device_the_person_refused_is_told_so_once() {
+    let s = suite("mcp_oauth_device_deny", &[]);
+    let base = s.base_url();
+    let client_id = register_device(&base, "Conformance CLI");
+    let (device_code, user_code) = started_device(&base, &client_id);
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    let denied = device_decide(&base, &from_the_device_page(&session), &user_code, false);
+    assert_eq!(denied.status().as_u16(), 200);
+    assert_eq!(body(denied), json!({ "status": "denied" }));
+    // Answered once: neither approved after nor shown again.
+    assert_eq!(
+        device_decide(&base, &from_the_device_page(&session), &user_code, true)
+            .status()
+            .as_u16(),
+        404
+    );
+
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "access_denied"
+    );
+    waited(&s);
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "invalid_grant"
+    );
+    let grants: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_grant", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(grants, 0, "nothing was connected");
+}
+
+/// A code nobody answered in time expires: the page does not show it, the
+/// person cannot approve it, and the device is told it expired — once.
+#[test]
+fn a_device_code_nobody_answered_expires() {
+    let s = suite("mcp_oauth_device_expiry", &[]);
+    let base = s.base_url();
+    let client_id = register_device(&base, "Conformance CLI");
+    let (device_code, user_code) = started_device(&base, &client_id);
+    let session = signed_in(&s, &base, "ada@example.test");
+    database(&s)
+        .execute(
+            "update donat.auth_device_code set expires_at = now() - interval '1 second'",
+            &[],
+        )
+        .expect("expire the code");
+
+    let shown = describe_device(&base, &user_code);
+    assert_eq!(shown.status().as_u16(), 404);
+    assert_eq!(body(shown)["error"], json!("invalid_user_code"));
+    let approved = device_decide(&base, &from_the_device_page(&session), &user_code, true);
+    assert_eq!(approved.status().as_u16(), 404);
+    assert_eq!(body(approved)["error"], json!("invalid_user_code"));
+
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "expired_token"
+    );
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "invalid_grant"
+    );
+}
+
+/// The approval is the person at their own browser, as for every other
+/// connection: the session an application holds — as a bearer or dressed as
+/// a cookie — approves nothing, and neither does a page on another site.
+#[test]
+fn the_session_an_application_holds_cannot_approve_a_device() {
+    let s = suite("mcp_oauth_device_chain", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let connected_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let code = approved_code(&base, &session, &connected_id);
+    let connected = body(code_exchange(&base, &connected_id, &code, VERIFIER));
+    let access = connected["access_token"]
+        .as_str()
+        .expect("a token")
+        .to_string();
+    let bearer = format!("Bearer {access}");
+    let as_a_cookie = format!("{COOKIE}={access}");
+
+    let device_id = register_device(&base, "Conformance CLI");
+    let (device_code, user_code) = started_device(&base, &device_id);
+    for headers in [
+        vec![],
+        vec![("authorization", bearer.as_str())],
+        vec![("cookie", as_a_cookie.as_str())],
+        vec![
+            ("cookie", as_a_cookie.as_str()),
+            ("origin", PUBLIC_URL),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        // The person's own session, from a page somewhere else.
+        vec![
+            ("cookie", session.as_str()),
+            ("origin", "https://evil.example"),
+        ],
+        // The person's own session, with a bearer beside it.
+        vec![
+            ("cookie", session.as_str()),
+            ("authorization", bearer.as_str()),
+        ],
+    ] {
+        let refused = device_decide(&base, &headers, &user_code, true);
+        assert_eq!(refused.status().as_u16(), 401, "{headers:?}");
+        assert_eq!(body(refused)["error"], json!("login_required"));
+    }
+    assert_eq!(device_status(&s), vec!["pending".to_string()]);
+    assert_eq!(
+        poll_refused(&base, &device_id, &device_code),
+        "authorization_pending"
+    );
+}
+
+/// A client uses the grant it registered for and no other; a client nobody
+/// registered uses neither; and a code is the client's that asked for it.
+#[test]
+fn a_client_uses_only_the_grant_it_registered_for() {
+    let s = suite("mcp_oauth_device_grants", &[]);
+    let base = s.base_url();
+    let device_id = register_device(&base, "Conformance CLI");
+    let browser_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+
+    // A device-only client has no address, so it cannot be sent through the
+    // consent screen at all.
+    let query = authorization_query(&device_id, "client-state");
+    let refused = client()
+        .get(format!("{base}/oauth/authorize?{query}"))
+        .send()
+        .expect("authorize responds");
+    assert_eq!(refused.status().as_u16(), 400);
+    let described = client()
+        .get(format!("{base}/oauth/client?{query}"))
+        .send()
+        .expect("client responds");
+    assert_eq!(described.status().as_u16(), 400);
+    assert_eq!(body(described)["error"], json!("invalid_client"));
+
+    // A client that registered for the code flow cannot start a device flow.
+    let refused = start_device(&base, &[("client_id", &browser_id)]);
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(body(refused)["error"], json!("unauthorized_client"));
+    // A client nobody registered is not a client.
+    for unknown in ["0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11", "not-a-client", ""] {
+        let refused = start_device(&base, &[("client_id", unknown)]);
+        assert_eq!(refused.status().as_u16(), 401, "{unknown}");
+        assert_eq!(body(refused)["error"], json!("invalid_client"));
+    }
+    // A token for something that is not this deployment is not asked for here.
+    let refused = start_device(
+        &base,
+        &[
+            ("client_id", &device_id),
+            ("resource", "https://other.example.com/mcp"),
+        ],
+    );
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(body(refused)["error"], json!("invalid_target"));
+    assert_eq!(
+        start_device(
+            &base,
+            &[
+                ("client_id", &device_id),
+                ("resource", &format!("{PUBLIC_URL}/mcp")),
+            ],
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+
+    // A device code is the client's that was given it, and an unknown one is
+    // nothing; neither spends the real one.
+    let (device_code, _) = started_device(&base, &device_id);
+    assert_eq!(
+        poll_refused(&base, &browser_id, &device_code),
+        "invalid_grant"
+    );
+    assert_eq!(
+        poll_refused(&base, &device_id, "not-a-device-code"),
+        "invalid_grant"
+    );
+    assert_eq!(
+        poll_refused(&base, &device_id, &device_code),
+        "authorization_pending"
+    );
+
+    // What a registration may ask for.
+    for refused in [
+        json!({ "grant_types": [] }),
+        json!({ "grant_types": ["implicit"] }),
+        json!({ "grant_types": ["refresh_token"] }),
+        json!({ "grant_types": ["client_credentials", DEVICE_GRANT] }),
+    ] {
+        let response = client()
+            .post(format!("{base}/oauth/register"))
+            .json(&refused)
+            .send()
+            .expect("register responds");
+        assert_eq!(response.status().as_u16(), 400, "{refused}");
+        assert_eq!(
+            body(response)["error"],
+            json!("invalid_client_metadata"),
+            "{refused}"
+        );
+    }
+    for refused in [
+        // Asking for the code flow still needs an address to be answered at.
+        json!({ "grant_types": ["authorization_code", DEVICE_GRANT] }),
+        // An address a device-only client names is held to the same rules.
+        json!({ "grant_types": [DEVICE_GRANT], "redirect_uris": ["javascript:alert(1)"] }),
+    ] {
+        let response = client()
+            .post(format!("{base}/oauth/register"))
+            .json(&refused)
+            .send()
+            .expect("register responds");
+        assert_eq!(response.status().as_u16(), 400, "{refused}");
+        assert_eq!(
+            body(response)["error"],
+            json!("invalid_redirect_uri"),
+            "{refused}"
+        );
+    }
+}
+
+/// A user code is short enough to type, so guessing one is bounded per client
+/// address; so is starting device flows.
+#[test]
+fn guessing_a_user_code_is_bounded_per_client() {
+    let s = suite("mcp_oauth_device_bounded", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let too_many = |response: reqwest::blocking::Response, what: &str| {
+        assert_eq!(response.status().as_u16(), 429, "{what}");
+        assert!(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|seconds| seconds.parse::<u64>().ok())
+                .is_some_and(|seconds| seconds > 0),
+            "{what}: says when to come back"
+        );
+        assert_eq!(
+            body(response)["error"],
+            json!("too_many_requests"),
+            "{what}"
+        );
+    };
+
+    let client_id = register_device(&base, "Conformance CLI");
+    let (_, user_code) = started_device(&base, &client_id);
+    for attempt in 0..100 {
+        let guess = format!("WXYZ-{attempt:04}");
+        let response = if attempt % 2 == 0 {
+            describe_device(&base, &guess)
+        } else {
+            device_decide(&base, &from_the_device_page(&session), &guess, true)
+        };
+        assert_eq!(response.status().as_u16(), 404, "{guess}");
+    }
+    too_many(
+        describe_device(&base, &user_code),
+        "the hundred-and-first look",
+    );
+    too_many(
+        device_decide(&base, &from_the_device_page(&session), &user_code, true),
+        "the hundred-and-second guess",
+    );
+    assert_eq!(device_status(&s), vec!["pending".to_string()]);
+
+    // Starting: thirty a minute from one address — one was spent above.
+    for _ in 1..30 {
+        started_device(&base, &client_id);
+    }
+    too_many(
+        start_device(&base, &[("client_id", &client_id)]),
+        "the thirty-first start",
+    );
+}
+
+/// A device the person approved but has not collected its session yet is an
+/// approval on its way, like a code: it ends when the person's sessions do,
+/// and it is held against the row again when it is collected.
+#[test]
+fn an_approved_device_ends_with_its_persons_sessions() {
+    let s = suite("mcp_oauth_device_row", &[]);
+    let base = s.base_url();
+    let client_id = register_device(&base, "Conformance CLI");
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    // The row changes between the approval and the poll: the trigger takes
+    // the approval with it, and a code still waiting is left alone.
+    let (approved_code, approved_user_code) = started_device(&base, &client_id);
+    let (_, waiting_user_code) = started_device(&base, &client_id);
+    assert_eq!(
+        device_decide(
+            &base,
+            &from_the_device_page(&session),
+            &approved_user_code,
+            true
+        )
+        .status()
+        .as_u16(),
+        200
+    );
+    database(&s)
+        .batch_execute("update donat.auth_user set sessions_valid_after = clock_timestamp()")
+        .expect("end the person's sessions");
+    assert_eq!(device_status(&s), vec!["pending".to_string()]);
+    assert_eq!(
+        poll_refused(&base, &client_id, &approved_code),
+        "invalid_grant"
+    );
+    assert_eq!(
+        describe_device(&base, &waiting_user_code).status().as_u16(),
+        200
+    );
+
+    // An approval that reached the table some other way, from a session
+    // older than the row's: collected, it yields nothing.
+    let session = signed_in(&s, &base, "bob@example.test");
+    let (device_code, user_code) = started_device(&base, &client_id);
+    assert_eq!(
+        device_decide(&base, &from_the_device_page(&session), &user_code, true)
+            .status()
+            .as_u16(),
+        200
+    );
+    database(&s)
+        .batch_execute(
+            "update donat.auth_device_code set session_issued_at = 0 where status = 'approved'",
+        )
+        .expect("age the approval");
+    assert_eq!(
+        poll_refused(&base, &client_id, &device_code),
+        "invalid_grant"
+    );
+    let grants: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_grant", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(grants, 0, "nothing was connected");
 }

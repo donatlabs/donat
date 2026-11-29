@@ -23,6 +23,7 @@ pub mod claims;
 pub mod cli;
 pub mod clients;
 pub mod config;
+pub mod device;
 pub mod flow;
 pub mod oauth;
 pub mod password;

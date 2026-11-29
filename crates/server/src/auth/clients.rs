@@ -1,5 +1,7 @@
-//! `donat.auth_client`, `donat.auth_code`, `donat.auth_refresh_token`: what
-//! the authorization server remembers between two requests of one exchange.
+//! `donat.auth_client`, `donat.auth_code`, `donat.auth_grant`,
+//! `donat.auth_refresh_token`: what the authorization server remembers
+//! between two requests of one exchange. The device grant's own table is
+//! [`super::device`]'s.
 //!
 //! A code and a refresh token are stored as a SHA-256 of themselves, and each
 //! is redeemed by the statement that deletes it — so reading the table
@@ -14,6 +16,15 @@ pub struct Client {
     pub client_id: String,
     pub client_name: Option<String>,
     pub redirect_uris: Vec<String>,
+    /// The grants it registered for (RFC 7591 `grant_types`).
+    pub grant_types: Vec<String>,
+}
+
+impl Client {
+    /// Whether it registered for `grant_type`.
+    pub fn may_use(&self, grant_type: &str) -> bool {
+        self.grant_types.iter().any(|granted| granted == grant_type)
+    }
 }
 
 /// The stored form of a code or a refresh token: its SHA-256, in hex.
@@ -34,18 +45,21 @@ pub async fn register(
     client: &deadpool_postgres::Client,
     name: Option<&str>,
     redirect_uris: &[String],
+    grant_types: &[String],
 ) -> Result<Client, tokio_postgres::Error> {
     let row = client
         .query_one(
-            "insert into donat.auth_client (client_name, redirect_uris) values ($1, $2) \
-             returning client_id::text, client_name, redirect_uris",
-            &[&name, &redirect_uris],
+            "insert into donat.auth_client (client_name, redirect_uris, grant_types) \
+             values ($1, $2, $3) \
+             returning client_id::text, client_name, redirect_uris, grant_types",
+            &[&name, &redirect_uris, &grant_types],
         )
         .await?;
     Ok(Client {
         client_id: row.get(0),
         client_name: row.get(1),
         redirect_uris: row.get(2),
+        grant_types: row.get(3),
     })
 }
 
@@ -56,8 +70,8 @@ pub async fn find(
 ) -> Result<Option<Client>, tokio_postgres::Error> {
     let row = client
         .query_opt(
-            "select client_id::text, client_name, redirect_uris from donat.auth_client \
-             where client_id = $1::text::uuid",
+            "select client_id::text, client_name, redirect_uris, grant_types \
+             from donat.auth_client where client_id = $1::text::uuid",
             &[&client_id.to_string()],
         )
         .await?;
@@ -65,6 +79,7 @@ pub async fn find(
         client_id: row.get(0),
         client_name: row.get(1),
         redirect_uris: row.get(2),
+        grant_types: row.get(3),
     }))
 }
 

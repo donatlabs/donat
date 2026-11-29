@@ -1425,7 +1425,17 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .route("/oauth/client", bounded(get(oauth::describe)))
                 .route("/oauth/token", small(post(oauth::token)))
-                .route("/oauth/revoke", small(post(oauth::revoke)));
+                .route("/oauth/revoke", small(post(oauth::revoke)))
+                // The device grant (RFC 8628): a client with no browser shows
+                // the person a code to type into the panel's `/device` page.
+                .route(
+                    "/oauth/device_authorization",
+                    small(post(auth::device::authorize)),
+                )
+                .route(
+                    "/oauth/device",
+                    small(get(auth::device::describe).post(auth::device::decide)),
+                );
         }
     }
     // Data APIs are mounted only when enabled (deploy-time flag); a disabled
