@@ -41,8 +41,9 @@ kept, the person confirms it and may say why. The approver sees the reason.
                       "maxLength": 500 } } } } } } }
   ```
 
-  The arguments are shown compact, cut at 600 bytes. Nothing sensitive is
-  requested: the revision forbids secrets in form mode.
+  The arguments are shown compact. A long call is cut at 600 bytes, and the
+  cut says so and names every argument. Nothing sensitive is requested: the
+  revision forbids secrets in form mode.
 - **The answer**, `inputResponses.approval`:
   - `accept`: the request is kept, with `content.reason` once it is trimmed;
     blank means none.
@@ -50,22 +51,34 @@ kept, the person confirms it and may say why. The approver sees the reason.
     with `structuredContent.approval = {"status":"not_sent","by":[…]}` and
     the sentence "This call was not made, and nothing was sent for approval:
     the user declined. Do not ask again unless the user asks you to."
-  - A reason the engine cannot keep (over 500 bytes, not text, a control or
-    hidden character other than a line break): the question is asked again,
-    led by the sentence saying why. This follows the revision's "respond with
-    a new InputRequiredResult".
+  - A reason the engine cannot keep (over 500 characters, not text, or a
+    control or hidden character other than a line break or a tab; `\r\n` is
+    a line break): the question is asked again, led by the sentence saying
+    why. This follows the revision's "respond with a new
+    InputRequiredResult".
   - Any other shape: asked again.
 - **Order.** The question comes after every check that could refuse the
   call: the condition, the person, the tenant, the plan, the argument ceiling
-  and the session ceiling. Nobody confirms a call that could not have waited,
-  and a call the condition does not hold for is never asked about.
+  and the session ceiling. It is asked only when the call would wait as a new
+  request: not when the same call waits already (the answer is that
+  request), and not when keeping it would be refused (a tenant not served, a
+  person at the ceiling of waiting calls). Nobody confirms a call that could
+  not have waited, and a call the condition does not hold for is never asked
+  about.
+- **What the reason is.** The engine issues no `requestState`, so it cannot
+  tell a person's answer from one their client wrote. A client that answers
+  for its user, or anything holding the person's token, can send
+  `inputResponses`. The reason is therefore shown to the approver as data,
+  and `list_pending_calls` says so beside `arguments`. Approval still needs a
+  second person; what elicitation adds is that a current client asks its
+  user.
 - Answers the engine did not ask for are ignored ("SHOULD ignore").
 
 ## 3. Storage
 
 `migrations/V20261130120000__donat_approval_request_reason.sql` adds a
 nullable `reason text` to `donat.approval_request`, checked to be non-empty
-and at most 500 bytes. The keep statement takes it as its last parameter. A
+and at most 500 characters (what the form's `maxLength` counts). The keep statement takes it as its last parameter. A
 request for a call that already waits keeps the reason it was first asked
 with. `validate` and boot refuse a source whose table lacks the column and
 name the migrate command.

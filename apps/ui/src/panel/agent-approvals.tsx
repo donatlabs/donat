@@ -636,7 +636,8 @@ function MyRequests(): ReactElement {
 
 /**
  * Why the person asked, as they said it when their client asked them to
- * confirm the call (spec 017): their words, quoted, never the agent's.
+ * confirm the call (spec 017). It is what their client sent, shown as data:
+ * a client that answers for its user could have written it.
  */
 function Reason({ reason }: { reason?: string }): ReactElement | null {
   if (!reason) return null;

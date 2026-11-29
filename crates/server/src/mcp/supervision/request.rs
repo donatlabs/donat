@@ -48,8 +48,9 @@ use crate::state::{Engine, SharedState};
 /// the person's answer from, in `inputResponses`.
 pub(crate) const APPROVAL_INPUT: &str = "approval";
 
-/// The most a reason may take, encoded; the column holds the same bound.
-const MAX_REASON_BYTES: usize = 500;
+/// The most characters a reason may take: what the form advertises as
+/// `maxLength`, and what the column holds.
+const MAX_REASON_CHARS: usize = 500;
 
 /// The most of a call's arguments the question shows, encoded.
 const MAX_SHOWN_ARGUMENTS: usize = 600;
@@ -256,7 +257,26 @@ async fn keep(
     let captured = captured_session(session).map_err(refuse)?;
     let reason = match confirmation(tool, approval, arguments) {
         Confirmation::NotAsked => None,
-        Confirmation::Ask(question) => return Ok(question),
+        // Asked only when the call would wait as a new request: not when the
+        // same call waits already, and not when keeping it would be refused
+        // — a tenant not served, a person at the ceiling. Either way the
+        // keep below answers as it always did.
+        Confirmation::Ask(question) => {
+            if would_wait_anew(
+                engine,
+                store,
+                &session.role,
+                subject,
+                &tenant,
+                tool,
+                arguments,
+            )
+            .await
+            {
+                return Ok(question);
+            }
+            None
+        }
         Confirmation::Declined => return Ok(not_sent(approval)),
         Confirmation::Confirmed(reason) => reason,
     };
@@ -331,24 +351,63 @@ fn confirmation(
     }
 }
 
+/// Whether a call of `tool` with `arguments` would be kept as a new request
+/// for this person now: their tenant is served, the same call does not wait
+/// already, and they are under the ceiling. A database that cannot say is
+/// not asked about; the keep that follows says what is wrong.
+#[allow(clippy::too_many_arguments)]
+async fn would_wait_anew(
+    engine: &Engine,
+    store: &ApprovalStore,
+    role: &str,
+    subject: &str,
+    tenant: &str,
+    tool: &str,
+    arguments: &JsonMap<String, Json>,
+) -> bool {
+    let Ok(pool) = store.pool(engine) else {
+        return false;
+    };
+    let Ok(client) = pool.get().await else {
+        return false;
+    };
+    let arguments = Json::Object(arguments.clone());
+    let mut call: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        vec![&role, &subject, &tenant, &tool, &arguments];
+    if let Some(serving) = &store.serving {
+        call.push(serving);
+    }
+    match client.query_one(store.waiting.as_str(), &call).await {
+        Ok(row) => {
+            row.get::<_, bool>("serving")
+                && row.get::<_, Option<Uuid>>("id").is_none()
+                && row.get::<_, i64>("waiting") < MAX_WAITING_PER_PERSON
+        }
+        Err(_) => false,
+    }
+}
+
 /// The reason in an accepted answer: none when blank, else text within
-/// [`MAX_REASON_BYTES`] with no control or hidden character but line breaks.
+/// [`MAX_REASON_CHARS`] characters with no control or hidden character but a
+/// line break or a tab. A Windows line break is a line break.
 fn reason_of(content: &JsonMap<String, Json>) -> Result<Option<String>, String> {
     let reason = match content.get("reason") {
         None | Some(Json::Null) => return Ok(None),
-        Some(Json::String(reason)) => reason.trim(),
+        Some(Json::String(reason)) => reason.replace("\r\n", "\n"),
         Some(_) => return Err("The reason must be text.".to_string()),
     };
+    let reason = reason.trim();
     if reason.is_empty() {
         return Ok(None);
     }
-    if reason.len() > MAX_REASON_BYTES {
+    if reason.chars().count() > MAX_REASON_CHARS {
         return Err(format!(
-            "The reason must be at most {MAX_REASON_BYTES} bytes."
+            "The reason must be at most {MAX_REASON_CHARS} characters."
         ));
     }
     if reason.chars().any(|ch| {
-        (ch.is_control() && ch != '\n') || donat_metadata::knowledge::is_hidden_format_character(ch)
+        (ch.is_control() && ch != '\n' && ch != '\t')
+            || donat_metadata::knowledge::is_hidden_format_character(ch)
     }) {
         return Err("The reason must be plain text.".to_string());
     }
@@ -369,7 +428,10 @@ fn question(
             end -= 1;
         }
         shown.truncate(end);
-        shown.push('…');
+        // Cut, and said so: the person is told which arguments there are, so
+        // one the cut hid is at least named.
+        let names: Vec<&str> = arguments.keys().map(String::as_str).collect();
+        shown.push_str(&format!("… (cut; its arguments are {})", names.join(", ")));
     }
     let why = approval
         .condition
@@ -394,7 +456,7 @@ fn question(
                     "type": "string",
                     "title": "Reason",
                     "description": "Why you ask, shown to whoever decides. Optional.",
-                    "maxLength": MAX_REASON_BYTES
+                    "maxLength": MAX_REASON_CHARS
                 }
             }
         }),
@@ -568,6 +630,57 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn a_reason_is_plain_text_counted_in_characters() {
+        let reason = |value: Json| reason_of(json!({ "reason": value }).as_object().unwrap());
+        assert_eq!(reason(json!("  ")), Ok(None));
+        assert_eq!(reason(Json::Null), Ok(None));
+        assert_eq!(
+            reason(json!("one\r\ntwo\tthree")),
+            Ok(Some("one\ntwo\tthree".to_string()))
+        );
+        // Five hundred Cyrillic letters are a thousand bytes, and fit.
+        assert!(reason(json!("ж".repeat(500))).unwrap().is_some());
+        assert_eq!(
+            reason(json!("ж".repeat(501))),
+            Err("The reason must be at most 500 characters.".to_string())
+        );
+        assert_eq!(
+            reason(json!("a\u{0007}b")),
+            Err("The reason must be plain text.".to_string())
+        );
+        assert_eq!(
+            reason(json!("a\u{202e}b")),
+            Err("The reason must be plain text.".to_string())
+        );
+        assert_eq!(
+            reason(json!(42)),
+            Err("The reason must be text.".to_string())
+        );
+    }
+
+    #[test]
+    fn a_long_call_is_cut_and_its_arguments_named() {
+        let approval = Approval {
+            by: vec!["manager".to_string()],
+            condition: None,
+        };
+        let arguments = json!({ "note": "x".repeat(700), "price": 420 });
+        let asked = question("sell", &approval, arguments.as_object().unwrap(), None);
+        let message = asked["inputRequests"]["approval"]["params"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(
+            message.contains("… (cut; its arguments are note, price)"),
+            "{message}"
+        );
+        assert_eq!(
+            asked["inputRequests"]["approval"]["params"]["requestedSchema"]["properties"]["reason"]
+                ["maxLength"],
+            json!(500)
+        );
+    }
 
     fn session(vars: &[(&str, &str)]) -> Session {
         Session {

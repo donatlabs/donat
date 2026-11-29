@@ -4827,4 +4827,19 @@ fn a_client_that_cannot_ask_is_answered_as_before() {
     );
     waiting(&answered);
     assert_eq!(reasons(&s), vec![None, None]);
+
+    // A call that waits already is not asked about again, from a client that
+    // could ask: its answer is the request that waits.
+    let again = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+        json!({ "elicitation": { "form": {} } }),
+        None,
+    );
+    assert_eq!(again["resultType"], json!("complete"), "{again}");
+    waiting(&again);
+    assert_eq!(reasons(&s), vec![None, None], "no new request, no reason");
 }
