@@ -172,8 +172,12 @@ tools: a `context:` section, four rules and four worked examples under
 `metadata/knowledge/`, and `knowledge/knowledge_test.yaml`, which calls the
 five tools as each role and pins the answers — a customer is told no staff
 rule, and the public role, which the context is not published to, cannot call
-one. `donat test` runs it, and so does the conformance crate
-(`tests/system/petshop_mcp_yaml.rs`).
+one. It is also the proof of what an agent remembers: `context.store_query`
+gives `staff` the write tool, and `mcp_test.yaml`, beside `mcp.yaml`, stores a
+pair and shows who is not handed it back — another member of staff, a
+customer — and that a call the role's tool refuses, and a role the block does
+not name, store nothing. `donat test` runs both, and so does the conformance
+crate (`tests/system/petshop_mcp_yaml.rs`).
 
 ## Risks
 

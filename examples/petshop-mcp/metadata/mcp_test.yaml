@@ -1,0 +1,389 @@
+# What the staff assistant remembers, and who it remembers it for.
+# `context.store_query` in mcp.yaml gives `staff` one more tool, `store_query`:
+# it records a question with the published tool call that answered it, and
+# `recall_queries` and `list_stored_queries` hand the pair back — to the
+# person whose agent stored it, and to nobody else.
+#
+# The refusals that matter: another person in the same role is not shown the
+# pair; a call the role's tool would refuse is not stored; a role the block
+# does not name cannot store at all. Each case starts from a stand that has
+# stored nothing.
+#
+# The runner does not compare `content`, and for a refusal it compares only
+# `isError: true`.
+tests:
+  - name: staff's assistant stores the call that answered a question and recalls it
+    steps:
+      - description: >-
+          The path is derived from the role, the person and the question, so
+          it is the same every time this person stores this question.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: store_query
+            arguments:
+              nl_query: Which pets have we sold?
+              tool: inventory_lookup
+              arguments:
+                columns: [id, name]
+                where: { status: { _eq: sold } }
+              tags: sales
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              path: stored_queries/38c390ab-ecbd-8a01-ac88-36ea8cc2b980
+      - description: >-
+          What it stored is labelled `agent`; what an analyst wrote keeps its
+          own source. Both hold the whole question and score alike, and on a
+          tie the analyst's example comes first.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: recall_queries
+            arguments:
+              question: Which pets have we sold?
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              matches:
+                - nl_query: Which pets have we sold?
+                  tool: inventory_lookup
+                  arguments:
+                    columns: [id, name, price]
+                    where: { status: { _eq: sold } }
+                    order_by: { id: asc }
+                  tags: inventory,sales
+                  source: analyst
+                  path: knowledge/examples/sold-pets.md
+                  score: 10
+                - nl_query: Which pets have we sold?
+                  tool: inventory_lookup
+                  arguments:
+                    columns: [id, name]
+                    where: { status: { _eq: sold } }
+                  tags: sales
+                  source: agent
+                  path: stored_queries/38c390ab-ecbd-8a01-ac88-36ea8cc2b980
+                  score: 10
+                - nl_query: Mark pet 4 as sold.
+                  tool: inventory_update
+                  arguments:
+                    where: { id: { _eq: 4 } }
+                    set: { status: sold }
+                    returning: [id, name, status]
+                  tags: inventory
+                  notes: >-
+                    Name the pet by its id. Two pets may share a name, and a
+                    `where` on the name would mark every one of them sold.
+                  source: user
+                  path: knowledge/examples/mark-pet-sold.md
+                  score: 1
+      - description: Listed by source, it is the only thing the agent stored.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: list_stored_queries
+            arguments: { source: agent }
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              queries:
+                - nl_query: Which pets have we sold?
+                  tool: inventory_lookup
+                  arguments:
+                    columns: [id, name]
+                    where: { status: { _eq: sold } }
+                  tags: sales
+                  source: agent
+                  path: stored_queries/38c390ab-ecbd-8a01-ac88-36ea8cc2b980
+      # It is kept for the role and the person the session named. No argument
+      # of the call said either.
+      - sql: select role, subject, tenant, question, tool from donat.stored_query
+        expect:
+          - role: staff
+            subject: alice
+            tenant: ""
+            question: Which pets have we sold?
+            tool: inventory_lookup
+
+  - name: another person in the same role is not shown what was stored
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: store_query
+            arguments:
+              nl_query: Which pets have we sold?
+              tool: inventory_lookup
+              arguments:
+                columns: [id, name]
+                where: { status: { _eq: sold } }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              path: stored_queries/38c390ab-ecbd-8a01-ac88-36ea8cc2b980
+      - description: >-
+          Bob asks Alice's question word for word. He is answered from what
+          the analyst wrote, as he was before anyone stored anything: Alice's
+          pair is not ranked lower, it is not there.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: bob
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: recall_queries
+            arguments:
+              question: Which pets have we sold?
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              matches:
+                - nl_query: Which pets have we sold?
+                  tool: inventory_lookup
+                  arguments:
+                    columns: [id, name, price]
+                    where: { status: { _eq: sold } }
+                    order_by: { id: asc }
+                  tags: inventory,sales
+                  source: analyst
+                  path: knowledge/examples/sold-pets.md
+                  score: 10
+                - nl_query: Mark pet 4 as sold.
+                  tool: inventory_update
+                  arguments:
+                    where: { id: { _eq: 4 } }
+                    set: { status: sold }
+                    returning: [id, name, status]
+                  tags: inventory
+                  notes: >-
+                    Name the pet by its id. Two pets may share a name, and a
+                    `where` on the name would mark every one of them sold.
+                  source: user
+                  path: knowledge/examples/mark-pet-sold.md
+                  score: 1
+      # Nor is it in his list, nor in a signed-in customer's.
+      - for:
+          - { role: staff, user: bob }
+          - { role: customer, user: alice }
+        do:
+          - url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: ${item.role}
+              X-Donat-User-Id: ${item.user}
+            body:
+              jsonrpc: "2.0"
+              id: 3
+              method: tools/call
+              params:
+                name: list_stored_queries
+                arguments: { source: agent }
+            response:
+              jsonrpc: "2.0"
+              id: 3
+              result:
+                isError: false
+                structuredContent:
+                  queries: []
+
+  - name: a call the role's tool would refuse is not stored
+    steps:
+      - description: >-
+          A call `inventory_lookup` accepts from `staff` is stored: what
+          follows is refused for what it asks, not because nothing can be.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: store_query
+            arguments:
+              nl_query: Which pets does this owner have?
+              tool: inventory_lookup
+              arguments: { where: { category_id: { _eq: 1 } } }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              path: stored_queries/6f640c53-8078-8c2c-b462-6b34ae57d08f
+      # Each is refused before anything is written: a column `pet` does not
+      # have, a tool nobody published, and one of the engine's own tools.
+      - for:
+          - tool: inventory_lookup
+            arguments: { where: { owner_id: { _eq: 1 } } }
+          - tool: orders_refund
+            arguments: {}
+          - tool: recall_queries
+            arguments: { question: pets }
+        do:
+          - url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: staff
+              X-Donat-User-Id: alice
+            body:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params:
+                name: store_query
+                arguments:
+                  nl_query: Which pets does this owner have?
+                  tool: ${item.tool}
+                  arguments: ${item.arguments}
+            response:
+              jsonrpc: "2.0"
+              id: 1
+              result:
+                isError: true
+      - description: A request that does not say who is asking stores nothing either.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: store_query
+            arguments:
+              nl_query: Which pets have we sold?
+              tool: inventory_lookup
+              arguments: { where: { status: { _eq: sold } } }
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: true
+      # The one call that was accepted is all the table holds, and no refusal
+      # replaced what it stored.
+      - sql: select subject, tool, arguments::text as arguments from donat.stored_query
+        expect:
+          - subject: alice
+            tool: inventory_lookup
+            arguments: '{"where": {"category_id": {"_eq": 1}}}'
+
+  - name: a role the block does not name cannot store
+    steps:
+      - description: >-
+          `staff` stores this call. `catalogue_search` is published to every
+          role, so the refusals below are about the role and nothing else.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: store_query
+            arguments:
+              nl_query: Which pets are for sale right now?
+              tool: catalogue_search
+              arguments: { limit: 10 }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              path: stored_queries/52ba3d24-c168-8156-90c3-ee2914b71fd1
+      # `customer` has the context tools and not this one; `anonymous` has
+      # neither.
+      - for:
+          - { role: customer }
+          - { role: anonymous }
+        do:
+          - url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: ${item.role}
+              X-Donat-User-Id: alice
+            body:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params:
+                name: store_query
+                arguments:
+                  nl_query: Which pets are for sale right now?
+                  tool: catalogue_search
+                  arguments: { limit: 10 }
+            response:
+              jsonrpc: "2.0"
+              id: 1
+              result:
+                isError: true
+      - sql: select role, count(*)::int as stored from donat.stored_query group by role
+        expect:
+          - role: staff
+            stored: 1

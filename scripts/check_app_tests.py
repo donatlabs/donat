@@ -22,6 +22,12 @@ that declares a rule or a worked example (`knowledge/rules/*.md`,
 `knowledge/examples/*.md`) names the roles that may read each one, and
 `knowledge/knowledge_test.yaml` beside them, with at least one test case, is
 where a role that may not read one is shown not to get it.
+
+So is what an agent stores, with no baseline. An `mcp.yaml` whose `context:`
+section declares `store_query:` lets a role's agent keep a question with the
+call that answered it, for the person it was stored for. `mcp_test.yaml`
+beside it, with at least one test case, is where another person is shown not
+to be handed that pair.
 """
 
 from __future__ import annotations
@@ -37,6 +43,11 @@ PERMISSION_KEYS = re.compile(
 )
 TEST_SUFFIX = "_test.yaml"
 KNOWLEDGE_TEST = "knowledge/knowledge_test.yaml"
+MCP_FILE = "mcp.yaml"
+MCP_TEST = "mcp_test.yaml"
+# `store_query:` as a key of the `context:` section: indented, and not in a
+# comment.
+STORE_QUERY_KEY = re.compile(r"^[ \t]+store_query:\s*$", re.MULTILINE)
 
 
 def tables_with_permissions(metadata_dir: Path) -> list[Path]:
@@ -61,6 +72,13 @@ def has_test_cases(test_file: Path) -> bool:
 def knowledge_files(metadata_dir: Path) -> list[Path]:
     return sorted(metadata_dir.glob("knowledge/rules/*.md")) + sorted(
         metadata_dir.glob("knowledge/examples/*.md")
+    )
+
+
+def declares_store_query(metadata_dir: Path) -> bool:
+    mcp = metadata_dir / MCP_FILE
+    return mcp.exists() and (
+        STORE_QUERY_KEY.search(mcp.read_text(encoding="utf-8")) is not None
     )
 
 
@@ -107,6 +125,14 @@ def check(metadata_dir: Path, baseline_path: Path | None) -> list[str]:
                 f"{first}: {len(declared)} knowledge file(s) name the roles that may "
                 f"read them but there is no {KNOWLEDGE_TEST} with a test case"
             )
+    if declares_store_query(metadata_dir):
+        test = metadata_dir / MCP_TEST
+        if not (test.exists() and has_test_cases(test)):
+            problems.append(
+                f"{MCP_FILE}: context.store_query lets a role's agent store what it "
+                f"asked, but there is no {MCP_TEST} with a test case showing who is "
+                "not handed it back"
+            )
     return problems
 
 
@@ -149,6 +175,14 @@ def self_test() -> int:
     case("no knowledge needs no test", {"mcp.yaml": "tools: []\n"}, None, 0)
     case("the baseline does not excuse knowledge", {K + "rules/a.md": rule}, K + "rules/a.md\n", 2)
 
+    stores = "context:\n  permissions: [r]\n  store_query:\n    permissions: [r]\n"
+    case("a role that stores with no test fails", {"mcp.yaml": stores}, None, 1)
+    case("an empty mcp test does not count", {"mcp.yaml": stores, "mcp_test.yaml": "tests: []\n"}, None, 1)
+    case("a role that stores with a test passes", {"mcp.yaml": stores, "mcp_test.yaml": tests}, None, 0)
+    case("context tools alone need no mcp test", {"mcp.yaml": "context:\n  permissions: [r]\n"}, None, 0)
+    case("a comment that mentions store_query declares nothing", {"mcp.yaml": "# store_query:\ntools: []\n"}, None, 0)
+    case("the baseline does not excuse a role that stores", {"mcp.yaml": stores}, "mcp.yaml\n", 2)
+
     for line in failures:
         print(f"self-test FAILED: {line}", file=sys.stderr)
     if not failures:
@@ -178,6 +212,7 @@ def main() -> int:
     print(
         f"app tests: every permission-bearing table under {args.metadata_dir} has a test beside it"
         + (", and so does its knowledge" if knowledge_files(args.metadata_dir) else "")
+        + (", and what its agents store" if declares_store_query(args.metadata_dir) else "")
     )
     return 0
 
