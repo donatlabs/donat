@@ -1,8 +1,9 @@
 ---
 name: new-app
 description: Use when the user runs /donat:new-app, or asks to scaffold, bootstrap or start a new donat application — produces migrations, a metadata directory, a first table with per-role permissions, and a compose stand.
-argument-hint: <app name> [what it is for]
-allowed-tools: [Read, Write, Edit, Glob, Grep, Bash]
+allowed-tools: Read Write Edit Glob Grep Bash
+metadata:
+  argument-hint: "<app name> [what it is for]"
 ---
 
 Scaffold a new donat application called `$1`. The rest of the arguments, if

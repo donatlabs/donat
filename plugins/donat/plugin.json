@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "donat",
+  "version": "0.8.1",
+  "description": "How to build an application on donat: migrations, tracked tables, per-role permissions, validators, rules, commands, durable processes, connectors, multitenancy, and the REST/MCP surfaces generated from them.",
+  "author": { "name": "donat" },
+  "homepage": "https://github.com/donatlabs/donat",
+  "repository": "https://github.com/donatlabs/donat",
+  "license": "Apache-2.0",
+  "keywords": [
+    "graphql",
+    "postgres",
+    "declarative",
+    "permissions",
+    "durable-execution",
+    "mcp",
+    "rest",
+    "multitenant"
+  ]
+}

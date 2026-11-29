@@ -8,7 +8,50 @@ conventions the reference application (`examples/petshop`) is built on.
 This is for people writing an application *on* donat. Contributing to the
 engine itself is covered by the repository's own `CLAUDE.md` / `AGENTS.md`.
 
-## Install — Claude Code
+## One package, several clients
+
+`plugins/donat` is an [Agent Plugin](https://agent-plugins.org/specification)
+(format 1.0.0): `plugin.json` at its root and the skills in `skills/`, one
+directory each, in the [Agent Skills](https://agentskills.io/specification)
+format. Clients that read that format load it as it is. Clients that do not yet
+read it get their own manifest beside it, over the same `skills/` directory —
+nothing is copied:
+
+| File | Read by |
+|---|---|
+| `plugin.json` | Agent Plugins clients: VS Code, GitHub Copilot, Cursor, Codex, Google Antigravity, and the rest of the spec's [compatible clients](https://agent-plugins.org/compatible-clients) |
+| `.claude-plugin/plugin.json` | Claude Code, which reads only this one |
+| `.codex-plugin/plugin.json` | Codex, for its presentation settings (`interface`). Codex takes the plugin's identity from `plugin.json`, and takes these settings from here because `plugin.json` carries no `extensions.com.openai` of its own |
+| `gemini-extension.json` | Gemini CLI, which reads no `plugin.json` |
+| `/.claude-plugin/marketplace.json` | The repository's marketplace (at the repository root), read by Claude Code, GitHub Copilot CLI, Codex and VS Code |
+
+All five name the same plugin at the same version. `scripts/check_agent_plugin.py`
+(run in CI) refuses the branch otherwise. It also validates `plugin.json`
+against the published schema and every skill's front matter against the Agent
+Skills spec, because a client skips a skill that breaks that spec without
+telling anyone.
+
+What travels to every client is the skills. Two things are Claude Code's only:
+the `donat-metadata-reviewer` agent in `agents/`, because Agent Plugins 1.0
+defines skills and MCP servers and nothing else, and the `$1` / `$ARGUMENTS`
+substitution the task skills use. In another client those skills still work;
+the agent reads what you typed instead.
+
+**There is no `mcp.json`.** A plugin may declare MCP servers, and connecting
+to a donat deployment's `/mcp` would be useful. But the spec requires an
+absolute URL and forbids clients from expanding anything in it, so a plugin
+cannot leave the address for you to fill in. Any URL put here would point every
+install at a server it does not run. Add your deployment's `/mcp` to your
+client as an ordinary MCP server. Its sign-in is the engine's own OAuth, which
+the spec leaves to the client.
+
+## Install
+
+Each client installs from the repository or from a local checkout. Where a
+command takes a path, it is the plugin directory, `plugins/donat`, not the
+repository root.
+
+### Claude Code
 
 ```
 /plugin marketplace add donatlabs/donat
@@ -25,6 +68,92 @@ Or, from a local checkout:
 Skills load themselves when relevant; the slash commands are available
 immediately.
 
+### VS Code (GitHub Copilot in VS Code)
+
+Agent plugins need `"chat.plugins.enabled": true`. Then add the repository as
+a marketplace and install `donat` from the **Plugins** view of the Agent
+Customizations editor:
+
+```json
+{
+  "chat.plugins.marketplaces": ["donatlabs/donat"]
+}
+```
+
+From a local checkout, register the plugin directory where it is (this
+setting is experimental):
+
+```json
+{
+  "chat.pluginLocations": { "/path/to/donat/plugins/donat": true }
+}
+```
+
+### GitHub Copilot CLI
+
+```sh
+copilot plugin install donatlabs/donat:plugins/donat
+```
+
+Or through the repository's marketplace — `copilot plugin marketplace add
+donatlabs/donat`, then `copilot plugin install donat@donat`. From a checkout:
+`copilot plugin install /path/to/donat/plugins/donat`.
+
+### Cursor
+
+Cursor installs a local plugin from `~/.cursor/plugins/local/`, and loads a
+symlink there only if it resolves inside that directory, so copy it:
+
+```sh
+mkdir -p ~/.cursor/plugins/local
+cp -R /path/to/donat/plugins/donat ~/.cursor/plugins/local/donat
+```
+
+Then **Developer: Reload Window**, and check that the skills appear under
+**Customize**. On an Enterprise plan an admin must allow local plugin
+imports first. Copy it again after you update the checkout.
+
+### Codex (ChatGPT desktop app, Codex CLI)
+
+```sh
+codex plugin marketplace add donatlabs/donat
+```
+
+Then install `donat` from the Plugins Directory in the ChatGPT desktop app;
+the CLI adds the marketplace, the app installs. Codex reads the repository's
+`.claude-plugin/marketplace.json`.
+
+If your Codex does not read plugins, everything also works through its two
+older extension points — `AGENTS.md`, which it reads automatically, and
+`~/.codex/prompts/*.md`, which become slash commands:
+
+```sh
+plugins/donat/codex/install.sh
+cat plugins/donat/codex/AGENTS.donat.md >> /path/to/your-app/AGENTS.md
+```
+
+That copies the skills to `~/.codex/donat/skills/` and six prompts to
+`~/.codex/prompts/`. Uninstall with `install.sh --uninstall`. This path is
+flatter: the skills become files an agent is told to read, rather than
+material the client loads when relevant.
+
+### Gemini CLI and Google Antigravity
+
+Gemini CLI installs from a GitHub URL only at a repository's root, and the
+plugin is not at the root, so install it from a checkout:
+
+```sh
+gemini extensions install /path/to/donat/plugins/donat
+```
+
+`gemini extensions link /path/to/donat/plugins/donat` does the same with a
+symlink, so the extension follows the checkout. Antigravity, which replaces
+Gemini CLI for some accounts, reads the Agent Plugins format:
+
+```sh
+agy plugin install /path/to/donat/plugins/donat
+```
+
 ### Updating
 
 ```sh
@@ -35,11 +164,13 @@ claude plugin update donat@donat --scope <the scope you installed at>
 Then `/reload-plugins`, or restart. Note the `--scope`: `update` defaults to
 `user`, and fails outright if you installed at `local` or `project`.
 
-**`update` compares versions, not content.** A plugin whose `version` has not
-changed is reported as "already at the latest" and nothing is copied, even when
-the source has moved. So a release that changes skills must bump `version` in
-**both** `plugins/donat/.claude-plugin/plugin.json` and the entry in
-`.claude-plugin/marketplace.json` — they are two files and both are read.
+**`update` compares versions, not content.** That is true of Claude Code and
+of every client that uses `version` for update checks, as the spec allows. A
+plugin whose `version` has not changed is reported as "already at the latest"
+and nothing is copied, even when the source has moved. So a release that
+changes skills bumps `version` in **all five** files in the table above.
+`check_agent_plugin.py` refuses a branch where they differ, and the release
+workflow refuses a tag they do not match.
 
 **The cache is keyed by version, and content is not re-read.** Once a version
 has been cached, `update` finds that directory and switches to it rather than
@@ -51,7 +182,7 @@ Working from a local checkout, where the source moves with every commit, the
 reliable refresh removes the cached version first:
 
 ```sh
-V=$(python3 -c "import json;print(json.load(open('plugins/donat/.claude-plugin/plugin.json'))['version'])")
+V=$(python3 -c "import json;print(json.load(open('plugins/donat/plugin.json'))['version'])")
 claude plugin uninstall donat@donat --scope local
 rm -rf ~/.claude/plugins/cache/donat/donat/$V
 claude plugin install   donat@donat --scope local
@@ -60,36 +191,15 @@ claude plugin install   donat@donat --scope local
 From a GitHub marketplace this does not arise: a version moves only with a
 merge, so "same version, different content" never happens.
 
-## Install — Codex
-
-The plugin ships a `.codex-plugin/plugin.json` manifest pointing at the same
-`skills/` directory, which is the convention other multi-harness plugins use
-(superpowers ships `.claude-plugin`, `.codex-plugin`, `.cursor-plugin` and
-`.kimi-plugin` side by side over one skills tree).
-
-If your Codex install does not pick that up, everything also works through
-Codex's two documented extension points — `AGENTS.md`, which it reads
-automatically, and `~/.codex/prompts/*.md`, which become slash commands:
-
-```sh
-plugins/donat/codex/install.sh
-cat plugins/donat/codex/AGENTS.donat.md >> /path/to/your-app/AGENTS.md
-```
-
-That copies the skills to `~/.codex/donat/skills/` and five prompts to
-`~/.codex/prompts/`. Uninstall with `install.sh --uninstall`.
-
-The fallback path is flatter than the Claude Code one: the skills become files
-an agent is told to read, rather than material the harness loads on relevance.
-
 ## What is in it
 
 Everything is a skill, in the `skills/<name>/SKILL.md` layout that Anthropic's
 own `example-plugin` recommends for new plugins over the legacy `commands/*.md`
-files. Four set how the agent works, fifteen are model-invoked knowledge, and
-five carry `argument-hint` and are invoked by name as slash commands.
-
-### Mode skills
+files. Four set how the agent works, sixteen are model-invoked knowledge, and
+six are invoked by name as slash commands. A task skill's argument hint is in
+`metadata.argument-hint`, not in a top-level `argument-hint`. The Agent Skills
+spec has no such field, and a strict client skips a skill that carries one.
+The price is that Claude Code no longer shows the hint after the command name.
 
 `using-donat` is the entry point, in the shape of superpowers' `using-superpowers`:
 it fires at the start of a donat conversation, picks the mode, routes to the
