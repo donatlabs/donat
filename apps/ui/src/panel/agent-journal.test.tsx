@@ -66,7 +66,7 @@ afterEach(() => {
 });
 
 describe('JournalScreen', () => {
-  it('lists the calls, newest first, with who made them and how they ended', async () => {
+  it('lists the calls in the engine’s order, with who made them and how they ended', async () => {
     const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
     renderAgent(<JournalScreen />);
     const rows = await screen.findAllByTestId('journal-call');
@@ -129,6 +129,40 @@ describe('JournalScreen', () => {
     expect(screen.getByTestId('journal-tiles').textContent).toContain('80% of calls');
     const byArgs = callsOf(sent, 'call_totals').map((call) => (call.arguments?.by as string[])[0]);
     expect(byArgs).toEqual(expect.arrayContaining(['status', 'tool']));
+  });
+
+  it('counts the tiles and the groups up to the same closed instant', async () => {
+    const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(<JournalScreen />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Totals' }));
+    await screen.findAllByTestId('journal-group');
+    const totals = callsOf(sent, 'call_totals').map((call) => call.arguments!);
+    const ends = new Set(totals.map((args) => args.to));
+    expect(ends.size).toBe(1);
+    expect(String([...ends][0])).toMatch(/:00\.000Z$/);
+  });
+
+  it('starts again from the first page when a filter changes', async () => {
+    const { sent } = stubMcp({
+      tools: JOURNAL_TOOLS,
+      calls: { ...answers, list_calls: (args) => ok({ calls: [CALL], next: args.after ? null : 'cursor-1' }) },
+    });
+    renderAgent(<JournalScreen />);
+    await screen.findByTestId('journal-calls');
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() => expect(callsOf(sent, 'list_calls').at(-1)?.arguments?.after).toBe('cursor-1'));
+    const trigger = screen.getByTestId('journal-status');
+    fireEvent.pointerDown(trigger, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(trigger, { button: 0 });
+    fireEvent.click(trigger);
+    const option = await screen.findByRole('option', { name: 'Refused' });
+    fireEvent.pointerDown(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(option, { button: 0 });
+    fireEvent.pointerUp(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseUp(option, { button: 0 });
+    fireEvent.click(option);
+    await waitFor(() => expect(callsOf(sent, 'list_calls').at(-1)?.arguments?.status).toBe('refused'));
+    expect(callsOf(sent, 'list_calls').at(-1)?.arguments?.after).toBeUndefined();
   });
 
   it('shows what the deployment declares, read-only', async () => {

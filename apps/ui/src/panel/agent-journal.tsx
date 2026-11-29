@@ -99,6 +99,13 @@ export function rangeStart(days: string, now: Date = new Date()): string | undef
   return start.toISOString();
 }
 
+/** Now, rounded down to the minute: the closed end both totals are counted up to. */
+export function minuteNow(now: Date = new Date()): string {
+  const at = new Date(now.getTime());
+  at.setUTCSeconds(0, 0);
+  return at.toISOString();
+}
+
 /** A duration as a person reads one. */
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return '–';
@@ -356,6 +363,9 @@ function Calls(): ReactElement {
                 {call.error_code ? <span className="font-mono text-xs text-muted-foreground">{call.error_code}</span> : null}
               </li>
             ))}
+            {page.data.calls.length === 0 ? (
+              <li className="p-6 text-center text-sm text-muted-foreground">Nothing more in this window.</li>
+            ) : null}
           </ul>
           <Pager
             label={`${page.data.calls.length} ${page.data.calls.length === 1 ? 'call' : 'calls'} ${cursors.length ? `on page ${cursors.length + 1}` : 'on this page'}`}
@@ -403,8 +413,13 @@ function Totals({ journal }: { journal: Journal | null }): ReactElement {
   const [by, setBy] = useState('tool');
   const [cursors, setCursors] = useState<string[]>([]);
   const after = cursors[cursors.length - 1];
-  const from = rangeStart(days);
-  const window = from ? { from } : {};
+  // Both counts end at the same closed instant: the panel's own calls are
+  // journalled too, so two open windows asked a moment apart disagree, and a
+  // group could read as more than 100% of the total. Choosing a grouping or a
+  // window moves the end for both.
+  const [asOf, setAsOf] = useState(() => minuteNow());
+  const from = rangeStart(days, new Date(asOf));
+  const window = { ...(from ? { from } : {}), to: asOf };
   const groupings = [...GROUPINGS, ...(journal?.recorded ?? []).map((name) => ({ value: name, label: name }))];
   const status = useToolCall<{ totals: Total[] }>('call_totals', { by: ['status'], ...window });
   const groups = useToolCall<{ totals: Total[]; next: string | null }>('call_totals', {
@@ -438,6 +453,7 @@ function Totals({ journal }: { journal: Journal | null }): ReactElement {
               if (!next) return;
               setBy(String(next));
               setCursors([]);
+              setAsOf(minuteNow());
             }}
             items={groupings}
           >
@@ -458,6 +474,7 @@ function Totals({ journal }: { journal: Journal | null }): ReactElement {
             onChange={(next) => {
               setDays(next);
               setCursors([]);
+              setAsOf(minuteNow());
             }}
           />
         </div>
@@ -535,7 +552,7 @@ function Totals({ journal }: { journal: Journal | null }): ReactElement {
                                 <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
                                   <span className="block h-full rounded-full bg-primary" style={{ width: `${Math.min(part, 100)}%` }} />
                                 </span>
-                                <span className="w-10 text-right text-xs text-muted-foreground tabular-nums">{Math.round(part)}%</span>
+                                <span className="w-10 text-right text-xs text-muted-foreground tabular-nums">{Math.round(Math.min(part, 100))}%</span>
                               </span>
                             </TableCell>
                           </TableRow>

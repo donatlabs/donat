@@ -50,6 +50,10 @@ root="$(cd "$here/../.." && pwd)"
 admin="${PG_URL:-postgresql://postgres:postgres@127.0.0.1:15432/postgres}"
 engine="${DONAT_BIN:-$root/target/debug/donat}"
 database="${E2E_DATABASE:-e2e_donat}"
+# Pasted into SQL as an identifier and into a URL, so a plain lower-case name.
+case "$database" in
+  *[!a-z0-9_]* | "") echo "E2E_DATABASE must be lower-case letters, digits and underscores: $database" >&2; exit 1 ;;
+esac
 url="${admin%/*}/$database"
 port="${E2E_PORT:-5180}"
 pidfile="${TMPDIR:-/tmp}/donat-e2e-engine-$port.pid"
@@ -81,16 +85,24 @@ seed() {
 }
 
 down() {
-  if [ -f "$pidfile" ]; then
-    kill "$(cat "$pidfile")" 2>/dev/null || true
-    rm -f "$pidfile"
-  fi
+  # The pid file before it was named by the port, for a stand an older copy
+  # of this script started on the default port.
+  local legacy="${TMPDIR:-/tmp}/donat-e2e-engine.pid"
+  for file in "$pidfile" $([ "$port" = 5180 ] && echo "$legacy"); do
+    if [ -f "$file" ]; then
+      kill "$(cat "$file")" 2>/dev/null || true
+      rm -f "$file"
+    fi
+  done
   # The port is released a moment after the process is asked to stop; the next
-  # `up` must not find it still held.
+  # `up` must not find it still held — nor answer its health check from an
+  # engine this script did not start.
   for _ in $(seq 1 40); do
     (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || return 0
     sleep 0.25
   done
+  echo "port $port is still held by a process this script did not start; pick another E2E_PORT" >&2
+  return 1
 }
 
 case "${1:-}" in
