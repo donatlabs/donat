@@ -1,0 +1,32 @@
+donat: release {{ .Release.Name }} in namespace {{ .Release.Namespace }}, image {{ include "donat.image" . }}
+
+  Service  {{ include "donat.fullname" . }}:{{ .Values.service.port }}
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  Ingress  {{ . }}
+{{- end }}
+{{- end }}
+  Metadata {{ .Values.metadata.source }}{{ if ne .Values.metadata.source "none" }} at {{ .Values.metadata.path }}{{ end }}
+{{- if .Values.migrations.enabled }}
+  Migrate  Job {{ include "donat.fullname" . }}-migrate{{ if include "donat.migrations.hooked" . }}, before every install and upgrade{{ end }}
+{{- end }}
+  Validate {{ if eq .Values.metadata.source "none" }}skipped (no metadata){{ else }}{{ .Values.validate.where }}{{ end }}
+
+Try it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "donat.fullname" . }} {{ .Values.service.port }}
+  curl -s localhost:{{ .Values.service.port }}/readyz
+
+A role comes from a verified token (DONAT_GRAPHQL_JWT_SECRET), an
+authentication hook (DONAT_GRAPHQL_AUTH_HOOK), the engine's own login
+(DONAT_AUTH_SESSION_KEY with login.enabled) or, for public reads,
+DONAT_GRAPHQL_UNAUTHORIZED_ROLE. With none of them the engine refuses to start.
+{{- if .Values.login.enabled }}
+
+The engine's own login is on at {{ include "donat.publicUrl" . }}. The first person
+is created from where the database already is, not over HTTP:
+
+  kubectl -n {{ .Release.Namespace }} exec -it deploy/{{ include "donat.fullname" . }} -- \
+    donat auth invite --email you@example.com --role <a role your metadata declares>
+
+It prints a one-time link at which they choose their password.
+{{- end }}

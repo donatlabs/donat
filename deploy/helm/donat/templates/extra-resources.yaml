@@ -1,0 +1,5 @@
+{{- /* Contains adapted third-party material; see THIRD_PARTY_NOTICES.md. */ -}}
+{{- range .Values.extraResources }}
+---
+{{ tpl (toYaml .) $ }}
+{{- end }}

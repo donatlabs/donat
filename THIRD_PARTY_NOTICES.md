@@ -170,3 +170,55 @@ translation of its.
   Python or Rust into this engine's Rust, renamed, retyped to donat's
   metadata, and changed as the register records. Each Rust file that holds
   translated code says so in one line near its top.
+
+### LiteLLM (MIT)
+
+The Helm chart in `deploy/helm/donat`, the Terraform module in
+`deploy/terraform/donat` (its `versions.tf`, the example's `versions.tf` and
+`providers.tf`, and the layout of its plan-only test) and the workflow
+`.github/workflows/deploy.yml` are adapted from LiteLLM
+(<https://github.com/BerriAI/litellm>, commit
+`6d8c2e009e512c0932b6577f0fa4dcbaff4528be`): its Helm chart
+`litellm/deploy/helm/litellm/`, its Terraform modules
+`litellm/deploy/terraform/litellm/` and the workflow
+`.github/workflows/test-terraform-modules.yml`. Everything under
+`litellm/enterprise/` in that repository is under a commercial license; it was
+not read and nothing from it is used. The chart carries a copy of this notice
+in `deploy/helm/donat/THIRD_PARTY_NOTICES.md`, so that a packaged chart has it.
+
+- Copyright (c) 2023 Berri AI
+- License: MIT. Full text below.
+- What was taken, from which files, each file's SHA-256, and what was
+  changed: register entries `LITELLM-HELM` and `PORT-2026-021` …
+  `PORT-2026-027` in
+  `knowledgebase/declarative-saas/reference-porting-register.md`.
+- These files were modified: the chart was cut down to one Deployment and
+  rewritten around donat's own behaviour (its `serve`, `migrate` and
+  `validate` commands, `/readyz` and `/healthz`, the two-phase stop, Secrets
+  by reference only). The model configuration, master key, admin UI, cache,
+  metrics and autoscaler integrations were not carried over. Each adapted file
+  says so in one line near its top.
+
+```text
+MIT License
+
+Copyright (c) 2023 Berri AI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

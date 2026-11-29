@@ -1,0 +1,233 @@
+# donat Helm chart
+
+Runs the donat engine on Kubernetes: one Deployment of `donat serve`, and a
+Job that migrates and validates before every install and upgrade. The
+Terraform module in [`deploy/terraform/donat`](../../terraform/donat) installs
+this chart with the same inputs.
+
+What a release does, in order:
+
+1. **Migrate** (pre-install / pre-upgrade hook Job): the engine's own `donat.*`
+   schema from the image, then the application's SQL migrations, then the
+   Process revisions and event-trigger DDL the metadata implies.
+2. **Validate** (`donat validate`, last step of that Job by default): the
+   metadata against the schema as it now is, and every credential the
+   metadata names resolved from the environment. A failure stops the release
+   before any running replica is replaced.
+3. **Serve**: the Deployment reads the metadata at boot and runs no DDL.
+
+There is no admin role, no admin secret and no management API, so the chart
+has none of them to configure. A role comes from a verified token, an
+authentication hook or the engine's own login, and nothing in the chart grants
+one.
+
+## Before installing: one Secret
+
+Credentials are referenced by name and never placed in values. Create a
+Secret whose keys are the engine's environment variables:
+
+```sh
+kubectl create secret generic donat \
+  --from-literal=DONAT_DATABASE_URL='postgresql://donat:…@db:5432/donat?sslmode=require' \
+  --from-literal=DONAT_AUTH_SESSION_KEY="$(openssl rand -base64 48)"
+```
+
+Put in it whatever this deployment uses: `DONAT_GRAPHQL_JWT_SECRET`,
+`DONAT_CREDENTIAL_KEY`, `DONAT_FILE_SIGNING_SECRET`, `DONAT_S3_KEY` /
+`DONAT_S3_SECRET`, `DONAT_SSO_*_CLIENT_SECRET`, and every variable a
+`value_from_env:` in the metadata names. A key that is missing fails
+`donat validate` with the variable named. A credential that already lives
+under another key of another Secret is wired one by one with `secrets.env`.
+
+The engine refuses to boot unless it can resolve a session: a JWT
+configuration, an authentication hook, the engine's own login, or
+`DONAT_GRAPHQL_UNAUTHORIZED_ROLE` for public reads.
+
+## Install
+
+```sh
+helm install donat deploy/helm/donat -f my-values.yaml
+helm test donat        # the Service answers /readyz with 200
+```
+
+## Metadata and migrations
+
+Both come from one of three places (`metadata.source`,
+`migrations.application.source`):
+
+| Source | What it means |
+|---|---|
+| `none` | No metadata (the engine serves nothing of an application's), or no application migrations. |
+| `configMap` | Rendered from `files` (path to content), or a ConfigMap you manage (`existingConfigMap`). |
+| `image` | Baked into your own image at `path`. |
+
+**From values.** Nested paths keep their directories, so `!include` resolves
+as it does on disk:
+
+```yaml
+metadata:
+  source: configMap
+  files:
+    version.yaml: |
+      version: 3
+    databases/databases.yaml: |
+      - name: default
+        kind: postgres
+        configuration:
+          connection_info:
+            database_url:
+              from_env: DONAT_DATABASE_URL
+        tables: "!include default/tables/tables.yaml"
+migrations:
+  application:
+    source: configMap
+    files:
+      V20261129000000__note.sql: |
+        create table public.note (id uuid primary key, body text not null);
+```
+
+From a checkout, per file:
+`--set-file 'metadata.files.databases/databases\.yaml=metadata/databases/databases.yaml'`.
+The Terraform module reads a whole directory for you. A ConfigMap holds at
+most 1 MiB, and so does the Helm release record that carries these values.
+
+**Baked into an image**, which versions the engine, the schema and the
+metadata together and has no size limit:
+
+```dockerfile
+FROM ghcr.io/donatlabs/donat:0.9.0
+COPY metadata/   /srv/app/metadata/
+COPY migrations/ /srv/app/migrations/
+```
+
+```yaml
+image:
+  repository: registry.example.com/my-app
+  tag: "2026.11.29"
+metadata:
+  source: image
+  path: /srv/app/metadata
+migrations:
+  application:
+    source: image
+    path: /srv/app/migrations
+```
+
+A metadata or migration change in values rolls the replicas, because the
+engine reads both at boot only; in image mode the new tag does that.
+
+With several Postgres sources, list them in `metadata.sources` and each one
+gets its Process revisions deployed and its own `validate`.
+
+## The engine's own login
+
+Set `login.enabled: true` when the Secret holds `DONAT_AUTH_SESSION_KEY`. The
+chart then sets `DONAT_AUTH_PUBLIC_URL`, the origin a browser uses: either
+`login.publicUrl`, or the single ingress host (https when it is under
+`ingress.tls`). Naming two different origins is refused. The engine refuses
+to boot with the URL and no key, and with the key and no URL, so the switch
+has to match the Secret.
+
+The first person is created from where the database already is, never over
+HTTP:
+
+```sh
+kubectl exec -it deploy/donat -- donat auth invite --email you@example.com --role operator
+```
+
+## Stopping and probes
+
+On `SIGTERM` the engine answers `/readyz` with `503 DRAINING` and keeps
+serving for `shutdown.readinessDelaySeconds` (default 5), then stops accepting
+and drains for up to `shutdown.graceSeconds` (default 25). The chart sets
+`terminationGracePeriodSeconds` to delay + grace + 10 so the drain finishes
+before `SIGKILL`, and refuses a value that does not exceed delay + grace.
+
+Readiness is `/readyz`, liveness and startup are `/healthz`. Neither probes
+the database, so a database blip neither empties the rotation nor
+restart-loops the replicas. Pointing liveness and readiness at one path, or
+liveness at `/readyz`, is refused at render time.
+
+## Hardening
+
+The pod runs as uid 10001 with a read-only root filesystem, no privilege
+escalation, every capability dropped and the `RuntimeDefault` seccomp profile.
+`/tmp` is a small `emptyDir`. Neither the engine nor the Job mounts a
+ServiceAccount token: none of them calls the Kubernetes API.
+
+## Scaling
+
+Replicas are safe side by side: cron, event delivery, file collection and
+Process transitions claim their rows with `FOR UPDATE SKIP LOCKED`.
+`autoscaling` adds a CPU/memory HorizontalPodAutoscaler and
+`podDisruptionBudget` a budget (`maxUnavailable: 1` when neither bound is
+given).
+
+The engine has no `/metrics` endpoint yet, so the chart ships no
+ServiceMonitor; logs are structured (`logFormat: json`) with the caller's
+`x-request-id` as a field.
+
+## Values
+
+| Value | Default | Meaning |
+|---|---|---|
+| `image.repository` / `tag` / `digest` / `pullPolicy` | `ghcr.io/donatlabs/donat` / appVersion / `""` / `IfNotPresent` | The image every container runs; a digest pins the bytes. |
+| `imagePullSecrets` | `[]` | |
+| `secrets.existingSecret` | `donat` | Secret whose every key becomes an environment variable. Needs `DONAT_DATABASE_URL`. |
+| `secrets.extraSecrets` | `[]` | More Secrets wired the same way. |
+| `secrets.env` | `{}` | `NAME: {secretName, key}` for single variables from other Secrets. |
+| `env` | `{}` | Plain, non-secret `DONAT_*` settings. Credential-looking names and chart-owned names are refused. |
+| `envConfigMaps` | `[]` | ConfigMaps of non-secret settings, as environment. |
+| `logFormat` | `json` | `DONAT_LOG_FORMAT`: `json` or `text`. |
+| `login.enabled` | `false` | The Secret holds `DONAT_AUTH_SESSION_KEY`; set `DONAT_AUTH_PUBLIC_URL`. |
+| `login.publicUrl` | `""` | The browser origin; derived from the single ingress host when empty. |
+| `metadata.source` | `none` | `none`, `configMap` or `image`. |
+| `metadata.path` | `/etc/donat/metadata` | Where the engine reads it (in your image, for `image`). |
+| `metadata.files` | `{}` | `configMap`: relative path to content. |
+| `metadata.existingConfigMap` / `existingConfigMapItems` | `""` / `[]` | `configMap`: a ConfigMap you manage, and where each key lands. |
+| `metadata.sources` | `[]` | Sources to deploy and validate; empty means the only Postgres source. |
+| `migrations.enabled` | `true` | Render the migration Job. |
+| `migrations.engineDir` | `/usr/share/donat/migrations` | The engine's own migrations, in the image. |
+| `migrations.application.source` / `path` / `files` / `existingConfigMap` | `none` / `/etc/donat/migrations` / `{}` / `""` | The application's SQL migrations, as for metadata (a flat directory). |
+| `migrations.processRevisions` | `true` | Deploy Process revisions and event-trigger DDL after the schema. |
+| `migrations.hooks.helm.enabled` / `weight` | `true` / `"0"` | Run the Job as a Helm pre-install / pre-upgrade hook. |
+| `migrations.hooks.argocd.enabled` | `false` | Run it as an Argo CD PreSync hook. |
+| `migrations.backoffLimit` / `activeDeadlineSeconds` / `ttlSecondsAfterFinished` | `2` / `900` / `600` | Retries, the wall-clock budget across them, cleanup. |
+| `migrations.serviceAccountName` | `""` | The Job's account; `default` while the chart creates the engine's. |
+| `migrations.resources`, `podAnnotations`, `podLabels`, `jobAnnotations`, `nodeSelector`, `tolerations`, `affinity` | | The Job pod. `resources` also sizes the validate init container. |
+| `validate.where` | `job` | `job`, `initContainer`, `both` or `none`. `job` needs `migrations.enabled`. |
+| `database.sslRootCert.secretName` / `configMapName` / `key` | `""` / `""` / `ca.crt` | A private CA bundle for `verify-ca` / `verify-full`; replaces the host trust store. |
+| `panel.enabled` | `true` | Serve the platform panel from the image on the same origin. |
+| `replicaCount` | `2` | When autoscaling is off. |
+| `extraArgs` | `[]` | Arguments after `donat serve`. |
+| `shutdown.readinessDelaySeconds` / `graceSeconds` | `5` / `25` | The two-phase stop. |
+| `shutdown.terminationGracePeriodSeconds` | delay + grace + 10 | Must exceed delay + grace. |
+| `readinessProbe` / `livenessProbe` / `startupProbe` | `/readyz` / `/healthz` / `/healthz` | |
+| `resources` | 100m / 128Mi requested, 512Mi limit | |
+| `podSecurityContext` / `securityContext` | non-root, read-only root, no capabilities | |
+| `tmpSizeLimit` | `64Mi` | The `/tmp` emptyDir. |
+| `serviceAccount.create` / `name` / `annotations` / `automount` | `true` / `""` / `{}` / `false` | |
+| `podAnnotations`, `podLabels`, `deploymentAnnotations`, `strategy`, `minReadySeconds`, `priorityClassName` | | `podLabels` cannot set a selector label. |
+| `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints` | | |
+| `extraVolumes`, `extraVolumeMounts`, `extraInitContainers`, `extraContainers` | `[]` | |
+| `service.type` / `port` / `annotations` | `ClusterIP` / `8080` / `{}` | |
+| `autoscaling.enabled` / `minReplicas` / `maxReplicas` / `targetCPUUtilizationPercentage` / `targetMemoryUtilizationPercentage` / `behavior` | `false` / `2` / `10` / `75` / `null` / `{}` | |
+| `podDisruptionBudget.enabled` / `minAvailable` / `maxUnavailable` | `false` / `null` / `null` | |
+| `ingress.enabled` / `className` / `annotations` / `hosts` / `tls` | `false` / `""` / `{}` / `[]` / `[]` | Every path of every host to the one Service. |
+| `extraResources` | `[]` | Extra manifests, templated against the release. |
+
+`values.schema.json` checks the shapes; the templates refuse the combinations
+that are wrong in a way a schema cannot see.
+
+## Checking a change to the chart
+
+```sh
+helm lint deploy/helm/donat
+helm lint deploy/helm/donat -f deploy/helm/donat/ci/full-values.yaml
+helm template t deploy/helm/donat -f deploy/helm/donat/ci/full-values.yaml | kubeconform -strict -summary
+```
+
+CI runs the same, plus the refusals above, in `.github/workflows/deploy.yml`.
+
+Parts of this chart are adapted from third-party material; see
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

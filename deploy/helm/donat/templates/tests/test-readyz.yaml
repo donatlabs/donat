@@ -1,0 +1,47 @@
+{{- /*
+`helm test`: the Service answers `/readyz` with 200 READY, which is what a
+replica says while it wants traffic. Runs the engine image, which carries curl.
+*/ -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "donat.fullname" . }}-test-readyz
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  {{- with .Values.podSecurityContext }}
+  securityContext:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  containers:
+    - name: readyz
+      image: {{ include "donat.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with .Values.securityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      command:
+        - curl
+        - --fail
+        - --silent
+        - --show-error
+        - --max-time
+        - "10"
+        - http://{{ include "donat.fullname" . }}:{{ .Values.service.port }}/readyz
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          memory: 64Mi

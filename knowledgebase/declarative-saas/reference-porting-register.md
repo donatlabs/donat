@@ -56,6 +56,7 @@ register does not waive upstream obligations.
 | RRULE-0.14.0 | crates.io package `rrule` 0.14.0 | compiled dependency; RFC 5545 `RRULE` parsing, validation, and occurrence iteration only, with `default-features = false` so neither the `cli-tool` binary nor the deprecated `exrule` handling is built | MIT OR Apache-2.0; Donat selects Apache-2.0 | compiled dependency only; no upstream source is copied. The expansion is driven over naive wall-clock time and the zone is resolved by Donat, so the library's own DST behaviour never runs; the pre-expansion boundedness arithmetic, the declared DST policy, and the refusal of anything that would read the machine's timezone are Donat-owned | `crates/connectors/src/local/recurrence.rs::recurrence_rejects_unbounded_rules` |
 | WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/{markdown.py,index_backend.py,schema_indexer.py,store.py,cli.py}`, `core/wren/src/wren/context_adapter.py`, `core/wren/src/wren/mcp_server.py`, `core/wren/src/wren/skills_content/usage/SKILL.md`, `core/wren/src/wren/skills_content/usage/references/memory.md` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…009 and PORT-2026-010…013; interface reference for the context tools' names, arguments and result keys (`WRENAI-CONTEXT-TOOLS`) and for the write tool's (`WRENAI-STORE-QUERY`); behaviour reference `WRENAI-STORE-SOURCE`; no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; `crates/server/src/mcp/context` tests, `crates/conformance/tests/it/mcp_context.rs` and `crates/conformance/tests/it/mcp_stored_queries.rs` |
 | WRENAI-METRICS | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-core/core/src/mdl/{cube.rs,lineage.rs}`, `core/wren-core-base/manifest-macro/src/lib.rs`, `core/wren/src/wren/{mcp_server.py,cube_cli.py}`, `core/wren/src/wren/memory/schema_indexer.py` (cube blocks); behaviour only: `core/wren-core-base/src/mdl/builder.rs`, `core/wren/src/wren/{context.py,_json_values.py}`, `core/wren-mdl/mdl.schema.json` | Apache-2.0 (root `LICENSE` path map) | source-level translation of the functions in PORT-2026-014…020; SQL generation and filter rendering re-implemented against donat's IR with the reference as behaviour only (`WRENAI-METRICS-SQL`); no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/cubes.rs`, `crates/schema/src/metrics.rs`, `crates/server/src/mcp/metrics.rs` tests; `crates/conformance/tests/it/mcp_metrics.rs` |
+| LITELLM-HELM | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/deploy/helm/litellm/` (chart), `litellm/deploy/terraform/litellm/` (README, `aws/versions.tf`, `aws/examples/default/{providers,versions}.tf`, `aws/tests/images.tftest.hcl`), `.github/workflows/test-terraform-modules.yml` | MIT (root `LICENSE`, "Copyright (c) 2023 Berri AI"); `litellm/enterprise/` is under a commercial license and was not read | source-level adaptation of deploy artefacts in PORT-2026-021…027: structure, helper templates, values layout and comments, rewritten around donat's commands, endpoints and drain; no engine code; no file in the chart or module names the upstream except its notice | `scripts/check_helm_chart.py` and `deploy/terraform/donat/tests/values.tftest.hcl`, run by `.github/workflows/deploy.yml` |
 
 ## Verified behavior references
 
@@ -1177,6 +1178,241 @@ executed.
   `query_cube_order_and_truncated.yaml`, and the refusals of
   `query_cube_refusals_have_exact_text`.
 - Reviewer: as PORT-2026-014
+
+### The deploy artefacts, PORT-2026-021 … 027
+
+The Helm chart, the Terraform module and their CI workflow
+([[operations/decisions/008-a-cluster-deployment-is-a-chart-that-refuses-what-the-engine-would]])
+adapt `LITELLM-HELM`. These are deploy files, not engine code, so the
+"red test" field names the mechanical check that holds each one, and that
+check was written with the file, not before it. Every source file was read
+and hashed from the read-only checkout on 2026-11-29 after
+`git sparse-checkout add '/litellm/deploy/*'`; the workflow was read with
+`git show HEAD:.github/workflows/test-terraform-modules.yml`. Nothing in the
+checkout was executed. `litellm/enterprise/` was not opened. Each adapted
+file carries `Contains adapted third-party material; see
+THIRD_PARTY_NOTICES.md.` and nothing more specific; the chart ships its own
+copy of the notice so a packaged chart carries it.
+
+Green evidence shared by all seven, on 2026-11-29 (helm v4.3.2, kubeconform
+v0.7.0, terraform v1.9.8, hashicorp/helm provider v3.3.0):
+`python3 scripts/check_helm_chart.py` printed `helm lint` clean for both
+values files, `kubeconform` `Valid: 5, Invalid: 0` for the defaults and
+`Valid: 12, Invalid: 0` for `ci/full-values.yaml`, and `24 refusal and render
+cases hold`. In `deploy/terraform/donat`, `terraform fmt -recursive -check`
+exited 0, `terraform validate` printed `Success! The configuration is valid.`,
+and `terraform test` printed `6 passed, 0 failed`. `terraform validate` in
+`examples/default` printed the same success line.
+
+### PORT-2026-021 — chart metadata and ignore list
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/deploy/helm/litellm/Chart.yaml
+  (SHA-256: 82a6eb95a98ccbc60a388d8d6c567066ffc171b7f5a837cc226ec35501505200);
+  litellm/deploy/helm/litellm/.helmignore
+  (SHA-256: 004332a708e44ab8f17bd33bd32bbde6034d49109f452858a143bdffb6913b36)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md "LiteLLM (MIT)" and
+  deploy/helm/donat/THIRD_PARTY_NOTICES.md
+- Destination: deploy/helm/donat/Chart.yaml, deploy/helm/donat/.helmignore
+- Adaptation: `.helmignore` kept, except that `/tests/` is dropped because the
+  chart has no helm-unittest suite. In `Chart.yaml`, only the shape is kept
+  (`apiVersion: v2`, `type: application`, the image-source annotation). Name,
+  description, versions, `kubeVersion`, home, sources and keywords are
+  donat's. `appVersion` is the latest engine tag, `0.9.0`.
+- Red test: `scripts/check_helm_chart.py` (`helm lint`, both values files)
+- Green evidence: shared, above
+- Reviewer: pending (the independent review of the whole feature range)
+
+### PORT-2026-022 — values layout, schema and the full CI values
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/deploy/helm/litellm/values.yaml
+  (SHA-256: 032b75af7525f75f8fbf10dde67121cb16d11cd1c5d37c73f76e1a1b2c3de098);
+  litellm/deploy/helm/litellm/values.schema.json
+  (SHA-256: d14170ef8f6cb86881c09912e8a009bf93eea99461bf6ff35b75526dc95944fa);
+  litellm/deploy/helm/litellm/ci/test-values.yaml
+  (SHA-256: ef1f7edbbc76f21aa51d1dedcdcb997cb2a1e627dfa3aecbf8e4576d0b46b932)
+- License: MIT; notice as PORT-2026-021
+- Destination: deploy/helm/donat/values.yaml, deploy/helm/donat/values.schema.json,
+  deploy/helm/donat/ci/full-values.yaml
+- Adaptation: kept the `image` block (`repository`, `tag` falling back to
+  appVersion, `digest` pinning the bytes) and its schema, `imagePullSecrets`,
+  the migration Job's `hooks.helm` / `hooks.argocd` switch,
+  `activeDeadlineSeconds` with the reasoning for it, `serviceAccountName`
+  with the hook-ordering explanation, `podAnnotations` (the Istio sidecar
+  example), and the PDB fallback wording. The schema keeps the draft-07 shape
+  and the `image` rules; every other property is donat's. Everything else is
+  donat's: `secrets` (Secret references only), `env` with its refused names,
+  `login`, `metadata` and `migrations.application` with three sources,
+  `validate.where`, `database.sslRootCert`, `panel`, `shutdown`, the probes
+  on `/readyz` and `/healthz`, and non-empty hardening defaults (upstream
+  ships them empty). Not carried over: componentized/monolith modes, master
+  key, model configuration, Redis, connection pool, KEDA, metrics server,
+  collector, billing metrics, Lens, the admin UI. The CI values file keeps
+  only its purpose (one file that switches everything on for a render) and
+  is rewritten for donat.
+- Red test: `scripts/check_helm_chart.py` (lint and render with
+  `ci/full-values.yaml`; the `metadata.source=bogus` and
+  `validate.where=sometimes` refusals come from the schema)
+- Green evidence: shared, above
+- Reviewer: pending
+
+### PORT-2026-023 — helper templates
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/deploy/helm/litellm/templates/_helpers.tpl
+  (SHA-256: dcb7ed5c18d07165d7413d53911911f52b6b0d7179e3af77f0d0c567c486f4be)
+- License: MIT; notice as PORT-2026-021
+- Destination: deploy/helm/donat/templates/_helpers.tpl
+- Adaptation: kept and renamed `name`, `fullname` (plus the common
+  "release name already contains the chart name" rule), `image`,
+  `commonLabels` (plus `app.kubernetes.io/version`), one `selectorLabels`,
+  `serviceAccountName`, the migration Job's ServiceAccount fallback to
+  `default` (with its reasoning), the `podLabels` selector-collision refusal,
+  and `envFrom`, which now takes `envConfigMaps`, `secrets.existingSecret`
+  and `secrets.extraSecrets`. The PDB helper moved into its template
+  (PORT-2026-026). New and donat's own: `donat.checks` (every render-time
+  refusal), `donat.publicUrl` (`DONAT_AUTH_PUBLIC_URL`, named once),
+  `donat.env` (keeps `DONAT_METADATA_DIR` out of the Job), the file-key and
+  ConfigMap/volume helpers, `donat.hookAnnotations`, and
+  `donat.terminationGracePeriodSeconds` (delay + grace + 10). Every
+  LiteLLM-specific helper was left out.
+- Red test: `scripts/check_helm_chart.py`, the 18 refusal cases
+- Green evidence: shared, above
+- Reviewer: pending
+
+### PORT-2026-024 — the workload: Deployment, Service, HPA
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/deploy/helm/litellm/templates/_workload.tpl
+  (SHA-256: 1e5779600b8a9468282b7969a2314bc618c43a730cf940168ff86c3071837f37),
+  through templates/monolith/deployment.yaml
+  (SHA-256: cd702995d55653628d0e02af8048d89de8d91fa2b42dd9a0b2a1f881525b0f44),
+  templates/monolith/service.yaml
+  (SHA-256: 753d4eb74867624bdb53e580850bf43abc4c7baa0aad26600301b992e5535865) and
+  templates/monolith/hpa.yaml
+  (SHA-256: 0be5d5a7f8f4f30284b9e20aa7c499e7f655dd3d419b80806af38ec9d20631b4)
+- License: MIT; notice as PORT-2026-021
+- Destination: deploy/helm/donat/templates/deployment.yaml, service.yaml, hpa.yaml
+- Adaptation: kept the Deployment's shape (replicas omitted under an
+  autoscaler, `minReadySeconds`, `strategy`, the config checksum annotation,
+  ServiceAccount and token automount, pod and container security context,
+  `extraInitContainers` / `extraContainers` through `tpl`, scheduling fields,
+  the grace period), the Service, and the HPA's CPU and memory metrics.
+  Changed: one container running `donat serve` on 8080; the checksums cover
+  the metadata and migration files, because the engine reads both at boot;
+  an optional `validate` init container; the metadata, CA and `/tmp`
+  volumes; `terminationGracePeriodSeconds` is always set, from the shutdown
+  pair. Not carried over: the metrics and collector sidecars, KEDA, the
+  request- and token-rate HPA metrics, the metrics Service and the
+  ServiceMonitor (the engine has no `/metrics` yet).
+- Red test: `scripts/check_helm_chart.py` (`terminationGracePeriodSeconds:
+  40`, `path: /readyz`, `readOnlyRootFilesystem: true`,
+  `DONAT_METADATA_DIR` present in the Deployment, kubeconform on both renders)
+- Green evidence: shared, above
+- Reviewer: pending
+
+### PORT-2026-025 — the migration Job
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/deploy/helm/litellm/templates/migrations-job.yaml
+  (SHA-256: 2d117e387471d3a59436f086083676a90cea8ba5cb33a34731bf6a58467c8c64)
+- License: MIT; notice as PORT-2026-021
+- Destination: deploy/helm/donat/templates/migrations-job.yaml (and the
+  donat-only deploy/helm/donat/templates/configmaps.yaml it mounts)
+- Adaptation: kept the Helm pre-install/pre-upgrade hook with
+  `before-hook-creation`, the alternative Argo CD PreSync hook,
+  `backoffLimit`, `ttlSecondsAfterFinished` (left out under Argo CD),
+  `activeDeadlineSeconds`, the merged pod labels, `restartPolicy: Never`,
+  and no ServiceAccount token. Changed: one container whose script runs
+  `donat migrate` over the engine's migrations, then the application's, then
+  `donat migrate --metadata-dir` for Process revisions and event-trigger
+  DDL (one per listed source), then `donat validate`. The environment is
+  the engine's, without `DONAT_METADATA_DIR`. New: the hook-scoped
+  ConfigMap copies (weight `-10`, deleted after the hooks succeed). Without
+  them the hook could not mount metadata the same release creates. Not
+  carried over: the control-plane mode, the Prisma command, command/args
+  overrides.
+- Red test: `scripts/check_helm_chart.py` (`DONAT_METADATA_DIR` absent from
+  the Job; full render validated by kubeconform)
+- Green evidence: shared, above
+- Reviewer: pending
+
+### PORT-2026-026 — ServiceAccount, PDB, Ingress, NOTES, extra resources, README
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: templates/serviceaccount.yaml
+  (SHA-256: dc9cd93cc2ec03a7f4ead7553afa4323142c08ed181bc3bcbd1c2d690cfd1ae6);
+  templates/monolith/poddisruptionbudget.yaml
+  (SHA-256: b2b09d235de67191a678ab19f6fb899e4a3b3faaa2a55fec0b9a09bbf06578fb)
+  with the `litellm.pdb` helper in `_helpers.tpl` (hash above);
+  templates/ingress.yaml
+  (SHA-256: 0e5cfa7b8de663362475b4b1e62db1e7efc979df2625759af0e1bda6f8c0d925);
+  templates/NOTES.txt
+  (SHA-256: fc29503c39fb1aa194db26f771ca3cf0d573e9224dbedb173d410d670ce44a73);
+  templates/extra-resources.yaml
+  (SHA-256: 76da7b05530b0069db8da805e9757f088eff0c05c5bbe86096bc321373e9799e);
+  README.md
+  (SHA-256: bb4145dce2cdc1918bec5d5a3f43bdd73520fd2a5c0224686d1165c8a1ff670b);
+  all under litellm/deploy/helm/litellm/
+- License: MIT; notice as PORT-2026-021
+- Destination: deploy/helm/donat/templates/serviceaccount.yaml,
+  poddisruptionbudget.yaml, ingress.yaml, NOTES.txt, extra-resources.yaml;
+  deploy/helm/donat/README.md
+- Adaptation: one ServiceAccount, not three. The PDB keeps its
+  minAvailable-wins rule, its explicit-zero handling and its
+  `maxUnavailable: 1` fallback. The Ingress keeps its className,
+  annotations and TLS passthrough and the monolith catch-all; donat's routes
+  are one server on one origin, so every host gets `/` to the one Service,
+  and the per-component paths, controller-specific path types and
+  `extraPaths` are gone. NOTES keeps only the release line and the
+  port-forward; the rest is donat's (how a role is established, the first
+  person by `donat auth invite`). `extra-resources.yaml` is verbatim apart
+  from its marker. The README keeps only a section order (install, then
+  modes, then testing), and its text is donat's.
+- Red test: `scripts/check_helm_chart.py` (`ingress.enabled` with no host is
+  refused; the full render with PDB, Ingress and extra resources is
+  validated by kubeconform)
+- Green evidence: shared, above
+- Reviewer: pending
+
+### PORT-2026-027 — Terraform module layout, its test and the CI workflow
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/deploy/terraform/litellm/README.md
+  (SHA-256: 55d6e792949b5e90ecca02b4d67a01c21dcf6ddf657fa0339f57cabc9271f47f);
+  litellm/deploy/terraform/litellm/aws/versions.tf and
+  aws/examples/default/versions.tf (identical; SHA-256:
+  cb6690cd1d39468eb2bb8f0136b230b445a0e9501f5deb4b1f5fc1691ad02c1d);
+  aws/examples/default/providers.tf
+  (SHA-256: 166a2a784dc04b383dbc6b2c1182c0bc562bec16e0fb0843730146736edaec8b);
+  aws/tests/images.tftest.hcl
+  (SHA-256: 099ca3d23dda275d1892ea37d770ff87e8193e17ef78cd6c814b568048070eec);
+  .github/workflows/test-terraform-modules.yml
+  (SHA-256: d4451ccffc71d6ee721f2e4da23346b9cc25102ad530d7870ba2c4c212067b26)
+- License: MIT; notice as PORT-2026-021. (`litellm/deploy/terraform/provider/`
+  carries its own Apache-2.0 `LICENSE` and was not used.)
+- Destination: deploy/terraform/donat/versions.tf,
+  deploy/terraform/donat/examples/default/{versions,providers}.tf,
+  deploy/terraform/donat/tests/values.tftest.hcl, .github/workflows/deploy.yml
+- Adaptation: the upstream modules build AWS ECS and GCP Cloud Run stacks,
+  and none of their resources is used. Kept: the principle that the module
+  configures no provider and the example root does (with the reason, in
+  `providers.tf`); `required_version = ">= 1.9.0"`; the `examples/default`
+  layout; plan-only `terraform test` runs against `mock_provider` with
+  `expect_failures` for refused inputs; and the CI steps (`fmt -recursive
+  -check -diff`, `init -backend=false -input=false`, `validate`, `test`,
+  path filters, `concurrency`, read-only permissions). Changed: the one
+  provider is `hashicorp/helm` `>= 3.0.0, < 4.0.0`, and the module is one
+  `helm_release` of the chart. `main.tf`, `variables.tf` and `outputs.tf`
+  are donat's, and so are the six test runs. The workflow adds a Helm job
+  that runs `scripts/check_helm_chart.py` after installing kubeconform, and
+  validates the example as well as the module.
+- Red test: `deploy/terraform/donat/tests/values.tftest.hcl` (six runs,
+  among them `a_credential_is_not_a_plain_setting`, `metadata_has_one_source`
+  and `login_needs_an_origin`)
+- Green evidence: shared, above
+- Reviewer: pending
 
 ### Not ported
 

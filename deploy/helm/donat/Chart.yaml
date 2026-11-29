@@ -1,0 +1,20 @@
+apiVersion: v2
+name: donat
+description: >-
+  The donat engine on Kubernetes: a GraphQL, REST and MCP engine over Postgres,
+  configured at deploy time by SQL migrations and YAML metadata. One Deployment
+  of `donat serve`, and a pre-install/pre-upgrade Job that migrates and
+  validates before any replica is replaced.
+type: application
+version: 0.1.0
+appVersion: "0.9.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/donatlabs/donat
+sources:
+  - https://github.com/donatlabs/donat
+keywords:
+  - graphql
+  - postgres
+  - mcp
+annotations:
+  org.opencontainers.image.source: "https://github.com/donatlabs/donat"

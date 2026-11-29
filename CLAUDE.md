@@ -41,6 +41,7 @@ conformance harness (`crates/conformance`).
 | `crates/testkit` | Test stand + the `*_test.yaml` runner behind `donat test`; the stubs and matching `crates/conformance` shares |
 | `crates/conformance` | Native conformance harness + fixtures (the conformance source of truth) |
 | `apps/ui` | Platform UI (`@refinest/*` + React) over the engine's GraphQL. Its own npm project, outside the Cargo workspace and `make test`. Not an admin surface — an ordinary role rendered; see `knowledgebase/platform/decisions/001-*` |
+| `deploy/helm/donat`, `deploy/terraform/donat` | Helm chart (`serve`, plus a pre-upgrade Job that migrates and validates) and the Terraform module that installs it; checked by `scripts/check_helm_chart.py` and `terraform test` in `.github/workflows/deploy.yml` |
 | `examples/pethub` | Petshop composed unchanged (`extends:`) plus a platform layer: tenancy, in-tenant grants, plan ceilings |
 | `knowledgebase/` | Design notes and ADRs (Obsidian-style, see `_index.md`) |
 | `PLAN.md` | Architecture, milestones, decision log |

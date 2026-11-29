@@ -1,0 +1,79 @@
+# Contains adapted third-party material; see THIRD_PARTY_NOTICES.md.
+#
+# The Helm chart and the Terraform module are declarations too, and a broken
+# one is refused here rather than on somebody's cluster. Neither needs Rust or
+# Postgres, so this is its own workflow, run only when they change.
+name: Deploy artifacts
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "deploy/helm/**"
+      - "deploy/terraform/**"
+      - "deploy/metadata/**"
+      - "scripts/check_helm_chart.py"
+      - ".github/workflows/deploy.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "deploy/helm/**"
+      - "deploy/terraform/**"
+      - "deploy/metadata/**"
+      - "scripts/check_helm_chart.py"
+      - ".github/workflows/deploy.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helm:
+    name: Helm chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KUBECONFORM_VERSION: v0.7.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Install kubeconform
+        run: |
+          curl -sSfL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin kubeconform
+      # Lint and render with the default and the full values, validate the
+      # output against the Kubernetes schemas, and check that every refusal
+      # (a credential in values, both probes on one path, a grace period
+      # shorter than the drain, ...) still refuses.
+      - name: Lint, render, refuse
+        run: python3 scripts/check_helm_chart.py
+
+  terraform:
+    name: Terraform module
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+      - name: fmt
+        working-directory: deploy/terraform
+        run: terraform fmt -recursive -check -diff
+      - name: Module - init, validate, test
+        working-directory: deploy/terraform/donat
+        # The tests are plan-only against a mocked provider: no cluster, no
+        # credentials, no API call.
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test
+      - name: Example - init, validate
+        working-directory: deploy/terraform/donat/examples/default
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
