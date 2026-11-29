@@ -1241,14 +1241,27 @@ executed.
 - Destination: crates/server/src/auth/device.rs (user code, its normal form,
   the stored form of the device code), crates/server/src/auth/oauth.rs (the
   device-code grant at the token endpoint)
-- Adaptation: **planned, not landed** when this record was written. Decided
-  before the code: the wire protocol is RFC 8628 (device authorization
-  grant), which MCP clients and command-line tools already speak, rather than
-  the upstream's own start/poll endpoints; what is translated is the user
-  code (eight characters of an alphabet without look-alikes, shown as
-  `XXXX-XXXX`, compared after upper-casing and dropping separators), the
-  hashing of the secret half, and the per-address start limit (30 a minute).
-- Red test: crates/conformance/tests/it/mcp_oauth.rs (named when landed)
+- Adaptation: the record was written before the code (commit 971541c, before
+  0eb5db2). The wire protocol is RFC 8628 (device authorization grant) rather
+  than the upstream's own start and poll endpoints; what is translated is the
+  user code — eight characters of an alphabet without look-alikes, drawn
+  without modulo bias, shown as `XXXX-XXXX`, compared after upper-casing and
+  dropping everything that is not a letter or digit — the SHA-256 stored form
+  of the secret half, and the per-address start limit, 30 a minute, for which
+  the throttle gained a per-key window. Changed: a poll that presents a real
+  device code from its own client is taken back off the token endpoint's
+  guessing count, since a device polling every five seconds for ten minutes is
+  not guessing; the person's answer goes through the same person-at-their-own-
+  browser check as the consent screen; an approved device code is deleted by
+  the trigger that ends a person's grants. Not ported: the upstream's team
+  picker and its poll secret header (RFC 8628 has the device code itself as
+  the secret).
+- Red test: crates/conformance/tests/it/mcp_oauth.rs — the device-flow cases
+  (19 passed, 7 failed before 0eb5db2: six new cases and the metadata
+  assertion)
+- Green evidence: on 0eb5db2, `mcp_oauth::` 27 passed, `auth_login::` 30
+  passed, `sso_login::` 20 passed; `cargo test -p donat-server --lib` 767
+  passed
 - Reviewer: pending — the independent review of the whole feature range
 
 ### Not ported

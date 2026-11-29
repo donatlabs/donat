@@ -174,8 +174,8 @@ translation of its.
 
 ### LiteLLM (MIT)
 
-Parts of `crates/server/src/auth/password.rs` and of the login in
-`crates/server/src/auth/mod.rs` are Rust translations of functions from
+Parts of `crates/server/src/auth/password.rs`, `crates/server/src/auth/device.rs`
+and of the login in `crates/server/src/auth/mod.rs` are Rust translations of functions from
 LiteLLM (<https://github.com/BerriAI/litellm>, commit
 `6d8c2e009e512c0932b6577f0fa4dcbaff4528be`), whose code outside its `enterprise/` directory is licensed
 under the MIT License. Nothing under `enterprise/` was read. The engine's own
