@@ -356,6 +356,23 @@ fn unknown_client() -> Response {
     oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "unknown client")
 }
 
+/// Refused where a deployment names the clients it admits and not `device`:
+/// a device is answered at no address, so nothing else can name one.
+fn devices_not_admitted(auth: &super::Auth) -> Option<Response> {
+    auth.config
+        .allowed_clients
+        .as_ref()
+        .is_some_and(|allowed| !allowed.admits_connection(""))
+        .then(|| {
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "unauthorized_client",
+                "this deployment admits only named applications, and does not connect devices \
+                 with a code",
+            )
+        })
+}
+
 fn server_error() -> Response {
     oauth_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -429,19 +446,10 @@ pub async fn authorize(
     }
     // A device is answered at no address, so a deployment that names the
     // applications it admits can name a device only as `device`. Checked at
-    // every start, so a client registered before the list is held to it.
-    if auth
-        .config
-        .allowed_clients
-        .as_ref()
-        .is_some_and(|allowed| !allowed.device)
-    {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "unauthorized_client",
-            "this deployment admits only named applications, and does not connect devices with \
-             a code",
-        );
+    // every start — and on the device page and at the token endpoint — so a
+    // client registered before the list is held to it.
+    if let Some(refused) = devices_not_admitted(auth) {
+        return refused;
     }
     if !resource_accepted(
         &auth.config.public_url,
@@ -507,6 +515,9 @@ pub async fn describe(
         .attempt(&[(&key, throttle::CLIENT_LIMIT)], now)
     {
         return too_many_requests(retry_after, "too many codes tried from this address");
+    }
+    if let Some(refused) = devices_not_admitted(auth) {
+        return refused;
     }
     let Some(user_code) = typed_user_code(&typed.user_code) else {
         return no_such_code();
@@ -575,6 +586,9 @@ pub async fn decide(
             "sign in to approve this device",
         );
     };
+    if let Some(refused) = devices_not_admitted(auth) {
+        return refused;
+    }
     let Some(user_code) = typed_user_code(&decision.user_code) else {
         return no_such_code();
     };

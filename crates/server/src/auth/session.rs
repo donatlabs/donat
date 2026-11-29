@@ -320,80 +320,113 @@ pub fn still_stands(issued: &Issued, standing: Option<&Standing>) -> bool {
         && issued.issued_at >= standing.sessions_valid_after
 }
 
-/// What this replica recently learned about connections: whether each still
-/// stands. Reused for as long as a row's standing is, and dropped at once for a
-/// connection this replica ended itself.
-#[derive(Default)]
-pub struct Grants {
-    recent: Mutex<HashMap<String, (Instant, bool)>>,
+/// Whether a verified session has a shape this engine issues.
+///
+/// A session handed to an application names both the application and the
+/// connection it was handed under, and is checked against that connection on
+/// every request. One that names an application and no connection — the shape
+/// sessions had before connections were rows — has nothing to be checked
+/// against and is not honoured; nor is a connection without its application,
+/// or an access key that also claims to be an application's.
+pub fn well_formed(issued: &Issued) -> bool {
+    issued.client.is_some() == issued.grant.is_some()
+        && !(issued.key.is_some() && issued.client.is_some())
 }
 
-impl Grants {
-    pub fn recent(&self, grant_id: &str) -> Option<bool> {
-        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        recent
-            .get(grant_id)
-            .filter(|(at, _)| at.elapsed() < STANDING_TTL)
-            .map(|(_, stands)| *stands)
-    }
+/// What this replica recently learned about one kind of row — a person's
+/// standing, whether a connection or an access key still stands — keyed by
+/// the id the session carries. Reused for [`STANDING_TTL`], and dropped at
+/// once for a row this replica changed itself.
+///
+/// Forgetting has to win over a lookup that was already under way when it
+/// happened: such a lookup read the row before the change, and storing its
+/// answer afterwards would bring back, for another [`STANDING_TTL`], exactly
+/// what was just ended. So each id remembers when it was last forgotten, and
+/// an answer is stored only if its lookup began after that
+/// ([`Recent::remember`] takes the moment the lookup began).
+pub struct Recent<T> {
+    inner: Mutex<RecentInner<T>>,
+}
 
-    pub fn remember(&self, grant_id: &str, stands: bool) {
-        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        if recent.len() >= STANDING_CAPACITY {
-            recent.clear();
+struct RecentInner<T> {
+    answers: HashMap<String, (Instant, T)>,
+    forgotten: HashMap<String, Instant>,
+}
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Recent {
+            inner: Mutex::new(RecentInner {
+                answers: HashMap::new(),
+                forgotten: HashMap::new(),
+            }),
         }
-        recent.insert(grant_id.to_string(), (Instant::now(), stands));
-    }
-
-    pub fn forget(&self, grant_id: &str) {
-        self.recent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(grant_id);
     }
 }
+
+impl<T: Clone> Recent<T> {
+    /// A recent answer for `id`, if there is one.
+    pub fn recent(&self, id: &str) -> Option<T> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .answers
+            .get(id)
+            .filter(|(at, _)| at.elapsed() < STANDING_TTL)
+            .map(|(_, answer)| answer.clone())
+    }
+
+    /// Remember `answer` for `id`, as read by a lookup that began at
+    /// `asked_at` — unless `id` was forgotten since then.
+    pub fn remember(&self, id: &str, answer: T, asked_at: Instant) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .forgotten
+            .get(id)
+            .is_some_and(|forgotten_at| *forgotten_at >= asked_at)
+        {
+            return;
+        }
+        if inner.answers.len() >= STANDING_CAPACITY {
+            inner.answers.clear();
+        }
+        inner
+            .answers
+            .insert(id.to_string(), (Instant::now(), answer));
+    }
+
+    /// Drop what is remembered about `id`: this replica just changed the row,
+    /// and the next request — and no lookup already under way — decides.
+    pub fn forget(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.answers.remove(id);
+        if inner.forgotten.len() >= STANDING_CAPACITY {
+            // Only a lookup slower than this would be let through again.
+            inner.forgotten.retain(|_, at| at.elapsed() < FORGOTTEN_TTL);
+            if inner.forgotten.len() >= STANDING_CAPACITY {
+                inner.forgotten.clear();
+            }
+        }
+        inner.forgotten.insert(id.to_string(), Instant::now());
+    }
+}
+
+/// Recent answers to "what does this user's row say".
+pub type Standings = Recent<Option<Standing>>;
+
+/// Recent answers to "does this connection — or this access key — still
+/// stand".
+pub type Grants = Recent<bool>;
 
 /// How long one answer about a row is reused.
 ///
 /// The price of not asking the database on every request is that a block or
 /// a role change takes this long to bite, per replica.
 const STANDING_TTL: Duration = Duration::from_secs(5);
-/// Past this many remembered users the cache is emptied rather than grown.
+/// Past this many remembered rows the cache is emptied rather than grown.
 const STANDING_CAPACITY: usize = 20_000;
-
-/// Recent answers to "what does this user's row say".
-#[derive(Default)]
-pub struct Standings {
-    recent: Mutex<HashMap<String, (Instant, Option<Standing>)>>,
-}
-
-impl Standings {
-    /// A recent answer for `user_id`, if there is one.
-    pub fn recent(&self, user_id: &str) -> Option<Option<Standing>> {
-        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        recent
-            .get(user_id)
-            .filter(|(at, _)| at.elapsed() < STANDING_TTL)
-            .map(|(_, standing)| standing.clone())
-    }
-
-    pub fn remember(&self, user_id: &str, standing: Option<Standing>) {
-        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        if recent.len() >= STANDING_CAPACITY {
-            recent.clear();
-        }
-        recent.insert(user_id.to_string(), (Instant::now(), standing));
-    }
-
-    /// Drop what is remembered about `user_id`: this replica just changed the
-    /// row, and the next request should see it.
-    pub fn forget(&self, user_id: &str) {
-        self.recent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(user_id);
-    }
-}
+/// How long a forgotten id is held against lookups that began before it was
+/// forgotten, once the list of them is full. Far longer than any lookup takes.
+const FORGOTTEN_TTL: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests {
@@ -909,15 +942,58 @@ mod tests {
     fn a_remembered_standing_is_reused_until_it_is_forgotten() {
         let standings = Standings::default();
         assert_eq!(standings.recent("user-1"), None);
-        standings.remember("user-1", Some(standing(Some("operator"))));
+        standings.remember("user-1", Some(standing(Some("operator"))), Instant::now());
         assert_eq!(
             standings.recent("user-1"),
             Some(Some(standing(Some("operator"))))
         );
         // A row that is gone is remembered as gone, not as unknown.
-        standings.remember("user-2", None);
+        standings.remember("user-2", None, Instant::now());
         assert_eq!(standings.recent("user-2"), Some(None));
         standings.forget("user-1");
         assert_eq!(standings.recent("user-1"), None);
+    }
+
+    /// A lookup that began before its row was forgotten read the row before
+    /// the change that made this replica forget it: its answer is not stored.
+    /// One that began afterwards is.
+    #[test]
+    fn a_lookup_under_way_when_its_row_was_forgotten_is_not_remembered() {
+        let keys = Grants::default();
+        let asked_before = Instant::now();
+        keys.forget("key-1");
+        keys.remember("key-1", true, asked_before);
+        assert_eq!(keys.recent("key-1"), None, "the stale answer was dropped");
+        let asked_after = Instant::now();
+        keys.remember("key-1", false, asked_after);
+        assert_eq!(keys.recent("key-1"), Some(false));
+        // Another id is not held back by this one's forgetting.
+        keys.remember("key-2", true, asked_before);
+        assert_eq!(keys.recent("key-2"), Some(true));
+    }
+
+    /// A session handed to an application names its connection; one that
+    /// names an application and no connection — the shape before connections
+    /// were rows — is not one this engine honours, and neither is a key that
+    /// claims to be an application's.
+    #[test]
+    fn only_the_shapes_of_session_this_engine_issues_are_honoured() {
+        let mut session = issued("operator", None, 1_000);
+        assert!(well_formed(&session), "a person's own session");
+        session.client = Some("client".to_string());
+        assert!(!well_formed(&session), "an application, and no connection");
+        session.grant = Some("grant".to_string());
+        assert!(well_formed(&session), "an application's session");
+        session.client = None;
+        assert!(!well_formed(&session), "a connection, and no application");
+        let mut key = issued("operator", None, 1_000);
+        key.key = Some("key".to_string());
+        assert!(well_formed(&key), "an access key");
+        key.client = Some("client".to_string());
+        key.grant = Some("grant".to_string());
+        assert!(
+            !well_formed(&key),
+            "a key that claims to be an application's"
+        );
     }
 }

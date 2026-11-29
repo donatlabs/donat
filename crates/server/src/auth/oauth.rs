@@ -840,6 +840,12 @@ pub fn pkce_matches(verifier: &str, challenge: &str) -> bool {
     flow::constant_time_eq(computed.as_bytes(), challenge.as_bytes())
 }
 
+/// Refused at the token endpoint: the client did not register for the grant
+/// it presents, or the deployment's list no longer admits it.
+fn unauthorized_client(description: &str) -> Response {
+    oauth_error(StatusCode::BAD_REQUEST, "unauthorized_client", description)
+}
+
 fn invalid_grant() -> Response {
     // One answer for every way a code or a refresh token is not good — spent,
     // expired, another client's, the wrong verifier — because which of them
@@ -908,10 +914,22 @@ pub async fn token(
         )
     };
 
+    // A device is answered at no address, so a deployment that names the
+    // clients it admits connects one only where it names `device` — held
+    // before the code is looked at, so a code waiting or approved is left as
+    // it is for a list that admits devices again.
+    if field("grant_type") == device::GRANT_TYPE
+        && let Some(allowed) = &auth.config.allowed_clients
+        && !allowed.admits_connection("")
+    {
+        return unauthorized_client(NOT_ADMITTED.message);
+    }
+
     // Who the token would be for, and under which role, as the grant says —
     // and, for a refresh, which connection it continues. A code or a device
     // code starts one once everything below agrees.
-    let redeemed = match field("grant_type") {
+    let grant_type = field("grant_type");
+    let redeemed = match grant_type {
         AUTHORIZATION_CODE => {
             let grant = match clients::redeem_code(&database, field("code")).await {
                 Ok(Some(grant)) => grant,
@@ -1001,7 +1019,7 @@ pub async fn token(
                 granted_role: refresh.user_role,
                 session_issued_at: refresh.session_issued_at,
                 continuing: Some(refresh.grant_id),
-                redirect_uri: String::new(),
+                redirect_uri: refresh.redirect_uri,
             }
         }
         _ => {
@@ -1020,6 +1038,27 @@ pub async fn token(
         continuing,
         redirect_uri,
     } = redeemed;
+
+    // The client as it registered: it uses the grants it registered for and
+    // no other — a refresh token included — and, where the deployment names
+    // the clients it admits, it is one of them now, not only when it
+    // registered or was approved.
+    let registered = match client_id.parse::<uuid::Uuid>() {
+        Ok(id) => match clients::find(&database, &id).await {
+            Ok(Some(registered)) => registered,
+            Ok(None) => return invalid_grant(),
+            Err(error) => return failed(error),
+        },
+        Err(_) => return invalid_grant(),
+    };
+    if !registered.may_use(grant_type) {
+        return unauthorized_client("this application did not register for this grant");
+    }
+    if let Some(allowed) = &auth.config.allowed_clients
+        && !allowed.admits_connection(&redirect_uri)
+    {
+        return unauthorized_client(NOT_ADMITTED.message);
+    }
 
     // The grant is a note that somebody approved; the session is for the
     // person as their row stands now. Blocked, gone, given another role, or
@@ -1071,14 +1110,27 @@ pub async fn token(
         )
         .await
         {
-            Ok(grant_id) => grant_id,
+            Ok(Some(grant_id)) => grant_id,
+            // The row changed between the read above and this write.
+            Ok(None) => {
+                auth.standings.forget(&user.user_id);
+                return invalid_grant();
+            }
             Err(error) => return failed(error),
         },
     };
-    let refresh_token = flow::random_urlsafe(32);
-    if let Err(error) = clients::issue_refresh_token(&database, &refresh_token, &grant_id).await {
-        return failed(error);
-    }
+    // A refresh token only for a client that registered for them: one that
+    // did not comes back through the person for its next session.
+    let refresh_token = if registered.may_use(REFRESH_TOKEN) {
+        let refresh_token = flow::random_urlsafe(32);
+        if let Err(error) = clients::issue_refresh_token(&database, &refresh_token, &grant_id).await
+        {
+            return failed(error);
+        }
+        Some(refresh_token)
+    } else {
+        None
+    };
     auth.standings.forget(&user.user_id);
     // A connection is journaled once, when it starts. A refresh is the
     // ordinary life of one, and a row for each would bury what matters.
@@ -1109,17 +1161,15 @@ pub async fn token(
         false,
     )
     .await;
-    (
-        StatusCode::OK,
-        [no_store()],
-        axum::Json(json!({
-            "access_token": access_token,
-            "token_type": "Bearer",
-            "expires_in": lifetime,
-            "refresh_token": refresh_token,
-        })),
-    )
-        .into_response()
+    let mut answer = json!({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": lifetime,
+    });
+    if let Some(refresh_token) = refresh_token {
+        answer["refresh_token"] = json!(refresh_token);
+    }
+    (StatusCode::OK, [no_store()], axum::Json(answer)).into_response()
 }
 
 /// `POST /oauth/revoke` (RFC 7009) — an application signs itself out.
@@ -1142,6 +1192,19 @@ pub async fn revoke(
     let Some(auth) = &state.auth else {
         return not_configured();
     };
+    // Answered `200` whatever it is handed, so it would otherwise be a free
+    // way to make the engine look tokens up: bounded per client, like every
+    // other route here.
+    let client_key = format!(
+        "oauth-revoke:{}",
+        super::client_address(&auth.config, &headers, peer)
+    );
+    if let Err(retry_after) = auth.throttle.attempt(
+        &[(&client_key, throttle::CLIENT_LIMIT)],
+        super::now_seconds(),
+    ) {
+        return too_many_requests(retry_after, "too many revocations from this address");
+    }
     let field = |name: &str| form.get(name).map(String::as_str).unwrap_or("");
     let unavailable = || {
         oauth_error(

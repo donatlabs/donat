@@ -103,7 +103,25 @@ pub enum Issue {
     Created(Created),
     /// The person already has a live key of that name.
     NameTaken,
+    /// The session asking has ended — or the row no longer holds the role,
+    /// or is blocked — as the row stands when the key would be written.
+    SessionEnded,
 }
+
+/// The person's row, locked against a change for as long as the statement
+/// that writes beside it runs — and only while the session asking still
+/// stands against it: not blocked, the same role, and issued no earlier than
+/// the row's sessions were last ended. `$1` is the user, `$2` the role, `$3`
+/// the asking session's issue time (Unix seconds).
+///
+/// The lock is what makes the check hold. A change to the row committed
+/// before the statement is seen by it, and refuses it; one under way makes it
+/// wait and then see the change; and one that comes after waits for the write
+/// to commit, so the trigger it fires ends what the write added.
+const ASKING_SESSION_STANDS: &str = "select user_id from donat.auth_user \
+     where user_id = $1 and not blocked and user_role = $2 \
+       and floor(extract(epoch from sessions_valid_after))::bigint + 1 <= $3 \
+     for share";
 
 fn is_unique_violation(error: &tokio_postgres::Error) -> bool {
     error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
@@ -114,7 +132,13 @@ fn seconds(value: u64) -> i64 {
 }
 
 /// Record a key for `user_id` under `role`, issued at `issued_at` and
-/// expiring at `expires_at` (Unix seconds — the token's `iat` and `exp`).
+/// expiring at `expires_at` (Unix seconds — the token's `iat` and `exp`), for
+/// a session issued at `asking_issued_at`.
+///
+/// Written only while that session still stands against the row
+/// ([`ASKING_SESSION_STANDS`]), in the same statement: a key carries a fresh
+/// issue time, so one written just after the person's sessions were ended
+/// would outlive the change that should have ended it.
 ///
 /// The person's keys that ended more than thirty days ago are swept on the
 /// way: the list shows what ended recently, not everything that ever did.
@@ -125,6 +149,7 @@ pub async fn issue(
     role: &str,
     issued_at: u64,
     expires_at: u64,
+    asking_issued_at: i64,
 ) -> Result<Issue, tokio_postgres::Error> {
     client
         .execute(
@@ -135,27 +160,31 @@ pub async fn issue(
         )
         .await?;
     let inserted = client
-        .query_one(
+        .query_opt(
             &format!(
-                "insert into donat.auth_key (user_id, name, user_role, created_at, expires_at) \
-                 values ($1, $2, $3, to_timestamp($4::bigint), to_timestamp($5::bigint)) \
+                "with person as ({ASKING_SESSION_STANDS}) \
+                 insert into donat.auth_key (user_id, name, user_role, created_at, expires_at) \
+                 select user_id, $4, $2, to_timestamp($5::bigint), to_timestamp($6::bigint) \
+                 from person \
                  returning key_id::text, to_char(expires_at at time zone 'UTC', {RFC3339})"
             ),
             &[
                 &user_id,
-                &name,
                 &role,
+                &asking_issued_at,
+                &name,
                 &seconds(issued_at),
                 &seconds(expires_at),
             ],
         )
         .await;
     match inserted {
-        Ok(row) => Ok(Issue::Created(Created {
+        Ok(Some(row)) => Ok(Issue::Created(Created {
             key_id: row.get(0),
             name: name.to_string(),
             expires_at: row.get(1),
         })),
+        Ok(None) => Ok(Issue::SessionEnded),
         Err(error) if is_unique_violation(&error) => Ok(Issue::NameTaken),
         Err(error) => Err(error),
     }
@@ -305,23 +334,47 @@ pub async fn revoke_by_name(
         .await
 }
 
-/// Rotate one of `user_id`'s live keys: a new one under the same name, issued
-/// at `issued_at` for the lifetime the old one was issued for, under `role`;
-/// and the old one revoked `grace` seconds from now. `None` when there is no
-/// such live key of theirs — a key already rotated is not rotated again.
+/// What rotating a key came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rotation {
+    /// The new key, and when it expires (Unix seconds).
+    Rotated(Created, u64),
+    /// No such live key of theirs — a key already rotated is not rotated
+    /// again.
+    NotFound,
+    /// The session asking has ended, as the row stands now.
+    SessionEnded,
+}
+
+/// Rotate one of `user_id`'s live keys for a session issued at
+/// `asking_issued_at`: a new one under the same name, issued at `issued_at`
+/// for the lifetime the old one was issued for, under `role`; and the old one
+/// revoked `grace` seconds from now.
+///
+/// Inside one transaction that holds the person's row while the session
+/// asking still stands against it ([`ASKING_SESSION_STANDS`]), as [`issue`]
+/// does, and for the same reason.
 pub async fn rotate(
-    client: &mut deadpool_postgres::Client,
+    client: &mut tokio_postgres::Client,
     key_id: &str,
     user_id: &str,
     role: &str,
     issued_at: u64,
     grace: u64,
-) -> Result<Option<(Created, u64)>, tokio_postgres::Error> {
+    asking_issued_at: i64,
+) -> Result<Rotation, tokio_postgres::Error> {
     let Ok(key_id) = key_id.parse::<uuid::Uuid>() else {
-        return Ok(None);
+        return Ok(Rotation::NotFound);
     };
     let key_id = key_id.to_string();
     let transaction = client.transaction().await?;
+    if transaction
+        .query_opt(ASKING_SESSION_STANDS, &[&user_id, &role, &asking_issued_at])
+        .await?
+        .is_none()
+    {
+        return Ok(Rotation::SessionEnded);
+    }
     let Some(old) = transaction
         .query_opt(
             "select name, floor(extract(epoch from expires_at - created_at))::bigint \
@@ -333,7 +386,7 @@ pub async fn rotate(
         )
         .await?
     else {
-        return Ok(None);
+        return Ok(Rotation::NotFound);
     };
     let name: String = old.get(0);
     let lifetime = u64::try_from(old.get::<_, i64>(1)).unwrap_or(DAY).max(1);
@@ -362,14 +415,14 @@ pub async fn rotate(
         )
         .await?;
     transaction.commit().await?;
-    Ok(Some((
+    Ok(Rotation::Rotated(
         Created {
             key_id: row.get(0),
             name,
             expires_at: row.get(1),
         },
         expires_at,
-    )))
+    ))
 }
 
 // -------------------------------------------------------------------- routes
@@ -384,6 +437,14 @@ fn not_found() -> Response {
         "key_not_found",
         "no such key is live on this account",
     )
+}
+
+/// The refusal for a session that ended while this replica still remembered
+/// it as standing — and the memory dropped, so its next request is refused
+/// too.
+fn session_ended(auth: &super::Auth, user_id: &str, message: &str) -> Response {
+    auth.standings.forget(user_id);
+    not_signed_in(message)
 }
 
 fn throttle_key(user_id: &str) -> String {
@@ -464,7 +525,8 @@ pub async fn create(
         return super::unavailable();
     };
     let user = match row_of(&client, &own.user_id).await {
-        Ok(Some(user)) => user,
+        Ok(Some(user)) if super::asking_session_stands(&own, &user) => user,
+        Ok(Some(user)) => return session_ended(auth, &user.user_id, "sign in to issue a key"),
         Ok(None) => return not_signed_in("sign in to issue a key"),
         Err(error) => {
             tracing::error!(target: LOG, "a key could not read its person: {error}");
@@ -480,6 +542,7 @@ pub async fn create(
         &own.role,
         issued_at,
         expires_at,
+        own.issued_at,
     )
     .await
     {
@@ -510,6 +573,7 @@ pub async fn create(
             "key_name_taken",
             "this account already has a live key of that name",
         ),
+        Ok(Issue::SessionEnded) => session_ended(auth, &user.user_id, "sign in to issue a key"),
         Err(error) => {
             tracing::error!(target: LOG, "a key could not be recorded: {error}");
             super::unavailable()
@@ -574,6 +638,9 @@ pub async fn revoke_key(
     let Some(client) = super::database(&state).await else {
         return super::unavailable();
     };
+    // Forgotten and journaled under the id the key's own claim carries,
+    // however the path spelled it.
+    let id = super::canonical_id(&id);
     match revoke(&client, &id, &own.user_id).await {
         Ok(true) => {
             auth.keys.forget(&id);
@@ -622,6 +689,7 @@ pub async fn rotate_key(
     let Some(own) = super::person(&state, auth, &headers).await else {
         return not_signed_in("sign in to rotate a key");
     };
+    let id = super::canonical_id(&id);
     let grace = match grace_seconds(request.grace_seconds) {
         Ok(grace) => grace,
         Err(message) => {
@@ -638,7 +706,8 @@ pub async fn rotate_key(
         return super::unavailable();
     };
     let user = match row_of(&client, &own.user_id).await {
-        Ok(Some(user)) => user,
+        Ok(Some(user)) if super::asking_session_stands(&own, &user) => user,
+        Ok(Some(user)) => return session_ended(auth, &user.user_id, "sign in to rotate a key"),
         Ok(None) => return not_signed_in("sign in to rotate a key"),
         Err(error) => {
             tracing::error!(target: LOG, "a key could not read its person: {error}");
@@ -646,8 +715,18 @@ pub async fn rotate_key(
         }
     };
     let issued_at = super::issue_time(&user);
-    match rotate(&mut client, &id, &user.user_id, &own.role, issued_at, grace).await {
-        Ok(Some((created, expires_at))) => {
+    match rotate(
+        &mut client,
+        &id,
+        &user.user_id,
+        &own.role,
+        issued_at,
+        grace,
+        own.issued_at,
+    )
+    .await
+    {
+        Ok(Rotation::Rotated(created, expires_at)) => {
             auth.keys.forget(&id);
             journal::record(
                 &state,
@@ -671,7 +750,8 @@ pub async fn rotate_key(
             .await;
             issued(&created, &key)
         }
-        Ok(None) => not_found(),
+        Ok(Rotation::NotFound) => not_found(),
+        Ok(Rotation::SessionEnded) => session_ended(auth, &user.user_id, "sign in to rotate a key"),
         Err(error) => {
             tracing::error!(target: LOG, "a key could not be rotated: {error}");
             super::unavailable()

@@ -233,6 +233,10 @@ pub async fn key(
     };
     let issued_at = super::issue_time(&user);
     let expires_at = issued_at + days * 86_400;
+    // Nobody's session asks here; the row just read stands in for one, so a
+    // change committed since — blocked, another role, sessions ended — still
+    // refuses the key rather than being outlived by it.
+    let asking = i64::try_from(issued_at).unwrap_or(i64::MAX);
     let created = match super::keys::issue(
         &client,
         &user.user_id,
@@ -240,6 +244,7 @@ pub async fn key(
         &role,
         issued_at,
         expires_at,
+        asking,
     )
     .await
     .with_context(|| format!("recording the key ({SCHEMA_HINT})"))?
@@ -248,6 +253,10 @@ pub async fn key(
         super::keys::Issue::NameTaken => bail!(
             "`{email}` already has a live key named `{name}`; revoke it with `donat auth revoke-key` \
              or choose another name"
+        ),
+        super::keys::Issue::SessionEnded => bail!(
+            "`{email}` changed while the key was being issued (blocked, given another role, or \
+             their sessions ended); run the command again"
         ),
     };
     let key = super::session::mint_key(

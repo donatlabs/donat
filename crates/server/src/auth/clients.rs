@@ -171,15 +171,35 @@ pub async fn redeem_code(
 
 /// Record a connection: one approval, redeemed. Answers its id, which every
 /// refresh token in its line and every session issued under it carries.
+///
+/// `None` when the approval no longer stands against the person's row as it
+/// is when the connection would be written: blocked, another role, or the
+/// session that approved issued before the row's sessions were last ended.
+/// The caller read the row a moment before and found it agreeing; this is
+/// the same rule held in the statement that writes, with the row locked, so a
+/// password change committed in between refuses the connection instead of
+/// being outlived by it — the trigger that change fired ran before this row
+/// existed, and could not end it. (See `keys::ASKING_SESSION_STANDS`.)
+///
+/// The person's connections that can no longer be renewed are swept on the
+/// way ([`sweep_stale_grants`]).
 pub async fn create_grant(
-    client: &deadpool_postgres::Client,
+    client: &tokio_postgres::Client,
     approval: &Approval<'_>,
-) -> Result<String, tokio_postgres::Error> {
+) -> Result<Option<String>, tokio_postgres::Error> {
+    sweep_stale_grants(client, approval.user_id).await?;
     let row = client
-        .query_one(
-            "insert into donat.auth_grant \
+        .query_opt(
+            "with person as ( \
+               select user_id from donat.auth_user \
+               where user_id = $2 and not blocked and user_role = $3 \
+                 and floor(extract(epoch from sessions_valid_after))::bigint + 1 <= $5 \
+               for share \
+             ) \
+             insert into donat.auth_grant \
                (client_id, user_id, user_role, redirect_uri, session_issued_at) \
-             values ($1::text::uuid, $2, $3, $4, $5) returning grant_id::text",
+             select $1::text::uuid, user_id, $3, $4, $5 from person \
+             returning grant_id::text",
             &[
                 &approval.client_id,
                 &approval.user_id,
@@ -189,7 +209,35 @@ pub async fn create_grant(
             ],
         )
         .await?;
-    Ok(row.get(0))
+    Ok(row.map(|row| row.get(0)))
+}
+
+/// How long a connection nothing can renew is kept after it was last used.
+/// A refresh token lives thirty days from when it was handed over, so a
+/// connection last renewed longer ago than this holds none that still works.
+const STALE_AFTER: &str = "30 days";
+
+/// Delete `user_id`'s connections that can no longer be renewed: no refresh
+/// token of theirs is still good, and they were last used more than
+/// [`STALE_AFTER`] ago. Such a connection issued its last session long ago and
+/// can issue no other; listing it would show the person something that is
+/// already over.
+pub async fn sweep_stale_grants(
+    client: &tokio_postgres::Client,
+    user_id: &str,
+) -> Result<u64, tokio_postgres::Error> {
+    client
+        .execute(
+            &format!(
+                "delete from donat.auth_grant g \
+                 where g.user_id = $1 and g.last_used_at < now() - interval '{STALE_AFTER}' \
+                   and not exists ( \
+                     select 1 from donat.auth_refresh_token t \
+                     where t.grant_id = g.grant_id and t.expires_at > now())"
+            ),
+            &[&user_id],
+        )
+        .await
 }
 
 /// Record a refresh token in a connection's line.
@@ -218,6 +266,9 @@ pub struct Refresh {
     /// When the session that approved the connection was issued; see
     /// [`Grant::session_issued_at`].
     pub session_issued_at: i64,
+    /// Where the approval was answered, or nothing for a device: what a
+    /// deployment's list of admitted clients is held against at renewal.
+    pub redirect_uri: String,
 }
 
 /// Redeem a refresh token: delete it, note that its connection was used, and
@@ -242,7 +293,7 @@ pub async fn redeem_refresh_token(
              update donat.auth_grant g set last_used_at = now() from spent \
              where g.grant_id = spent.grant_id \
              returning g.grant_id::text, g.client_id::text, g.user_id, g.user_role, \
-                       g.session_issued_at",
+                       g.session_issued_at, g.redirect_uri",
             &[&stored_form(token)],
         )
         .await?;
@@ -258,6 +309,7 @@ pub async fn redeem_refresh_token(
         user_id: row.get(2),
         user_role: row.get(3),
         session_issued_at: row.get(4),
+        redirect_uri: row.get(5),
     }))
 }
 
@@ -342,11 +394,13 @@ pub struct Connection {
     pub last_used_at: String,
 }
 
-/// The connections `user_id` holds, newest first.
+/// The connections `user_id` holds, newest first — once those that can no
+/// longer be renewed are swept ([`sweep_stale_grants`]).
 pub async fn connections(
     client: &deadpool_postgres::Client,
     user_id: &str,
 ) -> Result<Vec<Connection>, tokio_postgres::Error> {
+    sweep_stale_grants(client, user_id).await?;
     let rows = client
         .query(
             "select g.grant_id::text, c.client_name, g.redirect_uri, \

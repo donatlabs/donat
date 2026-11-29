@@ -953,3 +953,103 @@ fn the_journal_records_each_key_issued_rotated_and_revoked() {
         .collect();
     assert_eq!(keyed, vec!["key_issued", "key_rotated", "key_revoked"]);
 }
+
+/// The live keys a person holds: not revoked, or still inside a rotation's
+/// grace period.
+fn live_keys(suite: &Running) -> Vec<String> {
+    database(suite)
+        .query(
+            "select name from donat.auth_key \
+             where revoke_at is null or revoke_at > now() order by name",
+            &[],
+        )
+        .expect("the keys")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// A session that has ended issues no key and rotates none, even on a replica
+/// that still remembers the person's row from a moment before.
+///
+/// The scenario is a stolen cookie: the person signs out everywhere, or
+/// changes their password, on another replica, and within the few seconds this
+/// one remembers their row the thief asks it for a key. The key would carry a
+/// fresh issue time and a row written after the change's trigger ran — a key
+/// that outlives everything the person just ended.
+#[test]
+fn a_session_that_has_ended_issues_and_rotates_no_key() {
+    let s = suite("auth_keys_ended_session");
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let (id, _) = created(&base, &session, &json!({ "name": "before" }));
+
+    // This replica now remembers the person's row as it stood.
+    assert_eq!(
+        list_keys(&base, As::Cookie(&session)).status().as_u16(),
+        200
+    );
+    // Somewhere else, every session of the person ends — what a password
+    // change or "sign out everywhere" on another replica writes.
+    sql(
+        &s,
+        "update donat.auth_user set sessions_valid_after = clock_timestamp()",
+    );
+    assert!(live_keys(&s).is_empty(), "the change ended her keys");
+
+    let refused = create_key(&base, As::Cookie(&session), &json!({ "name": "after" }));
+    assert_eq!(
+        refused.status().as_u16(),
+        401,
+        "issued from an ended session"
+    );
+    assert_eq!(body(refused)["error"], json!("not_signed_in"));
+    assert!(live_keys(&s).is_empty(), "no key was recorded");
+
+    // A key that reached the table after the trigger ran — what the race
+    // above would have left — is not rotated by the ended session either.
+    sql(
+        &s,
+        &format!("update donat.auth_key set revoke_at = null where key_id = '{id}'"),
+    );
+    let refused = rotate_key(&base, As::Cookie(&session), &id, &json!({}));
+    assert_eq!(
+        refused.status().as_u16(),
+        401,
+        "rotated from an ended session"
+    );
+    assert_eq!(body(refused)["error"], json!("not_signed_in"));
+    assert_eq!(live_keys(&s), vec!["before".to_string()], "nothing new");
+}
+
+/// A key revoked or rotated by its id written in capitals ends at once on the
+/// replica that ended it, like one written as it was issued: what that replica
+/// remembers is forgotten under the id the key itself carries.
+#[test]
+fn a_key_ended_by_its_id_in_capitals_is_refused_at_once() {
+    let s = suite("auth_keys_capitals");
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+
+    let (id, key) = created(&base, &session, &json!({ "name": "revoked" }));
+    assert!(answers(&base, &key), "remembered as standing");
+    assert_eq!(
+        revoke_key(&base, As::Cookie(&session), &id.to_uppercase())
+            .status()
+            .as_u16(),
+        204
+    );
+    assert_refused(&base, &key, "revoked by its id in capitals");
+
+    let (id, key) = created(&base, &session, &json!({ "name": "rotated" }));
+    assert!(answers(&base, &key), "remembered as standing");
+    let (_, replacement) = rotated(&base, &session, &id.to_uppercase(), &json!({}));
+    assert_refused(&base, &key, "rotated by its id in capitals, with no grace");
+    assert!(answers(&base, &replacement));
+    let rotated = donat_conformance::journal::journaled(s.db_url(), "key_rotated", 1);
+    assert_eq!(
+        rotated[0]["detail"],
+        json!({ "replaces": id }),
+        "the journal names the key as it is"
+    );
+}

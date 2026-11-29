@@ -193,6 +193,17 @@ impl AllowedClients {
         };
         self.prefixes.iter().any(|prefix| under(prefix, &uri))
     }
+
+    /// Whether a connection answered at `redirect_uri` is one this list
+    /// admits: one under a prefix, or — for a device, answered at no address
+    /// (an empty `redirect_uri`) — where `device` is listed.
+    pub fn admits_connection(&self, redirect_uri: &str) -> bool {
+        if redirect_uri.is_empty() {
+            self.device
+        } else {
+            self.admits_redirect_uri(redirect_uri)
+        }
+    }
 }
 
 fn under(prefix: &url::Url, uri: &url::Url) -> bool {
@@ -1369,6 +1380,28 @@ mod tests {
         // A port named is the port admitted.
         assert!(allowed.admits_redirect_uri("http://127.0.0.1:6274/oauth/callback"));
         assert!(!allowed.admits_redirect_uri("http://127.0.0.1:6275/oauth/callback"));
+    }
+
+    /// A connection is held to the list by where it was answered: an address
+    /// under a prefix, or — a device, answered at none — `device`.
+    #[test]
+    fn a_connection_is_admitted_by_where_it_was_answered() {
+        let mut env = minimal();
+        env.insert(
+            "DONAT_AUTH_ALLOWED_CLIENTS",
+            "https://claude.ai/api/mcp/".to_string(),
+        );
+        let without_devices = on(&env).allowed_clients.expect("a list");
+        assert!(without_devices.admits_connection("https://claude.ai/api/mcp/auth_callback"));
+        assert!(!without_devices.admits_connection("https://elsewhere.example/cb"));
+        assert!(!without_devices.admits_connection(""), "a device");
+        env.insert(
+            "DONAT_AUTH_ALLOWED_CLIENTS",
+            "https://claude.ai/api/mcp/, device".to_string(),
+        );
+        let with_devices = on(&env).allowed_clients.expect("a list");
+        assert!(with_devices.admits_connection(""), "a device");
+        assert!(!with_devices.admits_connection("https://elsewhere.example/cb"));
     }
 
     #[test]

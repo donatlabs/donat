@@ -140,6 +140,29 @@ pub(crate) fn client_address(config: &AuthConfig, headers: &HeaderMap, peer: Soc
         .unwrap_or_else(|| peer.ip().to_string())
 }
 
+/// An id from a request path as the engine writes it — the form a session's
+/// claim carries and a replica remembers it under — or the path as it came,
+/// when it is no id at all (and so names nothing).
+pub(crate) fn canonical_id(raw: &str) -> String {
+    raw.parse::<uuid::Uuid>()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+/// Whether the session asking for something still stands against its row as
+/// just read: not blocked, the same role, and issued no earlier than the
+/// row's sessions were last ended.
+///
+/// The session was already checked when the request was resolved — but
+/// against what this replica remembered, which can be a few seconds old. What
+/// it asks for here outlives that memory (a key, a new key), so it is checked
+/// again against the row it is about to be written for.
+pub(crate) fn asking_session_stands(own: &OwnSession, user: &User) -> bool {
+    !user.blocked
+        && user.user_role.as_deref() == Some(own.role.as_str())
+        && own.issued_at >= user.sessions_valid_from
+}
+
 fn too_many(retry_after: u64, message: &str) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
@@ -216,9 +239,15 @@ async fn resolve_session(
     if issued.password_change && !accept_password_change {
         return Some(Err(session_ended()));
     }
+    // A session handed to an application names the connection it is checked
+    // against; one that names none has nothing to end it and is not honoured.
+    if !session::well_formed(&issued) {
+        return Some(Err(session_ended()));
+    }
     let standing = match auth.standings.recent(&issued.user_id) {
         Some(standing) => standing,
         None => {
+            let asked_at = std::time::Instant::now();
             let looked_up = match state.default_pool().await {
                 Some(pool) => match pool.get().await {
                     Ok(client) => users::standing(&client, &issued.user_id)
@@ -230,7 +259,8 @@ async fn resolve_session(
             };
             match looked_up {
                 Ok(standing) => {
-                    auth.standings.remember(&issued.user_id, standing.clone());
+                    auth.standings
+                        .remember(&issued.user_id, standing.clone(), asked_at);
                     standing
                 }
                 Err(error) => {
@@ -251,6 +281,7 @@ async fn resolve_session(
         let stands = match auth.grants.recent(grant_id) {
             Some(stands) => stands,
             None => {
+                let asked_at = std::time::Instant::now();
                 let looked_up = match state.default_pool().await {
                     Some(pool) => match pool.get().await {
                         Ok(client) => clients::grant_stands(&client, grant_id)
@@ -262,7 +293,7 @@ async fn resolve_session(
                 };
                 match looked_up {
                     Ok(stands) => {
-                        auth.grants.remember(grant_id, stands);
+                        auth.grants.remember(grant_id, stands, asked_at);
                         stands
                     }
                     Err(error) => {
@@ -282,6 +313,7 @@ async fn resolve_session(
         let stands = match auth.keys.recent(key_id) {
             Some(stands) => stands,
             None => {
+                let asked_at = std::time::Instant::now();
                 let looked_up = match state.default_pool().await {
                     Some(pool) => match pool.get().await {
                         Ok(client) => keys::standing(&client, key_id)
@@ -295,7 +327,7 @@ async fn resolve_session(
                     Ok(standing) => {
                         let declared = declared_roles(state).await;
                         let stands = keys::stands(standing.as_ref(), &issued, &declared);
-                        auth.keys.remember(key_id, stands);
+                        auth.keys.remember(key_id, stands, asked_at);
                         stands
                     }
                     Err(error) => {
@@ -1550,6 +1582,9 @@ pub async fn end_application(
     let Some(client) = database(&state).await else {
         return unavailable();
     };
+    // Forgotten under the id a session's claim carries, however the path
+    // spelled it.
+    let id = canonical_id(&id);
     match clients::end_connection(&client, &id, &own.user_id).await {
         Ok(Some(client_id)) => {
             auth.grants.forget(&id);
@@ -1692,6 +1727,64 @@ mod tests {
         assert!(!signed_in_for_themselves(&own(Some("client"), None)));
         assert!(!signed_in_for_themselves(&own(None, Some("key"))));
         assert!(!signed_in_for_themselves(&own(Some("client"), Some("key"))));
+    }
+
+    #[test]
+    fn an_id_from_a_path_is_written_the_way_a_claim_carries_it() {
+        assert_eq!(
+            canonical_id("4B3F0C7E-1F7A-4F0E-9A51-0C6D1F3D7A22"),
+            "4b3f0c7e-1f7a-4f0e-9a51-0c6d1f3d7a22"
+        );
+        assert_eq!(
+            canonical_id("4b3f0c7e1f7a4f0e9a510c6d1f3d7a22"),
+            "4b3f0c7e-1f7a-4f0e-9a51-0c6d1f3d7a22"
+        );
+        assert_eq!(canonical_id("not-an-id"), "not-an-id");
+    }
+
+    fn row(blocked: bool, role: Option<&str>, sessions_valid_from: i64) -> User {
+        User {
+            user_id: "user-1".to_string(),
+            sso_user_id: None,
+            user_email: None,
+            user_alias: None,
+            user_role: role.map(str::to_string),
+            tenant_id: None,
+            blocked,
+            sessions_valid_from,
+            sso_role: None,
+            password_must_change: false,
+            breach_recheck_due: false,
+        }
+    }
+
+    /// The session asking for a key is checked against the row as just read,
+    /// not only against what the replica remembered: one issued before the
+    /// row's sessions were ended asks for nothing.
+    #[test]
+    fn a_session_asks_for_nothing_once_its_row_has_ended_it() {
+        let asking = own(None, None);
+        assert!(asking_session_stands(
+            &asking,
+            &row(false, Some("operator"), 1_000)
+        ));
+        assert!(asking_session_stands(
+            &asking,
+            &row(false, Some("operator"), 900)
+        ));
+        assert!(
+            !asking_session_stands(&asking, &row(false, Some("operator"), 1_001)),
+            "issued before the row's sessions were ended"
+        );
+        assert!(!asking_session_stands(
+            &asking,
+            &row(true, Some("operator"), 1_000)
+        ));
+        assert!(!asking_session_stands(
+            &asking,
+            &row(false, Some("auditor"), 1_000)
+        ));
+        assert!(!asking_session_stands(&asking, &row(false, None, 1_000)));
     }
 
     #[test]
