@@ -78,6 +78,8 @@ interface PendingCall {
   requested_at: string;
   expires_at: string;
   condition?: string | null;
+  /** Why the person asked, in their own words, when their client asked them. */
+  reason?: string;
 }
 
 interface MyCall {
@@ -94,6 +96,8 @@ interface MyCall {
   /** The call ran, and what it returned was too large for the engine to keep. */
   result_omitted?: boolean;
   error?: unknown;
+  /** Why the person asked, when their client asked them. */
+  reason?: string;
 }
 
 /** What became of a request, as the person who asked reads it. */
@@ -286,6 +290,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
                         <ToolName name={call.tool} />
                       </span>
                       <ArgumentChips args={call.arguments} />
+                      <Reason reason={call.reason} />
                     </div>
                   </TableCell>
                   <TableCell>
@@ -311,6 +316,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
               <span className="text-xs text-muted-foreground tabular-nums">until {formatWhen(call.expires_at)}</span>
             </div>
             <ArgumentChips args={call.arguments} />
+            <Reason reason={call.reason} />
             {call.condition ? <p className="text-sm text-pretty text-muted-foreground">{call.condition}</p> : null}
             <div className="flex items-center justify-between gap-3">
               <Requester who={call.requested_by} at={call.requested_at} />
@@ -615,6 +621,7 @@ function MyRequests(): ReactElement {
                       <time className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatWhen(call.requested_at)}</time>
                     </div>
                     <ArgumentChips args={call.arguments} />
+                    <Reason reason={call.reason} />
                     <Outcome call={call} />
                   </div>
                 </li>
@@ -624,6 +631,20 @@ function MyRequests(): ReactElement {
         </section>
       ))}
     </section>
+  );
+}
+
+/**
+ * Why the person asked, as they said it when their client asked them to
+ * confirm the call (spec 017): their words, quoted, never the agent's.
+ */
+function Reason({ reason }: { reason?: string }): ReactElement | null {
+  if (!reason) return null;
+  return (
+    <p className="text-sm text-pretty whitespace-pre-line" data-testid="approval-reason">
+      <span className="text-muted-foreground">Reason: </span>
+      {reason}
+    </p>
   );
 }
 

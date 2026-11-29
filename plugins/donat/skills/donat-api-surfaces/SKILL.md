@@ -727,6 +727,14 @@ holding the approver's role, and an approver of another tenant sees nothing.
 `tools/list` adds one sentence to the tool's description saying which calls
 wait.
 
+When the person's MCP client can ask them a question (form elicitation,
+revision 2026-07-28), the engine asks **them, not their agent**, before
+anything waits. The question shows the call and who decides, and has room for
+a reason. Declined, nothing is sent. Confirmed, the reason is shown to the
+approver beside the call. Older clients are answered as above. There is
+nothing to declare: do not add a "confirm" argument or a reason column of your
+own.
+
 Three rules decide whether the declaration supervises anything:
 
 - **The condition is only as good as the argument.** `when` reads the call's

@@ -51,7 +51,11 @@ fn catalog(migrated: bool) -> Catalog {
         ],
     )]);
     if migrated {
-        tables.extend([table("donat", "approval_request", &[("id", "uuid")])]);
+        tables.extend([table(
+            "donat",
+            "approval_request",
+            &[("id", "uuid"), ("reason", "text")],
+        )]);
     }
     Catalog {
         enums: Default::default(),
@@ -493,6 +497,26 @@ fn e8_the_table_is_in_the_source_the_calls_are_kept_in() {
             "approval on tool `sell_pet_tool` needs donat.approval_request in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations".to_string()
         )]
     );
+    // A table migrated before the reason a person gives is refused too.
+    let mut before_reason = catalog(true);
+    before_reason
+        .tables
+        .get_mut("donat.approval_request")
+        .expect("the engine table")
+        .columns
+        .retain(|column| column.name != "reason");
+    let refusals = compile_with(
+        &deployment(&[]),
+        &HashMap::from([("default".to_string(), before_reason)]),
+    )
+    .expect_err("the deployment must be refused");
+    assert_eq!(
+        refusals,
+        [(
+            "$.mcp.approval",
+            "approval on tool `sell_pet_tool` needs the column reason of donat.approval_request in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations".to_string()
+        )]
+    );
     // Without a supervised tool, preview needs no table.
     let unsupervised = mcp_with(
         "    approval:\n      by: [manager]\n      when:\n        rule: sale_needs_a_manager\n        with:\n          price: { arg: price }\n",
@@ -526,7 +550,11 @@ fn ledger_catalog() -> Catalog {
         enums: Default::default(),
         tables: BTreeMap::from([
             table("public", "ledger", &[("id", "int4"), ("note", "text")]),
-            table("donat", "approval_request", &[("id", "uuid")]),
+            table(
+                "donat",
+                "approval_request",
+                &[("id", "uuid"), ("reason", "text")],
+            ),
         ]),
         functions: BTreeMap::new(),
     }

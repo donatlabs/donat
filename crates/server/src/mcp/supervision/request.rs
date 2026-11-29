@@ -26,6 +26,13 @@
 //! A session this engine issued is remembered by its row, issue time and
 //! tenant, and by the connection or access key it is, so that the approval
 //! can ask whether it still stands.
+//!
+//! A client that can ask its user a question (form elicitation, spec 017) is
+//! answered `input_required` before anything is kept: the person — not their
+//! agent — confirms that the call is to be sent for a decision and may say
+//! why. Declined, nothing is kept. Every refusal above comes first, so nobody
+//! is asked to confirm a call that could not have waited. The engine issues
+//! no `requestState`: the retried call carries the call and the answer.
 
 use donat_schema::Session;
 use serde_json::{Map as JsonMap, Value as Json, json};
@@ -33,8 +40,19 @@ use uuid::Uuid;
 
 use super::store::ApprovalStore;
 use super::{Approval, Unplanned, build_call, no_tenant, plan_write, tenant_of};
+use crate::mcp::protocol::{self, Answer};
 use crate::mcp::tool_err;
 use crate::state::{Engine, SharedState};
+
+/// The key the engine asks its question under, in `inputRequests`, and reads
+/// the person's answer from, in `inputResponses`.
+pub(crate) const APPROVAL_INPUT: &str = "approval";
+
+/// The most a reason may take, encoded; the column holds the same bound.
+const MAX_REASON_BYTES: usize = 500;
+
+/// The most of a call's arguments the question shows, encoded.
+const MAX_SHOWN_ARGUMENTS: usize = 600;
 
 /// How long a request waits for a decision, in days.
 pub(super) const EXPIRY_DAYS: i32 = 7;
@@ -236,6 +254,12 @@ async fn keep(
 
     keepable_arguments(arguments).map_err(refuse)?;
     let captured = captured_session(session).map_err(refuse)?;
+    let reason = match confirmation(tool, approval, arguments) {
+        Confirmation::NotAsked => None,
+        Confirmation::Ask(question) => return Ok(question),
+        Confirmation::Declined => return Ok(not_sent(approval)),
+        Confirmation::Confirmed(reason) => reason,
+    };
     let kept = keep_request(
         engine,
         store,
@@ -248,6 +272,7 @@ async fn keep(
         tool,
         arguments,
         &captured,
+        reason.as_deref(),
     )
     .await
     .map_err(|error| {
@@ -271,6 +296,124 @@ async fn keep(
             "this call needs approval, and you already have {MAX_WAITING_PER_PERSON} calls waiting for a decision; wait until one is decided. Nothing was done."
         ))),
     }
+}
+
+/// What the person said, when their client could be asked.
+#[derive(Debug, PartialEq)]
+enum Confirmation {
+    /// The client cannot ask: the request is kept as it always was.
+    NotAsked,
+    /// The `input_required` result that asks.
+    Ask(Json),
+    /// The person declined or dismissed the question.
+    Declined,
+    /// The person confirmed, with the reason they gave or none.
+    Confirmed(Option<String>),
+}
+
+fn confirmation(
+    tool: &str,
+    approval: &Approval,
+    arguments: &JsonMap<String, Json>,
+) -> Confirmation {
+    let Some(elicitation) = protocol::form_elicitation() else {
+        return Confirmation::NotAsked;
+    };
+    match protocol::answer(&elicitation.responses, APPROVAL_INPUT) {
+        Answer::Declined => Confirmation::Declined,
+        Answer::Accepted(content) => match reason_of(&content) {
+            Ok(reason) => Confirmation::Confirmed(reason),
+            // An answer the engine cannot keep is asked again, saying why:
+            // the revision's "respond with a new InputRequiredResult".
+            Err(problem) => Confirmation::Ask(question(tool, approval, arguments, Some(&problem))),
+        },
+        Answer::Unanswered => Confirmation::Ask(question(tool, approval, arguments, None)),
+    }
+}
+
+/// The reason in an accepted answer: none when blank, else text within
+/// [`MAX_REASON_BYTES`] with no control or hidden character but line breaks.
+fn reason_of(content: &JsonMap<String, Json>) -> Result<Option<String>, String> {
+    let reason = match content.get("reason") {
+        None | Some(Json::Null) => return Ok(None),
+        Some(Json::String(reason)) => reason.trim(),
+        Some(_) => return Err("The reason must be text.".to_string()),
+    };
+    if reason.is_empty() {
+        return Ok(None);
+    }
+    if reason.len() > MAX_REASON_BYTES {
+        return Err(format!(
+            "The reason must be at most {MAX_REASON_BYTES} bytes."
+        ));
+    }
+    if reason.chars().any(|ch| {
+        (ch.is_control() && ch != '\n') || donat_metadata::knowledge::is_hidden_format_character(ch)
+    }) {
+        return Err("The reason must be plain text.".to_string());
+    }
+    Ok(Some(reason.to_string()))
+}
+
+/// The question: what would be done, who decides, and room for a reason.
+fn question(
+    tool: &str,
+    approval: &Approval,
+    arguments: &JsonMap<String, Json>,
+    problem: Option<&str>,
+) -> Json {
+    let mut shown = Json::Object(arguments.clone()).to_string();
+    if shown.len() > MAX_SHOWN_ARGUMENTS {
+        let mut end = MAX_SHOWN_ARGUMENTS;
+        while !shown.is_char_boundary(end) {
+            end -= 1;
+        }
+        shown.truncate(end);
+        shown.push('…');
+    }
+    let why = approval
+        .condition
+        .as_ref()
+        .and_then(|condition| condition.description.as_deref())
+        .map(|description| format!(", because {description}"))
+        .unwrap_or_default();
+    let message = format!(
+        "{}Your agent asks to call {tool} with {shown}. It needs approval by {}{why}. Send it to them for a decision?",
+        problem
+            .map(|problem| format!("{problem} "))
+            .unwrap_or_default(),
+        approvers(&approval.by),
+    );
+    protocol::ask_form(
+        APPROVAL_INPUT,
+        &message,
+        json!({
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "title": "Reason",
+                    "description": "Why you ask, shown to whoever decides. Optional.",
+                    "maxLength": MAX_REASON_BYTES
+                }
+            }
+        }),
+    )
+}
+
+/// The answer when the person declined: nothing was made and nothing waits.
+/// Not an error — an agent told "error" retries.
+fn not_sent(approval: &Approval) -> Json {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": "This call was not made, and nothing was sent for approval: the user declined. Do not ask again unless the user asks you to."
+        }],
+        "structuredContent": {
+            "approval": { "status": "not_sent", "by": approval.by }
+        },
+        "isError": false,
+    })
 }
 
 /// Who a request is kept for, as the verified session says.
@@ -303,6 +446,7 @@ async fn keep_request(
     tool: &str,
     arguments: &JsonMap<String, Json>,
     session: &JsonMap<String, Json>,
+    reason: Option<&str>,
 ) -> Result<Kept, String> {
     let Requester {
         role,
@@ -355,6 +499,7 @@ async fn keep_request(
     if let Some(serving) = &store.serving {
         kept.push(serving);
     }
+    kept.push(&reason);
     let outcome = match tx
         .query_opt(store.keep.as_str(), &kept)
         .await

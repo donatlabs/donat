@@ -42,6 +42,24 @@ describe('ApprovalsScreen, as an approver', () => {
     expect(screen.queryByRole('tab', { name: /my requests/i })).toBeNull();
   });
 
+  it('shows why the person asked, in their words, when they said', async () => {
+    stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: () =>
+          ok({ calls: [{ ...WAITING, reason: 'The buyer pays cash today' }, { ...WAITING, id: 'other' }], next: null }),
+      },
+    });
+    renderAgent(<ApprovalsScreen />);
+    await screen.findByTestId('approvals-inbox');
+    const reasons = screen.getAllByTestId('approval-reason');
+    // Once in the table and once in the phone list, for the one call that has one.
+    expect(reasons.map((reason) => reason.textContent)).toEqual([
+      'Reason: The buyer pays cash today',
+      'Reason: The buyer pays cash today',
+    ]);
+  });
+
   it('approves through approve_call with the call’s id, and asks again for what waits', async () => {
     let pages = 0;
     const { sent } = stubMcp({
@@ -199,7 +217,17 @@ describe('ApprovalsScreen, as an approver', () => {
 
 describe('ApprovalsScreen, as the person who asked', () => {
   const mine = [
-    { ...WAITING, status: 'pending', id: 'a', decided_at: null, decided_by: null, rejection: null, result: null, error: null },
+    {
+      ...WAITING,
+      status: 'pending',
+      id: 'a',
+      decided_at: null,
+      decided_by: null,
+      rejection: null,
+      result: null,
+      error: null,
+      reason: 'For the Saturday fair',
+    },
     {
       ...WAITING,
       id: 'b',
@@ -235,6 +263,8 @@ describe('ApprovalsScreen, as the person who asked', () => {
     expect(items[1]!.textContent).toContain('Max is promised to a breeder.');
     expect(items[2]!.textContent).toContain('Luna');
     expect(items[4]!.textContent).toContain('the pet is no longer listed at 420.00');
+    expect(within(items[0]!).getByTestId('approval-reason').textContent).toBe('Reason: For the Saturday fair');
+    expect(within(items[1]!).queryByTestId('approval-reason')).toBeNull();
     expect(callsOf(sent, 'list_pending_calls')).toEqual([]);
   });
 

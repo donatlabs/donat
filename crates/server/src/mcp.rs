@@ -766,18 +766,29 @@ pub async fn dispatch(
                 }
             };
             let mut params = req.get("params").cloned().unwrap_or(Json::Null);
-            if era.is_modern() {
+            let mut elicitation = None;
+            if let protocol::Era::Modern(capabilities) = &era {
+                let responses = protocol::input_responses(&params);
                 params = match protocol::modern_call_params(&params) {
                     Ok(params) => params,
                     Err(msg) => {
                         return mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &msg));
                     }
                 };
+                // What this call may ask its user, and what the user answered
+                // when the call is a retry (spec 017).
+                elicitation = Some(protocol::Elicitation {
+                    form: capabilities.elicitation_form,
+                    responses,
+                });
             }
             // Every call is journalled once, here, under the session that made
             // it — whatever tool answers it, and whatever GraphQL it runs.
-            let (result, observed) =
-                crate::journal::observing(call_tool(&state, &session, &headers, &params)).await;
+            let (result, observed) = crate::journal::observing(protocol::eliciting(
+                elicitation,
+                call_tool(&state, &session, &headers, &params),
+            ))
+            .await;
             crate::journal::record_mcp(
                 &state,
                 &session,
