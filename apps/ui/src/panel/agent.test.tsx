@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen } from '@testing-library/react';
 import { SidebarProvider } from '@/components/ui/sidebar';
-import { AGENT_SCREENS, AgentNav, offers } from './agent';
+import { AGENT_SCREENS, AgentNav, offers, useAgentTools } from './agent';
 import { renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -13,10 +13,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** What a screen beside the nav sees of `tools/list`, with its Retry. */
+function Probe() {
+  const tools = useAgentTools();
+  return (
+    <button type="button" data-testid="tools-status" onClick={tools.retry}>
+      {tools.status}
+    </button>
+  );
+}
+
 const nav = () =>
   renderAgent(
     <SidebarProvider>
       <AgentNav />
+      <Probe />
     </SidebarProvider>,
   );
 
@@ -43,11 +54,20 @@ describe('AgentNav', () => {
   });
 
   it('draws no Agent group at all for a role given none of the tools', async () => {
-    const { sent } = stubMcp({ tools: [] });
+    stubMcp({ tools: [] });
     nav();
-    await waitFor(() => expect(sent.some((call) => call.method === 'tools/list')).toBe(true));
+    // Answered, not merely asked: the nav draws nothing while loading too.
+    await screen.findByText('ready');
     expect(screen.queryByTestId('agent-nav')).toBeNull();
     expect(screen.queryByText('Agent')).toBeNull();
+  });
+
+  it('comes back when a screen retries a tools/list that failed', async () => {
+    stubMcp({ tools: ['list_pending_calls'], listFailures: 1 });
+    nav();
+    fireEvent.click(await screen.findByText('failed'));
+    await screen.findByTestId('agent-nav');
+    expect(screen.getAllByRole('link').map((link) => link.textContent)).toEqual(['Approvals']);
   });
 });
 

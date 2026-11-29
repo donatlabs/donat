@@ -75,6 +75,12 @@ export interface McpClientOptions {
   endpoint?: string;
   /** Read at call time, so a test's stubbed global is the one used. */
   fetch?: typeof fetch;
+  /**
+   * Asked once when the engine answers 401 — an ended session
+   * (`AuthState.recover`, which sends the browser to sign in). Without it the
+   * screen would offer a Retry that can never work.
+   */
+  recover?: () => Promise<boolean>;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -109,7 +115,7 @@ function refusalText(result: JsonObject): string {
   return first?.text || 'The engine refused the call.';
 }
 
-export function createMcpClient({ authorize, endpoint = MCP_PATH, fetch: send }: McpClientOptions): McpClient {
+export function createMcpClient({ authorize, endpoint = MCP_PATH, fetch: send, recover }: McpClientOptions): McpClient {
   let nextId = 1;
 
   async function rpc(method: string, params?: JsonObject): Promise<JsonObject> {
@@ -132,6 +138,9 @@ export function createMcpClient({ authorize, endpoint = MCP_PATH, fetch: send }:
       throw new McpFailure('The engine could not be reached.');
     }
     if (response.status === 401) {
+      // Nothing here can sign anybody in again; recovery hands the browser to
+      // the sign-in screen, and the call is not retried.
+      await recover?.();
       throw new McpFailure('You are no longer signed in. Sign in again to see this.', 401);
     }
     const text = await response.text();

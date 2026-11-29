@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactElement } from 'react';
+import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import {
   CheckIcon,
   ChevronLeftIcon,
@@ -91,6 +91,8 @@ interface MyCall {
   decided_by?: { role: string; subject?: string | null } | null;
   rejection?: string | null;
   result?: unknown;
+  /** The call ran, and what it returned was too large for the engine to keep. */
+  result_omitted?: boolean;
   error?: unknown;
 }
 
@@ -140,6 +142,12 @@ function Approvals({ tools }: { tools: ReadonlySet<string> }): ReactElement {
 
 /* ------------------------------------------------------------------- inbox */
 
+/** How many of a person's own requests are asked for; `list_my_calls` has no cursor. */
+const MINE_LIMIT = 100;
+
+/** What `reject_call` keeps of a reason, in UTF-8 bytes (the engine's limit). */
+const MAX_REASON_BYTES = 512;
+
 function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: boolean }): ReactElement {
   const client = useMcpClient();
   // The cursors of the pages before this one; the last is this page's `after`.
@@ -151,6 +159,15 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
   });
   const [busy, setBusy] = useState<string | null>(null);
   const [rejecting, setRejecting] = useState<PendingCall | null>(null);
+
+  // A page past the first that a decision emptied, with nothing after it, is
+  // a dead end: step back to the page before rather than say "try the next
+  // page" beside a Next that cannot be pressed.
+  const deadEnd =
+    page.status === 'ready' && page.data.calls.length === 0 && !page.data.next && cursors.length > 0;
+  useEffect(() => {
+    if (deadEnd) setCursors((list) => list.slice(0, -1));
+  }, [deadEnd]);
 
   const approve = async (call: PendingCall) => {
     setBusy(call.id);
@@ -379,10 +396,18 @@ function RejectDialog({
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!call) return;
+    const said = reason.trim();
+    // The engine keeps one line of at most 512 bytes; a character is up to
+    // four of them, so `maxLength` alone lets a reason through it refuses.
+    const bytes = new TextEncoder().encode(said).length;
+    if (bytes > MAX_REASON_BYTES) {
+      setError(`Shorten the reason: the engine keeps ${MAX_REASON_BYTES} bytes of it, and this one is ${bytes}.`);
+      return;
+    }
     setBusy(true);
     setError('');
     try {
-      await client.callTool('reject_call', { id: call.id, reason: reason.trim() });
+      await client.callTool('reject_call', { id: call.id, reason: said });
       notify.success('Rejected', 'The call was not made. The person who asked is shown your reason.');
       setReason('');
       onRejected();
@@ -421,7 +446,7 @@ function RejectDialog({
               id="reject-reason"
               data-testid="reject-reason"
               autoComplete="off"
-              maxLength={512}
+              maxLength={MAX_REASON_BYTES}
               value={reason}
               aria-invalid={error ? true : undefined}
               onChange={(event) => {
@@ -473,7 +498,7 @@ function said(value: unknown): string {
 }
 
 function MyRequests(): ReactElement {
-  const mine = useToolCall<{ calls: MyCall[] }>('list_my_calls', { limit: 100 });
+  const mine = useToolCall<{ calls: MyCall[] }>('list_my_calls', { limit: MINE_LIMIT });
   const [filter, setFilter] = useState<'all' | MyCall['status']>('all');
 
   if (mine.status === 'failed') {
@@ -536,7 +561,11 @@ function MyRequests(): ReactElement {
           <h2 id="approvals-mine" className="mb-0 heading-sm">
             My requests
           </h2>
-          <p className="text-sm text-pretty text-muted-foreground">Newest first. Only your own requests are listed.</p>
+          <p className="text-sm text-pretty text-muted-foreground">
+            {calls.length >= MINE_LIMIT
+              ? `Your latest ${MINE_LIMIT}, newest first. Older requests are not shown here.`
+              : 'Newest first. Only your own requests are listed.'}
+          </p>
         </div>
         <Tabs value={filter} onValueChange={(value) => setFilter(value as 'all' | MyCall['status'])}>
           <TabsList aria-label="Filter requests" className="scrollbar-none max-w-full scroll-fade-x justify-start overflow-x-auto">
@@ -633,6 +662,10 @@ function Outcome({ call }: { call: MyCall }): ReactElement | null {
           <span className="text-xs text-muted-foreground">It returned</span>
           <ArgumentChips args={returned} />
         </div>
+      ) : call.result_omitted ? (
+        <p className="text-xs text-muted-foreground" data-testid="result-omitted">
+          What it returned was too large to keep; the change itself was made.
+        </p>
       ) : null}
     </div>
   );

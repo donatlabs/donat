@@ -107,6 +107,20 @@ describe('createMcpClient', () => {
     expect((failed as McpFailure).message).toMatch(/no longer signed in/);
   });
 
+  it('hands an ended session to sign-in, once, and does not retry the call', async () => {
+    const send = vi.fn<typeof fetch>(async () => new Response(null, { status: 401 }));
+    const recover = vi.fn(async () => false);
+    const client = createMcpClient({
+      authorize: () => ({ headers: {}, credentials: 'include' }),
+      fetch: send,
+      recover,
+    });
+    const failed = await client.listTools().catch((error: unknown) => error);
+    expect(failed).toBeInstanceOf(McpFailure);
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it('says an engine that cannot be reached cannot be reached', async () => {
     const client = createMcpClient({
       authorize: () => ({ headers: {}, credentials: 'include' }),

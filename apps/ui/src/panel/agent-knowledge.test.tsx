@@ -139,6 +139,16 @@ describe('the knowledge text', () => {
     ]);
   });
 
+  it('keeps a rule’s own headings inside that rule', () => {
+    const text =
+      '## rules/returns.md\n\nA pet may be returned within 14 days.\n\n## Exceptions\n\nNot birds.\n\n' +
+      '## rules/prices.md\n\nPrices are US dollars.\n\n## Exceptions\n\nNone.';
+    expect(rulesOf(text)).toEqual([
+      { id: 'returns', summary: 'A pet may be returned within 14 days.' },
+      { id: 'prices', summary: 'Prices are US dollars.' },
+    ]);
+  });
+
   it('reads each model and cube the schema text describes', () => {
     expect(schemaItemsOf(SCHEMA)).toEqual([
       { kind: 'Model', name: 'pet', detail: 'A pet the shop sells', members: 2 },

@@ -108,6 +108,16 @@ export function formatPeriod(value: unknown, grain: string): string {
   return at.toLocaleDateString('en-US', options);
 }
 
+/**
+ * Whether a measure's groups add up to its total, so a share of it means
+ * something: a sum or a plain count does; an average, a distinct count or a
+ * ratio does not (the same order counted in two statuses, say). An unknown
+ * expression is not assumed to.
+ */
+export function addsUp(expression: string | undefined): boolean {
+  return /^\s*(sum|count)\s*\(/i.test(expression ?? '') && !/^\s*count\s*\(\s*distinct\b/i.test(expression ?? '');
+}
+
 /** The arguments of `query_cube` for what was asked: grouped, or the grand total. */
 export function queryArguments(ask: Ask, cube: CubeSummary, grouped: boolean): Record<string, unknown> {
   const args: Record<string, unknown> = { cube: ask.cube, measures: ask.measures };
@@ -348,6 +358,7 @@ function Cube({ cube }: { cube: CubeSummary }): ReactElement {
             cube={cube}
             result={grouped.status === 'ready' ? grouped.data : null}
             totals={totals.status === 'ready' ? totals.data : null}
+            additive={addsUp(describe(asked.measures[0]!)?.expression)}
           />
         </>
       )}
@@ -581,18 +592,21 @@ function ResultCard({
   cube,
   result,
   totals,
+  additive,
 }: {
   asked: Ask;
   cube: CubeSummary;
   result: CubeResult | null;
   totals: CubeResult | null;
+  /** The first measure's groups add up to its total (`addsUp`). */
+  additive: boolean;
 }): ReactElement {
   const time = result ? timeColumn(result, cube) : undefined;
   const dimension = asked.dimension !== NONE ? asked.dimension : undefined;
   const keys = [time, dimension].filter((key): key is string => Boolean(key));
   const first = asked.measures[0]!;
   const grand = Number(totals?.rows[0]?.[first] ?? 0);
-  const share = dimension && !time && grand > 0;
+  const share = additive && dimension && !time && grand > 0;
   const heading = (key: string) => (key === time ? asked.grain.replace(/^./, (c) => c.toUpperCase()) : key);
 
   return (

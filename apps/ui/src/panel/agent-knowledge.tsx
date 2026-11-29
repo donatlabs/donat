@@ -69,10 +69,16 @@ const DESCRIPTION =
 
 type Filter = 'all' | 'written' | 'agent';
 
-/** One `## rules/<id>.md` section of the instructions: its id, its first line, the rest. */
+/**
+ * One `## rules/<id>.md` section of the instructions: its id, its first line.
+ *
+ * Only the engine's own heading starts a rule. A rule's body is the
+ * deployment's markdown and may carry `## ` headings of its own; those stay
+ * inside the rule they belong to.
+ */
 export function rulesOf(instructions: string): { id: string; summary: string }[] {
   return instructions
-    .split(/^## /m)
+    .split(/^## (?=rules\/\S+\.md\s*$)/m)
     .slice(1)
     .map((section) => {
       const [heading = '', ...rest] = section.split('\n');

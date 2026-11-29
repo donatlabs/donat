@@ -113,7 +113,7 @@ export function offers(screen: AgentScreen, tools: ReadonlySet<string>): boolean
 export function useMcpClient(): McpClient {
   const auth = useAuth();
   const { stand } = useStand();
-  return useMemo(() => createMcpClient({ authorize: () => auth.authorize(stand.role) }), [auth, stand.role]);
+  return useMemo(() => createMcpClient({ authorize: () => auth.authorize(stand.role), recover: () => auth.recover() }), [auth, stand.role]);
 }
 
 /* ------------------------------------------------------------- tools/list */
@@ -126,6 +126,9 @@ export type ToolsState =
 // One `tools/list` per stand: the nav and the screen under it ask the same
 // question, and the answer changes only with a deployment.
 const listed = new Map<string, Promise<ReadonlySet<string>>>();
+// Every hook asking it: a retry on one screen asks again for all of them, so
+// the sidebar's Agent group comes back with the screen that retried.
+const askers = new Set<() => void>();
 
 /** Forget what `tools/list` answered — for a test, or after a session ends. */
 export function forgetAgentTools(): void {
@@ -138,6 +141,14 @@ export function useAgentTools(): ToolsState & { retry: () => void } {
   const key = `${stand.id}:${stand.role}`;
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<ToolsState>({ status: 'loading' });
+
+  useEffect(() => {
+    const askAgain = () => setAttempt((n) => n + 1);
+    askers.add(askAgain);
+    return () => {
+      askers.delete(askAgain);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -160,7 +171,7 @@ export function useAgentTools(): ToolsState & { retry: () => void } {
   const retry = useCallback(() => {
     listed.delete(key);
     setState({ status: 'loading' });
-    setAttempt((n) => n + 1);
+    for (const askAgain of askers) askAgain();
   }, [key]);
   return { ...state, retry };
 }

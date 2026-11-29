@@ -42,9 +42,12 @@ const rpc = (id: unknown, result: unknown): Response =>
 export function stubMcp({
   tools,
   calls = {},
+  listFailures = 0,
 }: {
   /** The tool names `tools/list` answers, or 'pending' to never answer. */
   tools: string[] | 'pending';
+  /** How many `tools/list` requests fail (503) before it answers. */
+  listFailures?: number;
   calls?: Record<string, (args: Record<string, unknown>) => ToolAnswer>;
 }): { sent: McpCall[] } {
   const sent: McpCall[] = [];
@@ -66,6 +69,10 @@ export function stubMcp({
       });
       if (body.method === 'tools/list') {
         if (tools === 'pending') return new Promise<Response>(() => {});
+        if (listFailures > 0) {
+          listFailures -= 1;
+          return new Response(null, { status: 503 });
+        }
         return rpc(body.id, { tools: tools.map((name) => ({ name })) });
       }
       const name = body.params?.name ?? '';

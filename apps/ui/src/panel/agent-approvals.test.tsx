@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { ApprovalsScreen, dayLabel, returnedOf } from './agent-approvals';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
+import { notify } from './notify';
 
 /**
  * The Approvals screen: an approver's inbox from `list_pending_calls`, decided
@@ -24,6 +25,7 @@ const WAITING = {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('ApprovalsScreen, as an approver', () => {
@@ -121,6 +123,64 @@ describe('ApprovalsScreen, as an approver', () => {
     await waitFor(() => expect(within(screen.getByTestId('approvals-inbox')).getByText('420')).toBeTruthy());
   });
 
+  it('steps back a page when a decision empties the last one', async () => {
+    let decided = false;
+    stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: (args) =>
+          args.after
+            ? ok({ calls: decided ? [] : [{ ...WAITING, id: 'second', arguments: { pet_id: 9, price: 900 } }], next: null })
+            : ok({ calls: [WAITING], next: 'cursor' }),
+        approve_call: () => {
+          decided = true;
+          return ok({ id: 'second', status: 'executed' });
+        },
+      },
+    });
+    renderAgent(<ApprovalsScreen />);
+    await screen.findByTestId('approvals-inbox');
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() => expect(within(screen.getByTestId('approvals-inbox')).getByText('900')).toBeTruthy());
+
+    fireEvent.click(within(screen.getByTestId('approvals-inbox')).getByRole('button', { name: /^approve mark_pet_sold/i }));
+
+    await waitFor(() => expect(within(screen.getByTestId('approvals-inbox')).getByText('420')).toBeTruthy());
+    expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled();
+  });
+
+  it('refuses a reason longer than the engine keeps before asking it', async () => {
+    const { sent } = stubMcp({
+      tools: APPROVER,
+      calls: { list_pending_calls: () => ok({ calls: [WAITING], next: null }) },
+    });
+    renderAgent(<ApprovalsScreen />);
+    fireEvent.click(within(await screen.findByTestId('approvals-inbox')).getByRole('button', { name: /^reject/i }));
+    const dialog = await screen.findByTestId('reject-dialog');
+    // 300 Cyrillic letters: under 512 characters, 600 bytes.
+    fireEvent.change(within(dialog).getByTestId('reject-reason'), { target: { value: 'я'.repeat(300) } });
+    fireEvent.click(within(dialog).getByTestId('reject-submit'));
+
+    expect((await within(dialog).findByTestId('reject-error')).textContent).toMatch(/512 bytes.*600/);
+    expect(callsOf(sent, 'reject_call')).toHaveLength(0);
+  });
+
+  it('says an approved call that failed was approved, and failed', async () => {
+    const error = vi.spyOn(notify, 'error');
+    stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: () => ok({ calls: [WAITING], next: null }),
+        approve_call: () => refuse('the pet is no longer available', { id: WAITING.id, status: 'failed' }),
+      },
+    });
+    renderAgent(<ApprovalsScreen />);
+    fireEvent.click(within(await screen.findByTestId('approvals-inbox')).getByRole('button', { name: /^approve/i }));
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith('Approved, and the call failed', 'the pet is no longer available'),
+    );
+  });
+
   it('says nothing waits when nothing does', async () => {
     stubMcp({ tools: APPROVER, calls: { list_pending_calls: () => ok({ calls: [], next: null }) } });
     renderAgent(<ApprovalsScreen />);
@@ -176,6 +236,21 @@ describe('ApprovalsScreen, as the person who asked', () => {
     expect(items[2]!.textContent).toContain('Luna');
     expect(items[4]!.textContent).toContain('the pet is no longer listed at 420.00');
     expect(callsOf(sent, 'list_pending_calls')).toEqual([]);
+  });
+
+  it('says a result the engine did not keep was not kept', async () => {
+    const omitted = { ...WAITING, id: 'f', status: 'executed', decided_by: { role: 'manager' }, result: null, result_omitted: true };
+    stubMcp({ tools: REQUESTER, calls: { list_my_calls: () => ok({ calls: [omitted] }) } });
+    renderAgent(<ApprovalsScreen />);
+    expect((await screen.findByTestId('result-omitted')).textContent).toMatch(/too large to keep/);
+  });
+
+  it('says when the list stops at the latest hundred', async () => {
+    const many = Array.from({ length: 100 }, (_, index) => ({ ...WAITING, id: `r${index}`, status: 'expired' }));
+    const { sent } = stubMcp({ tools: REQUESTER, calls: { list_my_calls: () => ok({ calls: many }) } });
+    renderAgent(<ApprovalsScreen />);
+    expect((await screen.findByTestId('approvals-mine')).textContent).toContain('Your latest 100');
+    expect(callsOf(sent, 'list_my_calls')[0]?.arguments).toEqual({ limit: 100 });
   });
 
   it('says the person has asked for nothing that waits', async () => {

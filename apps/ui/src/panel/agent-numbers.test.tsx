@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen, within } from '@testing-library/react';
-import { NumbersScreen, formatNumber, formatPeriod, queryArguments } from './agent-numbers';
+import { NumbersScreen, formatNumber, formatPeriod, queryArguments, addsUp } from './agent-numbers';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -134,5 +134,16 @@ describe('a cube question', () => {
     expect(formatNumber(null)).toBe('–');
     expect(formatPeriod('2026-11-09T00:00:00', 'day')).toBe('Nov 9');
     expect(formatPeriod('2026-11-01T00:00:00', 'month')).toBe('Nov 2026');
+  });
+});
+
+describe('addsUp', () => {
+  it('offers a share only of a measure whose groups add up to its total', () => {
+    expect(addsUp('sum(line_total)')).toBe(true);
+    expect(addsUp('count(*)')).toBe(true);
+    expect(addsUp('count_distinct(order_id)')).toBe(false);
+    expect(addsUp('count(distinct order_id)')).toBe(false);
+    expect(addsUp('avg(line_total)')).toBe(false);
+    expect(addsUp(undefined)).toBe(false);
   });
 });

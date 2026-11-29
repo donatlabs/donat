@@ -111,6 +111,10 @@ async function mcp(page, name, args) {
   });
   const body = await response.json();
   if (!body.result) throw new Error(`${name}: ${JSON.stringify(body)}`);
+  // A refused call stops the seeding with the engine's sentence, rather than
+  // surfacing later as a screen that waits for rows that never came. A call
+  // left waiting for approval is not a refusal (`isError: false`).
+  if (body.result.isError) throw new Error(`${name} refused: ${body.result.content?.[0]?.text ?? JSON.stringify(body.result)}`);
   return body.result;
 }
 
