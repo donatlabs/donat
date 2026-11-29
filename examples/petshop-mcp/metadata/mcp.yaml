@@ -48,6 +48,22 @@ context:
   instructions: >-
     A pet shop. Prices are US dollars with two decimals. Shoppers are shown
     only the pets that are for sale.
+  # What the staff assistant remembers. `staff` gets one more tool,
+  # store_query: it records a question with the published tool call that
+  # answered it, and recall_queries and list_stored_queries hand the pair
+  # back to the person whose agent stored it — nobody else, not even another
+  # member of staff — for ninety days after it was last stored.
+  #
+  # Only a call that reads can be stored: `inventory_lookup`,
+  # `catalogue_search` and `query_cube`, never `inventory_create` or
+  # `inventory_update`. What is remembered is the answer to a question.
+  #
+  # `customer` is left out on purpose: a shopper's assistant remembers
+  # nothing. `anonymous` could not be named here at all — a pair belongs to a
+  # person, and the engine refuses to start if the role an unauthenticated
+  # request runs as may store.
+  store_query:
+    permissions: [staff]
 
 # The shop's numbers. This section publishes the engine's three read-only
 # metric tools — list_cubes, describe_cube, query_cube — to the roles it

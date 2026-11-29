@@ -35,18 +35,18 @@ use donat_metadata::{KnowledgeExample, Metadata};
 use graphql_parser::query::{Definition, OperationDefinition, Type};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
-/// What `tools/call` receives for an example.
-fn call_params(example: &KnowledgeExample) -> Json {
+/// What `tools/call` receives for a call of `tool` with `arguments`.
+fn call_params(tool: &str, arguments: &JsonMap<String, Json>) -> Json {
     json!({
-        "name": example.tool,
-        "arguments": Json::Object(example.arguments.clone()),
+        "name": tool,
+        "arguments": Json::Object(arguments.clone()),
     })
 }
 
-/// The published table tool an example calls, with the table it is on.
+/// The published table tool of this name, with the table it is on.
 fn table_tool<'a>(
     metadata: &'a Metadata,
-    example: &KnowledgeExample,
+    tool: &str,
 ) -> Option<(
     &'a donat_metadata::McpTableTool,
     &'a donat_metadata::McpTableOperation,
@@ -56,18 +56,18 @@ fn table_tool<'a>(
         .table_tools
         .iter()
         .flat_map(|entry| entry.operations.iter().map(move |op| (entry, op)))
-        .find(|(_, operation)| operation.name == example.tool)
+        .find(|(_, operation)| operation.name == tool)
 }
 
-/// What a table tool answers `role` when it is sent the example's call, when
-/// that is a refusal. Nothing when the call would be built — or when the
-/// table's columns were not read, and there is nothing to build it against.
+/// What a table tool answers `role` when it is sent this call, when that is a
+/// refusal. Nothing when the call would be built — or when the table's
+/// columns were not read, and there is nothing to build it against.
 fn table_tool_refusal(
     metadata: &Metadata,
     catalogs: &HashMap<String, Catalog>,
     entry: &donat_metadata::McpTableTool,
     operation: &donat_metadata::McpTableOperation,
-    example: &KnowledgeExample,
+    arguments: &JsonMap<String, Json>,
     role: &str,
 ) -> Option<String> {
     // `donat validate` reads one database. A table another source tracks has
@@ -91,7 +91,7 @@ fn table_tool_refusal(
         catalogs,
         &entry.table,
         operation.operation,
-        &call_params(example),
+        &call_params(&operation.name, arguments),
         role,
         false,
     )
@@ -105,15 +105,15 @@ pub(super) fn asks_a_cube(example: &KnowledgeExample) -> bool {
     example.tool == donat_metadata::QUERY_CUBE
 }
 
-/// What `query_cube` answers `role` when it is sent the example's call, when
-/// that is a refusal.
+/// What `query_cube` answers `role` when it is sent `arguments`, when that is
+/// a refusal.
 fn cube_refusal(
     metadata: &Metadata,
     catalogs: &HashMap<String, Catalog>,
-    example: &KnowledgeExample,
+    arguments: &JsonMap<String, Json>,
     role: &str,
 ) -> Option<String> {
-    crate::mcp::metrics::example_refusal(metadata, catalogs, &example.arguments, role)
+    crate::mcp::metrics::example_refusal(metadata, catalogs, arguments, role)
 }
 
 /// Whether the call an example shows is one its tool accepts from `role`.
@@ -129,44 +129,59 @@ pub(super) fn admissible(
     role: &str,
 ) -> bool {
     if asks_a_cube(example) {
-        return cube_refusal(metadata, catalogs, example, role).is_none();
+        return cube_refusal(metadata, catalogs, &example.arguments, role).is_none();
     }
-    table_tool(metadata, example).is_none_or(|(entry, operation)| {
-        table_tool_refusal(metadata, catalogs, entry, operation, example, role).is_none()
+    table_tool(metadata, &example.tool).is_none_or(|(entry, operation)| {
+        table_tool_refusal(
+            metadata,
+            catalogs,
+            entry,
+            operation,
+            &example.arguments,
+            role,
+        )
+        .is_none()
     })
 }
 
-/// Prove one example, adding a sentence to `problems` for everything about it
-/// a live call would be refused for.
-pub(super) fn prove(
+/// Whether what `tool` is held to is the same whoever calls it: a saved query
+/// or an action, whose arguments are checked against the variables it
+/// declares. A table tool is asked role by role.
+fn same_for_every_role(metadata: &Metadata, tool: &str) -> bool {
+    metadata.mcp.tools.iter().any(|saved| saved.name == tool)
+}
+
+/// Every reason a live call of `tool` with `arguments`, by `role`, would be
+/// refused, each a sentence that names the tool. Empty when it would be
+/// accepted.
+///
+/// This is the one proof of a tool call. A worked example is put through it
+/// for every role its file names, when the deployment is built; a pair an
+/// agent stores is put through it for the caller's role, when it is stored.
+/// Whether the tool is published to the role at all is the caller's to check:
+/// a tool nothing publishes is refused nothing here. `query_cube` is the one
+/// engine-owned tool proven here, and it is asked for the cube in the role's
+/// view, so a cube the role may not query is refused.
+pub(super) fn prove_call(
     metadata: &Metadata,
     catalogs: &HashMap<String, Catalog>,
-    example: &KnowledgeExample,
-    problems: &mut Vec<String>,
-) {
-    let id = &example.id;
-    let tool = &example.tool;
-
-    if asks_a_cube(example) {
-        for (index, role) in example.roles.iter().enumerate() {
-            if example.roles[..index].contains(role) {
-                continue;
-            }
-            if let Some(message) = cube_refusal(metadata, catalogs, example, role) {
-                problems.push(format!(
-                    "{id}: tool `{tool}` refuses these arguments for role `{role}`: {message}"
-                ));
-            }
-        }
-        return;
-    }
-
-    if let Some(saved) = metadata.mcp.tools.iter().find(|saved| saved.name == *tool) {
-        if let Err(message) = crate::mcp::tool_arbitrary_arguments(&call_params(example)) {
+    tool: &str,
+    arguments: &JsonMap<String, Json>,
+    role: &str,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if tool == donat_metadata::QUERY_CUBE {
+        if let Some(message) = cube_refusal(metadata, catalogs, arguments, role) {
             problems.push(format!(
-                "{id}: tool `{tool}` refuses these arguments: {message}"
+                "tool `{tool}` refuses these arguments for role `{role}`: {message}"
             ));
-            return;
+        }
+        return problems;
+    }
+    if let Some(saved) = metadata.mcp.tools.iter().find(|saved| saved.name == tool) {
+        if let Err(message) = crate::mcp::tool_arbitrary_arguments(&call_params(tool, arguments)) {
+            problems.push(format!("tool `{tool}` refuses these arguments: {message}"));
+            return problems;
         }
         let variables = if let Some(source) = &saved.source.saved_query {
             crate::mcp::saved_query_text(metadata, source).and_then(saved_query_variables)
@@ -181,25 +196,46 @@ pub(super) fn prove(
         // A document that does not parse, or that holds several operations,
         // declares nothing this can check; the call path reports it.
         if let Some(variables) = variables {
-            check_variables(id, tool, &variables, &example.arguments, problems);
+            check_variables(tool, &variables, arguments, &mut problems);
         }
+        return problems;
+    }
+    if let Some((entry, operation)) = table_tool(metadata, tool)
+        && let Some(message) =
+            table_tool_refusal(metadata, catalogs, entry, operation, arguments, role)
+    {
+        problems.push(format!(
+            "tool `{tool}` refuses these arguments for role `{role}`: {message}"
+        ));
+    }
+    problems
+}
+
+/// Prove one example, adding a sentence to `problems` for everything about it
+/// a live call would be refused for: [`prove_call`] for every role the file
+/// names, each sentence under the file's id.
+pub(super) fn prove(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    example: &KnowledgeExample,
+    problems: &mut Vec<String>,
+) {
+    let id = &example.id;
+    let mut prove_for = |role: &str| {
+        problems.extend(
+            prove_call(metadata, catalogs, &example.tool, &example.arguments, role)
+                .into_iter()
+                .map(|problem| format!("{id}: {problem}")),
+        );
+    };
+    if same_for_every_role(metadata, &example.tool) {
+        // Said once, not once for each role the file names.
+        prove_for(example.roles.first().map_or("", String::as_str));
         return;
     }
-
-    // A tool nothing publishes is the metadata loader's to refuse.
-    let Some((entry, operation)) = table_tool(metadata, example) else {
-        return;
-    };
     for (index, role) in example.roles.iter().enumerate() {
-        if example.roles[..index].contains(role) {
-            continue;
-        }
-        if let Some(message) =
-            table_tool_refusal(metadata, catalogs, entry, operation, example, role)
-        {
-            problems.push(format!(
-                "{id}: tool `{tool}` refuses these arguments for role `{role}`: {message}"
-            ));
+        if !example.roles[..index].contains(role) {
+            prove_for(role);
         }
     }
 }
@@ -346,7 +382,6 @@ fn action_variables(action: &donat_metadata::ActionEntry) -> Option<Vec<Variable
 }
 
 fn check_variables(
-    id: &str,
     tool: &str,
     variables: &[Variable],
     arguments: &JsonMap<String, Json>,
@@ -364,21 +399,21 @@ fn check_variables(
                     .join(", ")
             };
             problems.push(format!(
-                "{id}: tool `{tool}` has no argument `{argument}` (declared: {declared})"
+                "tool `{tool}` has no argument `{argument}` (declared: {declared})"
             ));
         }
     }
     for variable in variables {
         match arguments.get(&variable.name) {
             None if variable.kind.required() && !variable.has_default => problems.push(format!(
-                "{id}: tool `{tool}` requires argument `{}`",
+                "tool `{tool}` requires argument `{}`",
                 variable.name
             )),
             None => {}
             Some(value) => {
                 if let Some(expected) = variable.kind.mismatch(value) {
                     problems.push(format!(
-                        "{id}: argument `{}` of tool `{tool}` must be {expected}",
+                        "argument `{}` of tool `{tool}` must be {expected}",
                         variable.name
                     ));
                 }

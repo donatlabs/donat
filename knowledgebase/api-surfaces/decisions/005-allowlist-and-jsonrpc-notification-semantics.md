@@ -89,7 +89,7 @@ with the routing-precedence fix.
 ## Later, 2026-11-29: `query_cube` refuses under the allowlist
 
 The metric tool `query_cube`
-([[016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]])
+([[017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]])
 executes no GraphQL document, so there is nothing for an allowlist to match.
 "Never bypassed" therefore means it refuses every call while
 `DONAT_GRAPHQL_ENABLE_ALLOWLIST` is on, with the existing `query is not

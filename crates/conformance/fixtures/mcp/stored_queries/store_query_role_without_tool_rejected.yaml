@@ -1,0 +1,29 @@
+description: >
+  `viewer` is not in `context.store_query.permissions`. Calling the tool it
+  was not listed gets what any tool hidden from a role gets, before its
+  arguments are looked at.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: viewer
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 67
+  method: tools/call
+  params:
+    name: store_query
+    arguments:
+      nl_query: Which pets are available?
+      tool: pets_available
+      arguments:
+        limit: 2
+response:
+  jsonrpc: "2.0"
+  id: 67
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "tool is not available for this role"

@@ -126,7 +126,7 @@ it, instead of wrong by omission where nobody could.
 ## Later, 2026-11-29: the same analysis decides whose rows a metric counts
 
 A declared metric
-([[api-surfaces/decisions/016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]])
+([[api-surfaces/decisions/017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]])
 is the same number computed over different rows for different roles: the
 shop's revenue for staff, one customer's spend for a customer. Each role a
 cube lists therefore declares `rows: own` or `rows: shared`, and the load

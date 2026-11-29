@@ -58,6 +58,12 @@ engine-owned context tools, and may add a short public sentence to
 The engine runs no model, no embedding and no SQL for any of them: everything
 is computed from the metadata loaded at boot and the catalog, per role.
 
+The surface later gained a sixth tool, and its only write: `store_query`,
+published by its own role list under `context.store_query`, which records a
+question with the published tool call that answered it for the caller alone —
+see
+[[016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]].
+
 What follows are the choices inside that, each of which could have gone the
 other way.
 
@@ -404,7 +410,7 @@ landed with green evidence and which is only planned.
 ## Later, 2026-11-29: cubes are part of what an agent is told
 
 A deployment may now declare metrics
-([[016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]).
+([[017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]).
 Where it publishes both `context:` and `metrics:` and the caller is admitted to
 both, the context tools describe the caller's cubes: `describe_schema` renders
 one block per cube in the caller's view after the relationships, `get_context`

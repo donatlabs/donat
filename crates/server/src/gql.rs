@@ -285,7 +285,7 @@ fn token_from_request(
 /// name is a tenancy declaration, and storage has no business knowing what
 /// tenancy is — it only needs the prefix every object this request mints goes
 /// under.
-fn session_tenant(engine: &crate::state::Engine, session: &Session) -> Option<String> {
+pub(crate) fn session_tenant(engine: &crate::state::Engine, session: &Session) -> Option<String> {
     engine
         .metadata
         .tenancy

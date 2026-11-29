@@ -263,8 +263,8 @@ reference's list of known cubes, which would enumerate what the role may not
 use.
 
 **Where the upstream is named.** The same rule as ADR 015: this decision, the
-porting register (`WRENAI-METRICS`, `WRENAI-METRICS-SQL` and `PORT-2026-010` …
-`PORT-2026-016` in
+porting register (`WRENAI-METRICS`, `WRENAI-METRICS-SQL` and `PORT-2026-014` …
+`PORT-2026-020` in
 [[declarative-saas/reference-porting-register]]) and `THIRD_PARTY_NOTICES.md`,
 and nowhere else. A Rust file holding translated code carries the one neutral
 line pointing at the notices. The register is the port table: which function
@@ -327,7 +327,17 @@ What it costs:
   `metrics:`, against 1,500 without it — the engine's metric step was kept
   whole, and the bound only tightens for a file that opts into the new
   section. `get_context` takes a cube's kinds as an `item_type` only where the
-  deployment publishes the metric tools.
+  deployment publishes the metric tools. `context.store_query` adds a tool
+  and no text to `initialize`, so the budget is the same with it.
+- **An agent may remember a number.** `query_cube` only reads, so a role that
+  both `context.store_query` and `metrics:` admit may store a call of it
+  ([[016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]]),
+  held to the proof a worked example naming it passes — a cube the role may
+  query, a request that fits it — when it is stored and again on every read.
+  `list_cubes` and `describe_cube` say what the deployment declared, as the
+  context tools do, and are refused as a stored call the way those are. In
+  `tools/list` the metric tools come after `store_query` and before every
+  published tool.
 - **A second place to keep roles in agreement.** `metrics.permissions` and each
   cube's `permissions` are checked against each other at load, so the
   disagreement is a refusal and not a silence, but it is still two lists.

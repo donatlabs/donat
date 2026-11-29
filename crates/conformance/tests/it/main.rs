@@ -50,6 +50,7 @@ mod jwt;
 mod jwt_claims_map;
 mod mcp_context;
 mod mcp_metrics;
+mod mcp_stored_queries;
 mod mcp_tools;
 mod migrate;
 mod oidc_login;

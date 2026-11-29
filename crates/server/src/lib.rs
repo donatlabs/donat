@@ -25,6 +25,7 @@ pub mod invoke;
 pub mod jwt;
 pub mod local;
 pub mod mcp;
+pub mod memory_cli;
 pub mod migrate;
 pub mod oidc;
 pub mod panel;

@@ -60,5 +60,19 @@ an example's front matter — served to every role the file names — that tell 
 role more than it should hear, or that belong in a rule; a tool name outside
 letters, digits and `_`, which some MCP clients refuse or drop.
 
+**What an agent remembers** (`context.store_query` in `mcp.yaml`). A stored
+pair is kept per role, person and tenant, and the engine refuses the
+unauthenticated role; it cannot see that one subject is several people. High:
+the block naming a role whose login is shared — a kiosk, a service account, a
+team token — so that what one person asked is recalled for the others (the
+loader refuses a `subject:` that is a role or the tenant, and can see no
+further); an example dumped from memory and reviewed in name only — its
+`source: stored query` replaced so that it loads, and a person's name or id
+still in it, or `roles:` wider than the role that stored it. Medium: no
+`mcp_test.yaml` case where another person in the same role asks and is not
+shown a stored pair; a knowledge example whose `source` passes for
+agent-written, or is the dump's marker respelled — the loader refuses only
+the exact labels `agent` and `stored query`.
+
 Finish by running `donat validate --metadata-dir <dir>` if a migrated database
 is reachable, and paste its output verbatim.

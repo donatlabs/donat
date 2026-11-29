@@ -810,6 +810,11 @@ fn compile_mcp_context(
     metadata: &Metadata,
     catalogs: &HashMap<String, Catalog>,
 ) -> Result<Arc<crate::mcp::ContextCatalog>, PlanError> {
+    // A role that may store needs somewhere to store: the table the engine's
+    // migrations create, in the source the declaration names.
+    if let Some(problem) = crate::mcp::store_problem(metadata, catalogs) {
+        return Err(PlanError::validation("$.mcp.context.store_query", problem));
+    }
     crate::mcp::compile_context(metadata, catalogs)
         .map(Arc::new)
         .map_err(|problems| {

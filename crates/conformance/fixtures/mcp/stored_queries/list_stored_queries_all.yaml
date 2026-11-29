@@ -1,0 +1,70 @@
+description: >
+  list_stored_queries lists the examples an analyst wrote, in id order, and
+  then what the caller's own agent stored, the most recently stored first.
+  A stored pair has the source `agent`, no `notes`, and its handle as `path`.
+  It lists what recall_queries would consider and nothing else of the table.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 74
+  method: tools/call
+  params:
+    name: list_stored_queries
+    arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 74
+  result:
+    isError: false
+    structuredContent:
+      queries:
+      - nl_query: Which pets are available?
+        tool: pets_available
+        arguments:
+          limit: 2
+        tags: catalogue
+        source: user
+        path: knowledge/examples/available-pets.md
+      - nl_query: Which dogs do we have?
+        tool: pets_by_category
+        arguments:
+          category: dog
+        tags: ""
+        source: user
+        path: knowledge/examples/dogs.md
+      - nl_query: Which pets have we sold?
+        tool: pets_lookup
+        arguments:
+          columns: [id, name]
+          where:
+            status:
+              _eq: sold
+          order_by:
+            id: asc
+        tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
+        source: analyst
+        path: knowledge/examples/sold-pets.md
+      - nl_query: How many cats are pending?
+        tool: pets_by_category
+        arguments:
+          category: cat
+        tags: ""
+        source: agent
+        path: stored_queries/00000000-0000-8000-8000-000000000002
+      - nl_query: Which dogs have we sold?
+        tool: pets_lookup
+        arguments:
+          where:
+            status:
+              _eq: sold
+          order_by:
+            name: asc
+        tags: sales,dogs
+        source: agent
+        path: stored_queries/00000000-0000-8000-8000-000000000001

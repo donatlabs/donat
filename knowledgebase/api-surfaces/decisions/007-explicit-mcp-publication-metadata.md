@@ -72,7 +72,7 @@ caller's role.
 `mcp.yaml` gained a `metrics:` section that publishes three engine-owned,
 read-only tools — `list_cubes`, `describe_cube`, `query_cube` — to the roles
 its `permissions` list names, over the cubes `cubes.yaml` declares
-([[016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]).
+([[017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]).
 The file is still an allowlist: the section publishes the tools, with the same
 role semantics as every other entry, and they exist in no mode without it.
 

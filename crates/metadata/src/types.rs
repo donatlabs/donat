@@ -2108,6 +2108,36 @@ pub struct McpContext {
     /// result is answered before a session is resolved, so this is public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Publishes the one context tool that writes. Absent means no role may
+    /// store anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_query: Option<McpStoreQuery>,
+}
+
+/// `context.store_query` in `mcp.yaml`: which roles may store a question with
+/// the published tool call that answered it, who a stored pair belongs to, and
+/// where the engine keeps it.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpStoreQuery {
+    /// The roles that get the `store_query` tool, with the semantics of
+    /// `permissions` on a published tool. Each must also be admitted by
+    /// `context.permissions`: a pair is read back through the tools that list
+    /// publishes.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// The session variable that names the person a stored pair belongs to.
+    #[serde(default = "default_store_query_subject")]
+    pub subject: String,
+    /// The Postgres source whose database holds the stored pairs. Left out, it
+    /// is the tenanted source when the deployment declares tenancy, and
+    /// `default` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+fn default_store_query_subject() -> String {
+    crate::knowledge::DEFAULT_STORE_SUBJECT.to_string()
 }
 
 /// The `metrics:` section of `mcp.yaml`: who is served the numbers the

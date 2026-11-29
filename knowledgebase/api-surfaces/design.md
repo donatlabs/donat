@@ -115,6 +115,33 @@ is not refused at load for a line break or a hidden character, it is folded
 and cleaned where it is served. See
 [[decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]].
 
+**What the agent remembers.** `context.store_query` in the same section names
+the roles that get a sixth tool, `store_query`, and its only write: it records
+a question with the published tool call that answered it. The call is proven
+for the caller's role before anything is written, by the proof a worked
+example passes at deploy time, and it has to be a call that only reads: a
+stored pair is the answer to a question. The pair is kept in the engine's own
+table, `donat.stored_query` — which no deployment may track — keyed by the
+role, the person and the tenant the verified session names — no argument
+names any of them, and the tenant is kept as the registry spells its key — in
+one statement that updates the same question in place, keeps the call it
+replaces once, and evicts whatever it finds beyond the caller's ceiling. For
+a role that may store, `recall_queries` and `list_stored_queries` read the
+caller's own pairs back with one statement, prove each again for the reader —
+a pair whose tool was
+unpublished or whose call the role can no longer make is left out, not
+deleted — and rank them on one scale with the examples an analyst wrote, a
+hand-written example first on a tie; every row says which it is in `source`,
+and `agent` is a source no file may claim. A pair expires ninety days after it
+was last stored; a drainable sweep, running only where a role may store,
+removes what expired. The operator's side is deploy-time: `donat memory list`,
+`forget` and `dump` — the last writes knowledge example files that do not
+load until a person has replaced the source the dump gave them, and never
+writes to a file a person wrote, so that a pair reaches anyone but its writer
+only through a reviewed pull request — and `donat tenancy erase` and `export`
+cover the table. See
+[[decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]].
+
 **What the agent can count.** A deployment may declare *cubes* in
 `cubes.yaml` — measures over one tracked table, grouped by dimensions and by
 time dimensions at a grain — and publish them with a `metrics:` section of
@@ -128,13 +155,14 @@ MCP tool that does not execute a GraphQL document: it is planned into the IR
 as a `Metric` root and rendered as one Postgres statement, under the same
 `permission_predicate` — role filter, tenant, grants — every other read
 passes. See
-[[decisions/016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]].
+[[decisions/017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]].
 `list_cubes` and `describe_cube` read no row and answer in the context tools'
 envelope; `query_cube` returns its rows in `structuredContent` only, takes no
 `sql_only`, and refuses every call while the query allowlist is on. Where the
 deployment also has `context:`, a role's cubes are described after its tables
 by `describe_schema` and `get_context`, and a worked example may name
-`query_cube`.
+`query_cube` — as may a pair `store_query` keeps, for a role `metrics:` admits,
+proven against that role's cubes when it is stored and on every read.
 
 **Tool names.** The engine accepts any unique tool name, a dot included. The
 examples and the skills use only letters, digits and underscores, at most 64
@@ -171,8 +199,12 @@ tools: a `context:` section, four rules and four worked examples under
 `metadata/knowledge/`, and `knowledge/knowledge_test.yaml`, which calls the
 five tools as each role and pins the answers — a customer is told no staff
 rule, and the public role, which the context is not published to, cannot call
-one. `donat test` runs it, and so does the conformance crate
-(`tests/system/petshop_mcp_yaml.rs`).
+one. It is also the proof of what an agent remembers: `context.store_query`
+gives `staff` the write tool, and `mcp_test.yaml`, beside `mcp.yaml`, stores a
+pair and shows who is not handed it back — another member of staff, a
+customer — and that a call the role's tool refuses, and a role the block does
+not name, store nothing. `donat test` runs both, and so does the conformance
+crate (`tests/system/petshop_mcp_yaml.rs`).
 
 ## Risks
 

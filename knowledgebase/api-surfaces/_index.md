@@ -55,7 +55,12 @@ separate branches and merge independently).
   knowledge file loads or the deployment does not, why the schema description
   covers the published surface and never the role's whole schema, and where
   the translated behaviour is recorded
-- [[decisions/016-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]
+- [[decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]]
+  — why an agent's memory is an engine-owned table and one block of
+  `mcp.yaml`, why a stored pair is keyed by role, subject and tenant with no
+  shared tier, why it is proven when stored and again on every read, and why
+  it reaches anyone but its writer only through a dump and a pull request
+- [[decisions/017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]]
   — why a number an agent can ask for is a cube declared in `cubes.yaml` and
   published by a `metrics:` section of `mcp.yaml`, why a measure is typed and
   never SQL, why a role must be able to select every column a cube reaches,

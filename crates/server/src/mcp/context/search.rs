@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 
 use donat_metadata::KnowledgeExample;
+use serde_json::{Map as JsonMap, Value as Json};
 
 /// What a text adds to its score by containing the whole question.
 const WHOLE_QUESTION_BONUS: usize = 5;
@@ -51,12 +52,19 @@ impl Document {
     /// the call it pairs the question with — the tool's name and its
     /// arguments as they would be sent — and, as a phrase, by its question.
     pub(super) fn of_example(example: &KnowledgeExample) -> Self {
-        let arguments = serde_json::to_string(&example.arguments).unwrap_or_default();
-        let mut words = tokens(&example.question);
-        words.extend(tokens(&format!("{} {arguments}", example.tool)));
+        Self::of_call(&example.question, &example.tool, &example.arguments)
+    }
+
+    /// A question paired with a tool call, whoever wrote the pair: an example
+    /// from a knowledge file and a pair an agent stored are found by the same
+    /// words, so the two are ranked on one scale.
+    pub(super) fn of_call(question: &str, tool: &str, arguments: &JsonMap<String, Json>) -> Self {
+        let arguments = serde_json::to_string(arguments).unwrap_or_default();
+        let mut words = tokens(question);
+        words.extend(tokens(&format!("{tool} {arguments}")));
         Self {
             words,
-            phrase: example.question.to_lowercase(),
+            phrase: question.to_lowercase(),
         }
     }
 }
@@ -109,7 +117,7 @@ pub(super) fn rank<T, K: Ord>(
 mod tests {
     use std::path::PathBuf;
 
-    use serde_json::{Value as Json, json};
+    use serde_json::json;
 
     use super::*;
 

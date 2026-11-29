@@ -1,0 +1,67 @@
+description: >
+  Only its writer reads a stored pair. Bob, in the same role, asks the
+  question Alice stored word for word. Her pair would score ten and come
+  first; it is not there. Bob is served the hand-written examples and his own
+  pair, which shares three words with the question.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: bob
+body:
+  jsonrpc: "2.0"
+  id: 72
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: Which dogs have we sold?
+      limit: 20
+response:
+  jsonrpc: "2.0"
+  id: 72
+  result:
+    isError: false
+    structuredContent:
+      matches:
+      - nl_query: Which dogs do we have?
+        tool: pets_by_category
+        arguments:
+          category: dog
+        tags: ""
+        source: user
+        path: knowledge/examples/dogs.md
+        score: 4
+      - nl_query: Which pets have we sold?
+        tool: pets_lookup
+        arguments:
+          columns: [id, name]
+          where:
+            status:
+              _eq: sold
+          order_by:
+            id: asc
+        tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
+        source: analyst
+        path: knowledge/examples/sold-pets.md
+        score: 4
+      - nl_query: Which dogs did we sell last?
+        tool: pets_lookup
+        arguments:
+          order_by:
+            id: desc
+          limit: 1
+        tags: ""
+        source: agent
+        path: stored_queries/00000000-0000-8000-8000-000000000011
+        score: 3
+      - nl_query: Which pets are available?
+        tool: pets_available
+        arguments:
+          limit: 2
+        tags: catalogue
+        source: user
+        path: knowledge/examples/available-pets.md
+        score: 1

@@ -1,0 +1,77 @@
+description: >
+  recall_queries ranks what an analyst wrote and what the caller's own agent
+  stored on one scale, and says of every match which it is: `source` is the
+  file's own, or `user`, for a hand-written example, and `agent` for a stored
+  pair, whose `path` is its handle under `stored_queries/`. "sold dogs by
+  category" shares three words with the dogs example and three with the pair
+  Alice stored for "Which dogs have we sold?" (`sold`, `dogs`, and `by` from
+  `order_by`): on a tie the hand-written one comes first. The same holds at
+  two words. Nothing else of the table is here, though each row shares two
+  words with the question: not the pair that expired, not the superseded call,
+  not the call `pets_lookup` now refuses, not the tool published to another
+  role or to nobody, not Bob's pair, and not what the same person stored as
+  another role.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 70
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: sold dogs by category
+      limit: 20
+response:
+  jsonrpc: "2.0"
+  id: 70
+  result:
+    isError: false
+    structuredContent:
+      matches:
+      - nl_query: Which dogs do we have?
+        tool: pets_by_category
+        arguments:
+          category: dog
+        tags: ""
+        source: user
+        path: knowledge/examples/dogs.md
+        score: 3
+      - nl_query: Which dogs have we sold?
+        tool: pets_lookup
+        arguments:
+          where:
+            status:
+              _eq: sold
+          order_by:
+            name: asc
+        tags: sales,dogs
+        source: agent
+        path: stored_queries/00000000-0000-8000-8000-000000000001
+        score: 3
+      - nl_query: Which pets have we sold?
+        tool: pets_lookup
+        arguments:
+          columns: [id, name]
+          where:
+            status:
+              _eq: sold
+          order_by:
+            id: asc
+        tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
+        source: analyst
+        path: knowledge/examples/sold-pets.md
+        score: 2
+      - nl_query: How many cats are pending?
+        tool: pets_by_category
+        arguments:
+          category: cat
+        tags: ""
+        source: agent
+        path: stored_queries/00000000-0000-8000-8000-000000000002
+        score: 2

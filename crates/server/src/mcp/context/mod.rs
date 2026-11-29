@@ -29,6 +29,15 @@
 //! else. They run no query and read no row: what a role is told was decided
 //! when the engine snapshot was built, down to the words each example and
 //! each schema item is searched by.
+//!
+//! A sixth tool writes. `context.store_query` names the roles whose agents
+//! may store a question with the published tool call that answered it
+//! ([`memory`]); what that call needs — who may store, and the one statement
+//! that keeps a pair — is compiled here with the views it is checked against.
+//! For such a role, and for no other, the two tools that return worked
+//! examples also read: one statement for the caller's own stored pairs, each
+//! proven against the caller's view again before it is ranked or listed
+//! beside what the deployment declared.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -46,11 +55,17 @@ use tools::StoredExample;
 
 mod cubes;
 mod examples;
+mod memory;
 mod reach;
 mod schema_text;
 mod search;
 mod tools;
 
+pub(crate) use memory::{
+    call as call_memory, remove_expired as remove_expired_stored_queries, store_problem,
+    store_query_def, stores,
+};
+pub use memory::{spawn as spawn_stored_query_sweep, unauthorized_store_role};
 pub(crate) use tools::{call, tool_defs};
 // The envelope of a result that is deploy-time text: the metric tools that
 // read no row answer in it too.
@@ -84,9 +99,24 @@ pub(crate) struct ContextCatalog {
     /// Whether the deployment publishes the metric tools, so that a schema
     /// item may be a cube or one of its members.
     cubes: bool,
+    /// What `store_query` needs, when `context.store_query` lets a role store
+    /// and the store source's database was read.
+    store: Option<memory::StoreConfig>,
 }
 
 impl ContextCatalog {
+    /// What a `store_query` call runs against, when the deployment lets any
+    /// role store.
+    pub(crate) fn store(&self) -> Option<&memory::StoreConfig> {
+        self.store.as_ref()
+    }
+
+    /// Whether `context.store_query` gives `role` the write tool: it has a
+    /// view, and the block's role list admits it.
+    pub(crate) fn may_store(&self, role: &str) -> bool {
+        self.store.as_ref().is_some_and(|store| store.admits(role))
+    }
+
     /// Whether `mcp.yaml` has a `context:` section: the context tools exist.
     /// Whether one role may call them is [`view`](Self::view).
     pub(crate) fn is_published(&self) -> bool {
@@ -290,6 +320,7 @@ pub(crate) fn compile(
         let sent = tools::sent_bytes(tools::stored_queries_result(
             &examples,
             view,
+            &[],
             None,
             usize::MAX,
         ));
@@ -300,6 +331,14 @@ pub(crate) fn compile(
         }
     }
 
+    let store = match memory::StoreConfig::compile(metadata, catalogs, views.keys()) {
+        Ok(store) => store,
+        Err(problem) => {
+            problems.push(problem);
+            None
+        }
+    };
+
     if problems.is_empty() {
         Ok(ContextCatalog {
             views,
@@ -309,6 +348,7 @@ pub(crate) fn compile(
             )),
             examples,
             cubes: metadata.mcp.metrics.is_some(),
+            store,
         })
     } else {
         Err(problems)
