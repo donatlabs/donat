@@ -101,6 +101,7 @@ Name the primitive **before** you write anything.
 | "our AI assistant should be able to …" | an MCP tool, with its role |
 | "the assistant should know that …" | a knowledge rule naming the roles that may read it — never a system prompt pasted into a client |
 | "when someone asks X, the assistant should …" | a knowledge example: the question, and the published tool call that answers it |
+| "the assistant should remember what worked" | `context.store_query.permissions` in `mcp.yaml`, naming the roles — never a table, a role and a tool of your own, and never shared between people at run time |
 | "attach a document to it" | a file column plus `storage.yaml` |
 | "show total including tax on the record" | a computed field |
 | "people need to log in" | an identity provider plus a claim mapping — never a users table and a password column |

@@ -58,6 +58,18 @@ call a named role cannot reach; what it cannot judge is below.
   or forgotten?
 - No case in `knowledge/knowledge_test.yaml` where a role a rule or example
   does not name asks and is not told it, or no such file at all.
+- `context.store_query` naming a role people share a login for — a kiosk, a
+  service account, one token for a team. A stored pair belongs to a subject,
+  so everyone behind that subject shares one memory, and what one of them
+  asked is recalled for the others. Check what the block's `subject` variable
+  (default `X-Donat-User-Id`) really holds for that role.
+- A knowledge example whose `source` passes for agent-written — `Agent`,
+  `agent-stored`, `assistant` — or one dumped from memory (`source: stored
+  query`) and committed as written: `roles:` wider than who stored it, a
+  person's name or id left in `question` or `arguments`. The loader refuses
+  only the exact label `agent`.
+- `context.store_query` with no case in `mcp_test.yaml` where another person
+  in the same role asks and is not shown the pair, or no such file.
 - Notes under an example's front matter that say more than the example's
   roles should be told. They are served, as `notes`, to every role the file
   names. And guidance that matters beyond that one call left there instead of

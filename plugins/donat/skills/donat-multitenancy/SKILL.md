@@ -114,7 +114,10 @@ account) and then read and write inside that tenant in the same statement.
 
 The tenant joins every command idempotency scope and rides with a durable
 process instance, so two tenants that pick the same idempotency key do not
-replay each other's results, and a restarted instance keeps its tenant.
+replay each other's results, and a restarted instance keeps its tenant. What
+an agent stored through `store_query` (`donat-api-surfaces`) is keyed by the
+tenant claim too — the same person in another tenant is not shown it — and
+`donat tenancy erase` and `donat tenancy export` cover it.
 
 ## In-tenant authorization: `iam.yaml`
 

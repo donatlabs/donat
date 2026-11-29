@@ -41,7 +41,10 @@ once per role each file names: a rule's `applies_to` is something that role
 reaches through the tools published to it, and a worked example is a call its
 tool accepts from that role. The serving engine runs the same proof at boot
 and does not start on a failure, so a knowledge file is never quietly withheld
-from a role it names.
+from a role it names. Where `context.store_query` lets a role's agent
+remember, it also checks that the engine's own `donat.stored_query` is in the
+database — the engine's migrations create it — and says which command does
+when it is not.
 
 ## Local stand
 
@@ -244,6 +247,18 @@ and examples), assert:
   `recall_queries` and the file is not in the answer — pin the whole answer,
 - a role outside `context.permissions` calls a context tool and is refused.
 
+For what an agent stores (`mcp_test.yaml`, beside an `mcp.yaml` that declares
+`context.store_query`), assert:
+
+- the person who stored a pair recalls it, with `source: agent`,
+- another person in the same role asks the same question and is not shown it,
+- a call the role's tool would refuse is not stored — a `sql:` step on
+  `donat.stored_query` after the refusal,
+- a role the block does not name cannot call `store_query`.
+
+Store one accepted call first in each refusal case: without it the refusals
+pass on a deployment that never declared the block.
+
 A `url: /mcp` step is compared without `result.content`, and when the expected
 result says `isError: true` nothing else of it is compared — so a successful
 tool result is asserted in full under `structuredContent`, and a refusal as
@@ -259,8 +274,25 @@ For commands and processes, assert:
 
 The petshop's tests under `examples/petshop/metadata/**/*_test.yaml` are the
 model, and `examples/petshop-mcp/metadata/knowledge/knowledge_test.yaml` for
-knowledge; `scripts/check_app_tests.py` refuses a table that grants a role
-something, or a `knowledge/` directory, without a test beside it.
+knowledge and `examples/petshop-mcp/metadata/mcp_test.yaml` for what an agent
+stores; `scripts/check_app_tests.py` refuses a table that grants a role
+something, a `knowledge/` directory, or an `mcp.yaml` that declares
+`context.store_query`, without a test beside it.
+
+## What agents stored
+
+```sh
+donat memory list   --source default [--subject <id>] [--role <r>] [--tenant <t>]
+donat memory forget --source default --id <uuid>            # the pair, and the call it replaced
+donat memory forget --source default --subject <id> --confirm <id>   # everything one person stored
+donat memory dump   --source default --out metadata/knowledge/examples
+```
+
+Deploy-time commands over `donat.stored_query`; there is no HTTP surface for
+it and no role reads it. `list` prints no arguments unless given
+`--with-arguments`: they may hold a person's data. `dump` writes example files
+and shares nothing by itself — review them, commit, redeploy. Expired pairs
+are removed by the engine on its own; nothing here needs scheduling.
 
 ## Inspecting a running process
 
@@ -290,6 +322,9 @@ permission, not a bypass.
 | Process parked forever | a `wait` with no `deadline`/`on_timeout`, or a `request` error class with no route |
 | `knowledge/ is declared but mcp.yaml has no context section` | rules or examples exist and nothing publishes them — add `context:` with the roles that should be told |
 | `tool ... is not published to role ...`, naming a knowledge file | the file's `roles:` include one its tool is not published to — narrow `roles:`, or publish the tool to that role on purpose |
+| `context.store_query needs donat.stored_query in source ...` | the engine's own migrations were not applied to that database — run the `migrate` against `/usr/share/donat/migrations` |
+| `context.store_query is published to ..., the role an unauthenticated request runs as` | the block names the role `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` sets; a stored pair belongs to a person — name only roles a token grants |
+| `store_query needs to know who is storing` | the request carries no `X-Donat-User-Id` — map the token's subject to it, or name the variable that holds it with `subject:` in the block |
 | A published MCP tool is missing or refused in one client and fine in another | its name has a dot or another character outside letters, digits and `_` — the engine accepts it, some clients do not |
 
 ## Files to read

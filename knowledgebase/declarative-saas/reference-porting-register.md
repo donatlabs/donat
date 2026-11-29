@@ -766,8 +766,10 @@ they test, not before it, and are green evidence only.
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
 - Destination: the `store_query` description in
   crates/server/src/mcp/context/memory.rs (`store_query_def`) — **landed**;
-  plugins/donat/skills/donat-api-surfaces/SKILL.md — **planned**, with the
-  skills of the stored queries
+  plugins/donat/skills/donat-api-surfaces/SKILL.md ("What the agent
+  remembers") — **landed**: it says what the block means and what it may not
+  become, and leaves when to store to the tool's own description, which the
+  agent that has the tool is shown
 - Adaptation: prose, re-expressed for a tool call — store by default once a
   call answered a clear question; not when it failed, the answer was wrong,
   the call was exploratory, there was no question, or the user declined; the
