@@ -1,0 +1,3 @@
+# Nothing of its own: both bases declare the source `default`, and their
+# table lists are merged into it.
+[]

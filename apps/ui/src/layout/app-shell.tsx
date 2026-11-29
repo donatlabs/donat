@@ -50,6 +50,7 @@ import {
 } from '@/components/ui/sidebar';
 import { useAuth } from '../auth/auth-context';
 import type { SessionUser } from '../auth/session';
+import { AgentNav } from '../panel/agent';
 import { pluralLabel } from '../panel/resource-meta';
 import { LoadingState } from '../panel/states';
 import { useStand } from '../stands/stand-context';
@@ -128,32 +129,39 @@ function StandSwitcher(): React.ReactElement | null {
   );
 }
 
-/** One entry per resource the stand declares, in registration order. */
+/**
+ * One entry per resource the stand declares, in registration order — and,
+ * under them, the Agent group: the agent screens the engine's `tools/list`
+ * gives this role, or nothing for a role it gives none.
+ */
 function ResourceNav(): React.ReactElement {
   const app = useApp();
   const { pathname } = useLocation();
   return (
-    <SidebarGroup>
-      <SidebarGroupLabel>Data</SidebarGroupLabel>
-      <SidebarGroupContent>
-        <SidebarMenu>
-          {app.registry.list().map((def) => {
-            const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
-            const label = pluralLabel(def, def.name);
-            const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
-            const active = pathname === href || pathname.startsWith(`${href}/`);
-            return (
-              <SidebarMenuItem key={def.name}>
-                <SidebarMenuButton isActive={active} tooltip={label} render={<Link to={href} />}>
-                  <Icon />
-                  <span>{label}</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            );
-          })}
-        </SidebarMenu>
-      </SidebarGroupContent>
-    </SidebarGroup>
+    <>
+      <SidebarGroup>
+        <SidebarGroupLabel>Data</SidebarGroupLabel>
+        <SidebarGroupContent>
+          <SidebarMenu>
+            {app.registry.list().map((def) => {
+              const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
+              const label = pluralLabel(def, def.name);
+              const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
+              const active = pathname === href || pathname.startsWith(`${href}/`);
+              return (
+                <SidebarMenuItem key={def.name}>
+                  <SidebarMenuButton isActive={active} tooltip={label} render={<Link to={href} />}>
+                    <Icon />
+                    <span>{label}</span>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              );
+            })}
+          </SidebarMenu>
+        </SidebarGroupContent>
+      </SidebarGroup>
+      <AgentNav />
+    </>
   );
 }
 
