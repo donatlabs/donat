@@ -360,6 +360,8 @@ fn every_provisioning_call_is_journalled() {
         )
         .expect("mcp.yaml parses"),
     );
+    // Listening before the first call, so no write is missed.
+    let mut watch = Watch::new(&s);
     let (status, _) = provider(
         &s,
         "POST",
@@ -370,24 +372,8 @@ fn every_provisioning_call_is_journalled() {
     let (status, _) = provider(&s, "GET", "/Users/nobody", None);
     assert_eq!(status, 404);
 
-    // The journal is written in batches; wait for both rows.
-    let mut db = postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect");
-    let mut rows = Vec::new();
-    for _ in 0..100 {
-        rows = db
-            .query(
-                "SELECT surface, operation, role, status FROM donat.call_log ORDER BY started_at, id",
-                &[],
-            )
-            .expect("read the journal")
-            .iter()
-            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3)))
-            .collect::<Vec<_>>();
-        if rows.len() >= 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    // The journal is written in batches: wait on its writes, not the clock.
+    let rows = watch.journalled(2);
     let scim: Vec<_> = rows
         .iter()
         .filter(|row| row.1.starts_with("scim "))
@@ -411,4 +397,58 @@ fn every_provisioning_call_is_journalled() {
         ],
         "{rows:?}"
     );
+}
+
+/// The journal, woken by each statement that writes to it (the way the
+/// journal's own suite waits).
+struct Watch {
+    db: postgres::Client,
+}
+
+type Row = (String, String, String, String);
+
+impl Watch {
+    fn new(s: &Running) -> Self {
+        let mut db = postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect");
+        db.batch_execute(
+            "CREATE OR REPLACE FUNCTION public.scim_call_log_changed() RETURNS trigger
+             LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM pg_notify('scim_call_log_changed', '');
+               RETURN NULL;
+             END $$;
+             DROP TRIGGER IF EXISTS scim_call_log_changed ON donat.call_log;
+             CREATE TRIGGER scim_call_log_changed AFTER INSERT ON donat.call_log
+               FOR EACH STATEMENT EXECUTE FUNCTION public.scim_call_log_changed();
+             LISTEN scim_call_log_changed;",
+        )
+        .expect("listen to the journal");
+        Self { db }
+    }
+
+    /// Every journalled call, once there are at least `count`.
+    #[track_caller]
+    fn journalled(&mut self, count: usize) -> Vec<Row> {
+        use postgres::fallible_iterator::FallibleIterator;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let rows: Vec<Row> = self
+                .db
+                .query(
+                    "SELECT surface, operation, role, status FROM donat.call_log ORDER BY started_at, id",
+                    &[],
+                )
+                .expect("read the journal")
+                .iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+                .collect();
+            if rows.len() >= count {
+                return rows;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "the journal holds {rows:?}");
+            // A write between the read above and this wait has notified already.
+            let _ = self.db.notifications().timeout_iter(left).next();
+        }
+    }
 }
