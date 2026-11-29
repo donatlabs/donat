@@ -1,0 +1,29 @@
+Agent Plugins Specification 1.0.0 — machine-readable schemas
+
+Upstream:  https://github.com/agentplugins/agent-plugins-spec
+Commit:    6395e8906b30e2f333b792bfaa981d790993d56f
+Spec text: https://agent-plugins.org/specification (spec/1.0.0.md upstream)
+License:   Apache-2.0 (upstream LICENSE.md: "Schemas, source code, scripts,
+           and other software material are licensed under the Apache License
+           2.0"); the full text is LICENSE in this directory, copied from
+           upstream LICENSES/Apache-2.0.txt.
+
+Files, copied byte for byte, with their SHA-256:
+
+  1.0.0/plugin.schema.json  upstream schemas/1.0.0/plugin.schema.json
+    0a4aad95ce337878ad38802ebf0daa3fde76abe3f65400c86bcbb1ec0b3ab883
+    (identical to https://agent-plugins.org/schemas/1.0.0/plugin.schema.json)
+  1.0.0/mcp.schema.json     upstream schemas/1.0.0/mcp.schema.json
+    6539175bfcdf43085855183e86da40ea94b166547a72b47ae9a0a390516d3acb
+  LICENSE                   upstream LICENSES/Apache-2.0.txt
+    cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+
+Nothing was modified. scripts/check_agent_plugin.py reads these files and
+checks their SHA-256 before it uses them, so an edit here fails the check
+instead of quietly changing what "valid" means. The spec forbids reassigning a
+published schema identifier to different contents, so a new spec release is a
+new directory beside 1.0.0, never an edit to it.
+
+Register entry: AGENT-PLUGINS-SCHEMAS-1.0.0 in
+knowledgebase/declarative-saas/reference-porting-register.md; notice in the
+root THIRD_PARTY_NOTICES.md.

@@ -84,6 +84,7 @@ skills and MCP servers in one directory: `plugin.json`, `skills/`, `mcp.json`.
 It builds on Agent Skills (agentskills.io, now under the Agentic AI
 Foundation). `plugins/donat` ships two packagings today (`.claude-plugin`,
 `.codex-plugin`). One standard package reaches every client that reads it.
+Landed as [[platform/decisions/006-the-builder-plugin-is-one-agent-plugin-with-native-manifests-beside-it]].
 
 ### 4. Every call journalled, and counted per person, team and tool
 
