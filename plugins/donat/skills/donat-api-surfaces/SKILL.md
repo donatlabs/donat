@@ -335,6 +335,65 @@ A successful answer is pinned whole — each rule is rendered as
 refusal is asserted as `isError: true` and nothing more: the runner does not
 compare a tool's `content`, nor the details of an error.
 
+### How to do a piece of work: `knowledge/skills/`
+
+A rule says what is true; a **skill** says how to do a job with the tools, step
+by step — "selling a pet", "processing a return". It is an Agent Skill: one
+directory per skill under `knowledge/skills/`, holding `SKILL.md` and the text
+files it links to. When someone says "the assistant should know how we sell a
+pet", this is the declaration.
+
+```markdown
+<!-- knowledge/skills/sell-a-pet/SKILL.md -->
+---
+name: sell-a-pet                 # equals the directory name: a-z, 0-9, single hyphens
+description: Sell a pet to a customer, from finding it to marking it sold. Use when a customer wants to buy a pet.
+metadata:
+  donat-roles: staff             # who is served it, space-separated; at least one
+  donat-tools: catalogue_search mark_pet_sold list_my_calls
+---
+# Selling a pet
+
+1. Find the pet with `catalogue_search`; confirm its name and listed price.
+2. Mark it sold with `mark_pet_sold`. See [what a sale needs](references/what-a-sale-needs.md).
+3. A sale at 400 dollars or more waits for a manager: check later with `list_my_calls`.
+```
+
+- **Front matter is pure Agent Skills:** `name`, `description`, `license`,
+  `compatibility`, `metadata` and nothing else. Roles and tools go in
+  `metadata` (`donat-roles`, `donat-tools`), never as new top-level keys.
+  `allowed-tools` is refused: a client must ignore it for a skill it got over
+  MCP.
+- **Every tool the skill names must be published to every role it names.**
+  That covers `donat-tools`, and any tool name the Markdown puts in
+  backticks. A tool not published to one of the roles stops the load,
+  naming the file and line. A backticked word that is no tool, such as a
+  column, is fine.
+- **Supporting files are text only:** `.md`, `.txt`, `.csv`, `.json`,
+  `.yaml`, at most three directories deep. A script or a binary is refused.
+  The skill is served, never run.
+- **`context:` must be published.** Each role is served its skills through
+  `list_skills` and `read_skill_file`, which are listed only to a role served
+  at least one skill. A 2026-07-28 client also gets them through MCP's Skills
+  extension.
+
+**The test** sits in `knowledge/knowledge_test.yaml`: a role the skill does
+not name reads its `SKILL.md` and is refused. `scripts/check_app_tests.py`
+fails CI without it.
+
+```yaml
+  - name: a customer cannot read the sell-a-pet skill
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: customer }
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params: { name: read_skill_file, arguments: { uri: skill://sell-a-pet/SKILL.md } }
+        response: { jsonrpc: "2.0", id: 1, result: { isError: true } }
+```
+
 ### What the agent remembers: `context.store_query`
 
 "The staff assistant should remember what worked" is one block in the same
@@ -928,7 +987,8 @@ without it. `credential: none` is for a server that needs nothing.
    know beyond a tool's description is a rule or an example under
    `knowledge/`, each naming its roles, published by `context:` — and
    `knowledge/knowledge_test.yaml` asks as a role a file does not name and is
-   not told it. Where `context.store_query` lets a role's agent remember,
+   not told it. A playbook is a skill under `knowledge/skills/<name>/`, and
+   a role it does not name is refused its `SKILL.md`. Where `context.store_query` lets a role's agent remember,
    `mcp_test.yaml` stores as one person and asks as another.
 7. For a number: a cube names its roles and says `rows: own` or `shared` for
    each, `metrics:` publishes the tools to them, and `cubes_test.yaml` proves

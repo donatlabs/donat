@@ -90,6 +90,11 @@ pub(super) fn initialize_instructions(context: &McpContext, metrics: bool) -> St
     }
 }
 
+/// The annotations every read-only context tool carries.
+pub(super) fn annotations_json(title: &str) -> Json {
+    annotations(title)
+}
+
 fn annotations(title: &str) -> Json {
     json!({
         "title": title,
@@ -491,7 +496,7 @@ pub(super) fn sent_bytes(result: Json) -> usize {
 
 /// A successful result, or a refusal when both copies of it together are
 /// over the ceiling every tool result is under.
-pub(in crate::mcp) fn tool_result(result: Json) -> Json {
+pub(crate) fn tool_result(result: Json) -> Json {
     let envelope = envelope(result);
     if json_encoded_len(&envelope) > MCP_MAX_TOOL_RESULT_BYTES {
         return tool_err(

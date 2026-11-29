@@ -253,6 +253,26 @@
         "annotations": { "$ref": "#/definitions/stringMap" }
       }
     },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": {
+          "type": "integer", "minimum": 1, "maximum": 65535, "not": { "const": 8080 },
+          "description": "Not 8080: the API listens there, and the metrics are never served beside it."
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "interval": { "type": "string" },
+            "labels": { "$ref": "#/definitions/stringMap" }
+          }
+        }
+      }
+    },
     "autoscaling": {
       "type": "object",
       "additionalProperties": false,

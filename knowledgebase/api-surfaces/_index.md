@@ -103,6 +103,8 @@ separate branches and merge independently).
   permissions rather than an audit API
 - [[decisions/025-every-call-leaves-one-row-and-the-journal-is-read-through-tools-a-deployment-names]]
 - [[decisions/026-mcp-is-served-in-two-eras-and-a-request-says-which]]
+- [[decisions/027-a-skill-is-a-reviewed-file-served-to-the-roles-it-names-and-every-tool-it-names-is-theirs]]
+
 - [[decisions/028-a-companys-mcp-server-is-published-tool-by-tool-and-called-with-a-credential-that-is-never-the-session]]
   — why `journal:` in `mcp.yaml` keeps one row per GraphQL, REST and MCP call
   in `donat.call_log` and publishes `list_calls`, `call_totals` and

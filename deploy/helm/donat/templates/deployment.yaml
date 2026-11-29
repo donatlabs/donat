@@ -117,6 +117,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port | int }}
+              protocol: TCP
+            {{- end }}
           env:
             {{- include "donat.env" (dict "root" $ "serve" true) | nindent 12 }}
           {{- with (include "donat.envFrom" .) }}{{ . | trim | nindent 10 }}{{- end }}

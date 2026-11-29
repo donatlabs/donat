@@ -632,15 +632,61 @@ pub async fn dispatch(
     match method {
         "ping" if era.is_modern() => not_found(id),
         "server/discover" if era.is_modern() => {
-            let instructions = {
+            let (instructions, skills) = {
                 let engine = state.engine.read().await;
-                metrics::initialize_instructions(&engine)
+                (
+                    metrics::initialize_instructions(&engine),
+                    engine.mcp_context.serves_skills(),
+                )
             };
-            let result = protocol::discover_result(instructions.as_deref());
+            let result = protocol::discover_result(instructions.as_deref(), skills);
             mcp_json_response(
                 StatusCode::OK,
                 rpc_result(id, protocol::envelope(&era, result)),
             )
+        }
+        "skills/list"
+        | "skills/get"
+        | "resources/list"
+        | "resources/read"
+        | "resources/templates/list"
+            if era.is_modern() =>
+        {
+            let params = req.get("params").cloned().unwrap_or(Json::Null);
+            if method == "resources/templates/list" {
+                let result = context::skills::resource_templates_list();
+                return mcp_json_response(
+                    StatusCode::OK,
+                    rpc_result(id, protocol::envelope(&era, result)),
+                );
+            }
+            // Every answer is the caller's role's own, as configured
+            // `tools/list` is.
+            let session = match gql::resolve_session(&state, &headers).await {
+                Ok(s) => s,
+                Err((_, errors)) => {
+                    let msg = auth_error_message(&errors);
+                    return mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &msg));
+                }
+            };
+            let engine = state.engine.read().await;
+            let metadata = &engine.metadata;
+            let view = engine.mcp_context.view(&session.role);
+            let answer = match method {
+                "skills/list" => context::skills::skills_list(metadata, view, &params),
+                "skills/get" => context::skills::skills_get(metadata, view, &params),
+                "resources/list" => context::skills::resources_list(metadata, view, &params),
+                _ => context::skills::resources_read(metadata, view, &params),
+            };
+            match answer {
+                Ok(result) => mcp_json_response(
+                    StatusCode::OK,
+                    rpc_result(id, protocol::envelope(&era, result)),
+                ),
+                Err(context::skills::Refused(message)) => {
+                    mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &message))
+                }
+            }
         }
         "ping" => {
             let params = req.get("params").unwrap_or(&Json::Null);
@@ -2405,10 +2451,17 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     // what they return may be its own agent's — and is listed the one context
     // tool that writes, after the five that read and before the metric tools.
     let stores = context::stores(state, &engine, &session.role);
-    let mut tools = if engine.mcp_context.view(&session.role).is_some() {
-        context::tool_defs(metadata.mcp.metrics.is_some(), stores)
-    } else {
-        Vec::new()
+    let mut tools = match engine.mcp_context.view(&session.role) {
+        Some(view) => {
+            let mut tools = context::tool_defs(metadata.mcp.metrics.is_some(), stores);
+            // The skill tools, after the five that read and before the one
+            // that writes — only for a role served a skill (spec 016).
+            if context::skills::serves_any(view) {
+                tools.extend(context::skills::tool_defs());
+            }
+            tools
+        }
+        None => Vec::new(),
     };
     if stores {
         tools.push(context::store_query_def());
@@ -2929,6 +2982,11 @@ async fn call_configured_tool(
         // The engine's own context tools answer from what was computed when
         // this snapshot was built; no published tool may take their names.
         if let Some(result) = context::call(&engine.mcp_context, &session.role, name, params) {
+            return result;
+        }
+        if let Some(result) =
+            context::skills::call(metadata, &engine.mcp_context, &session.role, name, params)
+        {
             return result;
         }
         let saved = metadata

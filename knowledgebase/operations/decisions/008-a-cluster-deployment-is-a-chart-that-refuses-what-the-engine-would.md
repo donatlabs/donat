@@ -93,7 +93,7 @@ The structure is adapted from an MIT-licensed chart; provenance is in
 | Mount the release's own ConfigMap in the hook Job | It does not exist yet on first install; the hook pod is rejected. |
 | Make the metadata ConfigMap itself a hook resource, kept after the hook | `helm uninstall` would leave it behind, and the engine's copy would not be part of the release. |
 | Accept secrets in values and render a Secret | Puts credentials in the release record, in Terraform state and in every values file that is ever committed. |
-| A ServiceMonitor, as the reference chart has | The engine has no `/metrics` endpoint yet; a scrape of a missing path is a broken default. |
+| A ServiceMonitor, as the reference chart has | Added with the engine's `/metrics` endpoint ([[operations/decisions/011-what-the-engine-counts-is-served-on-a-port-of-its-own]]), off by default. |
 | Derive `DONAT_AUTH_PUBLIC_URL` from the ingress whenever one is set | The engine refuses to boot with that variable and no session key, which lives in a Secret the chart cannot read; `login.enabled` says the key is there. |
 
 ## Consequences

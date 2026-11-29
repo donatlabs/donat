@@ -153,7 +153,8 @@ is the same one users already have: an IdP's SCIM client authenticates with a
 verified token for a declared role, and the SCIM endpoints are a protocol over
 `donat.auth_user` under that role's ordinary permissions. It needs its own ADR
 before code. Signed images and an SBOM are release CI (cosign, syft), no engine
-change.
+change. Done for images in
+[[operations/decisions/010-a-released-image-is-signed-by-the-workflow-that-built-it]]. SCIM remains.
 
 ### 12. Facts an agent remembers (later)
 

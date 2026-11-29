@@ -114,6 +114,25 @@ def knowledge_files(metadata_dir: Path) -> list[Path]:
     )
 
 
+def declared_skills(metadata_dir: Path) -> list[str]:
+    """Every skill under `knowledge/skills/`, by its directory name."""
+    return sorted(path.parent.name for path in metadata_dir.glob("knowledge/skills/*/SKILL.md"))
+
+
+def tests_a_skill_refusal(test_file: Path, skill: str) -> bool:
+    """Whether a test case reads the skill's SKILL.md through read_skill_file
+    and expects a refusal: the proof that a role it does not name is not
+    served it."""
+    if not (test_file.exists() and has_test_cases(test_file)):
+        return False
+    text = without_comments(test_file.read_text(encoding="utf-8"))
+    uri = f"skill://{skill}/SKILL.md"
+    for case in re.split(r"^\s*-\s*name:", text, flags=re.MULTILINE)[1:]:
+        if "read_skill_file" in case and uri in case and re.search(r"isError:\s*true", case):
+            return True
+    return False
+
+
 def declares_cubes(metadata_dir: Path) -> bool:
     path = metadata_dir / CUBES
     return path.exists() and CUBE_ENTRY.search(path.read_text(encoding="utf-8")) is not None
@@ -222,6 +241,13 @@ def check(metadata_dir: Path, baseline_path: Path | None) -> list[str]:
             problems.append(
                 f"{first}: {len(declared)} knowledge file(s) name the roles that may "
                 f"read them but there is no {KNOWLEDGE_TEST} with a test case"
+            )
+    for skill in declared_skills(metadata_dir):
+        if not tests_a_skill_refusal(metadata_dir / KNOWLEDGE_TEST, skill):
+            problems.append(
+                f"knowledge/skills/{skill}/SKILL.md: a skill is served only to the roles it "
+                f"names, but no {KNOWLEDGE_TEST} test case reads skill://{skill}/SKILL.md "
+                "with read_skill_file as a role it does not name and expects isError: true"
             )
     if declares_cubes(metadata_dir):
         test = metadata_dir / CUBES_TEST
@@ -358,6 +384,12 @@ def self_test() -> int:
     case("a comment that mentions journal declares nothing", {"mcp.yaml": "# journal: later\ntools: []\n"}, None, 0)
     case("an indented journal key is not the section", {"mcp.yaml": "tools:\n  - name: t\n    journal: x\n"}, None, 0)
     case("the baseline does not excuse a journal", {"mcp.yaml": journal}, "mcp.yaml\n", 2)
+    skill = "---\nname: s\n---\nBody\n"
+    refusal = "tests:\n  - name: a customer cannot read s\n    steps:\n      - body: { params: { name: read_skill_file, arguments: { uri: skill://s/SKILL.md } } }\n        response: { result: { isError: true } }\n"
+    served = refusal.replace("isError: true", "isError: false")
+    case("a skill with no test fails", {"knowledge/skills/s/SKILL.md": skill}, None, 1)
+    case("a skill whose test only reads it does not count", {"knowledge/skills/s/SKILL.md": skill, "knowledge/knowledge_test.yaml": served}, None, 1)
+    case("a skill with a refusal test passes", {"knowledge/skills/s/SKILL.md": skill, "knowledge/knowledge_test.yaml": refusal}, None, 0)
 
     for line in failures:
         print(f"self-test FAILED: {line}", file=sys.stderr)
