@@ -1,7 +1,7 @@
 .PHONY: build test conformance conformance-system conformance-all app-test db-up db-down db-logs conformance-backend \
 	backend-runtime conformance-matrix perf perf-matrix perf-mixed run claude codex \
 	petshop-up petshop-down petshop-system-tests wasm-core go-test \
-	lending-up lending-down lending-system-tests gate \
+	lending-up lending-down lending-system-tests gate affected \
 	setup-loop-infrastructure loop loop-status loop-off
 
 build:
@@ -57,6 +57,12 @@ GATE_BASE ?= main
 gate:
 	python3 scripts/check_change_gate.py --self-test
 	python3 scripts/check_change_gate.py --base $(GATE_BASE) $(if $(GATE_BODY),--body-file $(GATE_BODY))
+
+# Which CI jobs this branch's change reaches, and why — what a pull request
+# from it would run. AFFECTED_BASE is the branch it would target.
+AFFECTED_BASE ?= origin/main
+affected:
+	python3 scripts/affected.py --base $(AFFECTED_BASE)
 
 # The nightly loops: jobs that run unattended on this machine, each in a
 # worktree of its own, and leave nothing behind but a pull request. See

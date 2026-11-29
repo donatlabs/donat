@@ -3820,23 +3820,57 @@ mod tests {
             shared_command.contains("--test-threads=4 --nocapture"),
             "shared backend suites must use the reviewed parallelism: {shared_command}"
         );
-        let postgres_command = steps
+        // The full Postgres reference run is sharded: one job builds the
+        // binaries, every shard runs both of them with its own index, and
+        // together the shards are the whole run.
+        let reference = &workflow["jobs"]["conformance"];
+        let shards = reference["strategy"]["matrix"]["shard"]
+            .as_sequence()
+            .expect("reference conformance shards")
+            .iter()
+            .map(|shard| shard.as_u64().expect("shard number"))
+            .collect::<Vec<_>>();
+        let count = shards.len() as u64;
+        assert_eq!(
+            shards,
+            (1..=count).collect::<Vec<_>>(),
+            "the shards must be numbered 1 to n, each once"
+        );
+        assert_eq!(reference["strategy"]["fail-fast"].as_bool(), Some(false));
+        let postgres_command = reference["steps"]
+            .as_sequence()
+            .expect("reference conformance steps")
             .iter()
             .find(|step| step["name"].as_str() == Some("Full Postgres reference conformance"))
             .and_then(|step| step["run"].as_str())
             .expect("full Postgres conformance command");
         assert!(
-            postgres_command.contains("--test-threads=4"),
+            postgres_command.contains(&format!("--shard ${{{{ matrix.shard }}}}/{count}")),
+            "every shard must split by the same count as the matrix has shards: {postgres_command}"
+        );
+        assert!(
+            postgres_command.contains("--threads 4"),
             "full Postgres conformance must use the reviewed parallelism: {postgres_command}"
         );
         assert!(
-            postgres_command.contains("env -u MYSQL_URL -u CLICKHOUSE_URL"),
-            "full Postgres conformance must not enter unrelated backend binaries: {postgres_command}"
+            postgres_command.contains("dist/it") && postgres_command.contains("dist/system"),
+            "the reference run covers the contract and the application suites: {postgres_command}"
         );
-        assert_eq!(
-            workflow["jobs"]["backend-core-gate"]["name"].as_str(),
-            Some("Conformance matrix")
-        );
+        for unrelated in ["MYSQL_URL", "CLICKHOUSE_URL"] {
+            assert!(
+                reference["env"][unrelated].is_null(),
+                "full Postgres conformance must not enter unrelated backend binaries: {unrelated}"
+            );
+        }
+        let gate = &workflow["jobs"]["backend-core-gate"];
+        assert_eq!(gate["name"].as_str(), Some("Conformance matrix"));
+        let gate_needs = gate["needs"].as_sequence().expect("gate needs");
+        for job in ["backend-core", "conformance-build", "conformance"] {
+            assert!(
+                gate_needs.iter().any(|need| need.as_str() == Some(job)),
+                "the conformance gate must wait for {job}"
+            );
+        }
 
         let mixed_steps = workflow["jobs"]["mixed-backend-conformance"]["steps"]
             .as_sequence()
