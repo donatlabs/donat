@@ -521,6 +521,9 @@ fn validate_knowledge(
     if let Some(problem) = crate::mcp::store_problem(metadata, &catalogs) {
         problems.push(format!("$.mcp.context.store_query: {problem}"));
     }
+    if let Some(problem) = crate::mcp::approval_problem(metadata, &catalogs) {
+        problems.push(format!("$.mcp.approval: {problem}"));
+    }
     if let Err(unprovable) = crate::mcp::compile_context(metadata, &catalogs) {
         problems.extend(
             unprovable

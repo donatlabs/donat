@@ -36,12 +36,14 @@ use crate::{gql, state::SharedState};
 
 mod context;
 mod metrics;
+mod supervision;
 pub(crate) mod tenant_gate;
 
 pub(crate) use context::{
     ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
 };
 pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
+pub(crate) use supervision::approval_problem;
 
 /// MCP protocol version this server implements.
 const PROTOCOL_VERSION: &str = "2025-06-18";

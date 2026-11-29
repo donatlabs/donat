@@ -444,3 +444,133 @@ fn validate_refuses_a_tracked_approval_request_table() {
         "databases: table `donat.approval_request` is tracked in source `default`; it holds calls waiting for approval, and only the engine reads or writes it: remove it from the source's tables",
     );
 }
+
+/// Every engine migration but the one that creates `donat.approval_request`:
+/// a database that was migrated before the table existed.
+fn migrations_before_approval_requests() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "donat_migrations_before_approval_requests_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the migrations directory");
+        let mut left_out = 0;
+        for entry in std::fs::read_dir(engine_migrations()).expect("read the engine's migrations") {
+            let path = entry.expect("a migration file").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("a migration has a name")
+                .to_string();
+            if name.ends_with("__donat_approval_request.sql") {
+                left_out += 1;
+                continue;
+            }
+            std::fs::copy(&path, dir.join(name)).expect("copy a migration");
+        }
+        assert_eq!(left_out, 1, "one migration creates donat.approval_request");
+        dir
+    })
+}
+
+/// What the engine says of a supervised deployment with nowhere to keep a
+/// waiting call.
+const NEEDS_THE_TABLE: &str = "approval on tool `sell_pet_tool` needs donat.approval_request in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations";
+
+/// `MCP` with no `approval:` anywhere.
+fn unsupervised_mcp() -> String {
+    mcp_with(
+        "    approval:\n      by: [manager]\n      when:\n        rule: sale_needs_a_manager\n        with:\n          price: { arg: price }\n",
+        "",
+    )
+    .replace("        approval:\n          by: [manager]\n", "")
+}
+
+#[test]
+fn validate_refuses_supervision_without_engine_migrations() {
+    let db = fresh_db(
+        "conf_mcp_supervision_unmigrated",
+        Some(migrations_before_approval_requests()),
+    );
+    let dir = metadata_dir(&[]);
+    let (ok, output) = validate_against(&dir, &db);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = format!("$.mcp.approval: {NEEDS_THE_TABLE}");
+    assert!(output.contains(&expected), "{expected}\n---\n{output}");
+
+    // Without a supervised tool the same database is enough, preview and all.
+    let dir = metadata_dir(&[("mcp.yaml", &unsupervised_mcp())]);
+    let (ok, output) = validate_against(&dir, &db);
+    assert!(ok, "the deployment must validate:\n{output}");
+}
+
+/// A port nothing is listening on at the moment it is returned.
+fn unused_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind an ephemeral port")
+        .local_addr()
+        .expect("read the bound address")
+        .port()
+}
+
+/// Start the engine on `dir` against `db` with every unauthenticated request
+/// running as `unauthorized_role`, wait for it to give up, and return what it
+/// said.
+#[track_caller]
+fn refused_boot(dir: &Path, db: &str, unauthorized_role: &str) -> String {
+    let log_path = dir.join("engine.log");
+    let log = std::fs::File::create(&log_path).expect("create the engine log");
+    let mut child = Command::new(engine_binary())
+        .arg("--port")
+        .arg(unused_port().to_string())
+        .arg("--metadata-dir")
+        .arg(dir)
+        .env("DONAT_DATABASE_URL", db)
+        .env("DONAT_GRAPHQL_DATABASE_URL", db)
+        // A boot that can resolve no session refuses before it reads
+        // `mcp.yaml`; one explicit role for every request satisfies it.
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", unauthorized_role)
+        .stdout(std::process::Stdio::from(
+            log.try_clone().expect("share the engine log"),
+        ))
+        .stderr(std::process::Stdio::from(log))
+        .spawn()
+        .expect("start donat");
+
+    // The exit is the event waited on; the deadline only bounds an engine
+    // that came up and is serving what it should have refused.
+    let pid = child.id();
+    let (sent, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(child.wait());
+    });
+    let status = match exited.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(status) => status.expect("wait for the engine process"),
+        Err(_) => {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+            panic!(
+                "the engine is still running on a deployment it must refuse:\n{}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
+            );
+        }
+    };
+    let output = std::fs::read_to_string(&log_path).expect("read the engine log");
+    assert!(!status.success(), "the engine exited cleanly:\n{output}");
+    output
+}
+
+#[test]
+fn engine_refuses_to_boot_supervision_without_engine_migrations() {
+    let db = fresh_db(
+        "conf_mcp_supervision_boot",
+        Some(migrations_before_approval_requests()),
+    );
+    let dir = metadata_dir(&[]);
+    let output = refused_boot(&dir, &db, "anonymous");
+    assert!(
+        output.contains(NEEDS_THE_TABLE),
+        "{NEEDS_THE_TABLE}\n---\n{output}"
+    );
+}

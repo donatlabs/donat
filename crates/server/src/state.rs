@@ -815,6 +815,11 @@ fn compile_mcp_context(
     if let Some(problem) = crate::mcp::store_problem(metadata, catalogs) {
         return Err(PlanError::validation("$.mcp.context.store_query", problem));
     }
+    // A supervised tool needs somewhere to keep a call that waits: the table
+    // the engine's migrations create, in the source the calls are kept in.
+    if let Some(problem) = crate::mcp::approval_problem(metadata, catalogs) {
+        return Err(PlanError::validation("$.mcp.approval", problem));
+    }
     crate::mcp::compile_context(metadata, catalogs)
         .map(Arc::new)
         .map_err(|problems| {
