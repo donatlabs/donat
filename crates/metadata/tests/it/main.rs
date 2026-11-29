@@ -24,6 +24,7 @@ mod permission_bounds;
 mod petshop_contract;
 mod phone_validator;
 mod quota_declaration;
+mod scim_declaration;
 mod spec_009_examples;
 mod storage_attachments;
 mod tenancy_declaration;

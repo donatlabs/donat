@@ -44,7 +44,31 @@ select_permissions:
         - created_at
         - updated_at
       filter: {}
+  # The identity provider's role (scim.yaml, ADR api-surfaces/032): what a
+  # SCIM User is made of, and how many there are. Never a password hash.
+  - role: provisioner
+    permission:
+      columns:
+        - user_id
+        - user_email
+        - user_alias
+        - user_role
+        - blocked
+        - created_at
+        - updated_at
+      filter: {}
+      allow_aggregations: true
 insert_permissions:
+  # The provider creates a person by address and name, active or not. It
+  # cannot give a role: a provisioned person's role is decided by their
+  # first single sign-on, or by the operator.
+  - role: provisioner
+    permission:
+      columns:
+        - user_email
+        - user_alias
+        - blocked
+      check: {}
   - role: operator
     permission:
       # Creating a row is the first half of inviting somebody; the second is a
@@ -64,6 +88,16 @@ insert_permissions:
         - tenant_id
       check: {}
 update_permissions:
+  # Rename, re-address, deactivate. Deactivating blocks the row, which ends
+  # every session the person holds. Never the role.
+  - role: provisioner
+    permission:
+      columns:
+        - user_email
+        - user_alias
+        - blocked
+      filter: {}
+      check: {}
   - role: operator
     permission:
       # A name, a role, a tenant, and whether they may sign in at all. Changing
@@ -77,6 +111,9 @@ update_permissions:
       filter: {}
       check: {}
 delete_permissions:
+  - role: provisioner
+    permission:
+      filter: {}
   - role: operator
     permission:
       filter: {}

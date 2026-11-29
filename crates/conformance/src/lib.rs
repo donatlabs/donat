@@ -915,6 +915,7 @@ fn default_metadata_with_configuration(
         tenancy: None,
         iam: None,
         quotas: None,
+        scim: None,
         cubes: Vec::new(),
         knowledge: Default::default(),
     }
@@ -2294,6 +2295,13 @@ impl Running {
             )
             .unwrap();
         }
+        if let Some(scim) = &md.scim {
+            std::fs::write(
+                dir.join("scim.yaml"),
+                serde_yaml::to_string(scim).expect("serialize scim"),
+            )
+            .unwrap();
+        }
         if !md.cubes.is_empty() {
             std::fs::write(
                 dir.join("cubes.yaml"),
@@ -2674,6 +2682,17 @@ impl Running {
         .expect("iam declaration parses");
         let iam: donat_metadata::IamMetadata = serde_json::from_value(filled).expect("fixture iam");
         self.metadata.borrow_mut().iam = Some(iam);
+    }
+
+    /// Declare `scim.yaml` before the engine starts.
+    pub fn set_scim(&self, scim: Json) {
+        assert!(
+            self.engine.borrow().is_none(),
+            "set_scim must be called before the engine spawns"
+        );
+        let scim: donat_metadata::ScimMetadata =
+            serde_json::from_value(scim).expect("fixture scim");
+        self.metadata.borrow_mut().scim = Some(scim);
     }
 
     /// Declare plan entitlements before the engine starts.
@@ -3976,6 +3995,7 @@ mod tests {
             "rest_endpoints",
             "roles_inheritance",
             "rules",
+            "scim",
             "secret_store",
             "security",
             "sso_login",

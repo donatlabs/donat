@@ -52,6 +52,7 @@ import {
 import { useAuth } from '../auth/auth-context';
 import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
+import { SettingsNav } from '../panel/provisioning';
 import { pluralLabel } from '../panel/resource-meta';
 import { LoadingState } from '../panel/states';
 import { useStand } from '../stands/stand-context';
@@ -163,6 +164,7 @@ function ResourceNav(): React.ReactElement {
         </SidebarGroupContent>
       </SidebarGroup>
       <AgentNav />
+      <SettingsNav />
     </>
   );
 }

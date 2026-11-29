@@ -1,0 +1,63 @@
+# The deployment the SCIM cases run against (ADR api-surfaces/032): the
+# engine's own `donat.auth_user`, created by its migrations, tracked here with
+# permissions for `provisioner` — the role `scim.yaml` names — and for
+# `operator`, who reads people but is not the provider. Every SCIM request is
+# a GraphQL operation under these permissions; nothing else decides access.
+type: bulk
+args:
+
+- type: track_table
+  args:
+    schema: donat
+    name: auth_user
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_id, user_email, user_alias, user_role, blocked, created_at, updated_at]
+      filter: {}
+      allow_aggregations: true
+
+- type: create_insert_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_email, user_alias, user_role, blocked]
+      check: {}
+
+- type: create_update_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_email, user_alias, blocked]
+      filter: {}
+      check: {}
+
+- type: create_delete_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      filter: {}
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: operator
+    permission:
+      columns: [user_id, user_email, user_alias, user_role, blocked, created_at, updated_at]
+      filter: {}
+      allow_aggregations: true
+
+# A role a provisioned person is given.
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: employee
+    permission:
+      columns: [user_id, user_alias]
+      filter: { user_id: { _eq: X-Donat-User-Id } }
