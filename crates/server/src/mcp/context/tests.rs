@@ -2514,6 +2514,18 @@ fn migrated(source: &str) -> HashMap<String, Catalog> {
             foreign_keys: vec![],
         },
     );
+    catalog.tables.insert(
+        "donat.agent_fact".to_string(),
+        TableInfo {
+            schema: "donat".to_string(),
+            name: "agent_fact".to_string(),
+            relation_kind: RelationKind::Table,
+            columns: vec![column("id", "uuid")],
+            primary_key: vec!["id".to_string()],
+            unique_keys: vec![],
+            foreign_keys: vec![],
+        },
+    );
     catalogs
 }
 
@@ -2527,6 +2539,19 @@ fn store_query_needs_its_table_in_the_store_source() {
         )
     );
     assert_eq!(memory::store_problem(&metadata, &migrated("default")), None);
+    // A database migrated before the facts' table holds the pairs' alone.
+    let mut before_facts = migrated("default");
+    before_facts
+        .get_mut("default")
+        .unwrap()
+        .tables
+        .remove("donat.agent_fact");
+    assert_eq!(
+        memory::store_problem(&metadata, &before_facts).as_deref(),
+        Some(
+            "context.store_query needs donat.agent_fact in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
+        )
+    );
 
     // The table is looked for where the pairs are kept, and nowhere else.
     let mut elsewhere = storing(&["user"]);
@@ -3547,11 +3572,16 @@ fn counting_catalogs() -> HashMap<String, Catalog> {
             vec![foreign_key("order_id", "orders")],
         ),
     ]);
-    let (_, stored) = migrated("default")
+    let mut engine_tables = migrated("default")
         .remove("default")
-        .and_then(|mut catalog| catalog.tables.remove_entry("donat.stored_query"))
-        .expect("the engine's table");
-    tables.insert("donat.stored_query".to_string(), stored);
+        .expect("the engine's tables")
+        .tables;
+    for name in ["donat.stored_query", "donat.agent_fact"] {
+        let (name, table) = engine_tables
+            .remove_entry(name)
+            .expect("the engine's table");
+        tables.insert(name, table);
+    }
     HashMap::from([(
         "default".to_string(),
         Catalog {
@@ -3659,7 +3689,12 @@ async fn tools_list_orders_the_context_tools_store_query_the_metric_tools_then_t
         .iter()
         .map(|name| name.to_string())
         .collect();
-    let store = vec!["store_query".to_string()];
+    // `store_query`, then the facts a storing role's agent remembers.
+    let store = vec![
+        "store_query".to_string(),
+        "remember_fact".to_string(),
+        "recall_facts".to_string(),
+    ];
     let published = vec!["orders_lookup".to_string()];
     let expected = |parts: &[&Vec<String>]| -> Vec<String> {
         parts.iter().flat_map(|part| part.iter().cloned()).collect()

@@ -451,7 +451,6 @@ pub fn unauthorized_journal_role(
 
 /// Every tool name a call may be journalled under, for `metadata`.
 fn known_tools(metadata: &Metadata) -> std::collections::HashSet<String> {
-    use donat_metadata::{cubes, journal, knowledge, supervision};
     let published = metadata
         .mcp
         .tools
@@ -465,14 +464,24 @@ fn known_tools(metadata: &Metadata) -> std::collections::HashSet<String> {
                 .flat_map(|entry| &entry.operations)
                 .map(|operation| operation.name.as_str()),
         );
-    let engine = knowledge::CONTEXT_TOOL_NAMES
+    published
+        .map(str::to_string)
+        .chain(engine_tools().map(str::to_string))
+        .collect()
+}
+
+/// The engine's own tools, whatever a deployment publishes.
+fn engine_tools() -> impl Iterator<Item = &'static str> {
+    use donat_metadata::{cubes, journal, knowledge, skills, supervision};
+    knowledge::CONTEXT_TOOL_NAMES
         .iter()
         .chain([knowledge::STORE_QUERY_TOOL].iter())
+        .chain(knowledge::FACT_TOOL_NAMES.iter())
+        .chain(skills::SKILL_TOOL_NAMES.iter())
         .chain(cubes::METRIC_TOOL_NAMES.iter())
         .chain(supervision::SUPERVISION_TOOL_NAMES.iter())
         .chain(journal::JOURNAL_TOOL_NAMES.iter())
-        .copied();
-    published.chain(engine).map(str::to_string).collect()
+        .copied()
 }
 
 /// `value` with every control character replaced: a NUL, which `jsonb`
@@ -914,6 +923,22 @@ pub(crate) fn database_error(error: &tokio_postgres::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_engine_tool_is_journalled_under_its_name() {
+        let known: std::collections::HashSet<&str> = engine_tools().collect();
+        for name in [
+            "get_instructions",
+            "store_query",
+            "remember_fact",
+            "recall_facts",
+            "list_skills",
+            "read_skill_file",
+            "list_my_calls",
+        ] {
+            assert!(known.contains(name), "{name} is not journalled by name");
+        }
+    }
 
     #[test]
     fn a_status_is_read_from_the_code() {

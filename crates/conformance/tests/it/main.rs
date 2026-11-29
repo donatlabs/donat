@@ -34,6 +34,7 @@
 //! pass by never running.
 
 mod actions;
+mod agent_facts;
 mod agg_relay_introspection;
 mod auth_env;
 mod auth_keys;

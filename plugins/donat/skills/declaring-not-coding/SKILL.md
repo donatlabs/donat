@@ -106,6 +106,7 @@ Name the primitive **before** you write anything.
 | "the assistant must ask a manager before …" / "a refund over 5,000 needs a manager" | `approval: { by, when }` on that published tool in `mcp.yaml`, with the threshold as a rule in `rules.yaml` — never a status column, an approvals table and a process of your own; and the tool must be the only route to that write |
 | "show me what it would do first" | `preview:` in `mcp.yaml`, naming the roles — `preview_call` runs the call and rolls it back |
 | "the assistant should remember what worked" | `context.store_query.permissions` in `mcp.yaml`, naming the roles — never a table, a role and a tool of your own, and never shared between people at run time |
+| "the assistant should remember what the customer told it" | the same `context.store_query` block: its roles get `remember_fact` and `recall_facts` — never a notes column or a facts table of your own |
 | "attach a document to it" | a file column plus `storage.yaml` |
 | "show total including tax on the record" | a computed field |
 | "people need to log in" | the engine's own login (`DONAT_AUTH_*`): people are rows of `donat.auth_user`, signed in by password or single sign-on — never a users table and a password column of your own |

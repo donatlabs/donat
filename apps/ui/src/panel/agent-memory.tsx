@@ -1,5 +1,5 @@
 import { useState, type ReactElement } from 'react';
-import { BookOpenIcon, BotIcon, CodeIcon, MessageSquareIcon, SearchIcon, XIcon } from 'lucide-react';
+import { BookOpenIcon, BotIcon, CodeIcon, LightbulbIcon, MessageSquareIcon, SearchIcon, XIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
@@ -19,6 +19,7 @@ import {
   ToolName,
   tagsOf,
   useToolCall,
+  type ToolCall,
   type WorkedExample,
 } from './agent';
 import { PageHeader } from './page';
@@ -32,26 +33,41 @@ import { ErrorState, RetryButton } from './states';
  * here what the engine holds a stored pair to, since none of it is a setting a
  * person can change.
  *
- * Read-only by design. The engine has one write path into memory, the agent's
- * `store_query`, and removing a pair is the operator's `donat memory forget`
- * on the command line; there is no tool to forget one, so this screen offers
- * no control that would pretend to.
+ * Below the pairs, the facts the agent remembered for the person through
+ * `remember_fact` and reads back through `recall_facts` (ADR api-surfaces/030)
+ * — the same block's saved memories list, one row per fact: what it is about,
+ * its topic, the sentence and since when it is true.
+ *
+ * Read-only by design. The engine's write paths into memory are the agent's
+ * `store_query` and `remember_fact`, and removing either is the operator's
+ * `donat memory forget` on the command line; there is no tool to forget one,
+ * so this screen offers no control that would pretend to.
  */
 
 const TITLE = 'Memory';
 const DESCRIPTION =
-  'What your agent stored after a call answered your question: your words, and the call that answered them. Only you are shown these.';
+  'What your agent stored after a call answered your question — your words, and the call that answered them — and the facts you told it. Only you are shown these.';
+
+/** One fact as `recall_facts` returns it. */
+type RememberedFact = {
+  about: string;
+  topic: string;
+  fact: string;
+  since: string;
+};
 
 export function MemoryScreen(): ReactElement {
   return (
     <AgentGate screen="memory" title={TITLE} description={DESCRIPTION} testId="agent-memory">
-      {() => <Memory />}
+      {(tools) => <Memory facts={tools.has('recall_facts')} />}
     </AgentGate>
   );
 }
 
-function Memory(): ReactElement {
+function Memory({ facts: offered }: { facts: boolean }): ReactElement {
   const stored = useToolCall<{ queries: WorkedExample[] }>('list_stored_queries', { source: AGENT_SOURCE });
+  const recalled = useToolCall<{ facts: RememberedFact[] }>('recall_facts', offered ? { limit: 100 } : null);
+  const facts = recalled.status === 'ready' ? recalled.data.facts : [];
   const [tool, setTool] = useState('all');
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState<WorkedExample | null>(null);
@@ -91,6 +107,15 @@ function Memory(): ReactElement {
                 <Skeleton key={index} className="h-12 w-full" />
               ))}
             </div>
+          ) : pairs.length === 0 && facts.length > 0 ? (
+            <Empty className="rounded-xl border py-8" data-testid="memory-no-pairs">
+              <EmptyHeader>
+                <EmptyTitle>No question stored yet</EmptyTitle>
+                <EmptyDescription>
+                  Once a call has answered a question of yours, your agent may store the two together.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : pairs.length === 0 ? (
             <AgentEmpty
               testId="memory-empty"
@@ -210,6 +235,8 @@ function Memory(): ReactElement {
               )}
             </>
           )}
+
+          {offered ? <FactList state={recalled} facts={facts} /> : null}
         </div>
 
         <aside className="flex flex-col gap-4">
@@ -233,8 +260,20 @@ function Memory(): ReactElement {
                 {stored.status === 'ready' ? pairs.length : '–'}
               </span>
             </div>
+            {offered ? (
+              <div className="flex items-baseline justify-between gap-2 text-sm">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <LightbulbIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+                  Facts
+                </span>
+                <span className="text-muted-foreground tabular-nums" data-testid="memory-fact-count">
+                  {recalled.status === 'ready' ? facts.length : '–'}
+                </span>
+              </div>
+            ) : null}
             <p className="text-xs text-pretty text-muted-foreground">
-              Each is forgotten 90 days after it was last stored. Storing the same question again replaces its call.
+              Each is forgotten 90 days after it was last stored. Storing the same question again replaces its call; a
+              newer fact on the same topic replaces the older one.
             </p>
           </section>
         </aside>
@@ -251,5 +290,60 @@ function Fact({ label, hint }: { label: string; hint: string }): ReactElement {
       <span className="text-sm font-medium">{label}</span>
       <span className="text-xs text-pretty text-muted-foreground">{hint}</span>
     </div>
+  );
+}
+
+/** The facts list: the workspace-3 block's saved memories, one row a fact. */
+function FactList({
+  state,
+  facts,
+}: {
+  state: ToolCall<{ facts: RememberedFact[] }>;
+  facts: RememberedFact[];
+}): ReactElement {
+  return (
+    <section aria-labelledby="memory-facts" className="flex flex-col gap-3">
+      <div className="flex items-baseline justify-between gap-2">
+        <h2 id="memory-facts" className="mb-0 text-sm font-medium">
+          Facts your agent remembers
+        </h2>
+        <span className="text-xs text-muted-foreground max-sm:hidden">What is true now, newest first</span>
+      </div>
+      {state.status === 'failed' ? (
+        <ErrorState
+          title="The facts could not be loaded"
+          description={state.message}
+          action={<RetryButton onRetry={state.reload} />}
+        />
+      ) : state.status !== 'ready' ? (
+        <div className="flex flex-col gap-2 rounded-xl border p-4" aria-busy="true">
+          <Skeleton className="h-10 w-full" />
+        </div>
+      ) : facts.length === 0 ? (
+        <Empty className="rounded-xl border py-8" data-testid="memory-facts-empty">
+          <EmptyHeader>
+            <EmptyTitle>No fact remembered yet</EmptyTitle>
+            <EmptyDescription>
+              Tell your agent something to keep — “customer 42 pays by bank transfer” — and it will remember it for you.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      ) : (
+        <ul className="divide-y rounded-xl border" data-testid="memory-facts">
+          {facts.map((fact) => (
+            <li key={`${fact.about}\u0000${fact.topic}`} className="flex flex-col gap-1.5 p-4">
+              <p className="text-sm text-pretty">{fact.fact}</p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">{fact.about}</span>
+                <Badge variant="secondary" className="font-normal">
+                  {fact.topic}
+                </Badge>
+                <time dateTime={fact.since}>since {fact.since.slice(0, 10)}</time>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

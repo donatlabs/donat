@@ -59,7 +59,7 @@ const SCREENS = [
   ['27-knowledge-rules', 'Every rule, whole', 'get_instructions as an agent of the role is handed it, drawn from its Markdown.', 'agent'],
   ['55-knowledge-skill', 'A skill, opened', 'The skills card’s playbook in the dialog block (dialog-1): SKILL.md without its front matter, and its files.', 'agent'],
   ['56-knowledge-skill-file', 'A skill’s supporting file', 'The same dialog on references/what-a-sale-needs.md.', 'agent'],
-  ['28-memory', 'Memory (staff)', 'The memory block (workspace-3): what staff’s agent stored over /mcp, read-only, with the command that forgets in a muted note.', 'agent'],
+  ['28-memory', 'Memory (staff)', 'The memory block (workspace-3): what staff’s agent stored over /mcp and the facts it remembered (the newer payment fact replaced the older), read-only, with the command that forgets in a muted note.', 'agent'],
   ['29-memory-empty', 'Memory, nothing stored (another member of staff)', 'Another person of the same role is shown none of it: the empty-section block (empty-section-2).', 'agent'],
   ['30-numbers', 'Numbers (staff)', 'The usage block (workspace-2): one tile per measure, the daily chart stacked by status, the cube card, the table with the engine’s total.', 'agent'],
   ['31-approvals-inbox', 'Approvals inbox (manager)', 'The table block (table-1): the sale that still waits, who asked, why, until when, Approve and Reject.', 'agent'],
@@ -189,6 +189,14 @@ for (const theme of ['light', 'dark']) {
     arguments: { cube: 'order_lines', measures: ['revenue'], dimensions: ['status'] },
     tags: 'sales',
   });
+  // Three facts staff told the agent; the third replaces the first.
+  for (const [about, topic, fact] of [
+    ['customer 42', 'payment', 'Pays by card'],
+    ['the Berlin warehouse', 'delivery', 'Takes deliveries on weekdays between 8 and 14'],
+    ['customer 42', 'payment', 'Pays by bank transfer, invoice to accounts@example.test'],
+  ]) {
+    await mcp(staff.page, 'remember_fact', { about, topic, fact });
+  }
   const created = await mcp(staff.page, 'inventory_create', {
     objects: [
       { name: 'Luna', category_id: 2, price: 480, status: 'available' },
@@ -420,7 +428,8 @@ for (const theme of ['light', 'dark']) {
     await sp.keyboard.press('Escape');
     await sp.goto(`${BASE}/agent/memory`);
     await sp.getByTestId('memory-list').waitFor();
-    await shot(sp, `${theme}-28-memory`);
+    await sp.getByTestId('memory-facts').waitFor();
+    await shot(sp, `${theme}-28-memory`, { fullPage: true });
     await sp.goto(`${BASE}/agent/numbers`);
     await sp.getByTestId('numbers-table').waitFor();
     await shot(sp, `${theme}-30-numbers`, { fullPage: true });

@@ -414,6 +414,16 @@ same person next time, with `source: "agent"`. An example you wrote keeps its
 own `source` (`user` when its file names none) and comes first when the two
 score alike.
 
+The same roles are also listed `remember_fact` and `recall_facts`: a fact the
+user told the agent or confirmed — what it is about (`customer 42`), its topic
+(`payment`), one sentence (`pays by bank transfer`). A newer fact on the same
+topic about the same thing replaces the older one, which is kept closed as
+history, and `recall_facts` returns what is true now. Facts follow every rule
+below for pairs — the person's own, kept 90 days, removed by `donat memory
+forget --subject` and with the tenant — and need nothing declared beyond the
+block. "Remember that this customer pays by transfer" is this, never a notes
+column or a table of your own.
+
 What the block means, none of which you declare:
 
 - **A pair belongs to the person who stored it.** It is kept for the role, the

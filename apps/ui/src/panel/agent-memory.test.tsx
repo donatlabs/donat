@@ -85,6 +85,33 @@ describe('MemoryScreen', () => {
     );
   });
 
+  it('lists the facts the person’s agent remembered, when the role is given them', async () => {
+    const fact = { about: 'customer 42', topic: 'payment', fact: 'pays by bank transfer', since: '2026-11-29T10:00:00Z' };
+    const { sent } = stubMcp({
+      tools: [...STORING, 'remember_fact', 'recall_facts'],
+      calls: { list_stored_queries: () => ok({ queries: [] }), recall_facts: () => ok({ facts: [fact] }) },
+    });
+    renderAgent(<MemoryScreen />);
+    const list = await screen.findByTestId('memory-facts');
+    expect(within(list).getByText('pays by bank transfer')).toBeTruthy();
+    expect(within(list).getByText('customer 42')).toBeTruthy();
+    expect(within(list).getByText('payment')).toBeTruthy();
+    expect(list.textContent).toContain('since 2026-11-29');
+    expect(screen.getByTestId('memory-fact-count').textContent).toBe('1');
+    // With facts but no pair, the screen does not say nothing was stored.
+    expect(screen.getByTestId('memory-no-pairs')).toBeTruthy();
+    expect(screen.queryByTestId('memory-empty')).toBeNull();
+    expect(callsOf(sent, 'recall_facts')[0]?.arguments).toEqual({ limit: 100 });
+  });
+
+  it('asks for no facts when the role is not given them', async () => {
+    const { sent } = stubMcp({ tools: STORING, calls: { list_stored_queries: () => ok({ queries: [PAIR] }) } });
+    renderAgent(<MemoryScreen />);
+    await screen.findByTestId('memory-list');
+    expect(callsOf(sent, 'recall_facts')).toEqual([]);
+    expect(screen.queryByText('Facts your agent remembers')).toBeNull();
+  });
+
   it('says what the engine said when it refuses', async () => {
     stubMcp({
       tools: STORING,

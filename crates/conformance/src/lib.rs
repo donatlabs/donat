@@ -3959,6 +3959,7 @@ mod tests {
         ];
         const POSTGRES_REFERENCE: &[&str] = &[
             "actions",
+            "agent_facts",
             "agg_relay_introspection",
             "auth_env",
             "auth_keys",

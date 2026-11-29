@@ -802,6 +802,8 @@ fn store_query_is_listed_after_the_read_tools_for_a_role_that_may_store() {
             "describe_schema",
             "get_context",
             "store_query",
+            "remember_fact",
+            "recall_facts",
             "pets_available",
             "pets_by_category",
             "pets_lookup",

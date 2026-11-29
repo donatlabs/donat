@@ -43,7 +43,8 @@ mod supervision;
 pub(crate) mod tenant_gate;
 
 pub(crate) use context::{
-    ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
+    ContextCatalog, compile as compile_context, remove_expired_facts,
+    remove_expired_stored_queries, store_problem,
 };
 pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
 pub(crate) use supervision::{
@@ -2465,6 +2466,8 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     };
     if stores {
         tools.push(context::store_query_def());
+        // What the agent remembers about things, beside what it stored.
+        tools.extend(context::facts::tool_defs());
     }
     // Then the metric tools, for a role the `metrics:` section admits.
     if metrics::admits(metadata, &session.role) {
@@ -2974,6 +2977,9 @@ async fn call_configured_tool(
     // back, wait on a statement, so they take their own snapshot of the engine
     // and are answered before the lock below is.
     if let Some(result) = context::call_memory(state, session, name, params).await {
+        return result;
+    }
+    if let Some(result) = context::facts::call(state, session, name, params).await {
         return result;
     }
     let (saved, table_operation, inherited_roles) = {
