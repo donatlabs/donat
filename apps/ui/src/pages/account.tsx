@@ -1,8 +1,10 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import {
+  AppWindowIcon,
   BadgeCheckIcon,
   CircleCheckIcon,
   KeyRoundIcon,
+  KeySquareIcon,
   LogOutIcon,
   MailIcon,
   MonitorSmartphoneIcon,
@@ -35,6 +37,7 @@ import { Page, PageHeader } from '@/panel/page';
 import { SummaryTile } from '@/panel/presentation';
 import { LoadingState } from '@/panel/states';
 import { useAuth } from '../auth/auth-context';
+import { AccessKeysCard, ConnectedApplicationsCard } from './account-connections';
 import {
   LoginRefusal,
   changePassword,
@@ -79,7 +82,7 @@ type PasswordField = 'current' | 'next' | 'repeat';
 function fieldOf(cause: unknown): PasswordField | null {
   if (!(cause instanceof LoginRefusal)) return null;
   if (cause.code === 'invalid_credentials') return 'current';
-  if (cause.code === 'weak_password') return 'next';
+  if (['weak_password', 'breached_password', 'same_password'].includes(cause.code)) return 'next';
   return null;
 }
 
@@ -256,7 +259,7 @@ function SignOutEverywhere(): ReactElement {
     <SessionRow
       icon={MonitorSmartphoneIcon}
       title="Sign out everywhere"
-      description="Ends every session of this account: other browsers, and every application you allowed to act as you. Each has to sign in, or be allowed, again."
+      description="Ends every session of this account: other browsers, every application you allowed to act as you, and every access key. Each has to sign in, be allowed or be issued again."
       error={
         error ? (
           <p role="alert" className="text-sm font-medium text-destructive" data-testid="account-everywhere-error">
@@ -338,15 +341,20 @@ function SessionRow({
 const SECTIONS = [
   { id: 'profile', label: 'Profile', icon: BadgeCheckIcon },
   { id: 'password', label: 'Password', icon: KeyRoundIcon },
+  { id: 'applications', label: 'Applications', icon: AppWindowIcon },
+  { id: 'keys', label: 'Access keys', icon: KeySquareIcon },
   { id: 'sessions', label: 'Sessions', icon: MonitorSmartphoneIcon },
 ] as const;
+
+/** Sections only an account this deployment keeps has. */
+const OWN_ACCOUNT_ONLY = new Set(['password', 'applications', 'keys']);
 
 /** The account block's section navigation, on a wide screen. */
 function AccountNav({ hasPassword }: { hasPassword: boolean }): ReactElement {
   return (
     <nav aria-label="Account sections" className="max-lg:hidden">
       <ul className="flex flex-col gap-0.5">
-        {SECTIONS.filter((s) => s.id !== 'password' || hasPassword).map(({ id, label, icon: Icon }, index) => (
+        {SECTIONS.filter((s) => !OWN_ACCOUNT_ONLY.has(s.id) || hasPassword).map(({ id, label, icon: Icon }, index) => (
           <li key={id}>
             <a
               href={`#${id}`}
@@ -488,6 +496,10 @@ export function AccountScreen(): ReactElement {
               </Card>
             )
           ) : null}
+
+          {/* Only an account this deployment keeps connects applications and issues keys. */}
+          {user ? <ConnectedApplicationsCard /> : null}
+          {user ? <AccessKeysCard /> : null}
 
           <Card id="sessions" className="scroll-mt-6 gap-0 py-0">
             <SectionHeader

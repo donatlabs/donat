@@ -124,9 +124,17 @@ case "${1:-}" in
     fi
     for person in "${people[@]}"; do
       DONAT_DATABASE_URL="$url" "$engine" auth user --email "${person%%:*}" --role "${person#*:}" >/dev/null
+      # The stand's own people keep the password it gives them: without the
+      # flag the engine marks it as one somebody else knows, and the first
+      # session is good for nothing but changing it.
       printf '%s\n' "$password" \
-        | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email "${person%%:*}" >/dev/null
+        | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email "${person%%:*}" --no-change-required >/dev/null
     done
+    # Somebody whose first password an operator typed, and who must choose
+    # their own before the panel lets them in: the forced-change case.
+    DONAT_DATABASE_URL="$url" "$engine" auth user --email firstday@example.com --role operator >/dev/null
+    printf '%s\n' "$password" \
+      | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email firstday@example.com >/dev/null
 
     extra=()
     if [ "${2:-}" = "open" ]; then

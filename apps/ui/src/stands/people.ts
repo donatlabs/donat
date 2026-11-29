@@ -241,6 +241,90 @@ function invitationsResource(): StandResource {
  * second reason — an invitation's `user_id` is a relation to it, and a
  * relation resolves against a resource that is already registered.
  */
+const JOURNAL_TABLE = 'donat_auth_event';
+
+/** What each journal event is, said for a person, and how it reads at a glance. */
+const EVENTS: Record<string, { label: string; tone: 'positive' | 'neutral' | 'waiting' | 'negative' }> = {
+  sign_in: { label: 'Signed in', tone: 'positive' },
+  sign_in_sso: { label: 'Signed in (single sign-on)', tone: 'positive' },
+  sign_in_failed: { label: 'Sign-in refused', tone: 'negative' },
+  sign_out_everywhere: { label: 'Signed out everywhere', tone: 'neutral' },
+  password_changed: { label: 'Password changed', tone: 'positive' },
+  password_change_required: { label: 'Must change password', tone: 'waiting' },
+  recovery_requested: { label: 'Recovery link asked for', tone: 'waiting' },
+  invitation_accepted: { label: 'Invitation accepted', tone: 'positive' },
+  application_connected: { label: 'Application connected', tone: 'positive' },
+  application_ended: { label: 'Application ended', tone: 'neutral' },
+  application_revoked: { label: 'Application signed itself out', tone: 'neutral' },
+  device_approved: { label: 'Device approved', tone: 'positive' },
+  device_denied: { label: 'Device turned away', tone: 'neutral' },
+  key_issued: { label: 'Access key issued', tone: 'positive' },
+  key_rotated: { label: 'Access key replaced', tone: 'neutral' },
+  key_revoked: { label: 'Access key revoked', tone: 'neutral' },
+};
+
+/**
+ * The sign-in journal (`donat.auth_event`, ADR api-surfaces/024): what happened
+ * to whose account, and when. The engine writes it and nothing else does, so
+ * the panel only reads it — no create, edit or delete, as the table grants
+ * none. `operator` reads all of it (deploy/metadata's donat_auth_event.yaml).
+ *
+ * `user_id` is a relation to the people, so a person's own page lists their
+ * events too. A refused sign-in for an address nobody has carries no person,
+ * only the address that was typed — which is the point: somebody being
+ * guessed at shows up here.
+ */
+function journalResource(): StandResource {
+  return {
+    name: 'journal',
+    presentation: {
+      description:
+        'Every sign-in and refused sign-in, password change, connected application, device and access key, newest first. The engine writes it; nobody can change it.',
+      title: 'user_id',
+      subtitle: 'email',
+      status: {
+        label: 'What happened',
+        covers: ['kind'],
+        of: (record) => EVENTS[String(record.kind)] ?? { label: String(record.kind), tone: 'neutral' },
+      },
+      highlights: ['at', 'address', 'email'],
+    },
+    mapping: {
+      table: JOURNAL_TABLE,
+      selectFields: ['id: event_id', 'event_id', 'at', 'kind', 'user_id', 'email', 'client_id', 'key_id', 'address', 'detail'],
+      updatableFields: [],
+      pkType: 'bigint',
+      pkField: 'event_id',
+      orderByField: 'at',
+    },
+    definition: defineResource('journal', {
+      basePath: '/journal',
+      label: { single: 'Event', plural: 'Sign-in journal' },
+      data: { idField: 'event_id' },
+      displayField: 'email',
+      operations: { create: false, edit: false, delete: false },
+      fields: (f) => ({
+        event_id: f.string({ system: true, label: 'Event' }),
+        at: f.dateTime({ system: true, label: 'When' }),
+        kind: f.string({ system: true, label: 'What happened' }),
+        user_id: f.relation({ to: 'users', system: true, label: 'Person' }),
+        email: f.string({ system: true, label: 'Address typed' }),
+        address: f.string({ system: true, label: 'From' }),
+        client_id: f.string({ system: true, label: 'Application' }),
+        key_id: f.string({ system: true, label: 'Access key' }),
+        detail: f.string({ system: true, label: 'Details' }),
+      }),
+      views: {
+        list: {
+          columns: ['user_id', 'kind', 'email', 'address', 'at'],
+          requiredColumns: ['user_id', 'at'],
+          searchField: 'email',
+        },
+      },
+    }),
+  };
+}
+
 export function peopleResources(): StandResource[] {
-  return [usersResource(), invitationsResource()];
+  return [usersResource(), invitationsResource(), journalResource()];
 }

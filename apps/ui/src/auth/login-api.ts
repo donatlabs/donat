@@ -49,6 +49,8 @@ export interface Invitation {
 export interface SignedIn {
   readonly role: string;
   readonly user: Pick<SessionUser, 'id' | 'email' | 'name'>;
+  /** Signed in, but only to choose a new password first (ADR api-surfaces/021). */
+  readonly passwordChangeRequired: boolean;
 }
 
 /**
@@ -77,7 +79,7 @@ const text = (value: unknown): string | null =>
 const count = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
 
-async function jsonBody(response: Response): Promise<Record<string, unknown>> {
+export async function jsonBody(response: Response): Promise<Record<string, unknown>> {
   try {
     const body: unknown = await response.json();
     return body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
@@ -95,7 +97,7 @@ async function jsonBody(response: Response): Promise<Record<string, unknown>> {
  * takes passwords — so it is read as `not_configured` rather than as a missing
  * record.
  */
-async function refusal(response: Response): Promise<LoginRefusal> {
+export async function refusal(response: Response): Promise<LoginRefusal> {
   const body = await jsonBody(response);
   const code =
     text(body.error) ?? (response.status === 404 ? 'not_configured' : 'unavailable');
@@ -103,7 +105,8 @@ async function refusal(response: Response): Promise<LoginRefusal> {
   return new LoginRefusal(
     code,
     response.status,
-    text(body.message) ?? '',
+    // `/oauth/*` answers in OAuth's shape: the sentence is `error_description`.
+    text(body.message) ?? text(body.error_description) ?? '',
     Number.isFinite(seconds) && seconds > 0 ? seconds : undefined,
   );
 }
@@ -130,6 +133,7 @@ function signedIn(body: Record<string, unknown>): SignedIn {
   return {
     role: text(body.role) ?? '',
     user: { id: text(user.id) ?? '', email: text(user.email), name: text(user.name) },
+    passwordChangeRequired: body.password_change_required === true,
   };
 }
 
@@ -332,6 +336,20 @@ const SENTENCES: Record<string, string> = {
   invalid_email: 'That is not an email address.',
   email_not_allowed: 'This email address is not allowed to sign in here.',
   weak_password: 'That password is too short.',
+  breached_password:
+    'That password appears in a public list of leaked passwords. Choose one nobody could have seen.',
+  same_password: 'The new password is the one you have now. Choose a different one.',
+  invalid_user_code: 'This code does not exist, was already used, or has expired. Ask the device for a new one.',
+  login_required: 'You are no longer signed in.',
+  unauthorized_client: 'This deployment does not let that application connect.',
+  too_many_requests: 'Too many attempts. Wait a moment and try again.',
+  server_error: 'The engine could not answer. Try again in a moment.',
+  application_not_found: 'That application is no longer connected.',
+  key_not_found: 'That key no longer exists.',
+  key_name_taken: 'This account already has a live key with that name.',
+  invalid_name: 'A key needs a name.',
+  invalid_expiry: 'A key lives between 1 and 365 days.',
+  invalid_grace: 'The old key can go on working for at most 7 days.',
   email_taken: 'An account with this email address already exists.',
   invitation_not_found: 'This invitation does not exist, was already used, or has expired.',
   not_signed_in: 'You are no longer signed in.',

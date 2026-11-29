@@ -5,7 +5,9 @@ import { generateRouteDescriptors, useApp, type RouteDescriptor } from '@refines
 import { Providers } from './components/providers';
 import AppShell from './layout/app-shell';
 import { AccountScreen } from './pages/account';
+import { ChangePasswordPage } from './pages/change-password';
 import ConnectPage from './pages/connect';
+import { DevicePage } from './pages/device';
 import InvitationPage from './pages/invitation';
 import LoginPage from './pages/login';
 import RecoverPage from './pages/recover';
@@ -91,6 +93,13 @@ export function AppRoutes(): ReactElement {
         first when it has to.
       */}
       <Route path="/connect" element={<ConnectPage />} />
+      {/*
+        A password somebody else knows is changed here before the session is
+        good for anything else (ADR api-surfaces/021); a device without a
+        browser is approved here with the code it shows (022).
+      */}
+      <Route path="/password" element={<ChangePasswordPage />} />
+      <Route path="/device" element={<DevicePage />} />
       <Route element={<AdminFrame />}>
         <Route
           index
