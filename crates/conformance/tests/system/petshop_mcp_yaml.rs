@@ -2,6 +2,8 @@
 //! metadata they exercise, run through `donat-testkit` — the runner behind
 //! `donat test`. The example is what an agent is told before it calls a tool:
 //! `knowledge/knowledge_test.yaml` asks the five context tools as each role.
+//! And it is the numbers an agent may ask for: `cubes_test.yaml` asks the
+//! three metric tools as each role.
 //! One `#[test]` per file keeps cargo's filtering and parallelism; the last
 //! test refuses a file nobody listed, so a new `_test.yaml` cannot silently go
 //! unrun.
@@ -79,7 +81,9 @@ macro_rules! yaml_files {
 }
 
 yaml_files! {
+    cubes => "cubes_test.yaml",
     knowledge => "knowledge/knowledge_test.yaml",
+    public_order_item => "databases/default/tables/public_order_item_test.yaml",
     public_pet => "databases/default/tables/public_pet_test.yaml",
 }
 

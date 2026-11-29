@@ -1,9 +1,12 @@
 table:
   name: order_item
   schema: public
-# Per-column documentation. No tool in mcp.yaml reaches this table, so no
-# agent is told any of it today; it becomes part of the schema text for a role
-# the day a tool published to that role does.
+# Per-column documentation. No tool in mcp.yaml returns a row of this table:
+# it is read only as numbers, by the `order_lines` cube (../../../cubes/), and
+# a cube is described by its own members, not by a table's columns. So no
+# agent is told any of this today; it becomes part of the schema text for a
+# role the day a table tool or a saved query published to that role reaches
+# the table.
 configuration:
   comment: One line of an order, a pet and how many of it
   column_config:
@@ -25,6 +28,11 @@ configuration:
       comment: >-
         Price per unit in US dollars at the time of sale (SQL numeric with two
         decimals, e.g. 350.00). May differ from the pet's current price.
+    line_total:
+      comment: >-
+        What the line earned in US dollars: quantity times unit_price,
+        computed by the database (a generated column), never written. The
+        `revenue` measure of the `order_lines` cube sums it.
 object_relationships:
   - name: order
     using:
@@ -47,6 +55,11 @@ insert_permissions:
         - quantity
         - unit_price
 # A shopper reads line items of their own orders; staff read all.
+#
+# `allow_aggregations: true` is what lets a role ask for numbers over the
+# table: the `order_lines` cube lists both roles, and would not deploy for a
+# role without it. The filter is unchanged by it — a shopper's numbers count
+# the lines of their own orders, which is what the cube's `rows: own` says.
 select_permissions:
   - role: customer
     permission:
@@ -55,7 +68,9 @@ select_permissions:
         order:
           customer_id:
             _eq: X-Donat-User-Id
+      allow_aggregations: true
   - role: staff
     permission:
       columns: "*"
       filter: {}
+      allow_aggregations: true

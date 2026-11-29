@@ -368,7 +368,10 @@ tests:
     steps:
       - description: >-
           A customer reaches `pet` through the catalogue search, which reads
-          four columns. The two it does not read are not described.
+          four columns. The two it does not read are not described. After the
+          tables come the numbers the role may ask for: the one cube
+          `metrics:` and cubes.yaml publish to it, with every member it can
+          name. A cube adds no table: `order_item` is not a model here.
         url: /mcp
         method: POST
         status: 200
@@ -396,10 +399,25 @@ tests:
                     - name (text) — The name on the tag, such as Rex; two pets may share one NOT NULL
                     - price (numeric) — What the shop asks for the pet, in US dollars with two decimals, such as 350.00 NOT NULL
                     - status (text) — available (for sale), pending (reserved in a cart) or sold NOT NULL
+
+                ### Cube: order_lines (base: order_item)
+                  Measures:
+                    - revenue (numeric): sum(line_total)
+                    - units (int8): sum(quantity)
+                    - line_count (int8): count(*)
+                    - orders (int8): count_distinct(order_id)
+                    - big_lines (int8): count(*) where {"quantity":{"_gt":1}}
+                    - average_line (numeric): revenue / line_count
+                  Dimensions:
+                    - status (text): order.status
+                    - pet (text): pet.name
+                  Time dimensions:
+                    - ordered_at (timestamptz): order.created_at
       - description: >-
           Staff reach `pet` through the inventory tools, which may use every
-          column. No published tool reaches `category`, `customer`, `orders`
-          or `order_item`, so none of them is described to anyone.
+          column. No published tool returns rows of `category`, `customer`,
+          `orders` or `order_item`, so none of them is described as a table
+          to anyone; the cube over order lines is described as a cube.
         url: /mcp
         method: POST
         status: 200
@@ -428,6 +446,20 @@ tests:
                     - price (numeric) — What the shop asks for the pet, in US dollars with two decimals, such as 350.00 NOT NULL
                     - status (text) — available (for sale), pending (reserved in a cart) or sold NOT NULL
                     - description (text) — A sentence or two shown in the catalogue; may be empty
+
+                ### Cube: order_lines (base: order_item)
+                  Measures:
+                    - revenue (numeric): sum(line_total)
+                    - units (int8): sum(quantity)
+                    - line_count (int8): count(*)
+                    - orders (int8): count_distinct(order_id)
+                    - big_lines (int8): count(*) where {"quantity":{"_gt":1}}
+                    - average_line (numeric): revenue / line_count
+                  Dimensions:
+                    - status (text): order.status
+                    - pet (text): pet.name
+                  Time dimensions:
+                    - ordered_at (timestamptz): order.created_at
       - description: >-
           A schema this small is returned whole by `get_context`, whatever the
           question: the same text `describe_schema` gives the role.
@@ -460,6 +492,20 @@ tests:
                     - name (text) — The name on the tag, such as Rex; two pets may share one NOT NULL
                     - price (numeric) — What the shop asks for the pet, in US dollars with two decimals, such as 350.00 NOT NULL
                     - status (text) — available (for sale), pending (reserved in a cart) or sold NOT NULL
+
+                ### Cube: order_lines (base: order_item)
+                  Measures:
+                    - revenue (numeric): sum(line_total)
+                    - units (int8): sum(quantity)
+                    - line_count (int8): count(*)
+                    - orders (int8): count_distinct(order_id)
+                    - big_lines (int8): count(*) where {"quantity":{"_gt":1}}
+                    - average_line (numeric): revenue / line_count
+                  Dimensions:
+                    - status (text): order.status
+                    - pet (text): pet.name
+                  Time dimensions:
+                    - ordered_at (timestamptz): order.created_at
 
   - name: a worked example is a call that works as written
     steps:

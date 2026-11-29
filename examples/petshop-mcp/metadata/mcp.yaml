@@ -48,3 +48,13 @@ context:
   instructions: >-
     A pet shop. Prices are US dollars with two decimals. Shoppers are shown
     only the pets that are for sale.
+
+# The shop's numbers. This section publishes the engine's three read-only
+# metric tools — list_cubes, describe_cube, query_cube — to the roles it
+# names. cubes.yaml declares the cubes they serve, and a cube may list only
+# roles this section admits.
+#
+# `anonymous` is left out here too: a caller nobody signed in is given no
+# number about the shop's orders.
+metrics:
+  permissions: [staff, customer]
