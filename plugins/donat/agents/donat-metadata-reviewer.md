@@ -25,6 +25,10 @@ finding regardless of how it is spelled.
    `knowledge/` once per role in its `roles:`, with the list of tools
    `mcp.yaml` publishes to that role beside you: the question is what this
    role is being told, and whether its tools could have told it.
+   Where `cubes.yaml` exists, read each cube once per role it lists, with
+   that role's select permission on the cube's table beside you: the question
+   is whose rows this number counts for this role, and whether the cube and
+   its description say so.
 3. Cross-check against `migrations/` — the most common structural defect is a
    constraint in the wrong layer.
 4. Where a migrated database is reachable, run
@@ -70,6 +74,15 @@ Rank by severity and give `file:line` for each.
 - A rule or example whose `roles:` reach past its audience — a staff procedure
   that also names `customer` — or `context.instructions` holding anything that
   is not public: `initialize` answers it before authentication.
+- A select permission widened — a column added to `columns`, or
+  `allow_aggregations: true` — only so that a cube would deploy. The engine
+  refuses a cube that reaches a column a listed role cannot select, so the
+  grant is real and reaches every other surface too. Name the role, the
+  column and the cube.
+- A cube whose `description`, or a measure's, claims more than is computed, or
+  a `rows: shared` number over a filter that admits only some rows
+  (`{status: {_eq: paid}}`) with nothing saying what is left out. The engine
+  checks `rows:` against the filter; it does not read the description.
 
 **Medium**
 - `columns: "*"` on a table whose columns will grow, or `filter: {}` broader
@@ -92,6 +105,12 @@ Rank by severity and give `file:line` for each.
   it should hear, or that belong in a rule.
 - A published MCP tool name outside letters, digits and `_` (64 at most): a
   dot loads here and is refused or dropped by some clients.
+- Cubes with no `cubes_test.yaml` case in which a role outside
+  `metrics.permissions` asks and gets nothing, and none in which a
+  `rows: own` role gets only its own rows from the request a `shared` role
+  gets everything from.
+- A cube's `time_zone` that reads like a default rather than a decision, or a
+  role in `metrics.permissions` that no cube lists.
 
 # Output
 

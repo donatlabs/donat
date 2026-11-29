@@ -52,10 +52,13 @@ metadata/
   connectors/*.yaml
   query_collections.yaml     # saved GraphQL operations
   rest_endpoints.yaml        # URLs bound to saved operations
-  mcp.yaml                   # which tables/queries are agent-visible; `context:`
+  mcp.yaml                   # which tables/queries are agent-visible; `context:`, `metrics:`
   knowledge/                 # what an agent is told, published by `context:`
     rules/<id>.md            # one rule per file: front matter, then prose
     examples/<id>.md         # one question and the tool call that answers it
+  cubes.yaml                 # a list of "!include cubes/<name>.yaml", published by `metrics:`
+  cubes/<name>.yaml          # one cube: measures, dimensions, the roles that may ask
+  cubes_test.yaml            # who gets which number, and who gets none
   storage.yaml               # object store, signing, GC, upload limits
 ```
 

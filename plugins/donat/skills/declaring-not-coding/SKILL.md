@@ -101,6 +101,8 @@ Name the primitive **before** you write anything.
 | "our AI assistant should be able to …" | an MCP tool, with its role |
 | "the assistant should know that …" | a knowledge rule naming the roles that may read it — never a system prompt pasted into a client |
 | "when someone asks X, the assistant should …" | a knowledge example: the question, and the published tool call that answers it |
+| "show revenue by month" / "how many orders per status" | a cube in `cubes.yaml`, published by `metrics:` — not a knowledge rule about how to add rows up, and not a saved aggregate query per question |
+| "revenue is quantity times price" | a generated column in a migration, then a `sum` measure over it — a cube holds no expression |
 | "attach a document to it" | a file column plus `storage.yaml` |
 | "show total including tax on the record" | a computed field |
 | "people need to log in" | an identity provider plus a claim mapping — never a users table and a password column |

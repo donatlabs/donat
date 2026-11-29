@@ -109,6 +109,30 @@ What does **not** belong: anything role-shaped. Table visibility, per-role row
 filters, column sets, presets and value validators are metadata. See
 `donat-tables-and-permissions`.
 
+**A quantity a metric adds up is a column.** A cube (`cubes.yaml`, see
+`donat-api-surfaces`) holds no SQL: a measure aggregates one column. When the
+number is made of several — revenue of a line is quantity times unit price —
+declare the product here and let the measure `sum` it:
+
+```sql
+ALTER TABLE order_item
+    ADD COLUMN line_total numeric(12, 2)
+        GENERATED ALWAYS AS (quantity * unit_price) STORED;
+```
+
+It cannot disagree with the columns it is computed from, no writer can set it,
+and every other reader of the table gets the same definition. A value that
+needs another table is a view, tracked like a table.
+
+A cube's time dimension over a `timestamptz` column counts days in a declared
+zone, so a date range on it filters `created_at AT TIME ZONE '<zone>'`, not
+`created_at`. If such ranges are run over a large table, the index that serves
+them is on that expression:
+
+```sql
+CREATE INDEX orders_created_at_utc ON orders ((created_at AT TIME ZONE 'UTC'));
+```
+
 ## Constraints a command depends on
 
 A command's guard runs inside its transaction, but a guard is not a lock. When
