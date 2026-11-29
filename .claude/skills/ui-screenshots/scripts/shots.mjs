@@ -69,6 +69,21 @@ const SCREENS = [
   ['37-mobile-knowledge', 'Phone: Knowledge', 'The examples become a list; the side cards go under them.', 'agent'],
   ['38-mobile-approvals', 'Phone: Approvals inbox', 'Each waiting call as a list row with its two decisions.', 'agent'],
   ['39-mobile-numbers', 'Phone: Numbers', 'Two tiles a row, the chart and the table at phone width.', 'agent'],
+  ['40-password-change', 'Choosing your own password', 'A password an operator typed is changed before anything else (sign-in-1 frame).', 'auth'],
+  ['41-password-same', 'The same password again', 'Refused under the new-password field: same_password.', 'auth'],
+  ['42-device-enter', 'Connecting a device: the code', 'The device page asks for the code a terminal shows (sign-in-1 frame).', 'auth'],
+  ['43-device-ready', 'Connecting a device: who asks', 'The same three facts as the consent screen, then Allow or Deny.', 'auth'],
+  ['44-device-approved', 'The device is connected', 'What the person sees after allowing it.', 'auth'],
+  ['45-key-issued', 'A new access key, shown once', 'The dialog block (dialog-1): the value with a copy button, said to be shown only now.', 'shell'],
+  ['46-account-connections', 'Account: applications and keys', 'Two section cards of the account block (account-1): connected applications, access keys.', 'shell'],
+  ['47-journal', 'Sign-in journal', 'The table block (table-1), read-only: who, what happened, the address typed, from where, when.', 'data'],
+  ['48-journal-event', 'A journal event', 'The record view block (view-4): one event with its details; nothing to edit or delete.', 'data'],
+  ['49-user-journal', 'A person’s own journal', 'The person’s page gains a tab for their events, through the journal’s relation to people.', 'data'],
+  ['50-calls', 'Call journal: calls (manager)', 'The table-header block (table-header-2) over the table block (table-1): every call in the deployment, who made it, how it ended, how long it took.', 'agent'],
+  ['51-calls-totals', 'Call journal: totals per tool (manager)', 'The usage block (workspace-2): tiles from the totals by outcome, then each tool’s calls and share.', 'agent'],
+  ['52-calls-settings', 'Call journal: settings (manager)', 'The description-list block (description-list-1): what mcp.yaml declares about the journal, read-only.', 'agent'],
+  ['53-calls-own', 'Call journal: own calls only (staff)', 'A role that reads `rows: own`: only the person’s own calls, and the badge says so.', 'agent'],
+  ['54-mobile-calls', 'Phone: Call journal', 'At phone width each call is a list row: the call, how long, who and when, the outcome.', 'agent'],
 ];
 
 const browser = await chromium.launch();
@@ -296,7 +311,80 @@ for (const theme of ['light', 'dark']) {
   await p.goto(`${BASE}${new URL(server.authorization_endpoint).pathname}?${query}`);
   await p.getByTestId('connect-client').waitFor({ timeout: 20000 }).catch(() => {});
   await shot(p, `${theme}-19-connect`);
+
+  // A device without a browser: a client registered for the device grant asks
+  // for a code, and the person types it on /device.
+  const deviceClient = await (
+    await p.request.post(`${BASE}${new URL(server.registration_endpoint).pathname}`, {
+      data: { client_name: 'Build server', grant_types: ['urn:ietf:params:oauth:grant-type:device_code', 'refresh_token'] },
+    })
+  ).json();
+  const pair = await (
+    await p.request.post(`${BASE}/oauth/device_authorization`, { form: { client_id: deviceClient.client_id } })
+  ).json();
+  await p.goto(`${BASE}/device`);
+  await p.getByTestId('device-code').fill(pair.user_code);
+  await shot(p, `${theme}-42-device-enter`);
+  await p.getByTestId('device-check').click();
+  await p.getByTestId('device-client').waitFor();
+  await shot(p, `${theme}-43-device-ready`);
+  await p.getByTestId('device-allow').click();
+  await p.getByTestId('device-status').waitFor();
+  await shot(p, `${theme}-44-device-approved`);
+  // The device, still polling, collects its session: the connection exists now.
+  await p.request.post(`${BASE}/oauth/token`, {
+    form: {
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      device_code: pair.device_code,
+      client_id: deviceClient.client_id,
+    },
+  });
+
+  // An access key, its value shown once; then the account with both lists.
+  await p.goto(`${BASE}/account`);
+  await p.getByTestId('key-new').click();
+  await p.getByTestId('key-name').fill(`Nightly report (${theme})`);
+  await p.getByTestId('key-create').click();
+  await p.getByTestId('key-value').waitFor();
+  await shot(p, `${theme}-45-key-issued`);
+  await p.getByTestId('key-done').click();
+  await p.getByTestId('key').first().waitFor();
+  await shot(p, `${theme}-46-account-connections`, { fullPage: true });
+
+  // The sign-in journal: everything above left a row in it.
+  await p.goto(`${BASE}/journal`);
+  await p.getByRole('heading', { name: /sign-in journal/i }).waitFor();
+  await p.waitForTimeout(800);
+  await shot(p, `${theme}-47-journal`);
+  await p.locator('table tbody tr').first().locator('a').first().click();
+  await p.waitForURL(/\/journal\/[^/]+$/);
+  await shot(p, `${theme}-48-journal-event`);
+  await p.goto(`${BASE}/users`);
+  // The row's link, not the same address in the sidebar's user menu.
+  await p.locator('table').getByRole('link', { name: 'operator@example.com' }).click();
+  await p.waitForURL(/\/users\/[^/]+$/);
+  await p.getByRole('tab', { name: /sign-in journal/i }).click();
+  await shot(p, `${theme}-49-user-journal`);
   await ctx.close();
+
+  // A password an operator typed (e2e/stack.sh's firstday@example.com): the
+  // form, and the refusal of the same password — never submitted for real, so
+  // the next theme still finds it unchanged.
+  const firstday = await context(theme);
+  const fp = await firstday.newPage();
+  await fp.goto(`${BASE}/login`);
+  await fp.getByTestId('login-email').fill('firstday@example.com');
+  await fp.getByTestId('login-password').fill(PASS);
+  await fp.getByTestId('login-submit').click();
+  await fp.getByTestId('password-current').waitFor({ timeout: 30000 });
+  await shot(fp, `${theme}-40-password-change`);
+  await fp.getByTestId('password-current').fill(PASS);
+  await fp.getByTestId('password-new').fill(PASS);
+  await fp.getByTestId('password-repeat').fill(PASS);
+  await fp.getByTestId('password-submit').click();
+  await fp.getByTestId('password-new-error').waitFor();
+  await shot(fp, `${theme}-41-password-same`);
+  await firstday.close();
 
   const phone = await context(theme, 390, 844);
   const mp = await phone.newPage();
@@ -369,7 +457,29 @@ for (const theme of ['light', 'dark']) {
     await qp.goto(`${BASE}/agent/approvals`);
     await qp.getByTestId('approvals-inbox-list').waitFor();
     await shot(qp, `${theme}-38-mobile-approvals`, { fullPage: true });
+    await qp.goto(`${BASE}/agent/calls`);
+    await qp.getByTestId('journal-call-item').first().waitFor();
+    await shot(qp, `${theme}-54-mobile-calls`, { fullPage: true });
     await qc.close();
+  }
+  {
+    // The journal: every call above was journalled, a second or so after it.
+    const { ctx: jc, page: jp } = await as('manager@example.com', theme);
+    await jp.goto(`${BASE}/agent/calls`);
+    await jp.getByTestId('journal-call').first().waitFor();
+    await shot(jp, `${theme}-50-calls`, { fullPage: true });
+    await jp.getByRole('tab', { name: 'Totals' }).click();
+    await jp.getByTestId('journal-group').first().waitFor();
+    await shot(jp, `${theme}-51-calls-totals`, { fullPage: true });
+    await jp.getByRole('tab', { name: 'Settings' }).click();
+    await jp.getByTestId('journal-settings').waitFor();
+    await shot(jp, `${theme}-52-calls-settings`);
+    await jc.close();
+    const { ctx: sc2, page: sp2 } = await as('staff@example.com', theme);
+    await sp2.goto(`${BASE}/agent/calls`);
+    await sp2.getByTestId('journal-call').first().waitFor();
+    await shot(sp2, `${theme}-53-calls-own`, { fullPage: true });
+    await sc2.close();
   }
 }
 await browser.close();

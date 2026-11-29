@@ -5,7 +5,9 @@ import { generateRouteDescriptors, useApp, type RouteDescriptor } from '@refines
 import { Providers } from './components/providers';
 import AppShell from './layout/app-shell';
 import { AccountScreen } from './pages/account';
+import { ChangePasswordPage } from './pages/change-password';
 import ConnectPage from './pages/connect';
+import { DevicePage } from './pages/device';
 import InvitationPage from './pages/invitation';
 import LoginPage from './pages/login';
 import RecoverPage from './pages/recover';
@@ -15,6 +17,7 @@ import { ResourceEditBody } from './pages/resources/edit';
 import { ResourceListBody } from './pages/resources/list';
 import { ResourceShowBody } from './pages/resources/show';
 import { ApprovalsScreen } from './panel/agent-approvals';
+import { JournalScreen } from './panel/agent-journal';
 import { KnowledgeScreen } from './panel/agent-knowledge';
 import { MemoryScreen } from './panel/agent-memory';
 import { NumbersScreen } from './panel/agent-numbers';
@@ -90,6 +93,13 @@ export function AppRoutes(): ReactElement {
         first when it has to.
       */}
       <Route path="/connect" element={<ConnectPage />} />
+      {/*
+        A password somebody else knows is changed here before the session is
+        good for anything else (ADR api-surfaces/021); a device without a
+        browser is approved here with the code it shows (022).
+      */}
+      <Route path="/password" element={<ChangePasswordPage />} />
+      <Route path="/device" element={<DevicePage />} />
       <Route element={<AdminFrame />}>
         <Route
           index
@@ -113,6 +123,7 @@ export function AppRoutes(): ReactElement {
         <Route path="/agent/memory" element={<MemoryScreen />} />
         <Route path="/agent/numbers" element={<NumbersScreen />} />
         <Route path="/agent/approvals" element={<ApprovalsScreen />} />
+        <Route path="/agent/calls" element={<JournalScreen />} />
         {resourceRoutes.map((descriptor) => (
           <Route
             key={`${descriptor.resource}:${descriptor.action}`}

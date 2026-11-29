@@ -320,9 +320,10 @@ changed). So:
   code (RFC 8628): it registers for the device grant — and for
   `refresh_token` too, or it is handed no refresh token — and shows
   `XXXX-XXXX`. The engine serves the whole flow; the screen the person types
-  the code into is the panel's `/device` page, which a panel has to provide.
-  Until yours does, the person approves from a browser where they are signed
-  in, with `POST /oauth/device` and `{"user_code": "XXXX-XXXX", "approve": true}`.
+  the code into is the panel's `/device` page, which `apps/ui` provides. A
+  panel of your own has to provide it, or the person approves from a browser
+  where they are signed in, with `POST /oauth/device` and
+  `{"user_code": "XXXX-XXXX", "approve": true}`.
 - **A program with no person in front of it** uses an access key: a person
   issues one for themselves on their account (`POST /auth/keys`), or an
   operator issues one for a service account at deploy time

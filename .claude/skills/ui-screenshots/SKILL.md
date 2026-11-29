@@ -36,6 +36,12 @@ Not for engine-only changes.
    deployment (staff, a second member of staff and a manager), so the agent
    screens — Knowledge, Memory, Numbers, Approvals — have something to show.
    The engine serves `apps/ui/dist` — rebuild before shooting.
+   **Another session on this machine may have a stand up.** `up` drops its
+   database with (force) and `down` stops the engine its pid file names, so
+   two sessions on the defaults stop each other's stands. Check first
+   (`ps -eo args | grep 'donat serve'`); if one runs that is not yours, give
+   yours its own `E2E_DATABASE=e2e_<you> E2E_PORT=<free port>` on `up` and
+   `down`, and shoot with `BASE=http://localhost:<that port>`.
    Never mock the engine for these: the point is what a person would see.
 
 3. **Shoot.** Into a new, empty directory in the scratchpad (never delete an

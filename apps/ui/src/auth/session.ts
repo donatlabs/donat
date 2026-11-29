@@ -73,6 +73,12 @@ export interface SessionState {
    * caller who brought a token from somewhere else, and for nobody at all.
    */
   readonly user?: SessionUser;
+  /**
+   * The session is good for nothing but choosing a new password: an operator
+   * typed this one, or it was found in a breach list. Only changing it, this
+   * report and signing out are answered (ADR api-surfaces/021).
+   */
+  readonly passwordChangeRequired?: boolean;
 }
 
 export interface AuthTransport {
@@ -158,6 +164,7 @@ export function createTransport(defaultRole: string = DONAT_ROLE): AuthTransport
             : undefined,
           tenant: text(body.tenant),
           ...(user ? { user } : {}),
+          ...(body.password_change_required === true ? { passwordChangeRequired: true } : {}),
         };
       } catch {
         // An engine that cannot be reached is not a signed-out browser; say

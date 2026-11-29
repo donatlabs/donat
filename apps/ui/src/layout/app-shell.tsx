@@ -5,6 +5,7 @@ import {
   CheckIcon,
   ChevronsUpDownIcon,
   DatabaseIcon,
+  HistoryIcon,
   LogOutIcon,
   MailIcon,
   MonitorIcon,
@@ -61,6 +62,7 @@ import { readTheme, saveTheme, type ThemeChoice } from './theme';
 const RESOURCE_ICONS: Record<string, LucideIcon> = {
   users: UsersIcon,
   invitations: MailIcon,
+  journal: HistoryIcon,
 };
 
 /** The product and the deployment this panel is looking at. */
@@ -361,6 +363,14 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
       if (cancelled) return;
       if (!session.authenticated) {
         auth.signIn(location.pathname);
+        return;
+      }
+      // A session good only for choosing a new password is sent to do that;
+      // every query from here would be refused until it has.
+      if (session.passwordChangeRequired) {
+        window.location.assign(
+          `/password?redirect=${encodeURIComponent(`${location.pathname}${location.search}`)}`,
+        );
         return;
       }
       // A stand *is* a role, and a token that does not grant it will have every

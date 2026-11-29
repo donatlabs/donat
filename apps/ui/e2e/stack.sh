@@ -34,6 +34,13 @@
 #   PG_CONTAINER  the container that Postgres runs in, for a machine with no
 #                 `psql` of its own: the database is then created through it
 #   DONAT_BIN     the engine (default <repository>/target/debug/donat)
+#   E2E_DATABASE  the database it creates, drops and recreates (default e2e_donat)
+#   E2E_PORT      the port the engine serves the panel on (default 5180)
+#
+# Two sessions on one machine sharing one Postgres must each pick their own
+# E2E_DATABASE and E2E_PORT: `up` drops its database with (force) and `down`
+# stops the engine its pid file names, so a shared name stops the other
+# session's stand. The pid file and the log are named by the port.
 #
 # Then:  PANEL_URL=http://localhost:5180 PANEL_PASSWORD=e2e-operator-passphrase-2026 npm run e2e
 set -euo pipefail
@@ -42,11 +49,15 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(cd "$here/../.." && pwd)"
 admin="${PG_URL:-postgresql://postgres:postgres@127.0.0.1:15432/postgres}"
 engine="${DONAT_BIN:-$root/target/debug/donat}"
-database="e2e_donat"
+database="${E2E_DATABASE:-e2e_donat}"
+# Pasted into SQL as an identifier and into a URL, so a plain lower-case name.
+case "$database" in
+  *[!a-z0-9_]* | "") echo "E2E_DATABASE must be lower-case letters, digits and underscores: $database" >&2; exit 1 ;;
+esac
 url="${admin%/*}/$database"
-port=5180
-pidfile="${TMPDIR:-/tmp}/donat-e2e-engine.pid"
-log="${TMPDIR:-/tmp}/donat-e2e-engine.log"
+port="${E2E_PORT:-5180}"
+pidfile="${TMPDIR:-/tmp}/donat-e2e-engine-$port.pid"
+log="${TMPDIR:-/tmp}/donat-e2e-engine-$port.log"
 password="e2e-operator-passphrase-2026"
 
 # One statement against the admin database, through whichever `psql` there is.
@@ -74,16 +85,24 @@ seed() {
 }
 
 down() {
-  if [ -f "$pidfile" ]; then
-    kill "$(cat "$pidfile")" 2>/dev/null || true
-    rm -f "$pidfile"
-  fi
+  # The pid file before it was named by the port, for a stand an older copy
+  # of this script started on the default port.
+  local legacy="${TMPDIR:-/tmp}/donat-e2e-engine.pid"
+  for file in "$pidfile" $([ "$port" = 5180 ] && echo "$legacy"); do
+    if [ -f "$file" ]; then
+      kill "$(cat "$file")" 2>/dev/null || true
+      rm -f "$file"
+    fi
+  done
   # The port is released a moment after the process is asked to stop; the next
-  # `up` must not find it still held.
+  # `up` must not find it still held — nor answer its health check from an
+  # engine this script did not start.
   for _ in $(seq 1 40); do
     (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || return 0
     sleep 0.25
   done
+  echo "port $port is still held by a process this script did not start; pick another E2E_PORT" >&2
+  return 1
 }
 
 case "${1:-}" in
@@ -105,9 +124,17 @@ case "${1:-}" in
     fi
     for person in "${people[@]}"; do
       DONAT_DATABASE_URL="$url" "$engine" auth user --email "${person%%:*}" --role "${person#*:}" >/dev/null
+      # The stand's own people keep the password it gives them: without the
+      # flag the engine marks it as one somebody else knows, and the first
+      # session is good for nothing but changing it.
       printf '%s\n' "$password" \
-        | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email "${person%%:*}" >/dev/null
+        | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email "${person%%:*}" --no-change-required >/dev/null
     done
+    # Somebody whose first password an operator typed, and who must choose
+    # their own before the panel lets them in: the forced-change case.
+    DONAT_DATABASE_URL="$url" "$engine" auth user --email firstday@example.com --role operator >/dev/null
+    printf '%s\n' "$password" \
+      | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email firstday@example.com >/dev/null
 
     extra=()
     if [ "${2:-}" = "open" ]; then
