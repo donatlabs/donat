@@ -149,10 +149,22 @@ impl Event {
 
     /// A password sign-in refused for `reason`, with the address that was
     /// typed — never the password.
+    ///
+    /// What was typed is recorded only if it has the shape of an address.
+    /// People type their password into the address field, and the journal
+    /// must not become the place it can be read; anything else is recorded as
+    /// "not an address", and nothing of it is kept.
     pub fn sign_in_failed(email: &str, reason: Refusal) -> Self {
         let mut event = Event::new(Kind::SignInFailed);
-        event.email = Some(email.to_string());
-        event.detail = json!({ "reason": reason.as_str() });
+        match super::claims::email_address(email) {
+            Some(address) => {
+                event.email = Some(address);
+                event.detail = json!({ "reason": reason.as_str() });
+            }
+            None => {
+                event.detail = json!({ "reason": reason.as_str(), "typed": "not an address" });
+            }
+        }
         event
     }
 
@@ -281,5 +293,33 @@ mod tests {
                 json!({ "reason": said })
             );
         }
+    }
+
+    /// A password typed into the address field is not an address, and is not
+    /// written down: the event says something that was not an address was
+    /// typed, and keeps nothing of it.
+    #[test]
+    fn what_was_typed_is_kept_only_when_it_is_shaped_like_an_address() {
+        for typed in [
+            "correct horse battery staple",
+            "hunter2",
+            "ada@",
+            "@example.test",
+            "",
+        ] {
+            let event = Event::sign_in_failed(typed, Refusal::Credentials);
+            assert_eq!(event.email, None, "{typed:?}");
+            assert_eq!(
+                event.detail,
+                json!({ "reason": "credentials", "typed": "not an address" }),
+                "{typed:?}"
+            );
+            assert!(
+                typed.is_empty() || !format!("{event:?}").contains(typed),
+                "nothing of {typed:?} is kept"
+            );
+        }
+        let event = Event::sign_in_failed("ada@example.test", Refusal::Throttled);
+        assert_eq!(event.email.as_deref(), Some("ada@example.test"));
     }
 }

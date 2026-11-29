@@ -140,6 +140,27 @@ pub(crate) fn client_address(config: &AuthConfig, headers: &HeaderMap, peer: Soc
         .unwrap_or_else(|| peer.ip().to_string())
 }
 
+/// The network a client address belongs to, as the brakes that must not be
+/// sidestepped by changing addresses count it.
+///
+/// An IPv6 client is handed a whole /64 and picks any address in it, so its
+/// network is that /64; an IPv4 client — and an IPv4 address written the IPv6
+/// way — is its address. Anything that is not an address (a proxy header
+/// gone wrong) is counted as it was written.
+pub(crate) fn client_network(address: &str) -> String {
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let [a, b, c, d, ..] = v6.segments();
+                format!("{}/64", std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+            }
+        },
+        Err(_) => address.to_string(),
+    }
+}
+
 /// An id from a request path as the engine writes it — the form a session's
 /// claim carries and a replica remembers it under — or the path as it came,
 /// when it is no id at all (and so names nothing).
@@ -708,6 +729,7 @@ pub async fn login(
         return wrong();
     }
     let client = client_address(&auth.config, &headers, peer);
+    let network = client_network(&client);
     let pair_key = format!("login:{email}|{client}");
     let address_key = format!("login-address:{email}");
     let client_key = format!("login-client:{client}");
@@ -726,7 +748,7 @@ pub async fn login(
             .attempt(
                 &[
                     (&format!("login-throttled:{email}|{client}"), 1),
-                    (&format!("login-throttled-client:{client}"), 10),
+                    (&format!("login-throttled-network:{network}"), 10),
                 ],
                 now,
             )
@@ -741,8 +763,21 @@ pub async fn login(
         return too_many(retry_after, "too many sign-in attempts; try again later");
     }
     // A refusal said to the caller is said to the journal too: the address
-    // typed, whose account it is where it is somebody's, and why.
+    // typed, whose account it is where it is somebody's, and why. A refusal
+    // for the credentials is something anybody can cause for any address, so
+    // those are journaled a bounded number of times per client network — a
+    // stranger rotating through the addresses of one IPv6 network included.
+    // A refusal that follows a proven password is always journaled.
+    let journal_key = format!("login-journal:{network}");
     let refused = |reason: journal::Refusal, user_id: Option<&str>| {
+        if reason == journal::Refusal::Credentials
+            && auth
+                .throttle
+                .attempt(&[(&journal_key, throttle::JOURNAL_LIMIT)], now)
+                .is_err()
+        {
+            return;
+        }
         let mut event = journal::Event::sign_in_failed(&email, reason).address(client.clone());
         event.user_id = user_id.map(str::to_string);
         journal::record(&state, event);
@@ -825,7 +860,9 @@ pub async fn login(
     // later. Where the deployment screens, the one just proven is screened
     // again once a day; found, it becomes one that must be changed. Nothing
     // here fails the sign-in — a lookup that fails is not a finding, and a
-    // finding that cannot be written still restricts this session.
+    // finding that cannot be written still restricts this session. A lookup
+    // that failed is noted like one that was made: while the service is down,
+    // each person waits on it once a day, not at every sign-in.
     let mut password_change = user.password_must_change;
     let mut found_breached = false;
     if let Some(api) = auth
@@ -834,8 +871,8 @@ pub async fn login(
         .as_ref()
         .and_then(|policy| policy.breach_api.as_deref())
         && user.breach_recheck_due
-        && let Some(breached) = password::screen(&state.http, api, &proven).await
     {
+        let breached = password::screen(&state.http, api, &proven).await == Some(true);
         if let Err(error) =
             users::record_breach_screening(&client_db, &user.user_id, &stored, breached).await
         {
@@ -1280,7 +1317,8 @@ pub async fn change_password(
         }
     };
     let current = change.current_password;
-    let proven = tokio::task::spawn_blocking(move || password::verify(&current, &stored))
+    let checked = stored.clone();
+    let proven = tokio::task::spawn_blocking(move || password::verify(&current, &checked))
         .await
         .unwrap_or(false);
     if !proven {
@@ -1291,6 +1329,21 @@ pub async fn change_password(
         );
     }
     auth.throttle.clear(&key);
+    // A change into the same password changes nothing but the mark that says
+    // somebody else knows it — which would let the restricted session keep
+    // the operator's password as its own — and ends every session for
+    // nothing. Asked only of somebody who just proved the current one.
+    let candidate = change.new_password.clone();
+    let unchanged = tokio::task::spawn_blocking(move || password::verify(&candidate, &stored))
+        .await
+        .unwrap_or(false);
+    if unchanged {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "same_password",
+            "the new password must differ from the current one",
+        );
+    }
     if found_in_breach(&state, policy, &change.new_password).await {
         return breached();
     }
@@ -1727,6 +1780,25 @@ mod tests {
         assert!(!signed_in_for_themselves(&own(Some("client"), None)));
         assert!(!signed_in_for_themselves(&own(None, Some("key"))));
         assert!(!signed_in_for_themselves(&own(Some("client"), Some("key"))));
+    }
+
+    #[test]
+    fn an_ipv6_client_is_counted_by_its_slash_64_and_an_ipv4_one_by_its_address() {
+        assert_eq!(client_network("2001:db8:1:2::1"), "2001:db8:1:2::/64");
+        assert_eq!(
+            client_network("2001:db8:1:2:ffff:eeee:dddd:cccc"),
+            "2001:db8:1:2::/64",
+            "any address of the same /64"
+        );
+        assert_eq!(client_network("2001:db8:1:3::1"), "2001:db8:1:3::/64");
+        assert_eq!(client_network("::1"), "::/64");
+        assert_eq!(client_network("198.51.100.7"), "198.51.100.7");
+        assert_eq!(
+            client_network("::ffff:198.51.100.7"),
+            "198.51.100.7",
+            "an IPv4 address written the IPv6 way"
+        );
+        assert_eq!(client_network("not-an-address"), "not-an-address");
     }
 
     #[test]

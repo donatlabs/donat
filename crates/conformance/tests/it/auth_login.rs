@@ -1759,8 +1759,28 @@ fn a_password_an_operator_set_must_be_changed_before_anything_else() {
             .get("password_change_required")
             .is_none()
     );
-    let refused = graphql(&base, Some(&restricted), None, None);
-    assert_eq!(error_code(&refused), "invalid-jwt", "the old one ended");
+    // The restricted session ended with the change: it no longer says who it
+    // is, and it changes nothing. (GraphQL refuses it either way, so asking
+    // there would prove nothing.)
+    let ended = whoami(&base, &restricted);
+    assert_eq!(
+        ended["authenticated"],
+        json!(false),
+        "the old one ended: {ended}"
+    );
+    assert!(ended.get("password_change_required").is_none(), "{ended}");
+    let refused = change_password(
+        &base,
+        &restricted,
+        "chosen by ada herself",
+        "a third password entirely",
+    );
+    assert_eq!(
+        refused.status().as_u16(),
+        401,
+        "the old one changes nothing"
+    );
+    assert_eq!(body(refused)["error"], json!("not_signed_in"));
 
     let again = login(&base, "ada@example.test", "chosen by ada herself");
     assert_eq!(again.status().as_u16(), 200);
@@ -2319,5 +2339,293 @@ fn the_journal_records_sign_ins_and_refusals_without_a_secret() {
     assert!(
         unaddressed.is_empty(),
         "every event a request caused says where it came from: {unaddressed:?}"
+    );
+}
+
+// ------------------------------------------------------------ review cases
+
+/// Sign in with a password an operator set: the restricted session that may
+/// only change it.
+fn restricted_session(s: &Running, base: &str, email: &str, password: &str) -> String {
+    donat_auth(s, &["user", "--email", email, "--role", "operator"], None);
+    donat_auth(
+        s,
+        &["set-password", "--email", email],
+        Some(&format!("{password}\n")),
+    );
+    let signed_in = login(base, email, password);
+    assert_eq!(signed_in.status().as_u16(), 200);
+    let restricted = cookie_pair(&signed_in, COOKIE).expect("a restricted session");
+    assert_eq!(body(signed_in)["password_change_required"], json!(true));
+    restricted
+}
+
+/// A password that must be changed is changed into another one: "changing"
+/// it to itself is refused — for the restricted session, which would
+/// otherwise clear the mark and keep the password the operator knows, and
+/// for anybody else, who would end their sessions for nothing.
+#[test]
+fn the_new_password_must_differ_from_the_one_it_replaces() {
+    let s = suite("auth_password_same", &[]);
+    let base = s.base_url();
+    let restricted = restricted_session(&s, &base, "ada@example.test", "typed by the operator");
+
+    let refused = change_password(
+        &base,
+        &restricted,
+        "typed by the operator",
+        "typed by the operator",
+    );
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(
+        body(refused),
+        json!({
+            "error": "same_password",
+            "message": "the new password must differ from the current one"
+        })
+    );
+    // The mark stays, and so does the restricted session.
+    let must_change: bool = database(&s)
+        .query_one("select password_must_change from donat.auth_user", &[])
+        .expect("the row")
+        .get(0);
+    assert!(must_change, "still a password somebody else knows");
+    assert_eq!(
+        whoami(&base, &restricted)["password_change_required"],
+        json!(true)
+    );
+
+    // A full session is held to the same rule.
+    let changed = change_password(&base, &restricted, "typed by the operator", PASSWORD);
+    assert_eq!(changed.status().as_u16(), 200);
+    let session = cookie_pair(&changed, COOKIE).expect("a full session");
+    let refused = change_password(&base, &session, PASSWORD, PASSWORD);
+    assert_eq!(refused.status().as_u16(), 400);
+    assert_eq!(body(refused)["error"], json!("same_password"));
+    assert!(
+        answered(&graphql(&base, Some(&session), None, None)),
+        "nothing ended"
+    );
+}
+
+/// A session that may only change its password is refused on every route
+/// only the person at their own browser may use — it is not yet the person.
+#[test]
+fn a_restricted_session_is_refused_where_only_the_person_may_act() {
+    let s = suite("auth_password_restricted_routes", &[]);
+    let base = s.base_url();
+    let restricted = restricted_session(&s, &base, "ada@example.test", "typed by the operator");
+    let same_origin = |request: reqwest::blocking::RequestBuilder| {
+        request
+            .header(reqwest::header::COOKIE, &restricted)
+            .header("origin", PUBLIC_URL)
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .expect("the engine responds")
+    };
+    for (what, response) in [
+        (
+            "issuing a key",
+            same_origin(
+                client()
+                    .post(format!("{base}/auth/keys"))
+                    .json(&json!({ "name": "script" })),
+            ),
+        ),
+        (
+            "listing keys",
+            same_origin(client().get(format!("{base}/auth/keys"))),
+        ),
+        (
+            "approving an application",
+            same_origin(
+                client()
+                    .post(format!("{base}/oauth/authorize"))
+                    .json(&json!({
+                        "response_type": "code",
+                        "client_id": "0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11",
+                        "redirect_uri": "http://localhost:33418/callback",
+                        "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                        "code_challenge_method": "S256",
+                        "approve": true
+                    })),
+            ),
+        ),
+        (
+            "approving a device",
+            same_origin(
+                client()
+                    .post(format!("{base}/oauth/device"))
+                    .json(&json!({ "user_code": "WDJB-MJHT", "approve": true })),
+            ),
+        ),
+        (
+            "signing out everywhere",
+            same_origin(client().post(format!("{base}/auth/logout/everywhere"))),
+        ),
+        (
+            "listing applications",
+            same_origin(client().get(format!("{base}/auth/applications"))),
+        ),
+    ] {
+        assert_eq!(response.status().as_u16(), 401, "{what}");
+    }
+    let keys: i64 = database(&s)
+        .query_one("select count(*) from donat.auth_key", &[])
+        .expect("count")
+        .get(0);
+    assert_eq!(keys, 0, "no key was issued");
+    // And nothing was ended: the restricted session still says who it is.
+    assert_eq!(
+        whoami(&base, &restricted)["password_change_required"],
+        json!(true)
+    );
+}
+
+/// Refused sign-ins are journaled a bounded number of times per client
+/// network, so a stranger guessing at addresses nobody has does not get a
+/// write per guess — however many addresses of one IPv6 network they send
+/// from. A network next to it, and an IPv4 client, are counted apart.
+#[test]
+fn refused_sign_ins_are_journaled_a_bounded_number_of_times_per_network() {
+    const PER_NETWORK: usize = 20;
+    let s = suite(
+        "auth_journal_bounded",
+        &[("DONAT_AUTH_CLIENT_IP_HEADER", "x-test-client")],
+    );
+    let base = s.base_url();
+    let attempt = |client_address: &str, email: &str| {
+        let response = client()
+            .post(format!("{base}/auth/login"))
+            .header("x-test-client", client_address)
+            .json(&json!({ "email": email, "password": "a guess" }))
+            .send()
+            .expect("the engine responds");
+        assert_eq!(response.status().as_u16(), 401, "{client_address} {email}");
+    };
+    // One /64, a fresh address and a fresh account for every guess: no
+    // throttle key repeats, and only the journal's brake is left.
+    for index in 0..PER_NETWORK + 5 {
+        attempt(
+            &format!("2001:db8:1:2::{:x}", index + 1),
+            &format!("nobody{index}@example.test"),
+        );
+    }
+    attempt("2001:db8:1:3::1", "neighbour@example.test");
+    attempt("198.51.100.7", "four@example.test");
+    // Something written after all of them, to wait on.
+    donat_auth(
+        &s,
+        &["user", "--email", "ada@example.test", "--role", "operator"],
+        None,
+    );
+    donat_auth(
+        &s,
+        &[
+            "set-password",
+            "--email",
+            "ada@example.test",
+            "--no-change-required",
+        ],
+        Some(&format!("{PASSWORD}\n")),
+    );
+    assert_eq!(
+        login(&base, "ada@example.test", PASSWORD).status().as_u16(),
+        200
+    );
+    journaled(&s, "sign_in", 1);
+    let failed = journaled(&s, "sign_in_failed", PER_NETWORK + 2);
+    let from = |prefix: &str| {
+        failed
+            .iter()
+            .filter(|row| {
+                row["address"]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with(prefix))
+            })
+            .count()
+    };
+    assert_eq!(from("2001:db8:1:2::"), PER_NETWORK, "{failed:?}");
+    assert_eq!(from("2001:db8:1:3::"), 1, "the network next to it");
+    assert_eq!(from("198.51.100.7"), 1, "an IPv4 client");
+    assert_eq!(failed.len(), PER_NETWORK + 2, "{failed:?}");
+}
+
+/// A breach service that answers with an error at sign-in is noted like one
+/// that answered: the next sign-in within the day does not ask it again —
+/// so while it is down, every sign-in does not wait on it.
+#[test]
+fn a_breach_lookup_that_failed_at_sign_in_is_not_repeated_within_the_day() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("an address");
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line == "\r\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+    });
+    let api = format!("http://{address}/range");
+    let s = suite(
+        "auth_password_breach_failing",
+        &[
+            ("DONAT_AUTH_PASSWORD_BREACH_CHECK", "true"),
+            ("DONAT_AUTH_PASSWORD_BREACH_API", &api),
+        ],
+    );
+    let base = s.base_url();
+    donat_auth(
+        &s,
+        &["user", "--email", "ada@example.test", "--role", "operator"],
+        None,
+    );
+    donat_auth(
+        &s,
+        &[
+            "set-password",
+            "--email",
+            "ada@example.test",
+            "--no-change-required",
+        ],
+        Some(&format!("{PASSWORD}\n")),
+    );
+
+    let first = login(&base, "ada@example.test", PASSWORD);
+    assert_eq!(first.status().as_u16(), 200);
+    assert!(
+        body(first).get("password_change_required").is_none(),
+        "fails open"
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let noted: bool = database(&s)
+        .query_one(
+            "select last_breach_check_at is not null from donat.auth_user",
+            &[],
+        )
+        .expect("the row")
+        .get(0);
+    assert!(noted, "the failed lookup is noted on the row");
+
+    let second = login(&base, "ada@example.test", PASSWORD);
+    assert_eq!(second.status().as_u16(), 200);
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "not asked again within the day"
     );
 }

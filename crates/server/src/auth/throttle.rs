@@ -37,6 +37,13 @@ pub const CLIENT_LIMIT: usize = 100;
 /// apply; the one that holds across replicas is the table's
 /// (`users::start_recovery`).
 pub const RECOVERY_LIMIT: usize = 3;
+/// Refused sign-ins journaled from one client network inside one window, on
+/// one replica. A refusal for the credentials is something anybody can cause
+/// for any address, and each would be a row in `donat.auth_event`; past this,
+/// the refusals are still refused and still counted, just not written down.
+/// Counted per network, not per address: an IPv6 client picks any of the
+/// addresses of its /64 (`super::client_network`).
+pub const JOURNAL_LIMIT: usize = 20;
 /// The window, in seconds.
 pub const WINDOW_SECONDS: u64 = 15 * 60;
 /// Past this many keys, the oldest half is forgotten. A flood of distinct
