@@ -56,7 +56,7 @@ describe('the design system is the only source of the look', () => {
    */
   it('names, on every screen, the design-system block it follows', () => {
     const screens = files.filter(({ path }) =>
-      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-(knowledge|memory|numbers|approvals)\.tsx|components\/auth-card\.tsx|layout\/app-shell\.tsx)$/.test(path),
+      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-[a-z]+\.tsx|components\/auth-card\.tsx|layout\/app-shell\.tsx)$/.test(path),
     );
     expect(screens.length).toBeGreaterThan(12);
     // A block name as DS Manager lists it (`list_blocks`): category, dash, number.
