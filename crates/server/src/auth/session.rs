@@ -38,7 +38,7 @@ pub fn claims(
     tenancy_variable: Option<&str>,
     issued_at: u64,
 ) -> Json {
-    claims_for(config, user, role, tenancy_variable, issued_at, None)
+    claims_for(config, user, role, tenancy_variable, issued_at, None, false)
 }
 
 /// The claim that says a session was handed to an application.
@@ -59,6 +59,15 @@ const CLIENT_CLAIM: &str = "client_id";
 /// they would have expired.
 const GRANT_CLAIM: &str = "grant_id";
 
+/// The claim that says a session may do nothing but change its password.
+///
+/// Issued at a password sign-in whose password somebody else knows — an
+/// operator set it, or it was found in a breach. Such a session is refused
+/// like an ended one everywhere except the routes that let the person see who
+/// they are and choose a new password ([`super::resolve_for_password_change`]).
+/// A single sign-on, and a session handed to an application, never carry it.
+const PASSWORD_CHANGE_CLAIM: &str = "password_change";
+
 /// A session handed to an application: which one, under which connection, and
 /// for how long.
 #[derive(Debug, Clone, Copy)]
@@ -70,7 +79,8 @@ pub struct Application<'a> {
     pub lifetime: u64,
 }
 
-/// [`claims`], for a session handed to an application when there is one.
+/// [`claims`], for a session handed to an application when there is one, and
+/// restricted to changing its password when `password_change` says so.
 pub fn claims_for(
     config: &AuthConfig,
     user: &User,
@@ -78,6 +88,7 @@ pub fn claims_for(
     tenancy_variable: Option<&str>,
     issued_at: u64,
     application: Option<&Application<'_>>,
+    password_change: bool,
 ) -> Json {
     let mut variables = json!({
         // One role, so there is nothing to select between and nothing a
@@ -107,6 +118,8 @@ pub fn claims_for(
     if let Some(application) = application {
         claims[CLIENT_CLAIM] = json!(application.client);
         claims[GRANT_CLAIM] = json!(application.grant);
+    } else if password_change {
+        claims[PASSWORD_CHANGE_CLAIM] = json!(true);
     }
     claims[CLAIMS_NAMESPACE] = variables;
     claims
@@ -120,11 +133,12 @@ pub fn mint(
     tenancy_variable: Option<&str>,
     issued_at: u64,
 ) -> String {
-    mint_for(config, user, role, tenancy_variable, issued_at, None)
+    mint_for(config, user, role, tenancy_variable, issued_at, None, false)
 }
 
 /// Sign a session for `user` under `role`, handed to an application when
-/// there is one.
+/// there is one, and restricted to changing its password when
+/// `password_change` says so.
 pub fn mint_for(
     config: &AuthConfig,
     user: &User,
@@ -132,10 +146,19 @@ pub fn mint_for(
     tenancy_variable: Option<&str>,
     issued_at: u64,
     application: Option<&Application<'_>>,
+    password_change: bool,
 ) -> String {
     jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-        &claims_for(config, user, role, tenancy_variable, issued_at, application),
+        &claims_for(
+            config,
+            user,
+            role,
+            tenancy_variable,
+            issued_at,
+            application,
+            password_change,
+        ),
         &jsonwebtoken::EncodingKey::from_secret(config.session_key()),
     )
     .expect("an HS256 token over a JSON object always encodes")
@@ -182,6 +205,8 @@ pub struct Issued {
     pub client: Option<String>,
     /// The connection an application's session belongs to.
     pub grant: Option<String>,
+    /// The session may do nothing but change its password.
+    pub password_change: bool,
 }
 
 impl Issued {
@@ -201,6 +226,11 @@ impl Issued {
             // there and unreadable is not read as absent.
             client: claims.get(CLIENT_CLAIM).map(text_of),
             grant: claims.get(GRANT_CLAIM).map(text_of),
+            // Present in any form but `false`, the session is restricted: a
+            // claim that is there and unreadable is not read as absent.
+            password_change: claims
+                .get(PASSWORD_CHANGE_CLAIM)
+                .is_some_and(|value| value != &Json::Bool(false)),
         })
     }
 }
@@ -333,6 +363,8 @@ mod tests {
             blocked: false,
             sessions_valid_from: 1,
             sso_role: None,
+            password_must_change: false,
+            breach_recheck_due: true,
         }
     }
 
@@ -509,6 +541,7 @@ mod tests {
             issued_at: at,
             client: None,
             grant: None,
+            password_change: false,
         }
     }
 
@@ -537,6 +570,7 @@ mod tests {
                 grant: "6f1d2b6e-0c4e-4a51-9b9b-0b6f0c1e2d3a",
                 lifetime: 600,
             }),
+            false,
         );
         let application = Issued::from_verified(&handed, "operator").expect("a session");
         assert_eq!(
@@ -578,6 +612,73 @@ mod tests {
                 .expect("a session")
                 .client
                 .is_some()
+        );
+    }
+
+    /// A session restricted to changing its password says so in a claim
+    /// this engine signed, and the ordinary verifier still takes it — it is
+    /// the liveness check that refuses it wherever it may not be used.
+    #[test]
+    fn a_session_restricted_to_changing_its_password_says_so() {
+        let config = config(URL, KEY);
+        let verifier = JwtConfig::from_env_value(&config.verifier()).expect("a usable verifier");
+        let restricted = mint_for(&config, &user(), "operator", None, now(), None, true);
+        assert_eq!(
+            unverified_claims(&restricted).expect("claims")["password_change"],
+            json!(true)
+        );
+        assert!(
+            Issued::from_verified(&restricted, "operator")
+                .expect("a session")
+                .password_change
+        );
+        assert!(verifier.session(&restricted, None, false).is_ok());
+        let full = mint(&config, &user(), "operator", None, now());
+        assert!(
+            unverified_claims(&full)
+                .expect("claims")
+                .get("password_change")
+                .is_none()
+        );
+        assert!(
+            !Issued::from_verified(&full, "operator")
+                .expect("a session")
+                .password_change
+        );
+        // An application's session is never restricted this way: it is
+        // issued only through a sign-in that already was not.
+        let handed = mint_for(
+            &config,
+            &user(),
+            "operator",
+            None,
+            now(),
+            Some(&Application {
+                client: "client",
+                grant: "grant",
+                lifetime: 600,
+            }),
+            true,
+        );
+        assert!(
+            unverified_claims(&handed)
+                .expect("claims")
+                .get("password_change")
+                .is_none()
+        );
+        // A claim in a shape nobody expected still restricts.
+        let mut odd = claims(&config, &user(), "operator", None, now());
+        odd["password_change"] = json!("yes");
+        let odd = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &odd,
+            &jsonwebtoken::EncodingKey::from_secret(config.session_key()),
+        )
+        .expect("a token");
+        assert!(
+            Issued::from_verified(&odd, "operator")
+                .expect("a session")
+                .password_change
         );
     }
 

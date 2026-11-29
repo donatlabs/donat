@@ -98,7 +98,7 @@ fn signed_in(suite: &Running, base: &str, email: &str) -> String {
     };
     run(&["user", "--email", email, "--role", "operator"], None);
     run(
-        &["set-password", "--email", email],
+        &["set-password", "--email", email, "--no-change-required"],
         Some(&format!("{PASSWORD}\n")),
     );
     let response = client()

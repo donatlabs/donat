@@ -904,6 +904,7 @@ pub async fn token(
             grant: &grant_id,
             lifetime,
         }),
+        false,
     )
     .await;
     (

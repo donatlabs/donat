@@ -131,7 +131,9 @@ services:
   # The password is piped rather than passed: an argument is in a process list.
   # It is re-applied on every start, which is what makes editing `.env` and
   # restarting the way to reset it; change it in the panel and it is changed
-  # until the next `up`.
+  # until the next `up`. `--no-change-required`, because whoever wrote `.env`
+  # is the operator: without it, a password set from the command line is one
+  # the person must change at their next sign-in.
   operator:
     image: donat:local
     depends_on:
@@ -145,7 +147,7 @@ services:
       - -ec
       - |
         donat auth user --email operator@example.com --role operator > /dev/null
-        printf '%s\n' "$$DONAT_ADMIN_PASSWORD" | donat auth set-password --email operator@example.com > /dev/null
+        printf '%s\n' "$$DONAT_ADMIN_PASSWORD" | donat auth set-password --email operator@example.com --no-change-required > /dev/null
     restart: "no"
 
   engine:

@@ -88,6 +88,9 @@ pub struct OwnSession {
     /// The application the session was handed to, or `None` for one a person
     /// signed in for themselves.
     pub client: Option<String>,
+    /// The session may do nothing but change its password. Only
+    /// [`resolve_for_password_change`] ever answers with one.
+    pub password_change: bool,
 }
 
 /// The token a request presents: a bearer when there is one, else the session
@@ -153,11 +156,37 @@ fn session_ended() -> JwtError {
 /// else the deployment configured. `Some(Err(_))` means it *is* ours and is
 /// refused: a forged, expired or ended session never falls through to become
 /// an anonymous one.
+///
+/// A session that may do nothing but change its password is refused here
+/// like an ended one: whatever asks this — GraphQL, MCP, a subscription, the
+/// routes only a person may use — is something it may not do.
 pub async fn resolve(
     state: &crate::state::AppState,
     headers: &HeaderMap,
     requested_role: Option<&str>,
     backend_request: bool,
+) -> Option<Result<OwnSession, JwtError>> {
+    resolve_session(state, headers, requested_role, backend_request, false).await
+}
+
+/// [`resolve`], also accepting a session that may do nothing but change its
+/// password ([`OwnSession::password_change`]).
+///
+/// For the few routes such a session is issued to reach: changing the
+/// password, and asking who it is. Signing out takes no session at all.
+pub(crate) async fn resolve_for_password_change(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+) -> Option<Result<OwnSession, JwtError>> {
+    resolve_session(state, headers, None, false, true).await
+}
+
+async fn resolve_session(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+    requested_role: Option<&str>,
+    backend_request: bool,
+    accept_password_change: bool,
 ) -> Option<Result<OwnSession, JwtError>> {
     let auth = state.auth.as_ref()?;
     let token = presented_token(headers, &auth.config.cookie)?;
@@ -174,6 +203,9 @@ pub async fn resolve(
     let Some(issued) = session::Issued::from_verified(&token, &verified.role) else {
         return Some(Err(session_ended()));
     };
+    if issued.password_change && !accept_password_change {
+        return Some(Err(session_ended()));
+    }
     let standing = match auth.standings.recent(&issued.user_id) {
         Some(standing) => standing,
         None => {
@@ -240,6 +272,7 @@ pub async fn resolve(
         user_id: issued.user_id,
         issued_at: issued.issued_at,
         client: issued.client,
+        password_change: issued.password_change,
     }))
 }
 
@@ -368,7 +401,8 @@ pub(crate) fn issue_time(user: &User) -> u64 {
 }
 
 /// Mint a session for `user` under `role`: the token itself, handed to an
-/// application when `application` says which.
+/// application when `application` says which, and restricted to changing its
+/// password when `password_change` says so.
 pub(crate) async fn session_token(
     state: &SharedState,
     auth: &Auth,
@@ -376,6 +410,7 @@ pub(crate) async fn session_token(
     role: &str,
     issued_at: u64,
     application: Option<&session::Application<'_>>,
+    password_change: bool,
 ) -> String {
     let tenancy_variable = state
         .engine_snapshot()
@@ -391,6 +426,7 @@ pub(crate) async fn session_token(
         tenancy_variable.as_deref(),
         issued_at,
         application,
+        password_change,
     )
 }
 
@@ -401,8 +437,9 @@ pub(crate) async fn session_cookie(
     user: &User,
     role: &str,
     issued_at: u64,
+    password_change: bool,
 ) -> String {
-    let token = session_token(state, auth, user, role, issued_at, None).await;
+    let token = session_token(state, auth, user, role, issued_at, None, password_change).await;
     flow::session_cookie(
         &auth.config.cookie,
         &token,
@@ -419,29 +456,60 @@ fn user_json(user: &User) -> Json {
     })
 }
 
-/// Sign `user` in under `role`: mint the session and answer with it.
-async fn sign_in(state: &SharedState, auth: &Auth, user: &User, role: &str) -> Response {
+/// Sign `user` in under `role`: mint the session and answer with it —
+/// restricted to changing the password when `password_change` says so.
+async fn sign_in(
+    state: &SharedState,
+    auth: &Auth,
+    user: &User,
+    role: &str,
+    password_change: bool,
+) -> Response {
     // Whatever this replica remembered about the row predates the sign-in.
     auth.standings.forget(&user.user_id);
-    let cookie = session_cookie(state, auth, user, role, issue_time(user)).await;
-    signed_in(cookie, user, role)
+    let cookie = session_cookie(state, auth, user, role, issue_time(user), password_change).await;
+    signed_in(cookie, user, role, password_change)
 }
 
-/// The answer to a successful sign-in: the session cookie, and who it is for.
-fn signed_in(cookie: String, user: &User, role: &str) -> Response {
+/// The answer to a successful sign-in: the session cookie, and who it is for
+/// — and, for a session that may do nothing but change its password, that
+/// this is what is asked of them.
+fn signed_in(cookie: String, user: &User, role: &str, password_change: bool) -> Response {
+    let mut body = json!({
+        "authenticated": true,
+        "role": role,
+        "user": user_json(user),
+    });
+    if password_change {
+        body["password_change_required"] = json!(true);
+    }
     (
         StatusCode::OK,
         [
             (header::SET_COOKIE, cookie),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
-        axum::Json(json!({
-            "authenticated": true,
-            "role": role,
-            "user": user_json(user),
-        })),
+        axum::Json(body),
     )
         .into_response()
+}
+
+fn breached() -> Response {
+    refusal(
+        StatusCode::BAD_REQUEST,
+        "breached_password",
+        password::BREACHED_MESSAGE,
+    )
+}
+
+/// Whether a password about to be set is one known from a breach, where the
+/// deployment screens for them. Fails open: a lookup that fails is not a
+/// finding.
+async fn found_in_breach(state: &SharedState, policy: &config::PasswordPolicy, new: &str) -> bool {
+    match &policy.breach_api {
+        Some(api) => password::screen(&state.http, api, new).await == Some(true),
+        None => false,
+    }
 }
 
 fn trimmed_name(raw: Option<&str>) -> Option<String> {
@@ -552,6 +620,7 @@ pub async fn login(
         }
     };
     let password = credentials.password;
+    let proven = password.clone();
     let Some((found, stored)) = found else {
         // Spend the time a real check would.
         let _ = tokio::task::spawn_blocking(move || password::verify_nothing(&password)).await;
@@ -605,7 +674,28 @@ pub async fn login(
             "this account has no role on this deployment",
         );
     };
-    sign_in(&state, auth, &user, &role).await
+    // A password that was fine when it was chosen may turn up in a breach
+    // later. Where the deployment screens, the one just proven is screened
+    // again once a day; found, it becomes one that must be changed. Nothing
+    // here fails the sign-in — a lookup that fails is not a finding, and a
+    // finding that cannot be written still restricts this session.
+    let mut password_change = user.password_must_change;
+    if let Some(api) = auth
+        .config
+        .password
+        .as_ref()
+        .and_then(|policy| policy.breach_api.as_deref())
+        && user.breach_recheck_due
+        && let Some(breached) = password::screen(&state.http, api, &proven).await
+    {
+        if let Err(error) =
+            users::record_breach_screening(&client_db, &user.user_id, &stored, breached).await
+        {
+            tracing::warn!(target: LOG, "a breach screening could not be recorded: {error}");
+        }
+        password_change |= breached;
+    }
+    sign_in(&state, auth, &user, &role, password_change).await
 }
 
 #[derive(Deserialize)]
@@ -658,6 +748,9 @@ pub async fn signup(
     if let Err(reason) = password::acceptable(&signup.password, policy) {
         return refusal(StatusCode::BAD_REQUEST, "weak_password", &reason.message());
     }
+    if found_in_breach(&state, policy, &signup.password).await {
+        return breached();
+    }
     // A role nothing declares would register people into nothing. That is a
     // deployment's mistake, not the person's, and it is said in the log.
     if !declared_roles(&state).await.contains(role) {
@@ -676,7 +769,9 @@ pub async fn signup(
     };
     let name = trimmed_name(signup.name.as_deref());
     match users::register(&mut client, &email, name.as_deref(), role, &hash).await {
-        Ok(users::Registration::Registered(user)) => sign_in(&state, auth, &user, role).await,
+        Ok(users::Registration::Registered(user)) => {
+            sign_in(&state, auth, &user, role, false).await
+        }
         Ok(users::Registration::EmailTaken) => refusal(
             StatusCode::CONFLICT,
             "email_taken",
@@ -865,6 +960,11 @@ pub async fn accept_invitation(
             return unavailable();
         }
     }
+    // Screened only for an invitation that exists: a guessed id does not get
+    // to make this engine ask anybody anything.
+    if found_in_breach(&state, policy, &acceptance.password).await {
+        return breached();
+    }
     let password = acceptance.password;
     let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&password)).await else {
         return unavailable();
@@ -893,7 +993,7 @@ pub async fn accept_invitation(
         .clone()
         .filter(|role| declared.contains(role))
     {
-        Some(role) => sign_in(&state, auth, &user, &role).await,
+        Some(role) => sign_in(&state, auth, &user, &role, false).await,
         // The password is set and the invitation is spent; the account simply
         // has nothing it may do yet. That is said, without a session.
         None => {
@@ -918,6 +1018,10 @@ pub struct PasswordChange {
 /// Acts on the caller and on nobody else: the row is the one the session
 /// names, never an id from the request. Every session issued before the
 /// change ends with it, and the caller gets a new one.
+///
+/// It is the one thing a session restricted to changing its password may do
+/// besides asking who it is, and the session it answers with is not
+/// restricted: the password is the person's own now.
 pub async fn change_password(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -933,7 +1037,7 @@ pub async fn change_password(
             "this deployment does not sign anybody in with a password",
         );
     };
-    let Some(Ok(own)) = resolve(&state, &headers, None, false).await else {
+    let Some(Ok(own)) = resolve_for_password_change(&state, &headers).await else {
         return refusal(
             StatusCode::UNAUTHORIZED,
             "not_signed_in",
@@ -986,6 +1090,9 @@ pub async fn change_password(
         );
     }
     auth.throttle.clear(&key);
+    if found_in_breach(&state, policy, &change.new_password).await {
+        return breached();
+    }
     let new_password = change.new_password;
     let Ok(hash) = tokio::task::spawn_blocking(move || password::hash(&new_password)).await else {
         return unavailable();
@@ -1002,8 +1109,8 @@ pub async fn change_password(
     // Issued at the moment the database says sessions are valid from, so this
     // one survives the change whatever the two clocks think of each other.
     let issued_at = now_seconds().max(u64::try_from(valid_after).unwrap_or(0));
-    let cookie = session_cookie(&state, auth, &user, &own.role, issued_at).await;
-    signed_in(cookie, &user, &own.role)
+    let cookie = session_cookie(&state, auth, &user, &own.role, issued_at, false).await;
+    signed_in(cookie, &user, &own.role, false)
 }
 
 /// `GET /auth/session` — who this request is, as far as the engine is
@@ -1020,7 +1127,24 @@ pub async fn change_password(
 /// Mounted whether or not this engine serves the login, because the answer is
 /// just as true for a deployment whose clients bring their own tokens.
 pub async fn whoami(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    let resolved = crate::gql::resolve_session_with_origin(&state, &headers).await;
+    // A session that may do nothing but change its password is still
+    // somebody: it is answered as who it is, with what is asked of them, so a
+    // screen can send them to choose a new password rather than to sign in.
+    let restricted = match resolve_for_password_change(&state, &headers).await {
+        Some(Ok(own)) if own.password_change => Some(own),
+        _ => None,
+    };
+    let resolved = match &restricted {
+        Some(own) => Ok((
+            donat_schema::Session {
+                role: own.role.clone(),
+                vars: own.vars.clone(),
+                backend_request: false,
+            },
+            crate::gql::SessionOrigin::Authenticated,
+        )),
+        None => crate::gql::resolve_session_with_origin(&state, &headers).await,
+    };
     let mut body = match &resolved {
         Ok((session, crate::gql::SessionOrigin::Authenticated)) => json!({
             "authenticated": true,
@@ -1053,7 +1177,7 @@ pub async fn whoami(State(state): State<SharedState>, headers: HeaderMap) -> Res
         // Who it is, when it is somebody this engine signed in. A token from
         // another issuer names a role and no row here.
         if *origin == crate::gql::SessionOrigin::Authenticated
-            && let Some(Ok(own)) = resolve(&state, &headers, None, false).await
+            && let Some(Ok(own)) = resolve_for_password_change(&state, &headers).await
             && let Some(client) = database(&state).await
             && let Ok(Some((user, password))) = users::find_by_id(&client, &own.user_id).await
         {
@@ -1063,6 +1187,9 @@ pub async fn whoami(State(state): State<SharedState>, headers: HeaderMap) -> Res
             user_body["password"] = json!(password.is_some());
             body["user"] = user_body;
         }
+    }
+    if restricted.is_some() {
+        body["password_change_required"] = json!(true);
     }
     (
         StatusCode::OK,

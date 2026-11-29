@@ -33,6 +33,10 @@ const MIN_SESSION_SECONDS: u64 = 60;
 const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 const DEFAULT_PASSWORD_MIN_LENGTH: usize = 8;
+/// Where a password's breach screening asks, unless a deployment says
+/// otherwise: the public k-anonymity range service, asked for the first five
+/// characters of a SHA-1 and nothing more.
+pub const DEFAULT_BREACH_API: &str = "https://api.pwnedpasswords.com/range";
 /// Longer than any passphrase, short enough that hashing one is not a way to
 /// keep the engine busy.
 pub const PASSWORD_MAX_LENGTH: usize = 1024;
@@ -46,6 +50,9 @@ const VARIABLES: &[&str] = &[
     "DONAT_AUTH_APPLICATION_SESSION_DURATION",
     "DONAT_AUTH_PASSWORD",
     "DONAT_AUTH_PASSWORD_MIN_LENGTH",
+    "DONAT_AUTH_PASSWORD_REQUIRE",
+    "DONAT_AUTH_PASSWORD_BREACH_CHECK",
+    "DONAT_AUTH_PASSWORD_BREACH_API",
     "DONAT_AUTH_SIGNUP_ROLE",
     "DONAT_AUTH_RECOVERY",
     "DONAT_AUTH_CLIENT_IP_HEADER",
@@ -114,6 +121,67 @@ pub struct AuthConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasswordPolicy {
     pub min_length: usize,
+    /// The kinds of character a new password must include. None unless a
+    /// deployment names them (`DONAT_AUTH_PASSWORD_REQUIRE`).
+    pub require: Composition,
+    /// Where a new password, and one proven at sign-in, is screened against
+    /// known breaches — or `None`, the default, for no screening at all.
+    pub breach_api: Option<String>,
+}
+
+impl PasswordPolicy {
+    /// Length only, which is what a deployment that says nothing gets.
+    pub fn length(min_length: usize) -> Self {
+        PasswordPolicy {
+            min_length,
+            require: Composition::default(),
+            breach_api: None,
+        }
+    }
+}
+
+/// Which kinds of character a new password must include.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Composition {
+    pub uppercase: bool,
+    pub lowercase: bool,
+    pub digit: bool,
+    pub special: bool,
+}
+
+impl Composition {
+    /// Read `uppercase,lowercase,digit,special` — any of them, in any order.
+    fn parse(raw: &str) -> Result<Self, AuthConfigError> {
+        let mut composition = Composition::default();
+        let mut named = false;
+        for word in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+        {
+            let class = match word.to_ascii_lowercase().as_str() {
+                "uppercase" => &mut composition.uppercase,
+                "lowercase" => &mut composition.lowercase,
+                "digit" => &mut composition.digit,
+                "special" => &mut composition.special,
+                _ => {
+                    return refuse(format!(
+                        "DONAT_AUTH_PASSWORD_REQUIRE names {word:?}, which is not one of \
+                         uppercase, lowercase, digit, special"
+                    ));
+                }
+            };
+            *class = true;
+            named = true;
+        }
+        if !named {
+            return refuse(
+                "DONAT_AUTH_PASSWORD_REQUIRE names nothing: list any of uppercase, lowercase, \
+                 digit, special",
+            );
+        }
+        Ok(composition)
+    }
 }
 
 pub struct SsoConfig {
@@ -380,9 +448,48 @@ impl AuthConfig {
                  DONAT_AUTH_PASSWORD is off",
             );
         }
-        if !password_on && get("DONAT_AUTH_PASSWORD_MIN_LENGTH").is_some() {
-            return refuse("DONAT_AUTH_PASSWORD_MIN_LENGTH is set and DONAT_AUTH_PASSWORD is off");
+        for name in [
+            "DONAT_AUTH_PASSWORD_MIN_LENGTH",
+            "DONAT_AUTH_PASSWORD_REQUIRE",
+            "DONAT_AUTH_PASSWORD_BREACH_CHECK",
+            "DONAT_AUTH_PASSWORD_BREACH_API",
+        ] {
+            if !password_on && get(name).is_some() {
+                return refuse(format!("{name} is set and DONAT_AUTH_PASSWORD is off"));
+            }
         }
+        let require = get("DONAT_AUTH_PASSWORD_REQUIRE")
+            .map(|raw| Composition::parse(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        let breach_check = match get("DONAT_AUTH_PASSWORD_BREACH_CHECK").as_deref() {
+            // Off unless said: screening sends part of a hash of every new
+            // password to a service outside the deployment, and that is the
+            // deployment's decision to make.
+            None => false,
+            Some(value) if value.eq_ignore_ascii_case("true") => true,
+            Some(value) if value.eq_ignore_ascii_case("false") => false,
+            Some(other) => {
+                return refuse(format!(
+                    "DONAT_AUTH_PASSWORD_BREACH_CHECK must be \"true\" or \"false\", not {other:?}"
+                ));
+            }
+        };
+        let breach_api = match (breach_check, get("DONAT_AUTH_PASSWORD_BREACH_API")) {
+            (true, Some(url)) => Some(trusted_url(
+                "DONAT_AUTH_PASSWORD_BREACH_API",
+                url,
+                "its answer decides whether a password may be used",
+            )?),
+            (true, None) => Some(DEFAULT_BREACH_API.to_string()),
+            (false, Some(_)) => {
+                return refuse(
+                    "DONAT_AUTH_PASSWORD_BREACH_API is set and DONAT_AUTH_PASSWORD_BREACH_CHECK \
+                     is not \"true\": nothing would ask it",
+                );
+            }
+            (false, None) => None,
+        };
         let recovery = match get("DONAT_AUTH_RECOVERY").as_deref() {
             // Off unless said: the engine records a recovery link and sends
             // nothing, so only a deployment that declared how the link
@@ -428,7 +535,11 @@ impl AuthConfig {
             session_key,
             session_seconds,
             application_session_seconds,
-            password: password_on.then_some(PasswordPolicy { min_length }),
+            password: password_on.then_some(PasswordPolicy {
+                min_length,
+                require,
+                breach_api,
+            }),
             signup_role,
             recovery,
             client_ip_header,
@@ -521,16 +632,25 @@ fn endpoint(get: Get<'_>, name: &str, default: Option<&str>) -> Result<String, A
         (None, Some(default)) => return Ok(default.to_string()),
         (None, None) => return refuse(format!("{name} is required for this provider")),
     };
+    trusted_url(
+        name,
+        value,
+        "what the provider says about who signed in is trusted because of the connection it \
+         arrives over",
+    )
+}
+
+/// `value`, if it is a URL whose answers can be believed: `https`, or plain
+/// `http` to this machine. `why` says what rests on the answer.
+fn trusted_url(name: &str, value: String, why: &str) -> Result<String, AuthConfigError> {
     match url::Url::parse(&value) {
         Ok(url) if url.scheme() == "https" => Ok(value),
-        // Plain HTTP only to this machine. What a provider says is believed
+        // Plain HTTP only to this machine. What the far end says is believed
         // because of the connection it arrives over; a connection anybody on
         // the path can rewrite vouches for nothing.
         Ok(url) if url.scheme() == "http" && is_loopback(&url) => Ok(value),
         Ok(url) if url.scheme() == "http" => refuse(format!(
-            "{name} must be https: what the provider says about who signed in is trusted \
-             because of the connection it arrives over (plain http is accepted only for \
-             localhost)"
+            "{name} must be https: {why} (plain http is accepted only for localhost)"
         )),
         _ => refuse(format!("{name} is not an absolute http(s) URL")),
     }
@@ -927,7 +1047,7 @@ mod tests {
         assert_eq!(config.cookie, "__Host-donat_session");
         assert_eq!(config.session_seconds, 24 * 60 * 60);
         assert_eq!(config.application_session_seconds, 60 * 60);
-        assert_eq!(config.password, Some(PasswordPolicy { min_length: 8 }));
+        assert_eq!(config.password, Some(PasswordPolicy::length(8)));
         assert_eq!(config.signup_role, None);
         assert!(!config.recovery);
         assert_eq!(config.client_ip_header, None);
@@ -1239,7 +1359,7 @@ mod tests {
     fn the_minimum_password_length_cannot_be_lowered_below_the_default() {
         let mut env = minimal();
         env.insert("DONAT_AUTH_PASSWORD_MIN_LENGTH", "14".to_string());
-        assert_eq!(on(&env).password, Some(PasswordPolicy { min_length: 14 }));
+        assert_eq!(on(&env).password, Some(PasswordPolicy::length(14)));
         for unusable in ["4", "0", "many", "500"] {
             env.insert("DONAT_AUTH_PASSWORD_MIN_LENGTH", unusable.to_string());
             assert!(
@@ -1273,6 +1393,106 @@ mod tests {
         let mut sso_only = with_generic();
         sso_only.insert("DONAT_AUTH_RECOVERY", "true".to_string());
         assert!(error(&sso_only).contains("DONAT_AUTH_RECOVERY"));
+    }
+
+    #[test]
+    fn composition_rules_are_off_until_a_deployment_names_them() {
+        assert_eq!(
+            on(&minimal()).password.expect("a password login").require,
+            Composition::default()
+        );
+        let mut env = minimal();
+        env.insert(
+            "DONAT_AUTH_PASSWORD_REQUIRE",
+            " Uppercase, digit ,special".to_string(),
+        );
+        assert_eq!(
+            on(&env).password.expect("a password login").require,
+            Composition {
+                uppercase: true,
+                lowercase: false,
+                digit: true,
+                special: true,
+            }
+        );
+        env.insert("DONAT_AUTH_PASSWORD_REQUIRE", "digit,symbols".to_string());
+        let message = error(&env);
+        assert!(message.contains("DONAT_AUTH_PASSWORD_REQUIRE"), "{message}");
+        assert!(message.contains("\"symbols\""), "{message}");
+        env.insert("DONAT_AUTH_PASSWORD_REQUIRE", " , ".to_string());
+        assert!(error(&env).contains("names nothing"));
+
+        let mut sso_only = with_generic();
+        sso_only.insert("DONAT_AUTH_PASSWORD_REQUIRE", "digit".to_string());
+        assert!(error(&sso_only).contains("DONAT_AUTH_PASSWORD_REQUIRE"));
+    }
+
+    #[test]
+    fn breach_screening_is_off_until_said_and_asks_where_it_is_told() {
+        assert_eq!(
+            on(&minimal())
+                .password
+                .expect("a password login")
+                .breach_api,
+            None
+        );
+        let mut env = minimal();
+        env.insert("DONAT_AUTH_PASSWORD_BREACH_CHECK", "true".to_string());
+        assert_eq!(
+            on(&env)
+                .password
+                .expect("a password login")
+                .breach_api
+                .as_deref(),
+            Some(DEFAULT_BREACH_API)
+        );
+        for local in [
+            "http://127.0.0.1:9/range",
+            "https://breaches.example.com/range",
+        ] {
+            env.insert("DONAT_AUTH_PASSWORD_BREACH_API", local.to_string());
+            assert_eq!(
+                on(&env)
+                    .password
+                    .expect("a password login")
+                    .breach_api
+                    .as_deref(),
+                Some(local)
+            );
+        }
+        env.insert(
+            "DONAT_AUTH_PASSWORD_BREACH_API",
+            "http://breaches.example.com/range".to_string(),
+        );
+        let message = error(&env);
+        assert!(
+            message.contains("DONAT_AUTH_PASSWORD_BREACH_API"),
+            "{message}"
+        );
+        assert!(message.contains("must be https"), "{message}");
+        env.insert("DONAT_AUTH_PASSWORD_BREACH_API", "not a url".to_string());
+        assert!(error(&env).contains("DONAT_AUTH_PASSWORD_BREACH_API"));
+
+        // An address with nothing asking it is a configuration that does
+        // nothing, and is said to be.
+        let mut stray = minimal();
+        stray.insert(
+            "DONAT_AUTH_PASSWORD_BREACH_API",
+            "https://breaches.example.com/range".to_string(),
+        );
+        let message = error(&stray);
+        assert!(
+            message.contains("DONAT_AUTH_PASSWORD_BREACH_CHECK"),
+            "{message}"
+        );
+        stray.insert("DONAT_AUTH_PASSWORD_BREACH_CHECK", "false".to_string());
+        assert!(error(&stray).contains("DONAT_AUTH_PASSWORD_BREACH_API"));
+        stray.insert("DONAT_AUTH_PASSWORD_BREACH_CHECK", "yes".to_string());
+        assert!(error(&stray).contains("DONAT_AUTH_PASSWORD_BREACH_CHECK"));
+
+        let mut sso_only = with_generic();
+        sso_only.insert("DONAT_AUTH_PASSWORD_BREACH_CHECK", "true".to_string());
+        assert!(error(&sso_only).contains("DONAT_AUTH_PASSWORD_BREACH_CHECK"));
     }
 
     #[test]

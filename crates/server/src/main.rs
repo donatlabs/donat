@@ -188,7 +188,9 @@ enum AuthCommand {
     /// which they choose their password. Every run is a new link.
     Invite(AuthInviteArgs),
     /// Give an existing user a password read from standard input, ending
-    /// every session they hold.
+    /// every session they hold. Whoever runs this knows the password, so the
+    /// user must change it at their next sign-in unless
+    /// `--no-change-required` says it is already their own.
     SetPassword(AuthSetPasswordArgs),
 }
 
@@ -213,6 +215,11 @@ struct AuthInviteArgs {
 struct AuthSetPasswordArgs {
     #[arg(long)]
     email: String,
+    /// The password is the user's own — a stand setting its operator's
+    /// password from its own environment — and they are not asked to change
+    /// it when they sign in.
+    #[arg(long)]
+    no_change_required: bool,
 }
 
 /// The operator's side of what agents remember.
@@ -1991,7 +1998,9 @@ async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<
             let mut password = String::new();
             std::io::stdin().read_line(&mut password)?;
             let password = password.trim_end_matches(['\n', '\r']);
-            let user_id = cli::set_password(&database_url, &set.email, password).await?;
+            let user_id =
+                cli::set_password(&database_url, &set.email, password, !set.no_change_required)
+                    .await?;
             println!("user: {user_id}");
             Ok(())
         }

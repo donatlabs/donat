@@ -260,7 +260,10 @@ async fn finish(
 ) -> Response {
     // The row may just have changed under a session this replica remembered.
     auth.standings.forget(&user.user_id);
-    let cookie = super::session_cookie(state, auth, user, role, super::issue_time(user)).await;
+    // A single sign-on is never restricted to changing a password: the
+    // provider vouched for the person, and no password was used.
+    let cookie =
+        super::session_cookie(state, auth, user, role, super::issue_time(user), false).await;
     (
         StatusCode::FOUND,
         [

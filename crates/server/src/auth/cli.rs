@@ -98,7 +98,18 @@ pub async fn invite(
 ///
 /// For the first operator of a stand, and for somebody locked out. The row
 /// must already exist — `invite` creates one.
-pub async fn set_password(database_url: &str, email: &str, new_password: &str) -> Result<String> {
+///
+/// Whoever runs this knows the password, so by default it is one the person
+/// must change: their next sign-in is let in only as far as choosing their
+/// own. `change_required: false` is for a password that already is the
+/// person's own — a stand setting its operator's password from its own
+/// environment on every start.
+pub async fn set_password(
+    database_url: &str,
+    email: &str,
+    new_password: &str,
+    change_required: bool,
+) -> Result<String> {
     let email = normalized(email)?;
     if new_password.chars().count() < 8 {
         bail!("the password must be at least 8 characters long");
@@ -130,9 +141,10 @@ pub async fn set_password(database_url: &str, email: &str, new_password: &str) -
     client
         .execute(
             "update donat.auth_user set \
-               password_hash = $2, sessions_valid_after = now(), updated_at = now() \
+               password_hash = $2, sessions_valid_after = now(), \
+               password_must_change = $3, last_breach_check_at = null, updated_at = now() \
              where user_id = $1",
-            &[&user_id, &hash],
+            &[&user_id, &hash, &change_required],
         )
         .await
         .context("storing the password")?;
