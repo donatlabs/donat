@@ -168,7 +168,35 @@ describe('a request to the login', () => {
     expect(answer).toEqual({
       role: 'support',
       user: { id: 'u-1', email: 'ada@example.test', name: null },
+      passwordChangeRequired: false,
     });
+  });
+
+  /** ADR api-surfaces/021: the session is good for nothing until it changes its password. */
+  it('says when the password must be changed before anything else', async () => {
+    stubEngine({
+      'POST /auth/login': new Response(
+        JSON.stringify({
+          role: 'support',
+          user: { id: 'u-1', email: 'ada@example.test' },
+          password_change_required: true,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    });
+
+    const answer = await passwordLogin({ email: 'ada@example.test', password: 'typed by an operator' });
+
+    expect(answer.passwordChangeRequired).toBe(true);
+  });
+
+  it('words the new password refusals for the person, not the engine', () => {
+    expect(explain('breached_password')).toMatch(/leaked/);
+    expect(explain('same_password')).toMatch(/one you have now/);
+    // The engine lists what the password is missing; that sentence is kept.
+    expect(
+      explain(new LoginRefusal('weak_password', 400, 'a password needs an uppercase letter and a digit')),
+    ).toBe('A password needs an uppercase letter and a digit.');
   });
 
   it('sends a password change under the names the engine reads', async () => {

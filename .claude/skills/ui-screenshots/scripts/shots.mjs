@@ -69,6 +69,13 @@ const SCREENS = [
   ['37-mobile-knowledge', 'Phone: Knowledge', 'The examples become a list; the side cards go under them.', 'agent'],
   ['38-mobile-approvals', 'Phone: Approvals inbox', 'Each waiting call as a list row with its two decisions.', 'agent'],
   ['39-mobile-numbers', 'Phone: Numbers', 'Two tiles a row, the chart and the table at phone width.', 'agent'],
+  ['40-password-change', 'Choosing your own password', 'A password an operator typed is changed before anything else (sign-in-1 frame).', 'auth'],
+  ['41-password-same', 'The same password again', 'Refused under the new-password field: same_password.', 'auth'],
+  ['42-device-enter', 'Connecting a device: the code', 'The device page asks for the code a terminal shows (sign-in-1 frame).', 'auth'],
+  ['43-device-ready', 'Connecting a device: who asks', 'The same three facts as the consent screen, then Allow or Deny.', 'auth'],
+  ['44-device-approved', 'The device is connected', 'What the person sees after allowing it.', 'auth'],
+  ['45-key-issued', 'A new access key, shown once', 'The dialog block (dialog-1): the value with a copy button, said to be shown only now.', 'shell'],
+  ['46-account-connections', 'Account: applications and keys', 'Two section cards of the account block (account-1): connected applications, access keys.', 'shell'],
 ];
 
 const browser = await chromium.launch();
@@ -296,7 +303,65 @@ for (const theme of ['light', 'dark']) {
   await p.goto(`${BASE}${new URL(server.authorization_endpoint).pathname}?${query}`);
   await p.getByTestId('connect-client').waitFor({ timeout: 20000 }).catch(() => {});
   await shot(p, `${theme}-19-connect`);
+
+  // A device without a browser: a client registered for the device grant asks
+  // for a code, and the person types it on /device.
+  const deviceClient = await (
+    await p.request.post(`${BASE}${new URL(server.registration_endpoint).pathname}`, {
+      data: { client_name: 'Build server', grant_types: ['urn:ietf:params:oauth:grant-type:device_code', 'refresh_token'] },
+    })
+  ).json();
+  const pair = await (
+    await p.request.post(`${BASE}/oauth/device_authorization`, { form: { client_id: deviceClient.client_id } })
+  ).json();
+  await p.goto(`${BASE}/device`);
+  await p.getByTestId('device-code').fill(pair.user_code);
+  await shot(p, `${theme}-42-device-enter`);
+  await p.getByTestId('device-check').click();
+  await p.getByTestId('device-client').waitFor();
+  await shot(p, `${theme}-43-device-ready`);
+  await p.getByTestId('device-allow').click();
+  await p.getByTestId('device-status').waitFor();
+  await shot(p, `${theme}-44-device-approved`);
+  // The device, still polling, collects its session: the connection exists now.
+  await p.request.post(`${BASE}/oauth/token`, {
+    form: {
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      device_code: pair.device_code,
+      client_id: deviceClient.client_id,
+    },
+  });
+
+  // An access key, its value shown once; then the account with both lists.
+  await p.goto(`${BASE}/account`);
+  await p.getByTestId('key-new').click();
+  await p.getByTestId('key-name').fill(`Nightly report (${theme})`);
+  await p.getByTestId('key-create').click();
+  await p.getByTestId('key-value').waitFor();
+  await shot(p, `${theme}-45-key-issued`);
+  await p.getByTestId('key-done').click();
+  await p.getByTestId('key').first().waitFor();
+  await shot(p, `${theme}-46-account-connections`, { fullPage: true });
   await ctx.close();
+
+  // A password an operator typed (e2e/stack.sh's firstday@example.com): the
+  // form, and the refusal of the same password — never submitted for real, so
+  // the next theme still finds it unchanged.
+  const firstday = await context(theme);
+  const fp = await firstday.newPage();
+  await fp.goto(`${BASE}/login`);
+  await fp.getByTestId('login-email').fill('firstday@example.com');
+  await fp.getByTestId('login-password').fill(PASS);
+  await fp.getByTestId('login-submit').click();
+  await fp.getByTestId('password-current').waitFor({ timeout: 30000 });
+  await shot(fp, `${theme}-40-password-change`);
+  await fp.getByTestId('password-current').fill(PASS);
+  await fp.getByTestId('password-new').fill(PASS);
+  await fp.getByTestId('password-repeat').fill(PASS);
+  await fp.getByTestId('password-submit').click();
+  await fp.getByTestId('password-new-error').waitFor();
+  await shot(fp, `${theme}-41-password-same`);
+  await firstday.close();
 
   const phone = await context(theme, 390, 844);
   const mp = await phone.newPage();

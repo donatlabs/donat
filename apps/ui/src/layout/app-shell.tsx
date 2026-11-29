@@ -363,6 +363,14 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
         auth.signIn(location.pathname);
         return;
       }
+      // A session good only for choosing a new password is sent to do that;
+      // every query from here would be refused until it has.
+      if (session.passwordChangeRequired) {
+        window.location.assign(
+          `/password?redirect=${encodeURIComponent(`${location.pathname}${location.search}`)}`,
+        );
+        return;
+      }
       // A stand *is* a role, and a token that does not grant it will have every
       // query refused. Saying so here turns a screen full of failed requests
       // into one sentence. An engine that sends no list is not second-guessed;
