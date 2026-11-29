@@ -34,6 +34,13 @@
 #   PG_CONTAINER  the container that Postgres runs in, for a machine with no
 #                 `psql` of its own: the database is then created through it
 #   DONAT_BIN     the engine (default <repository>/target/debug/donat)
+#   E2E_DATABASE  the database it creates, drops and recreates (default e2e_donat)
+#   E2E_PORT      the port the engine serves the panel on (default 5180)
+#
+# Two sessions on one machine sharing one Postgres must each pick their own
+# E2E_DATABASE and E2E_PORT: `up` drops its database with (force) and `down`
+# stops the engine its pid file names, so a shared name stops the other
+# session's stand. The pid file and the log are named by the port.
 #
 # Then:  PANEL_URL=http://localhost:5180 PANEL_PASSWORD=e2e-operator-passphrase-2026 npm run e2e
 set -euo pipefail
@@ -42,11 +49,11 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(cd "$here/../.." && pwd)"
 admin="${PG_URL:-postgresql://postgres:postgres@127.0.0.1:15432/postgres}"
 engine="${DONAT_BIN:-$root/target/debug/donat}"
-database="e2e_donat"
+database="${E2E_DATABASE:-e2e_donat}"
 url="${admin%/*}/$database"
-port=5180
-pidfile="${TMPDIR:-/tmp}/donat-e2e-engine.pid"
-log="${TMPDIR:-/tmp}/donat-e2e-engine.log"
+port="${E2E_PORT:-5180}"
+pidfile="${TMPDIR:-/tmp}/donat-e2e-engine-$port.pid"
+log="${TMPDIR:-/tmp}/donat-e2e-engine-$port.log"
 password="e2e-operator-passphrase-2026"
 
 # One statement against the admin database, through whichever `psql` there is.

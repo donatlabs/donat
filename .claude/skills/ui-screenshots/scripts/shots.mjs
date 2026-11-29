@@ -69,6 +69,11 @@ const SCREENS = [
   ['37-mobile-knowledge', 'Phone: Knowledge', 'The examples become a list; the side cards go under them.', 'agent'],
   ['38-mobile-approvals', 'Phone: Approvals inbox', 'Each waiting call as a list row with its two decisions.', 'agent'],
   ['39-mobile-numbers', 'Phone: Numbers', 'Two tiles a row, the chart and the table at phone width.', 'agent'],
+  ['40-journal-calls', 'Call journal: calls (manager)', 'The table-header block (table-header-2) over the table block (table-1): every call in the deployment, who made it, how it ended, how long it took.', 'agent'],
+  ['41-journal-totals', 'Call journal: totals per tool (manager)', 'The usage block (workspace-2): tiles from the totals by outcome, then each tool’s calls and share.', 'agent'],
+  ['42-journal-settings', 'Call journal: settings (manager)', 'The description-list block (description-list-1): what mcp.yaml declares about the journal, read-only.', 'agent'],
+  ['43-journal-own', 'Call journal: own calls only (staff)', 'A role that reads `rows: own`: only the person’s own calls, and the badge says so.', 'agent'],
+  ['44-mobile-journal', 'Phone: Call journal', 'The calls table at phone width: who moves under the call.', 'agent'],
 ];
 
 const browser = await chromium.launch();
@@ -369,7 +374,29 @@ for (const theme of ['light', 'dark']) {
     await qp.goto(`${BASE}/agent/approvals`);
     await qp.getByTestId('approvals-inbox-list').waitFor();
     await shot(qp, `${theme}-38-mobile-approvals`, { fullPage: true });
+    await qp.goto(`${BASE}/agent/calls`);
+    await qp.getByTestId('journal-call').first().waitFor();
+    await shot(qp, `${theme}-44-mobile-journal`, { fullPage: true });
     await qc.close();
+  }
+  {
+    // The journal: every call above was journalled, a second or so after it.
+    const { ctx: jc, page: jp } = await as('manager@example.com', theme);
+    await jp.goto(`${BASE}/agent/calls`);
+    await jp.getByTestId('journal-call').first().waitFor();
+    await shot(jp, `${theme}-40-journal-calls`, { fullPage: true });
+    await jp.getByRole('tab', { name: 'Totals' }).click();
+    await jp.getByTestId('journal-group').first().waitFor();
+    await shot(jp, `${theme}-41-journal-totals`, { fullPage: true });
+    await jp.getByRole('tab', { name: 'Settings' }).click();
+    await jp.getByTestId('journal-settings').waitFor();
+    await shot(jp, `${theme}-42-journal-settings`);
+    await jc.close();
+    const { ctx: sc2, page: sp2 } = await as('staff@example.com', theme);
+    await sp2.goto(`${BASE}/agent/calls`);
+    await sp2.getByTestId('journal-call').first().waitFor();
+    await shot(sp2, `${theme}-43-journal-own`, { fullPage: true });
+    await sc2.close();
   }
 }
 await browser.close();
