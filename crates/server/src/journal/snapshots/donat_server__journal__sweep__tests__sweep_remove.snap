@@ -1,0 +1,10 @@
+---
+source: crates/server/src/journal/sweep.rs
+expression: REMOVE_STATEMENT
+---
+delete from donat.call_log
+ where id in (select id from donat.call_log
+               where started_at < now() - make_interval(days => $2::int)
+               order by started_at
+               limit $1::bigint
+               for update skip locked)

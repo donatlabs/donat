@@ -274,11 +274,17 @@ fn stored_tenant_is(column: &str, key_type: Option<&str>) -> String {
 /// export and removal include it by name.
 const APPROVAL_REQUESTS: &str = "donat.approval_request";
 
+/// The calls the tenant's people made, journalled by the engine in a table of
+/// its own: untracked, the tenant in a text column as the registry spells the
+/// key — exactly as `donat.stored_query`.
+const CALL_LOG: &str = "donat.call_log";
+
 /// The engine's own tables a tenant's rows are kept in besides the tracked
 /// ones, each with the column its export is ordered by.
-const ENGINE_TABLES: [(&str, &str); 2] = [
+const ENGINE_TABLES: [(&str, &str); 3] = [
     (STORED_QUERIES, "t.stored_at, t.id"),
     (APPROVAL_REQUESTS, "t.created_at, t.id"),
+    (CALL_LOG, "t.started_at, t.id"),
 ];
 
 /// Whether this database holds `table` at all: one the engine's migrations

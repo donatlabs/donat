@@ -56,6 +56,26 @@ impl ServingGate {
         })
     }
 
+    /// An expression over the text column `claim`: the registry's own text for
+    /// the key the claim names, else the claim as it was written, else `''`.
+    ///
+    /// For a statement that writes many rows at once, each with its own claim,
+    /// where one claim the key's type cannot read must not fail the others:
+    /// the claim is cast only where `pg_input_is_valid` says it can be. It
+    /// asks nothing of the tenant's status — a call a suspended tenant made is
+    /// still a call it made — and a claim that names no registered tenant is
+    /// kept as written: nobody reads it unless a tenant is registered later
+    /// under exactly that key, whose token issuer already named it.
+    pub(crate) fn registry_spelling(&self, claim: &str) -> String {
+        format!(
+            "coalesce((select g.{key}::text from {registry} g where g.{key} = (case when pg_input_is_valid({claim}, {type_literal}) then {claim} end)::{key_type} limit 1), {claim}, '')",
+            registry = self.registry,
+            key = self.key,
+            key_type = self.key_type,
+            type_literal = format_args!("'{}'", self.key_type.replace('\'', "''")),
+        )
+    }
+
     /// `select …`: the key of the tenant of parameter `tenant`, as the
     /// registry itself spells it, while the registry holds that tenant in one
     /// of the statuses of parameter `statuses` — and no row otherwise.

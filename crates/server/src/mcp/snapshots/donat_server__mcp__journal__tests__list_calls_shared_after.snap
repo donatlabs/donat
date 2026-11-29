@@ -1,0 +1,14 @@
+---
+source: crates/server/src/mcp/journal.rs
+expression: shared
+---
+with c as (select ''::text as tenant)
+select l.id, to_char(l.started_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as started_at,
+       (extract(epoch from l.started_at) * 1000000)::bigint as cursor_micros,
+       l.duration_ms, l.surface, l.operation, l.operation_name, l.role, l.subject,
+       l.recorded, l.status, l.error_code, l.request_id
+  from donat.call_log l, c
+ where l.tenant = c.tenant
+   and (l.started_at, l.id) < ('epoch'::timestamptz + $1::bigint * interval '1 microsecond', $2::uuid)
+ order by l.started_at desc, l.id desc
+ limit $3

@@ -1,0 +1,98 @@
+description: 'journal: does not name clerk: none of the three journal tools is listed for it, and its
+  business tools are listed as before.'
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: erin
+  X-Donat-Team-Id: t1
+body:
+  jsonrpc: '2.0'
+  id: 31
+  method: tools/list
+  params: {}
+response:
+  jsonrpc: '2.0'
+  id: 31
+  result:
+    tools:
+    - name: products_named
+      description: Name some products.
+      annotations:
+        readOnlyHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties: {}
+        additionalProperties: true
+    - name: products_lookup
+      description: Search products.
+      annotations:
+        readOnlyHint: true
+        destructiveHint: false
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          columns:
+            type: array
+            items:
+              type: string
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+            minItems: 1
+            maxItems: 64
+          where:
+            type: object
+            maxProperties: 100
+            propertyNames:
+              maxLength: 64
+              pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+          order_by:
+            description: A column order_by object or array of column order_by objects.
+            oneOf:
+            - type: object
+              minProperties: 1
+              maxProperties: 16
+              propertyNames:
+                maxLength: 64
+                pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+              additionalProperties:
+                type: string
+                enum:
+                - asc
+                - asc_nulls_first
+                - asc_nulls_last
+                - desc
+                - desc_nulls_first
+                - desc_nulls_last
+            - type: array
+              minItems: 1
+              maxItems: 16
+              items:
+                type: object
+                minProperties: 1
+                maxProperties: 16
+                propertyNames:
+                  maxLength: 64
+                  pattern: ^[_A-Za-z][_0-9A-Za-z]*$
+                additionalProperties:
+                  type: string
+                  enum:
+                  - asc
+                  - asc_nulls_first
+                  - asc_nulls_last
+                  - desc
+                  - desc_nulls_first
+                  - desc_nulls_last
+          limit:
+            type: integer
+            minimum: 0
+            maximum: 1000
+            default: 100
+          offset:
+            type: integer
+            minimum: 0
+            maximum: 10000
+        additionalProperties: false

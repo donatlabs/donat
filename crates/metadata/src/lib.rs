@@ -9,6 +9,7 @@ pub mod documents;
 pub mod iam;
 pub mod ingest;
 pub mod invoke;
+pub mod journal;
 pub mod knowledge;
 pub mod limits;
 mod loader;
