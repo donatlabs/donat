@@ -547,11 +547,24 @@ async fn record<'a>(
     start: &CallStart,
     call: impl FnOnce() -> Call<'a>,
 ) {
+    let call = call();
+    // Every call is counted, whether or not the deployment keeps a journal.
+    crate::telemetry::observe(crate::telemetry::Observation {
+        surface: call.surface.as_str(),
+        role: &session.role,
+        status: call.status.as_str(),
+        error_code: call.error_code.as_deref(),
+        tool: match call.surface {
+            Surface::Mcp => call.operation.as_deref(),
+            _ => None,
+        },
+        elapsed: start.clock.elapsed(),
+    });
     let store = state.engine.read().await.journal.clone();
     let Some(store) = store else {
         return;
     };
-    let row = store.encode(session, start, call());
+    let row = store.encode(session, start, call);
     state.call_journal.push(row);
 }
 

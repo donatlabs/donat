@@ -3962,6 +3962,7 @@ mod tests {
             "mcp_stored_queries",
             "mcp_supervision",
             "mcp_tools",
+            "metrics_endpoint",
             "migrate",
             "petshop_mcp_yaml",
             "petshop_yaml",

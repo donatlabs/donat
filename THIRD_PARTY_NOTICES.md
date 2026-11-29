@@ -213,6 +213,11 @@ table, its timed flush and its retention follow the same project's spend logs
 as behaviour, with no code translated; what was taken and what was only read
 is register entry `LITELLM-SPEND-LOGS`.
 
+The request metrics in `crates/server/src/telemetry.rs` — the split between
+every request and the failed ones, the end-to-end latency histogram and its
+bucket bounds — follow the same commit's Prometheus integration, from files
+outside `litellm/enterprise/`; register entry `PORT-2026-032`.
+
 - Copyright (c) 2023 Berri AI
 - License: MIT —
 
@@ -235,8 +240,8 @@ is register entry `LITELLM-SPEND-LOGS`.
   SOFTWARE.
 - What was taken, from which files and lines, each file's SHA-256, and what
   was changed: register entries `LITELLM-SSO`, `LITELLM-AUTH`,
-  `LITELLM-SPEND-LOGS`, `PORT-2026-021`, `PORT-2026-022`, `PORT-2026-030` and
-  `PORT-2026-031` in
+  `LITELLM-SPEND-LOGS`, `PORT-2026-021`, `PORT-2026-022`, `PORT-2026-030`,
+  `PORT-2026-031` and `PORT-2026-032` (the request metrics) in
   `knowledgebase/declarative-saas/reference-porting-register.md`.
 
 The Helm chart in `deploy/helm/donat`, the Terraform module in

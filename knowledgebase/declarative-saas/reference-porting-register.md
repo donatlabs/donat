@@ -1613,6 +1613,29 @@ right: 2` — nothing was written) and
   implementation and green evidence only.
 - Reviewer: as PORT-2026-030
 
+### PORT-2026-032 — the request metrics and their latency buckets
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/integrations/prometheus.py:720-768 (the request counters and
+  the end-to-end latency histogram)
+  (SHA-256: f0417389c22bf4d3de40bfb7497eb07511497cc95ffef74f4dcabc71d40fd5fd);
+  litellm/types/integrations/prometheus.py:147-166 (`LATENCY_BUCKETS`)
+  (SHA-256: 0270ed2d63e691b742add06600a4a669ecbd0fde4cbd45fb4d4b8d9293a0ba24)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md (LiteLLM)
+- Destination: crates/server/src/telemetry.rs
+- Adaptation: the split between every request and the failed ones, and one
+  end-to-end latency histogram, are taken; the bucket bounds are taken up to
+  120 s (this engine's statement timeout is 30 s, so 300-600 s buckets would
+  never be reached). Changed: labels are this engine's — surface, role,
+  status, error code, and for an MCP call the tool it named when the
+  deployment has one — never a person, a tenant or a caller's text; no model,
+  token, spend or budget metric (the engine routes no model). The exposition
+  is written by hand (no client library), and served on a port of its own.
+- Red test: donat-conformance
+  `metrics_endpoint::calls_are_counted_and_served_on_the_metrics_port_only`
+- Green evidence: the same case, and `telemetry::tests` in donat-server.
+- Reviewer: pending
+
 ### Not ported
 
 Recorded so that nobody ports them by assuming they were missed:

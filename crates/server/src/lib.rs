@@ -37,6 +37,7 @@ pub mod rest;
 pub mod session_resolution;
 pub mod shutdown;
 pub mod state;
+pub mod telemetry;
 pub mod tenancy_cli;
 pub mod transform;
 pub mod upstream;
