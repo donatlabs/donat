@@ -141,21 +141,25 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 Parts of `crates/metadata/src/knowledge.rs` and of
 `crates/server/src/mcp/context/` (`mod.rs`, `search.rs`, `schema_text.rs`,
-`tools.rs`) are Rust translations of functions from WrenAI
+`tools.rs`, `memory.rs`) are Rust translations of functions from WrenAI
 (<https://github.com/Canner/WrenAI>, commit
 `7ec42c34e26ae883d7a8dbed8423a936463b592d`), which is licensed under the
 Apache License, Version 2.0. The engine-owned context tools that the `context:`
-section of `mcp.yaml` publishes take their names, arguments and result keys
-from the same project's MCP server (`core/wren/src/wren/mcp_server.py`), and
-the text the `initialize` result carries follows the order of that file's
-workflow prompt.
+section of `mcp.yaml` publishes, `store_query` among them, take their names,
+arguments and result keys from the same project's MCP server
+(`core/wren/src/wren/mcp_server.py`), and the text the `initialize` result
+carries follows the order of that file's workflow prompt. The commands that
+list, forget and dump what `store_query` recorded are planned as translations
+from the same project, into `crates/server/src/memory_cli.rs`; the register
+says which have landed.
 
 - Copyright 2024 Canner, Inc.
 - License: Apache License, Version 2.0 — the same text as this repository's
   `LICENSE`. The upstream repository ships no `NOTICE` file.
 - What was taken, from which files and lines, each file's SHA-256, and what
-  was changed: register entries `WRENAI-CONTEXT`, `WRENAI-CONTEXT-TOOLS` and
-  `PORT-2026-001` … `PORT-2026-009` in
+  was changed: register entries `WRENAI-CONTEXT`, `WRENAI-CONTEXT-TOOLS`,
+  `WRENAI-STORE-QUERY`, `WRENAI-STORE-SOURCE` and `PORT-2026-001` …
+  `PORT-2026-013` in
   `knowledgebase/declarative-saas/reference-porting-register.md`.
 - These files were modified: every ported function was translated from
   Python or Rust into this engine's Rust, renamed, retyped to donat's

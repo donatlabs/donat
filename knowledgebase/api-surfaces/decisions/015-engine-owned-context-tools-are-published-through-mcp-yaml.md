@@ -58,6 +58,12 @@ engine-owned context tools, and may add a short public sentence to
 The engine runs no model, no embedding and no SQL for any of them: everything
 is computed from the metadata loaded at boot and the catalog, per role.
 
+The surface later gained a sixth tool, and its only write: `store_query`,
+published by its own role list under `context.store_query`, which records a
+question with the published tool call that answered it for the caller alone —
+see
+[[016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]].
+
 What follows are the choices inside that, each of which could have gone the
 other way.
 

@@ -62,7 +62,13 @@ the tenant's object prefix, its process instances and their journals, its
 command idempotency rows, its quota counters and its grants. Each of those
 carries the tenant today because
 [[097-a-tenant-is-a-compiler-layer-not-a-filter-somebody-remembered]] put it
-there; erasure is the first thing that reads them back for that purpose.
+there; erasure is the first thing that reads them back for that purpose. The
+queries its agents stored belong on that list: `donat.stored_query` is keyed
+by the tenant claim, and
+[[api-surfaces/decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]]
+requires the store to be the tenanted source so that erasing and exporting a
+tenant can cover them on the same connection. That is decided there and lands
+with the stored queries' lifecycle commands, not with the table.
 
 **Retention is not decided here.** A deployment obliged to keep invoices for
 seven years exports before it erases and keeps the export. Teaching the tool

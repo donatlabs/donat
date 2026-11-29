@@ -53,7 +53,7 @@ register does not waive upstream obligations.
 | CSV-1.4.0 | crates.io package `csv` 1.4.0 | compiled dependency; record reading only | Unlicense OR MIT; Donat selects MIT | compiled dependency only; no upstream source is copied; the header binding, the row bounds, and the coercion rules are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_is_deterministic` |
 | ZIP-8.6.0 | crates.io package `zip` 8.6.0 | compiled dependency; central-directory reading and deflate extraction, with `default-features = false` so `deflate` is the only compression method built | MIT | compiled dependency only; no upstream source is copied; the ordered bounds — entry count and declared expansion before extraction, real uncompressed bytes during it — are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_bounds_precede_decompression` |
 | RRULE-0.14.0 | crates.io package `rrule` 0.14.0 | compiled dependency; RFC 5545 `RRULE` parsing, validation, and occurrence iteration only, with `default-features = false` so neither the `cli-tool` binary nor the deprecated `exrule` handling is built | MIT OR Apache-2.0; Donat selects Apache-2.0 | compiled dependency only; no upstream source is copied. The expansion is driven over naive wall-clock time and the zone is resolved by Donat, so the library's own DST behaviour never runs; the pre-expansion boundedness arithmetic, the declared DST policy, and the refusal of anything that would read the machine's timezone are Donat-owned | `crates/connectors/src/local/recurrence.rs::recurrence_rejects_unbounded_rules` |
-| WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/{markdown.py,index_backend.py,schema_indexer.py,store.py}`, `core/wren/src/wren/context_adapter.py`, `core/wren/src/wren/mcp_server.py` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…009; interface reference for the context tools' names, arguments and result keys (`WRENAI-CONTEXT-TOOLS`); no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; `crates/server/src/mcp/context` tests and `crates/conformance/tests/it/mcp_context.rs` |
+| WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/{markdown.py,index_backend.py,schema_indexer.py,store.py,cli.py}`, `core/wren/src/wren/context_adapter.py`, `core/wren/src/wren/mcp_server.py`, `core/wren/src/wren/skills_content/usage/SKILL.md`, `core/wren/src/wren/skills_content/usage/references/memory.md` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…009 and PORT-2026-010…013; interface reference for the context tools' names, arguments and result keys (`WRENAI-CONTEXT-TOOLS`) and for the write tool's (`WRENAI-STORE-QUERY`); behaviour reference `WRENAI-STORE-SOURCE`; no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; `crates/server/src/mcp/context` tests, `crates/conformance/tests/it/mcp_context.rs` and `crates/conformance/tests/it/mcp_stored_queries.rs` |
 
 ## Verified behavior references
 
@@ -155,6 +155,59 @@ register does not waive upstream obligations.
   which failed listing only the three published tools, and the fixture
   `fixtures/mcp/context/tools_list_with_context.yaml`.
 
+### WRENAI-STORE-QUERY — interface reference
+
+- Upstream: [Canner/WrenAI](https://github.com/Canner/WrenAI) @
+  `7ec42c34e26ae883d7a8dbed8423a936463b592d`
+- Source: `core/wren/src/wren/mcp_server.py:496-527` (`_register_write_tools`,
+  `store_query`), `:26-33` (`ServeContext.allow_write`), `:666-678`
+  (`build_server`; the tool is registered only with writing enabled, at
+  673-674), `:616-656` (`_workflow_text`; its last step, 650-654, exists only
+  then)
+  (SHA-256: `dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea`)
+- License: Apache-2.0.
+- Selected behavior: the tool name `store_query`, the argument names
+  `nl_query` and `tags` (one string, split on commas, each part trimmed and
+  the empty ones dropped, as line 513 does), the result key `path`, the title
+  `Store Query`, and that the tool exists only where writing is enabled. The
+  description is Donat's, following the when-to-store guidance of
+  PORT-2026-013.
+- Not taken: `sql_query` (Donat stores a published tool and its arguments,
+  as `tool` and `arguments`); `datasource` (a published tool already names its
+  source); writing a file into the project; the best-effort second write into
+  an index. The gate is per role (`context.store_query.permissions`), where
+  upstream's is one flag for the process. The annotations state all four
+  hints, where upstream sets only `readOnlyHint: false` and leaves the
+  protocol's defaults for the rest. The workflow step is carried by the tool's
+  description and not by `initialize`, which Donat answers before it knows the
+  caller.
+- Destination: `crates/server/src/mcp/context/memory.rs` (`store_query_def`,
+  `call`), published by `context.store_query` in `mcp.yaml`. **Planned** — the
+  record precedes the code, as the admission rule requires.
+- First Donat test: fixture
+  `fixtures/mcp/stored_queries/tools_list_store_query_user.yaml`.
+
+### WRENAI-STORE-SOURCE — behavior-only
+
+- Upstream: [Canner/WrenAI](https://github.com/Canner/WrenAI) @
+  `7ec42c34e26ae883d7a8dbed8423a936463b592d`
+- Source: `core/wren/src/wren/memory/store.py:46-59` (`_tag_source`), `:62-64`
+  (`_has_tag`)
+  (SHA-256: `e918732d1a90232966c8b895102ad29fbe29a18e23108dd2e40d854806742647`);
+  `core/wren/src/wren/memory/cli.py:973-981` (`_parse_source`)
+  (SHA-256: `dc25b516369b3fbd486d306067109cda7da41c8a8e63ea6be2fbe30d2a1798f5`)
+- License: Apache-2.0.
+- Selected behavior: a pair written through the store tool carries no source
+  of its own, and that is kept apart from the display default `user`, so a
+  filter by source never sweeps up rows it should not. Donat expresses it as a
+  typed origin instead of a tag token: a stored pair is served with the
+  reserved source `agent`, and a knowledge file that claims `agent` is refused
+  at load.
+- No upstream source is copied.
+- First Donat test: donat-metadata
+  `knowledge::tests::agent_source_is_reserved_in_an_example`; donat-conformance
+  `mcp_stored_queries::validate_refuses_an_example_claiming_the_agent_source`.
+
 No source-level port is made by the records of this section; the translations
 are under "Source-level ports" below, and `THIRD_PARTY_NOTICES.md` carries
 their notice.
@@ -167,16 +220,20 @@ Rust, admitted under the rule at the top of this file. `WRENAI-CONTEXT` in
 written before their code, as the admission rule requires. PORT-2026-005 … 009
 were listed here as planned — source, hash and destination — before any of
 their code existed, and their full records were written in the same change as
-the code, which is as early as their adaptations could be stated. Every record
-names the test that failed first. Line ranges are against the commit named and
+the code, which is as early as their adaptations could be stated.
+PORT-2026-010 … 013 — the stored queries of
+[[api-surfaces/decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]]
+— were written here, each with its source, hash, destination and red test,
+before any of their code; a record whose code has not landed says **planned**.
+Every record names the test that failed first. Line ranges are against the commit named and
 were re-read at the source when the record was written; every file hash was
 re-taken from that checkout on 2026-11-28. The checkout was read and hashed
 only, never executed.
 
 Per the attribution rule in
 [[api-surfaces/decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]],
-this register, that decision and `THIRD_PARTY_NOTICES.md` are the only places
-that name the upstream. A Rust file holding translated code carries the single
+this register, that decision, decision 016 beside it and
+`THIRD_PARTY_NOTICES.md` are the only places that name the upstream. A Rust file holding translated code carries the single
 line `// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.`
 and nothing more specific.
 
@@ -545,14 +602,108 @@ they test, not before it, and are green evidence only.
   and the whole contract binary, `cargo test -p donat-conformance --test it -- --test-threads=8` — `test result: ok. 362 passed; 0 failed`.
 - Reviewer: pending — as PORT-2026-001
 
+### PORT-2026-010 — stored query dedupe
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/store.py:381-412 (`store_query`), 538-558
+  (`_existing_pairs_index`), 615-684 (`load_queries`: overwrite 634-640,
+  upsert 644-665, skip 667-684)
+  (SHA-256: e918732d1a90232966c8b895102ad29fbe29a18e23108dd2e40d854806742647)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/memory.rs (the store statement)
+- Adaptation: the three modes of `load_queries` are re-expressed as one SQL
+  statement over one caller's rows. *Upsert by question* is the only way a
+  pair is written: the same trimmed question, compared exactly, within one
+  `(role, subject, tenant)`, updates the live pair in place. *Skip an exact
+  pair* becomes "an identical call keeps no copy and only renews
+  `stored_at` and `expires_at`". *Overwrite by source* is not ported: there is
+  no bulk load. Added, with no counterpart upstream: the replaced call is kept
+  as one superseded row, and an earlier superseded row of the question is
+  removed; a ceiling per caller, at which the least recently stored pair is
+  evicted; an expiry; the registry's serving gate in a tenanted deployment.
+  The embedding (390-392) is not ported.
+- Red test: donat-conformance
+  `mcp_stored_queries::the_same_question_updates_in_place_and_keeps_one_previous_call`
+- Green evidence: **planned** — recorded when the statement lands.
+- Reviewer: pending — the independent review of the whole feature range
+  (CLAUDE.md, "Quality Review at Feature Completion")
+
+### PORT-2026-011 — knowledge file writer for dumped pairs
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/markdown.py:29 (`_MAX_SLUG_LEN`), 32-37
+  (`slugify`), 96-109 (`_resolve_slug`), 112-139 (`render_query_markdown`),
+  142-176 (`write_query_markdown`)
+  (SHA-256: d11221419a23b3ea4ce2503064aafd7ccc6fad386d29ae36d2275fe680e87154)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/memory_cli.rs (`slugify`, `resolve_slug`,
+  `render_example_file`, `write_example_file`)
+- Adaptation: used by `donat memory dump` at deploy time and never by a
+  request; the front matter is a knowledge example's (`question`, `tool`,
+  `arguments`, `roles`, `tags`, `source: stored query`); no `created_at`, no
+  `datasource`.
+- Red test: donat-server `memory_cli::tests::slug_matches_the_reference_rule`
+- Green evidence: **planned** — no code of this record exists yet.
+- Reviewer: pending — as PORT-2026-010
+
+### PORT-2026-012 — list, forget and dump of stored pairs
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/store.py:440-471 (`list_queries`), 481-503
+  (`forget_queries_by_ids`), 505-519 (`forget_queries_by_source`), 523-536
+  (`dump_queries`)
+  (SHA-256: e918732d1a90232966c8b895102ad29fbe29a18e23108dd2e40d854806742647);
+  core/wren/src/wren/memory/cli.py:825-844 (`list`), 903-967 (`forget`),
+  1018-1056 (`dump`)
+  (SHA-256: dc25b516369b3fbd486d306067109cda7da41c8a8e63ea6be2fbe30d2a1798f5)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/memory_cli.rs; crates/server/src/main.rs
+  (`MemoryCommand`)
+- Adaptation: an id is the row's uuid, where upstream's is a position that
+  shifts under concurrent writes; forget by subject, confirmed by repeating
+  it; no interactive mode; `--source` is the metadata source, as in every
+  other donat command; dump writes knowledge files, not one YAML document;
+  `load` is not ported.
+- Red test: donat-conformance
+  `mcp_stored_queries::memory_forget_by_subject_requires_confirmation_and_erases_every_role`
+- Green evidence: **planned** — no code of this record exists yet.
+- Reviewer: pending — as PORT-2026-010
+
+### PORT-2026-013 — when an agent stores a pair (prose)
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/skills_content/usage/SKILL.md:162-186
+  (SHA-256: 19cd8543d562cbb06a10e0b30fdf71ab5f8a32762badd5ace9500ca097031e1a);
+  core/wren/src/wren/skills_content/usage/references/memory.md:72-95
+  (SHA-256: 9bb6297d03dc5f4e8b8f40b73482c384a9049d6b4c77c166881f590dbb10b25f)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: the `store_query` description in
+  crates/server/src/mcp/context/memory.rs; later,
+  plugins/donat/skills/donat-api-surfaces/SKILL.md
+- Adaptation: prose, re-expressed for a tool call — store by default once a
+  call answered a clear question; not when it failed, the answer was wrong,
+  the call was exploratory, there was no question, or the user declined; the
+  question in the user's own words. No sentence is copied. The automatic
+  detection of an exploratory query is not ported: it reads SQL.
+- Red test: fixture
+  `fixtures/mcp/stored_queries/tools_list_store_query_user.yaml`
+- Green evidence: **planned** — recorded when the tool definition lands.
+- Reviewer: pending — as PORT-2026-010
+
 ### Not ported
 
 Recorded so that nobody ports them by assuming they were missed:
 `core/wren/src/wren/declared_defaults.py:185-198` (SHA-256:
 `8a346fd3df63d6bbae15786eb6953e38b00e835a7cbff092601d0b109c192a7a`), the
 Python twin of PORT-2026-001's source, read as a behaviour reference only;
-`slugify` at `core/wren/src/wren/memory/markdown.py:32-37`, because Donat
-writes no knowledge file at run time; and the paged schema index and the
+`slugify` at `core/wren/src/wren/memory/markdown.py:32-37` for any use by a
+request, because Donat writes no knowledge file at run time (PORT-2026-011
+plans it for the deploy-time `donat memory dump` only); the parsers and the
+index synchronisation of the same directory
+(`markdown.py:44-66`, `69-93`; `store.py:686-719`) and the `store` and `load`
+commands (`cli.py:396-439`, `1059-1158`), because Donat keeps no run-time
+files and no index, and `load` writes agent memory from a file, which is the
+reverse of the direction Donat allows; and the paged schema index and the
 id-resolving reader of `core/wren/src/wren/context_adapter.py` (619-629,
 1047-1180), which an earlier design planned to translate and the accepted one
 does not use.
