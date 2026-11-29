@@ -1199,15 +1199,33 @@ executed.
   screening, the session that may only change its password),
   crates/server/src/auth/config.rs (`DONAT_AUTH_PASSWORD_REQUIRE`,
   `DONAT_AUTH_PASSWORD_BREACH_CHECK`, `DONAT_AUTH_PASSWORD_BREACH_API`)
-- Adaptation: **planned, not landed** when this record was written; the
-  record is completed in the same change as the code. Decided before the code:
-  composition rules and screening are off by default (upstream: on), because
-  the login's existing rule is length only and screening sends a request to a
-  third party; the minimum length keeps donat's own default and floor; a
-  session that must change its password is refused everywhere but the
-  password change, the session report and sign-out, where upstream lists its
-  own three routes.
-- Red test: crates/conformance/tests/it/auth_login.rs (named when landed)
+- Adaptation: the record was written before the code (commit 71126d5, before
+  47b129b). The class checks keep their Unicode-aware rule: a letter or digit
+  of any script is alphanumeric, so an accented letter never counts as the
+  special character. Changed: composition rules and screening are off by
+  default (upstream: on), because the login's existing rule is length only and
+  screening sends a request to a third party; donat's own minimum length and
+  floor are kept; messages follow the login's lower-case sentences and keep
+  its error code `weak_password`, and a breached password is a new code
+  `breached_password`; the screening request goes through the engine's shared
+  HTTP client, its base address is configurable and must be https or
+  loopback; a lookup that failed at sign-in is not recorded, so the next
+  sign-in tries again (upstream records the time either way); setting a
+  password clears the last-check time; a session that must change its password
+  is refused everywhere but the password change, the session report and
+  sign-out (upstream lists its own three routes), and a password set by an
+  operator from the command line must be changed unless `--no-change-required`
+  is given. Not ported: bulk validation (`validate_passwords_bulk`) — the
+  engine sets one password at a time; offline-mode detection.
+- Red test: crates/conformance/tests/it/auth_login.rs —
+  `a_password_an_operator_set_must_be_changed_before_anything_else`,
+  `composition_rules_apply_only_where_a_deployment_names_them`,
+  `a_breached_password_is_refused_where_a_password_is_chosen`,
+  `a_password_found_breached_at_sign_in_must_be_changed` (red before 47b129b;
+  the fail-open case passed before screening existed, as it should)
+- Green evidence: on 47b129b, `cargo test -p donat-conformance --test it --
+  auth_login:: sso_login:: mcp_oauth::` — 70 passed, 0 failed;
+  `cargo test -p donat-server --lib` — 759 passed, 0 failed
 - Reviewer: pending — the independent review of the whole feature range
 
 ### Not ported

@@ -10,6 +10,7 @@
 //! always; the kinds of character it must include, only where a deployment
 //! names them; and not one known from a breach, only where a deployment turns
 //! the screening on ([`screen`]).
+// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 use std::num::NonZeroU32;
 

@@ -17,6 +17,7 @@
 //! roles somebody can end up with are the ones the deployment's metadata
 //! declares, and who may read or change `donat.auth_user` is an ordinary
 //! per-role permission on a table.
+// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 pub mod claims;
 pub mod cli;
