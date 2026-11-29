@@ -106,7 +106,7 @@ tests:
         expect:
           errors:
             - extensions:
-                path: $.selectionSet.update_donat_auth_user.args._set
+                path: $.selectionSet.update_donat_auth_user
                 code: validation-failed
               message: "field 'user_role' not found in type: 'donat_auth_user_set_input'"
       - graphql: '{ donat_auth_user { password_hash } }'

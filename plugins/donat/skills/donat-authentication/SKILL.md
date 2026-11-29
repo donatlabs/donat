@@ -241,6 +241,33 @@ application role in the id token (`roles`) is read as the role claim.
 becomes.** With a public provider and no domain restriction that is anybody
 with an account there. Leave it unset unless that is what you mean.
 
+### People from the company's identity provider: SCIM
+
+"New hires should appear on their own, and leavers lose access the day they
+leave" is SCIM 2.0, and it is one file plus permissions, never a sync job:
+
+```yaml
+# scim.yaml
+role: provisioner      # the role the provider's access key is issued for
+default_role: employee # optional: the role a person it creates is given
+```
+
+Then grant `provisioner` permissions on `donat.auth_user` like any table's:
+select `user_id, user_email, user_alias, user_role, blocked, created_at,
+updated_at` with `allow_aggregations: true`, insert and update
+`user_email, user_alias, blocked` (plus `user_role` on insert when
+`default_role` is set), and delete if the provider may remove people. Write
+the `_test.yaml` that proves it cannot write `user_role` on update or read
+`password_hash`. The provider is given `https://<host>/scim/v2` and a key
+from `donat auth user --email scim@… --role provisioner` then `donat auth key
+--email scim@… --name <provider>`.
+
+What the engine does, none of which you declare: `active: false` blocks the
+row and ends the person's sessions at once; passwords are never set over
+SCIM; groups and bulk are not served; only `provisioner` is answered, even if
+another role can write the same table. `validate` refuses a role that cannot
+read a User or count them, and a `default_role` it cannot give.
+
 ### What a session is
 
 One person, **one role**, for `DONAT_AUTH_SESSION_DURATION` (default `24h`).
