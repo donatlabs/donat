@@ -850,6 +850,36 @@ fn an_operator_issues_a_key_for_a_service_account_from_the_command_line() {
 
 /// A key carries the role its row held; a role the metadata does not declare
 /// is refused at use, like any session for it.
+/// Changing the password is the person's, like every other change to the
+/// account: a key that knows the current password is still not the person,
+/// and is refused — sent as a bearer or dressed as a cookie.
+#[test]
+fn a_key_cannot_change_its_owners_password() {
+    let s = suite("auth_keys_password");
+    let base = s.base_url();
+    let cookie = signed_in(&s, &base, "ada@example.test");
+    let (_, key) = created(&base, &cookie, &json!({ "name": "script" }));
+    let change = json!({
+        "current_password": PASSWORD,
+        "new_password": "a brand new long password"
+    });
+    for (name, value) in [
+        ("authorization", format!("Bearer {key}")),
+        ("cookie", format!("{COOKIE}={key}")),
+    ] {
+        let refused = client()
+            .post(format!("{base}/auth/password"))
+            .header(name, &value)
+            .json(&change)
+            .send()
+            .expect("the engine responds");
+        assert_eq!(refused.status().as_u16(), 401, "{name}");
+    }
+    // The password is unchanged, and the key still works.
+    assert!(answers(&base, &key));
+    let _ = sign_in(&base, "ada@example.test");
+}
+
 #[test]
 fn a_key_for_a_role_nothing_declares_is_refused() {
     let s = suite("auth_keys_undeclared");

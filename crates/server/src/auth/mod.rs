@@ -1117,12 +1117,19 @@ pub async fn change_password(
             "this deployment does not sign anybody in with a password",
         );
     };
-    let Some(Ok(own)) = resolve_for_password_change(&state, &headers).await else {
-        return refusal(
-            StatusCode::UNAUTHORIZED,
-            "not_signed_in",
-            "sign in to change a password",
-        );
+    // A session the person signed in for — the restricted one that must
+    // change its password included — and never one an application or a
+    // program holds: knowing the current password does not make an access key
+    // or a connected application the person.
+    let own = match resolve_for_password_change(&state, &headers).await {
+        Some(Ok(own)) if own.client.is_none() && own.key.is_none() => own,
+        _ => {
+            return refusal(
+                StatusCode::UNAUTHORIZED,
+                "not_signed_in",
+                "sign in to change a password",
+            );
+        }
     };
     let now = now_seconds();
     let key = format!("password-change:{}", own.user_id);
