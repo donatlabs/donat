@@ -390,3 +390,118 @@ fn a_for_step_does_not_nest() {
     let raw = json!({"for": [1], "do": [{"for": [2], "do": []}]});
     assert!(crate::model::Step::parse(raw).is_err());
 }
+
+// ---------------------------------------------------- HTTP-step capture
+
+#[test]
+fn a_captured_member_matches_whatever_the_engine_chose() {
+    let raw = json!({
+        "url": "/mcp",
+        "body": {"params": {"name": "mark_pet_sold"}},
+        "capture": {
+            "call_id": "/result/structuredContent/approval/id",
+            "expires_at": "/result/structuredContent/approval/expires_at"
+        },
+        "response": {"result": {"structuredContent": {"approval": {
+            "id": "${call_id}", "status": "pending", "expires_at": "${expires_at}"
+        }}}}
+    });
+    let mut vars = BTreeMap::new();
+    let step = crate::model::substitute_http_step(&raw, &vars).unwrap();
+    let capture = crate::model::http_capture(&step).unwrap();
+    for id in [
+        "0b5e6a0e-3d0c-4b8e-9a51-2f0f6c1d7e42",
+        "11111111-2222-4333-8444-555555555555",
+    ] {
+        let actual = json!({"result": {"structuredContent": {"approval": {
+            "id": id, "status": "pending", "expires_at": "2026-12-06T10:00:00Z"
+        }}}});
+        let expected =
+            crate::model::bind_captured(&step["response"], &actual, &capture, &mut vars).unwrap();
+        assert!(response_matches(&expected, &actual, None), "{expected}");
+        assert_eq!(vars["call_id"], json!(id));
+    }
+    // Every other member is still compared exactly.
+    let refused = json!({"result": {"structuredContent": {"approval": {
+        "id": "x", "status": "executed", "expires_at": "2026-12-06T10:00:00Z"
+    }}}});
+    let expected =
+        crate::model::bind_captured(&step["response"], &refused, &capture, &mut vars).unwrap();
+    assert!(!response_matches(&expected, &refused, None));
+}
+
+#[test]
+fn a_reference_to_a_name_nothing_captures_is_still_an_error() {
+    let vars = BTreeMap::new();
+    let raw = json!({
+        "url": "/mcp",
+        "capture": {"call_id": "/result/structuredContent/approval/id"},
+        "response": {"result": {"structuredContent": {"id": "${other}"}}}
+    });
+    let error = crate::model::substitute_http_step(&raw, &vars).unwrap_err();
+    assert!(
+        format!("{error}").contains("`other` is neither declared"),
+        "{error}"
+    );
+    // Outside the response, the step's own name is not yet known.
+    let raw = json!({
+        "url": "/mcp",
+        "capture": {"call_id": "/result/structuredContent/approval/id"},
+        "body": {"id": "${call_id}"}
+    });
+    assert!(crate::model::substitute_http_step(&raw, &vars).is_err());
+    // A pointer is a pointer.
+    let raw = json!({"url": "/mcp", "capture": {"call_id": "result.id"}});
+    let error = crate::model::http_capture(&raw).unwrap_err();
+    assert!(
+        format!("{error}").contains("is not a JSON pointer"),
+        "{error}"
+    );
+    // A value the response does not hold is named.
+    let mut vars = BTreeMap::new();
+    let capture = BTreeMap::from([("call_id".to_string(), "/result/id".to_string())]);
+    let error =
+        crate::model::bind_captured(&json!({}), &json!({"result": {}}), &capture, &mut vars)
+            .unwrap_err();
+    assert!(
+        format!("{error}").contains("no value at /result/id"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_captured_value_is_substituted_in_a_later_step() {
+    let mut vars = BTreeMap::new();
+    let capture = BTreeMap::from([(
+        "call_id".to_string(),
+        "/result/structuredContent/approval/id".to_string(),
+    )]);
+    let actual = json!({"result": {"structuredContent": {"approval": {"id": "abc"}}}});
+    crate::model::bind_captured(&json!({}), &actual, &capture, &mut vars).unwrap();
+    let later = json!({
+        "url": "/mcp",
+        "body": {"params": {"name": "approve_call", "arguments": {"id": "${call_id}"}}},
+        "response": {"result": {"structuredContent": {"id": "${call_id}", "note": "request ${call_id}"}}}
+    });
+    let step = crate::model::substitute_http_step(&later, &vars).unwrap();
+    assert_eq!(step["body"]["params"]["arguments"]["id"], json!("abc"));
+    assert_eq!(
+        step["response"]["result"]["structuredContent"]["id"],
+        json!("abc")
+    );
+    assert_eq!(
+        step["response"]["result"]["structuredContent"]["note"],
+        json!("request abc")
+    );
+    // A step that captures a name again binds it afresh from its response,
+    // and its request still uses the value captured before.
+    let again = json!({
+        "url": "/mcp",
+        "body": {"id": "${call_id}"},
+        "capture": {"call_id": "/result/id"},
+        "response": {"result": {"id": "${call_id}"}}
+    });
+    let step = crate::model::substitute_http_step(&again, &vars).unwrap();
+    assert_eq!(step["body"]["id"], json!("abc"));
+    assert_eq!(step["response"]["result"]["id"], json!("${call_id}"));
+}
