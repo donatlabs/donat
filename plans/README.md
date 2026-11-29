@@ -11,6 +11,7 @@ capabilities that shipped.
 | [001](001-subscription-multiplexing.md) | Multiplex live-query subscriptions | M or L, by fork | TODO — needs a decision | sqlgen parameterisation, if Fork B |
 | [002](002-json-schema-for-metadata.md) | Publish a JSON Schema for the metadata | M | TODO | — |
 | [003](003-the-journal-served-through-its-own-rules.md) | Serve the Process journal through the engine's own permissions | S–M | TODO — spike first | — |
+| [004](004-advertised-not-built.md) | Features the README and the site describe that are not built yet | per row | TODO — the README already claims them | — |
 
 ## Suggested order
 
