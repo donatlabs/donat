@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-GROUPS = {"auth": "Outside the panel", "data": "Data", "shell": "Shell and account"}
+GROUPS = {"auth": "Outside the panel", "data": "Data", "agent": "Agent", "shell": "Shell and account"}
 
 
 def main() -> None:

@@ -14,6 +14,10 @@ import { ResourceCreateBody } from './pages/resources/create';
 import { ResourceEditBody } from './pages/resources/edit';
 import { ResourceListBody } from './pages/resources/list';
 import { ResourceShowBody } from './pages/resources/show';
+import { ApprovalsScreen } from './panel/agent-approvals';
+import { KnowledgeScreen } from './panel/agent-knowledge';
+import { MemoryScreen } from './panel/agent-memory';
+import { NumbersScreen } from './panel/agent-numbers';
 
 /**
  * Routing. The hand-written routes are the ones about a session — signing in,
@@ -100,6 +104,15 @@ export function AppRoutes(): ReactElement {
         {/* Inside the shell: it is about a session, and the shell is what
             establishes that there is one. */}
         <Route path="/account" element={<AccountScreen />} />
+        {/*
+          The agent screens: what the engine's MCP tools answer the signed-in
+          person, asked over /mcp with their own session. Each screen checks
+          `tools/list` itself, so a role sent to one it is not given is told so.
+        */}
+        <Route path="/agent/knowledge" element={<KnowledgeScreen />} />
+        <Route path="/agent/memory" element={<MemoryScreen />} />
+        <Route path="/agent/numbers" element={<NumbersScreen />} />
+        <Route path="/agent/approvals" element={<ApprovalsScreen />} />
         {resourceRoutes.map((descriptor) => (
           <Route
             key={`${descriptor.resource}:${descriptor.action}`}

@@ -56,12 +56,12 @@ describe('the design system is the only source of the look', () => {
    */
   it('names, on every screen, the design-system block it follows', () => {
     const screens = files.filter(({ path }) =>
-      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|components\/auth-card\.tsx|layout\/app-shell\.tsx)$/.test(path),
+      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-(knowledge|memory|numbers|approvals)\.tsx|components\/auth-card\.tsx|layout\/app-shell\.tsx)$/.test(path),
     );
-    expect(screens.length).toBeGreaterThan(8);
+    expect(screens.length).toBeGreaterThan(12);
     // A block name as DS Manager lists it (`list_blocks`): category, dash, number.
     const block =
-      /\b(?:account|app-shell|card|description-list|dialog|empty-section|form|list|navbar|page-header|section|section-header|settings|sign-in|sign-up|table|table-header|view)-\d+\b/;
+      /\b(?:account|app-shell|card|description-list|dialog|empty-section|form|list|navbar|page-header|section|section-header|settings|sign-in|sign-up|table|table-header|view|workspace)-\d+\b/;
     const unnamed = screens.filter(({ text }) => !block.test(text)).map(({ path }) => path);
     expect(unnamed).toEqual([]);
   });
