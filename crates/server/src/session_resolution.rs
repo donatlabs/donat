@@ -152,7 +152,14 @@ impl SessionResolution {
         // A request for approval, and a decision, belong to a person: the role
         // every unauthenticated request runs as may be neither a requester nor
         // an approver of a supervised tool.
-        crate::mcp::unauthorized_approval_role(metadata, self.unauthorized_role.as_deref())
+        if let Some(problem) =
+            crate::mcp::unauthorized_approval_role(metadata, self.unauthorized_role.as_deref())
+        {
+            return Some(problem);
+        }
+        // The journal is read by a person: the role every unauthenticated
+        // request runs as may not read it.
+        crate::journal::unauthorized_journal_role(metadata, self.unauthorized_role.as_deref())
     }
 }
 

@@ -194,6 +194,9 @@ pub struct Drained {
     pub requests: bool,
     /// Every background worker finished the item it held.
     pub workers: bool,
+    /// What runs once the requests are answered (the journal's last flush)
+    /// finished.
+    pub after_requests: bool,
 }
 
 /// Run `server` until it ends, and once `stopping` fires give it and the
@@ -205,14 +208,21 @@ pub struct Drained {
 /// make a stop last the readiness delay plus however long the slowest request
 /// took plus the grace — a sum no orchestrator's grace period can be sized
 /// against.
-pub async fn drain<S>(
+///
+/// `after_requests` runs once the requests in flight are answered (or the
+/// grace runs out on them), beside the workers' wait and under the same
+/// deadline: the calls those last requests made are written, and a worker
+/// slow to drain cannot cost them.
+pub async fn drain<S, A>(
     server: S,
     stopping: &CancellationToken,
     grace: Duration,
     workers: &TaskTracker,
+    after_requests: A,
 ) -> std::io::Result<Drained>
 where
     S: Future<Output = std::io::Result<()>>,
+    A: Future<Output = ()>,
 {
     tokio::pin!(server);
     let (deadline, requests) = tokio::select! {
@@ -235,10 +245,15 @@ where
             }
         }
     };
-    let workers = tokio::time::timeout_at(deadline, workers.wait())
-        .await
-        .is_ok();
-    Ok(Drained { requests, workers })
+    let (workers, after_requests) = tokio::join!(
+        tokio::time::timeout_at(deadline, workers.wait()),
+        tokio::time::timeout_at(deadline, after_requests),
+    );
+    Ok(Drained {
+        requests,
+        workers: workers.is_ok(),
+        after_requests: after_requests.is_ok(),
+    })
 }
 
 #[cfg(test)]
@@ -284,14 +299,21 @@ mod tests {
         };
         stopping.cancel();
         let started = tokio::time::Instant::now();
-        let drained = drain(server, &stopping, Duration::from_secs(15), &workers)
-            .await
-            .expect("the server did not fail");
+        let drained = drain(
+            server,
+            &stopping,
+            Duration::from_secs(15),
+            &workers,
+            tokio::time::sleep(Duration::from_secs(60)),
+        )
+        .await
+        .expect("the server did not fail");
         assert_eq!(
             drained,
             Drained {
                 requests: false,
-                workers: false
+                workers: false,
+                after_requests: false
             }
         );
         assert_eq!(started.elapsed(), Duration::from_secs(15));
@@ -315,14 +337,21 @@ mod tests {
         };
         stopping.cancel();
         let started = tokio::time::Instant::now();
-        let drained = drain(server, &stopping, Duration::from_secs(15), &workers)
-            .await
-            .expect("the server did not fail");
+        let drained = drain(
+            server,
+            &stopping,
+            Duration::from_secs(15),
+            &workers,
+            tokio::time::sleep(Duration::from_millis(500)),
+        )
+        .await
+        .expect("the server did not fail");
         assert_eq!(
             drained,
             Drained {
                 requests: true,
-                workers: true
+                workers: true,
+                after_requests: true
             }
         );
         assert_eq!(started.elapsed(), Duration::from_secs(2));

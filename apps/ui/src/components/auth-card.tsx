@@ -61,7 +61,7 @@ export function FormError({
 }): ReactElement | null {
   if (!children) return null;
   return (
-    <p role="alert" className="text-sm font-medium text-destructive" data-testid={testId}>
+    <p role="alert" id={testId} className="text-sm font-medium text-destructive" data-testid={testId}>
       {children}
     </p>
   );

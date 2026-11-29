@@ -646,6 +646,20 @@ pub async fn execute_full(
     relay: bool,
     headers: &axum::http::HeaderMap,
 ) -> (axum::http::StatusCode, Json) {
+    let answer = execute_full_unobserved(state, session, body, relay, headers).await;
+    // A call the journal is observing — an MCP tool that runs GraphQL —
+    // learns which kind of refusal its own words stand for.
+    crate::journal::observe(&answer.1);
+    answer
+}
+
+async fn execute_full_unobserved(
+    state: &SharedState,
+    session: &Session,
+    body: &Json,
+    relay: bool,
+    headers: &axum::http::HeaderMap,
+) -> (axum::http::StatusCode, Json) {
     let Some(query) = body.get("query").and_then(Json::as_str) else {
         return ok(error_json(
             "validation-failed",
@@ -3141,6 +3155,7 @@ mod tests {
     fn shared_state(engine: Arc<Engine>) -> SharedState {
         Arc::new(AppState {
             rate_limiter: Default::default(),
+            call_journal: Default::default(),
             engine: tokio::sync::RwLock::new(engine),
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: "postgres://unused".to_string(),

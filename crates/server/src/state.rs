@@ -422,6 +422,9 @@ pub struct AppState {
     pub external_base_url: String,
     /// Counted per role and tenant, per replica. See `ratelimit`.
     pub rate_limiter: crate::ratelimit::RateLimiter,
+    /// The calls waiting to be written to the journal, per replica. Empty and
+    /// never written where the deployment keeps none. See `journal`.
+    pub call_journal: Arc<crate::journal::CallJournal>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -706,6 +709,9 @@ pub struct Engine {
     /// calls wait on, who may decide them, and where they are kept. Compiled,
     /// and proven, with the snapshot; empty without `mcp.yaml`.
     pub(crate) mcp_supervision: Arc<crate::mcp::SupervisionCatalog>,
+    /// What the snapshot journals, and where: nothing without `journal:` in
+    /// `mcp.yaml`.
+    pub(crate) journal: Option<Arc<crate::journal::JournalStore>>,
 }
 
 /// Stages 1-7 of Process candidate construction. The value contains only
@@ -720,6 +726,7 @@ pub struct PureEngineCandidate {
     pub compiled: Option<Arc<CompiledMultiSourceSchema>>,
     mcp_context: Arc<crate::mcp::ContextCatalog>,
     mcp_supervision: Arc<crate::mcp::SupervisionCatalog>,
+    journal: Option<Arc<crate::journal::JournalStore>>,
 }
 
 impl PureEngineCandidate {
@@ -847,6 +854,17 @@ fn compile_mcp_supervision(
         })
 }
 
+/// What the snapshot journals — or why the deployment cannot keep the journal
+/// it declares.
+fn compile_journal(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+) -> Result<Option<Arc<crate::journal::JournalStore>>, PlanError> {
+    crate::journal::JournalStore::compile(metadata, catalogs)
+        .map(|store| store.map(Arc::new))
+        .map_err(|problem| PlanError::validation("$.mcp.journal", problem))
+}
+
 /// Compile one all-or-nothing serving candidate in dependency order without
 /// touching a database or publishing mutable state.
 pub fn compile_pure_engine_candidate(
@@ -910,6 +928,7 @@ pub fn compile_pure_engine_candidate(
         rule_catalog.as_ref(),
         compiled.as_deref().expect("the schema was compiled above"),
     )?;
+    let journal = compile_journal(metadata, catalogs)?;
 
     Ok(PureEngineCandidate {
         rule_catalog,
@@ -920,6 +939,7 @@ pub fn compile_pure_engine_candidate(
         compiled,
         mcp_context,
         mcp_supervision,
+        journal,
     })
 }
 
@@ -957,6 +977,7 @@ impl Engine {
             remote_permission_schemas,
             mcp_context: Arc::default(),
             mcp_supervision: Arc::default(),
+            journal: None,
         }
     }
 
@@ -1008,6 +1029,7 @@ impl Engine {
         let mcp_context = compile_mcp_context(&metadata, &catalogs)?;
         let mcp_supervision =
             compile_mcp_supervision(&metadata, &catalogs, rule_catalog.as_ref(), &compiled)?;
+        let journal = compile_journal(&metadata, &catalogs)?;
         let allowed_queries = compile_allowed_queries(&metadata);
         let rest_queries = crate::rest::compile_saved_queries(&metadata);
         let remote_permission_schemas = crate::remote::compile_permission_schemas(&metadata);
@@ -1026,6 +1048,7 @@ impl Engine {
             remote_permission_schemas,
             mcp_context,
             mcp_supervision,
+            journal,
         })
     }
 
@@ -1054,6 +1077,7 @@ impl Engine {
             remote_permission_schemas,
             mcp_context: candidate.mcp_context,
             mcp_supervision: candidate.mcp_supervision,
+            journal: candidate.journal,
         }
     }
 }
@@ -2202,6 +2226,7 @@ mod snapshot_tests {
     fn state(engine: Engine) -> AppState {
         AppState {
             rate_limiter: Default::default(),
+            call_journal: Default::default(),
             engine: RwLock::new(Arc::new(engine)),
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: "sqlite::memory:".to_string(),

@@ -1,6 +1,6 @@
 ---
 name: donat-api-surfaces
-description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), making an agent's call wait for a person's approval or letting it preview a change, or deciding which surfaces to mount.
+description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), making an agent's call wait for a person's approval or letting it preview a change, keeping a journal of who called what and counting calls per person, team and tool, or deciding which surfaces to mount.
 ---
 
 # GraphQL, REST and MCP
@@ -806,6 +806,91 @@ tests:
 - with `tenancy.yaml`: an approver of another tenant is listed nothing and
   cannot approve.
 
+### Who called what: `journal:`
+
+"Show me who called what, when, and whether it worked", "how many calls per
+person, per team, per tool" — the first thing a platform team asks. It is one
+block of `mcp.yaml`, and nothing else to declare:
+
+| The analyst says | You write |
+|---|---|
+| "Keep a record of every call." | `journal: {}` |
+| "Each member of staff can see their own calls." | `- { role: staff, rows: own }` under `journal.permissions` |
+| "A manager sees everybody's calls, and the totals." | `- { role: manager, rows: shared }` |
+| "Count per team." (the team is a claim of the token) | `record: [X-Donat-Team-Id]` |
+| "Keep three months." | `retention_days: 90` (30 when left out) |
+
+```yaml
+# mcp.yaml
+journal:
+  permissions:
+    - { role: staff, rows: own }        # reads back their own calls
+    - { role: manager, rows: shared }   # reads every call of the tenant
+  record: [X-Donat-Team-Id]
+  retention_days: 90
+```
+
+- **Every call is journalled once the block exists** — every MCP tool call,
+  GraphQL operation and REST call, under the role, the person
+  (`journal.subject`, `X-Donat-User-Id` by default), the tenant and the
+  `record`ed session values of the verified session. What was called, when,
+  how long, and `ok` / `refused` / `error` with the error code. **Never what a
+  call asked or returned** — do not promise an analyst "we keep what the agent
+  searched for". A request no token or hook authenticated is not journalled.
+- The block publishes three read-only tools to the roles it names:
+  `list_calls` (filters `from`, `to`, `tool`, `subject`, `role`, `surface`,
+  `status`; pages with `after` in and `next` out), `call_totals` (`by` up to
+  three of `person`, `role`, `tool`, `surface`, `status`, `day`, or a
+  `record`ed variable such as `x-donat-team-id`) and `describe_journal`
+  (retention, what is recorded, who reads it). A role not listed gets none of
+  them — the tool is "unknown" to it.
+- `rows: own` is the caller's own calls and needs a session naming the person;
+  `rows: shared` is every call in the caller's tenant. **The tenant is always
+  applied**: a `shared` manager of one tenant never sees another's calls. List
+  every reader by its exact role name; an inherited role is listed itself.
+- With `unbounded_permissions: declared` in `permissions.yaml`, a `shared`
+  reader says why: `- { role: manager, rows: shared, unbounded: operator }`.
+  `unbounded:` on an `own` reader is refused.
+- Never name the role unauthenticated requests run as
+  (`DONAT_GRAPHQL_UNAUTHORIZED_ROLE`): the engine refuses to start. Never track
+  `donat.call_log` in `databases/`: the load is refused.
+- The table is created by the engine's migrations (`donat migrate
+  --migrations-dir /usr/share/donat/migrations`); `donat validate` refuses the
+  block without it. With `tenancy.yaml`, `donat tenancy export` / `erase`
+  carry a tenant's journal.
+- It is a journal, not a guaranteed audit trail: calls are written about once
+  a second, a crashed replica loses up to that second, and a queue over its
+  budget drops its oldest calls and says so in the log.
+
+**The tests are in `mcp_test.yaml`.** Calls are written about a second later,
+so wait for the first row before reading it, and filter what you list by
+`tool:` so the reading calls do not count themselves:
+
+```yaml
+  - name: a member of staff reads back their own calls, and a colleague's are not shown
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: staff, X-Donat-User-Id: alice }
+        body: { jsonrpc: "2.0", id: 1, method: tools/call,
+                params: { name: catalogue_search, arguments: { limit: 1 } } }
+      - await: { row: donat.call_log }
+      - sql: select operation, role, subject, status from donat.call_log
+        expect: [{ operation: catalogue_search, role: staff, subject: alice, status: ok }]
+      - url: /mcp
+        headers: { X-Donat-Role: staff, X-Donat-User-Id: bob }      # same role, another person
+        body: { jsonrpc: "2.0", id: 2, method: tools/call,
+                params: { name: list_calls, arguments: { tool: catalogue_search } } }
+        response: { jsonrpc: "2.0", id: 2,
+                    result: { isError: false, structuredContent: { calls: [], next: null } } }
+```
+
+`scripts/check_app_tests.py` refuses a `journal:` with no test that calls
+`list_calls`. Write these cases: the caller is listed their own call (capture `id`,
+`started_at`, `duration_ms`); a colleague in an `own` role is listed nothing;
+a `shared` role counts it with `call_totals`; a role not named is refused
+`list_calls` and its refusal is journalled as `refused`; with `tenancy.yaml`,
+a `shared` reader of another tenant is listed nothing.
+
 ## The publishing checklist
 
 1. The permission exists and is right — publication does not grant anything.
@@ -831,6 +916,9 @@ tests:
    the approver's role is in the command's `permissions`.
 9. `mcp_test.yaml` proves the person who asked cannot approve their own call,
    even in the approver's role, and that the other route to the write is shut.
+10. For a journal: every reader is named with `rows: own` or `shared`, the
+    unauthenticated role is not among them, and `mcp_test.yaml` proves an
+    `own` reader is not shown a colleague's calls.
 
 ## Files to read
 
@@ -848,4 +936,7 @@ tests:
 - `examples/petshop-mcp/metadata/{rules,commands}.yaml` and the `approval:` and
   `preview:` entries of its `mcp.yaml` — a sale that waits for a manager, with
   `mcp_test.yaml` beside it
-- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context,mcp_metrics,mcp_supervision}.rs`
+- the `journal:` entry of `examples/petshop-mcp/metadata/mcp.yaml` and its two
+  cases at the end of `mcp_test.yaml` — staff read their own calls, a manager
+  everybody's, a customer none
+- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context,mcp_metrics,mcp_supervision,mcp_journal}.rs`

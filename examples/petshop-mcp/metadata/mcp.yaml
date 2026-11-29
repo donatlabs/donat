@@ -112,3 +112,23 @@ metrics:
 # call runs as the caller, under the caller's permissions, and is undone.
 preview:
   permissions: [staff]
+
+# "Who called what, when, and how it ended." This section keeps one row per
+# call into the shop — every tool call, GraphQL operation and REST call —
+# in the engine's own table, donat.call_log: the role, the person, the tool,
+# how long it took and whether it was answered, refused or failed. It never
+# keeps what a call asked or what it returned. Calls older than 90 days are
+# removed.
+#
+# It also gives the roles it names three read-only tools: list_calls,
+# call_totals and describe_journal. A member of staff reads back their own
+# calls (`rows: own`); a manager reads everybody's (`rows: shared`).
+# `customer` and `anonymous` are left out: a shopper's assistant reads no
+# journal, its own calls included.
+journal:
+  permissions:
+    - role: staff
+      rows: own
+    - role: manager
+      rows: shared
+  retention_days: 90

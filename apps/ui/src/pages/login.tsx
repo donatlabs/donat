@@ -62,10 +62,13 @@ export default function LoginPage(): ReactElement {
     setError('');
     setBusy(true);
     try {
-      await passwordLogin({ email, password });
+      const signed = await passwordLogin({ email, password });
       // The whole page, not a route change: the shell and everything it
-      // cached belong to whoever was — or was not — signed in before.
-      window.location.assign(from);
+      // cached belong to whoever was — or was not — signed in before. A
+      // password somebody else knows is changed before anything else.
+      window.location.assign(
+        signed.passwordChangeRequired ? `/password?redirect=${encodeURIComponent(from)}` : from,
+      );
     } catch (cause: unknown) {
       setPassword('');
       setError(explainFailure(cause));

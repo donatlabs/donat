@@ -35,6 +35,7 @@ use donat_schema::Session;
 use crate::{gql, state::SharedState};
 
 mod context;
+mod journal;
 mod metrics;
 mod supervision;
 pub(crate) mod tenant_gate;
@@ -634,6 +635,7 @@ pub async fn dispatch(
             mcp_json_response(StatusCode::OK, rpc_result(id, json!({ "tools": tools })))
         }
         "tools/call" => {
+            let started = crate::journal::CallStart::now();
             // Role is mandatory, exactly like /v1/graphql. An auth failure is
             // surfaced as a JSON-RPC invalid-params error carrying the engine
             // error body.
@@ -645,7 +647,20 @@ pub async fn dispatch(
                 }
             };
             let params = req.get("params").cloned().unwrap_or(Json::Null);
-            let result = call_tool(&state, &session, &headers, &params).await;
+            // Every call is journalled once, here, under the session that made
+            // it — whatever tool answers it, and whatever GraphQL it runs.
+            let (result, observed) =
+                crate::journal::observing(call_tool(&state, &session, &headers, &params)).await;
+            crate::journal::record_mcp(
+                &state,
+                &session,
+                &started,
+                &headers,
+                params.get("name").and_then(Json::as_str),
+                &result,
+                observed,
+            )
+            .await;
             mcp_json_response(StatusCode::OK, rpc_result(id, result))
         }
         _ => mcp_json_response(StatusCode::OK, rpc_error(id, -32601, "method not found")),
@@ -2303,6 +2318,8 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         tools.push(supervision::approve_call_def());
         tools.push(supervision::reject_call_def());
     }
+    // Then the journal's tools, for a role `journal:` names.
+    tools.extend(journal::tool_defs(&engine, &session.role));
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
@@ -2764,6 +2781,10 @@ async fn call_configured_tool(
     // What became of the calls that waited for a person: read from, and
     // decided in, the database.
     if let Some(result) = supervision::call_decision(state, session, name, params).await {
+        return result;
+    }
+    // Who called what: read from the journal, for a role `journal:` names.
+    if let Some(result) = journal::call(state, session, name, params).await {
         return result;
     }
     // What an agent stores is kept in the database. The context tool that
@@ -5002,6 +5023,7 @@ mod tests {
         .expect("MCP engine snapshot compiles");
         Arc::new(crate::state::AppState {
             rate_limiter: Default::default(),
+            call_journal: Default::default(),
             engine: tokio::sync::RwLock::new(Arc::new(engine)),
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: url,

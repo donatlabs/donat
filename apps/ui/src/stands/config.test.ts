@@ -10,8 +10,9 @@ describe('stands from configuration', () => {
     expect(stand.graphqlUrl).toBe('/v1/graphql');
     expect(stand.role).toBe('admin');
     // The platform's question is who can get in, and by default the answer
-    // is the engine's own: its users, and the invitations that let one in.
-    expect(stand.resources.map((r) => r.name)).toEqual(['users', 'invitations']);
+    // is the engine's own: its users, the invitations that let one in, and
+    // the journal of what happened to their accounts.
+    expect(stand.resources.map((r) => r.name)).toEqual(['users', 'invitations', 'journal']);
   });
 
   it('takes whatever the deployment calls its operator role', () => {

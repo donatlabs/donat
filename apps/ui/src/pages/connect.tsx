@@ -81,6 +81,13 @@ export default function ConnectPage(): ReactElement {
         auth.signIn(`${location.pathname}${location.search}`);
         return;
       }
+      // A session good only for choosing a new password chooses it first.
+      if (session.passwordChangeRequired) {
+        window.location.assign(
+          `/password?redirect=${encodeURIComponent(`${location.pathname}${location.search}`)}`,
+        );
+        return;
+      }
       try {
         const request = await describeConnection(search);
         if (!cancelled) setStage({ kind: 'ready', request, session, search });

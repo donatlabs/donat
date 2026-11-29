@@ -225,23 +225,64 @@ pub async fn dispatch(
         }
     };
 
-    let query_params = parse_query_string(raw_query.as_deref().unwrap_or(""));
+    let started = crate::journal::CallStart::now();
+    let (status, answer) = answer(
+        &state,
+        &endpoint,
+        &compiled_query,
+        &session,
+        raw_query.as_deref(),
+        &headers,
+        &body,
+        &path_params,
+    )
+    .await;
+    // One row per call of an endpoint, under the session it ran as.
+    crate::journal::record_rest(
+        &state,
+        &session,
+        &started,
+        &headers,
+        &endpoint.name,
+        status,
+        answer.as_ref(),
+    )
+    .await;
+    match answer {
+        Some(body) => (status, axum::Json(body)).into_response(),
+        None => status.into_response(),
+    }
+}
+
+/// What one call of `endpoint`, as `session`, is answered: a status and a
+/// JSON body, or no body at all.
+#[allow(clippy::too_many_arguments)]
+async fn answer(
+    state: &SharedState,
+    endpoint: &RestEndpoint,
+    compiled_query: &CompiledRestQuery,
+    session: &donat_schema::Session,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    path_params: &HashMap<String, String>,
+) -> (StatusCode, Option<Json>) {
+    let query_params = parse_query_string(raw_query.unwrap_or(""));
 
     // Parsed only now, after verification. Everything above sees bytes.
     let parsed_body: Option<Json> = if body.is_empty() {
         None
     } else {
-        match serde_json::from_slice(&body) {
+        match serde_json::from_slice(body) {
             Ok(value) => Some(value),
             Err(error) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    axum::Json(rest_error(
+                    Some(rest_error(
                         "validation-failed",
                         format!("request body is not valid JSON: {error}"),
                     )),
-                )
-                    .into_response();
+                );
             }
         }
     };
@@ -264,7 +305,7 @@ pub async fn dispatch(
                 })
             });
             if !matched {
-                return StatusCode::NO_CONTENT.into_response();
+                return (StatusCode::NO_CONTENT, None);
             }
         }
     }
@@ -275,7 +316,7 @@ pub async fn dispatch(
 
     let variables = match build_variables(
         &compiled_query.variable_definitions,
-        &path_params,
+        path_params,
         &query_params,
         &body_obj,
     ) {
@@ -283,9 +324,8 @@ pub async fn dispatch(
         Err(msg) => {
             return (
                 StatusCode::BAD_REQUEST,
-                axum::Json(rest_error("bad-request", msg)),
-            )
-                .into_response();
+                Some(rest_error("bad-request", msg)),
+            );
         }
     };
 
@@ -296,11 +336,11 @@ pub async fn dispatch(
     });
 
     let (status, resp) = gql::execute_preparsed_full(
-        &state,
-        &session,
+        state,
+        session,
         &gql_body,
         false,
-        &headers,
+        headers,
         &compiled_query.document,
     )
     .await;
@@ -310,9 +350,9 @@ pub async fn dispatch(
     if resp.get("errors").is_none()
         && let Some(data) = resp.get("data")
     {
-        return (StatusCode::OK, axum::Json(data.clone())).into_response();
+        return (StatusCode::OK, Some(data.clone()));
     }
-    (status, axum::Json(resp)).into_response()
+    (status, Some(resp))
 }
 
 /// The declared GraphQL scalar kind a request value must be coerced to.

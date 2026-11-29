@@ -524,6 +524,27 @@ fn validate_refuses_store_query_published_to_the_unauthorized_role() {
     );
 }
 
+/// The journal's own refusal of that role goes through the same gate: a
+/// journal readable by the role every unauthenticated request runs as is a
+/// deployment `serve` refuses, so `validate` refuses it too, in the same words.
+#[test]
+fn validate_refuses_a_journal_read_by_the_unauthorized_role() {
+    let mcp = format!("{MCP}journal:\n  permissions:\n    - {{ role: viewer, rows: shared }}\n");
+    let dir = metadata_dir(&[("mcp.yaml", mcp.as_str())]);
+    let output = Command::new(engine_binary())
+        .args(["validate", "--metadata-dir"])
+        .arg(&dir)
+        .env("DONAT_DATABASE_URL", validate_db())
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "viewer")
+        .output()
+        .expect("run donat validate");
+    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+    said.push_str(&String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success(), "validate passed:\n{said}");
+    let expected = "serve would refuse to start: journal.permissions names `viewer` (rows: shared), the role an unauthenticated request runs as; the journal is read by a person";
+    assert!(said.contains(expected), "{expected}\n---\n{said}");
+}
+
 // --------------------------------------------------------- the store tool
 
 /// Where the stored-query fixtures live, under the fixture root.

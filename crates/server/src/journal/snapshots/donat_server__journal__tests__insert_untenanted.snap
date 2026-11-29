@@ -1,0 +1,15 @@
+---
+source: crates/server/src/journal/mod.rs
+expression: insert_statement(None)
+---
+insert into donat.call_log
+       (id, started_at, duration_ms, surface, operation, operation_name, role, subject,
+        tenant, recorded, status, error_code, request_id)
+select r.id, r.started_at, r.duration_ms, r.surface, r.operation, r.operation_name, r.role,
+       r.subject, '', coalesce(r.recorded, '{}'::jsonb), r.status, r.error_code,
+       r.request_id
+  from jsonb_to_recordset($1::text::jsonb) as r(
+           id uuid, started_at timestamptz, duration_ms integer, surface text, operation text,
+           operation_name text, role text, subject text, tenant text, recorded jsonb,
+           status text, error_code text, request_id text)
+on conflict (id) do nothing
