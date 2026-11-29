@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "shadcn": {
+      "command": "npx",
+      "args": [
+        "shadcn@latest",
+        "mcp"
+      ]
+    },
+    "ds-manager": {
+      "type": "http",
+      "url": "https://manager.shadcndesign.com/api/mcp"
+    }
+  }
+}
