@@ -48,7 +48,7 @@ use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::{Auth, LOG, clients, device, flow, throttle};
+use super::{Auth, LOG, clients, device, flow, journal, throttle};
 use crate::state::SharedState;
 
 /// The panel route a person approves a connection on. A path on this origin:
@@ -1055,6 +1055,7 @@ pub async fn token(
     }
     auth.throttle.forgive(&client_key, now);
 
+    let connecting = continuing.is_none();
     let grant_id = match continuing {
         Some(grant_id) => grant_id,
         None => match clients::create_grant(
@@ -1079,6 +1080,17 @@ pub async fn token(
         return failed(error);
     }
     auth.standings.forget(&user.user_id);
+    // A connection is journaled once, when it starts. A refresh is the
+    // ordinary life of one, and a row for each would bury what matters.
+    if connecting {
+        journal::record(
+            &state,
+            journal::Event::new(journal::Kind::ApplicationConnected)
+                .user(&user.user_id)
+                .client(&client_id)
+                .address(super::client_address(&auth.config, &headers, peer)),
+        );
+    }
     // Said in the session itself that it is an application's, under which
     // connection: it does everything the person's does except what only the
     // person may, and it ends with the connection.
@@ -1123,6 +1135,8 @@ pub async fn token(
 /// (§2.2). A client nobody registered is refused (§2.2.1, `invalid_client`).
 pub async fn revoke(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let Some(auth) = &state.auth else {
@@ -1173,7 +1187,16 @@ pub async fn revoke(
     match ended {
         // This replica stops answering the connection's sessions now; any
         // other learns within the few seconds it remembers a connection for.
-        Ok(Some(grant_id)) => auth.grants.forget(&grant_id),
+        Ok(Some(ended)) => {
+            auth.grants.forget(&ended.grant_id);
+            journal::record(
+                &state,
+                journal::Event::new(journal::Kind::ApplicationRevoked)
+                    .user(&ended.user_id)
+                    .client(&client_id)
+                    .address(super::client_address(&auth.config, &headers, peer)),
+            );
+        }
         Ok(None) => {}
         Err(error) => {
             tracing::error!(target: LOG, "a revocation could not be recorded: {error}");

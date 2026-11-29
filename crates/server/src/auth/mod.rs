@@ -25,6 +25,7 @@ pub mod clients;
 pub mod config;
 pub mod device;
 pub mod flow;
+pub mod journal;
 pub mod keys;
 pub mod oauth;
 pub mod password;
@@ -686,8 +687,34 @@ pub async fn login(
         ],
         now,
     ) {
+        // Journaled once per window for the pair, and at most a few times
+        // for the client: refusing a flood must not become a write per try.
+        if auth
+            .throttle
+            .attempt(
+                &[
+                    (&format!("login-throttled:{email}|{client}"), 1),
+                    (&format!("login-throttled-client:{client}"), 10),
+                ],
+                now,
+            )
+            .is_ok()
+        {
+            journal::record(
+                &state,
+                journal::Event::sign_in_failed(&email, journal::Refusal::Throttled)
+                    .address(client.clone()),
+            );
+        }
         return too_many(retry_after, "too many sign-in attempts; try again later");
     }
+    // A refusal said to the caller is said to the journal too: the address
+    // typed, whose account it is where it is somebody's, and why.
+    let refused = |reason: journal::Refusal, user_id: Option<&str>| {
+        let mut event = journal::Event::sign_in_failed(&email, reason).address(client.clone());
+        event.user_id = user_id.map(str::to_string);
+        journal::record(&state, event);
+    };
 
     let Some(client_db) = database(&state).await else {
         return unavailable();
@@ -704,6 +731,7 @@ pub async fn login(
     let Some((found, stored)) = found else {
         // Spend the time a real check would.
         let _ = tokio::task::spawn_blocking(move || password::verify_nothing(&password)).await;
+        refused(journal::Refusal::Credentials, None);
         return wrong();
     };
     let checked = stored.clone();
@@ -711,6 +739,7 @@ pub async fn login(
         .await
         .unwrap_or(false);
     if !matches {
+        refused(journal::Refusal::Credentials, Some(&found.user_id));
         return wrong();
     }
     // Checking took a moment, and the row may have changed in it. The
@@ -718,7 +747,11 @@ pub async fn login(
     // that was just proven has been replaced meanwhile.
     let user = match users::reread_after_verification(&client_db, &found.user_id, &stored).await {
         Ok(Some(user)) => user,
-        Ok(None) => return wrong(),
+        Ok(None) => {
+            // The password just proven was replaced meanwhile.
+            refused(journal::Refusal::Credentials, Some(&found.user_id));
+            return wrong();
+        }
         Err(error) => {
             tracing::error!(target: LOG, "the login could not re-read the user: {error}");
             return unavailable();
@@ -736,6 +769,7 @@ pub async fn login(
         // The row was just read as blocked: whatever this replica remembered
         // about it is out of date, and the sessions it holds stop now.
         auth.standings.forget(&user.user_id);
+        refused(journal::Refusal::Blocked, Some(&user.user_id));
         return refusal(
             StatusCode::FORBIDDEN,
             "blocked",
@@ -748,6 +782,7 @@ pub async fn login(
         .clone()
         .filter(|role| declared.contains(role))
     else {
+        refused(journal::Refusal::NoRole, Some(&user.user_id));
         return refusal(
             StatusCode::FORBIDDEN,
             "no_role",
@@ -760,6 +795,7 @@ pub async fn login(
     // here fails the sign-in — a lookup that fails is not a finding, and a
     // finding that cannot be written still restricts this session.
     let mut password_change = user.password_must_change;
+    let mut found_breached = false;
     if let Some(api) = auth
         .config
         .password
@@ -774,6 +810,29 @@ pub async fn login(
             tracing::warn!(target: LOG, "a breach screening could not be recorded: {error}");
         }
         password_change |= breached;
+        found_breached = breached;
+    }
+    journal::record(
+        &state,
+        journal::Event::new(journal::Kind::SignIn)
+            .user(&user.user_id)
+            .address(client.clone())
+            .detail(json!({ "method": "password" })),
+    );
+    if password_change {
+        // Why, as far as this sign-in knows: found in a breach by the
+        // screening it just ran, or marked before it — by an operator who
+        // typed the password, which is what a mark on the row means unless
+        // an earlier sign-in's screening put it there and journaled so then.
+        journal::record(
+            &state,
+            journal::Event::new(journal::Kind::PasswordChangeRequired)
+                .user(&user.user_id)
+                .address(client)
+                .detail(json!({
+                    "reason": if found_breached { "breached" } else { "operator_set" }
+                })),
+        );
     }
     sign_in(&state, auth, &user, &role, password_change).await
 }
@@ -929,13 +988,28 @@ pub async fn recovery(
     // for nobody, and would fail only where there was something to write.
     // Whatever goes wrong from here is the deployment's to read in the log.
     let state = state.clone();
+    let address = client_address(&auth.config, &headers, peer);
     tokio::spawn(async move {
         let Some(mut client) = database(&state).await else {
             tracing::error!(target: LOG, "a recovery link could not be recorded: no database");
             return;
         };
-        if let Err(error) = users::start_recovery(&mut client, &email).await {
-            tracing::error!(target: LOG, "a recovery link could not be recorded: {error}");
+        match users::start_recovery(&mut client, &email).await {
+            // Journaled here, after the answer was sent and only where a link
+            // was recorded: an address nobody has leaves no trace, and the
+            // answer takes no longer for one somebody has.
+            Ok(Some(user_id)) => {
+                let event = journal::Event::new(journal::Kind::RecoveryRequested)
+                    .user(&user_id)
+                    .address(address);
+                if let Err(error) = journal::write(&client, &event).await {
+                    tracing::warn!(target: LOG, "a `recovery_requested` event could not be journaled: {error}");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(target: LOG, "a recovery link could not be recorded: {error}");
+            }
         }
     });
     accepted()
@@ -1032,14 +1106,14 @@ pub async fn accept_invitation(
     };
     // Looked up before anything is hashed: a request naming an invitation
     // that does not exist is answered without the work a real one costs.
-    match users::invitation(&client, &id).await {
-        Ok(Some(_)) => {}
+    let purpose = match users::invitation(&client, &id).await {
+        Ok(Some(invitation)) => invitation.purpose,
         Ok(None) => return no_such_invitation(),
         Err(error) => {
             tracing::error!(target: LOG, "an invitation could not be read: {error}");
             return unavailable();
         }
-    }
+    };
     // Screened only for an invitation that exists: a guessed id does not get
     // to make this engine ask anybody anything.
     if found_in_breach(&state, policy, &acceptance.password).await {
@@ -1067,6 +1141,13 @@ pub async fn accept_invitation(
         }
     };
     auth.throttle.forgive(&client_key, now);
+    journal::record(
+        &state,
+        journal::Event::new(journal::Kind::InvitationAccepted)
+            .user(&user.user_id)
+            .address(client_address(&auth.config, &headers, peer))
+            .detail(json!({ "purpose": purpose })),
+    );
     let declared = declared_roles(&state).await;
     match user
         .user_role
@@ -1104,6 +1185,7 @@ pub struct PasswordChange {
 /// restricted: the password is the person's own now.
 pub async fn change_password(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     axum::Json(change): axum::Json<PasswordChange>,
 ) -> Response {
@@ -1193,6 +1275,12 @@ pub async fn change_password(
         }
     };
     auth.standings.forget(&user.user_id);
+    journal::record(
+        &state,
+        journal::Event::new(journal::Kind::PasswordChanged)
+            .user(&user.user_id)
+            .address(client_address(&auth.config, &headers, peer)),
+    );
     // Issued at the moment the database says sessions are valid from, so this
     // one survives the change whatever the two clocks think of each other.
     let issued_at = now_seconds().max(u64::try_from(valid_after).unwrap_or(0));
@@ -1351,7 +1439,11 @@ pub async fn logout(State(state): State<SharedState>) -> Response {
 /// session an application was handed, not a page somewhere else. An
 /// application does not get to sign its person out of everything, and
 /// neither does a form on a neighbouring site.
-pub async fn logout_everywhere(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+pub async fn logout_everywhere(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     let Some(auth) = &state.auth else {
         return not_configured();
     };
@@ -1370,6 +1462,12 @@ pub async fn logout_everywhere(State(state): State<SharedState>, headers: Header
         return unavailable();
     }
     auth.standings.forget(&own.user_id);
+    journal::record(
+        &state,
+        journal::Event::new(journal::Kind::SignOutEverywhere)
+            .user(&own.user_id)
+            .address(client_address(&auth.config, &headers, peer)),
+    );
     (
         StatusCode::NO_CONTENT,
         [
@@ -1435,6 +1533,7 @@ pub async fn applications(State(state): State<SharedState>, headers: HeaderMap) 
 /// answered as one that does not exist.
 pub async fn end_application(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -1452,15 +1551,22 @@ pub async fn end_application(
         return unavailable();
     };
     match clients::end_connection(&client, &id, &own.user_id).await {
-        Ok(true) => {
+        Ok(Some(client_id)) => {
             auth.grants.forget(&id);
+            journal::record(
+                &state,
+                journal::Event::new(journal::Kind::ApplicationEnded)
+                    .user(&own.user_id)
+                    .client(&client_id)
+                    .address(client_address(&auth.config, &headers, peer)),
+            );
             (
                 StatusCode::NO_CONTENT,
                 [(header::CACHE_CONTROL, "no-store")],
             )
                 .into_response()
         }
-        Ok(false) => refusal(
+        Ok(None) => refusal(
             StatusCode::NOT_FOUND,
             "application_not_found",
             "no such application is connected to this account",

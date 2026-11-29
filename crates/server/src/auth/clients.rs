@@ -278,24 +278,34 @@ pub async fn grant_stands(
     Ok(row.get(0))
 }
 
+/// A connection that was just ended: which, and whose it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub grant_id: String,
+    pub user_id: String,
+}
+
 /// End the connection a refresh token belongs to, if it belongs to
-/// `client_id`. Answers the connection it ended, for the caller to forget —
-/// never for the client to be told.
+/// `client_id`. Answers the connection it ended, for the caller to forget and
+/// journal — never for the client to be told.
 pub async fn revoke_by_refresh_token(
     client: &deadpool_postgres::Client,
     token: &str,
     client_id: &str,
-) -> Result<Option<String>, tokio_postgres::Error> {
+) -> Result<Option<Ended>, tokio_postgres::Error> {
     let row = client
         .query_opt(
             "delete from donat.auth_grant g using donat.auth_refresh_token t \
              where t.token_hash = $1 and g.grant_id = t.grant_id \
                and g.client_id = $2::text::uuid \
-             returning g.grant_id::text",
+             returning g.grant_id::text, g.user_id",
             &[&stored_form(token), &client_id],
         )
         .await?;
-    Ok(row.map(|row| row.get(0)))
+    Ok(row.map(|row| Ended {
+        grant_id: row.get(0),
+        user_id: row.get(1),
+    }))
 }
 
 /// End a connection by its id, if it belongs to `client_id`.
@@ -303,7 +313,7 @@ pub async fn revoke_grant(
     client: &deadpool_postgres::Client,
     grant_id: &str,
     client_id: &str,
-) -> Result<Option<String>, tokio_postgres::Error> {
+) -> Result<Option<Ended>, tokio_postgres::Error> {
     let Ok(grant_id) = grant_id.parse::<uuid::Uuid>() else {
         return Ok(None);
     };
@@ -311,11 +321,14 @@ pub async fn revoke_grant(
         .query_opt(
             "delete from donat.auth_grant \
              where grant_id = $1::text::uuid and client_id = $2::text::uuid \
-             returning grant_id::text",
+             returning grant_id::text, user_id",
             &[&grant_id.to_string(), &client_id],
         )
         .await?;
-    Ok(row.map(|row| row.get(0)))
+    Ok(row.map(|row| Ended {
+        grant_id: row.get(0),
+        user_id: row.get(1),
+    }))
 }
 
 /// One of a person's connections, as their account shows it.
@@ -356,23 +369,24 @@ pub async fn connections(
         .collect())
 }
 
-/// End one of `user_id`'s connections. `false` when there is no such
-/// connection of theirs.
+/// End one of `user_id`'s connections, answering the application it was
+/// with. `None` when there is no such connection of theirs.
 pub async fn end_connection(
     client: &deadpool_postgres::Client,
     grant_id: &str,
     user_id: &str,
-) -> Result<bool, tokio_postgres::Error> {
+) -> Result<Option<String>, tokio_postgres::Error> {
     let Ok(grant_id) = grant_id.parse::<uuid::Uuid>() else {
-        return Ok(false);
+        return Ok(None);
     };
-    let ended = client
-        .execute(
-            "delete from donat.auth_grant where grant_id = $1::text::uuid and user_id = $2",
+    let row = client
+        .query_opt(
+            "delete from donat.auth_grant where grant_id = $1::text::uuid and user_id = $2 \
+             returning client_id::text",
             &[&grant_id.to_string(), &user_id],
         )
         .await?;
-    Ok(ended > 0)
+    Ok(row.map(|row| row.get(0)))
 }
 
 #[cfg(test)]

@@ -35,7 +35,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::oauth::{not_configured, oauth_error, resource_accepted, too_many_requests};
-use super::{LOG, clients, flow, throttle};
+use super::{LOG, clients, flow, journal, throttle};
 use crate::state::SharedState;
 
 /// The grant type a device polls the token endpoint with (RFC 8628 §3.4).
@@ -228,18 +228,20 @@ pub struct Approval {
     pub session_issued_at: i64,
 }
 
-/// The person's answer: approved by them, or refused. `false` when the code
-/// is not waiting for one — unknown, expired, or already answered.
+/// The person's answer: approved by them, or refused. Answers the client the
+/// code was for; `None` when the code is not waiting for one — unknown,
+/// expired, or already answered.
 async fn answer(
     database: &deadpool_postgres::Client,
     user_code: &str,
     approved_by: Option<&super::OwnSession>,
-) -> Result<bool, tokio_postgres::Error> {
+) -> Result<Option<String>, tokio_postgres::Error> {
     let answered = database
-        .execute(
+        .query_opt(
             "update donat.auth_device_code \
              set status = $2, user_id = $3, user_role = $4, session_issued_at = $5 \
-             where user_code = $1 and status = 'pending' and expires_at > now()",
+             where user_code = $1 and status = 'pending' and expires_at > now() \
+             returning client_id::text",
             &[
                 &user_code,
                 &if approved_by.is_some() {
@@ -253,7 +255,7 @@ async fn answer(
             ],
         )
         .await?;
-    Ok(answered > 0)
+    Ok(answered.map(|row| row.get(0)))
 }
 
 /// What one poll of the token endpoint found.
@@ -580,8 +582,19 @@ pub async fn decide(
         return server_error();
     };
     match answer(&database, &user_code, decision.approve.then_some(&own)).await {
-        Ok(true) => {
+        Ok(Some(client_id)) => {
             auth.throttle.forgive(&key, now);
+            journal::record(
+                &state,
+                journal::Event::new(if decision.approve {
+                    journal::Kind::DeviceApproved
+                } else {
+                    journal::Kind::DeviceDenied
+                })
+                .user(&own.user_id)
+                .client(&client_id)
+                .address(super::client_address(&auth.config, &headers, peer)),
+            );
             (
                 StatusCode::OK,
                 [no_store()],
@@ -591,7 +604,7 @@ pub async fn decide(
             )
                 .into_response()
         }
-        Ok(false) => no_such_code(),
+        Ok(None) => no_such_code(),
         Err(error) => {
             tracing::error!(target: LOG, "a device code could not be answered: {error}");
             server_error()

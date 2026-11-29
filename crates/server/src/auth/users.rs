@@ -636,13 +636,14 @@ const RECOVERY_LINKS_A_DAY: i64 = 5;
 /// by a later request — the stranger does not get to cancel the one the
 /// person is about to use. Using any of them withdraws the rest.
 ///
-/// Answers nothing about whether a row was found: the caller says the same
-/// thing either way. The engine sends no mail — the row is the event, and a
+/// Answers whose account a link was recorded for, if one was — for the
+/// journal, written after the caller's answer was sent; the caller says the
+/// same thing either way. The engine sends no mail — the row is the event, and a
 /// deployment's own event trigger on `donat.auth_invitation` delivers it.
 pub async fn start_recovery(
     client: &mut deadpool_postgres::Client,
     email: &str,
-) -> Result<(), Error> {
+) -> Result<Option<String>, Error> {
     let transaction = client.transaction().await?;
     // The row is locked first, so two requests for one account take turns
     // and the second sees what the first recorded.
@@ -655,7 +656,7 @@ pub async fn start_recovery(
         )
         .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let user_id: String = target.get(0);
     transaction
@@ -666,7 +667,7 @@ pub async fn start_recovery(
             &[&user_id],
         )
         .await?;
-    transaction
+    let recorded = transaction
         .execute(
             "insert into donat.auth_invitation (user_id, purpose, expires_at) \
              select $1::text, 'recovery', now() + interval '1 hour' \
@@ -680,7 +681,7 @@ pub async fn start_recovery(
         )
         .await?;
     transaction.commit().await?;
-    Ok(())
+    Ok((recorded > 0).then_some(user_id))
 }
 
 /// What accepting an invitation came to.

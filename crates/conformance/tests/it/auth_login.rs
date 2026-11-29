@@ -2085,3 +2085,239 @@ fn an_unreachable_breach_service_refuses_nobody() {
     assert_eq!(signed_in.status().as_u16(), 200);
     assert!(body(signed_in).get("password_change_required").is_none());
 }
+
+// ------------------------------------------------------------- the journal
+
+/// The journal's rows of `kind`, once there are `count` of them.
+fn journaled(s: &Running, kind: &str, count: usize) -> Vec<Json> {
+    donat_conformance::journal::journaled(s.db_url(), kind, count)
+}
+
+/// Every sign-in leaves a row an operator can read later — a refused one
+/// with the address that was typed and why, never the password — and so does
+/// everything a person does to their own account's sessions.
+#[test]
+fn the_journal_records_sign_ins_and_refusals_without_a_secret() {
+    let s = suite(
+        "auth_journal",
+        &[
+            ("DONAT_AUTH_RECOVERY", "true"),
+            ("DONAT_AUTH_CLIENT_IP_HEADER", "x-test-client"),
+        ],
+    );
+    let base = s.base_url();
+    donat_auth(
+        &s,
+        &["user", "--email", "ada@example.test", "--role", "operator"],
+        None,
+    );
+    donat_auth(
+        &s,
+        &[
+            "set-password",
+            "--email",
+            "ada@example.test",
+            "--no-change-required",
+        ],
+        Some(&format!("{PASSWORD}\n")),
+    );
+    let ada: String = database(&s)
+        .query_one("select user_id from donat.auth_user", &[])
+        .expect("the row")
+        .get(0);
+    let attempt = |client_address: &str, email: &str, password: &str| {
+        client()
+            .post(format!("{base}/auth/login"))
+            .header("x-test-client", client_address)
+            .json(&json!({ "email": email, "password": password }))
+            .send()
+            .expect("the engine responds")
+    };
+
+    // Refused for the credentials: an address nobody has, and the wrong
+    // password for one somebody does. The address is recorded as typed —
+    // trimmed and lower-cased, as it is looked up.
+    let guessed = "a guessed password nobody may read";
+    assert_eq!(
+        attempt("203.0.113.9", " Nobody@Example.Test ", guessed)
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        attempt("203.0.113.9", "ada@example.test", guessed)
+            .status()
+            .as_u16(),
+        401
+    );
+    let failed = journaled(&s, "sign_in_failed", 2);
+    let by_email = |email: &str| {
+        failed
+            .iter()
+            .find(|row| row["email"] == json!(email))
+            .unwrap_or_else(|| panic!("a refusal for {email} in {failed:?}"))
+            .clone()
+    };
+    let nobody = by_email("nobody@example.test");
+    assert_eq!(nobody["user_id"], Json::Null, "{nobody}");
+    assert_eq!(nobody["address"], json!("203.0.113.9"));
+    assert_eq!(nobody["detail"], json!({ "reason": "credentials" }));
+    let wrong = by_email("ada@example.test");
+    assert_eq!(wrong["user_id"], json!(ada), "whose account was guessed at");
+    assert_eq!(wrong["detail"], json!({ "reason": "credentials" }));
+    assert_eq!(wrong["address"], json!("203.0.113.9"));
+
+    // Signed in.
+    assert_eq!(
+        attempt("198.51.100.4", "ada@example.test", PASSWORD)
+            .status()
+            .as_u16(),
+        200
+    );
+    let signed_in = journaled(&s, "sign_in", 1);
+    assert_eq!(signed_in[0]["user_id"], json!(ada));
+    assert_eq!(signed_in[0]["email"], Json::Null);
+    assert_eq!(signed_in[0]["address"], json!("198.51.100.4"));
+    assert_eq!(signed_in[0]["detail"], json!({ "method": "password" }));
+
+    // Blocked, and a role nothing declares: said only after the password
+    // was proven, and recorded as such.
+    database(&s)
+        .batch_execute("update donat.auth_user set blocked = true")
+        .expect("blocking");
+    assert_eq!(
+        login(&base, "ada@example.test", PASSWORD).status().as_u16(),
+        403
+    );
+    database(&s)
+        .batch_execute("update donat.auth_user set blocked = false, user_role = 'made-up-role'")
+        .expect("an undeclared role");
+    assert_eq!(
+        login(&base, "ada@example.test", PASSWORD).status().as_u16(),
+        403
+    );
+    database(&s)
+        .batch_execute("update donat.auth_user set user_role = 'operator'")
+        .expect("the role back");
+    let failed = journaled(&s, "sign_in_failed", 4);
+    // Written off the request's path, so in whichever order they landed.
+    let mut reasons: Vec<String> = failed[2..]
+        .iter()
+        .map(|row| row["detail"]["reason"].to_string())
+        .collect();
+    reasons.sort();
+    assert_eq!(reasons, vec!["\"blocked\"", "\"no_role\""]);
+    assert!(failed[2..].iter().all(|row| row["user_id"] == json!(ada)));
+
+    // Throttled: recorded once for the client being held back, not once per
+    // request it keeps sending — refusing must not become a write per try.
+    for _ in 0..10 {
+        assert_eq!(
+            attempt("192.0.2.7", "grace@example.test", guessed)
+                .status()
+                .as_u16(),
+            401
+        );
+    }
+    for _ in 0..3 {
+        assert_eq!(
+            attempt("192.0.2.7", "grace@example.test", guessed)
+                .status()
+                .as_u16(),
+            429
+        );
+    }
+    let failed = journaled(&s, "sign_in_failed", 15);
+    let throttled: Vec<&Json> = failed
+        .iter()
+        .filter(|row| row["detail"] == json!({ "reason": "throttled" }))
+        .collect();
+    assert_eq!(throttled.len(), 1, "{failed:?}");
+    assert_eq!(throttled[0]["email"], json!("grace@example.test"));
+    assert_eq!(throttled[0]["address"], json!("192.0.2.7"));
+
+    // A password the operator set must be changed: the restricted sign-in
+    // says why, and the change is recorded.
+    donat_auth(
+        &s,
+        &["set-password", "--email", "ada@example.test"],
+        Some("typed by the operator\n"),
+    );
+    let restricted = login(&base, "ada@example.test", "typed by the operator");
+    assert_eq!(restricted.status().as_u16(), 200);
+    let restricted = cookie_pair(&restricted, COOKIE).expect("a restricted session");
+    let required = journaled(&s, "password_change_required", 1);
+    assert_eq!(required[0]["user_id"], json!(ada));
+    assert_eq!(required[0]["detail"], json!({ "reason": "operator_set" }));
+    let changed = change_password(&base, &restricted, "typed by the operator", PASSWORD);
+    assert_eq!(changed.status().as_u16(), 200);
+    let session = cookie_pair(&changed, COOKIE).expect("a new session");
+    let changed = journaled(&s, "password_changed", 1);
+    assert_eq!(changed[0]["user_id"], json!(ada));
+
+    // Signing out everywhere.
+    let everywhere = client()
+        .post(format!("{base}/auth/logout/everywhere"))
+        .header(reqwest::header::COOKIE, &session)
+        .send()
+        .expect("the engine responds");
+    assert_eq!(everywhere.status().as_u16(), 204);
+    let ended = journaled(&s, "sign_out_everywhere", 1);
+    assert_eq!(ended[0]["user_id"], json!(ada));
+
+    // A recovery link asked for an address nobody has records nothing; one
+    // recorded for an account does.
+    for email in ["nobody@example.test", "ada@example.test"] {
+        assert_eq!(
+            post(&base, "/auth/recovery", &json!({ "email": email }))
+                .status()
+                .as_u16(),
+            204
+        );
+    }
+    let recovery = journaled(&s, "recovery_requested", 1);
+    assert_eq!(recovery.len(), 1, "{recovery:?}");
+    assert_eq!(recovery[0]["user_id"], json!(ada));
+    assert_eq!(recovery[0]["email"], Json::Null);
+
+    // Accepting an invitation.
+    let id = invite(&s, "grace@example.test", "operator");
+    let accepted = post(
+        &base,
+        &format!("/auth/invitation/{id}"),
+        &json!({ "password": PASSWORD }),
+    );
+    assert_eq!(accepted.status().as_u16(), 200);
+    let grace: String = database(&s)
+        .query_one(
+            "select user_id from donat.auth_user where user_email = 'grace@example.test'",
+            &[],
+        )
+        .expect("the row")
+        .get(0);
+    let accepted = journaled(&s, "invitation_accepted", 1);
+    assert_eq!(accepted[0]["user_id"], json!(grace));
+
+    // Nothing anywhere in the journal is a password.
+    let journal = donat_conformance::journal::journal(s.db_url());
+    let everything = serde_json::to_string(&journal).expect("text");
+    for secret in [guessed, PASSWORD, "typed by the operator"] {
+        assert!(
+            !everything.contains(secret),
+            "{secret:?} is in the journal: {everything}"
+        );
+    }
+    let throttled = journal
+        .iter()
+        .filter(|row| row["detail"] == json!({ "reason": "throttled" }))
+        .count();
+    assert_eq!(throttled, 1, "still one: {journal:?}");
+    let unaddressed: Vec<&Json> = journal
+        .iter()
+        .filter(|row| row["address"].is_null())
+        .collect();
+    assert!(
+        unaddressed.is_empty(),
+        "every event a request caused says where it came from: {unaddressed:?}"
+    );
+}

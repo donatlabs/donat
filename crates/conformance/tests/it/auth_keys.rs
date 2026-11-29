@@ -900,3 +900,56 @@ fn a_key_for_a_role_nothing_declares_is_refused() {
         .expect("a key");
     assert_refused(&base, key, "a role nothing declares");
 }
+
+/// Issuing, rotating and revoking a key each leave a row naming the key and
+/// whose it is — and never the key itself.
+#[test]
+fn the_journal_records_each_key_issued_rotated_and_revoked() {
+    let s = suite("auth_keys_journal");
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let ada: String = database(&s)
+        .query_one("select user_id from donat.auth_user", &[])
+        .expect("the row")
+        .get(0);
+    let journaled =
+        |kind: &str, count: usize| donat_conformance::journal::journaled(s.db_url(), kind, count);
+
+    let (first_id, first_key) = created(&base, &session, &json!({ "name": "ci" }));
+    let issued = journaled("key_issued", 1);
+    assert_eq!(issued[0]["user_id"], json!(ada));
+    assert_eq!(issued[0]["key_id"], json!(first_id));
+
+    let (second_id, second_key) = rotated(&base, &session, &first_id, &json!({}));
+    let rotated = journaled("key_rotated", 1);
+    assert_eq!(rotated[0]["user_id"], json!(ada));
+    assert_eq!(rotated[0]["key_id"], json!(second_id));
+    assert_eq!(rotated[0]["detail"], json!({ "replaces": first_id }));
+
+    assert_eq!(
+        revoke_key(&base, As::Cookie(&session), &second_id)
+            .status()
+            .as_u16(),
+        204
+    );
+    let revoked = journaled("key_revoked", 1);
+    assert_eq!(revoked[0]["user_id"], json!(ada));
+    assert_eq!(revoked[0]["key_id"], json!(second_id));
+    // Revoking what is not live records nothing.
+    assert_eq!(
+        revoke_key(&base, As::Cookie(&session), &second_id)
+            .status()
+            .as_u16(),
+        404
+    );
+
+    let journal = donat_conformance::journal::journal(s.db_url());
+    let everything = serde_json::to_string(&journal).expect("text");
+    assert!(!everything.contains(&first_key) && !everything.contains(&second_key));
+    let keyed: Vec<&str> = journal
+        .iter()
+        .filter(|row| row["key_id"].is_string())
+        .map(|row| row["kind"].as_str().expect("a kind"))
+        .collect();
+    assert_eq!(keyed, vec!["key_issued", "key_rotated", "key_revoked"]);
+}

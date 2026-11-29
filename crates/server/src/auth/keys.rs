@@ -21,13 +21,15 @@
 //! account ([`super::cli::key`]). There is no route that issues a key for
 //! somebody else.
 
-use axum::extract::{Path, State};
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{LOG, session, users};
+use super::{LOG, journal, session, users};
 use crate::state::SharedState;
 
 /// Days a key lives when nobody says otherwise.
@@ -429,6 +431,7 @@ pub struct KeyRequest {
 /// nowhere else.
 pub async fn create(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     axum::Json(request): axum::Json<KeyRequest>,
 ) -> Response {
@@ -481,6 +484,13 @@ pub async fn create(
     .await
     {
         Ok(Issue::Created(created)) => {
+            journal::record(
+                &state,
+                journal::Event::new(journal::Kind::KeyIssued)
+                    .user(&user.user_id)
+                    .key(&created.key_id)
+                    .address(super::client_address(&auth.config, &headers, peer)),
+            );
             let key = super::key_token(
                 &state,
                 auth,
@@ -551,6 +561,7 @@ pub async fn list_keys(State(state): State<SharedState>, headers: HeaderMap) -> 
 /// that does not exist.
 pub async fn revoke_key(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -566,6 +577,13 @@ pub async fn revoke_key(
     match revoke(&client, &id, &own.user_id).await {
         Ok(true) => {
             auth.keys.forget(&id);
+            journal::record(
+                &state,
+                journal::Event::new(journal::Kind::KeyRevoked)
+                    .user(&own.user_id)
+                    .key(&id)
+                    .address(super::client_address(&auth.config, &headers, peer)),
+            );
             (
                 StatusCode::NO_CONTENT,
                 [(header::CACHE_CONTROL, "no-store")],
@@ -593,6 +611,7 @@ pub struct RotationRequest {
 /// so whatever holds it can be given the new one first.
 pub async fn rotate_key(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
     axum::Json(request): axum::Json<RotationRequest>,
@@ -630,6 +649,14 @@ pub async fn rotate_key(
     match rotate(&mut client, &id, &user.user_id, &own.role, issued_at, grace).await {
         Ok(Some((created, expires_at))) => {
             auth.keys.forget(&id);
+            journal::record(
+                &state,
+                journal::Event::new(journal::Kind::KeyRotated)
+                    .user(&user.user_id)
+                    .key(&created.key_id)
+                    .address(super::client_address(&auth.config, &headers, peer))
+                    .detail(json!({ "replaces": id })),
+            );
             let key = super::key_token(
                 &state,
                 auth,

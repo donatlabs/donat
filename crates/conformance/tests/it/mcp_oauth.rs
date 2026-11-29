@@ -2719,3 +2719,144 @@ fn a_client_registered_before_the_list_is_refused_once_it_is_set() {
     assert_eq!(register_device(&base, "Another CLI").len(), 36);
     assert_not_admitted(&base, &session, &stranger, elsewhere);
 }
+
+// ------------------------------------------------------------- the journal
+
+/// The journal's rows of `kind`, once there are `count` of them.
+fn journaled(s: &Running, kind: &str, count: usize) -> Vec<Json> {
+    donat_conformance::journal::journaled(s.db_url(), kind, count)
+}
+
+/// A connection leaves a row when it starts and when it ends, saying which
+/// application and whose account — and none for the refreshes in between,
+/// which are the ordinary life of a connected application.
+#[test]
+fn the_journal_records_what_happens_to_a_connection() {
+    let s = suite("mcp_oauth_journal", &[]);
+    let base = s.base_url();
+    let session = signed_in(&s, &base, "ada@example.test");
+    let ada: String = database(&s)
+        .query_one("select user_id from donat.auth_user", &[])
+        .expect("the row")
+        .get(0);
+    let client_id = register(&base, &[REDIRECT])["client_id"]
+        .as_str()
+        .expect("a client id")
+        .to_string();
+    let connect = || {
+        let code = approved_code(&base, &session, &client_id);
+        body(code_exchange(&base, &client_id, &code, VERIFIER))
+    };
+
+    // Connected, then renewed twice: one row.
+    let first = connect();
+    let mut refresh = first["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+    for _ in 0..2 {
+        let renewed = exchange(
+            &base,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client_id),
+            ],
+        );
+        assert_eq!(renewed.status().as_u16(), 200);
+        refresh = body(renewed)["refresh_token"]
+            .as_str()
+            .expect("a refresh token")
+            .to_string();
+    }
+    let connected = journaled(&s, "application_connected", 1);
+    assert_eq!(connected[0]["user_id"], json!(ada));
+    assert_eq!(connected[0]["client_id"], json!(client_id));
+
+    // The person ends it from their account.
+    let grant: String = database(&s)
+        .query_one("select grant_id::text from donat.auth_grant", &[])
+        .expect("the connection")
+        .get(0);
+    let ended = client()
+        .delete(format!("{base}/auth/applications/{grant}"))
+        .header(reqwest::header::COOKIE, &session)
+        .send()
+        .expect("responds");
+    assert_eq!(ended.status().as_u16(), 204);
+    let ended = journaled(&s, "application_ended", 1);
+    assert_eq!(ended[0]["user_id"], json!(ada));
+    assert_eq!(ended[0]["client_id"], json!(client_id));
+
+    // Connected again, and the application signs itself out.
+    let second = connect();
+    let revoked = client()
+        .post(format!("{base}/oauth/revoke"))
+        .form(&[
+            (
+                "token",
+                second["refresh_token"].as_str().expect("a refresh token"),
+            ),
+            ("client_id", &client_id),
+        ])
+        .send()
+        .expect("revoke responds");
+    assert_eq!(revoked.status().as_u16(), 200);
+    let revoked = journaled(&s, "application_revoked", 1);
+    assert_eq!(revoked[0]["user_id"], json!(ada));
+    assert_eq!(revoked[0]["client_id"], json!(client_id));
+    // A token that ends nothing records nothing.
+    assert_eq!(
+        client()
+            .post(format!("{base}/oauth/revoke"))
+            .form(&[("token", "not-a-token"), ("client_id", &client_id)])
+            .send()
+            .expect("revoke responds")
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // A device: approved by the person, connected by its poll; another
+    // refused.
+    let device = register_device(&base, "Conformance CLI");
+    let (device_code, user_code) = started_device(&base, &device);
+    assert_eq!(
+        device_decide(&base, &from_the_device_page(&session), &user_code, true)
+            .status()
+            .as_u16(),
+        200
+    );
+    let approved = journaled(&s, "device_approved", 1);
+    assert_eq!(approved[0]["user_id"], json!(ada));
+    assert_eq!(approved[0]["client_id"], json!(device));
+    assert_eq!(poll(&base, &device, &device_code).status().as_u16(), 200);
+    let connected = journaled(&s, "application_connected", 3);
+    assert_eq!(connected[2]["client_id"], json!(device));
+    let (_, refused_code) = started_device(&base, &device);
+    assert_eq!(
+        device_decide(&base, &from_the_device_page(&session), &refused_code, false)
+            .status()
+            .as_u16(),
+        200
+    );
+    let denied = journaled(&s, "device_denied", 1);
+    assert_eq!(denied[0]["user_id"], json!(ada));
+    assert_eq!(denied[0]["client_id"], json!(device));
+
+    // Everything once, and no secret anywhere.
+    let journal = donat_conformance::journal::journal(s.db_url());
+    let count = |kind: &str| journal.iter().filter(|row| row["kind"] == kind).count();
+    assert_eq!(count("application_connected"), 3, "{journal:?}");
+    assert_eq!(count("application_ended"), 1);
+    assert_eq!(count("application_revoked"), 1);
+    let everything = serde_json::to_string(&journal).expect("text");
+    for secret in [
+        refresh.as_str(),
+        first["access_token"].as_str().expect("a token"),
+        device_code.as_str(),
+        user_code.as_str(),
+    ] {
+        assert!(!everything.contains(secret), "a secret in {everything}");
+    }
+}
