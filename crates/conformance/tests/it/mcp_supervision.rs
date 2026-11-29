@@ -794,8 +794,12 @@ fn served_databases() -> String {
 /// The served deployment, started, with three pets: Rex and Bella are
 /// alice's, Shadow is bob's.
 fn served(suite: &str) -> donat_conformance::Running {
+    served_with(suite, served_mcp())
+}
+
+/// The served deployment with `mcp` as its `mcp.yaml`.
+fn served_with(suite: &str, mcp: String) -> donat_conformance::Running {
     let collections = format!("{QUERY_COLLECTIONS}{SERVED_QUERY_COLLECTIONS}");
-    let mcp = served_mcp();
     let databases = served_databases();
     let dir = metadata_dir(&[
         ("databases/databases.yaml", &databases),
@@ -2050,4 +2054,579 @@ fn tools_list_lists_list_my_calls_to_who_may_ask() {
         ["preview_call", "list_my_calls", "sell_pet_tool"]
     );
     assert!(!names("auditor").contains(&"list_my_calls".to_string()));
+}
+
+// ---------------------------------------------- list_pending_calls, reject_call
+
+/// `list_pending_calls` as `role`/`subject`: the calls it lists.
+#[track_caller]
+fn pending_for(s: &donat_conformance::Running, role: &str, subject: &str) -> Vec<Json> {
+    listed(&call_tool(
+        s,
+        role,
+        subject,
+        "list_pending_calls",
+        json!({}),
+    ))
+}
+
+/// The ids of the calls `list_pending_calls` lists to `role`/`subject`.
+#[track_caller]
+fn pending_ids(s: &donat_conformance::Running, role: &str, subject: &str) -> Vec<String> {
+    pending_for(s, role, subject)
+        .iter()
+        .map(|call| call["id"].as_str().expect("an id").to_string())
+        .collect()
+}
+
+/// `reject_call` of `id` with `reason` as `role`/`subject`.
+#[track_caller]
+fn reject(
+    s: &donat_conformance::Running,
+    role: &str,
+    subject: &str,
+    id: &Json,
+    reason: &str,
+) -> Json {
+    call_tool(
+        s,
+        role,
+        subject,
+        "reject_call",
+        json!({ "id": id, "reason": reason }),
+    )
+}
+
+/// The one sentence every id an approver may not decide is refused with.
+fn not_waiting(id: &Json) -> String {
+    format!(
+        "no call `{}` is waiting for your approval",
+        id.as_str().expect("an id")
+    )
+}
+
+/// Bella's sale at 420 and Rex's renaming, asked by alice the clerk: the
+/// `approval` of each.
+fn two_requests(s: &donat_conformance::Running) -> (Json, Json) {
+    let sale = waiting(&call_tool(
+        s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    let renaming = waiting(&call_tool(
+        s,
+        "clerk",
+        "alice",
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Rexy" } }),
+    ));
+    (sale, renaming)
+}
+
+#[test]
+fn list_pending_calls_lists_what_waits_for_the_approver() {
+    let s = served("mcp_supervision_pending");
+    let (sale, renaming) = two_requests(&s);
+    let calls = pending_for(&s, "manager", "carol");
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+    // Oldest first, with who asked, why it waits and until when.
+    assert_eq!(calls[0]["id"], sale["id"]);
+    assert_eq!(calls[0]["tool"], json!("sell_pet_tool"));
+    assert_eq!(calls[0]["arguments"], json!({ "id": 2, "price": 420 }));
+    assert_eq!(
+        calls[0]["requested_by"],
+        json!({ "role": "clerk", "subject": "alice" })
+    );
+    assert_eq!(calls[0]["expires_at"], sale["expires_at"]);
+    assert_eq!(calls[0]["condition"], json!(CONDITION));
+    let requested_at = calls[0]["requested_at"].as_str().expect("a time");
+    assert!(
+        requested_at.ends_with('Z') && requested_at.len() == 20,
+        "{requested_at}"
+    );
+    let mut keys = calls[0]
+        .as_object()
+        .expect("a call")
+        .keys()
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "arguments",
+            "condition",
+            "expires_at",
+            "id",
+            "requested_at",
+            "requested_by",
+            "tool"
+        ]
+    );
+    assert_eq!(calls[1]["id"], renaming["id"]);
+    assert_eq!(calls[1]["condition"], Json::Null);
+    let first = listed(&call_tool(
+        &s,
+        "manager",
+        "carol",
+        "list_pending_calls",
+        json!({ "limit": 1 }),
+    ));
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["id"], sale["id"]);
+
+    // A request that lapsed is not listed, whether or not anything swept it.
+    database(&s)
+        .execute(
+            "UPDATE donat.approval_request SET created_at = now() - interval '8 days', \
+                    expires_at = now() - interval '1 day' WHERE id = $1::text::uuid",
+            &[&sale["id"].as_str().unwrap()],
+        )
+        .expect("backdate the sale");
+    assert_eq!(
+        pending_ids(&s, "manager", "carol"),
+        [renaming["id"].as_str().unwrap()]
+    );
+}
+
+#[test]
+fn a_waiting_call_that_no_longer_proves_is_not_listed() {
+    // A redeploy made the saved mutation require an argument the waiting sale
+    // was not asked with: it could not run as it was asked, and the manager
+    // is not asked about it. Nothing is deleted: a redeploy back lists it
+    // again.
+    let mut s = served("mcp_supervision_pending_proof");
+    let (sale, renaming) = two_requests(&s);
+    let mut original = String::new();
+    s.restart_with(|metadata| {
+        let query = &mut metadata.query_collections[0].definition.queries[0];
+        assert_eq!(query.name, "SellPet");
+        original = query.query.clone();
+        query.query = "mutation ($id: Int!, $price: numeric!, $note: String!) { update_pet_by_pk(pk_columns: {id: $id}, _set: {status: $note, price: $price}) { id } }".to_string();
+    });
+    assert_eq!(
+        pending_ids(&s, "manager", "carol"),
+        [renaming["id"].as_str().unwrap()]
+    );
+    assert_eq!(requests(&s).len(), 2, "nothing was deleted");
+    s.restart_with(|metadata| {
+        metadata.query_collections[0].definition.queries[0].query = original;
+    });
+    assert_eq!(
+        pending_ids(&s, "manager", "carol"),
+        [
+            sale["id"].as_str().unwrap(),
+            renaming["id"].as_str().unwrap()
+        ]
+    );
+}
+
+#[test]
+fn a_rejected_call_is_not_made_and_its_reason_reaches_the_requester() {
+    let s = served("mcp_supervision_reject");
+    let before = pets(&s);
+    let (sale, _) = two_requests(&s);
+    let rejected = reject(
+        &s,
+        "manager",
+        "carol",
+        &sale["id"],
+        "  Bella is reserved for a show.  ",
+    );
+    assert_eq!(rejected["isError"], json!(false), "{rejected}");
+    assert_eq!(
+        rejected["structuredContent"],
+        json!({ "id": sale["id"], "status": "rejected" })
+    );
+    assert_eq!(pets(&s), before, "nothing was made");
+    // The person who asked is told who decided and why.
+    let mine = listed(&my_calls(&s, "clerk", "alice", json!({ "id": sale["id"] })));
+    assert_eq!(mine[0]["status"], json!("rejected"));
+    assert_eq!(mine[0]["rejection"], json!("Bella is reserved for a show."));
+    assert_eq!(
+        mine[0]["decided_by"],
+        json!({ "role": "manager", "subject": "carol" })
+    );
+    assert!(mine[0]["decided_at"].is_string(), "{mine:?}");
+    assert_eq!(mine[0]["result"], Json::Null);
+    // A call is decided once, and is no longer listed to anyone.
+    assert!(
+        !pending_ids(&s, "manager", "carol").contains(&sale["id"].as_str().unwrap().to_string())
+    );
+    assert_eq!(
+        refusal(&reject(&s, "manager", "dave", &sale["id"], "again")),
+        not_waiting(&sale["id"])
+    );
+}
+
+#[test]
+fn the_person_who_asked_cannot_approve_at_another_role() {
+    // S2: alice asked as a clerk; her token may also grant her the manager's
+    // desk. She is not shown her own call there, and cannot decide it.
+    let s = served("mcp_supervision_own_call");
+    let (sale, _) = two_requests(&s);
+    assert_eq!(pending_ids(&s, "manager", "alice"), Vec::<String>::new());
+    assert_eq!(
+        refusal(&reject(&s, "manager", "alice", &sale["id"], "mine")),
+        not_waiting(&sale["id"])
+    );
+    assert_eq!(requests(&s)[0].status, "pending");
+}
+
+/// The served `mcp.yaml` with the sale published to the manager too, and
+/// decided by a clerk or a manager: a desk that both asks and decides.
+fn both_desks_mcp() -> String {
+    let mcp = served_mcp().replace(
+        "    permissions: [clerk]\n    arguments: { id: The pet's number., price: The price it is sold at. }\n    approval:\n      by: [manager]\n",
+        "    permissions: [clerk, manager]\n    arguments: { id: The pet's number., price: The price it is sold at. }\n    approval:\n      by: [manager, clerk]\n",
+    );
+    assert_ne!(mcp, served_mcp());
+    mcp
+}
+
+#[test]
+fn a_call_asked_at_a_role_is_not_decided_at_that_role() {
+    // S3: a manager's call is decided by a clerk, a clerk's by a manager —
+    // never at the desk it was asked at, whoever sits there.
+    let s = served_with("mcp_supervision_two_desks", both_desks_mcp());
+    let by_manager = waiting(&call_tool(
+        &s,
+        "manager",
+        "dave",
+        "sell_pet_tool",
+        json!({ "id": 3, "price": 500 }),
+    ));
+    let by_clerk = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    assert_eq!(by_manager["by"], json!(["manager", "clerk"]));
+    assert_eq!(
+        pending_ids(&s, "manager", "carol"),
+        [by_clerk["id"].as_str().unwrap()]
+    );
+    assert_eq!(
+        pending_ids(&s, "clerk", "bob"),
+        [by_manager["id"].as_str().unwrap()]
+    );
+    assert_eq!(
+        refusal(&reject(&s, "manager", "carol", &by_manager["id"], "no")),
+        not_waiting(&by_manager["id"])
+    );
+    assert_eq!(
+        refusal(&reject(&s, "clerk", "bob", &by_clerk["id"], "no")),
+        not_waiting(&by_clerk["id"])
+    );
+    let statuses: Vec<String> = requests(&s)
+        .into_iter()
+        .map(|request| request.status)
+        .collect();
+    assert_eq!(statuses, ["pending", "pending"]);
+}
+
+#[test]
+fn every_id_the_approver_may_not_decide_is_refused_alike() {
+    // S5: an unknown id, a decided one, an expired one and the approver's own
+    // are refused in one sentence, byte for byte but for the id itself.
+    let s = served("mcp_supervision_alike");
+    let (sale, renaming) = two_requests(&s);
+    let own = waiting(&call_tool(
+        &s,
+        "clerk",
+        "carol",
+        "sell_pet_tool",
+        json!({ "id": 3, "price": 500 }),
+    ));
+    assert_eq!(
+        reject(&s, "manager", "carol", &renaming["id"], "no")["isError"],
+        json!(false)
+    );
+    database(&s)
+        .execute(
+            "UPDATE donat.approval_request SET created_at = now() - interval '8 days', \
+                    expires_at = now() - interval '1 day' WHERE id = $1::text::uuid",
+            &[&sale["id"].as_str().unwrap()],
+        )
+        .expect("backdate the sale");
+    let unknown = json!("4f1c2a8e-0000-4000-8000-000000000000");
+    for id in [&unknown, &renaming["id"], &sale["id"], &own["id"]] {
+        let message = refusal(&reject(&s, "manager", "carol", id, "no"));
+        assert_eq!(
+            message.replace(id.as_str().unwrap(), "<id>"),
+            "no call `<id>` is waiting for your approval"
+        );
+    }
+}
+
+#[test]
+fn reject_call_refusals_say_why() {
+    let s = served("mcp_supervision_reject_refusals");
+    let (sale, _) = two_requests(&s);
+    let message = |role: &str, arguments: Json| {
+        refusal(&call_tool(&s, role, "carol", "reject_call", arguments))
+    };
+    let id = sale["id"].clone();
+    // Only a role some approval admits decides.
+    assert_eq!(
+        message("clerk", json!({ "id": id, "reason": "no" })),
+        "tool is not available for this role"
+    );
+    assert_eq!(
+        message("auditor", json!({ "id": id, "reason": "no" })),
+        "tool is not available for this role"
+    );
+    assert_eq!(
+        message(
+            "manager",
+            json!({ "id": id, "reason": "no", "role": "clerk" })
+        ),
+        "unknown argument"
+    );
+    assert_eq!(
+        message("manager", json!({ "reason": "no" })),
+        "id must be a UUID"
+    );
+    assert_eq!(
+        message("manager", json!({ "id": "seven", "reason": "no" })),
+        "id must be a UUID"
+    );
+    assert_eq!(
+        message("manager", json!({ "id": id })),
+        "reason must not be empty"
+    );
+    assert_eq!(
+        message("manager", json!({ "id": id, "reason": "   " })),
+        "reason must not be empty"
+    );
+    assert_eq!(
+        message("manager", json!({ "id": id, "reason": "one\ntwo" })),
+        "reason must be one line of at most 512 bytes"
+    );
+    assert_eq!(
+        message("manager", json!({ "id": id, "reason": "x".repeat(513) })),
+        "reason must be one line of at most 512 bytes"
+    );
+    assert_eq!(
+        message("manager", json!({ "id": id, "reason": "fine\u{200b}" })),
+        "reason holds a character a reader cannot see (U+200B)"
+    );
+    assert_eq!(
+        refusal(&call_tool_with(
+            &s,
+            &[("X-Donat-Role", "manager")],
+            "reject_call",
+            json!({ "id": id, "reason": "no" })
+        )),
+        "reject_call needs to know who is deciding: the request carries no x-donat-user-id"
+    );
+    assert_eq!(
+        refusal(&call_tool_with(
+            &s,
+            &[("X-Donat-Role", "manager")],
+            "list_pending_calls",
+            json!({})
+        )),
+        "list_pending_calls needs to know who is deciding: the request carries no x-donat-user-id"
+    );
+    assert_eq!(
+        refusal(&call_tool(
+            &s,
+            "clerk",
+            "alice",
+            "list_pending_calls",
+            json!({})
+        )),
+        "tool is not available for this role"
+    );
+    assert_eq!(
+        refusal(&call_tool(
+            &s,
+            "manager",
+            "carol",
+            "list_pending_calls",
+            json!({ "limit": 0 })
+        )),
+        "limit must be an integer from 1 to 200"
+    );
+    assert_eq!(requests(&s)[0].status, "pending", "nothing was decided");
+}
+
+// ------------------------------------------------------------ a tenanted stand
+
+/// Two shops, both served, each with one pet; a clerk renames a pet through a
+/// table tool every call of which waits for a manager of the same shop.
+const TENANTED_TABLES: &str = "
+CREATE TABLE shop (id TEXT PRIMARY KEY, status TEXT NOT NULL);
+INSERT INTO shop VALUES ('alpha', 'active'), ('beta', 'active');
+CREATE TABLE pet (
+  id INT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES shop (id),
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'available'
+);
+INSERT INTO pet (id, tenant_id, name) VALUES (1, 'alpha', 'Rex'), (2, 'beta', 'Bella');
+";
+
+const TENANTED_DATABASES: &str = "\
+- name: default
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: DONAT_DATABASE_URL
+  tables:
+    - table: { schema: public, name: pet }
+      select_permissions:
+        - role: clerk
+          permission: { columns: '*', filter: {} }
+        - role: manager
+          permission: { columns: '*', filter: {} }
+      update_permissions:
+        - role: clerk
+          permission: { columns: [name, status], filter: {}, check: {} }
+        - role: manager
+          permission: { columns: [name, status], filter: {}, check: {} }
+    - table: { schema: public, name: shop }
+";
+
+const TENANCY: &str = "\
+source: default
+variable: X-Donat-Tenant-Id
+key: tenant_id
+registry:
+  table: { schema: public, name: shop }
+  key: id
+  status: { column: status, serving: [active] }
+keys:
+  - table: { schema: public, name: shop }
+    key: id
+";
+
+const TENANTED_MCP: &str = "\
+table_tools:
+  - table: { schema: public, name: pet }
+    operations:
+      - operation: update
+        name: pets_update
+        description: Change pets.
+        permissions: [clerk]
+        approval:
+          by: [manager]
+";
+
+/// The tenanted stand, started.
+fn tenanted(suite: &str) -> donat_conformance::Running {
+    let dir = std::env::temp_dir().join(format!(
+        "dist_mcp_supervision_tenanted_{}_{suite}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (rel, content) in [
+        ("version.yaml", "version: 3\n"),
+        ("databases/databases.yaml", TENANTED_DATABASES),
+        ("tenancy.yaml", TENANCY),
+        ("mcp.yaml", TENANTED_MCP),
+    ] {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("create the directory");
+        std::fs::write(path, content).expect("write a metadata file");
+    }
+    let metadata = donat_metadata::load_metadata_dir(&dir).expect("the tenanted deployment loads");
+    let s = donat_conformance::Suite::new(suite)
+        .initial_metadata(metadata)
+        .with_migrations()
+        .start();
+    database(&s)
+        .batch_execute(TENANTED_TABLES)
+        .expect("create and seed the tenanted tables");
+    s
+}
+
+/// A request as `role` of `tenant`, made by `subject`.
+fn in_shop(role: &str, subject: &str, tenant: &str) -> [(&'static str, String); 3] {
+    [
+        ("X-Donat-Role", role.to_string()),
+        ("X-Donat-User-Id", subject.to_string()),
+        ("X-Donat-Tenant-Id", tenant.to_string()),
+    ]
+}
+
+#[track_caller]
+fn call_in_shop(
+    s: &donat_conformance::Running,
+    who: [(&'static str, String); 3],
+    name: &str,
+    arguments: Json,
+) -> Json {
+    let headers: Vec<(&str, &str)> = who
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    call_tool_with(s, &headers, name, arguments)
+}
+
+/// Alpha's clerk alice asks to rename Rex: the `approval`.
+fn alpha_request(s: &donat_conformance::Running) -> Json {
+    waiting(&call_in_shop(
+        s,
+        in_shop("clerk", "alice", "alpha"),
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Rexy" } }),
+    ))
+}
+
+#[test]
+fn another_tenants_approver_sees_nothing_and_is_told_nothing() {
+    // S4: a request is kept in the tenant it was asked in. Another shop's
+    // manager is not shown it and is refused it in the sentence an unknown id
+    // gets.
+    let s = tenanted("mcp_supervision_tenants");
+    let request = alpha_request(&s);
+    let kept = requests(&s);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].tenant, "alpha");
+    assert_eq!(kept[0].session["x-donat-tenant-id"], json!("alpha"));
+
+    let beta = listed(&call_in_shop(
+        &s,
+        in_shop("manager", "carol", "beta"),
+        "list_pending_calls",
+        json!({}),
+    ));
+    assert_eq!(beta, Vec::<Json>::new());
+    assert_eq!(
+        refusal(&call_in_shop(
+            &s,
+            in_shop("manager", "carol", "beta"),
+            "reject_call",
+            json!({ "id": request["id"], "reason": "not yours" })
+        )),
+        not_waiting(&request["id"])
+    );
+    assert_eq!(requests(&s)[0].status, "pending");
+
+    // The same person in the shop the request was asked in decides it.
+    let alpha = listed(&call_in_shop(
+        &s,
+        in_shop("manager", "carol", "alpha"),
+        "list_pending_calls",
+        json!({}),
+    ));
+    assert_eq!(alpha.len(), 1);
+    assert_eq!(alpha[0]["id"], request["id"]);
+    // A request without a tenant is refused in the planner's sentence.
+    assert_eq!(
+        refusal(&call_tool(
+            &s,
+            "manager",
+            "carol",
+            "list_pending_calls",
+            json!({})
+        )),
+        "this deployment is tenanted and the request carries no x-donat-tenant-id. A tenant is read from a verified token and from nothing else."
+    );
 }

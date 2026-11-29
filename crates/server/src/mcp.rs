@@ -2292,6 +2292,13 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     {
         tools.push(supervision::list_my_calls_def());
     }
+    // Then the approver's tools, for a role some `approval.by` admits.
+    if engine.mcp_supervision.store().is_some()
+        && engine.mcp_supervision.decides(metadata, &session.role)
+    {
+        tools.push(supervision::list_pending_calls_def());
+        tools.push(supervision::reject_call_def());
+    }
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;

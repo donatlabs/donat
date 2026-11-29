@@ -31,7 +31,9 @@ mod preview;
 mod request;
 mod store;
 
-pub(crate) use decide::{call as call_decision, list_my_calls_def};
+pub(crate) use decide::{
+    call as call_decision, list_my_calls_def, list_pending_calls_def, reject_call_def,
+};
 pub(crate) use preview::{call as call_preview, tool_def as preview_tool_def};
 pub(crate) use request::{approval_sentence, hold};
 use store::ApprovalStore;
@@ -205,9 +207,15 @@ impl SupervisionCatalog {
             .any(|(_, permissions, _)| role_admitted(permissions, &metadata.inherited_roles, role))
     }
 
+    /// Whether `role` decides calls that wait: some supervised tool's
+    /// `approval.by` admits it. Such a role is listed the approver tools.
+    pub(crate) fn decides(&self, metadata: &Metadata, role: &str) -> bool {
+        supervised_tools(&metadata.mcp)
+            .any(|(_, _, approval)| role_admitted(&approval.by, &metadata.inherited_roles, role))
+    }
+
     /// The `(tool, requester role)` pairs `approver` may decide, as two
     /// parallel lists — the shape the statements take them in.
-    #[cfg_attr(not(test), allow(dead_code))] // Read by the approver tools, slice 7.
     pub(crate) fn eligible_pairs(&self, approver: &str) -> (Vec<String>, Vec<String>) {
         self.eligible
             .get(approver)

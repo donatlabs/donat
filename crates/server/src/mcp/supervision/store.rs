@@ -59,6 +59,10 @@ pub(crate) struct ApprovalStore {
     pub(super) waiting: String,
     /// §8: one person's own requests at one desk, newest first.
     pub(super) list_mine: String,
+    /// §9.1: what waits for one approver, oldest first.
+    pub(super) list_pending: String,
+    /// §9.2: reject one waiting request.
+    pub(super) reject: String,
 }
 
 impl ApprovalStore {
@@ -102,6 +106,8 @@ impl ApprovalStore {
             keep: keep_statement(gate),
             waiting: waiting_statement(gate),
             list_mine: list_mine_statement(gate),
+            list_pending: list_pending_statement(gate),
+            reject: reject_statement(gate),
         }))
     }
 
@@ -228,6 +234,62 @@ select r.id, r.tool, r.arguments, {STATUS} as status,
     )
 }
 
+/// What one approver may decide, of request `r`: a request of the approver's
+/// tenant `c`, still waiting and not expired, asked by somebody else, of a
+/// `(tool, requester role)` pair the approver's role may decide. `subject`,
+/// `tools` and `roles` are the parameters holding the approver's subject and
+/// the two parallel lists of pairs.
+fn decidable(subject: u8, tools: u8, roles: u8) -> String {
+    format!(
+        "r.tenant = c.tenant
+   and r.status = 'pending' and r.expires_at > now()
+   and r.requester_subject <> ${subject}::text
+   and (r.tool, r.requester_role) in (select * from unnest(${tools}::text[], ${roles}::text[]))"
+    )
+}
+
+/// §9.1. Parameters: `$1` the approver's subject, `$2` and `$3` the tools and
+/// requester roles the approver's role may decide, `$4` tenant claim, `$5` the
+/// most rows and, with a serving gate, `$6` the serving statuses.
+fn list_pending_statement(gate: Option<&ServingGate>) -> String {
+    format!(
+        "\
+select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject,
+       {created} as requested_at, {expires} as expires_at
+  from donat.approval_request r, ({caller}) c
+ where {decidable}
+ order by r.created_at, r.id
+ limit $5::bigint",
+        caller = caller(gate, 4, 6, "        "),
+        decidable = decidable(1, 2, 3),
+        created = utc("r.created_at"),
+        expires = utc("r.expires_at"),
+    )
+}
+
+/// §9.2. Parameters: `$1` id, `$2` the decider's role, `$3` the decider's
+/// subject, `$4` reason, `$5` and `$6` the tools and requester roles the
+/// decider's role may decide, `$7` tenant claim and, with a serving gate, `$8`
+/// the serving statuses.
+///
+/// A request that is not the approver's to decide — unknown, another
+/// tenant's, decided, expired, their own, asked at their desk — is not
+/// touched, and nothing is returned: the same answer for all of them.
+fn reject_statement(gate: Option<&ServingGate>) -> String {
+    format!(
+        "\
+update donat.approval_request r
+   set status = 'rejected', decided_at = now(),
+       decider_role = $2::text, decider_subject = $3::text, rejection = $4::text
+  from ({caller}) c
+ where r.id = $1::uuid
+   and {decidable}
+returning r.id",
+        caller = caller(gate, 7, 8, "        "),
+        decidable = decidable(3, 5, 6),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,12 +336,25 @@ mod tests {
     #[test]
     fn the_list_statements_without_tenancy() {
         insta::assert_snapshot!("list_mine", list_mine_statement(None));
+        insta::assert_snapshot!("list_pending", list_pending_statement(None));
+    }
+
+    #[test]
+    fn the_decision_statements_without_tenancy() {
+        insta::assert_snapshot!("reject", reject_statement(None));
+    }
+
+    #[test]
+    fn the_decision_statements_through_the_serving_gate() {
+        let gate = gate();
+        insta::assert_snapshot!("reject_gated", reject_statement(Some(&gate)));
     }
 
     #[test]
     fn the_list_statements_through_the_serving_gate() {
         let gate = gate();
         insta::assert_snapshot!("list_mine_gated", list_mine_statement(Some(&gate)));
+        insta::assert_snapshot!("list_pending_gated", list_pending_statement(Some(&gate)));
     }
 
     #[test]

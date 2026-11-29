@@ -61,6 +61,7 @@ mod schema_text;
 mod search;
 mod tools;
 
+pub(crate) use examples::prove_call;
 pub(crate) use memory::{
     call as call_memory, remove_expired as remove_expired_stored_queries, store_problem,
     store_query_def, stores,
