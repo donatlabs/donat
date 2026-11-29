@@ -43,6 +43,11 @@ pub enum RootField {
         alias: String,
         value: String,
     },
+    /// A declared metric: grouped aggregates over one table.
+    Metric {
+        alias: String,
+        query: MetricQuery,
+    },
 }
 
 /// A Relay connection over a table: rows of `query` wrapped in
@@ -334,6 +339,202 @@ pub enum OrderDirection {
 pub enum NullsOrder {
     First,
     Last,
+}
+
+// ---------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------
+
+/// A declared metric as one query: measures over the rows of one table the
+/// caller may see, grouped by dimensions and time buckets.
+///
+/// Its value is an object, `{"rows": [...], "truncated": bool}`: at most
+/// `limit` rows, each an object keyed by the groups' and then the measures'
+/// aliases, and whether more groups existed than were returned.
+///
+/// The query is three layers, and which layer a thing is in is the whole of
+/// its safety. `predicate` bounds the rows before anything else sees them.
+/// `values` are projected from those rows, one set per row. Everything after
+/// — `row_filter`, `groups`, `measures` — refers to a projected value by its
+/// index and to nothing else, so nothing a request asks for can reach a column
+/// the planner did not project or a row the predicate did not admit.
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricQuery {
+    pub table: Table,
+    /// The role's row filter, AND the tenant predicate, AND in-tenant grants:
+    /// what the planner's one choke point returns for this table.
+    pub predicate: Option<BoolExp>,
+    /// Values projected per visible row, in projection order.
+    pub values: Vec<MetricValue>,
+    /// What the request asked to filter by, over projected values: a
+    /// comparison's `column` is a slot name ([`MetricQuery::slot`]). Applied
+    /// before grouping, and only ever narrowing.
+    pub row_filter: Option<BoolExp>,
+    /// Grouped outputs, in output order.
+    pub groups: Vec<MetricGroup>,
+    /// Aggregated outputs, in output order, after the groups.
+    pub measures: Vec<MetricMeasure>,
+    /// The complete order, tie-breaks included. An entry names an output by
+    /// position: the groups first, then the measures.
+    pub order_by: Vec<MetricOrder>,
+    /// The most rows to return. The statement reads one more to know whether
+    /// there were more.
+    pub limit: u64,
+    pub offset: u64,
+}
+
+impl MetricQuery {
+    /// The name a projected value goes by in `row_filter`: the planner writes
+    /// it into a comparison, and the renderer gives the value that name.
+    pub fn slot(index: usize) -> String {
+        format!("v{index}")
+    }
+}
+
+/// One value projected from each visible row.
+#[derive(Debug, Clone, Serialize)]
+pub enum MetricValue {
+    /// A column of the metric's own table.
+    Column {
+        column: String,
+        pg_type: String,
+        /// Inherited-role cell guard: null on rows where no parent that grants
+        /// the column passes.
+        guard: Option<BoolExp>,
+        /// Present for a time dimension: the value is read as wall-clock time.
+        wall_clock: Option<WallClock>,
+    },
+    /// A column reached through object relationships: at most one related row
+    /// per hop, each under its own table's predicate. A row the caller cannot
+    /// see yields null, never the value.
+    Related {
+        /// One hop per relationship, outermost first.
+        hops: Vec<MetricHop>,
+        column: String,
+        pg_type: String,
+        /// Inherited-role cell guard, evaluated on the row the column is on.
+        guard: Option<BoolExp>,
+        wall_clock: Option<WallClock>,
+    },
+    /// A measure's own filter, evaluated per row as a boolean.
+    Condition(BoolExp),
+}
+
+/// One object relationship a related value crosses.
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricHop {
+    pub table: Table,
+    /// (column on the row the hop starts from, column on the row it reaches).
+    pub join: Vec<(String, String)>,
+    /// The reached table's row filter for the requesting role.
+    pub predicate: Option<BoolExp>,
+}
+
+/// How a date or time column becomes the wall-clock timestamp a bucket is
+/// taken on and a range is compared with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum WallClock {
+    /// A `date`: the timestamp of its midnight.
+    Date,
+    /// A `timestamp`: already wall-clock.
+    Timestamp,
+    /// A `timestamptz`: the wall-clock time in a declared IANA zone. The
+    /// session's zone is never consulted.
+    TimestampTz { zone: String },
+}
+
+/// One grouped output.
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricGroup {
+    /// The response key.
+    pub alias: String,
+    /// Index into [`MetricQuery::values`].
+    pub value: usize,
+    /// Present for a time dimension asked for at a grain: group by the start
+    /// of the bucket the wall-clock value falls in.
+    pub bucket: Option<TimeGrain>,
+    /// The output's type, used for output casts.
+    pub pg_type: String,
+}
+
+/// The grains a time dimension may be bucketed at. A week starts on Monday and
+/// a quarter is a calendar quarter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum TimeGrain {
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+}
+
+impl TimeGrain {
+    /// The word a request and an output key spell the grain with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TimeGrain::Year => "year",
+            TimeGrain::Quarter => "quarter",
+            TimeGrain::Month => "month",
+            TimeGrain::Week => "week",
+            TimeGrain::Day => "day",
+            TimeGrain::Hour => "hour",
+            TimeGrain::Minute => "minute",
+        }
+    }
+}
+
+/// One aggregated output.
+#[derive(Debug, Clone, Serialize)]
+pub enum MetricMeasure {
+    Aggregate {
+        /// The response key.
+        alias: String,
+        function: MetricFunction,
+        /// Index into [`MetricQuery::values`]; `None` is `count` of rows.
+        input: Option<usize>,
+        /// Index of a [`MetricValue::Condition`]: aggregate only the rows it
+        /// holds for.
+        filter: Option<usize>,
+        /// The result's type, used for output casts.
+        pg_type: String,
+    },
+    /// One aggregate divided by another: null when the denominator is zero or
+    /// null, and never an integer division.
+    Ratio {
+        alias: String,
+        numerator: Box<MetricMeasure>,
+        denominator: Box<MetricMeasure>,
+    },
+}
+
+impl MetricMeasure {
+    /// The response key.
+    pub fn alias(&self) -> &str {
+        match self {
+            MetricMeasure::Aggregate { alias, .. } | MetricMeasure::Ratio { alias, .. } => alias,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MetricFunction {
+    Count,
+    CountDistinct,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+/// One entry of a metric's order.
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricOrder {
+    /// Position among the outputs: the groups, then the measures.
+    pub output: usize,
+    pub direction: OrderDirection,
+    pub nulls: NullsOrder,
 }
 
 /// A boolean predicate over rows of one table.

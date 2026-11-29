@@ -191,8 +191,13 @@ register does not waive upstream obligations.
   `crates/sqlgen/src/lib.rs` (`Ctx::metric_expr`), `crates/schema/src/metrics.rs`
   (`plan_metric`).
 - First Donat test: donat-sqlgen `metric_order_ties_and_probe`
-  (`crates/sqlgen/tests/metric.rs`), which fails to compile before
-  `RootField::Metric` exists.
+  (`crates/sqlgen/tests/metric.rs`), which failed to compile before
+  `RootField::Metric` existed (120 errors, every one a missing metric type).
+  Green on 2026-11-29: `cargo test -p donat-sqlgen --test metric` — `test
+  result: ok. 25 passed; 0 failed`. Twelve of them pin the statement as insta
+  snapshots, each read before it was accepted; seven run statements against
+  Postgres under a session zone that is neither of the zones a query declares
+  and compare what comes back.
 
 No source-level port is made by the records of this section; the translations
 are under "Source-level ports" below, and `THIRD_PARTY_NOTICES.md` carries
@@ -755,7 +760,14 @@ executed.
   ported), the dialect-comment cases, the JSON deserialization cases (no
   request is deserialized), and `test_quote_value`.
 - Red test: donat-sqlgen `metric_literals_go_through_quote_lit`
-- Green evidence: pending — recorded when the statement slice lands
+- Green evidence: for the cases about the statement, the run recorded under
+  `WRENAI-METRICS-SQL` — `metric_literals_go_through_quote_lit` (a date-range
+  bound carrying a quote), `metric_measures_only`,
+  `metric_time_bucket_timestamptz_zone`, `metric_order_ties_and_probe`,
+  `metric_offset`, `metric_request_filters_after_predicate` and
+  `a_date_range_is_half_open_in_the_declared_zone`. The cases about the
+  request — the default and explicit order, the refusals — are the planner's,
+  and are recorded under PORT-2026-010 when it lands.
 - Reviewer: pending — as PORT-2026-010
 
 ### Not ported

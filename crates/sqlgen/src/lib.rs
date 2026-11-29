@@ -65,6 +65,7 @@ fn operation_to_sql_full(
             RootField::Typename { alias, value } => {
                 (alias.clone(), typename_literal(&ctx.dialect, value))
             }
+            RootField::Metric { alias, query } => (alias.clone(), ctx.metric_expr(query)),
         })
         .collect();
     format!("SELECT {} AS root", json_object(&ctx.dialect, &pairs))
@@ -488,6 +489,271 @@ impl Ctx {
             })
             .collect();
         json_object(&dialect, &pairs)
+    }
+
+    /// A declared metric: `{"rows": [...], "truncated": bool}` as one value.
+    ///
+    /// Three nested selects, and each does one thing:
+    ///
+    /// 1. The innermost reads the table under the permission predicate and
+    ///    projects one set of values per visible row. Every row bound — the
+    ///    role's filter, the tenant, the grants — is its `WHERE`, so nothing
+    ///    outside it is computed over a row the caller may not see. A related
+    ///    value is a correlated scalar subquery under its own table's
+    ///    predicate; a guarded value is null where its guard fails.
+    /// 2. The middle one applies what the request asked to filter by, groups,
+    ///    orders, and reads one row more than the cap.
+    /// 3. The outer two number those groups in the same order, keep the ones
+    ///    under the cap as `rows`, and compare the count with the cap for
+    ///    `truncated` — so the trimming happens here and not in Rust.
+    ///
+    /// Member names appear only as JSON keys. Projected values are named by
+    /// position (`v0`, `v1`, ...) and outputs likewise (`o0`, ...), so no name
+    /// a declaration or a request chose is ever an identifier.
+    fn metric_expr(&mut self, q: &MetricQuery) -> String {
+        assert!(
+            matches!(self.dialect, donat_backend::AnyDialect::Postgres(_)),
+            "metrics have only a Postgres renderer"
+        );
+        let dialect = self.dialect;
+        let base = self.alias();
+
+        // 1. One set of values per visible row.
+        let mut projected: Vec<String> = q
+            .values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                format!(
+                    "{} AS {}",
+                    self.metric_value(value, &base),
+                    quote_ident(&MetricQuery::slot(index))
+                )
+            })
+            .collect();
+        if projected.is_empty() {
+            // `count` of rows reads no column; a select list may not be empty.
+            projected.push("1".to_string());
+        }
+        let predicate = match &q.predicate {
+            Some(predicate) => format!(" WHERE {}", self.bool_exp(predicate, &base, &base)),
+            None => String::new(),
+        };
+        let rows = format!(
+            "SELECT {} FROM {}.{} AS {}{predicate}",
+            projected.join(", "),
+            quote_ident(&q.table.schema),
+            quote_ident(&q.table.name),
+            quote_ident(&base),
+        );
+
+        // 2. Filter, group, order, and read one row past the cap.
+        let values = self.alias();
+        let slot = |index: usize| qualified(&values, &MetricQuery::slot(index));
+        let mut outputs: Vec<String> = Vec::new();
+        let mut output_types: Vec<&str> = Vec::new();
+        let mut keys: Vec<&str> = Vec::new();
+        for group in &q.groups {
+            let value = slot(group.value);
+            outputs.push(match group.bucket {
+                Some(grain) => format!("date_trunc({}, {value})", quote_lit(grain.as_str())),
+                None => value,
+            });
+            output_types.push(&group.pg_type);
+            keys.push(&group.alias);
+        }
+        for measure in &q.measures {
+            outputs.push(metric_measure(measure, &slot));
+            output_types.push(match measure {
+                MetricMeasure::Aggregate { pg_type, .. } => pg_type,
+                MetricMeasure::Ratio { .. } => "numeric",
+            });
+            keys.push(measure.alias());
+        }
+        let output_name = |index: usize| format!("o{index}");
+        let select_list: Vec<String> = outputs
+            .iter()
+            .enumerate()
+            .map(|(index, output)| format!("{output} AS {}", quote_ident(&output_name(index))))
+            .collect();
+        let row_filter = match &q.row_filter {
+            Some(filter) => format!(" WHERE {}", self.bool_exp(filter, &values, &values)),
+            None => String::new(),
+        };
+        let group_by = if q.groups.is_empty() {
+            // No group is one row over everything, as an aggregate without
+            // GROUP BY is.
+            String::new()
+        } else {
+            let ordinals: Vec<String> = (1..=q.groups.len()).map(|n| n.to_string()).collect();
+            format!(" GROUP BY {}", ordinals.join(", "))
+        };
+        let direction = |order: &MetricOrder| {
+            use donat_backend::Dialect;
+            let direction = match order.direction {
+                OrderDirection::Asc => "ASC",
+                OrderDirection::Desc => "DESC",
+            };
+            format!(
+                "{direction}{}",
+                dialect.null_ordering(matches!(order.nulls, NullsOrder::First))
+            )
+        };
+        let order_by = if q.order_by.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = q
+                .order_by
+                .iter()
+                .map(|order| format!("{} {}", order.output + 1, direction(order)))
+                .collect();
+            format!(" ORDER BY {}", items.join(", "))
+        };
+        let grouped = format!(
+            "SELECT {} FROM ({rows}) AS {}{row_filter}{group_by}{order_by} LIMIT {} OFFSET {}",
+            select_list.join(", "),
+            quote_ident(&values),
+            q.limit.saturating_add(1),
+            q.offset,
+        );
+
+        // 3. Number the groups in the same order, keep those under the cap,
+        //    and say whether there were more.
+        let groups = self.alias();
+        let pairs: Vec<(String, String)> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let output = qualified(&groups, &output_name(index));
+                let value = match output_types[index] {
+                    "int8" | "numeric" if self.stringify_numerics => format!("({output})::text"),
+                    _ => output,
+                };
+                (key.to_string(), value)
+            })
+            .collect();
+        let numbering: Vec<String> = q
+            .order_by
+            .iter()
+            .map(|order| {
+                format!(
+                    "{} {}",
+                    qualified(&groups, &output_name(order.output)),
+                    direction(order)
+                )
+            })
+            .collect();
+        let over = if numbering.is_empty() {
+            String::new()
+        } else {
+            format!("ORDER BY {}", numbering.join(", "))
+        };
+        let numbered = self.alias();
+        let n = qualified(&numbered, "n");
+        let result = json_object(
+            &dialect,
+            &[
+                (
+                    "rows".to_string(),
+                    format!(
+                        "coalesce(json_agg({} ORDER BY {n}) FILTER (WHERE {n} <= {}), '[]'::json)",
+                        qualified(&numbered, "j"),
+                        q.limit
+                    ),
+                ),
+                ("truncated".to_string(), format!("count(*) > {}", q.limit)),
+            ],
+        );
+        format!(
+            "(SELECT {result} FROM (SELECT {} AS {}, row_number() OVER ({over}) AS {} FROM ({grouped}) AS {}) AS {})",
+            json_object(&dialect, &pairs),
+            quote_ident("j"),
+            quote_ident("n"),
+            quote_ident(&groups),
+            quote_ident(&numbered),
+        )
+    }
+
+    /// One projected value of a metric, read from the row aliased `base`.
+    fn metric_value(&mut self, value: &MetricValue, base: &str) -> String {
+        let guarded = |ctx: &mut Ctx, alias: &str, column: &str, guard: &Option<BoolExp>| {
+            let column = qualified(alias, column);
+            match guard {
+                Some(guard) => {
+                    let condition = ctx.bool_exp(guard, alias, alias);
+                    format!("CASE WHEN {condition} THEN {column} ELSE NULL END")
+                }
+                None => column,
+            }
+        };
+        let (expression, wall_clock) = match value {
+            MetricValue::Condition(condition) => {
+                return format!("({})", self.bool_exp(condition, base, base));
+            }
+            MetricValue::Column {
+                column,
+                guard,
+                wall_clock,
+                ..
+            } => (guarded(self, base, column, guard), wall_clock),
+            MetricValue::Related {
+                hops,
+                column,
+                guard,
+                wall_clock,
+                ..
+            } => {
+                // Outermost first: each hop is a scalar subquery correlated
+                // with the row before it, and the column is read from the
+                // last. Aliases are drawn in that order, then the subqueries
+                // are written from the inside out.
+                let aliases: Vec<String> = hops.iter().map(|_| self.alias()).collect();
+                let mut inner = match aliases.last() {
+                    Some(last) => guarded(self, last, column, guard),
+                    // No hop is a column of the base table.
+                    None => guarded(self, base, column, guard),
+                };
+                for (index, hop) in hops.iter().enumerate().rev() {
+                    let alias = &aliases[index];
+                    let outer = if index == 0 {
+                        base
+                    } else {
+                        &aliases[index - 1]
+                    };
+                    let mut conditions: Vec<String> = hop
+                        .join
+                        .iter()
+                        .map(|(local, remote)| {
+                            format!("{} = {}", qualified(alias, remote), qualified(outer, local))
+                        })
+                        .collect();
+                    if let Some(predicate) = &hop.predicate {
+                        conditions.push(self.bool_exp(predicate, alias, alias));
+                    }
+                    let filter = if conditions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" WHERE {}", conditions.join(" AND "))
+                    };
+                    inner = format!(
+                        "(SELECT {inner} FROM {}.{} AS {}{filter} LIMIT 1)",
+                        quote_ident(&hop.table.schema),
+                        quote_ident(&hop.table.name),
+                        quote_ident(alias),
+                    );
+                }
+                (inner, wall_clock)
+            }
+        };
+        match wall_clock {
+            None | Some(WallClock::Timestamp) => expression,
+            Some(WallClock::Date) => format!("({expression})::timestamp"),
+            // The zone is in the statement, so neither the session's nor the
+            // server's decides which day a row falls on.
+            Some(WallClock::TimestampTz { zone }) => {
+                format!("({expression} AT TIME ZONE {})", quote_lit(zone))
+            }
+        }
     }
 
     /// `FROM .. WHERE .. ORDER BY .. LIMIT .. OFFSET ..` for one select.
@@ -1096,6 +1362,46 @@ impl Ctx {
                 )
             }
         }
+    }
+}
+
+/// One measure of a metric over the projected values.
+fn metric_measure(measure: &MetricMeasure, slot: &impl Fn(usize) -> String) -> String {
+    match measure {
+        MetricMeasure::Aggregate {
+            function,
+            input,
+            filter,
+            ..
+        } => {
+            let aggregate = match (function, input) {
+                (MetricFunction::Count, None) => "count(*)".to_string(),
+                (MetricFunction::Count, Some(input)) => format!("count({})", slot(*input)),
+                (MetricFunction::CountDistinct, Some(input)) => {
+                    format!("count(DISTINCT {})", slot(*input))
+                }
+                (MetricFunction::Sum, Some(input)) => format!("sum({})", slot(*input)),
+                (MetricFunction::Avg, Some(input)) => format!("avg({})", slot(*input)),
+                (MetricFunction::Min, Some(input)) => format!("min({})", slot(*input)),
+                (MetricFunction::Max, Some(input)) => format!("max({})", slot(*input)),
+                (other, None) => panic!("metric function {other:?} needs an input value"),
+            };
+            match filter {
+                Some(filter) => format!("{aggregate} FILTER (WHERE {})", slot(*filter)),
+                None => aggregate,
+            }
+        }
+        // Cast, so two counts do not divide as integers; NULLIF, so a zero
+        // denominator is a null and not a failed statement.
+        MetricMeasure::Ratio {
+            numerator,
+            denominator,
+            ..
+        } => format!(
+            "({})::numeric / NULLIF(({})::numeric, 0)",
+            metric_measure(numerator, slot),
+            metric_measure(denominator, slot)
+        ),
     }
 }
 

@@ -1,0 +1,5 @@
+---
+source: crates/sqlgen/tests/metric.rs
+expression: sql
+---
+SELECT json_build_object('metric', (SELECT json_build_object('rows', coalesce(json_agg("_t5"."j" ORDER BY "_t5"."n") FILTER (WHERE "_t5"."n" <= 1000), '[]'::json), 'truncated', count(*) > 1000) FROM (SELECT json_build_object('country', "_t4"."o0", 'sale_count', "_t4"."o1") AS "j", row_number() OVER (ORDER BY "_t4"."o0" ASC NULLS LAST) AS "n" FROM (SELECT "_t3"."v0" AS "o0", count(*) AS "o1" FROM (SELECT (SELECT (SELECT "_t2"."name" FROM "public"."country" AS "_t2" WHERE "_t2"."id" = "_t1"."country_id" AND "_t2"."visible" = TRUE LIMIT 1) FROM "public"."region" AS "_t1" WHERE "_t1"."id" = "_t0"."region_id" AND "_t1"."code" = ('N-7')::"text" LIMIT 1) AS "v0" FROM "public"."sale" AS "_t0") AS "_t3" GROUP BY 1 ORDER BY 1 ASC NULLS LAST LIMIT 1001 OFFSET 0) AS "_t4") AS "_t5")) AS root
