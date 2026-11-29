@@ -35,7 +35,7 @@ close gaps between the internal-component threat model recorded in
   period matched to the two-phase stop, credentials only by Secret reference,
   and render-time refusals for the combinations the engine would refuse or
   get quietly wrong
-- [[decisions/009-a-released-image-is-signed-by-the-workflow-that-built-it]]
+- [[decisions/010-a-released-image-is-signed-by-the-workflow-that-built-it]]
   — keyless cosign signatures over each published digest, signed SPDX SBOMs
   (image packages and the lockfiles it is built from), SLSA provenance, a
   documented `cosign verify` the release smoke runs, and a CI check that
