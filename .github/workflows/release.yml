@@ -9,6 +9,24 @@ name: Release image
 # mirror for deployments already pointed at it.
 #
 # Both repositories are public, so deployments pull without authenticating.
+#
+# Every image this workflow publishes is signed, and nothing else signs it.
+# `sign` signs each published digest keylessly with cosign (Sigstore: a
+# short-lived certificate for this workflow's GitHub OIDC identity, recorded in
+# the public transparency log), attaches SPDX SBOMs (the image's packages per
+# platform, and the lockfiles it is built from) as signed attestations, and
+# records SLSA build provenance. The smoke verifies all three
+# the way an operator would. Operators verify with the identity and issuer
+# below: deploy/helm/donat/README.md and every GitHub release's notes give the
+# command, and `scripts/check_release_signing.py` (CI) refuses a workflow that
+# pushes an image without signing it, and documentation whose command would
+# not accept what this workflow signs. See
+# knowledgebase/operations/decisions/009-*.
+#
+# Every action here is pinned by commit, with the version it was resolved from
+# in the comment: the signing job holds an OIDC token that Sigstore turns into
+# this repository's signature, and a moved tag would run someone else's code
+# with it.
 
 on:
   push:
@@ -17,9 +35,19 @@ on:
   # Allow a manual run from the Actions tab (tags as :latest only).
   workflow_dispatch:
 
+# Nothing by default; each job asks for exactly what it does.
+permissions: {}
+
 env:
   GHCR_IMAGE: ghcr.io/donatlabs/donat
   DOCKERHUB_IMAGE: docker.io/partyproject/donat
+  COSIGN_VERSION: v3.1.5
+  SYFT_VERSION: v1.57.2
+  # The certificate a release signature carries: this workflow, at a version
+  # tag, as GitHub's OIDC issuer vouches for it. The documentation quotes
+  # these two strings verbatim, and the check script holds them equal.
+  SIGNER_IDENTITY_REGEXP: '^https://github\.com/donatlabs/donat/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$'
+  SIGNER_ISSUER_REGEXP: '^https://token\.actions\.githubusercontent\.com$'
 
 jobs:
   # One native runner per architecture. Compiling this workspace for arm64
@@ -42,21 +70,21 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: ./Dockerfile
@@ -73,7 +101,7 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
 
       - name: Upload the digest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digest-${{ strategy.job-index }}
           path: /tmp/digests/*
@@ -92,16 +120,21 @@ jobs:
     # step's `if:`, and a fork without these credentials must still release.
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    # What `sign` signs: the digest of the multi-platform index each registry
+    # now serves. A tag can be moved; a digest names these bytes.
+    outputs:
+      ghcr-digest: ${{ steps.ghcr.outputs.digest }}
+      dockerhub-digest: ${{ steps.dockerhub.outputs.digest }}
     steps:
       - name: Download the digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -111,17 +144,17 @@ jobs:
       # publishes the image the documentation names.
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Derive image tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.GHCR_IMAGE }}
           tags: |
@@ -136,6 +169,15 @@ jobs:
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "${GHCR_IMAGE}@sha256:%s " *)
 
+      - name: Resolve the published digest
+        id: ghcr
+        run: |
+          tag=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::could not resolve the digest of $tag (got '$digest')"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Mirror to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
         run: |
@@ -143,6 +185,239 @@ jobs:
             docker buildx imagetools create \
               -t "${tag/${GHCR_IMAGE}/${DOCKERHUB_IMAGE}}" "$tag"
           done
+
+      # Resolved on its own rather than assumed equal to the GHCR digest: the
+      # copy is the registry's to store, and a signature is over what it serves.
+      - name: Resolve the mirrored digest
+        id: dockerhub
+        if: env.DOCKERHUB_USERNAME != ''
+        run: |
+          tag=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          tag="${tag/${GHCR_IMAGE}/${DOCKERHUB_IMAGE}}"
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::could not resolve the digest of $tag (got '$digest')"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # The SBOM of what the image is built from. syft reads a Debian package
+  # database out of the image, but nothing in the image lists the crates
+  # linked into the engine or the npm packages bundled into the panel: the
+  # binary carries no dependency manifest, and the panel is built files. So
+  # the two lockfiles the Dockerfile builds from (`cargo build`, `npm ci`) are
+  # described here, from the tagged checkout. Each is a superset of what
+  # ships: every workspace crate and every dev dependency, the panel's build
+  # tools included. A separate job, so that the signing job never checks out
+  # the repository.
+  build-inputs:
+    name: SBOM of the build inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Describe Cargo.lock and the panel's package-lock.json
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${GITHUB_SHA::12}"
+          fi
+          mkdir -p sbom
+          "$SYFT" scan file:Cargo.lock \
+            --source-name donat-cargo-lock --source-version "$version" \
+            -o "spdx-json=sbom/donat-${version}-cargo.spdx.json"
+          "$SYFT" scan file:apps/ui/package-lock.json \
+            --source-name donat-panel-package-lock --source-version "$version" \
+            -o "spdx-json=sbom/donat-${version}-panel-npm.spdx.json"
+          for f in sbom/*.spdx.json; do
+            count=$(jq '.packages | length' "$f")
+            echo "$f: $count packages"
+            test "$count" -gt 0 || { echo "::error::$f describes no package"; exit 1; }
+          done
+
+      - name: Keep them for the signing job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-inputs
+          path: sbom/*.spdx.json
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs what `manifest` published, in every registry it published to. Its
+  # own job so that the OIDC token Sigstore turns into this repository's
+  # signature exists only where nothing is built and nothing is checked out.
+  sign:
+    name: Sign, SBOM and provenance
+    needs: [manifest, build-inputs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      # The certificate cosign and the provenance attestation are signed with.
+      id-token: write
+      # Signatures and attestations are stored beside the image.
+      packages: write
+      # The provenance is also recorded in this repository's attestations.
+      attestations: write
+    env:
+      GHCR_DIGEST: ${{ needs.manifest.outputs.ghcr-digest }}
+      DOCKERHUB_DIGEST: ${{ needs.manifest.outputs.dockerhub-digest }}
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_DIGEST != ''
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Download the build-input SBOMs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sbom-inputs
+          path: sbom
+
+      # One SBOM per platform the index holds, read from the index itself so
+      # that a platform added to the build matrix is covered without an edit
+      # here. syft reads the layers from the registry; nothing is run. What it
+      # finds is the base image's Debian packages (see `build-inputs`).
+      - name: Generate the image SBOMs
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          [[ "$GHCR_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::manifest published no digest to sign"; exit 1; }
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${GITHUB_SHA::12}"
+          fi
+          platforms=$(docker buildx imagetools inspect "${GHCR_IMAGE}@${GHCR_DIGEST}" --raw \
+            | jq -r '.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)/\(.platform.architecture)"')
+          [[ -n "$platforms" ]] || { echo "::error::the index lists no platform"; exit 1; }
+          for platform in $platforms; do
+            "$SYFT" scan "registry:${GHCR_IMAGE}@${GHCR_DIGEST}" --platform "$platform" \
+              --source-name "donat-image-${platform//\//-}" --source-version "$version" \
+              -o "spdx-json=sbom/donat-${version}-image-${platform//\//-}.spdx.json"
+          done
+          ls -l sbom
+
+      - name: Sign every published image and attest its SBOMs
+        run: |
+          refs=("${GHCR_IMAGE}@${GHCR_DIGEST}")
+          if [[ -n "$DOCKERHUB_DIGEST" ]]; then
+            refs+=("${DOCKERHUB_IMAGE}@${DOCKERHUB_DIGEST}")
+          fi
+          for ref in "${refs[@]}"; do
+            cosign sign --yes "$ref"
+            for sbom in sbom/*.spdx.json; do
+              cosign attest --yes --type spdxjson --predicate "$sbom" "$ref"
+            done
+          done
+
+      - name: Attest build provenance (GitHub Container Registry)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ env.GHCR_DIGEST }}
+          push-to-registry: true
+          # A storage record needs `artifact-metadata: write` and verifies nothing.
+          create-storage-record: false
+
+      - name: Attest build provenance (Docker Hub mirror)
+        if: env.DOCKERHUB_DIGEST != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.DOCKERHUB_IMAGE }}
+          subject-digest: ${{ env.DOCKERHUB_DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Keep the SBOMs for the release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom
+          path: sbom/*.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # The SBOMs as files on the GitHub release, and the verification command in
+  # its notes. A release a person already wrote keeps its text and gains the
+  # verification section once; a tag with no release gets a draft, because
+  # publishing release notes stays a person's decision (see cut-release.yml).
+  release-assets:
+    name: Attach the SBOMs to the GitHub release
+    needs: [manifest, sign]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GHCR_DIGEST: ${{ needs.manifest.outputs.ghcr-digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download the SBOMs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sbom
+          path: sbom
+
+      - name: Render the verification section
+        run: |
+          sed -e "s|@VERSION@|${GITHUB_REF_NAME#v}|g" \
+              -e "s|@DIGEST@|${GHCR_DIGEST}|g" \
+              .github/release-notes/verify-image.md > verify.md
+          if grep -q '@[A-Z][A-Z]*@' verify.md; then
+            echo "::error::.github/release-notes/verify-image.md has a placeholder nothing fills"
+            exit 1
+          fi
+
+      - name: Create or update the release
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" --json body --jq .body > body.md 2>/dev/null; then
+            if ! grep -qF '## Verifying the image' body.md; then
+              { cat body.md; echo; cat verify.md; } > notes.md
+              gh release edit "$tag" --notes-file notes.md
+            fi
+            gh release upload "$tag" sbom/*.spdx.json --clobber
+          else
+            # `--notes` with `--generate-notes` prepends to the generated text.
+            gh release create "$tag" --verify-tag --draft --generate-notes \
+              --notes "$(cat verify.md)" sbom/*.spdx.json
+          fi
 
   # The published artifact, exercised the way a user meets it: `docker compose
   # up` on an example, against the image the manifest job just pushed —
@@ -157,15 +432,17 @@ jobs:
   # builds proves the build; this proves the release.
   smoke:
     name: Smoke the published image
-    needs: manifest
+    needs: sign
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # No packages permission on purpose: the pull must succeed with no
-    # credentials at all, or the package visibility has regressed.
+    # credentials at all, or the package visibility has regressed. The
+    # signatures are checked with no credentials too.
     permissions:
       contents: read
+      attestations: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Resolve the published version tag
         id: version
@@ -184,6 +461,43 @@ jobs:
           docker logout ghcr.io 2>/dev/null || true
           docker pull "${GHCR_IMAGE}:${ENGINE_TAG}"
         env:
+          ENGINE_TAG: ${{ steps.version.outputs.engine_tag }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # The operator's command, run as the operator runs it: by tag, with the
+      # documented identity. A manual dispatch is signed from a branch, which
+      # the documented identity refuses by design, so it is checked against
+      # its own ref exactly.
+      - name: The signature and the SBOM must verify as documented
+        run: |
+          image="${GHCR_IMAGE}:${ENGINE_TAG}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            identity=(--certificate-identity-regexp "$SIGNER_IDENTITY_REGEXP")
+          else
+            identity=(--certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}")
+          fi
+          cosign verify "$image" "${identity[@]}" \
+            --certificate-oidc-issuer-regexp "$SIGNER_ISSUER_REGEXP" > /dev/null
+          cosign verify-attestation "$image" --type spdxjson "${identity[@]}" \
+            --certificate-oidc-issuer-regexp "$SIGNER_ISSUER_REGEXP" > /dev/null
+        env:
+          ENGINE_TAG: ${{ steps.version.outputs.engine_tag }}
+
+      - name: The build provenance must verify as documented
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            identity=(--cert-identity-regex "$SIGNER_IDENTITY_REGEXP")
+          else
+            identity=(--cert-identity "https://github.com/${GITHUB_WORKFLOW_REF}")
+          fi
+          gh attestation verify "oci://${GHCR_IMAGE}:${ENGINE_TAG}" \
+            --repo donatlabs/donat "${identity[@]}"
+        env:
+          GH_TOKEN: ${{ github.token }}
           ENGINE_TAG: ${{ steps.version.outputs.engine_tag }}
 
       - name: The engine's migrations must be inside it

@@ -40,6 +40,11 @@ close gaps between the internal-component threat model recorded in
   function, a stop is bounded by delay + grace (5 + 15 by default, inside
   Kubernetes' 30 s), and `migrate --schema-only --source` applies a second
   Postgres source's schema to its own database
+- [[decisions/010-a-released-image-is-signed-by-the-workflow-that-built-it]]
+  — keyless cosign signatures over each published digest, signed SPDX SBOMs
+  (image packages and the lockfiles it is built from), SLSA provenance, a
+  documented `cosign verify` the release smoke runs, and a CI check that
+  refuses an image pushed without them
 
 ## Related
 

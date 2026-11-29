@@ -40,6 +40,26 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # A workflow that pushes an image signs it (keyless cosign), attests its
+  # SBOM and its provenance, pins its actions by commit, and the verification
+  # command operators are given accepts what it signs. Release workflows run
+  # only on a tag, so this is the moment a change to one is checked at all.
+  # See knowledgebase/operations/decisions/009-*.
+  release-signing:
+    name: Release images are signed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Every pushed image is signed, and the documented check accepts it
+        run: |
+          python3 -m pip install --quiet pyyaml==6.0.2
+          python3 scripts/check_release_signing.py --self-test
+          python3 scripts/check_release_signing.py
+
   test:
     name: Workspace tests
     runs-on: ubuntu-latest
