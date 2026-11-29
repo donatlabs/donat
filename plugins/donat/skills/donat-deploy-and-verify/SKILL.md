@@ -266,7 +266,9 @@ For what an agent stores (`mcp_test.yaml`, beside an `mcp.yaml` that declares
   to a tool the role holds that writes (an insert, an update, a saved
   mutation, an action) — a `sql:` step on `donat.stored_query` after the
   refusals,
-- a role the block does not name cannot call `store_query`.
+- a role the block does not name cannot call `store_query`,
+- a fact `remember_fact` keeps is recalled by the same person and not by
+  another, and a newer one on the same topic replaces it.
 
 Store one accepted call first in each refusal case: without it the refusals
 pass on a deployment that never declared the block.

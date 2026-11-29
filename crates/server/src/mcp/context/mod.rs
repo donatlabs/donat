@@ -55,6 +55,7 @@ use tools::StoredExample;
 
 mod cubes;
 mod examples;
+pub(crate) mod facts;
 mod memory;
 mod reach;
 mod schema_text;

@@ -78,12 +78,14 @@ use crate::state::{Engine, SharedState, SourceRuntime};
 /// The table the engine's migrations create for stored pairs.
 const STORE_SCHEMA: &str = STORE_TABLE_SCHEMA;
 const STORE_TABLE: &str = STORE_TABLE_NAME;
+/// The engine's table of the facts an agent remembers, beside the pairs.
+const FACT_TABLE: &str = "agent_fact";
 
 /// The most live pairs one caller holds. A store leaves the caller with no
 /// more than this: what it finds beyond it, stored longest ago, is evicted.
 const MAX_PAIRS_PER_CALLER: i64 = 200;
 /// How long a pair is kept after it was last stored.
-const EXPIRY_DAYS: i32 = 90;
+pub(super) const EXPIRY_DAYS: i32 = 90;
 /// What a served pair's `path` starts with. There is no file behind it: it is
 /// the pair's handle, stable for as long as the question is the caller's.
 const PATH_PREFIX: &str = "stored_queries/";
@@ -100,12 +102,15 @@ pub(crate) fn store_problem(
 ) -> Option<String> {
     let source = stored_query_source(metadata)?;
     let catalog = catalogs.get(source)?;
-    if catalog.table(STORE_SCHEMA, STORE_TABLE).is_some() {
-        return None;
-    }
-    Some(format!(
-        "context.store_query needs {STORE_SCHEMA}.{STORE_TABLE} in source `{source}`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
-    ))
+    // The facts an agent remembers (ADR api-surfaces/030) are kept beside
+    // the pairs, by a later migration: a database migrated before it holds
+    // the one table and not the other.
+    [STORE_TABLE, FACT_TABLE]
+        .into_iter()
+        .find(|table| catalog.table(STORE_SCHEMA, table).is_none())
+        .map(|table| format!(
+            "context.store_query needs {STORE_SCHEMA}.{table} in source `{source}`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
+        ))
 }
 
 /// Why a deployment may not start with `unauthorized_role` as the role its
@@ -145,6 +150,9 @@ pub(crate) struct StoreConfig {
     statement: String,
     /// The one statement that reads a caller's pairs back.
     read_statement: String,
+    /// The statements `remember_fact` and `recall_facts` are (ADR 030).
+    pub(super) remember_fact_statement: String,
+    pub(super) recall_facts_statement: String,
 }
 
 impl StoreConfig {
@@ -199,11 +207,19 @@ impl StoreConfig {
                 .map(|tenancy| tenancy.registry.status.serving.clone()),
             statement: store_statement(gate.as_ref()),
             read_statement: read_statement(gate.as_ref()),
+            remember_fact_statement: super::facts::remember_statement(gate.as_ref()),
+            recall_facts_statement: super::facts::recall_statement(gate.as_ref()),
         }))
     }
 
     pub(super) fn admits(&self, role: &str) -> bool {
         self.roles.contains(role)
+    }
+
+    /// The statuses a tenant is served in, in a tenanted deployment: the
+    /// last parameter of every statement that takes a tenant.
+    pub(super) fn serving(&self) -> Option<&Vec<String>> {
+        self.serving.as_ref()
     }
 
     #[cfg(test)]
@@ -536,7 +552,7 @@ const NULL_CLAIM: &str = "null";
 /// claim is carried as. A session keeps every claim as text, so a token whose
 /// subject is `null` would otherwise be the person called `null` — the same
 /// person as every other such token, and one memory between them.
-fn subject_of<'a>(store: &StoreConfig, session: &'a Session) -> Option<&'a str> {
+pub(super) fn subject_of<'a>(store: &StoreConfig, session: &'a Session) -> Option<&'a str> {
     session
         .var(&store.subject)
         .filter(|subject| !subject.is_empty() && *subject != NULL_CLAIM)
@@ -547,7 +563,7 @@ fn subject_of<'a>(store: &StoreConfig, session: &'a Session) -> Option<&'a str> 
 /// deployment without tenancy — which no tenant can be, because an empty
 /// claim is no claim. Nothing when the deployment is tenanted and the request
 /// carries none.
-fn tenant_of(engine: &Engine, session: &Session) -> Option<String> {
+pub(super) fn tenant_of(engine: &Engine, session: &Session) -> Option<String> {
     match &engine.metadata.tenancy {
         Some(_) => crate::gql::session_tenant(engine, session),
         None => Some(String::new()),
@@ -671,7 +687,7 @@ struct StoredRow {
 }
 
 /// The pool of the store source.
-fn store_pool<'a>(
+pub(super) fn store_pool<'a>(
     engine: &'a Engine,
     store: &StoreConfig,
 ) -> Result<&'a deadpool_postgres::Pool, String> {
@@ -683,7 +699,7 @@ fn store_pool<'a>(
 
 /// What the database said, for the log: its code and message when it is the
 /// database's own error.
-fn database_error(error: tokio_postgres::Error) -> String {
+pub(super) fn database_error(error: tokio_postgres::Error) -> String {
     // The engine could not finish what the call needed: a journalled call
     // that ends here is an error, not a refusal.
     crate::journal::note_failure();
@@ -1032,8 +1048,26 @@ pub(crate) async fn remove_expired(
             break;
         }
     }
+    // Facts expire on the same clock, history included (ADR 030).
+    while !stop() {
+        let batch = client
+            .execute(SWEEP_FACTS_STATEMENT, &[&SWEEP_BATCH])
+            .await?;
+        removed += batch;
+        if batch < SWEEP_BATCH.unsigned_abs() {
+            break;
+        }
+    }
     Ok(removed)
 }
+
+const SWEEP_FACTS_STATEMENT: &str = "\
+delete from donat.agent_fact
+where id in (
+    select f.id from donat.agent_fact f
+    where f.expires_at <= now()
+    limit $1
+)";
 
 /// One pass: batches until one is short, or until the deployment is
 /// stopping. Returns how many rows it removed.

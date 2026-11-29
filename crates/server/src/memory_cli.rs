@@ -247,7 +247,26 @@ pub async fn forget_subject(
         )
         .await
         .context("removing the stored queries")?;
+    // The facts the person's agents remembered, replaced ones included, in a
+    // database the facts' migration has reached.
+    let facts = if client
+        .query_one("select to_regclass('donat.agent_fact') is not null", &[])
+        .await
+        .context("looking for donat.agent_fact")?
+        .get::<_, bool>(0)
+    {
+        client
+            .execute(
+                "delete from donat.agent_fact where subject = $1::text",
+                &[&subject],
+            )
+            .await
+            .context("removing the remembered facts")?
+    } else {
+        0
+    };
     println!("Forgot {forgotten} pair(s).");
+    println!("Forgot {facts} fact(s).");
     Ok(())
 }
 
