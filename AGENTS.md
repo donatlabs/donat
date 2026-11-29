@@ -60,6 +60,7 @@ conformance harness (`crates/conformance`).
 | Review snapshot changes | `cargo insta review` |
 | Format and lint gates (CI blocks on both) | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` |
 | What the change gate will ask this branch to declare | `make gate` (`GATE_BASE=<target branch>`, `GATE_BODY=<file holding the PR description>`) |
+| Which CI jobs a pull request from this branch will run, and why | `make affected` (`AFFECTED_BASE=<target branch>`); a push to main runs all of them (`knowledgebase/engineering/decisions/003-*`) |
 | Inspect one Process instance | `donat process inspect --source <name> --instance <uuid>` (read-only) |
 | Check one instance's history | `donat process verify-history --source <name> --instance <uuid>` (read-only, non-zero exit on inconsistency) |
 | Create the first users of the engine's own login | `donat auth user --email <e> --role <r>` (idempotent), `donat auth invite --email <e> --role <r>` (prints a one-time link), `donat auth set-password --email <e>` (password on stdin; the person must change it at first sign-in unless `--no-change-required`), `donat auth key --email <e> --name <n> [--expires-in-days N]` (prints an access key once, for a service account), `donat auth revoke-key --email <e> --name <n>` — deploy-time only |
