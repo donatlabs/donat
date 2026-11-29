@@ -46,9 +46,21 @@ configuration, an authentication hook, the engine's own login, or
 ## Install
 
 ```sh
-helm install donat deploy/helm/donat -f my-values.yaml
+helm upgrade --install donat deploy/helm/donat -f my-values.yaml --timeout 20m
 helm test donat        # the Service answers /readyz with 200
 ```
+
+Helm waits on the migration hook for `--timeout`, which defaults to five
+minutes. The Job's own budget (`migrations.activeDeadlineSeconds`) is fifteen.
+With the default timeout, Helm reports a slow migration as failed while the
+Job is still applying DDL.
+
+The chart's `appVersion` is the engine release it ships with, and the
+release workflow refuses to tag a version that does not match it. It is
+0.10.0, the first release after the engine's own login (`donat.auth_user`)
+landed; v0.9.0 does not have it. Until 0.10.0 is published, set `image.tag`
+to an image built from this repository
+(`docker build -t <registry>/donat:<tag> .`).
 
 ## Metadata and migrations
 
@@ -90,6 +102,9 @@ From a checkout, per file:
 `--set-file 'metadata.files.databases/databases\.yaml=metadata/databases/databases.yaml'`.
 The Terraform module reads a whole directory for you. A ConfigMap holds at
 most 1 MiB, and so does the Helm release record that carries these values.
+A ConfigMap carries only its own files. Metadata that `extends:` another
+directory, or `!include`s a file outside its own, needs image mode. The chart
+refuses an `extends.yaml` in `files`.
 
 **Baked into an image**, which versions the engine, the schema and the
 metadata together and has no size limit:
@@ -116,17 +131,31 @@ migrations:
 A metadata or migration change in values rolls the replicas, because the
 engine reads both at boot only; in image mode the new tag does that.
 
-With several Postgres sources, list them in `metadata.sources` and each one
-gets its Process revisions deployed and its own `validate`.
+With several Postgres sources, list them in `metadata.sources`. Each one gets
+its Process revisions deployed and its own `validate`. The SQL migrations,
+the engine's and the application's, go to `DONAT_DATABASE_URL` only, so
+another source's schema has to be applied some other way.
 
 ## The engine's own login
 
 Set `login.enabled: true` when the Secret holds `DONAT_AUTH_SESSION_KEY`. The
-chart then sets `DONAT_AUTH_PUBLIC_URL`, the origin a browser uses: either
-`login.publicUrl`, or the single ingress host (https when it is under
-`ingress.tls`). Naming two different origins is refused. The engine refuses
-to boot with the URL and no key, and with the key and no URL, so the switch
-has to match the Secret.
+chart then sets `DONAT_AUTH_PUBLIC_URL`, the origin a browser uses. That is
+`login.publicUrl` if set, or else `https://<host>` for a single ingress host
+listed under `ingress.tls`. When TLS ends in front of the ingress, at a cloud
+load balancer for instance, the chart cannot know the scheme and asks for
+`login.publicUrl`. Guessing `http` would issue sessions in the wrong name and
+drop the cookies' `Secure` flag without an error. A URL naming a different
+host from the ingress, or `http` for a host the ingress serves over TLS, is
+refused.
+
+The engine refuses to boot with the URL and no key, and with the key and no
+URL, so the switch has to match the Secret. `donat validate` does not read
+the login configuration, so a mismatch passes the Job and shows up as new
+pods that will not start. The old replicas keep serving, because the
+Deployment never becomes ready. The same is true of the other refusals the
+engine makes only at `serve`: an unusable `DONAT_GRAPHQL_JWT_SECRET`, one key
+used both to sign sessions and to verify outside tokens, and no way at all to
+resolve a session.
 
 The first person is created from where the database already is, never over
 HTTP:
@@ -145,8 +174,9 @@ before `SIGKILL`, and refuses a value that does not exceed delay + grace.
 
 Readiness is `/readyz`, liveness and startup are `/healthz`. Neither probes
 the database, so a database blip neither empties the rotation nor
-restart-loops the replicas. Pointing liveness and readiness at one path, or
-liveness at `/readyz`, is refused at render time.
+restart-loops the replicas. At render time the chart refuses a readiness
+probe that is not an `httpGet` on `/readyz`, and a liveness probe on
+`/readyz`.
 
 ## Hardening
 
@@ -176,11 +206,11 @@ ServiceMonitor; logs are structured (`logFormat: json`) with the caller's
 | `secrets.existingSecret` | `donat` | Secret whose every key becomes an environment variable. Needs `DONAT_DATABASE_URL`. |
 | `secrets.extraSecrets` | `[]` | More Secrets wired the same way. |
 | `secrets.env` | `{}` | `NAME: {secretName, key}` for single variables from other Secrets. |
-| `env` | `{}` | Plain, non-secret `DONAT_*` settings. Credential-looking names and chart-owned names are refused. |
+| `env` | `{}` | Plain, non-secret `DONAT_*` settings. Names ending like a credential (…SECRET, …PASSWORD, …TOKEN, …_KEY, …DATABASE_URL) and chart-owned names are refused; `DONAT_AUTH_PASSWORD` is allowed. |
 | `envConfigMaps` | `[]` | ConfigMaps of non-secret settings, as environment. |
 | `logFormat` | `json` | `DONAT_LOG_FORMAT`: `json` or `text`. |
 | `login.enabled` | `false` | The Secret holds `DONAT_AUTH_SESSION_KEY`; set `DONAT_AUTH_PUBLIC_URL`. |
-| `login.publicUrl` | `""` | The browser origin; derived from the single ingress host when empty. |
+| `login.publicUrl` | `""` | The browser origin. When empty: `https://<host>` for a single ingress host listed under `ingress.tls`, refused otherwise. |
 | `metadata.source` | `none` | `none`, `configMap` or `image`. |
 | `metadata.path` | `/etc/donat/metadata` | Where the engine reads it (in your image, for `image`). |
 | `metadata.files` | `{}` | `configMap`: relative path to content. |
@@ -190,9 +220,9 @@ ServiceMonitor; logs are structured (`logFormat: json`) with the caller's
 | `migrations.engineDir` | `/usr/share/donat/migrations` | The engine's own migrations, in the image. |
 | `migrations.application.source` / `path` / `files` / `existingConfigMap` | `none` / `/etc/donat/migrations` / `{}` / `""` | The application's SQL migrations, as for metadata (a flat directory). |
 | `migrations.processRevisions` | `true` | Deploy Process revisions and event-trigger DDL after the schema. |
-| `migrations.hooks.helm.enabled` / `weight` | `true` / `"0"` | Run the Job as a Helm pre-install / pre-upgrade hook. |
+| `migrations.hooks.helm.enabled` / `weight` | `true` / `"0"` | Run the Job as a Helm pre-install / pre-upgrade hook; its ConfigMaps take `weight` - 1. With no hook, the Job name carries a hash of what it runs. |
 | `migrations.hooks.argocd.enabled` | `false` | Run it as an Argo CD PreSync hook. |
-| `migrations.backoffLimit` / `activeDeadlineSeconds` / `ttlSecondsAfterFinished` | `2` / `900` / `600` | Retries, the wall-clock budget across them, cleanup. |
+| `migrations.backoffLimit` / `activeDeadlineSeconds` / `ttlSecondsAfterFinished` | `2` / `900` / `600` | Retries, the wall-clock budget across them (give `helm` a longer `--timeout`), cleanup. |
 | `migrations.serviceAccountName` | `""` | The Job's account; `default` while the chart creates the engine's. |
 | `migrations.resources`, `podAnnotations`, `podLabels`, `jobAnnotations`, `nodeSelector`, `tolerations`, `affinity` | | The Job pod. `resources` also sizes the validate init container. |
 | `validate.where` | `job` | `job`, `initContainer`, `both` or `none`. `job` needs `migrations.enabled`. |

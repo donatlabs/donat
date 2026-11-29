@@ -100,6 +100,22 @@ mounts hook-scoped copies of them.
 {{- if and .Values.migrations.enabled (or .Values.migrations.hooks.helm.enabled .Values.migrations.hooks.argocd.enabled) -}}true{{- end -}}
 {{- end -}}
 
+{{/*
+A variable name that holds a credential ends in one of these. Anchored at the
+end so that `…_TOKEN_ENDPOINT` and `…_PASSWORD_MIN_LENGTH` stay settings.
+The Terraform module refuses the same names.
+*/}}
+{{- define "donat.credentialPattern" -}}
+(?i)(SECRET|PASSWORD|TOKEN|_KEY|DATABASE_URL|CREDENTIALS?)$
+{{- end -}}
+
+{{/*
+The hook ConfigMaps are created one weight before the Job that mounts them.
+*/}}
+{{- define "donat.configMapHookWeight" -}}
+{{- sub (int .Values.migrations.hooks.helm.weight) 1 -}}
+{{- end -}}
+
 {{- define "donat.hookAnnotations" -}}
 {{- $root := .root -}}
 {{- if $root.Values.migrations.hooks.helm.enabled }}
@@ -156,17 +172,21 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- if has $name $owned -}}
 {{- fail (printf "env.%s is set by the chart; use its own value instead (see values.yaml)" $name) -}}
 {{- end -}}
-{{- if regexMatch "(?i)(SECRET|PASSWORD|TOKEN|_KEY$|_KEY_|DATABASE_URL|CREDENTIAL|JWT)" $name -}}
+{{- /* DONAT_AUTH_PASSWORD is a true/false switch, not a password. */ -}}
+{{- if and (regexMatch (include "donat.credentialPattern" .) $name) (not (has $name (list "DONAT_AUTH_PASSWORD"))) -}}
 {{- fail (printf "env.%s looks like a credential, and values are not a place for one: put it in a Secret and reference it with secrets.existingSecret or secrets.env" $name) -}}
 {{- end -}}
 {{- end -}}
-{{- $live := .Values.livenessProbe.httpGet | default dict -}}
-{{- $ready := .Values.readinessProbe.httpGet | default dict -}}
+{{- if hasKey (.Values.metadata.files | default dict) "extends.yaml" -}}
+{{- fail "metadata.files has an extends.yaml: the directories it extends are outside what a ConfigMap carries, so the engine would not find them. Bake the metadata into an image (metadata.source: image)" -}}
+{{- end -}}
+{{- $live := (.Values.livenessProbe | default dict).httpGet | default dict -}}
+{{- $ready := (.Values.readinessProbe | default dict).httpGet | default dict -}}
+{{- if ne ($ready.path | default "") "/readyz" -}}
+{{- fail "readinessProbe must be an httpGet on /readyz: it is the one route that turns 503 when SIGTERM arrives, while the replica still serves, so the balancer takes it out before the listener closes" -}}
+{{- end -}}
 {{- if eq ($live.path | default "") "/readyz" -}}
 {{- fail "livenessProbe points at /readyz, which answers 503 from the moment SIGTERM arrives: the kubelet would kill the replica in the middle of its drain. Use /healthz" -}}
-{{- end -}}
-{{- if and $live.path $ready.path (eq $live.path $ready.path) -}}
-{{- fail (printf "livenessProbe and readinessProbe both point at %s: readiness has to fail during the drain while liveness keeps passing, so they need /readyz and /healthz" $live.path) -}}
 {{- end -}}
 {{- $grace := .Values.shutdown.terminationGracePeriodSeconds -}}
 {{- if not (kindIs "invalid" $grace) -}}
@@ -188,34 +208,46 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- end -}}
 
 {{/*
-`DONAT_AUTH_PUBLIC_URL`, named once. Either `login.publicUrl`, or the single
-ingress host with the scheme its TLS entry implies; both set and different is
-refused, because whichever one won, somebody would edit the other and watch
-nothing happen.
+`DONAT_AUTH_PUBLIC_URL`, named once. Either `login.publicUrl`, or
+`https://<host>` for the single ingress host when `ingress.tls` lists that
+host. A host that is not listed there has no scheme the chart can know: TLS
+may end at a load balancer in front, or nowhere. Guessing `http` would issue
+sessions in the wrong name and drop the cookies' `Secure` flag without an
+error, so that case needs `login.publicUrl`. An explicit URL naming another
+host than the ingress, or `http` for a host the ingress serves over TLS, is
+refused: whichever one won, somebody would edit the other and watch nothing
+happen.
 */}}
 {{- define "donat.publicUrl" -}}
 {{- if .Values.login.enabled -}}
 {{- $explicit := .Values.login.publicUrl | trim | trimSuffix "/" -}}
-{{- $derived := "" -}}
+{{- $host := "" -}}
+{{- $tls := false -}}
 {{- if and .Values.ingress.enabled (eq (len .Values.ingress.hosts) 1) -}}
-{{- $host := first .Values.ingress.hosts -}}
-{{- $scheme := "http" -}}
+{{- $host = first .Values.ingress.hosts -}}
 {{- range .Values.ingress.tls -}}
-{{- if has $host .hosts -}}{{- $scheme = "https" -}}{{- end -}}
+{{- if has $host (.hosts | default list) -}}{{- $tls = true -}}{{- end -}}
 {{- end -}}
-{{- $derived = printf "%s://%s" $scheme $host -}}
 {{- end -}}
-{{- if and $explicit $derived (ne $explicit $derived) -}}
-{{- fail (printf "login.publicUrl (%s) and the ingress host (%s) name two different origins for one engine; drop login.publicUrl or make them agree" $explicit $derived) -}}
+{{- if $explicit -}}
+{{- if not (regexMatch "^https?://[^/\\s]+$" $explicit) -}}
+{{- fail (printf "login.publicUrl must be an origin like https://donat.example.com, without a path (got %q)" $explicit) -}}
 {{- end -}}
-{{- $url := $explicit | default $derived -}}
-{{- if not $url -}}
-{{- fail "login.enabled needs the origin a browser uses: set login.publicUrl, or enable the ingress with exactly one host" -}}
+{{- $explicitHost := regexReplaceAll "^https?://" $explicit "" -}}
+{{- if and $host (ne $explicitHost $host) -}}
+{{- fail (printf "login.publicUrl (%s) and the ingress host (%s) name two different origins for one engine; drop login.publicUrl or make them agree" $explicit $host) -}}
 {{- end -}}
-{{- if not (regexMatch "^https?://[^/\\s]+$" $url) -}}
-{{- fail (printf "login.publicUrl must be an origin like https://donat.example.com, without a path (got %q)" $url) -}}
+{{- if and $tls (hasPrefix "http://" $explicit) -}}
+{{- fail (printf "login.publicUrl is http, but ingress.tls serves %s over TLS: sessions would be issued in the wrong name and cookies would lose Secure" $host) -}}
 {{- end -}}
-{{- $url -}}
+{{- $explicit -}}
+{{- else if and $host $tls -}}
+{{- printf "https://%s" $host -}}
+{{- else if $host -}}
+{{- fail (printf "login.enabled cannot tell which scheme browsers use for %s: it is not listed under ingress.tls (TLS may end at a load balancer in front). Set login.publicUrl" $host) -}}
+{{- else -}}
+{{- fail "login.enabled needs the origin a browser uses: set login.publicUrl, or enable the ingress with exactly one host listed under ingress.tls" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -375,14 +407,19 @@ mounts the hook-scoped copy of a ConfigMap the chart renders.
 {{- end -}}
 
 {{/*
-`--source` flags for `donat validate` and the Process-revision migrate: one
-command per named source, or one without the flag for the only source.
+The migration Job's name. As a hook it is replaced on every run
+(`before-hook-creation`), so one name serves. As an ordinary resource its pod
+template is immutable once created, so the name carries a hash of what the
+Job runs: a changed image or set of files is a new Job rather than an
+upgrade the apiserver refuses.
 */}}
-{{- define "donat.sourceFlags" -}}
-{{- if .Values.metadata.sources -}}
-{{- range .Values.metadata.sources }}{{ printf "--source %s\n" (squote .) }}{{ end -}}
+{{- define "donat.migrations.jobName" -}}
+{{- $base := printf "%s-migrate" (include "donat.fullname" .) | trunc 54 | trimSuffix "-" -}}
+{{- if include "donat.migrations.hooked" . -}}
+{{- $base -}}
 {{- else -}}
-{{- printf "\n" -}}
+{{- $inputs := dict "image" (include "donat.image" .) "metadata" .Values.metadata "migrations" .Values.migrations "env" .Values.env "secrets" .Values.secrets "validate" .Values.validate -}}
+{{- printf "%s-%s" $base (toJson $inputs | sha256sum | trunc 8) -}}
 {{- end -}}
 {{- end -}}
 

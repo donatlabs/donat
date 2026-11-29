@@ -46,13 +46,29 @@ uses the `default` ServiceAccount unless one is named. Neither pod mounts an
 API token.
 
 The templates refuse, at render time, what the engine would refuse at boot
-or get wrong without complaint: a credential-looking or chart-owned name in
-`env`, liveness on `/readyz` or on the readiness path, a grace period that
-does not exceed delay + grace, `login.enabled` without an origin, and two
-different origins named for one engine (the ingress host and
-`login.publicUrl`), following [[006-configuration-names-a-fact-once-and-refuses-to-choose]].
+or get wrong without complaint:
+
+- a chart-owned name in `env`, or one that ends like a credential;
+- a readiness probe that is not an `httpGet` on `/readyz`, and a liveness
+  probe on it;
+- a grace period that does not exceed delay + grace;
+- `login.enabled` without an origin;
+- an origin whose scheme the chart cannot know. A host absent from
+  `ingress.tls` might sit behind TLS ended at a load balancer, and a guessed
+  `http` would issue sessions in the wrong name and drop the cookies'
+  `Secure` flag;
+- two different origins named for one engine, following
+  [[006-configuration-names-a-fact-once-and-refuses-to-choose]];
+- an `extends.yaml` in ConfigMap-delivered metadata.
+
 CI renders the chart with every option on, validates the output against the
 Kubernetes schemas, and asserts that each refusal still refuses.
+
+The chart's `appVersion` is the engine release it installs by default, and
+the release workflow refuses to tag a version it does not match. The chart
+needs the engine's own login, and a chart defaulting to an older image would
+set variables that image ignores and validate metadata against tables it
+never created.
 
 `deploy/terraform/donat` installs the chart with one `helm_release` and
 configures no provider. It reads a local metadata directory into the chart's
@@ -79,8 +95,17 @@ The structure is adapted from an MIT-licensed chart; provenance is in
 `validate`, and holds no credential. A wrong combination fails `helm template`
 with a sentence naming the value, before anything reaches a cluster.
 
+The gate is only as wide as `donat validate`. Some refusals happen only at
+`serve`: the login configuration (`DONAT_AUTH_*` against the session key),
+an unusable `DONAT_GRAPHQL_JWT_SECRET`, one key used both to sign sessions
+and to verify outside tokens, and no way to resolve a session. The Job does
+not see them. They surface as new pods that never become ready while the old
+ones keep serving. Widening `validate` to read them is engine work and
+outside this change.
+
 What we pay: values-delivered metadata is bounded by a ConfigMap's and a Helm
-release record's 1 MiB each, so a large application bakes its metadata into
-an image. The two renderings of each ConfigMap are a second copy to keep
+release record's 1 MiB each, and a ConfigMap carries only its own files. So a
+large application, or one that `extends:` another, bakes its metadata into an
+image. The two renderings of each ConfigMap are a second copy to keep
 correct, and CI checks both. Without a metrics endpoint, the chart has no
 autoscaling signal besides CPU and memory.

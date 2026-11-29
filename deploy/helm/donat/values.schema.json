@@ -109,7 +109,10 @@
             }
           }
         },
-        "sources": { "$ref": "#/definitions/nameList" }
+        "sources": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+$" }
+        }
       }
     },
     "migrations": {

@@ -4,8 +4,8 @@
     check_helm_chart.py [--chart deploy/helm/donat] [--helm helm] [--kubeconform kubeconform]
 
 1. `helm lint` with the default values and with `ci/full-values.yaml`.
-2. `helm template` of both, piped through `kubeconform -strict` when a
-   kubeconform binary is found (skipped, and said so, when it is not).
+2. `helm template` of both, piped through `kubeconform -strict`. A missing
+   kubeconform is a failure, not a pass; `--skip-kubeconform` says so out loud.
 3. Every refusal below: the render must fail, and its message must contain
    the expected words. A refusal is a rule about the engine's real behaviour
    (two probes on one path defeat the drain, a credential in values ends up
@@ -32,7 +32,11 @@ REFUSALS: list[tuple[list[str], str]] = [
     (["--set", "env.DONAT_PORT=9090"], "is set by the chart"),
     (["--set", "env.DONAT_METADATA_DIR=/x"], "is set by the chart"),
     (["--set", "livenessProbe.httpGet.path=/readyz"], "livenessProbe points at /readyz"),
-    (["--set", "readinessProbe.httpGet.path=/healthz"], "both point at /healthz"),
+    (["--set", "readinessProbe.httpGet.path=/healthz"], "readinessProbe must be an httpGet on /readyz"),
+    (
+        ["--set", "readinessProbe.httpGet=null", "--set", "readinessProbe.tcpSocket.port=http"],
+        "readinessProbe must be an httpGet on /readyz",
+    ),
     (["--set", "shutdown.terminationGracePeriodSeconds=30"], "must exceed readinessDelaySeconds + graceSeconds"),
     (["--set", "login.enabled=true"], "login.enabled needs the origin"),
     (
@@ -44,8 +48,29 @@ REFUSALS: list[tuple[list[str], str]] = [
         ],
         "two different origins",
     ),
+    # A host with no TLS entry: the scheme is unknown, and guessing http would
+    # drop the session cookies' Secure flag.
+    (
+        ["--set", "login.enabled=true", "--set", "ingress.enabled=true", "--set", "ingress.hosts[0]=d.example.com"],
+        "cannot tell which scheme",
+    ),
+    (
+        [
+            "--set", "login.enabled=true",
+            "--set", "login.publicUrl=http://d.example.com",
+            "--set", "ingress.enabled=true",
+            "--set", "ingress.hosts[0]=d.example.com",
+            "--set", "ingress.tls[0].hosts[0]=d.example.com",
+            "--set", "ingress.tls[0].secretName=t",
+        ],
+        "login.publicUrl is http",
+    ),
     (["--set", "login.enabled=true", "--set", "login.publicUrl=https://a.example.com/app"], "without a path"),
     (["--set", "metadata.source=configMap"], "neither metadata.files nor metadata.existingConfigMap"),
+    (
+        ["--set", "metadata.source=configMap", "--set", "metadata.files.extends\\.yaml=x"],
+        "extends.yaml",
+    ),
     (["--set", "metadata.source=image", "--set", "migrations.enabled=false"], "migrations.enabled turns off"),
     (["--set", "podLabels.app\\.kubernetes\\.io/component=x"], "immutable selector"),
     (["--set", "secrets.existingSecret="], "no Secret is referenced"),
@@ -66,11 +91,28 @@ RENDERS: list[tuple[list[str], str]] = [
     (["--set", "login.enabled=true", "--set", "ingress.enabled=true",
       "--set", "ingress.hosts[0]=d.example.com", "--set", "ingress.tls[0].hosts[0]=d.example.com",
       "--set", "ingress.tls[0].secretName=t"], "https://d.example.com"),
+    # TLS ended in front of the ingress: the explicit URL is the answer.
+    (["--set", "login.enabled=true", "--set", "login.publicUrl=https://d.example.com",
+      "--set", "ingress.enabled=true", "--set", "ingress.hosts[0]=d.example.com"], "https://d.example.com"),
+    # Settings whose names only contain a credential word are settings.
+    (["--set", "env.DONAT_AUTH_PASSWORD=true", "--set", "env.DONAT_AUTH_PASSWORD_MIN_LENGTH=12",
+      "--set", "env.DONAT_SSO_GOOGLE_TOKEN_ENDPOINT=https://idp.example.com/token"],
+     "DONAT_SSO_GOOGLE_TOKEN_ENDPOINT"),
+    # Whatever a whole Secret carries, the Job clears DONAT_METADATA_DIR first.
+    (["--show-only", "templates/migrations-job.yaml"], "unset DONAT_METADATA_DIR"),
+    # The hook ConfigMaps are created one weight before the Job that mounts them.
+    (["-f", "{chart}/ci/full-values.yaml", "--set", "migrations.hooks.helm.weight=-20",
+      "--show-only", "templates/configmaps.yaml"], 'helm.sh/hook-weight: "-21"'),
+    # Not a hook: the Job's name carries a hash, because its pod template is
+    # immutable and a changed image must be a new Job.
+    (["--set", "migrations.hooks.helm.enabled=false", "--show-only", "templates/migrations-job.yaml"],
+     "name: donat-migrate-"),
 ]
 
 # Text a render must NOT contain.
 ABSENT: list[tuple[list[str], str]] = [
-    (["-f", "{chart}/ci/full-values.yaml", "--show-only", "templates/migrations-job.yaml"], "DONAT_METADATA_DIR"),
+    (["-f", "{chart}/ci/full-values.yaml", "--show-only", "templates/migrations-job.yaml"],
+     "- name: DONAT_METADATA_DIR"),
 ]
 
 
@@ -84,6 +126,11 @@ def main() -> int:
     parser.add_argument("--helm", default="helm")
     parser.add_argument("--kubeconform", default="kubeconform")
     parser.add_argument("--kubernetes-version", default="1.30.0")
+    parser.add_argument(
+        "--skip-kubeconform",
+        action="store_true",
+        help="run without schema validation (a missing kubeconform is otherwise a failure)",
+    )
     args = parser.parse_args()
 
     chart, helm = args.chart, args.helm
@@ -99,9 +146,14 @@ def main() -> int:
         if rendered.returncode != 0:
             failures.append(f"helm template ({label}) failed:\n{rendered.stderr}")
             continue
+        if args.skip_kubeconform:
+            print(f"--skip-kubeconform: schema validation of {label} skipped")
+            continue
         kubeconform = shutil.which(args.kubeconform)
         if kubeconform is None:
-            print(f"kubeconform not found: schema validation of {label} skipped")
+            failures.append(
+                f"kubeconform not found ({args.kubeconform!r}): install it, or pass --skip-kubeconform"
+            )
             continue
         checked = run(
             [kubeconform, "-strict", "-summary", "-kubernetes-version", args.kubernetes_version],

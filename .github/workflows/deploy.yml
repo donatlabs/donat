@@ -37,13 +37,20 @@ jobs:
     timeout-minutes: 10
     env:
       KUBECONFORM_VERSION: v0.7.0
+      # From the release's CHECKSUMS file, kubeconform-linux-amd64.tar.gz.
+      KUBECONFORM_SHA256: c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
       - name: Install kubeconform
         run: |
-          curl -sSfL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
-            | tar -xz -C /usr/local/bin kubeconform
+          dir="$RUNNER_TEMP/kubeconform"
+          mkdir -p "$dir"
+          curl -sSfL -o "$dir/kubeconform.tar.gz" \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  $dir/kubeconform.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/kubeconform.tar.gz" -C "$dir" kubeconform
+          echo "$dir" >> "$GITHUB_PATH"
       # Lint and render with the default and the full values, validate the
       # output against the Kubernetes schemas, and check that every refusal
       # (a credential in values, both probes on one path, a grace period

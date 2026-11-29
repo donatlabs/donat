@@ -12,8 +12,9 @@ locals {
     path => file("${var.metadata_dir}/${path}")
     if !endswith(path, "_test.yaml") && !anytrue([for part in split("/", path) : startswith(part, ".")])
   }
+  # Both forms `donat migrate` reads: V…__name.sql, and V…__name/up.sql.
   migration_files = var.migrations_dir == null ? {} : {
-    for name in fileset(var.migrations_dir, "*.sql") :
+    for name in setunion(fileset(var.migrations_dir, "*.sql"), fileset(var.migrations_dir, "*/up.sql")) :
     name => file("${var.migrations_dir}/${name}")
   }
 
@@ -83,8 +84,11 @@ locals {
     }
   }
 
+  # As the chart derives it: https for a host the Ingress serves over TLS, and
+  # nothing for a host it does not, because TLS may end in front of it and a
+  # guessed http would drop the session cookies' Secure flag.
   public_url = var.public_url != null ? var.public_url : (
-    var.ingress_host == null ? null : "${var.ingress_tls_secret_name == null ? "http" : "https"}://${var.ingress_host}"
+    var.ingress_host != null && var.ingress_tls_secret_name != null ? "https://${var.ingress_host}" : null
   )
 }
 
@@ -116,8 +120,12 @@ resource "helm_release" "this" {
       error_message = "metadata_dir holds no metadata file."
     }
     precondition {
+      condition     = var.metadata_dir == null || !fileexists("${coalesce(var.metadata_dir, ".")}/extends.yaml")
+      error_message = "metadata_dir has an extends.yaml: the directories it extends are outside what a ConfigMap carries. Bake the metadata into an image and set metadata_image_path."
+    }
+    precondition {
       condition     = !var.login_enabled || local.public_url != null
-      error_message = "login_enabled needs the origin a browser uses: set public_url or ingress_host."
+      error_message = "login_enabled needs the origin a browser uses: set public_url, or ingress_host with ingress_tls_secret_name."
     }
   }
 }

@@ -66,6 +66,58 @@ run "a_credential_is_not_a_plain_setting" {
   expect_failures = [var.env]
 }
 
+run "settings_that_only_mention_a_credential_word_are_settings" {
+  command = plan
+
+  variables {
+    env = {
+      DONAT_AUTH_PASSWORD                    = "true"
+      DONAT_AUTH_PASSWORD_MIN_LENGTH         = "12"
+      DONAT_SSO_GENERIC_TOKEN_ENDPOINT       = "https://idp.example.com/token"
+      DONAT_GRAPHQL_MAX_ACTIVE_SUBSCRIPTIONS = "100"
+    }
+  }
+
+  assert {
+    condition     = local.values.env.DONAT_AUTH_PASSWORD == "true"
+    error_message = "DONAT_AUTH_PASSWORD is a switch, not a password, and must pass through."
+  }
+}
+
+run "a_host_without_tls_gives_no_public_url" {
+  command = plan
+
+  variables {
+    ingress_host = "donat.example.com"
+  }
+
+  assert {
+    condition     = output.public_url == null
+    error_message = "Without TLS on the Ingress the scheme is unknown; guessing http would drop the cookies' Secure flag."
+  }
+}
+
+run "login_behind_a_host_without_tls_needs_an_explicit_url" {
+  command = plan
+
+  variables {
+    login_enabled = true
+    ingress_host  = "donat.example.com"
+  }
+
+  expect_failures = [helm_release.this]
+}
+
+run "metadata_that_extends_another_directory_is_refused" {
+  command = plan
+
+  variables {
+    metadata_dir = "../../../examples/pethub/metadata"
+  }
+
+  expect_failures = [helm_release.this]
+}
+
 run "metadata_has_one_source" {
   command = plan
 

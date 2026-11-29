@@ -50,9 +50,9 @@ variable "wait" {
 }
 
 variable "timeout" {
-  description = "Seconds to wait for the migration Job and the rollout."
+  description = "Seconds to wait for the migration Job and the rollout. Keep it above the chart's migrations.activeDeadlineSeconds (900), or the release gives up while the Job still applies DDL."
   type        = number
-  default     = 900
+  default     = 1200
 }
 
 variable "atomic" {
@@ -110,23 +110,26 @@ variable "secret_env" {
 }
 
 variable "env" {
-  description = "Plain, non-secret DONAT_* settings. A credential-looking name is refused: put it in a Secret."
+  description = "Plain, non-secret DONAT_* settings. A name ending like a credential is refused: put it in a Secret."
   type        = map(string)
   default     = {}
 
+  # The chart's own rule (donat.credentialPattern): anchored at the end, so
+  # …_TOKEN_ENDPOINT and …_PASSWORD_MIN_LENGTH stay settings, and
+  # DONAT_AUTH_PASSWORD, a true/false switch, is allowed.
   validation {
     condition = alltrue([
       for name in keys(var.env) :
-      !can(regex("(?i)(SECRET|PASSWORD|TOKEN|_KEY$|_KEY_|DATABASE_URL|CREDENTIAL|JWT)", name))
+      name == "DONAT_AUTH_PASSWORD" || !can(regex("(?i)(SECRET|PASSWORD|TOKEN|_KEY|DATABASE_URL|CREDENTIALS?)$", name))
     ])
-    error_message = "env holds a name that looks like a credential (…SECRET, …PASSWORD, …TOKEN, …_KEY, …DATABASE_URL, …CREDENTIAL…, …JWT…). Put it in a Secret and reference it with existing_secret or secret_env."
+    error_message = "env holds a name that ends like a credential (…SECRET, …PASSWORD, …TOKEN, …_KEY, …DATABASE_URL, …CREDENTIAL(S)). Put it in a Secret and reference it with existing_secret or secret_env."
   }
 }
 
 # --- Metadata and migrations -------------------------------------------------
 
 variable "metadata_dir" {
-  description = "A local metadata directory. Every file in it, except *_test.yaml and hidden files, is rendered into a ConfigMap (1 MiB at most). Mutually exclusive with metadata_image_path."
+  description = "A local metadata directory. Every file in it, except *_test.yaml and hidden files, is rendered into a ConfigMap (1 MiB at most). A directory with an extends.yaml needs metadata_image_path instead. Mutually exclusive with metadata_image_path."
   type        = string
   default     = null
 }
@@ -144,7 +147,7 @@ variable "metadata_sources" {
 }
 
 variable "migrations_dir" {
-  description = "A local directory of the application's SQL migrations (V<timestamp>__name.sql). Mutually exclusive with migrations_image_path."
+  description = "A local directory of the application's SQL migrations (V<timestamp>__name.sql, or V<timestamp>__name/up.sql). Mutually exclusive with migrations_image_path."
   type        = string
   default     = null
 }
@@ -175,7 +178,7 @@ variable "login_enabled" {
 }
 
 variable "public_url" {
-  description = "The origin a browser uses (https://donat.example.com). Derived from ingress_host when null."
+  description = "The origin a browser uses (https://donat.example.com). When null, https://<ingress_host> if ingress_tls_secret_name is set; with TLS ended in front of the ingress, set it explicitly."
   type        = string
   default     = null
 }

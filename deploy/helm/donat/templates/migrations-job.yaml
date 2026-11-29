@@ -21,7 +21,7 @@ stops the release before any running replica is replaced.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "donat.fullname" . }}-migrate
+  name: {{ include "donat.migrations.jobName" . }}
   labels:
     {{- include "donat.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: migrations
@@ -73,6 +73,11 @@ spec:
           command: ["/bin/sh", "-ec"]
           args:
             - |
+              # `donat migrate` reads DONAT_METADATA_DIR when no --metadata-dir
+              # is given, and would then check the metadata against a schema it
+              # has not applied yet. The chart never sets it here; a Secret or
+              # ConfigMap wired in whole might.
+              unset DONAT_METADATA_DIR
               echo "donat: the engine's own schema"
               donat migrate --migrations-dir {{ squote .Values.migrations.engineDir }}
               {{- if ne $app.source "none" }}

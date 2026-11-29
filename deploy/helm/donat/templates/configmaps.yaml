@@ -4,7 +4,8 @@ The metadata and the application's migrations, when they come from values.
 Each is rendered twice when the migration Job is a hook: once as an ordinary
 resource for the engine, and once as a hook-scoped copy the Job mounts,
 because a hook runs before the release's ordinary resources exist. The copy is
-created just before the Job and removed once every hook has succeeded.
+created one hook weight before the Job and removed once every hook has
+succeeded.
 */ -}}
 {{- $hooked := include "donat.migrations.hooked" . -}}
 {{- $sets := list -}}
@@ -41,7 +42,7 @@ metadata:
     {{- include "donat.commonLabels" $ | nindent 4 }}
     app.kubernetes.io/component: {{ $set.component }}
   annotations:
-    {{- with (include "donat.hookAnnotations" (dict "root" $ "weight" "-10" "deletePolicy" "before-hook-creation,hook-succeeded")) }}{{ . | trim | nindent 4 }}{{- end }}
+    {{- with (include "donat.hookAnnotations" (dict "root" $ "weight" (include "donat.configMapHookWeight" $) "deletePolicy" "before-hook-creation,hook-succeeded")) }}{{ . | trim | nindent 4 }}{{- end }}
 data:
   {{- range $path := keys $set.files | sortAlpha }}
   {{ include "donat.fileKey" $path }}: {{ get $set.files $path | toString | quote }}

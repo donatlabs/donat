@@ -8,7 +8,7 @@ donat: release {{ .Release.Name }} in namespace {{ .Release.Namespace }}, image 
 {{- end }}
   Metadata {{ .Values.metadata.source }}{{ if ne .Values.metadata.source "none" }} at {{ .Values.metadata.path }}{{ end }}
 {{- if .Values.migrations.enabled }}
-  Migrate  Job {{ include "donat.fullname" . }}-migrate{{ if include "donat.migrations.hooked" . }}, before every install and upgrade{{ end }}
+  Migrate  Job {{ include "donat.migrations.jobName" . }}{{ if include "donat.migrations.hooked" . }}, before every install and upgrade{{ end }}
 {{- end }}
   Validate {{ if eq .Values.metadata.source "none" }}skipped (no metadata){{ else }}{{ .Values.validate.where }}{{ end }}
 

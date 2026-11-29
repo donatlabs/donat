@@ -68,9 +68,9 @@ secrets:
   env: {}
 
 # Plain, non-secret DONAT_* settings, as a map of name to value. A name that
-# looks like it holds a credential (…SECRET, …PASSWORD, …TOKEN, …_KEY,
-# …DATABASE_URL, …CREDENTIAL…, …JWT…) is refused at render time: put it in a
-# Secret. Settings the chart owns (DONAT_PORT, DONAT_METADATA_DIR, the
+# ends like a credential (…SECRET, …PASSWORD, …TOKEN, …_KEY, …DATABASE_URL,
+# …CREDENTIAL(S)) is refused at render time: put it in a Secret.
+# DONAT_AUTH_PASSWORD, a true/false switch, is allowed. Settings the chart owns (DONAT_PORT, DONAT_METADATA_DIR, the
 # shutdown pair, DONAT_AUTH_PUBLIC_URL, DONAT_UI_DIR, DONAT_LOG_FORMAT,
 # DONAT_PG_SSL_ROOT_CERT) are refused too; set them through their own values.
 #
@@ -97,9 +97,11 @@ login:
   enabled: false
   # The origin a browser uses (`https://donat.example.com`, no path). Every
   # session is issued in its name and its scheme decides whether cookies are
-  # `Secure`. Leave empty to derive it from the single `ingress.hosts` entry
-  # (https when that host is listed under `ingress.tls`). Setting both to
-  # different origins is refused rather than resolved.
+  # `Secure`. Leave empty to derive `https://<host>` from the single
+  # `ingress.hosts` entry, which needs that host listed under `ingress.tls`.
+  # When TLS ends in front of the ingress, set this explicitly. A different
+  # host than the ingress's, or `http` for a host the ingress serves over TLS,
+  # is refused rather than resolved.
   publicUrl: ""
 
 # ---------------------------------------------------------------------------
@@ -128,7 +130,8 @@ metadata:
   #
   # From a checkout: `--set-file 'metadata.files.version\.yaml=metadata/version.yaml'`
   # per file, or the Terraform module beside this chart, which reads a whole
-  # directory.
+  # directory. Metadata that `extends:` another directory, or `!include`s a
+  # file outside its own, needs image mode: a ConfigMap carries only itself.
   files: {}
   # configMap mode, alternatively: a ConfigMap you manage. ConfigMap keys
   # cannot hold `/`, so list where each key lands:
@@ -140,7 +143,9 @@ metadata:
   existingConfigMapItems: []
   # Metadata sources the Job deploys Process revisions for and `validate`
   # checks. Empty means the only Postgres source, which is every single-source
-  # application.
+  # application. The SQL migrations (the engine's and the application's) are
+  # applied to `DONAT_DATABASE_URL` only; a second database gets its schema
+  # some other way.
   sources: []
 
 # ---------------------------------------------------------------------------
@@ -165,7 +170,9 @@ migrations:
   # Which controller runs the Job. `helm.enabled` renders the Helm
   # pre-install / pre-upgrade hook. `argocd.enabled` renders an Argo CD
   # PreSync hook, which runs on every sync. With neither, the Job is an
-  # ordinary resource of the release.
+  # ordinary resource of the release, named with a hash of what it runs so
+  # that a change is a new Job (a Job's pod template cannot be updated). The
+  # hook ConfigMaps take `weight` - 1.
   hooks:
     helm:
       enabled: true
@@ -176,7 +183,9 @@ migrations:
   ttlSecondsAfterFinished: 600
   # Wall-clock budget for the whole Job across every retry. Without it a
   # migration that blocks on a lock never fails, and because this is a
-  # pre-upgrade hook the release waits on it indefinitely.
+  # pre-upgrade hook the release waits on it indefinitely. Helm waits on hooks
+  # for `--timeout` (5m by default), so give `helm upgrade` at least this much
+  # (`--timeout 20m`), or Helm gives up while the Job is still applying DDL.
   activeDeadlineSeconds: 900
   # The Job runs before the chart's ordinary resources exist, so it cannot use
   # a ServiceAccount the chart creates. When empty it uses `default` while
@@ -251,8 +260,8 @@ shutdown:
 # `/readyz` answers 200 until SIGTERM and 503 after it; `/healthz` answers 200
 # while the process lives. Neither probes the database, on purpose: a blip
 # must not empty every replica from rotation or restart-loop all of them.
-# Pointing liveness and readiness at one path defeats the drain and is
-# refused, as is a liveness probe on `/readyz`.
+# A readiness probe that is not an httpGet on `/readyz` defeats the drain and
+# is refused, as is a liveness probe on `/readyz`.
 readinessProbe:
   httpGet:
     path: /readyz

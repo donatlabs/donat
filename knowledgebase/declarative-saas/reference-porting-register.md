@@ -1198,10 +1198,10 @@ Green evidence shared by all seven, on 2026-11-29 (helm v4.3.2, kubeconform
 v0.7.0, terraform v1.9.8, hashicorp/helm provider v3.3.0):
 `python3 scripts/check_helm_chart.py` printed `helm lint` clean for both
 values files, `kubeconform` `Valid: 5, Invalid: 0` for the defaults and
-`Valid: 12, Invalid: 0` for `ci/full-values.yaml`, and `24 refusal and render
+`Valid: 12, Invalid: 0` for `ci/full-values.yaml`, and `33 refusal and render
 cases hold`. In `deploy/terraform/donat`, `terraform fmt -recursive -check`
 exited 0, `terraform validate` printed `Success! The configuration is valid.`,
-and `terraform test` printed `6 passed, 0 failed`. `terraform validate` in
+and `terraform test` printed `10 passed, 0 failed`. `terraform validate` in
 `examples/default` printed the same success line.
 
 ### PORT-2026-021 — chart metadata and ignore list
@@ -1218,7 +1218,9 @@ and `terraform test` printed `6 passed, 0 failed`. `terraform validate` in
   chart has no helm-unittest suite. In `Chart.yaml`, only the shape is kept
   (`apiVersion: v2`, `type: application`, the image-source annotation). Name,
   description, versions, `kubeVersion`, home, sources and keywords are
-  donat's. `appVersion` is the latest engine tag, `0.9.0`.
+  donat's. `appVersion` is `0.10.0`, the first release after the engine's own
+  login landed (v0.9.0 lacks `donat.auth_user`), and `cut-release.yml` now
+  refuses to tag a version it does not match.
 - Red test: `scripts/check_helm_chart.py` (`helm lint`, both values files)
 - Green evidence: shared, above
 - Reviewer: pending (the independent review of the whole feature range)
@@ -1272,12 +1274,15 @@ and `terraform test` printed `6 passed, 0 failed`. `terraform validate` in
   and `envFrom`, which now takes `envConfigMaps`, `secrets.existingSecret`
   and `secrets.extraSecrets`. The PDB helper moved into its template
   (PORT-2026-026). New and donat's own: `donat.checks` (every render-time
-  refusal), `donat.publicUrl` (`DONAT_AUTH_PUBLIC_URL`, named once),
+  refusal), `donat.credentialPattern` (names that end like a credential),
+  `donat.publicUrl` (`DONAT_AUTH_PUBLIC_URL`, named once: https only for a
+  host listed under `ingress.tls`, otherwise explicit),
+  `donat.migrations.jobName` (a hashed name when the Job is not a hook),
   `donat.env` (keeps `DONAT_METADATA_DIR` out of the Job), the file-key and
   ConfigMap/volume helpers, `donat.hookAnnotations`, and
   `donat.terminationGracePeriodSeconds` (delay + grace + 10). Every
   LiteLLM-specific helper was left out.
-- Red test: `scripts/check_helm_chart.py`, the 18 refusal cases
+- Red test: `scripts/check_helm_chart.py`, the 22 refusal cases
 - Green evidence: shared, above
 - Reviewer: pending
 
@@ -1328,8 +1333,10 @@ and `terraform test` printed `6 passed, 0 failed`. `terraform validate` in
   `donat migrate` over the engine's migrations, then the application's, then
   `donat migrate --metadata-dir` for Process revisions and event-trigger
   DDL (one per listed source), then `donat validate`. The environment is
-  the engine's, without `DONAT_METADATA_DIR`. New: the hook-scoped
-  ConfigMap copies (weight `-10`, deleted after the hooks succeed). Without
+  the engine's, without `DONAT_METADATA_DIR`, and the script unsets it in
+  case a whole Secret carries it. New: the hook-scoped
+  ConfigMap copies (the Job's weight minus one, deleted after the hooks
+  succeed), and a hashed Job name when it is not a hook. Without
   them the hook could not mount metadata the same release creates. Not
   carried over: the control-plane mode, the Prisma command, command/args
   overrides.
@@ -1405,10 +1412,10 @@ and `terraform test` printed `6 passed, 0 failed`. `terraform validate` in
   path filters, `concurrency`, read-only permissions). Changed: the one
   provider is `hashicorp/helm` `>= 3.0.0, < 4.0.0`, and the module is one
   `helm_release` of the chart. `main.tf`, `variables.tf` and `outputs.tf`
-  are donat's, and so are the six test runs. The workflow adds a Helm job
+  are donat's, and so are the ten test runs. The workflow adds a Helm job
   that runs `scripts/check_helm_chart.py` after installing kubeconform, and
   validates the example as well as the module.
-- Red test: `deploy/terraform/donat/tests/values.tftest.hcl` (six runs,
+- Red test: `deploy/terraform/donat/tests/values.tftest.hcl` (ten runs,
   among them `a_credential_is_not_a_plain_setting`, `metadata_has_one_source`
   and `login_needs_an_origin`)
 - Green evidence: shared, above
