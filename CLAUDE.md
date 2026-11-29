@@ -66,6 +66,7 @@ conformance harness (`crates/conformance`).
 | Authorize an OAuth2 connector instance | `donat connector authorize --source <name> --instance <name>` (deploy-time only; needs `DONAT_CREDENTIAL_KEY`) |
 | What agents stored through `store_query` | `donat memory list --source <name>` (read-only; `--subject`, `--role`, `--tenant`, `--include-superseded`, `--with-arguments`), `donat memory forget --source <name> --id <uuid>`, `--subject <id> --confirm <id>` or `--expired` (what the sweep removes, for a deployment that no longer declares `store_query` and so runs none), `donat memory dump --source <name> --out <dir>` (writes knowledge example files for review; shares nothing by itself, never rewrites a file a person wrote, and a dumped file does not load until its `source: stored query` is replaced) |
 | Inspect / remove stored credentials | `donat connector credentials list --source <name>` (read-only, non-zero exit when a configured instance has none), `... credentials revoke --source <name> --instance <name> --subject <id>` |
+| Inspect / remove calls that waited for approval | `donat approvals list --source <name>` (read-only; `--arguments` to print what each call was asked with), `donat approvals forget --source <name> --expired` (the engine's sweep, once), `... forget --source <name> --subject <id> --confirm <id> [--tenant <id>]` (one person, as requester and as decider; every tenant unless `--tenant` names one) |
 
 The conformance harness needs Postgres (`postgis/postgis:16-3.4`) at
 `PG_URL` (default `postgresql://postgres:postgres@127.0.0.1:15432/postgres`).
@@ -136,6 +137,35 @@ check `knowledgebase/<domain>/decisions/` — ADRs explain *why*. Plans or
 code written without this are invalid and must be redone. After work with
 meaningful trade-offs, capture an ADR (template:
 `knowledgebase/_templates/decision.md`).
+
+## BLOCKING RULE: The Design System Is the Reference (apps/ui)
+
+**Every screen and component in `apps/ui` starts from the "Donat" design
+system, never from a blank file or from memory.** Before writing or changing
+markup:
+
+1. Find the reference in DS Manager through the `ds-manager` MCP server
+   (`get_skill`, `list_blocks`, `view_page`, `find_rules`/`read_rules`,
+   `list_components`): the ProBlocks block closest to the screen (account,
+   settings, sign-in, tables, description lists, forms, empty states, app
+   shells…) and the rules of every kit component it uses. The shadcn MCP
+   server and the `shadcn` skill cover component APIs and examples.
+2. Build from that reference: its layout, its component choices, its spacing
+   and states. Use only `src/components/ui/*` and the system's tokens — no
+   other kit, no raw colours (`src/design-system.test.ts` refuses them).
+3. Name the block the screen follows in its doc comment
+   (`/** … the account block (account-1) … */`), so a reviewer can open it.
+4. If no block or component fits, say so to the user and propose one; do not
+   improvise a look. A visual change to the system itself happens in DS
+   Manager and is reinstalled (`components.json`, `src/components/ui`,
+   `src/styles.css` are the system's files — never edited by hand). Blocks
+   are read with `npx shadcn@latest view @citrus/<block>` from `apps/ui`; the
+   registry URL takes the private account from `DONAT_DS_ACCOUNT`, which is
+   set on the machine and never committed.
+
+UI work is handed over as screenshots of every screen through the
+`ui-screenshots` skill (`.claude/skills/ui-screenshots`). See
+`knowledgebase/platform/decisions/005-*`.
 
 ## Quality Review at Feature Completion
 

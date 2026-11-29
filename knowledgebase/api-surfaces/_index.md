@@ -75,6 +75,13 @@ separate branches and merge independently).
   the engine is the OAuth 2.1 authorization server for its own `/mcp`, why the
   token is the person's ordinary session with no scopes, and why a code is
   issued only from a consent screen
+- [[decisions/019-a-supervised-call-waits-for-a-second-person-and-runs-once-as-the-person-who-asked]]
+  — why `approval:` on a published tool holds a call for a second person and
+  is not a permission, why `when` is a named rule over typed arguments, why an
+  approved call runs once as the person who asked from the session the engine
+  kept and why that keeps ADR 013, why exactly once is a claim and the write in
+  one transaction, why `preview:` is a section of its own and what a preview
+  cannot undo, and the statement carve-outs it takes
 - [[decisions/020-a-connected-application-is-a-row-the-person-can-end]] —
   why an approval is a row every token of an application names, why ending
   it ends the sessions already issued at once, why a replayed refresh token

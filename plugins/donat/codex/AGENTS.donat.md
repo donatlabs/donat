@@ -123,6 +123,7 @@ Detailed patterns live in `~/.codex/donat/skills/*/SKILL.md` (installed by
 | saved operations, REST endpoints, MCP tools | `donat-api-surfaces` |
 | what an AI assistant is told — rules and worked examples under `metadata/knowledge/`, published by `context:` in `mcp.yaml` | `donat-api-surfaces`, section "What the agent knows" |
 | what an AI assistant remembers — `context.store_query` in `mcp.yaml`, per person, never shared at run time | `donat-api-surfaces`, section "What the agent remembers" |
+| an assistant's call that waits for a manager, or a preview of a change — `approval:` and `preview:` in `mcp.yaml` | `donat-api-surfaces`, section "What waits for a person" |
 | file attachments and the object store | `donat-file-attachments` |
 | running, env, health probes, testing | `donat-deploy-and-verify` |
 

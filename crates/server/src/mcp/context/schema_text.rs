@@ -355,7 +355,7 @@ fn readable(table: &ViewTable, column: &str) -> bool {
 /// bidirectional formatting character or an invisible one is dropped, because
 /// it could show a reviewer of the metadata something other than what the
 /// model is given. They are the characters a knowledge file is refused for.
-fn one_line(comment: &str) -> Option<String> {
+pub(crate) fn one_line(comment: &str) -> Option<String> {
     let line = name(comment);
     (!line.is_empty()).then_some(line)
 }

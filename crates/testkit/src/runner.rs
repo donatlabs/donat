@@ -13,7 +13,8 @@ use crate::matching::{response_matches, strip_mcp_content, subset_matches};
 use std::collections::BTreeMap;
 
 use crate::model::{
-    Actor, Await, Calls, GraphqlStep, ProviderAnswer, SqlStep, Step, TestCase, TestFile, substitute,
+    Actor, Await, Calls, GraphqlStep, ProviderAnswer, SqlStep, Step, TestCase, TestFile,
+    bind_captured, http_capture, substitute, substitute_http_step,
 };
 use crate::provider_stub::ScriptedResponse;
 use crate::stand::{Stand, StandConfig};
@@ -408,7 +409,14 @@ impl CaseContext {
             }
             return Ok(());
         }
-        let step = Step::parse(substitute(raw, &self.vars)?)?;
+        // An HTTP step may capture a value the engine chooses and match it
+        // in its own response, so those references wait for the response.
+        let substituted = if raw.get("url").is_some() {
+            substitute_http_step(raw, &self.vars)?
+        } else {
+            substitute(raw, &self.vars)?
+        };
+        let step = Step::parse(substituted)?;
         match step {
             Step::For { .. } => unreachable!("handled above"),
             Step::Http(conf) => self.http(&conf),
@@ -867,12 +875,22 @@ impl CaseContext {
                 headers.push(("MCP-Protocol-Version".into(), "2025-06-18".into()));
             }
         }
+        let capture = http_capture(conf)?;
         let (code, resp) = self.stand.request(method, url, &headers, body.as_ref())?;
         if code != exp_status {
             return Err(anyhow!(
                 "{method} {url}: status {code}, expected {exp_status}\nresponse:\n{}",
                 pretty(&resp)
             ));
+        }
+        // Bound from the whole response, before MCP comparison drops
+        // `content`; then every `${name}` this step captures is the value
+        // the engine chose, and the rest is compared exactly.
+        let mut bound = |exp: &Json| bind_captured(exp, &resp, &capture, &mut self.vars);
+        let response = conf.get("response").map(&mut bound).transpose()?;
+        let allowed = conf.get("allowed_responses").map(&mut bound).transpose()?;
+        if conf.get("response").is_none() && conf.get("allowed_responses").is_none() {
+            bound(&Json::Null)?;
         }
         let resp = if url == "/mcp" {
             strip_mcp_content(&resp)
@@ -890,7 +908,7 @@ impl CaseContext {
                 exp.clone()
             }
         };
-        if let Some(allowed) = conf.get("allowed_responses").and_then(Json::as_array) {
+        if let Some(allowed) = allowed.as_ref().and_then(Json::as_array) {
             let ok = allowed.iter().any(|a| {
                 a.get("response")
                     .map(normalize)
@@ -902,7 +920,7 @@ impl CaseContext {
                     pretty(&resp)
                 ));
             }
-        } else if let Some(exp) = conf.get("response") {
+        } else if let Some(exp) = &response {
             let exp = normalize(exp);
             if !response_matches(&exp, &resp, query_text) {
                 return Err(anyhow!(

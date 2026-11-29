@@ -121,7 +121,10 @@ replay each other's results, and a restarted instance keeps its tenant. What
 an agent stored through `store_query` (`donat-api-surfaces`) is keyed by the
 tenant too — the same person in another tenant is not shown it — under the
 registry's own spelling of the key, whatever spelling a token claimed it in,
-and `donat tenancy erase` and `donat tenancy export` cover it.
+and `donat tenancy erase` and `donat tenancy export` cover it. A call an
+agent made that waits for approval (`approval:` in `mcp.yaml`) is kept per
+tenant the same way: an approver of another tenant is listed nothing and
+cannot decide it, and erase and export carry the requests with the tenant.
 
 ## In-tenant authorization: `iam.yaml`
 

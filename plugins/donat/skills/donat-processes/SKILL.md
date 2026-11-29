@@ -20,8 +20,16 @@ Only a definition declaring `kind: process` is durable.
 | Wait for a person, a timer or a provider | a **process** |
 | Call an external system | a process state; the connector is never called from a command |
 | Compensate a partial failure | a **process** |
+| An agent's call must wait for a manager before it is made | `approval:` on the tool in `mcp.yaml` (`donat-api-surfaces`) — not a process |
+| An approval is a step of the business, whoever acts — every refund over 5,000 waits for finance, with reminders or escalation | a **process** with a `wait` |
 
 A command is synchronous and returns. A process outlives the request.
+
+`approval:` supervises one published MCP tool: the call is held, a person in
+`by` approves it, and it runs once as the person who asked. It says nothing
+about the same write made from a screen or another client. When the rule must
+hold for every route, it is a process wait (or a command guard), and the
+agent's tool starts the process.
 
 ## The shape
 

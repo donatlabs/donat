@@ -1,0 +1,23 @@
+description: >
+  A tool nobody published is refused in the sentence a tool published to
+  another role gets.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 16
+  method: tools/call
+  params:
+    name: preview_call
+    arguments:
+      tool: no_such_tool
+      arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 16
+  result:
+    isError: true

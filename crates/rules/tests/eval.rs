@@ -1484,3 +1484,41 @@ fn catalog_rejects_duplicate_names_bad_default_rows_and_invalid_test_cases() {
         donat_rules::RuleError::DecisionTestCaseMismatch { .. }
     ));
 }
+
+#[test]
+fn an_approval_threshold_compares_a_json_number_with_a_decimal_literal() {
+    // Spec 014 §3.4: `price >= 400.00` over a `decimal!` parameter bound from
+    // the JSON number an MCP call sends, as an approval condition reads it.
+    let threshold = rule(
+        "policy",
+        map([("price", RuleType::Decimal)]),
+        RuleType::Bool,
+        "price >= 400.00",
+    );
+    for (price, waits) in [
+        (json!(400), true),
+        (json!(400.0), true),
+        (json!(400.00), true),
+        (json!(420), true),
+        (json!(399.99), false),
+        (json!(350), false),
+        (json!(-1), false),
+    ] {
+        assert_eq!(
+            evaluate(threshold.clone(), map([("price", price.clone())]))
+                .expect("a JSON number is a decimal"),
+            waits,
+            "{price}"
+        );
+    }
+    // A price sent as text is not a decimal: the binding is refused, never
+    // read as "under the threshold".
+    for price in [json!("420.00"), json!(null), json!(true)] {
+        let refused = evaluate(threshold.clone(), map([("price", price.clone())]))
+            .expect_err("only a JSON number binds a decimal");
+        assert!(
+            matches!(refused, RuleError::InvalidBinding { ref name, .. } if name == "price"),
+            "{price}: {refused:?}"
+        );
+    }
+}

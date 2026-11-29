@@ -1,13 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { QueryClient } from '@tanstack/react-query';
-import {
-  createDataSession,
-  createDispatcher,
-  type AppRuntime,
-  type DataSessionController,
-  type RouteDescriptor,
-} from '@refinest/core';
+import { createDataSession, type AppRuntime, type DataSessionController } from '@refinest/core';
 import { defineContextSlices, createResolver, type Resolver } from '@refinest/context';
 import { createI18n, createI18nextAdapter, type I18nFacade } from '@refinest/i18n-core';
 import {
@@ -16,18 +10,12 @@ import {
   RouterAdapterProvider,
   createDataRuntime,
   createDataRuntimeTransitionParticipant,
-  useDataRuntime,
   en as frameworkEn,
   type DataRuntimeLease,
 } from '@refinest/react';
-import {
-  DispatcherProvider,
-  Toaster,
-  createNotificationProvider,
-  shadcnFieldImplementations,
-  type LinkComponent,
-  LinkComponentProvider,
-} from '@refinest/ui-shadcn';
+import { Toaster } from '@/components/ui/toast';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { DispatcherProvider } from '../panel/actions';
 import { AuthProvider, useAuth } from '../auth/auth-context';
 import { createDonatDataProvider } from '../data/donat-data-provider';
 import { createAdminApp } from '../refinest-app';
@@ -36,7 +24,8 @@ import { standMappings, type Stand } from '../stands';
 
 /**
  * The application mount: router adapter, auth, app runtime, data runtime,
- * i18n, and the action dispatcher.
+ * i18n, the action dispatcher, and the design system's toast and tooltip
+ * providers.
  *
  * Ported from the Solar UI's `components/providers.tsx` and trimmed
  * of what it needed and this does not: the current-event scope provider, the
@@ -44,13 +33,6 @@ import { standMappings, type Stand } from '../stands';
  * cookie the engine sets and this code never sees, so there is nothing to
  * refresh here — see `auth/session.ts`).
  */
-
-/** React Router's Link behind the framework's router-agnostic contract. */
-const RouterLinkAdapter: LinkComponent = ({ href, children, ...rest }) => (
-  <Link to={href} {...rest}>
-    {children}
-  </Link>
-);
 
 /**
  * Binds `@refinest/react`'s URL-state hooks to React Router. Navigations are
@@ -95,81 +77,6 @@ function ReactRouterAdapter({ children }: { children: ReactNode }): React.ReactE
   return <RouterAdapterProvider adapter={adapter}>{children}</RouterAdapterProvider>;
 }
 
-/** Resolve an action's `redirect` descriptor to a URL path. */
-function resolveRedirect(to: RouteDescriptor): string {
-  if (typeof to === 'string') return to;
-  const base = `/${to.resource}`;
-  const action = to.action ?? 'list';
-  const params = to.params ?? {};
-  const id = params.id;
-  let path: string;
-  if (action === 'list') path = base;
-  else if (action === 'create') path = `${base}/create`;
-  else if (action === 'edit') path = id != null ? `${base}/${id}/edit` : `${base}/edit`;
-  else path = id != null ? `${base}/${id}` : base;
-  const qs = Object.entries(params)
-    .filter(([k, v]) => k !== 'id' && v != null)
-    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
-    .join('&');
-  return qs ? `${path}?${qs}` : path;
-}
-
-/**
- * The action dispatcher, mounted inside the data runtime so `refetch`
- * operates on framework descriptor keys: `notify` → a toast, `refetch` →
- * query invalidation (all, or the named resources), `redirect` → navigation.
- */
-function NativeDispatcher({
-  notificationProvider,
-  children,
-}: {
-  notificationProvider: ReturnType<typeof createNotificationProvider>;
-  children: ReactNode;
-}): React.ReactElement {
-  const navigate = useNavigate();
-  const runtime = useDataRuntime();
-  const dispatcher = useMemo(
-    () =>
-      createDispatcher({
-        notify: (n) =>
-          notificationProvider.open(
-            typeof n === 'string'
-              ? { type: 'success', message: n }
-              : { type: n.type === 'info' ? 'progress' : n.type, message: n.message },
-          ),
-        refetch: async (resources) => {
-          if (resources === false) return;
-          if (resources === true) {
-            await runtime.queryClient.invalidateQueries({
-              predicate: (query) =>
-                query.queryKey[0] === 'refinest-data' && query.queryKey[1] === 1,
-            });
-            return;
-          }
-          const requested = new Set(resources);
-          await runtime.queryClient.invalidateQueries({
-            predicate: (query) => {
-              const descriptor = query.queryKey[2];
-              return (
-                query.queryKey[0] === 'refinest-data' &&
-                query.queryKey[1] === 1 &&
-                descriptor !== null &&
-                typeof descriptor === 'object' &&
-                !Array.isArray(descriptor) &&
-                requested.has((descriptor as { readonly resource?: unknown }).resource as string)
-              );
-            },
-          });
-        },
-        redirect: (to) => {
-          navigate(resolveRedirect(to));
-        },
-      }),
-    [notificationProvider, navigate, runtime.queryClient],
-  );
-  return <DispatcherProvider dispatcher={dispatcher}>{children}</DispatcherProvider>;
-}
-
 /** No context slices: one fixed role, no scope axis. */
 function buildAdminSlices() {
   return defineContextSlices(() => ({}));
@@ -195,8 +102,6 @@ async function createAdminDataRuntime(
 function RefinestRoot({ children }: { children: ReactNode }): React.ReactElement | null {
   const auth = useAuth();
   const { stand } = useStand();
-  const rootNavigate = useNavigate();
-  const rootPathname = useLocation().pathname;
   const [resolver, setResolver] = useState<Resolver<AdminSlices> | null>(null);
   const [i18n, setI18n] = useState<I18nFacade | null>(null);
   const [dataRuntime, setDataRuntime] = useState<DataRuntimeLease | null>(null);
@@ -262,8 +167,6 @@ function RefinestRoot({ children }: { children: ReactNode }): React.ReactElement
     };
   }, [app]);
 
-  const notificationProvider = useMemo(() => createNotificationProvider(), []);
-
   if (!resolver || !i18n || !dataRuntime) return null;
 
   return (
@@ -272,20 +175,11 @@ function RefinestRoot({ children }: { children: ReactNode }): React.ReactElement
       dataRuntime={dataRuntime}
       resolver={resolver}
       i18n={i18n}
-      fieldImplementations={shadcnFieldImplementations}
       components={{}}
     >
-      <LinkComponentProvider
-        linkComponent={RouterLinkAdapter}
-        navigate={(href) => rootNavigate(href)}
-        currentPath={rootPathname}
-      >
-        <RelationAggregatorProvider>
-          <NativeDispatcher notificationProvider={notificationProvider}>
-            {children}
-          </NativeDispatcher>
-        </RelationAggregatorProvider>
-      </LinkComponentProvider>
+      <RelationAggregatorProvider>
+        <DispatcherProvider>{children}</DispatcherProvider>
+      </RelationAggregatorProvider>
     </RefinestProvider>
   );
 }
@@ -309,10 +203,11 @@ export function Providers({
     <ReactRouterAdapter>
       <AuthProvider>
         <StandProvider stands={stands}>
-          <StandScopedRoot>
-            {children}
-            <Toaster position="bottom-right" />
-          </StandScopedRoot>
+          <Toaster>
+            <TooltipProvider>
+              <StandScopedRoot>{children}</StandScopedRoot>
+            </TooltipProvider>
+          </Toaster>
         </StandProvider>
       </AuthProvider>
     </ReactRouterAdapter>

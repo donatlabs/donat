@@ -373,6 +373,61 @@ async fn resolve_session(
     }))
 }
 
+/// What a request's session says about the row it was issued for, when the
+/// session is one this engine issued — or `None` for a session from an outside
+/// issuer, an authentication hook, or no session at all.
+///
+/// Only for a request whose session [`crate::gql::resolve_session`] has
+/// already resolved from these same `headers`: a token that names this
+/// deployment as its issuer is verified by [`resolve`] and refused there if it
+/// does not verify or no longer stands, so a request that got a session at all
+/// and presents such a token was verified by this engine's key. What is read
+/// here is that verified token's claims. A call that waits for a person keeps
+/// them, so that its approval can ask what every live request asks: whether
+/// the row still stands behind the session ([`still_stands`]).
+pub(crate) fn issued_session(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+    role: &str,
+) -> Option<session::Issued> {
+    let auth = state.auth.as_ref()?;
+    let token = presented_token(headers, &auth.config.cookie)?;
+    if !session::issued_here(&auth.config, &token) {
+        return None;
+    }
+    session::Issued::from_verified(&token, role)
+}
+
+/// Whether a session this engine issued, as a kept request remembers it,
+/// still stands: the row is read now — not from the few seconds' cache a live
+/// request may use — and held to what [`resolve`] holds a live session to.
+///
+/// A session that cannot be checked does not stand: a deployment that no
+/// longer runs the engine's login, or a database that cannot be read, is not
+/// a reason to run a call for somebody who may have been locked out.
+pub(crate) async fn still_stands(state: &crate::state::AppState, issued: &session::Issued) -> bool {
+    if state.auth.is_none() {
+        return false;
+    }
+    let Some(pool) = state.default_pool().await else {
+        return false;
+    };
+    let standing = match pool.get().await {
+        Ok(client) => users::standing(&client, &issued.user_id).await,
+        Err(error) => {
+            tracing::error!(target: LOG, "a kept session could not be checked: {error}");
+            return false;
+        }
+    };
+    match standing {
+        Ok(standing) => session::still_stands(issued, standing.as_ref()),
+        Err(error) => {
+            tracing::error!(target: LOG, "a kept session could not be checked: {error}");
+            false
+        }
+    }
+}
+
 /// The session of a person at their own browser, on a page of this
 /// deployment — or `None`.
 ///

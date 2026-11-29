@@ -164,6 +164,18 @@ by `describe_schema` and `get_context`, and a worked example may name
 `query_cube` — as may a pair `store_query` keeps, for a role `metrics:` admits,
 proven against that role's cubes when it is stored and on every read.
 
+**What waits for a person.** `approval: {by, when}` on a published tool holds
+the calls its `when` rule (a `bool!` rule of `rules.yaml` over the call's typed
+arguments; every call when left out) is true for: the call is not made, the
+engine keeps it in `donat.approval_request` with the verified session that
+asked, and answers with a request id. The block publishes `list_my_calls` to
+the roles the tool is published to and `list_pending_calls`, `approve_call` and
+`reject_call` to the roles `by` admits. An approved call is re-proven and made
+once, as the person who asked, in the transaction that marks it decided; the
+person who asked never decides it. `preview:` publishes `preview_call`, which
+runs a write as the caller and rolls it back. See
+[[decisions/019-a-supervised-call-waits-for-a-second-person-and-runs-once-as-the-person-who-asked]].
+
 **Tool names.** The engine accepts any unique tool name, a dot included. The
 examples and the skills use only letters, digits and underscores, at most 64
 characters (`catalogue_search`), because at least one widely used client
@@ -203,8 +215,12 @@ one. It is also the proof of what an agent remembers: `context.store_query`
 gives `staff` the write tool, and `mcp_test.yaml`, beside `mcp.yaml`, stores a
 pair and shows who is not handed it back — another member of staff, a
 customer — and that a call the role's tool refuses, and a role the block does
-not name, store nothing. `donat test` runs both, and so does the conformance
-crate (`tests/system/petshop_mcp_yaml.rs`).
+not name, store nothing. And it is the proof of a call that waits: selling a
+pet at 400 dollars or more (`mark_pet_sold`, a command, the only way
+`pet.status` becomes sold) waits for a manager, and `mcp_test.yaml` previews a
+sale, has one approved, rejected and failed, and refuses the person who asked
+approving it. `donat test` runs them, and so does the conformance crate
+(`tests/system/petshop_mcp_yaml.rs`).
 
 ## Risks
 

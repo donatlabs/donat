@@ -1206,6 +1206,37 @@ impl<'a> Planner<'a> {
 
     /// Context for planning a mutation: no select permission required
     /// (the mutation-specific permission is checked by the caller).
+    /// Whether `name` is a mutation root of this source and, if so, whether
+    /// `session`'s role may call it: a table root by the role's insert, update
+    /// or delete permission on the table, a tracked function by its
+    /// permission, a command by the command's. `None` when this source has no
+    /// such root.
+    ///
+    /// It answers what the planner checks before it plans a root's arguments,
+    /// and nothing about them.
+    pub fn mutation_root_permitted(&self, name: &str, session: &Session) -> Option<bool> {
+        if let Some(&fidx) = self.mutation_function_roots.get(name) {
+            return Some(self.function_allowed(&self.functions[fidx], &session.role));
+        }
+        if let Some(command) = self.command_named(name) {
+            return Some(self.command_is_permitted(command.definition(), session));
+        }
+        let &(kind, idx) = self.mutation_roots.get(name)?;
+        let entry = &self.tables[idx];
+        let role = session.role.as_str();
+        Some(match kind {
+            MutationKind::Insert | MutationKind::InsertOne => self
+                .resolve_role_perm(&entry.insert_permissions, role, |_| true)
+                .is_some(),
+            MutationKind::Update | MutationKind::UpdateByPk => self
+                .resolve_role_perm(&entry.update_permissions, role, |_| true)
+                .is_some(),
+            MutationKind::Delete | MutationKind::DeleteByPk => self
+                .resolve_role_perm(&entry.delete_permissions, role, |_| true)
+                .is_some(),
+        })
+    }
+
     pub(crate) fn mutation_table_ctx(&self, idx: usize) -> Option<TableCtx<'a>> {
         self.filter_ctx(idx)
     }

@@ -630,6 +630,18 @@ pub(crate) fn validate_context(
 /// in, without their prefix.
 const ROLE_VARIABLES: [&str; 3] = ["role", "default-role", "allowed-roles"];
 
+/// Whether the session variable `name` says which role a request acts in, or
+/// may act in, rather than who is asking.
+pub(crate) fn names_a_role(name: &str) -> bool {
+    ROLE_VARIABLES.contains(&session_variable_name(name).as_str())
+}
+
+/// Whether `a` and `b` name one session variable, under either prefix and in
+/// any case.
+pub(crate) fn same_session_variable(a: &str, b: &str) -> bool {
+    session_variable_name(a) == session_variable_name(b)
+}
+
 /// A session variable's name without its prefix, in lower case: the same
 /// variable under `X-Donat-` and under `X-Hasura-`.
 fn session_variable_name(name: &str) -> String {
@@ -739,7 +751,7 @@ pub(crate) fn validate_store_query_references(metadata: &Metadata) -> Result<(),
 
 /// Whether `name` is a session variable: what a verified token or an
 /// authentication hook puts in a session, under either prefix.
-fn is_session_variable(name: &str) -> bool {
+pub(crate) fn is_session_variable(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["x-donat-", "x-hasura-"]
         .iter()
@@ -793,6 +805,24 @@ pub fn check_stored_arguments(
     check_arguments(arguments)
 }
 
+/// The arguments of a call that waits for a person: no key or string in them
+/// that holds a character a reader cannot see — what is asked is shown to the
+/// person who decides, and to their agent. Their size is the caller's to
+/// bound.
+pub fn check_visible_arguments(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    // Keys and string values alike: the encoded form escapes a control
+    // character but writes a direction override as it is.
+    match arguments
+        .iter()
+        .find_map(|(key, value)| first_hidden(key).or_else(|| hidden_text(value)))
+    {
+        Some(ch) => Err(hidden_in("arguments", ch)),
+        None => Ok(()),
+    }
+}
+
 /// The tags of a pair an agent stores, held to what an example's are.
 pub fn check_stored_tags(tags: &[String]) -> Result<(), String> {
     check_tags(tags)
@@ -803,15 +833,7 @@ pub fn check_stored_tags(tags: &[String]) -> Result<(), String> {
 fn check_arguments(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
     let encoded = serde_json::to_string(arguments).map_err(|error| error.to_string())?;
     ceiling("arguments", encoded.len(), MAX_ARGUMENTS_BYTES)?;
-    // Keys and string values alike: the encoded form escapes a control
-    // character but writes a direction override as it is.
-    match arguments
-        .iter()
-        .find_map(|(key, value)| first_hidden(key).or_else(|| hidden_text(value)))
-    {
-        Some(ch) => Err(hidden_in("arguments", ch)),
-        None => Ok(()),
-    }
+    check_visible_arguments(arguments)
 }
 
 /// The ceilings on a whole `knowledge/` directory, or on a whole composition.
@@ -2376,6 +2398,29 @@ source: analyst, interview with the shop manager
         assert_eq!(
             check_stored_arguments(&arguments(serde_json::json!({ "q": "a\u{2060}b" }))),
             Err("arguments contains an invisible character (U+2060)".to_string())
+        );
+    }
+
+    #[test]
+    fn the_arguments_of_a_waiting_call_are_visible_and_unbounded_here() {
+        let arguments = |value: serde_json::Value| match value {
+            serde_json::Value::Object(map) => map,
+            other => panic!("not an object: {other}"),
+        };
+        // The size is the caller's to bound.
+        assert_eq!(
+            check_visible_arguments(&arguments(serde_json::json!({ "q": "x".repeat(10_000) }))),
+            Ok(())
+        );
+        assert_eq!(
+            check_visible_arguments(&arguments(
+                serde_json::json!({ "set": { "name": "Rex\u{200b}y" } })
+            )),
+            Err("arguments contains an invisible character (U+200B)".to_string())
+        );
+        assert_eq!(
+            check_visible_arguments(&arguments(serde_json::json!({ "a\u{202e}b": 1 }))),
+            Err("arguments contains a control or bidirectional formatting character".to_string())
         );
     }
 

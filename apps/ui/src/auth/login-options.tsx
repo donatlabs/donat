@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactElement } from 'react';
-import { Button } from '@refinest/ui-shadcn';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Spinner } from '@/components/ui/spinner';
 import { AuthCard, FormError } from '../components/auth-card';
 import { explainFailure, loadLoginOptions, type LoginOptions } from './login-api';
 
@@ -53,18 +55,27 @@ export function OfferFallback({
   if (offer.kind === 'loading') {
     return (
       <AuthCard title="donat">
-        <p className="text-center text-muted-foreground text-sm">Loading…</p>
+        <p
+          className="flex items-center justify-center gap-2 text-sm text-muted-foreground"
+          role="status"
+          aria-live="polite"
+        >
+          <Spinner />
+          Loading…
+        </p>
       </AuthCard>
     );
   }
   if (offer.kind === 'off') {
     return (
       <AuthCard title="No login here" testId="login-off">
-        <p className="text-muted-foreground text-sm">
-          The login is not configured on this deployment. Its engine accepts tokens that
-          something else issues, so signing in happens wherever those come from, not on this
-          page.
-        </p>
+        <Alert role="status">
+          <AlertDescription>
+            The login is not configured on this deployment. Its engine accepts tokens that
+            something else issues, so signing in happens wherever those come from, not on this
+            page.
+          </AlertDescription>
+        </Alert>
       </AuthCard>
     );
   }

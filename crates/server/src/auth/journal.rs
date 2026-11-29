@@ -249,7 +249,7 @@ mod tests {
     use super::*;
 
     const MIGRATION: &str =
-        include_str!("../../../../migrations/V20261129140000__donat_auth_event.sql");
+        include_str!("../../../../migrations/V20261129170000__donat_auth_event.sql");
 
     #[test]
     fn every_kind_is_one_the_table_accepts_and_the_table_accepts_no_other() {

@@ -1,0 +1,39 @@
+description: >
+  A preview of a table insert answers what the call would have returned and
+  how many rows it would have changed in each table the clerk may read —
+  the pet, and the audit row the deployment's own trigger writes — and that
+  the call would not wait for anybody. Nothing of it is kept.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 11
+  method: tools/call
+  params:
+    name: preview_call
+    arguments:
+      tool: pets_insert
+      arguments:
+        objects:
+        - { id: 4, name: Kit, price: 80, status: available }
+        returning: [id, name, owner]
+response:
+  jsonrpc: "2.0"
+  id: 11
+  result:
+    isError: false
+    structuredContent:
+      tool: pets_insert
+      committed: false
+      result:
+        affected_rows: 1
+        returning:
+        - { id: 4, name: Kit, owner: alice }
+      changes:
+      - { table: audit, inserted: 1, updated: 0, deleted: 0 }
+      - { table: pet, inserted: 1, updated: 0, deleted: 0 }
+      approval: null

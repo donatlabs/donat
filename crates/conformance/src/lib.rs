@@ -3851,6 +3851,7 @@ mod tests {
             "mcp_metrics",
             "mcp_oauth",
             "mcp_stored_queries",
+            "mcp_supervision",
             "mcp_tools",
             "migrate",
             "petshop_mcp_yaml",

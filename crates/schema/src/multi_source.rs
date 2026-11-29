@@ -421,6 +421,17 @@ impl CompiledMultiSourceSchema {
         seen.len()
     }
 
+    /// The source that owns the table or function mutation root `field`, or
+    /// nothing when no source declares one by that name. Command roots are
+    /// owned per role and are not answered here; a command names its source
+    /// in metadata.
+    pub fn standard_mutation_root_source(&self, field: &str) -> Option<&str> {
+        self.unknown_role_schemas
+            .mutation_owners
+            .get(field)
+            .map(String::as_str)
+    }
+
     fn mutation_owners(&self, session: &Session) -> &RootOwners {
         let schemas = self
             .role_schemas
@@ -470,6 +481,15 @@ impl<'a> MultiSourcePlanner<'a> {
         }
         self.relay = enabled;
         Ok(())
+    }
+
+    /// Whether `session`'s role may call the mutation root `name`, asked of
+    /// the source that answers it ([`Planner::mutation_root_permitted`]);
+    /// `None` when no source does.
+    pub fn mutation_root_permitted(&self, name: &str, session: &Session) -> Option<bool> {
+        self.children
+            .iter()
+            .find_map(|child| child.planner.mutation_root_permitted(name, session))
     }
 
     pub fn plan(

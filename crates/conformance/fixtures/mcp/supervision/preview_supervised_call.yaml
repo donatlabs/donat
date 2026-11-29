@@ -1,0 +1,32 @@
+description: >
+  Bella is listed at 420.00, and selling a pet at 400 dollars or more needs
+  a manager: the preview says the call would wait, by whom and why. A call
+  that would wait is not run, so its preview has no result and no changes:
+  what the call would return is what the approval is there to hold.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 12
+  method: tools/call
+  params:
+    name: preview_call
+    arguments:
+      tool: sell_pet_tool
+      arguments: { id: 2, price: 420.0 }
+response:
+  jsonrpc: "2.0"
+  id: 12
+  result:
+    isError: false
+    structuredContent:
+      tool: sell_pet_tool
+      committed: false
+      result: null
+      approval:
+        by: [manager]
+        condition: the pet is sold at 400 dollars or more

@@ -1,75 +1,240 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { useDataRuntime } from '@refinest/react';
+import { useApp, useDataRuntime } from '@refinest/react';
 import {
-  AppHeader,
-  AppLayout,
-  AppSidebar,
-  Badge,
-  Button,
+  CheckIcon,
+  ChevronsUpDownIcon,
+  DatabaseIcon,
+  LogOutIcon,
+  MailIcon,
+  MonitorIcon,
+  MoonIcon,
+  RefreshCwIcon,
+  ServerIcon,
+  SunIcon,
+  TableIcon,
+  UserIcon,
+  UsersIcon,
+  type LucideIcon,
+} from 'lucide-react';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
-  NavMain,
-  NavUser,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Separator } from '@/components/ui/separator';
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-} from '@refinest/ui-shadcn';
-import { Check, Database, RefreshCw } from 'lucide-react';
+  SidebarProvider,
+  SidebarRail,
+  SidebarTrigger,
+} from '@/components/ui/sidebar';
 import { useAuth } from '../auth/auth-context';
 import type { SessionUser } from '../auth/session';
+import { pluralLabel } from '../panel/resource-meta';
+import { LoadingState } from '../panel/states';
 import { useStand } from '../stands/stand-context';
 import { AppBreadcrumbs } from './app-breadcrumbs';
+import { readTheme, saveTheme, type ThemeChoice } from './theme';
 
-/**
- * Sidebar brand and stand switcher.
- *
- * The stand is named here rather than buried in a settings page because it is
- * the single most important thing on the screen: which deployment, and as
- * which role. Every row below it is that answer.
- */
-function SidebarBrand(): React.ReactElement {
-  const { stand, stands, select } = useStand();
-  const navigate = useNavigate();
+/** The icon a resource's sidebar entry carries; a table for one it does not know. */
+const RESOURCE_ICONS: Record<string, LucideIcon> = {
+  users: UsersIcon,
+  invitations: MailIcon,
+};
+
+/** The product and the deployment this panel is looking at. */
+function Brand(): React.ReactElement {
+  const { stand } = useStand();
   return (
     <SidebarMenu>
       <SidebarMenuItem>
-        <SidebarMenuButton size="lg" className="cursor-default hover:bg-transparent">
-          <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <Database className="size-4" />
+        <SidebarMenuButton size="lg" className="pointer-events-none">
+          <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
+            <DatabaseIcon className="size-4" />
           </div>
-          <div className="grid flex-1 text-left leading-tight">
+          <div className="grid flex-1 text-left text-sm leading-tight">
             <span className="truncate font-semibold">donat</span>
-            <span className="truncate text-muted-foreground text-xs">{stand.label}</span>
+            <span className="truncate text-xs text-muted-foreground">{stand.label}</span>
           </div>
         </SidebarMenuButton>
       </SidebarMenuItem>
-      {stands.length > 1 &&
-        stands.map((candidate) => (
-          <SidebarMenuItem key={candidate.id}>
-            <SidebarMenuButton
-              size="sm"
-              isActive={candidate.id === stand.id}
-              aria-current={candidate.id === stand.id ? 'true' : undefined}
-              onClick={() => {
-                if (candidate.id === stand.id) return;
-                select(candidate.id);
-                // The route belongs to the stand that was showing: another
-                // deployment does not have it, and staying would leave the
-                // operator on a blank not-found. `/` resolves to whatever the
-                // new stand's registry lists first.
-                navigate('/', { replace: true });
-              }}
-            >
-              {candidate.id === stand.id ? (
-                <Check className="size-3.5" />
-              ) : (
-                <span className="size-3.5" />
-              )}
-              <span className="truncate">{candidate.label}</span>
-              <span className="ml-auto text-muted-foreground text-xs">{candidate.role}</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        ))}
+    </SidebarMenu>
+  );
+}
+
+/**
+ * The deployments this panel can look at, each as the role it acts as there.
+ *
+ * Listed in the open rather than behind a menu because which deployment, and
+ * as which role, is the most important fact on the screen: every row below
+ * it is that answer.
+ */
+function StandSwitcher(): React.ReactElement | null {
+  const { stand, stands, select } = useStand();
+  const navigate = useNavigate();
+  if (stands.length < 2) return null;
+  return (
+    <SidebarGroup>
+      <SidebarGroupLabel>Deployments</SidebarGroupLabel>
+      <SidebarGroupContent>
+        <SidebarMenu>
+          {stands.map((candidate) => {
+            const current = candidate.id === stand.id;
+            return (
+              <SidebarMenuItem key={candidate.id}>
+                <SidebarMenuButton
+                  isActive={current}
+                  aria-current={current ? 'true' : undefined}
+                  tooltip={`${candidate.label} (${candidate.role})`}
+                  onClick={() => {
+                    if (current) return;
+                    select(candidate.id);
+                    // The route belongs to the stand that was showing: another
+                    // deployment does not have it. `/` resolves to whatever the
+                    // new stand's registry lists first.
+                    navigate('/', { replace: true });
+                  }}
+                >
+                  {current ? <CheckIcon /> : <ServerIcon />}
+                  <span className="truncate">{candidate.label}</span>
+                  <span className="ml-auto text-xs text-muted-foreground">{candidate.role}</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            );
+          })}
+        </SidebarMenu>
+      </SidebarGroupContent>
+    </SidebarGroup>
+  );
+}
+
+/** One entry per resource the stand declares, in registration order. */
+function ResourceNav(): React.ReactElement {
+  const app = useApp();
+  const { pathname } = useLocation();
+  return (
+    <SidebarGroup>
+      <SidebarGroupLabel>Data</SidebarGroupLabel>
+      <SidebarGroupContent>
+        <SidebarMenu>
+          {app.registry.list().map((def) => {
+            const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
+            const label = pluralLabel(def, def.name);
+            const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
+            const active = pathname === href || pathname.startsWith(`${href}/`);
+            return (
+              <SidebarMenuItem key={def.name}>
+                <SidebarMenuButton isActive={active} tooltip={label} render={<Link to={href} />}>
+                  <Icon />
+                  <span>{label}</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            );
+          })}
+        </SidebarMenu>
+      </SidebarGroupContent>
+    </SidebarGroup>
+  );
+}
+
+/** Who is signed in, and the way to their own account, the theme, and out. */
+function UserMenu({
+  name,
+  detail,
+  onSignOut,
+}: {
+  name: string;
+  detail: string;
+  onSignOut: () => void;
+}): React.ReactElement {
+  const [theme, setTheme] = useState<ThemeChoice>(readTheme);
+  const initials = name.slice(0, 2).toUpperCase();
+  const who = (
+    <>
+      <Avatar className="size-8 rounded-lg">
+        <AvatarFallback className="rounded-lg">{initials}</AvatarFallback>
+      </Avatar>
+      <div className="grid flex-1 text-left text-sm leading-tight">
+        <span className="truncate font-medium">{name}</span>
+        <span className="truncate text-xs text-muted-foreground">{detail}</span>
+      </div>
+    </>
+  );
+  return (
+    <SidebarMenu>
+      <SidebarMenuItem>
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            data-testid="nav-user"
+            render={<SidebarMenuButton size="lg" className="data-popup-open:bg-sidebar-accent" />}
+          >
+            {who}
+            <ChevronsUpDownIcon className="ml-auto size-4" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent className="min-w-56" side="top" align="start">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="flex items-center gap-2 font-normal">{who}</DropdownMenuLabel>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuItem data-testid="nav-account" render={<Link to="/account" />}>
+                <UserIcon />
+                Your account
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>Theme</DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={theme}
+                onValueChange={(value) => {
+                  const choice = value as ThemeChoice;
+                  setTheme(choice);
+                  saveTheme(choice);
+                }}
+              >
+                <DropdownMenuRadioItem value="light">
+                  <SunIcon />
+                  Light
+                </DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="dark">
+                  <MoonIcon />
+                  Dark
+                </DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="system">
+                  <MonitorIcon />
+                  System
+                </DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem data-testid="nav-user:logout" onClick={onSignOut}>
+              <LogOutIcon />
+              Sign out
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </SidebarMenuItem>
     </SidebarMenu>
   );
 }
@@ -81,7 +246,7 @@ function RefreshButton(): React.ReactElement {
   return (
     <Button
       type="button"
-      size="icon"
+      size="icon-sm"
       variant="ghost"
       aria-label="Refresh"
       data-testid="refresh"
@@ -97,14 +262,65 @@ function RefreshButton(): React.ReactElement {
         }
       }}
     >
-      <RefreshCw className={refreshing ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} />
+      <RefreshCwIcon className={refreshing ? 'animate-spin' : undefined} />
     </Button>
   );
 }
 
+/** A signed-in account this panel's role was not granted to. */
+function WrongRole({
+  wanted,
+  granted,
+  onSignOut,
+}: {
+  wanted: string;
+  granted: string[];
+  onSignOut: () => void;
+}): React.ReactElement {
+  return (
+    <div className="flex min-h-svh items-center justify-center bg-background p-6">
+      <div className="w-full max-w-md space-y-6" data-testid="wrong-role">
+        <div className="space-y-3">
+          <h1 className="mb-0 heading-md">This account cannot use the panel</h1>
+          <p className="text-sm text-muted-foreground">
+            It is signed in, but{' '}
+            {wanted ? (
+              <>
+                the panel acts as <code className="text-foreground">{wanted}</code> and this account
+                holds{' '}
+              </>
+            ) : (
+              <>this account holds </>
+            )}
+            {granted.length ? (
+              <>
+                only{' '}
+                {granted.map((role, index) => (
+                  <span key={role}>
+                    {index > 0 ? ', ' : ''}
+                    <code className="text-foreground">{role}</code>
+                  </span>
+                ))}
+              </>
+            ) : (
+              'no roles'
+            )}
+            . Somebody who manages this deployment's people can grant it.
+          </p>
+        </div>
+        <Button variant="outline" data-testid="wrong-role-sign-out" onClick={onSignOut}>
+          Sign out
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /**
- * The admin shell: registry-driven sidebar, breadcrumbs, refresh, sign-out,
- * and the auth guard.
+ * The shell: the "Donat" Sidebar component (the free app shell, app-shell-1, is
+ * a top bar; the sidebar shells are Pro) — stand, resources, the signed-in
+ * person — a header with breadcrumbs, the active role and refresh, and the
+ * auth guard.
  *
  * The header shows the active role because it is the only thing that decides
  * what this panel can do. There is no admin role in this engine — the panel is
@@ -127,40 +343,23 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
   const [wrongRole, setWrongRole] = useState<{ wanted: string; granted: string[] } | undefined>();
 
   // Ask the engine who this browser is, before rendering anything that would
-  // query it.
-  //
-  // A refused request is not a reliable signal on its own: a deployment that
-  // sets `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` answers an unauthenticated request
-  // successfully, as that role, and the operator would be left looking at an
-  // empty screen wondering why. The cookie is `HttpOnly`, so this code cannot
-  // decide it locally either — only the engine can, and `/auth/session` is it
-  // saying so.
+  // query it. A refused request is not a reliable signal on its own: a
+  // deployment that sets `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` answers an
+  // unauthenticated request successfully, as that role. The cookie is
+  // `HttpOnly`, so only the engine can say, and `/auth/session` is it saying so.
   useEffect(() => {
     let cancelled = false;
     void auth.session().then((session) => {
       if (cancelled) return;
       if (!session.authenticated) {
-        // To this panel's own sign-in screen, which brings the browser back
-        // to the page it was on.
         auth.signIn(location.pathname);
         return;
       }
-      // A stand *is* a role, and a token that does not grant it will have
-      // every query refused with "Your requested role is not in allowed
-      // roles". Saying so here costs one comparison and turns a screen full of
-      // failed requests into one sentence. An engine that sends no list at all
-      // is not second-guessed.
-      // An engine that says nothing is not second-guessed; one that sends a
-      // list this stand's role is not in is answered — including the empty
-      // list, which is an account that was given no roles at all.
-      // Two different refusals, and both are worth saying rather than letting
-      // every request fail on its own.
-      //
-      // A stand that names a role can predict a mismatch. One that names none
-      // acts as whatever the token says, so there is nothing to disagree with
-      // — except an account that was granted *nothing*, which can
-      // authenticate and still act as no one. That one is worth catching
-      // whether or not a role was named.
+      // A stand *is* a role, and a token that does not grant it will have every
+      // query refused. Saying so here turns a screen full of failed requests
+      // into one sentence. An engine that sends no list is not second-guessed;
+      // an account granted nothing at all is caught whether or not a role was
+      // named.
       if (session.roles) {
         const granted = [...session.roles];
         const refused = stand.role ? !granted.includes(stand.role) : granted.length === 0;
@@ -173,108 +372,59 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
     return () => {
       cancelled = true;
     };
-    // The check belongs to the browser's session, not to the route it is on:
-    // re-running it per navigation would ask the engine on every click. The
-    // role is in here because the comparison below is about it — switching
-    // stands switches roles, and a stand switch has to be re-checked.
+    // The check belongs to the browser's session, not to the route it is on;
+    // switching stands switches roles, so the role is in here.
   }, [auth, stand.role]);
 
-  if (!checked) {
-    return <div className="p-6 text-muted-foreground">Signing in…</div>;
-  }
+  if (!checked) return <LoadingState label="Signing in…" />;
 
   if (wrongRole) {
-    return (
-      <div className="mx-auto max-w-md space-y-4 p-10" data-testid="wrong-role">
-        <h1 className="font-semibold text-xl">This account cannot use the panel</h1>
-        <p className="text-muted-foreground text-sm">
-          It is signed in, but{' '}
-          {wrongRole.wanted ? (
-            <>
-              the panel acts as <code>{wrongRole.wanted}</code> and this account holds{' '}
-            </>
-          ) : (
-            <>this account holds{' '}</>
-          )}
-          {wrongRole.granted.length ? (
-            <>
-              only{' '}
-              {wrongRole.granted.map((role, index) => (
-                <span key={role}>
-                  {index > 0 ? ', ' : ''}
-                  <code>{role}</code>
-                </span>
-              ))}
-            </>
-          ) : (
-            'no roles'
-          )}
-          . Somebody who manages this deployment's people can grant it.
-        </p>
-        <Button
-          variant="outline"
-          data-testid="wrong-role-sign-out"
-          onClick={() => {
-            void auth.signOut();
-          }}
-        >
-          Sign out
-        </Button>
-      </div>
-    );
+    return <WrongRole {...wrongRole} onSignOut={() => void auth.signOut()} />;
   }
 
-  // The role this stand acts as, or the one the session says when the stand
-  // names none.
   const role = stand.role || sessionRole;
+  const name = sessionUser?.name || sessionUser?.email || role || 'signed in';
+  // Under the name: the address, when the name is not already it. A session
+  // the engine did not issue names nobody, and is called what it is.
+  const detail = sessionUser
+    ? sessionUser.name && sessionUser.email
+      ? sessionUser.email
+      : role || 'signed in'
+    : 'engine session';
 
   return (
-    <AppLayout
-      sidebar={
-        <AppSidebar
-          switcher={<SidebarBrand />}
-          nav={<NavMain topLabel={null} currentPath={location.pathname} />}
-          footer={
-            <NavUser
-              name={sessionUser?.name || sessionUser?.email || role || 'signed in'}
-              // Under the name: the address, when the name is not already it.
-              // A session the engine did not issue names nobody, and is
-              // called what it is.
-              email={
-                sessionUser
-                  ? sessionUser.name && sessionUser.email
-                    ? sessionUser.email
-                    : role || 'signed in'
-                  : 'engine session'
-              }
-              avatarFallback={(sessionUser?.name || sessionUser?.email || role || '?')
-                .slice(0, 2)
-                .toUpperCase()}
-              menu={
-                /* The way to one's own account belongs where somebody looks
-                   for themselves. */
-                <DropdownMenuItem asChild data-testid="nav-account">
-                  <Link to="/account">Your account</Link>
-                </DropdownMenuItem>
-              }
-              onLogout={() => auth.signOut()}
-            />
-          }
-        />
-      }
-      header={
-        <AppHeader
-          breadcrumbs={<AppBreadcrumbs />}
-          actions={
-            <>
-              <Badge variant="outline">role: {role || '—'}</Badge>
-              <RefreshButton />
-            </>
-          }
-        />
-      }
-    >
-      {children}
-    </AppLayout>
+    <SidebarProvider>
+      <Sidebar collapsible="icon" variant="inset">
+        <SidebarHeader>
+          <Brand />
+        </SidebarHeader>
+        <SidebarContent>
+          <StandSwitcher />
+          <ResourceNav />
+        </SidebarContent>
+        <SidebarFooter>
+          <UserMenu name={name} detail={detail} onSignOut={() => void auth.signOut()} />
+        </SidebarFooter>
+        <SidebarRail />
+      </Sidebar>
+      <SidebarInset>
+        <header
+          className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-4"
+          data-testid="app-header"
+        >
+          <SidebarTrigger className="-ml-1" data-testid="sidebar-trigger" />
+          <Separator orientation="vertical" className="mr-1 data-vertical:h-4 data-vertical:self-center" />
+          <div className="min-w-0 flex-1">
+            <AppBreadcrumbs />
+          </div>
+          <Badge variant="outline">role: {role || '—'}</Badge>
+          <RefreshButton />
+        </header>
+        <main id="content" className="flex-1">
+          {children}
+        </main>
+      </SidebarInset>
+    </SidebarProvider>
   );
 }
+

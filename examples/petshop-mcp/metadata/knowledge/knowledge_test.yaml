@@ -241,15 +241,14 @@ tests:
                   path: knowledge/examples/sold-pets.md
                   score: 10
                 - nl_query: Mark pet 4 as sold.
-                  tool: inventory_update
-                  arguments:
-                    where: { id: { _eq: 4 } }
-                    set: { status: sold }
-                    returning: [id, name, status]
+                  tool: mark_pet_sold
+                  arguments: { pet_id: 4, price: 120.00 }
                   tags: inventory
                   notes: >-
-                    Name the pet by its id. Two pets may share a name, and a
-                    `where` on the name would mark every one of them sold.
+                    Name the pet by its id, and the price it is listed at: look it up with
+                    `inventory_lookup` first. A sale that names another price is refused and
+                    nothing changes. A sale at 400 dollars or more is not made at once: it waits
+                    for a manager, and `list_my_calls` says what became of it.
                   source: user
                   path: knowledge/examples/mark-pet-sold.md
                   score: 1
@@ -346,15 +345,14 @@ tests:
                   source: user
                   path: knowledge/examples/add-pet.md
                 - nl_query: Mark pet 4 as sold.
-                  tool: inventory_update
-                  arguments:
-                    where: { id: { _eq: 4 } }
-                    set: { status: sold }
-                    returning: [id, name, status]
+                  tool: mark_pet_sold
+                  arguments: { pet_id: 4, price: 120.00 }
                   tags: inventory
                   notes: >-
-                    Name the pet by its id. Two pets may share a name, and a
-                    `where` on the name would mark every one of them sold.
+                    Name the pet by its id, and the price it is listed at: look it up with
+                    `inventory_lookup` first. A sale that names another price is refused and
+                    nothing changes. A sale at 400 dollars or more is not made at once: it waits
+                    for a manager, and `list_my_calls` says what became of it.
                   source: user
                   path: knowledge/examples/mark-pet-sold.md
                 - nl_query: Which pets have we sold?
@@ -537,31 +535,29 @@ tests:
                 - { id: 2, name: Bella, price: 420.00, status: available }
                 - { id: 3, name: Whiskers, price: 90.00, status: available }
                 - { id: 5, name: Tweety, price: 35.00, status: available }
-      - description: "Staff: mark pet 4 as sold."
+      - description: >-
+          Staff: mark pet 4 as sold. Shadow is listed at 120.00, under the
+          400 a manager decides on, so the sale is made at once.
         url: /mcp
         method: POST
         status: 200
         headers:
           X-Donat-Role: staff
+          X-Donat-User-Id: alice
         body:
           jsonrpc: "2.0"
           id: 2
           method: tools/call
           params:
-            name: inventory_update
-            arguments:
-              where: { id: { _eq: 4 } }
-              set: { status: sold }
-              returning: [id, name, status]
+            name: mark_pet_sold
+            arguments: { pet_id: 4, price: 120.00 }
         response:
           jsonrpc: "2.0"
           id: 2
           result:
             isError: false
             structuredContent:
-              affected_rows: 1
-              returning:
-                - { id: 4, name: Shadow, status: sold }
+              mark_pet_sold: { pet_id: 4, name: Shadow, price: 120.00, status: sold }
       - description: "Staff: which pets have we sold? The one just marked, and the one sold before."
         url: /mcp
         method: POST

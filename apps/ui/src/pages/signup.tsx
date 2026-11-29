@@ -1,9 +1,22 @@
 import { useState, type FormEvent, type ReactElement } from 'react';
 import { Link, useLocation } from 'react-router';
-import { Button, Input, Label } from '@refinest/ui-shadcn';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
+import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import { Spinner } from '@/components/ui/spinner';
+import { TextLink } from '@/panel/link';
 import { AuthCard, FormError } from '../components/auth-card';
 import { explainFailure, passwordHint, safeRedirect, signUp } from '../auth/login-api';
 import { OfferFallback, useLoginOptions } from '../auth/login-options';
+
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-up block (sign-up-1), through AuthCard.
+
+/**
+ * A link that looks like the outline button. A real `<a>` rather than Base
+ * UI's Button rendered as one, which would announce it as a button.
+ */
+const OUTLINE_LINK = cn(buttonVariants({ variant: 'outline' }), 'w-full');
 
 /**
  * Registering.
@@ -36,13 +49,13 @@ export default function SignupPage(): ReactElement {
   if (!options.signup || !options.password) {
     return (
       <AuthCard title="Registration is closed" testId="signup-closed">
-        <p className="text-muted-foreground text-sm">
+        <p className="text-sm text-muted-foreground">
           This deployment does not let people register themselves. Somebody who manages its
           people can invite you instead.
         </p>
-        <Button asChild variant="outline" className="w-full">
-          <Link to={loginHref}>Back to signing in</Link>
-        </Button>
+        <Link to={loginHref} className={OUTLINE_LINK}>
+          Back to signing in
+        </Link>
       </AuthCard>
     );
   }
@@ -67,69 +80,64 @@ export default function SignupPage(): ReactElement {
   return (
     <AuthCard title="Create an account" description="For this deployment's panel." testId="signup">
       <FormError testId="signup-error">{error}</FormError>
-      <form onSubmit={submit} noValidate className="space-y-4">
-        <div className="space-y-2">
-          <Label htmlFor="signup-email" required>
-            Email
-          </Label>
-          <Input
-            id="signup-email"
-            type="email"
-            autoComplete="email"
-            required
-            data-testid="signup-email"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-          />
-        </div>
-        <div className="space-y-2">
-          <Label htmlFor="signup-name">Name</Label>
-          <Input
-            id="signup-name"
-            autoComplete="name"
-            data-testid="signup-name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-          />
-        </div>
-        <div className="space-y-2">
-          <Label htmlFor="signup-password" required>
-            Password
-          </Label>
-          <Input
-            id="signup-password"
-            type="password"
-            autoComplete="new-password"
-            required
-            aria-describedby={hint ? 'signup-password-hint' : undefined}
-            data-testid="signup-password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-          />
-          {hint && (
-            <p
-              id="signup-password-hint"
-              className="text-muted-foreground text-xs"
-              data-testid="signup-password-hint"
-            >
-              {hint}
-            </p>
-          )}
-        </div>
+      <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+        <FieldGroup className="gap-4">
+          <Field>
+            <FieldLabel htmlFor="signup-email">Email</FieldLabel>
+            <Input
+              id="signup-email"
+              type="email"
+              autoComplete="email"
+              required
+              data-testid="signup-email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="signup-name">Name</FieldLabel>
+            <Input
+              id="signup-name"
+              autoComplete="name"
+              data-testid="signup-name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="signup-password">Password</FieldLabel>
+            <Input
+              id="signup-password"
+              type="password"
+              autoComplete="new-password"
+              required
+              aria-describedby={hint ? 'signup-password-hint' : undefined}
+              data-testid="signup-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+            {hint && (
+              <FieldDescription id="signup-password-hint" data-testid="signup-password-hint">
+                {hint}
+              </FieldDescription>
+            )}
+          </Field>
+        </FieldGroup>
         <Button
           type="submit"
           className="w-full"
           data-testid="signup-submit"
           disabled={busy || email === '' || password === ''}
         >
+          {busy && <Spinner data-icon="inline-start" />}
           {busy ? 'Creating…' : 'Create the account'}
         </Button>
       </form>
-      <p className="text-center text-muted-foreground text-sm">
+      <p className="text-center text-sm text-muted-foreground">
         Already have one?{' '}
-        <Link className="underline" data-testid="signup-login" to={loginHref}>
+        <TextLink data-testid="signup-login" to={loginHref}>
           Sign in
-        </Link>
+        </TextLink>
       </p>
     </AuthCard>
   );

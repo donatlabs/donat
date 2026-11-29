@@ -10,6 +10,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
+# `approval:` is refused on a saved tool that only reads, and only parsing
+# the saved document says whether it does.
+graphql-parser = { workspace = true }
 phonenumber = { workspace = true }
 chrono-tz = { workspace = true }
 # A document template is pinned into the process definition revision by the
