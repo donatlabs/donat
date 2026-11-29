@@ -292,6 +292,97 @@ fn validate_accepts_the_supervision_declaration() {
     assert!(ok, "the deployment must validate:\n{output}");
 }
 
+/// `donat validate` of `metadata_dir` with `env` added: whether it passed,
+/// and what it printed.
+fn validate_with(metadata_dir: &Path, env: &[(&str, &str)]) -> (bool, String) {
+    let mut command = Command::new(engine_binary());
+    command
+        .args(["validate", "--metadata-dir"])
+        .arg(metadata_dir)
+        .env("DONAT_DATABASE_URL", validate_db())
+        .env_remove("DONAT_GRAPHQL_ENABLED_APIS");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("run donat validate");
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), combined)
+}
+
+/// The warning `donat validate` prints when `role` can make the write of the
+/// supervised `tool` some way the approval does not see.
+fn second_route(tool: &str, role: &str, route: &str, write: &str) -> String {
+    format!(
+        "warning: $.mcp.approval: tool `{tool}` waits for approval, and role `{role}` can make the same write without it through {route}: {write}"
+    )
+}
+
+#[test]
+fn validate_warns_when_a_supervised_write_can_be_made_another_way() {
+    // F7 (spec 014 §19 Q9): an approval supervises one tool. clerk may update
+    // `pet` through GraphQL, which every deployment serves unless
+    // DONAT_GRAPHQL_ENABLED_APIS says otherwise: both supervised writes can be
+    // made there without a manager. A warning, not an error: validate passes.
+    let dir = metadata_dir(&[]);
+    let (ok, output) = validate_with(&dir, &[]);
+    assert!(ok, "a warning does not fail validate:\n{output}");
+    for expected in [
+        second_route(
+            "sell_pet_tool",
+            "clerk",
+            "GraphQL",
+            "update of `pet` (price, status)",
+        ),
+        second_route(
+            "pets_update",
+            "clerk",
+            "GraphQL",
+            "update of `pet` (name, price, status)",
+        ),
+    ] {
+        assert!(
+            output.contains(&expected),
+            "validate must say:\n{expected}\nbut said:\n{output}"
+        );
+    }
+
+    // With only MCP served, GraphQL is no route; another published tool that
+    // writes the same column without an approval is.
+    let mcp = mcp_with(
+        "  - name: pets_search\n",
+        "  - name: reprice_pet\n    description: Change a pet's price.\n    source: { saved_query: { collection: agent, query: RepricePet } }\n    permissions: [clerk]\n  - name: pets_search\n",
+    );
+    let collections = format!(
+        "{QUERY_COLLECTIONS}      - name: RepricePet\n        query: |\n          mutation ($id: Int!, $price: numeric!) {{\n            update_pet_by_pk(pk_columns: {{id: $id}}, _set: {{price: $price}}) {{ id }}\n          }}\n"
+    );
+    let dir = metadata_dir(&[("mcp.yaml", &mcp), ("query_collections.yaml", &collections)]);
+    let (ok, output) = validate_with(&dir, &[("DONAT_GRAPHQL_ENABLED_APIS", "mcp")]);
+    assert!(ok, "{output}");
+    assert!(!output.contains("through GraphQL"), "{output}");
+    for expected in [
+        second_route(
+            "sell_pet_tool",
+            "clerk",
+            "tool `reprice_pet`",
+            "update of `pet` (price)",
+        ),
+        second_route(
+            "pets_update",
+            "clerk",
+            "tool `reprice_pet`",
+            "update of `pet` (price)",
+        ),
+    ] {
+        assert!(
+            output.contains(&expected),
+            "validate must say:\n{expected}\nbut said:\n{output}"
+        );
+    }
+    // A tool that writes nothing the supervised one writes is no route.
+    assert!(!output.contains("tool `pets_insert`"), "{output}");
+}
+
 #[test]
 fn validate_refuses_a_tool_named_like_a_supervision_tool() {
     for name in [
@@ -451,8 +542,9 @@ fn validate_refuses_a_tracked_approval_request_table() {
     );
 }
 
-/// Every engine migration but the one that creates `donat.approval_request`:
-/// a database that was migrated before the table existed.
+/// Every engine migration but the ones that create and extend
+/// `donat.approval_request`: a database that was migrated before the table
+/// existed.
 fn migrations_before_approval_requests() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -470,13 +562,16 @@ fn migrations_before_approval_requests() -> &'static Path {
                 .and_then(|name| name.to_str())
                 .expect("a migration has a name")
                 .to_string();
-            if name.ends_with("__donat_approval_request.sql") {
+            if name.contains("__donat_approval_request") {
                 left_out += 1;
                 continue;
             }
             std::fs::copy(&path, dir.join(name)).expect("copy a migration");
         }
-        assert_eq!(left_out, 1, "one migration creates donat.approval_request");
+        assert_eq!(
+            left_out, 2,
+            "one migration creates donat.approval_request and one extends it"
+        );
         dir
     })
 }
@@ -997,17 +1092,16 @@ fn preview_commits_no_row() {
     assert_eq!(inserted["committed"], json!(false));
     assert_eq!(inserted["approval"], Json::Null);
 
+    // Every call of the table update waits for a manager: there is no
+    // condition to judge. A call that would wait is not run, so its preview
+    // says so and has no result and no changes.
     let updated = previewed(&preview(
         &s,
         "pets_update",
         json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Rexy" }, "returning": ["id", "name"] }),
     ));
-    assert_eq!(
-        updated["result"],
-        json!({ "affected_rows": 1, "returning": [{ "id": 1, "name": "Rexy" }] })
-    );
-    // Every call of the table update waits for a manager: there is no
-    // condition to judge.
+    assert_eq!(updated["result"], Json::Null);
+    assert!(updated.get("changes").is_none(), "{updated}");
     assert_eq!(
         updated["approval"],
         json!({ "by": ["manager"], "condition": null })
@@ -1169,8 +1263,11 @@ fn preview_advances_a_sequence_and_says_so() {
 #[test]
 fn preview_runs_as_the_caller_under_its_row_filter() {
     // Shadow is bob's: alice's update permission does not reach it, in a
-    // preview as in a call.
-    let s = served("mcp_supervision_preview_filter");
+    // preview as in a call. The table update is unsupervised here: a call
+    // that would wait is not run by its preview.
+    let mcp = served_mcp().replace("        approval:\n          by: [manager]\n", "");
+    assert_ne!(mcp, served_mcp());
+    let s = served_with("mcp_supervision_preview_filter", mcp);
     let updated = previewed(&preview(
         &s,
         "pets_update",
@@ -3611,4 +3708,622 @@ fn tenancy_erase_and_export_include_approval_requests() {
     assert_eq!(line.split_whitespace().last(), Some("1"), "{erased}");
     let left: Vec<String> = requests(&s).into_iter().map(|request| request.id).collect();
     assert_eq!(left, [beta["id"].as_str().unwrap()]);
+}
+
+// ------------------------------------------------- what the review found
+
+/// The engine's own login, in the served deployment: the signing key and the
+/// public URL its sessions name. The harness's hook still answers every
+/// request that carries no session of the engine's.
+const AUTH_ENV: [(&str, &str); 2] = [
+    ("DONAT_AUTH_PUBLIC_URL", "http://127.0.0.1:0"),
+    (
+        "DONAT_AUTH_SESSION_KEY",
+        "conformance-session-signing-key-0123456789abcdef",
+    ),
+];
+
+/// Invite `email` as `role` with the user id `user_id`, accept the
+/// invitation, and return the session cookie the engine set.
+fn signed_in(s: &donat_conformance::Running, email: &str, role: &str, user_id: &str) -> String {
+    use donat_conformance::browser::{client, cookie_pair};
+    let output = Command::new(engine_binary())
+        .args([
+            "auth",
+            "invite",
+            "--email",
+            email,
+            "--role",
+            role,
+            "--user-id",
+            user_id,
+        ])
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_AUTH_PUBLIC_URL", AUTH_ENV[0].1)
+        .output()
+        .expect("run donat auth invite");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    let id = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("invitation: "))
+        .and_then(|link| link.rsplit_once('/'))
+        .map(|(_, id)| id.to_string())
+        .unwrap_or_else(|| panic!("an invitation link in {printed:?}"));
+    let accepted = client()
+        .post(format!("{}/auth/invitation/{id}", s.base_url()))
+        .json(&json!({ "password": "correct horse battery staple" }))
+        .send()
+        .expect("the engine responds");
+    assert_eq!(
+        accepted.status().as_u16(),
+        200,
+        "the invitation is accepted"
+    );
+    cookie_pair(&accepted, "donat_session").expect("accepting signs the person in")
+}
+
+/// `tools/call` of `name` with the engine's own session `cookie`.
+#[track_caller]
+fn call_signed_in(
+    s: &donat_conformance::Running,
+    cookie: &str,
+    name: &str,
+    arguments: Json,
+) -> Json {
+    call_tool_with(s, &[("Cookie", cookie)], name, arguments)
+}
+
+#[test]
+fn an_approved_call_does_not_run_for_a_person_the_engine_has_locked_out_since() {
+    // F1: alice signs in through the engine's own login and asks to sell
+    // Bella. Before a manager approves, her row is blocked, given another
+    // role, or has its sessions ended — every one of which ends a live
+    // session of hers. The approval is refused, nothing is written, and the
+    // request still waits. Left alone, the same request is made.
+    for (change, suite) in [
+        (None, "mcp_supervision_standing_kept"),
+        (
+            Some("UPDATE donat.auth_user SET blocked = true"),
+            "mcp_supervision_standing_blocked",
+        ),
+        (
+            Some("UPDATE donat.auth_user SET user_role = 'auditor'"),
+            "mcp_supervision_standing_role",
+        ),
+        (
+            Some("UPDATE donat.auth_user SET sessions_valid_after = now() + interval '1 second'"),
+            "mcp_supervision_standing_ended",
+        ),
+    ] {
+        let s = served_full(suite, served_mcp(), served_databases(), &AUTH_ENV);
+        let cookie = signed_in(&s, "alice@example.test", "clerk", "alice");
+        let sale = waiting(&call_signed_in(
+            &s,
+            &cookie,
+            "sell_pet_tool",
+            json!({ "id": 2, "price": 420 }),
+        ));
+        let kept: (Option<String>, Option<i64>) = database(&s)
+            .query_one(
+                "SELECT engine_user_id, engine_issued_at FROM donat.approval_request",
+                &[],
+            )
+            .map(|row| (row.get(0), row.get(1)))
+            .expect("read the request");
+        assert_eq!(kept.0.as_deref(), Some("alice"), "{suite}");
+        assert!(
+            kept.1.is_some(),
+            "{suite}: the session's issue time is kept"
+        );
+        let before = pets(&s);
+        let Some(change) = change else {
+            let approved = approve(&s, "manager", "carol", &sale["id"]);
+            assert_eq!(approved["isError"], json!(false), "{approved}");
+            assert_eq!(pets(&s)[1].3, "sold");
+            continue;
+        };
+        database(&s).batch_execute(change).expect("change the row");
+        let refused = approve(&s, "manager", "carol", &sale["id"]);
+        assert_eq!(
+            refusal(&refused),
+            format!(
+                "call `{}` cannot run: the session it was asked under has ended since — the account of the person who asked was blocked, given another role or tenant, or signed out everywhere",
+                sale["id"].as_str().unwrap()
+            ),
+            "{suite}"
+        );
+        assert_eq!(pets(&s), before, "{suite}: nothing was written");
+        assert_eq!(decision(&s, &sale["id"]).0, "pending", "{suite}");
+    }
+}
+
+#[test]
+fn a_session_the_engine_did_not_issue_keeps_no_standing_to_check() {
+    // F1: a request a hook answered names no row of the engine's, so nothing
+    // about a row is kept and nothing is read at approval.
+    let s = served("mcp_supervision_standing_hook");
+    waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    let kept: (Option<String>, Option<i64>, Option<String>) = database(&s)
+        .query_one(
+            "SELECT engine_user_id, engine_issued_at, engine_tenant FROM donat.approval_request",
+            &[],
+        )
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .expect("read the request");
+    assert_eq!(kept, (None, None, None));
+}
+
+#[test]
+fn an_argument_with_more_decimal_places_than_its_column_keeps_is_refused() {
+    // F2: `price` is numeric(10,2) and the condition is `price >= 400.00`.
+    // 399.995 is under the threshold, and Postgres would store it as 400.00:
+    // the condition would wave through a sale it should have held. The call
+    // is refused before the condition is judged, and so is its preview.
+    let s = served("mcp_supervision_scale");
+    let before = pets(&s);
+    for price in [json!(399.995), json!("399.995"), json!(399.9951)] {
+        let refused = call_tool(
+            &s,
+            "clerk",
+            "alice",
+            "sell_pet_tool",
+            json!({ "id": 1, "price": price }),
+        );
+        assert_eq!(
+            refusal(&refused),
+            "argument `price` has more decimal places than the call keeps (at most 2). Nothing was done.",
+            "{price}"
+        );
+        assert_eq!(
+            refusal(&preview(
+                &s,
+                "sell_pet_tool",
+                json!({ "id": 1, "price": price })
+            )),
+            "argument `price` has more decimal places than the call keeps (at most 2). Nothing was done."
+        );
+    }
+    assert_eq!(pets(&s), before, "nothing was sold");
+    assert_eq!(requests(&s), vec![], "nothing waits");
+    // Trailing zeros are not places the column loses.
+    let made = call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 1, "price": 350.000 }),
+    );
+    assert_eq!(made["isError"], json!(false), "{made}");
+}
+
+#[test]
+fn a_preview_of_a_call_that_would_wait_runs_nothing_and_shows_no_result() {
+    // F4: every insert of a pet waits for a manager. What the insert would
+    // return — the row it makes — exists only after the write, and a preview
+    // that showed it would show what the approval is there to hold. The
+    // preview says the call would wait, and runs nothing.
+    let mcp = served_mcp().replace(
+        "      - { operation: insert, name: pets_insert, description: Add a pet., permissions: [clerk] }\n",
+        "      - operation: insert\n        name: pets_insert\n        description: Add a pet.\n        permissions: [clerk]\n        approval: { by: [manager] }\n",
+    );
+    assert_ne!(mcp, served_mcp());
+    let databases = served_databases().replace(
+        "      update_permissions:\n",
+        "        - role: manager\n          permission:\n            columns: [id, name, price, status]\n            check: {}\n            set: { owner: x-donat-user-id }\n      update_permissions:\n",
+    );
+    assert_ne!(databases, served_databases());
+    let s = served_variant("mcp_supervision_preview_waits", mcp, databases);
+    let effects = side_effects(&s);
+    let previewed = previewed(&preview(
+        &s,
+        "pets_insert",
+        json!({ "objects": [{ "id": 4, "name": "Kit", "price": 80, "status": "available" }], "returning": ["id", "owner"] }),
+    ));
+    assert_eq!(
+        previewed,
+        json!({
+            "tool": "pets_insert",
+            "committed": false,
+            "result": null,
+            "approval": { "by": ["manager"], "condition": null },
+        })
+    );
+    assert_eq!(side_effects(&s), effects, "nothing ran");
+    assert_eq!(pets(&s).len(), 3);
+}
+
+/// The calls one page of `list_pending_calls` lists, and the cursor it hands
+/// back.
+#[track_caller]
+fn pending_page(s: &donat_conformance::Running, arguments: Json) -> (Vec<String>, Option<String>) {
+    let result = call_tool(s, "manager", "carol", "list_pending_calls", arguments);
+    let ids = listed(&result)
+        .iter()
+        .map(|call| call["id"].as_str().expect("an id").to_string())
+        .collect();
+    let next = result["structuredContent"]["next"]
+        .as_str()
+        .map(str::to_string);
+    (ids, next)
+}
+
+#[test]
+fn a_waiting_call_that_no_longer_proves_does_not_hide_the_ones_after_it() {
+    // F5: the oldest waiting call no longer proves after a redeploy. A page
+    // of one used to read that row, drop it, and show nothing — the call
+    // after it was never reached. The cursor is taken before the re-proof,
+    // so the next page goes on past the stale row.
+    let mut s = served("mcp_supervision_pending_cursor");
+    let (sale, renaming) = two_requests(&s);
+    s.restart_with(|metadata| {
+        let query = &mut metadata.query_collections[0].definition.queries[0];
+        assert_eq!(query.name, "SellPet");
+        query.query = "mutation ($id: Int!, $price: numeric!, $note: String!) { update_pet_by_pk(pk_columns: {id: $id}, _set: {status: $note, price: $price}) { id } }".to_string();
+    });
+    let (first, next) = pending_page(&s, json!({ "limit": 1 }));
+    assert_eq!(first, Vec::<String>::new(), "the stale sale is left out");
+    let next = next.expect("a cursor past the stale row");
+    let (second, next) = pending_page(&s, json!({ "limit": 1, "after": next }));
+    assert_eq!(second, [renaming["id"].as_str().unwrap()]);
+    let (third, last) = pending_page(&s, json!({ "limit": 1, "after": next.expect("a cursor") }));
+    assert_eq!(third, Vec::<String>::new());
+    assert_eq!(last, None, "nothing is left");
+    assert_ne!(sale["id"], renaming["id"]);
+}
+
+#[test]
+fn paging_through_list_pending_calls_returns_every_waiting_call_once() {
+    let s = served("mcp_supervision_pending_pages");
+    let ids: Vec<String> = (0..5)
+        .map(|n| {
+            waiting(&call_tool(
+                &s,
+                "clerk",
+                "alice",
+                "pets_update",
+                json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": format!("Rex {n}") } }),
+            ))["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let mut seen = Vec::new();
+    let mut after: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let mut arguments = json!({ "limit": 2 });
+        if let Some(cursor) = &after {
+            arguments["after"] = json!(cursor);
+        }
+        let (page, next) = pending_page(&s, arguments);
+        seen.extend(page);
+        pages += 1;
+        match next {
+            Some(cursor) => after = Some(cursor),
+            None => break,
+        }
+        assert!(pages < 10, "paging ends");
+    }
+    assert_eq!(seen, ids, "every call once, oldest first");
+    let refused = call_tool(
+        &s,
+        "manager",
+        "carol",
+        "list_pending_calls",
+        json!({ "after": "not a cursor" }),
+    );
+    assert_eq!(
+        refusal(&refused),
+        "after must be the `next` a previous list_pending_calls returned"
+    );
+}
+
+#[test]
+fn a_person_keeps_at_most_a_hundred_calls_waiting() {
+    // F5: a ceiling on what one person has waiting, as store_query has one
+    // on what one person stores. The same call again still answers with the
+    // request that waits; a new one past the ceiling is refused.
+    let s = served("mcp_supervision_ceiling");
+    let mut first = None;
+    for n in 0..100 {
+        let request = waiting(&call_tool(
+            &s,
+            "clerk",
+            "alice",
+            "pets_update",
+            json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": format!("Rex {n}") } }),
+        ));
+        first.get_or_insert(request);
+    }
+    let refused = call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Rex 100" } }),
+    );
+    assert_eq!(
+        refusal(&refused),
+        "this call needs approval, and you already have 100 calls waiting for a decision; wait until one is decided. Nothing was done."
+    );
+    assert_eq!(requests(&s).len(), 100);
+    let again = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Rex 0" } }),
+    ));
+    assert_eq!(Some(again), first);
+    // Somebody else is not held to alice's ceiling.
+    waiting(&call_tool(
+        &s,
+        "clerk",
+        "bob",
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 3 } }, "set": { "name": "Shade" } }),
+    ));
+}
+
+#[test]
+fn arguments_that_are_too_large_or_hold_what_a_reader_cannot_see_are_not_kept() {
+    // F5: what waits is shown to the approver's agent. It is bounded, and
+    // nothing in it is invisible.
+    let s = served("mcp_supervision_argument_bounds");
+    let big = json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "x".repeat(20_000) } });
+    let bytes = serde_json::to_vec(&big).expect("encodes").len();
+    assert_eq!(
+        refusal(&call_tool(&s, "clerk", "alice", "pets_update", big)),
+        format!(
+            "this call needs approval, and its arguments are too large to keep ({bytes} bytes; at most 16384). Nothing was done."
+        )
+    );
+    for (name, said) in [
+        (
+            "Rex\u{200b}y",
+            "arguments contains an invisible character (U+200B)",
+        ),
+        (
+            "Rex\u{202e}y",
+            "arguments contains a control or bidirectional formatting character",
+        ),
+    ] {
+        assert_eq!(
+            refusal(&call_tool(
+                &s,
+                "clerk",
+                "alice",
+                "pets_update",
+                json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": name } }),
+            )),
+            format!(
+                "this call needs approval, and the person who decides could not read it: {said}. Nothing was done."
+            )
+        );
+    }
+    assert_eq!(requests(&s), vec![]);
+}
+
+#[test]
+fn a_transient_database_error_leaves_the_call_waiting() {
+    // F8: a lock the call cannot get in time is not a refusal of the call.
+    // The request is left waiting and the approver is told to try again;
+    // once the lock is free, the same approval makes the call.
+    let s = served("mcp_supervision_transient");
+    let (_, renaming) = two_requests(&s);
+    database(&s)
+        .batch_execute(
+            "CREATE FUNCTION pet_waits() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM set_config('lock_timeout', '200ms', true);
+               PERFORM pg_advisory_xact_lock(4242);
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER pet_waits BEFORE UPDATE ON pet
+               FOR EACH ROW EXECUTE FUNCTION pet_waits();",
+        )
+        .expect("a trigger that takes a lock");
+    let mut holder = database(&s);
+    holder
+        .batch_execute("SELECT pg_advisory_lock(4242)")
+        .expect("hold the lock");
+    let before = pets(&s);
+    let busy = approve(&s, "manager", "carol", &renaming["id"]);
+    assert_eq!(
+        refusal(&busy),
+        format!(
+            "call `{}` could not run just now: the database was busy (55P03). Nothing was written and it still waits; approve it again in a moment",
+            renaming["id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(pets(&s), before);
+    assert_eq!(decision(&s, &renaming["id"]).0, "pending");
+    holder
+        .batch_execute("SELECT pg_advisory_unlock(4242)")
+        .expect("release the lock");
+    let approved = approve(&s, "manager", "carol", &renaming["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    assert_eq!(pets(&s)[0].1, "Rexy");
+}
+
+#[test]
+fn forgetting_a_person_erases_them_from_what_they_decided_and_can_be_one_tenants() {
+    // F9: a person who decided is named by the requests they decided. Their
+    // erasure clears that name too; who decided is still recorded by role.
+    let s = served("mcp_supervision_forget_decider");
+    let (sale, renaming) = two_requests(&s);
+    let approved = approve(&s, "manager", "carol", &sale["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    reject(&s, "manager", "carol", &renaming["id"], "not now");
+    let forgot = donat_ok(
+        &s,
+        &[
+            "approvals",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "carol",
+            "--confirm",
+            "carol",
+        ],
+    );
+    assert!(
+        forgot.contains("Forgot 0 request(s). Cleared the decider of 2."),
+        "{forgot}"
+    );
+    assert_eq!(
+        decision(&s, &sale["id"]),
+        ("executed".to_string(), Some("manager".to_string()), None)
+    );
+    assert_eq!(
+        decision(&s, &renaming["id"]),
+        ("rejected".to_string(), Some("manager".to_string()), None)
+    );
+    let mine = listed(&my_calls(&s, "clerk", "alice", json!({ "id": sale["id"] })));
+    assert_eq!(
+        mine[0]["decided_by"],
+        json!({ "role": "manager", "subject": null })
+    );
+}
+
+#[test]
+fn forgetting_a_person_in_one_tenant_leaves_them_in_another() {
+    let s = tenanted("mcp_supervision_forget_tenant");
+    let alpha = alpha_request(&s);
+    let beta = waiting(&call_in_shop(
+        &s,
+        in_shop("clerk", "alice", "beta"),
+        "pets_update",
+        json!({ "where": { "id": { "_eq": 2 } }, "set": { "name": "Belle" } }),
+    ));
+    let forgot = donat_ok(
+        &s,
+        &[
+            "approvals",
+            "forget",
+            "--source",
+            "default",
+            "--subject",
+            "alice",
+            "--confirm",
+            "alice",
+            "--tenant",
+            "alpha",
+        ],
+    );
+    assert!(
+        forgot.contains("Forgot 1 request(s). Cleared the decider of 0."),
+        "{forgot}"
+    );
+    let left: Vec<String> = requests(&s).into_iter().map(|request| request.id).collect();
+    assert_eq!(left, [beta["id"].as_str().unwrap()]);
+    assert_ne!(alpha["id"], beta["id"]);
+}
+
+#[test]
+fn the_same_call_under_a_changed_session_runs_under_the_newer_one() {
+    // F10: alice asks, then asks the same again after her token changed. One
+    // request waits, and it holds the session she asked with last: the call
+    // would otherwise run under claims her token no longer carries.
+    let s = served("mcp_supervision_refresh");
+    let ask = |desk: &str| {
+        waiting(&call_tool_with(
+            &s,
+            &[
+                ("X-Donat-Role", "clerk"),
+                ("X-Donat-User-Id", "alice"),
+                ("X-Donat-Desk", desk),
+            ],
+            "sell_pet_tool",
+            json!({ "id": 2, "price": 420 }),
+        ))
+    };
+    let first = ask("front");
+    let again = ask("back");
+    assert_eq!(again["id"], first["id"], "one request");
+    let kept = requests(&s);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].session["x-donat-desk"], json!("back"));
+    // The same session again changes nothing.
+    assert_eq!(ask("back")["id"], first["id"]);
+}
+
+/// The tenanted stand with in-tenant grants governing `manager`, and no grant
+/// for anybody.
+fn tenanted_with_grants(suite: &str) -> donat_conformance::Running {
+    let mut s = tenanted(suite);
+    database(&s)
+        .batch_execute(
+            "CREATE TABLE iam_grant (
+               id SERIAL PRIMARY KEY,
+               tenant_id TEXT NOT NULL,
+               user_id TEXT NOT NULL,
+               action TEXT NOT NULL
+             );",
+        )
+        .expect("the grant relation");
+    s.restart_with(|metadata| {
+        // Tracked, so a permission decides who reads it; scoped by the
+        // tenant like every tracked table here.
+        metadata.sources[0].tables.push(
+            serde_json::from_value(json!({
+                "table": { "schema": "public", "name": "iam_grant" },
+                "select_permissions": [
+                    { "role": "manager", "permission": { "columns": "*", "filter": {} } }
+                ]
+            }))
+            .expect("the grant relation's entry"),
+        );
+        metadata.iam = Some(
+            serde_json::from_value(json!({
+                "source": "default",
+                "grants": {
+                    "table": { "schema": "public", "name": "iam_grant" },
+                    "subject": { "column": "user_id", "variable": "X-Donat-User-Id" },
+                    "tenant": { "column": "tenant_id" },
+                    "action": { "column": "action" }
+                },
+                "governed_roles": ["manager"]
+            }))
+            .expect("the grants declaration"),
+        );
+    });
+    s
+}
+
+#[test]
+fn an_approver_s_in_tenant_grants_are_not_consulted() {
+    // F6, as ADR 019 now says: "could make the call" is the approver's
+    // compiled role, planned under their session. A grant is enforced when a
+    // statement of the approver's runs, and the approved call runs as the
+    // person who asked, so a governed manager who holds no grant in alpha
+    // still approves alpha's call — and the call is held to alice's grants,
+    // not the manager's.
+    let s = tenanted_with_grants("mcp_supervision_grants");
+    let request = alpha_request(&s);
+    let approved = call_in_shop(
+        &s,
+        in_shop("manager", "carol", "alpha"),
+        "approve_call",
+        json!({ "id": request["id"] }),
+    );
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    let renamed: String = database(&s)
+        .query_one("SELECT name FROM pet WHERE id = 1", &[])
+        .expect("read Rex")
+        .get(0);
+    assert_eq!(renamed, "Rexy");
 }

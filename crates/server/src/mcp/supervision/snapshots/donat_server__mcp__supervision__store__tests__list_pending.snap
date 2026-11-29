@@ -1,14 +1,18 @@
 ---
 source: crates/server/src/mcp/supervision/store.rs
-assertion_line: 339
+assertion_line: 429
 expression: list_pending_statement(None)
 ---
 select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject,
-       to_char(r.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as requested_at, to_char(r.expires_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as expires_at
+       to_char(r.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as requested_at, to_char(r.expires_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as expires_at,
+       (extract(epoch from r.created_at) * 1000000)::bigint as created_us
   from donat.approval_request r, (select $4::text as tenant) c
  where r.tenant = c.tenant
    and r.status = 'pending' and r.expires_at > now()
    and r.requester_subject <> $1::text
    and (r.tool, r.requester_role) in (select * from unnest($2::text[], $3::text[]))
+   and ($6::bigint is null
+        or (r.created_at, r.id) > (timestamptz 'epoch' + $6::bigint * interval '1 microsecond',
+                                   $7::uuid))
  order by r.created_at, r.id
  limit $5::bigint

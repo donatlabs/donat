@@ -47,7 +47,7 @@ pub(crate) use supervision::{
     SupervisionCatalog, Swept as SweptApprovals, compile as compile_supervision,
     remove_expired_approvals,
 };
-pub use supervision::{spawn_approval_sweep, unauthorized_approval_role};
+pub use supervision::{spawn_approval_sweep, supervised_write_routes, unauthorized_approval_role};
 
 /// MCP protocol version this server implements.
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -2809,7 +2809,9 @@ async fn call_configured_tool(
         };
         if let Some(source) = tool.source.saved_query {
             // A call `approval:` holds for a person is kept, not made.
-            if let Some(result) = supervision::hold(state, session, &tool.name, params).await {
+            if let Some(result) =
+                supervision::hold(state, session, headers, &tool.name, params).await
+            {
                 return result;
             }
             return call_saved_query(state, session, headers, &source, args).await;
@@ -2841,7 +2843,9 @@ async fn call_configured_tool(
             Err(msg) => return tool_err(msg, None),
         };
         // A call `approval:` holds for a person is kept, not made.
-        if let Some(result) = supervision::hold(state, session, &operation.name, params).await {
+        if let Some(result) =
+            supervision::hold(state, session, headers, &operation.name, params).await
+        {
             return result;
         }
         let mut result = execute_crud(state, session, headers, query, variables).await;

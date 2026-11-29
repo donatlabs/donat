@@ -369,12 +369,17 @@ struct ApprovalsForgetArgs {
     /// Metadata source whose database holds the requests.
     #[arg(long)]
     source: String,
-    /// Remove everything this person asked, in every role and tenant.
+    /// Remove everything this person asked, in every role and tenant, and
+    /// clear their name from every request they decided.
     #[arg(long)]
     subject: Option<String>,
     /// Repeat the subject. A bare flag would be too easy to paste.
     #[arg(long)]
     confirm: Option<String>,
+    /// With --subject: only in this tenant, as the registry spells its key.
+    /// The same subject in another tenant is left alone.
+    #[arg(long)]
+    tenant: Option<String>,
     /// Mark what waited past its expiry expired, and remove what was decided
     /// or expired more than 30 days ago: what the engine's sweep does. For a
     /// database no engine sweeps — a deployment that no longer declares
@@ -400,7 +405,10 @@ enum TenancyCommand {
     Plan(TenancyPlanArgs),
     /// Report what differs, write nothing, exit non-zero if anything does.
     Check(TenancyCheckArgs),
-    /// Read one tenant's rows out, before removing it or on request.
+    /// Read one tenant's rows out, before removing it or on request. The
+    /// export includes the calls kept for approval, each with the whole
+    /// session its requester asked under — every variable a token or an
+    /// authentication hook put in it, credentials included. Treat it as such.
     Export(TenancyExportArgs),
     /// Remove one tenant. Refuses while the registry still serves it.
     Erase(TenancyEraseArgs),
@@ -1028,6 +1036,16 @@ async fn main() -> anyhow::Result<()> {
                 &selected.source_name,
             )
             .await?;
+            // Advisories, not inconsistencies: printed, and the exit code is
+            // the problems' alone.
+            if let Ok(metadata) = donat_metadata::load_metadata_dir(&selected.metadata_dir) {
+                let apis = parse_enabled_apis(args.enabled_apis.as_deref());
+                for warning in
+                    donat_server::mcp::supervised_write_routes(&metadata, apis.graphql, apis.rest)
+                {
+                    eprintln!("{warning}");
+                }
+            }
             require_consistent_metadata(&problems)?;
             return Ok(());
         }
@@ -1895,6 +1913,9 @@ async fn run_approvals_command(args: &Args, command: &ApprovalsCommand) -> anyho
                 (true, true) => anyhow::bail!(
                     "--subject forgets a person and --expired sweeps what expired: pass one of them"
                 ),
+                (false, true) if forget.tenant.is_some() => {
+                    anyhow::bail!("--tenant narrows --subject; --expired sweeps every tenant")
+                }
                 _ => {}
             }
             let selected = selection(forget.metadata_dir.as_ref(), &forget.source)?;
@@ -1904,6 +1925,7 @@ async fn run_approvals_command(args: &Args, command: &ApprovalsCommand) -> anyho
                         &selected.database_url,
                         &selected.source_name,
                         subject,
+                        forget.tenant.as_deref(),
                         forget.confirm.as_deref(),
                     )
                     .await

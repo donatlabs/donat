@@ -16,7 +16,15 @@
 //!
 //! The same call by the same person at the same desk, while it waits, is one
 //! request: three statements in one transaction keep it so under `READ
-//! COMMITTED`, including when two first requests arrive at once.
+//! COMMITTED`, including when two first requests arrive at once. Asked again
+//! under a session that differs, the one request takes the newer session.
+//!
+//! What waits is bounded: a decimal the condition reads must be one the call
+//! keeps as the condition reads it; the arguments are kept only within a byte
+//! ceiling and only with nothing in them the approver could not see; one
+//! person has at most [`MAX_WAITING_PER_PERSON`] calls waiting in a tenant.
+//! A session this engine issued is remembered by its row, issue time and
+//! tenant, so that the approval can ask whether it still stands.
 
 use donat_schema::Session;
 use serde_json::{Map as JsonMap, Value as Json, json};
@@ -32,6 +40,15 @@ pub(super) const EXPIRY_DAYS: i32 = 7;
 
 /// The most a kept session may take, encoded.
 const MAX_SESSION_BYTES: usize = 65_536;
+
+/// The most a kept call's arguments may take, encoded. They are shown to the
+/// approver's agent, and kept for up to 37 days.
+pub(super) const MAX_ARGUMENTS_BYTES: usize = 16_384;
+
+/// The most calls one person may have waiting for a decision in one tenant,
+/// as `store_query` holds one person to a number of stored pairs. Past it a
+/// new call is refused, not queued: an approver is not to be buried.
+pub(super) const MAX_WAITING_PER_PERSON: i64 = 100;
 
 /// The session variables that select a role. The role a request acts in is
 /// kept on its own; these are never kept.
@@ -86,6 +103,24 @@ pub(super) fn captured_session(session: &Session) -> Result<JsonMap<String, Json
     Ok(captured)
 }
 
+/// The arguments of a call as they may be kept: within
+/// [`MAX_ARGUMENTS_BYTES`] encoded, and nothing in a key or a string the
+/// approver could not see — the rule a stored pair and a knowledge file are
+/// held to, applied by the same functions. The refusal otherwise.
+pub(super) fn keepable_arguments(arguments: &JsonMap<String, Json>) -> Result<(), String> {
+    let bytes = serde_json::to_vec(arguments).map_or(usize::MAX, |encoded| encoded.len());
+    if bytes > MAX_ARGUMENTS_BYTES {
+        return Err(format!(
+            "this call needs approval, and its arguments are too large to keep ({bytes} bytes; at most {MAX_ARGUMENTS_BYTES}). Nothing was done."
+        ));
+    }
+    donat_metadata::knowledge::check_visible_arguments(arguments).map_err(|hidden| {
+        format!(
+            "this call needs approval, and the person who decides could not read it: {hidden}. Nothing was done."
+        )
+    })
+}
+
 /// The arguments of a call as it is kept: the object the call was made with,
 /// `{}` when it sent none.
 pub(super) fn arguments_of(params: &Json) -> JsonMap<String, Json> {
@@ -104,6 +139,7 @@ pub(super) fn arguments_of(params: &Json) -> JsonMap<String, Json> {
 pub(crate) async fn hold(
     state: &SharedState,
     session: &Session,
+    headers: &axum::http::HeaderMap,
     tool: &str,
     params: &Json,
 ) -> Option<Json> {
@@ -123,14 +159,34 @@ pub(crate) async fn hold(
         Err(refusal) => return Some(refusal),
     };
     if let Some(condition) = &approval.condition {
+        // The value the condition judges is the value the call writes: an
+        // argument with more decimal places than its column keeps would be
+        // judged as written and stored rounded.
+        if let Err(refusal) = condition.kept_exactly(&call.variables) {
+            return Some(tool_err(refusal, None));
+        }
         match condition.holds(&engine.rule_catalog, &call.variables) {
             Ok(true) => {}
             Ok(false) => return None,
             Err(refusal) => return Some(tool_err(refusal, None)),
         }
     }
+    // The session this engine issued, when it did: its row is read again
+    // when the call is approved.
+    let issued = crate::auth::issued_session(state, headers, &session.role);
     Some(
-        match keep(state, &engine, session, tool, &approval, &arguments, &call).await {
+        match keep(
+            state,
+            &engine,
+            session,
+            issued.as_ref(),
+            tool,
+            &approval,
+            &arguments,
+            &call,
+        )
+        .await
+        {
             Ok(result) => result,
             Err(refusal) => refusal,
         },
@@ -138,10 +194,12 @@ pub(crate) async fn hold(
 }
 
 /// Everything after the condition held: who asks, the plan, the request.
+#[allow(clippy::too_many_arguments)]
 async fn keep(
     state: &SharedState,
     engine: &Engine,
     session: &Session,
+    issued: Option<&crate::auth::session::Issued>,
     tool: &str,
     approval: &Approval,
     arguments: &JsonMap<String, Json>,
@@ -175,13 +233,17 @@ async fn keep(
         Err(Unplanned::Refused(body)) => return Err(call.refused(body)),
     }
 
+    keepable_arguments(arguments).map_err(refuse)?;
     let captured = captured_session(session).map_err(refuse)?;
     let kept = keep_request(
         engine,
         store,
-        &session.role,
-        subject,
-        &tenant,
+        Requester {
+            role: &session.role,
+            subject,
+            tenant: &tenant,
+            issued,
+        },
         tool,
         arguments,
         &captured,
@@ -204,7 +266,19 @@ async fn keep(
         Kept::Lapsed => Err(refuse(
             "the request could not be kept; call the tool again".to_string(),
         )),
+        Kept::Full => Err(refuse(format!(
+            "this call needs approval, and you already have {MAX_WAITING_PER_PERSON} calls waiting for a decision; wait until one is decided. Nothing was done."
+        ))),
     }
+}
+
+/// Who a request is kept for, as the verified session says.
+struct Requester<'a> {
+    role: &'a str,
+    subject: &'a str,
+    tenant: &'a str,
+    /// The session's row, when this engine issued the session.
+    issued: Option<&'a crate::auth::session::Issued>,
 }
 
 /// What keeping a request came to.
@@ -215,20 +289,25 @@ enum Kept {
     NotServed,
     /// The same call's request lapsed between the statements.
     Lapsed,
+    /// The person already has [`MAX_WAITING_PER_PERSON`] calls waiting.
+    Full,
 }
 
 /// The three statements of §6.3, in one transaction.
-#[allow(clippy::too_many_arguments)]
 async fn keep_request(
     engine: &Engine,
     store: &ApprovalStore,
-    role: &str,
-    subject: &str,
-    tenant: &str,
+    requester: Requester<'_>,
     tool: &str,
     arguments: &JsonMap<String, Json>,
     session: &JsonMap<String, Json>,
 ) -> Result<Kept, String> {
+    let Requester {
+        role,
+        subject,
+        tenant,
+        issued,
+    } = requester;
     let mut client = store
         .pool(engine)?
         .get()
@@ -240,6 +319,9 @@ async fn keep_request(
         .map_err(crate::mcp::supervision::database_error)?;
     let arguments = Json::Object(arguments.clone());
     let session = Json::Object(session.clone());
+    let engine_user_id = issued.map(|issued| issued.user_id.as_str());
+    let engine_issued_at = issued.map(|issued| issued.issued_at);
+    let engine_tenant = issued.and_then(|issued| issued.tenant.as_deref());
     let mut call: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
         vec![&role, &subject, &tenant, &tool, &arguments];
     if let Some(serving) = &store.serving {
@@ -257,6 +339,10 @@ async fn keep_request(
         &arguments,
         &session,
         &EXPIRY_DAYS,
+        &engine_user_id,
+        &engine_issued_at,
+        &engine_tenant,
+        &MAX_WAITING_PER_PERSON,
     ];
     if let Some(serving) = &store.serving {
         kept.push(serving);
@@ -284,6 +370,9 @@ async fn keep_request(
                     expires_at: row.get("expires_at"),
                 },
                 (false, None) => Kept::NotServed,
+                (true, None) if row.get::<_, i64>("waiting") >= MAX_WAITING_PER_PERSON => {
+                    Kept::Full
+                }
                 (true, None) => Kept::Lapsed,
             }
         }

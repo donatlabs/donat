@@ -1,7 +1,8 @@
 description: >
   Bella is listed at 420.00, and selling a pet at 400 dollars or more needs
-  a manager: the preview says the call would wait, by whom and why, beside
-  what it would have done.
+  a manager: the preview says the call would wait, by whom and why. A call
+  that would wait is not run, so its preview has no result and no changes:
+  what the call would return is what the approval is there to hold.
 url: /mcp
 method: POST
 status: 200
@@ -25,11 +26,7 @@ response:
     structuredContent:
       tool: sell_pet_tool
       committed: false
-      result:
-        update_pet_by_pk: { id: 2, name: Bella, price: 420, status: sold }
-      changes:
-      - { table: audit, inserted: 1, updated: 0, deleted: 0 }
-      - { table: pet, inserted: 0, updated: 1, deleted: 0 }
+      result: null
       approval:
         by: [manager]
         condition: the pet is sold at 400 dollars or more

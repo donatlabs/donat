@@ -27,6 +27,17 @@
 //! and the request still waits, or the reverse. A call the database refused
 //! is decided too, and not retried by the next approver.
 //!
+//! A request kept from a session this engine issued remembers the row it was
+//! issued for. Before the call runs, that row is read again and held to what
+//! every live request of that person is held to — still there, not blocked,
+//! the same role and tenant, sessions not ended since the session was issued
+//! — and the call is refused, nothing written, if it no longer stands. A
+//! session from an outside issuer or a hook names no row the engine holds.
+//!
+//! A database error that says "not now" rather than "not this call" — a
+//! serialization failure, a deadlock, a lock or a statement that timed out —
+//! leaves the request waiting, and the approver is told to try again.
+//!
 //! Nothing here names a role. The approver's role is their own verified
 //! session's; the requester's role and variables were taken from the verified
 //! session of the request that asked, and written by the engine into a table
@@ -56,6 +67,10 @@ const MAX_RESULT_BYTES: usize = 65_536;
 const MAX_ERROR_BYTES: usize = 4_096;
 /// The savepoint an approved call runs behind.
 const SAVEPOINT: &str = "donat_approved_call";
+/// The SQLSTATEs that say the database could not run the call just now —
+/// a serialization failure, a deadlock, a lock not granted in time, a
+/// statement cancelled by its timeout — rather than that it refuses the call.
+const TRANSIENT: [&str; 4] = ["40001", "40P01", "55P03", "57014"];
 
 /// The definition `tools/list` gives `approve_call`.
 pub(crate) fn approve_call_def() -> Json {
@@ -119,6 +134,8 @@ struct Claimed {
     arguments: JsonMap<String, Json>,
     requester_role: String,
     session: JsonMap<String, Json>,
+    /// The row the session was issued for, when this engine issued it.
+    issued: Option<crate::auth::session::Issued>,
 }
 
 async fn approve(
@@ -167,16 +184,35 @@ async fn approve(
         // call anybody could make.
         return Err(not_waiting(id));
     };
+    let requester_role: String = row.get("requester_role");
+    let issued = row
+        .get::<_, Option<String>>("engine_user_id")
+        .zip(row.get::<_, Option<i64>>("engine_issued_at"))
+        .map(|(user_id, issued_at)| crate::auth::session::Issued {
+            user_id,
+            role: requester_role.clone(),
+            tenant: row.get("engine_tenant"),
+            issued_at,
+            client: None,
+        });
     let claimed = Claimed {
         id,
         tool: row.get("tool"),
         arguments,
-        requester_role: row.get("requester_role"),
+        requester_role,
         session: kept_session,
+        issued,
     };
 
     // 2. The proof, against what the engine serves now.
     let (call, planned) = reprove(state, engine, session, &who, &claimed).await?;
+    if let Some(issued) = &claimed.issued
+        && !crate::auth::still_stands(state, issued).await
+    {
+        return Err(format!(
+            "call `{id}` cannot run: the session it was asked under has ended since — the account of the person who asked was blocked, given another role or tenant, or signed out everywhere"
+        ));
+    }
 
     // 3. The call, as the person who asked, behind a savepoint.
     let mutation = PostgresMutation::render(&planned.roots, state.stringify_numerics);
@@ -184,7 +220,7 @@ async fn approve(
         .savepoint(SAVEPOINT)
         .await
         .map_err(|error| unrecorded(database_error(error)))?;
-    let ran = gql::run_postgres_mutation(&savepoint, &mutation).await;
+    let ran = gql::run_postgres_mutation_reporting(&savepoint, &mutation).await;
 
     // 4. The decision, in the same transaction.
     let approved = match ran {
@@ -216,12 +252,25 @@ async fn approve(
             }
             Approved::Executed(id)
         }
-        Err(body) => {
+        Err(refused)
+            if refused
+                .sqlstate
+                .as_deref()
+                .is_some_and(|code| TRANSIENT.contains(&code)) =>
+        {
+            // Not a refusal of the call: the transaction is left without a
+            // commit, so the claim is released and the request still waits.
+            let code = refused.sqlstate.unwrap_or_default();
+            return Err(format!(
+                "call `{id}` could not run just now: the database was busy ({code}). Nothing was written and it still waits; approve it again in a moment"
+            ));
+        }
+        Err(refused) => {
             savepoint
                 .rollback()
                 .await
                 .map_err(|error| unrecorded(database_error(error)))?;
-            let error = failure_of(&body);
+            let error = failure_of(&refused.body);
             let marked = tx
                 .execute(MARK_FAILED, &[&id, &who.role, &who.subject, &error])
                 .await
@@ -301,6 +350,7 @@ async fn reprove(
         arguments,
         requester_role,
         session,
+        issued: _,
     } = claimed;
     let metadata = &engine.metadata;
 

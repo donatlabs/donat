@@ -910,6 +910,25 @@ pub(crate) async fn run_postgres_mutation(
     tx: &tokio_postgres::Transaction<'_>,
     mutation: &PostgresMutation<'_>,
 ) -> Result<JsonMap<String, Json>, Json> {
+    run_postgres_mutation_reporting(tx, mutation)
+        .await
+        .map_err(|refused| refused.body)
+}
+
+/// Why the database refused a mutation: the GraphQL errors body a live call
+/// is answered with, and the SQLSTATE behind it when the database said one.
+pub(crate) struct MutationRefused {
+    pub(crate) body: Json,
+    pub(crate) sqlstate: Option<String>,
+}
+
+/// [`run_postgres_mutation`], keeping the database's SQLSTATE beside the
+/// errors body: an approved call tells "the database refuses this call" from
+/// "the database could not run it just now" by it.
+pub(crate) async fn run_postgres_mutation_reporting(
+    tx: &tokio_postgres::Transaction<'_>,
+    mutation: &PostgresMutation<'_>,
+) -> Result<JsonMap<String, Json>, MutationRefused> {
     let mut data = serde_json::Map::new();
     for (root, alias, sql) in &mutation.fields {
         trace_mutation_sql(root, sql);
@@ -940,18 +959,21 @@ pub(crate) async fn run_postgres_mutation(
                         data.insert(alias.clone(), v);
                     }
                     Err(e) => {
-                        return Err(error_json(
-                            "unexpected",
-                            format!("cannot decode result: {e}"),
-                        ));
+                        return Err(MutationRefused {
+                            body: error_json("unexpected", format!("cannot decode result: {e}")),
+                            sqlstate: None,
+                        });
                     }
                 }
             }
             Err(e) => {
-                return Err(if matches!(root, donat_ir::MutationRoot::Command { .. }) {
-                    command_db_error_json(&e)
-                } else {
-                    db_error_json(&e)
+                return Err(MutationRefused {
+                    body: if matches!(root, donat_ir::MutationRoot::Command { .. }) {
+                        command_db_error_json(&e)
+                    } else {
+                        db_error_json(&e)
+                    },
+                    sqlstate: e.code().map(|code| code.code().to_string()),
                 });
             }
         }

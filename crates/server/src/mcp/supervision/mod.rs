@@ -30,6 +30,7 @@ mod approve;
 mod decide;
 mod preview;
 mod request;
+mod routes;
 mod store;
 mod sweep;
 
@@ -39,6 +40,7 @@ pub(crate) use decide::{
 };
 pub(crate) use preview::{call as call_preview, tool_def as preview_tool_def};
 pub(crate) use request::{approval_sentence, hold};
+pub use routes::second_routes as supervised_write_routes;
 use store::ApprovalStore;
 pub use sweep::spawn as spawn_approval_sweep;
 pub(crate) use sweep::{Swept, remove_expired as remove_expired_approvals};
@@ -82,6 +84,13 @@ pub(crate) struct ConditionBinding {
     /// The parameter's type as rules.yaml spells it, without `!`: what a
     /// refusal says the argument must be.
     pub(crate) expected: String,
+    /// For a `decimal` parameter, the most decimal places the call keeps of
+    /// the argument — the fewest any column it writes, or compares with,
+    /// holds. Nothing when the call keeps it as written. A value with more is
+    /// refused: the condition would judge it as written and the database store
+    /// it rounded, so `4999.995` would pass `amount >= 5000.00` and be kept as
+    /// `5000.00`.
+    pub(crate) places: Option<u32>,
 }
 
 /// `approval.when`, proven: a boolean rule whose every parameter is bound to
@@ -171,6 +180,36 @@ impl Condition {
                 self.rule
             ),
         })
+    }
+
+    /// Whether every argument the condition reads is one the call keeps
+    /// exactly as the condition reads it: no more decimal places than its
+    /// column holds. Asked before the condition is judged, at a call and at
+    /// its preview; the refusal says nothing was done.
+    pub(crate) fn kept_exactly(
+        &self,
+        arguments: &serde_json::Map<String, Json>,
+    ) -> Result<(), String> {
+        for binding in &self.bindings {
+            let Some(places) = binding.places else {
+                continue;
+            };
+            let value = arguments
+                .get(&binding.argument)
+                .or(binding.default.as_ref());
+            let written = match value {
+                Some(Json::Number(number)) => number.to_string(),
+                Some(Json::String(text)) => text.clone(),
+                _ => continue,
+            };
+            if decimal_places(&written).is_some_and(|written| written > u64::from(places)) {
+                return Err(format!(
+                    "argument `{}` has more decimal places than the call keeps (at most {places}). Nothing was done.",
+                    binding.argument
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether the condition can still be judged for `arguments`, and if not,
@@ -732,6 +771,311 @@ fn tracking_source<'a>(
         .map(|source| source.name.as_str())
 }
 
+/// How many decimal places a number written as `text` has that are not
+/// trailing zeros: `399.995` has 3, `350.000` none, `1.5e-3` 4. Nothing for
+/// text that is not a number — the condition's rule refuses that itself.
+fn decimal_places(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let significant = i64::try_from(fraction.trim_end_matches('0').len()).ok()?;
+    Some(u64::try_from((significant - exponent).max(0)).unwrap_or(0))
+}
+
+/// How many decimal places a write keeps of a value that reaches the column
+/// `column` of `table`, or why that cannot be told. `Ok(None)` when it keeps
+/// the value as written, and when the source's database was not read — a
+/// `donat validate` of another source, where no call is answered.
+fn column_places(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    table: &donat_metadata::QualifiedTable,
+    column: &str,
+) -> Result<Option<u32>, String> {
+    let Some(source) = tracking_source(metadata, table) else {
+        return Err(format!("`{}` is not tracked", table.name()));
+    };
+    let Some(catalog) = catalogs.get(source) else {
+        return Ok(None);
+    };
+    let Some(info) = catalog
+        .table(table.schema(), table.name())
+        .and_then(|info| {
+            info.columns
+                .iter()
+                .find(|candidate| candidate.name == column)
+        })
+    else {
+        return Err(format!("`{}.{column}` is not a column", table.name()));
+    };
+    match info.pg_type.as_str() {
+        "numeric" if info.pg_typmod < 0 => Ok(None),
+        "numeric" => {
+            let scale = i16::from_ne_bytes((((info.pg_typmod - 4) & 0xffff) as u16).to_ne_bytes());
+            u32::try_from(scale)
+                .map(Some)
+                .map_err(|_| format!("column `{}.{column}` rounds to tens or more", table.name()))
+        }
+        "int2" | "int4" | "int8" => Ok(Some(0)),
+        "text" | "varchar" | "bpchar" | "json" | "jsonb" => Ok(None),
+        other => Err(format!(
+            "column `{}.{column}` is {other}, which keeps no fixed number of decimal places",
+            table.name()
+        )),
+    }
+}
+
+/// The fewer of two bounds on decimal places, nothing being no bound.
+fn fewer(left: Option<u32>, right: Option<u32>) -> Option<u32> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (bound, None) | (None, bound) => bound,
+    }
+}
+
+/// Whether `value`, serialized, holds `{ "arg": argument }` anywhere.
+fn mentions_argument(value: &Json, argument: &str) -> bool {
+    match value {
+        Json::Object(fields) => {
+            (fields.len() == 1 && fields.get("arg").and_then(Json::as_str) == Some(argument))
+                || fields
+                    .values()
+                    .any(|field| mentions_argument(field, argument))
+        }
+        Json::Array(items) => items.iter().any(|item| mentions_argument(item, argument)),
+        _ => false,
+    }
+}
+
+/// How many decimal places the command `command` keeps of its argument
+/// `argument`: the fewest any column holds that a step writes it into, looks a
+/// row up by, or filters on. A guard, an assertion, a condition and a result
+/// read it as written. Anything else that carries it — a row set, a
+/// projection, a decision table, a process it starts or signals — is not
+/// followed, and is why the places cannot be told.
+fn command_argument_places(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    command: &donat_metadata::Command,
+    argument: &str,
+) -> Result<Option<u32>, String> {
+    use donat_metadata::{CommandStepOperation as Op, CommandValue};
+    let declared = command
+        .arguments
+        .iter()
+        .find(|candidate| candidate.name == argument)
+        .map(|candidate| {
+            candidate
+                .type_
+                .trim_end_matches('!')
+                .trim()
+                .to_ascii_lowercase()
+        });
+    let mut places = match declared.as_deref() {
+        Some("int" | "bigint" | "integer" | "smallint") => Some(0),
+        _ => None,
+    };
+    let columns = |table: &donat_metadata::QualifiedTable,
+                   values: &std::collections::BTreeMap<String, CommandValue>|
+     -> Result<Option<u32>, String> {
+        let mut places = None;
+        for (column, value) in values {
+            if matches!(value, CommandValue::Argument { arg } if arg == argument) {
+                places = fewer(places, column_places(metadata, catalogs, table, column)?);
+            }
+        }
+        Ok(places)
+    };
+    for step in &command.steps {
+        let kept = match &step.operation {
+            Op::SelectOne { select_one } => columns(&select_one.table, &select_one.by)?,
+            Op::SelectMany { select_many } => columns(&select_many.table, &select_many.by)?,
+            Op::Insert { insert } => columns(&insert.table, &insert.object)?,
+            Op::InsertWhen { insert_when } => columns(&insert_when.table, &insert_when.object)?,
+            Op::Update { update } => fewer(
+                columns(&update.table, &update.predicate)?,
+                columns(&update.table, &update.set)?,
+            ),
+            Op::UpdateWhen { update_when } => fewer(
+                columns(&update_when.table, &update_when.predicate)?,
+                columns(&update_when.table, &update_when.set)?,
+            ),
+            Op::Delete { delete } => columns(&delete.table, &delete.predicate)?,
+            Op::Assert { .. } | Op::AssertWhen { .. } => None,
+            other => {
+                let carried = serde_json::to_value(other)
+                    .is_ok_and(|value| mentions_argument(&value, argument));
+                if carried {
+                    return Err(format!(
+                        "command `{}` hands it to step `{}`, which the engine does not follow",
+                        command.name, step.name
+                    ));
+                }
+                None
+            }
+        };
+        places = fewer(places, kept);
+    }
+    let effects = serde_json::to_value(&command.effects)
+        .is_ok_and(|value| mentions_argument(&value, argument));
+    if effects {
+        return Err(format!(
+            "command `{}` hands it to a process, which the engine does not follow",
+            command.name
+        ));
+    }
+    Ok(places)
+}
+
+/// The keys of a table root's arguments that take a row's columns as their
+/// own keys, value by value.
+const ROW_ARGUMENTS: [&str; 5] = ["object", "objects", "_set", "_inc", "pk_columns"];
+
+/// How many decimal places the table write behind the root field `field`
+/// keeps of a value at `path` of its arguments — `["_set", "price"]`,
+/// `["where", "price", "_gte"]` — or why that cannot be told.
+fn table_root_places(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    field: &str,
+    path: &[String],
+) -> Result<Option<u32>, String> {
+    let entry = metadata
+        .sources
+        .iter()
+        .flat_map(|source| &source.tables)
+        .find(|entry| {
+            let roots = donat_schema::crud_roots(entry);
+            let custom = |key: &str, default: String| {
+                entry
+                    .configuration
+                    .as_ref()
+                    .and_then(|configuration| configuration.custom_root_fields.get(key).cloned())
+                    .unwrap_or(default)
+            };
+            [
+                custom("insert_one", format!("{}_one", roots.insert)),
+                custom("update_by_pk", format!("{}_by_pk", roots.update)),
+                custom("update_many", format!("{}_many", roots.update)),
+                custom("delete_by_pk", format!("{}_by_pk", roots.delete)),
+                roots.insert,
+                roots.update,
+                roots.delete,
+            ]
+            .iter()
+            .any(|root| root == field)
+        })
+        .ok_or_else(|| format!("mutation field `{field}` is not a table's"))?;
+    let column = match path {
+        [argument, column] if ROW_ARGUMENTS.contains(&argument.as_str()) => column.as_str(),
+        [argument, rest @ ..] if argument == "where" => {
+            let mut keys = rest
+                .iter()
+                .skip_while(|key| matches!(key.as_str(), "_and" | "_or" | "_not"));
+            match (keys.next(), keys.all(|key| key.starts_with('_'))) {
+                (Some(column), true) => column.as_str(),
+                _ => return Err(format!("`{field}` reads it where no column takes it")),
+            }
+        }
+        _ => return Err(format!("`{field}` reads it where no column takes it")),
+    };
+    let column = donat_schema::column_db_name(entry, column);
+    column_places(metadata, catalogs, &entry.table, &column)
+}
+
+/// Every place `$variable` is used in `value`, as the object keys that lead
+/// to it.
+fn variable_uses(
+    value: &GraphqlValue<'_, String>,
+    variable: &str,
+    path: &mut Vec<String>,
+    uses: &mut Vec<Vec<String>>,
+) {
+    match value {
+        GraphqlValue::Variable(name) if name == variable => uses.push(path.clone()),
+        GraphqlValue::List(items) => {
+            for item in items {
+                variable_uses(item, variable, path, uses);
+            }
+        }
+        GraphqlValue::Object(fields) => {
+            for (key, field) in fields {
+                path.push(key.clone());
+                variable_uses(field, variable, path, uses);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How many decimal places the saved mutation `query` keeps of its variable
+/// `variable`: the fewest any use of it holds. `Ok(None)` when every use
+/// keeps it as written, or nothing uses it.
+fn argument_places(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    query: &str,
+    variable: &str,
+) -> Result<Option<u32>, String> {
+    let Ok(document) = graphql_parser::parse_query::<String>(query) else {
+        return Ok(None);
+    };
+    let mut places = None;
+    for definition in &document.definitions {
+        let Definition::Operation(OperationDefinition::Mutation(mutation)) = definition else {
+            continue;
+        };
+        for item in &mutation.selection_set.items {
+            let Selection::Field(field) = item else {
+                continue;
+            };
+            let mut uses = Vec::new();
+            for (name, value) in &field.arguments {
+                let mut path = vec![name.clone()];
+                variable_uses(value, variable, &mut path, &mut uses);
+            }
+            if uses.is_empty() {
+                continue;
+            }
+            if let Some(command) = metadata
+                .commands
+                .iter()
+                .find(|command| command.name == field.name)
+            {
+                for path in &uses {
+                    let [argument] = path.as_slice() else {
+                        return Err(format!(
+                            "command `{}` takes it inside an argument",
+                            command.name
+                        ));
+                    };
+                    places = fewer(
+                        places,
+                        command_argument_places(metadata, catalogs, command, argument)?,
+                    );
+                }
+                continue;
+            }
+            for path in &uses {
+                places = fewer(
+                    places,
+                    table_root_places(metadata, catalogs, &field.name, path)?,
+                );
+            }
+        }
+    }
+    Ok(places)
+}
+
 /// The rule type a GraphQL variable of the named type binds as, exactly:
 /// spec 014 §4.2.
 fn rule_type_of(named: &str, rules: &RuleCatalog) -> Option<RuleType> {
@@ -755,11 +1099,13 @@ fn rule_type_of(named: &str, rules: &RuleCatalog) -> Option<RuleType> {
 /// wrong with it (E1–E7).
 fn compile_condition(
     metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
     rules: &RuleCatalog,
     tool: &str,
     approval: &McpApproval,
-    variables: Option<&[Variable]>,
+    saved: Option<(&str, &[Variable])>,
 ) -> Result<Option<Condition>, String> {
+    let variables = saved.map(|(_, variables)| variables);
     let Some(when) = &approval.when else {
         return Ok(None);
     };
@@ -846,7 +1192,20 @@ fn compile_condition(
                 variable.name, when.rule
             ));
         }
+        // E14: a decimal the condition reads is judged as the call keeps it.
+        let places = match (*inner == RuleType::Decimal, saved) {
+            (true, Some((query, _))) => {
+                argument_places(metadata, catalogs, query, &variable.name).map_err(|why| {
+                    format!(
+                        "tool `{tool}`: approval.when binds parameter `{parameter}` to argument `{}`, and the engine cannot tell how many decimal places the call keeps of it: {why}. Bind it to an argument the call writes into, or compares with, a numeric or integer column",
+                        variable.name
+                    )
+                })?
+            }
+            _ => None,
+        };
         bindings.push(ConditionBinding {
+            places,
             parameter: parameter.clone(),
             argument: variable.name.clone(),
             default: variable
@@ -951,11 +1310,18 @@ pub(crate) fn compile(
     let mut written: Vec<(&str, String)> = Vec::new();
     let planner = MultiSourcePlanner::from_compiled(metadata, catalogs, compiled).ok();
     for (name, _, approval) in supervised_tools(&metadata.mcp) {
-        let variables = operations
+        let query = metadata
+            .mcp
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .and_then(|tool| tool.source.saved_query.as_ref())
+            .and_then(|source| saved_query_text(metadata, source));
+        let saved = operations
             .get(name)
             .and_then(Option::as_ref)
-            .map(|operation| operation.variables.as_slice());
-        let condition = match compile_condition(metadata, rules, name, approval, variables) {
+            .map(|operation| (query.unwrap_or(""), operation.variables.as_slice()));
+        let condition = match compile_condition(metadata, catalogs, rules, name, approval, saved) {
             Ok(condition) => condition,
             Err(problem) => {
                 problems.push((APPROVAL_PATH, problem));

@@ -35,7 +35,7 @@ use crate::state::{SharedState, SourceRuntime};
 
 /// What the description of `preview_call` says, word for word (spec 014
 /// §5.1).
-const DESCRIPTION: &str = "Show what a call of one of your tools would do, without doing it. The call runs exactly as it would - as you, with your permissions - and is then undone: nothing it changed is kept, nothing it would start is started, nothing is sent anywhere. Returns {\"result\": ..., \"changes\": [...], \"approval\": ...}: `result` is what the call would have returned, `changes` counts the rows it would have inserted, updated and deleted in each table you may read, and `approval` says whether the call would wait for a person's approval. Ids, numbers drawn from a sequence and times in a preview are not the ones the call will get, and a preview reserves nothing: the call can still fail or do something else if the data changes before you make it. Only the tools listed in `tool` can be previewed.";
+const DESCRIPTION: &str = "Show what a call of one of your tools would do, without doing it. The call runs exactly as it would - as you, with your permissions - and is then undone: nothing it changed is kept, nothing it would start is started, nothing is sent anywhere. Returns {\"result\": ..., \"changes\": [...], \"approval\": ...}: `result` is what the call would have returned, `changes` counts the rows it would have inserted, updated and deleted in each table you may read, and `approval` says whether the call would wait for a person's approval - a call that would wait is not run, and its preview has no result and no changes. Ids, numbers drawn from a sequence and times in a preview are not the ones the call will get, and a preview reserves nothing: the call can still fail or do something else if the data changes before you make it. Only the tools listed in `tool` can be previewed.";
 
 /// The counts of every table this backend has written to and not yet
 /// reported, by relation id: the baseline the call's counts are taken from.
@@ -172,18 +172,24 @@ pub(crate) async fn call(
     };
     // Whether the call would wait for a person, judged before anything runs:
     // a condition that cannot be judged refuses the call, so it refuses its
-    // preview too.
+    // preview too, and so does an argument the call would not keep as the
+    // condition reads it.
     let approval = match &supervision.approval {
-        None => Json::Null,
+        None => None,
         Some(approval) => {
             let waits = match &approval.condition {
                 None => true,
-                Some(condition) => match condition.holds(&engine.rule_catalog, &call.variables) {
-                    Ok(waits) => waits,
-                    Err(refusal) => return Some(tool_err(refusal, None)),
-                },
+                Some(condition) => {
+                    if let Err(refusal) = condition.kept_exactly(&call.variables) {
+                        return Some(tool_err(refusal, None));
+                    }
+                    match condition.holds(&engine.rule_catalog, &call.variables) {
+                        Ok(waits) => waits,
+                        Err(refusal) => return Some(tool_err(refusal, None)),
+                    }
+                }
             };
-            if waits {
+            waits.then(|| {
                 json!({
                     "by": approval.by,
                     "condition": approval
@@ -191,13 +197,31 @@ pub(crate) async fn call(
                         .as_ref()
                         .and_then(|condition| condition.description.clone()),
                 })
-            } else {
-                Json::Null
-            }
+            })
         }
     };
     drop(engine);
-    Some(run(state, session, tool, call, approval).await)
+    Some(match approval {
+        // A call that would wait is not run. What it would return and what it
+        // would change are what the approval is there to hold: a row the call
+        // would write, read back under the caller's permissions, is a row the
+        // caller could not otherwise see until a person agreed. The call is
+        // planned, as the request would plan it, so a call that could not run
+        // is still refused as one.
+        Some(approval) => match super::plan_write(state, session, &call).await {
+            Ok(_) => tool_ok(json!({
+                "tool": tool,
+                "committed": false,
+                "result": null,
+                "approval": approval,
+            })),
+            Err(super::Unplanned::Refused(body)) => call.refused(body),
+            // Not one Postgres write after all: refused by what a preview
+            // refuses, before anything runs.
+            Err(super::Unplanned::NotAWrite) => run(state, session, tool, call, approval).await,
+        },
+        None => run(state, session, tool, call, Json::Null).await,
+    })
 }
 
 /// Plan the call as the caller and run it in a transaction that is rolled

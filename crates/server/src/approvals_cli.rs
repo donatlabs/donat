@@ -12,7 +12,8 @@
 //! printed only when asked for. `forget --expired` runs the engine's sweep
 //! once, for a database no engine sweeps any more — a deployment that removed
 //! every `approval:`. `forget --subject` removes everything one person asked,
-//! in every role and tenant: the erasure of a person.
+//! in every role and tenant — or one tenant, with `--tenant` — and clears
+//! their name from what they decided: the erasure of a person.
 
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
@@ -173,12 +174,20 @@ pub async fn list(
 }
 
 /// `donat approvals forget --subject`: remove everything one person asked, in
-/// every role and every tenant, decided or not. `confirm` has to repeat the
-/// subject.
+/// every role — and every tenant, or only `tenant` — decided or not, and clear
+/// their name from every request they decided there: who decided is then
+/// recorded by role alone. The two are one transaction. `confirm` has to
+/// repeat the subject.
+///
+/// A request's arguments, a rejection's reason and a call's result are what
+/// somebody wrote or the call returned; whether they name the person is not
+/// something the engine can tell, so they go with the request they belong to
+/// — removed when the person asked it, kept when the person only decided it.
 pub async fn forget_subject(
     database_url: &str,
     source: &str,
     subject: &str,
+    tenant: Option<&str>,
     confirm: Option<&str>,
 ) -> Result<()> {
     if confirm != Some(subject) {
@@ -187,15 +196,26 @@ pub async fn forget_subject(
              that gets pasted."
         );
     }
-    let client = store(database_url, source).await?;
-    let forgotten = client
+    let mut client = store(database_url, source).await?;
+    let tx = client.transaction().await.context("starting the erasure")?;
+    let forgotten = tx
         .execute(
-            "delete from donat.approval_request where requester_subject = $1::text",
-            &[&subject],
+            "delete from donat.approval_request
+              where requester_subject = $1::text and ($2::text is null or tenant = $2::text)",
+            &[&subject, &tenant],
         )
         .await
         .context("removing the requests")?;
-    println!("Forgot {forgotten} request(s).");
+    let cleared = tx
+        .execute(
+            "update donat.approval_request set decider_subject = null
+              where decider_subject = $1::text and ($2::text is null or tenant = $2::text)",
+            &[&subject, &tenant],
+        )
+        .await
+        .context("clearing the person from what they decided")?;
+    tx.commit().await.context("finishing the erasure")?;
+    println!("Forgot {forgotten} request(s). Cleared the decider of {cleared}.");
     Ok(())
 }
 

@@ -159,12 +159,20 @@ update donat.approval_request r
 }
 
 /// §6.3 (2). Parameters: `$1` role, `$2` subject, `$3` tenant claim, `$4`
-/// tool, `$5` arguments, `$6` session, `$7` days to expiry and, with a serving
-/// gate, `$8` the serving statuses.
+/// tool, `$5` arguments, `$6` session, `$7` days to expiry, `$8` `$9` `$10`
+/// the row, issue time and tenant of a session this engine issued (null for
+/// any other), `$11` the most calls one person may have waiting and, with a
+/// serving gate, `$12` the serving statuses.
 ///
 /// Nothing is written for a tenant the registry does not serve: `c` is then
-/// empty. A waiting request of the same call is left as it is — the unique
-/// index on waiting requests says which — and nothing is returned.
+/// empty. Nothing is written for a person who already has `$11` calls
+/// waiting in this tenant, unless this very call is one of them. A waiting
+/// request of the same call — the unique index on waiting requests says which
+/// — keeps its id, and takes the session it is asked under now when that
+/// session differs from the one it was kept with: the call is to run as the
+/// person's latest verified word, not under claims their token no longer
+/// carries. Nothing is returned when the call waits already under the same
+/// session.
 fn keep_statement(gate: Option<&ServingGate>) -> String {
     format!(
         "\
@@ -173,16 +181,40 @@ with c as (
 )
 insert into donat.approval_request
        (tool, arguments, call_hash, requester_role, requester_subject, tenant,
-        session_json, expires_at)
+        session_json, expires_at, engine_user_id, engine_issued_at, engine_tenant)
 select $4::text, $5::jsonb, sha256(convert_to($5::jsonb::text, 'UTF8')), $1::text, $2::text,
-       c.tenant, $6::jsonb, now() + make_interval(days => $7::int)
+       c.tenant, $6::jsonb, now() + make_interval(days => $7::int),
+       $8::text, $9::bigint, $10::text
   from c
+ where {waiting_of_person} < $11::bigint
+    or exists (select 1 from donat.approval_request r
+                where {THIS_CALL}
+                  and r.tenant = c.tenant
+                  and r.status = 'pending' and r.expires_at > now())
 on conflict (requester_role, requester_subject, tenant, tool, call_hash)
    where status = 'pending'
-do nothing
+do update set session_json = excluded.session_json,
+              engine_user_id = excluded.engine_user_id,
+              engine_issued_at = excluded.engine_issued_at,
+              engine_tenant = excluded.engine_tenant
+        where approval_request.session_json is distinct from excluded.session_json
+           or approval_request.engine_user_id is distinct from excluded.engine_user_id
+           or approval_request.engine_issued_at is distinct from excluded.engine_issued_at
+           or approval_request.engine_tenant is distinct from excluded.engine_tenant
 returning id, {expires} as expires_at",
-        caller = caller(gate, 3, 8, "    "),
+        caller = caller(gate, 3, 12, "    "),
+        waiting_of_person = waiting_of_person("c.tenant"),
         expires = utc("expires_at"),
+    )
+}
+
+/// How many calls the person `$2` has waiting, undecided and not expired, in
+/// the tenant `tenant`: what the ceiling on one person's queue counts.
+fn waiting_of_person(tenant: &str) -> String {
+    format!(
+        "(select count(*) from donat.approval_request w
+         where w.requester_subject = $2::text and w.tenant = {tenant}
+           and w.status = 'pending' and w.expires_at > now())"
     )
 }
 
@@ -190,14 +222,16 @@ returning id, {expires} as expires_at",
 ///
 /// A new statement takes a new snapshot, so it sees a concurrent first request
 /// that (2) waited for and then skipped. One row always: whether the caller's
-/// tenant is served, and the waiting request when there is one.
+/// tenant is served, the waiting request when there is one, and how many calls
+/// the person has waiting — what (2) held them to.
 fn waiting_statement(gate: Option<&ServingGate>) -> String {
     format!(
         "\
 with c as (
     {caller}
 )
-select exists (select 1 from c) as serving, r.id, {expires} as expires_at
+select exists (select 1 from c) as serving, r.id, {expires} as expires_at,
+       {waiting_of_person} as waiting
   from (select 1) one
   left join donat.approval_request r
     on {THIS_CALL}
@@ -205,6 +239,7 @@ select exists (select 1 from c) as serving, r.id, {expires} as expires_at
    and r.status = 'pending' and r.expires_at > now()",
         caller = caller(gate, 3, 6, "    "),
         expires = utc("r.expires_at"),
+        waiting_of_person = waiting_of_person("(select tenant from c)"),
     )
 }
 
@@ -254,17 +289,27 @@ fn decidable(subject: u8, tools: u8, roles: u8) -> String {
 
 /// §9.1. Parameters: `$1` the approver's subject, `$2` and `$3` the tools and
 /// requester roles the approver's role may decide, `$4` tenant claim, `$5` the
-/// most rows and, with a serving gate, `$6` the serving statuses.
+/// most rows, `$6` and `$7` the cursor — the time in microseconds since the
+/// epoch and the id of the last row a previous page read, or nulls for the
+/// first page — and, with a serving gate, `$8` the serving statuses.
+///
+/// The cursor is a key of the order, so a page goes on exactly after the last
+/// row the previous one read — including a row the re-proof then left out: a
+/// call that no longer proves cannot hide the ones after it.
 fn list_pending_statement(gate: Option<&ServingGate>) -> String {
     format!(
         "\
 select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject,
-       {created} as requested_at, {expires} as expires_at
+       {created} as requested_at, {expires} as expires_at,
+       (extract(epoch from r.created_at) * 1000000)::bigint as created_us
   from donat.approval_request r, ({caller}) c
  where {decidable}
+   and ($6::bigint is null
+        or (r.created_at, r.id) > (timestamptz 'epoch' + $6::bigint * interval '1 microsecond',
+                                   $7::uuid))
  order by r.created_at, r.id
  limit $5::bigint",
-        caller = caller(gate, 4, 6, "        "),
+        caller = caller(gate, 4, 8, "        "),
         decidable = decidable(1, 2, 3),
         created = utc("r.created_at"),
         expires = utc("r.expires_at"),
@@ -305,7 +350,8 @@ returning r.id",
 fn claim_statement(gate: Option<&ServingGate>) -> String {
     format!(
         "\
-select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.session_json
+select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.session_json,
+       r.engine_user_id, r.engine_issued_at, r.engine_tenant
   from donat.approval_request r, ({caller}) c
  where r.id = $1::uuid
    and {decidable}

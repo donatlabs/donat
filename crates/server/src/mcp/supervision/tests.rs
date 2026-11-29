@@ -320,6 +320,8 @@ fn a_supervised_tool_compiles_its_condition_and_who_decides() {
                 argument: "price".to_string(),
                 default: None,
                 expected: "decimal".to_string(),
+                // `price` is an unconstrained numeric here: kept as written.
+                places: None,
             }],
             // One line of visible text, as a table comment is served.
             description: Some("the pet is sold at 400 dollars or more".to_string()),
@@ -684,4 +686,125 @@ fn the_condition_binding_carries_the_querys_default() {
         .and_then(|approval| approval.condition)
         .expect("a condition");
     assert_eq!(condition.bindings[0].default, Some(json!(false)));
+}
+
+/// The migrated catalog with `pet.price` of the type `pg_type`, its modifier
+/// `typmod`.
+fn priced(pg_type: &str, typmod: i32) -> HashMap<String, Catalog> {
+    let mut catalog = catalog(true);
+    let pet = catalog.tables.get_mut("public.pet").expect("pet");
+    let price = pet
+        .columns
+        .iter_mut()
+        .find(|column| column.name == "price")
+        .expect("price");
+    price.pg_type = pg_type.to_string();
+    price.pg_typmod = typmod;
+    HashMap::from([("default".to_string(), catalog)])
+}
+
+/// The places the compiled condition of `sell_pet_tool` holds `price` to.
+fn places_of(catalogs: &HashMap<String, Catalog>) -> Option<u32> {
+    compile_with(&deployment(&[]), catalogs)
+        .expect("the deployment can be supervised")
+        .tool("sell_pet_tool")
+        .and_then(|tool| tool.approval.clone())
+        .and_then(|approval| approval.condition)
+        .expect("a condition")
+        .bindings[0]
+        .places
+}
+
+#[test]
+fn e14_a_decimal_the_condition_reads_is_judged_as_the_call_keeps_it() {
+    // numeric(10,2): a typmod of (10 << 16 | 2) + 4.
+    assert_eq!(places_of(&priced("numeric", (10 << 16 | 2) + 4)), Some(2));
+    assert_eq!(places_of(&priced("numeric", (12 << 16) + 4)), Some(0));
+    assert_eq!(places_of(&priced("int4", -1)), Some(0));
+    assert_eq!(places_of(&priced("numeric", -1)), None);
+    // A column that keeps no fixed number of places cannot be judged by a
+    // condition over the argument: the deployment is refused, not guessed.
+    let refused = compile_with(&deployment(&[]), &priced("float8", -1))
+        .expect_err("a float column is refused")
+        .into_iter()
+        .map(|(path, message)| format!("{path}: {message}"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        refused,
+        [
+            "$.mcp.approval: tool `sell_pet_tool`: approval.when binds parameter `price` to argument `price`, and the engine cannot tell how many decimal places the call keeps of it: column `pet.price` is float8, which keeps no fixed number of decimal places. Bind it to an argument the call writes into, or compares with, a numeric or integer column"
+        ]
+    );
+}
+
+#[test]
+fn a_value_with_more_places_than_the_call_keeps_is_refused_before_it_is_judged() {
+    let condition = Condition {
+        rule: "sale_needs_a_manager".to_string(),
+        bindings: vec![ConditionBinding {
+            parameter: "price".to_string(),
+            argument: "price".to_string(),
+            default: None,
+            expected: "decimal".to_string(),
+            places: Some(2),
+        }],
+        description: None,
+    };
+    let arguments = |price: serde_json::Value| {
+        json!({ "price": price })
+            .as_object()
+            .cloned()
+            .expect("an object")
+    };
+    for kept in [
+        json!(420),
+        json!(420.5),
+        json!(420.25),
+        json!("420.250"),
+        json!(4.2e2),
+    ] {
+        assert_eq!(
+            condition.kept_exactly(&arguments(kept.clone())),
+            Ok(()),
+            "{kept}"
+        );
+    }
+    for lost in [
+        json!(399.995),
+        json!("399.995"),
+        json!(1e-3),
+        json!("4.2e-5"),
+    ] {
+        assert_eq!(
+            condition.kept_exactly(&arguments(lost.clone())),
+            Err("argument `price` has more decimal places than the call keeps (at most 2). Nothing was done.".to_string()),
+            "{lost}"
+        );
+    }
+    // What is not a number is the rule's to refuse.
+    assert_eq!(condition.kept_exactly(&arguments(json!("four"))), Ok(()));
+    assert_eq!(condition.kept_exactly(&arguments(json!(true))), Ok(()));
+}
+
+#[test]
+fn decimal_places_count_what_a_number_says_after_its_point() {
+    for (text, places) in [
+        ("420", Some(0)),
+        ("420.00", Some(0)),
+        ("399.995", Some(3)),
+        ("-0.5", Some(1)),
+        ("+7.10", Some(1)),
+        ("1.5e-3", Some(4)),
+        ("1.25E1", Some(1)),
+        ("125e-1", Some(1)),
+        ("4.2e2", Some(0)),
+        (".5", Some(1)),
+        ("", None),
+        (".", None),
+        ("four", None),
+        ("1.2.3", None),
+        ("1e", None),
+    ] {
+        assert_eq!(decimal_places(text), places, "{text:?}");
+    }
 }

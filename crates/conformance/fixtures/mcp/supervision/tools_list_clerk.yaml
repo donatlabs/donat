@@ -32,8 +32,9 @@ response:
         sent anywhere. Returns {"result": ..., "changes": [...], "approval": ...}:
         `result` is what the call would have returned, `changes` counts the rows
         it would have inserted, updated and deleted in each table you may read,
-        and `approval` says whether the call would wait for a person's approval.
-        Ids, numbers drawn from a sequence and times in a preview are not the ones
+        and `approval` says whether the call would wait for a person's approval -
+        a call that would wait is not run, and its preview has no result and no
+        changes. Ids, numbers drawn from a sequence and times in a preview are not the ones
         the call will get, and a preview reserves nothing: the call can still fail
         or do something else if the data changes before you make it. Only the tools
         listed in `tool` can be previewed.

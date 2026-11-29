@@ -387,6 +387,7 @@ pub fn substitute_http_step(raw: &Json, vars: &BTreeMap<String, Json>) -> Result
     let mut out = serde_json::Map::with_capacity(map.len());
     for (key, value) in map {
         let value = if HTTP_RESPONSE_KEYS.contains(&key.as_str()) {
+            no_placeholder_on_an_outcome(value, &captured)?;
             substitute_except(value, vars, &captured)?
         } else {
             substitute(value, vars)?
@@ -400,6 +401,11 @@ pub fn substitute_http_step(raw: &Json, vars: &BTreeMap<String, Json>) -> Result
 /// substitute the expected response with them: a member written as exactly
 /// `${name}` becomes the value the engine chose, so it matches whatever is
 /// there, and every other member is compared exactly as before.
+///
+/// A captured value is a string or a number — an id, a time, a count the
+/// engine chose. A boolean, a null, an object or a list is refused: bound at
+/// its own place it would match whatever the engine answered there, which is
+/// how a refusal step comes to pass whatever happened.
 pub fn bind_captured(
     expected: &Json,
     actual: &Json,
@@ -413,9 +419,67 @@ pub fn bind_captured(
                 serde_json::to_string_pretty(actual).unwrap_or_else(|_| actual.to_string())
             )
         })?;
+        let kind = match found {
+            Json::String(_) | Json::Number(_) => None,
+            Json::Bool(_) => Some("a boolean"),
+            Json::Null => Some("null"),
+            Json::Array(_) => Some("a list"),
+            Json::Object(_) => Some("an object"),
+        };
+        if let Some(kind) = kind {
+            return Err(anyhow!(
+                "capture `{name}`: the value at {pointer} is {kind}; a capture holds a string or a number the engine chose, such as an id or a time"
+            ));
+        }
         vars.insert(name.clone(), found.clone());
     }
     substitute(expected, vars)
+}
+
+/// The members of a response that say what happened rather than what the
+/// engine chose: an MCP result's `isError`, a status, an error and its code.
+/// A placeholder for a name the step itself captures matches anything, so it
+/// may not stand on one of these — the step would pass whatever happened.
+const OUTCOME_KEYS: &[&str] = &["isError", "status", "code", "error", "errors"];
+
+/// Refuse a reference to a name the step itself captures that sits on an
+/// [`OUTCOME_KEYS`] member, at any depth of `value`.
+fn no_placeholder_on_an_outcome(value: &Json, captured: &BTreeSet<String>) -> Result<()> {
+    match value {
+        Json::Object(map) => {
+            for (key, member) in map {
+                if OUTCOME_KEYS.contains(&key.as_str())
+                    && let Json::String(text) = member
+                    && let Some(name) = deferred_reference(text, captured)
+                {
+                    return Err(anyhow!(
+                        "`{key}: ${{{name}}}`: a captured name matches whatever the engine put there, and `{key}` says what happened; write the value it must be"
+                    ));
+                }
+                no_placeholder_on_an_outcome(member, captured)?;
+            }
+            Ok(())
+        }
+        Json::Array(items) => items
+            .iter()
+            .try_for_each(|item| no_placeholder_on_an_outcome(item, captured)),
+        _ => Ok(()),
+    }
+}
+
+/// The first name `text` refers to as `${name}` that the step captures.
+fn deferred_reference<'a>(text: &'a str, captured: &BTreeSet<String>) -> Option<&'a str> {
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let end = after.find('}')?;
+        let path = &after[..end];
+        if is_deferred(path, captured) {
+            return Some(path);
+        }
+        rest = &after[end + 1..];
+    }
+    None
 }
 
 fn substitute_except(

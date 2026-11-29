@@ -1,9 +1,10 @@
 ---
 source: crates/server/src/mcp/supervision/store.rs
-assertion_line: 398
+assertion_line: 444
 expression: claim_statement(Some(&gate))
 ---
-select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.session_json
+select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.session_json,
+       r.engine_user_id, r.engine_issued_at, r.engine_tenant
   from donat.approval_request r, (select r."id"::text as tenant
         from "public"."store" r
         where r."id" = ($5::text)::"text"
