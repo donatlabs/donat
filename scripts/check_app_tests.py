@@ -32,6 +32,12 @@ section declares `store_query:` lets a role's agent keep a question with the
 call that answered it, for the person it was stored for. `mcp_test.yaml`
 beside it, with at least one test case, is where another person is shown not
 to be handed that pair.
+
+So is a call that waits for a person, with no baseline. An `mcp.yaml` that
+declares `approval:` on a tool holds some of its calls for a decision, and
+`mcp_test.yaml` beside it is where the person who asked is shown not to
+decide their own call: it must hold a test case that calls `approve_call`.
+A test file written for `store_query` does not excuse it.
 """
 
 from __future__ import annotations
@@ -64,6 +70,13 @@ MCP_TEST = "mcp_test.yaml"
 STORE_QUERY_KEY = re.compile(
     r"""(?<![\w.-])["']?store_query["']?[ \t]*:(?=[ \t]|$)""", re.MULTILINE
 )
+# `approval` as a mapping key, read the way `store_query` is. `approvals:`,
+# the optional section that only names the subject variable, is another key.
+APPROVAL_KEY = re.compile(
+    r"""(?<![\w.-])["']?approval["']?[ \t]*:(?=[ \t]|$)""", re.MULTILINE
+)
+# The decision an approval test exercises, named as a tool in a test step.
+APPROVE_CALL = re.compile(r"(?<![\w.-])approve_call(?![\w.-])")
 
 
 def tables_with_permissions(metadata_dir: Path) -> list[Path]:
@@ -119,6 +132,23 @@ def declares_store_query(metadata_dir: Path) -> bool:
     mcp = metadata_dir / MCP_FILE
     return mcp.exists() and (
         STORE_QUERY_KEY.search(without_comments(mcp.read_text(encoding="utf-8")))
+        is not None
+    )
+
+
+def declares_approval(metadata_dir: Path) -> bool:
+    mcp = metadata_dir / MCP_FILE
+    return mcp.exists() and (
+        APPROVAL_KEY.search(without_comments(mcp.read_text(encoding="utf-8")))
+        is not None
+    )
+
+
+def tests_a_decision(test_file: Path) -> bool:
+    return (
+        test_file.exists()
+        and has_test_cases(test_file)
+        and APPROVE_CALL.search(without_comments(test_file.read_text(encoding="utf-8")))
         is not None
     )
 
@@ -181,6 +211,12 @@ def check(metadata_dir: Path, baseline_path: Path | None) -> list[str]:
                 f"asked, but there is no {MCP_TEST} with a test case showing who is "
                 "not handed it back"
             )
+    if declares_approval(metadata_dir) and not tests_a_decision(metadata_dir / MCP_TEST):
+        problems.append(
+            f"{MCP_FILE}: approval: holds a tool's calls for a person's decision, but "
+            f"no {MCP_TEST} test case calls approve_call to show that the person who "
+            "asked cannot decide their own call"
+        )
     return problems
 
 
@@ -264,6 +300,22 @@ def self_test() -> int:
     case("cubes and a store each with its test pass", {"mcp.yaml": both, "cubes.yaml": cube, "cubes_test.yaml": tests, "mcp_test.yaml": tests}, None, 0)
     case("a metrics section alone needs no mcp test", {"mcp.yaml": "metrics:\n  permissions: [r]\n"}, None, 0)
 
+    # A call that waits for a person is proven by a decision it refuses.
+    waits = "tools:\n  - name: sell\n    permissions: [r]\n    approval:\n      by: [m]\n"
+    decides = "tests:\n  - name: the person who asked cannot approve\n    steps:\n      - url: /mcp\n        body: { params: { name: approve_call } }\n"
+    case("an approval with no test fails", {"mcp.yaml": waits}, None, 1)
+    case("an empty mcp test does not excuse an approval", {"mcp.yaml": waits, "mcp_test.yaml": "tests: []\n"}, None, 1)
+    case("an mcp test that decides nothing does not excuse an approval", {"mcp.yaml": waits, "mcp_test.yaml": tests}, None, 1)
+    case("an mcp test that only mentions approve_call in a comment does not count", {"mcp.yaml": waits, "mcp_test.yaml": tests + "# approve_call later\n"}, None, 1)
+    case("an approval with a decision test passes", {"mcp.yaml": waits, "mcp_test.yaml": decides}, None, 0)
+    case("a flow-style approval with no test fails", {"mcp.yaml": "tools:\n  - {name: sell, approval: {by: [m]}}\n"}, None, 1)
+    case("an approvals section is not an approval", {"mcp.yaml": "approvals:\n  subject: X-Donat-User-Id\n"}, None, 0)
+    case("a comment that mentions approval declares nothing", {"mcp.yaml": "# approval: later\ntools: []\n"}, None, 0)
+    case("the baseline does not excuse an approval", {"mcp.yaml": waits}, "mcp.yaml\n", 2)
+    both = "context:\n  permissions: [r]\n  store_query:\n    permissions: [r]\n" + waits
+    case("a store test does not excuse an approval", {"mcp.yaml": both, "mcp_test.yaml": tests}, None, 1)
+    case("a store and an approval with a decision test pass", {"mcp.yaml": both, "mcp_test.yaml": decides}, None, 0)
+
     for line in failures:
         print(f"self-test FAILED: {line}", file=sys.stderr)
     if not failures:
@@ -295,6 +347,7 @@ def main() -> int:
         + (", and so does its knowledge" if knowledge_files(args.metadata_dir) else "")
         + (", and so do its cubes" if declares_cubes(args.metadata_dir) else "")
         + (", and what its agents store" if declares_store_query(args.metadata_dir) else "")
+        + (", and who decides a call that waits" if declares_approval(args.metadata_dir) else "")
     )
     return 0
 

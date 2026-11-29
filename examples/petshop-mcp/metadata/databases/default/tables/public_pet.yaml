@@ -60,6 +60,13 @@ select_permissions:
       columns: "*"
       filter: {}
       allow_aggregations: true
+  # A manager decides on the large sales (mcp.yaml, mark_pet_sold), and an
+  # approval is planned as the manager first: the command reads the pet.
+  # No tool is published to `manager`, so nothing else reads through this.
+  - role: manager
+    permission:
+      columns: "*"
+      filter: {}
 # Inventory is managed by staff only.
 insert_permissions:
   - role: staff
@@ -71,6 +78,8 @@ insert_permissions:
         - price
         - status
         - description
+# `status` is left out: a pet is marked sold by the command mark_pet_sold and
+# by nothing else, so the approval on that tool cannot be routed around.
 update_permissions:
   - role: staff
     permission:
@@ -78,10 +87,32 @@ update_permissions:
         - name
         - category_id
         - price
-        - status
         - description
       filter: {}
       check: {}
+# What only a command may write: mark_pet_sold sets `status` to sold, on a
+# pet that is not sold yet. No generic tool sees this permission.
+command_update_permissions:
+  - role: staff
+    permission:
+      columns:
+        - status
+      filter:
+        status:
+          _neq: sold
+      check:
+        status:
+          _eq: sold
+  - role: manager
+    permission:
+      columns:
+        - status
+      filter:
+        status:
+          _neq: sold
+      check:
+        status:
+          _eq: sold
 delete_permissions:
   - role: staff
     permission:

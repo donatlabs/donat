@@ -1,0 +1,41 @@
+# Selling a pet is one operation, and the only way pet.status becomes `sold`:
+# staff's ordinary update permission does not include `status`, and only this
+# command's own permission on `pet` (command_update_permissions) may set it.
+- name: mark_pet_sold
+  source: default
+  # `manager` approves the large sales; an approval is planned under the
+  # manager's own session first, so a manager must be able to make the call.
+  permissions:
+    - role: staff
+    - role: manager
+  arguments:
+    - { name: pet_id, type: int! }
+    - { name: price, type: decimal! }
+  steps:
+    - name: pet
+      select_one:
+        table: { schema: public, name: pet }
+        by: { id: { arg: pet_id } }
+        returning: [id, name, price, status]
+        require_found: true
+    # The price the sale names is the price the pet is listed at, so the
+    # approval condition over the argument is a condition over the pet.
+    - name: sale_is_valid
+      assert:
+        rule: can_sell_pet
+        with:
+          status: { step: pet, column: status }
+          listed: { step: pet, column: price }
+          stated: { arg: price }
+    - name: sold
+      update:
+        table: public.pet
+        where: { id: { arg: pet_id } }
+        set: { status: { literal: sold } }
+        returning: [id, name, price, status]
+        require_affected: true
+  result:
+    pet_id: { step: sold, column: id }
+    name: { step: sold, column: name }
+    price: { step: sold, column: price }
+    status: { step: sold, column: status }

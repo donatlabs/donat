@@ -18,8 +18,8 @@ main example; only the served surface differs.
 
 `POST /mcp` speaks JSON-RPC 2.0 over HTTP: `initialize`, `tools/list`, and
 `tools/call`. The separate [`metadata/mcp.yaml`](metadata/mcp.yaml) is an
-explicit publication list: it exposes a curated catalogue search plus three
-staff-only inventory operations. A tracked table or saved GraphQL query is not
+explicit publication list: it exposes a curated catalogue search, three
+staff-only inventory operations and the sale of a pet. A tracked table or saved GraphQL query is not
 agent-visible unless that file names it. Tool calls still run through the
 normal GraphQL planner, so a tool never bypasses a role, row filter, allowlist,
 or column permission.
@@ -29,7 +29,8 @@ or column permission.
 | `catalogue_search` | `anonymous`, `customer`, `staff` | The pets the caller may see, in catalogue order |
 | `inventory_lookup` | `staff` | Search the inventory with a filter and an order |
 | `inventory_create` | `staff` | Add a pet |
-| `inventory_update` | `staff` | Change the pets a filter matches |
+| `inventory_update` | `staff` | Change the pets a filter matches — never their `status` |
+| `mark_pet_sold` | `staff` | Sell one pet at its listed price; at 400 dollars or more the sale [waits for a manager](#what-waits-for-a-manager) |
 
 A tool name is letters, digits and underscores, at most 64 characters. A dot is
 valid MCP, but one major client's API refuses a name that has one and another
@@ -55,7 +56,7 @@ metadata/
     examples/
       available-pets.md           # customer  -> catalogue_search
       sold-pets.md                # staff     -> inventory_lookup
-      mark-pet-sold.md            # staff     -> inventory_update
+      mark-pet-sold.md            # staff     -> mark_pet_sold
       add-pet.md                  # staff     -> inventory_create
     knowledge_test.yaml           # the tests beside them
 ```
@@ -137,7 +138,7 @@ would refuse never reaches an agent. The agent is given the question, the
 tool, the arguments and the tags — and, as `notes`, whatever is written under
 the front matter, to every role the file names:
 [`mark-pet-sold.md`](metadata/knowledge/examples/mark-pet-sold.md) says there
-why its `where` is on the id. A caveat about one call belongs under its
+why the sale names the pet's id and its listed price. A caveat about one call belongs under its
 example; something an agent should know whether or not it finds that example
 is a rule.
 
@@ -221,7 +222,7 @@ What that block does, and what it cannot be made to do:
   `catalogue_search`, or `query_cube` — which asks for one of
   [the shop's numbers](#the-shops-numbers) and is proven, like a worked
   example that names it, against the cubes `staff` may query.
-  `inventory_create` and `inventory_update` are published
+  `inventory_create`, `inventory_update` and `mark_pet_sold` are published
   to `staff` and are refused all the same — a remembered "show the sold pets"
   must never come back as the call that marks them sold. An analyst may still
   write an example that names such a tool, as
@@ -395,6 +396,70 @@ not published to, is given no number and no cube.
 [`public_order_item_test.yaml`](metadata/databases/default/tables/public_order_item_test.yaml)
 says the same about the table the cube is over.
 
+## What waits for a manager
+
+"Marking a pet sold at 400 dollars or more needs a manager." "Staff's
+assistant may show what a change would do before making it." Each sentence is
+one entry in [`metadata/mcp.yaml`](metadata/mcp.yaml), with the threshold in
+[`metadata/rules.yaml`](metadata/rules.yaml):
+
+```yaml
+tools:
+  - name: mark_pet_sold
+    source:
+      saved_query: { collection: agent, query: MarkPetSold }
+    permissions: [staff]
+    approval:
+      by: [manager]
+      when:
+        rule: sale_needs_a_manager      # price >= 400.00
+        with:
+          price: { arg: price }
+
+preview:
+  permissions: [staff]
+```
+
+A sale of Rex (350.00) is made at once. A sale of Bella (420.00) is not made:
+the assistant is answered with a request id and the time it waits until, and
+the sale is kept in `donat.approval_request`, a table the engine owns. A
+manager's assistant is listed three tools no file declares —
+`list_pending_calls`, `approve_call` and `reject_call` — and staff's one more,
+`list_my_calls`, which says what became of each sale they asked for. An
+approved sale is made **once, as the member of staff who asked**, under their
+permissions, and checked again first: the tool still published to them, the
+manager still allowed to make the sale. The person who asked never decides
+their own sale, even holding the manager role. A request nobody decides
+expires after seven days.
+
+**The condition is only as good as the argument.** `when` reads the call's
+`price`, not the pet. So the sale is the command
+[`mark_pet_sold`](metadata/commands.yaml), whose guard `can_sell_pet` refuses a
+sale that names any price but the one the pet is listed at — a sale of Bella
+"at 1 dollar", to stay under the threshold, changes nothing.
+
+**There is one way to sell a pet.** An approval supervises one tool. Were
+`inventory_update` still able to set `status`, the assistant would sell Bella
+through it and no manager would hear of it. So staff's ordinary update
+permission on `pet` leaves `status` out, and only the command's own
+`command_update_permissions` may set it.
+
+**A preview runs the sale and undoes it.** `preview_call` runs a staff tool's
+write exactly as the call would, as the caller, in a transaction that is
+rolled back, and answers with what the call would return, how many rows it
+would change in each table, and whether it would wait for a manager. A number
+drawn from a sequence is still spent; nothing else of it is kept.
+
+**The tests sit beside the declaration.** [`mcp_test.yaml`](metadata/mcp_test.yaml)
+previews a sale and finds nothing sold, sells Rex at once, refuses Bella "at
+1 dollar", has a manager
+approve Bella's sale and Alice see what it returned, refuses Alice approving
+her own sale as a manager, refuses a second approval, carries a rejection's
+reason back to Alice, records as failed a sale whose price changed while it
+waited, and refuses `inventory_update` setting `status`. The person who
+operates the shop reads and clears the kept requests from the command line
+(`donat approvals list`, `donat approvals forget`).
+
 ## Auth
 
 The MCP request carries the same auth as the rest of the engine: a verified
@@ -534,6 +599,28 @@ curl -s localhost:8080/mcp \
 ```
 
 The same call with a `customer` token returns only that customer's own lines.
+
+Sell Bella as a member of staff, and approve the sale as a manager. A request
+for approval belongs to a person, so both tokens carry a user id:
+
+```bash
+ALICE=$(../mint-token.sh staff alice)
+CAROL=$(../mint-token.sh manager carol)
+curl -s localhost:8080/mcp \
+  -H 'content-type: application/json' \
+  -H "authorization: Bearer $ALICE" \
+  -d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{
+        "name":"mark_pet_sold", "arguments":{"pet_id":2,"price":420.00}}}'
+# result.structuredContent: {"approval":{"id":"<request id>","status":"pending",
+#   "by":["manager"],"condition":"the pet is sold at 400 dollars or more",
+#   "expires_at":"<seven days from now>"}}
+curl -s localhost:8080/mcp \
+  -H 'content-type: application/json' \
+  -H "authorization: Bearer $CAROL" \
+  -d '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{
+        "name":"approve_call", "arguments":{"id":"<request id>"}}}'
+# result.structuredContent: {"id":"<request id>","status":"executed"}
+```
 
 A mutating call under a role without permission is absent from discovery and
 returns `isError: true` if called directly; it writes nothing.

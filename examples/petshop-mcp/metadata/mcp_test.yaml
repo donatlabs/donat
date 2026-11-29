@@ -88,15 +88,14 @@ tests:
                   path: stored_queries/38c390ab-ecbd-8a01-ac88-36ea8cc2b980
                   score: 10
                 - nl_query: Mark pet 4 as sold.
-                  tool: inventory_update
-                  arguments:
-                    where: { id: { _eq: 4 } }
-                    set: { status: sold }
-                    returning: [id, name, status]
+                  tool: mark_pet_sold
+                  arguments: { pet_id: 4, price: 120.00 }
                   tags: inventory
                   notes: >-
-                    Name the pet by its id. Two pets may share a name, and a
-                    `where` on the name would mark every one of them sold.
+                    Name the pet by its id, and the price it is listed at: look it up with
+                    `inventory_lookup` first. A sale that names another price is refused and
+                    nothing changes. A sale at 400 dollars or more is not made at once: it waits
+                    for a manager, and `list_my_calls` says what became of it.
                   source: user
                   path: knowledge/examples/mark-pet-sold.md
                   score: 1
@@ -305,15 +304,14 @@ tests:
                   path: knowledge/examples/sold-pets.md
                   score: 10
                 - nl_query: Mark pet 4 as sold.
-                  tool: inventory_update
-                  arguments:
-                    where: { id: { _eq: 4 } }
-                    set: { status: sold }
-                    returning: [id, name, status]
+                  tool: mark_pet_sold
+                  arguments: { pet_id: 4, price: 120.00 }
                   tags: inventory
                   notes: >-
-                    Name the pet by its id. Two pets may share a name, and a
-                    `where` on the name would mark every one of them sold.
+                    Name the pet by its id, and the price it is listed at: look it up with
+                    `inventory_lookup` first. A sale that names another price is refused and
+                    nothing changes. A sale at 400 dollars or more is not made at once: it waits
+                    for a manager, and `list_my_calls` says what became of it.
                   source: user
                   path: knowledge/examples/mark-pet-sold.md
                   score: 1
@@ -498,3 +496,626 @@ tests:
         expect:
           - role: staff
             stored: 1
+
+  # ------------------------------------------------------------------
+  # What waits for a manager. mcp.yaml says "marking a pet sold at 400
+  # dollars or more needs a manager" (`approval:` on mark_pet_sold) and "staff's
+  # assistant may show what a change would do before making it" (`preview:`).
+  # Rex is listed at 350.00 and sells at once; Bella is listed at 420.00, so
+  # selling her waits. A request's id and expiry are the engine's to choose:
+  # a step captures them (`capture:`) and a later step names them.
+
+  - name: staff's assistant previews a sale and nothing is sold
+    steps:
+      - description: >-
+          The sale runs as staff, under staff's permissions, and is undone:
+          the preview says what it would return and what it would change.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: preview_call
+            arguments:
+              tool: mark_pet_sold
+              arguments: { pet_id: 1, price: 350.00 }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              tool: mark_pet_sold
+              committed: false
+              result:
+                mark_pet_sold: { pet_id: 1, name: Rex, price: 350.00, status: sold }
+              changes:
+                - { table: pet, inserted: 0, updated: 1, deleted: 0 }
+              approval: null
+      - sql: select status from pet where id = 1
+        expect:
+          - status: available
+
+  - name: a sale under 400 is made at once
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: mark_pet_sold
+            arguments: { pet_id: 1, price: 350.00 }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              mark_pet_sold: { pet_id: 1, name: Rex, price: 350.00, status: sold }
+      - sql: select status from pet where id = 1
+        expect:
+          - status: sold
+      # Nothing waits for a manager.
+      - sql: select count(*)::int as requests from donat.approval_request
+        expect:
+          - requests: 0
+
+  - name: a sale that names a price under 400 to avoid a manager is refused
+    steps:
+      - description: >-
+          The condition reads the price the sale names, and the command's
+          guard holds that price to the one Bella is listed at: a sale "at 1
+          dollar" does not wait, it is refused, and nothing is sold.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: mark_pet_sold
+            arguments: { pet_id: 2, price: 1.00 }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: true
+      - sql: select p.status, (select count(*)::int from donat.approval_request) as requests from pet p where p.id = 2
+        expect:
+          - { status: available, requests: 0 }
+
+  - name: a sale of 400 or more waits, and a manager approves it
+    steps:
+      - description: >-
+          Alice's assistant asks. The sale is not made: the answer is a
+          request id and the time it waits until.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: mark_pet_sold
+            arguments: { pet_id: 2, price: 420.00 }
+        capture:
+          call_id: /result/structuredContent/approval/id
+          expires_at: /result/structuredContent/approval/expires_at
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              approval:
+                id: ${call_id}
+                status: pending
+                by: [manager]
+                condition: the pet is sold at 400 dollars or more
+                expires_at: ${expires_at}
+      - sql: select status from pet where id = 2
+        expect:
+          - status: available
+      - description: Carol, a manager, is shown what waits for her, and who asked.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: list_pending_calls
+            arguments: {}
+        capture:
+          requested_at: /result/structuredContent/calls/0/requested_at
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              calls:
+                - id: ${call_id}
+                  tool: mark_pet_sold
+                  arguments: { pet_id: 2, price: 420.00 }
+                  requested_by: { role: staff, subject: alice }
+                  requested_at: ${requested_at}
+                  expires_at: ${expires_at}
+                  condition: the pet is sold at 400 dollars or more
+      - description: >-
+          She approves it. The sale is made now, once, as Alice: the manager
+          is told it was made, not what it returned.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: approve_call
+            arguments: { id: "${call_id}" }
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              id: ${call_id}
+              status: executed
+      - sql: select status from pet where id = 2
+        expect:
+          - status: sold
+      - description: Alice's assistant sees what became of it, and what the sale returned.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 4
+          method: tools/call
+          params:
+            name: list_my_calls
+            arguments: {}
+        capture:
+          decided_at: /result/structuredContent/calls/0/decided_at
+        response:
+          jsonrpc: "2.0"
+          id: 4
+          result:
+            isError: false
+            structuredContent:
+              calls:
+                - id: ${call_id}
+                  tool: mark_pet_sold
+                  arguments: { pet_id: 2, price: 420.00 }
+                  status: executed
+                  requested_at: ${requested_at}
+                  expires_at: ${expires_at}
+                  decided_at: ${decided_at}
+                  decided_by: { role: manager, subject: carol }
+                  rejection: null
+                  result:
+                    mark_pet_sold: { pet_id: 2, name: Bella, price: 420.00, status: sold }
+                  error: null
+
+  - name: the member of staff who asked cannot approve it, even as a manager
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: mark_pet_sold
+            arguments: { pet_id: 2, price: 420.00 }
+        capture:
+          call_id: /result/structuredContent/approval/id
+          expires_at: /result/structuredContent/approval/expires_at
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              approval:
+                id: ${call_id}
+                status: pending
+                by: [manager]
+                condition: the pet is sold at 400 dollars or more
+                expires_at: ${expires_at}
+      - description: >-
+          Alice holds the manager role too. Her own request is not listed to
+          her, and approving it is refused: the person who asks is never the
+          person who decides.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: list_pending_calls
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              calls: []
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: approve_call
+            arguments: { id: "${call_id}" }
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: true
+      - sql: select p.status, r.status as request from pet p, donat.approval_request r where p.id = 2
+        expect:
+          - { status: available, request: pending }
+
+  - name: a call is decided once, and a second approval is refused
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: mark_pet_sold
+            arguments: { pet_id: 2, price: 420.00 }
+        capture:
+          call_id: /result/structuredContent/approval/id
+          expires_at: /result/structuredContent/approval/expires_at
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              approval:
+                id: ${call_id}
+                status: pending
+                by: [manager]
+                condition: the pet is sold at 400 dollars or more
+                expires_at: ${expires_at}
+      - description: Carol approves it, and the sale is made.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: approve_call
+            arguments: { id: "${call_id}" }
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              id: ${call_id}
+              status: executed
+      # Approving it again, by her or by another manager, is refused: a call
+      # is decided once and made once.
+      - for: [carol, dave]
+        do:
+          - url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: manager
+              X-Donat-User-Id: ${item}
+            body:
+              jsonrpc: "2.0"
+              id: 3
+              method: tools/call
+              params:
+                name: approve_call
+                arguments: { id: "${call_id}" }
+            response:
+              jsonrpc: "2.0"
+              id: 3
+              result:
+                isError: true
+      # The sale was made once.
+      - sql: select p.status, r.status as request from pet p, donat.approval_request r where p.id = 2
+        expect:
+          - { status: sold, request: executed }
+
+  - name: a rejected sale is not made, and the person who asked is told why
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: mark_pet_sold
+            arguments: { pet_id: 2, price: 420.00 }
+        capture:
+          call_id: /result/structuredContent/approval/id
+          expires_at: /result/structuredContent/approval/expires_at
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              approval:
+                id: ${call_id}
+                status: pending
+                by: [manager]
+                condition: the pet is sold at 400 dollars or more
+                expires_at: ${expires_at}
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: reject_call
+            arguments:
+              id: "${call_id}"
+              reason: Bella is promised to a breeder; do not sell her this week.
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              id: ${call_id}
+              status: rejected
+      - sql: select status from pet where id = 2
+        expect:
+          - status: available
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: list_my_calls
+            arguments: { id: "${call_id}" }
+        capture:
+          requested_at: /result/structuredContent/calls/0/requested_at
+          decided_at: /result/structuredContent/calls/0/decided_at
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              calls:
+                - id: ${call_id}
+                  tool: mark_pet_sold
+                  arguments: { pet_id: 2, price: 420.00 }
+                  status: rejected
+                  requested_at: ${requested_at}
+                  expires_at: ${expires_at}
+                  decided_at: ${decided_at}
+                  decided_by: { role: manager, subject: carol }
+                  rejection: Bella is promised to a breeder; do not sell her this week.
+                  result: null
+                  error: null
+      - description: A rejected call is decided; approving it now is refused.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 4
+          method: tools/call
+          params:
+            name: approve_call
+            arguments: { id: "${call_id}" }
+        response:
+          jsonrpc: "2.0"
+          id: 4
+          result:
+            isError: true
+      - sql: select status from pet where id = 2
+        expect:
+          - status: available
+
+  - name: a sale at a price that changed while it waited is refused when it runs
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: mark_pet_sold
+            arguments: { pet_id: 2, price: 420.00 }
+        capture:
+          call_id: /result/structuredContent/approval/id
+          expires_at: /result/structuredContent/approval/expires_at
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              approval:
+                id: ${call_id}
+                status: pending
+                by: [manager]
+                condition: the pet is sold at 400 dollars or more
+                expires_at: ${expires_at}
+      # Bella is re-priced while the sale waits.
+      - sql: update pet set price = 450.00 where id = 2
+      - description: >-
+          The manager approves the sale as it was asked, at 420.00. It runs
+          as Alice and the command's guard refuses it: nothing is sold, and
+          it will not run again.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: approve_call
+            arguments: { id: "${call_id}" }
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: true
+      - sql: select status, price::text from pet where id = 2
+        expect:
+          - { status: available, price: "450.00" }
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: list_my_calls
+            arguments: { status: failed }
+        capture:
+          requested_at: /result/structuredContent/calls/0/requested_at
+          decided_at: /result/structuredContent/calls/0/decided_at
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              calls:
+                - id: ${call_id}
+                  tool: mark_pet_sold
+                  arguments: { pet_id: 2, price: 420.00 }
+                  status: failed
+                  requested_at: ${requested_at}
+                  expires_at: ${expires_at}
+                  decided_at: ${decided_at}
+                  decided_by: { role: manager, subject: carol }
+                  rejection: null
+                  result: null
+                  error:
+                    code: validation-failed
+                    message: command assertion `sale_is_valid` rejected by rule `can_sell_pet`
+
+  - name: staff can no longer mark a pet sold through inventory_update
+    steps:
+      - description: >-
+          `status` is not among the columns staff's ordinary update permission
+          may set, so the generic tool cannot route around the approval.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: inventory_update
+            arguments:
+              where: { id: { _eq: 2 } }
+              set: { status: sold }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: true
+      - sql: select status from pet where id = 2
+        expect:
+          - status: available

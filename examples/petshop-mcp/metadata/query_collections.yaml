@@ -11,3 +11,8 @@
               status
             }
           }
+      - name: MarkPetSold
+        query: |
+          mutation ($pet_id: Int!, $price: Float!) {
+            mark_pet_sold(pet_id: $pet_id, price: $price) { pet_id name price status }
+          }
