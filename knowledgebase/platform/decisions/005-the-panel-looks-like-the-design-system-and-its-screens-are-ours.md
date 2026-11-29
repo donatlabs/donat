@@ -77,9 +77,12 @@ dependencies (charts, code highlighting) whether or not a screen uses them;
 the bundler drops what is not imported, the lockfile does not.
 
 The registry URL that installs the system names the DS Manager account, and
-this repository is public, so it is not committed: `components.json` carries
-no registry, and the install command (system and blocks) comes from the
-`ds-manager` MCP server's `install_commands` when it is needed.
+this repository is public, so the account is not committed: `components.json`
+names the registry `@citrus` with `${DONAT_DS_ACCOUNT}` in its URL, which the
+shadcn CLI expands from the environment. A machine that works on the panel
+sets `DONAT_DS_ACCOUNT` once (shell profile and Claude Code's user `env`);
+without it `shadcn add @citrus/<block>` fails instead of reaching anything.
+The `ds-manager` MCP server's `install_commands` still gives the full command.
 
 ## Amendment, 2026-11-29: blocks are the reference, and a stand declares how a record is presented
 

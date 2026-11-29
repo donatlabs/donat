@@ -158,7 +158,10 @@ markup:
 4. If no block or component fits, say so to the user and propose one; do not
    improvise a look. A visual change to the system itself happens in DS
    Manager and is reinstalled (`components.json`, `src/components/ui`,
-   `src/styles.css` are the system's files — never edited by hand).
+   `src/styles.css` are the system's files — never edited by hand). Blocks
+   are read with `npx shadcn@latest view @citrus/<block>` from `apps/ui`; the
+   registry URL takes the private account from `DONAT_DS_ACCOUNT`, which is
+   set on the machine and never committed.
 
 UI work is handed over as screenshots of every screen through the
 `ui-screenshots` skill (`.claude/skills/ui-screenshots`). See
