@@ -3738,6 +3738,7 @@ mod tests {
             "jwt",
             "jwt_claims_map",
             "mcp_context",
+            "mcp_stored_queries",
             "mcp_tools",
             "migrate",
             "oidc_login",

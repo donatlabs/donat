@@ -1093,6 +1093,15 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // A stored query is kept for a person. The role every unauthenticated
+    // request runs as is nobody in particular, so it may not be one that
+    // stores — and only here are both the role and the declaration known.
+    if let Some(problem) =
+        donat_server::mcp::unauthorized_store_role(&metadata, unauthorized_role.as_deref())
+    {
+        anyhow::bail!("{problem}");
+    }
+
     // The identity provider's own accounts, when a deployment configured a key
     // for them. The declaration ships in the binary; what a deployment says is
     // where the provider is, how to reach it and which role may — see

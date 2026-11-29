@@ -45,11 +45,14 @@ use schema_text::IndexedItem;
 use tools::StoredExample;
 
 mod examples;
+mod memory;
 mod reach;
 mod schema_text;
 mod search;
 mod tools;
 
+pub(crate) use memory::store_problem;
+pub use memory::unauthorized_store_role;
 pub(crate) use tools::{call, tool_defs};
 
 /// The most `get_instructions` returns: the rules one role may read, rendered.

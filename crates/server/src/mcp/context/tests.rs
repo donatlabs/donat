@@ -2478,3 +2478,127 @@ fn two_tables_of_one_name_are_one_model_the_first_sources() {
     assert!(archivist.tables.is_empty());
     assert_eq!(archivist.schema_text, "");
 }
+
+// ------------------------------------------------------------ stored queries
+
+/// The deployment with `store_query` published to `roles`.
+fn storing(roles: &[&str]) -> Metadata {
+    let mut metadata = deployment();
+    metadata.mcp.context.as_mut().expect("context").store_query = Some(
+        serde_json::from_value(json!({ "permissions": roles })).expect("store_query deserializes"),
+    );
+    metadata
+}
+
+/// `catalogs()` with the engine's own table in `source`.
+fn migrated(source: &str) -> HashMap<String, Catalog> {
+    let mut catalogs = catalogs();
+    let catalog = catalogs.entry(source.to_string()).or_insert(Catalog {
+        tables: BTreeMap::new(),
+        functions: BTreeMap::new(),
+    });
+    catalog.tables.insert(
+        "donat.stored_query".to_string(),
+        TableInfo {
+            schema: "donat".to_string(),
+            name: "stored_query".to_string(),
+            relation_kind: RelationKind::Table,
+            columns: vec![column("id", "uuid")],
+            primary_key: vec!["id".to_string()],
+            unique_keys: vec![],
+            foreign_keys: vec![],
+        },
+    );
+    catalogs
+}
+
+#[test]
+fn store_query_needs_its_table_in_the_store_source() {
+    let metadata = storing(&["user"]);
+    assert_eq!(
+        memory::store_problem(&metadata, &catalogs()).as_deref(),
+        Some(
+            "context.store_query needs donat.stored_query in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
+        )
+    );
+    assert_eq!(memory::store_problem(&metadata, &migrated("default")), None);
+
+    // The table is looked for where the pairs are kept, and nowhere else.
+    let mut elsewhere = storing(&["user"]);
+    elsewhere.sources.push(
+        serde_json::from_value(json!({
+            "name": "archive", "kind": "postgres", "configuration": {}, "tables": []
+        }))
+        .expect("source deserializes"),
+    );
+    elsewhere
+        .mcp
+        .context
+        .as_mut()
+        .and_then(|context| context.store_query.as_mut())
+        .expect("store_query")
+        .source = Some("archive".to_string());
+    let mut both = migrated("default");
+    both.insert(
+        "archive".to_string(),
+        Catalog {
+            tables: BTreeMap::new(),
+            functions: BTreeMap::new(),
+        },
+    );
+    assert_eq!(
+        memory::store_problem(&elsewhere, &both).as_deref(),
+        Some(
+            "context.store_query needs donat.stored_query in source `archive`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
+        )
+    );
+    assert_eq!(
+        memory::store_problem(&elsewhere, &migrated("archive")),
+        None
+    );
+
+    // `donat validate` reads one database. A store source it did not read is
+    // not held to anything here: the boot, which reads every source, is.
+    assert_eq!(
+        memory::store_problem(&elsewhere, &migrated("default")),
+        None
+    );
+
+    // A deployment that stores nothing needs no table.
+    assert_eq!(memory::store_problem(&deployment(), &catalogs()), None);
+}
+
+#[test]
+fn store_query_may_not_be_published_to_the_unauthorized_role() {
+    let metadata = storing(&["user"]);
+    let refusal = "context.store_query is published to `user`, the role an unauthenticated request runs as; a stored query belongs to a person";
+    assert_eq!(
+        memory::unauthorized_store_role(&metadata, Some("user")).as_deref(),
+        Some(refusal)
+    );
+    // Another role is the unauthenticated one, or there is none.
+    assert_eq!(
+        memory::unauthorized_store_role(&metadata, Some("viewer")),
+        None
+    );
+    assert_eq!(memory::unauthorized_store_role(&metadata, None), None);
+    // Nothing to refuse where nobody stores.
+    assert_eq!(
+        memory::unauthorized_store_role(&deployment(), Some("user")),
+        None
+    );
+
+    // The matching is a published tool's: an inherited role over a store role
+    // would be handed the tool, so it may not be the unauthenticated one.
+    let mut inherited = storing(&["user"]);
+    inherited.inherited_roles.push(
+        serde_json::from_value(json!({ "role_name": "guest", "role_set": ["user"] }))
+            .expect("inherited role deserializes"),
+    );
+    assert_eq!(
+        memory::unauthorized_store_role(&inherited, Some("guest")).as_deref(),
+        Some(
+            "context.store_query is published to `guest`, the role an unauthenticated request runs as; a stored query belongs to a person"
+        )
+    );
+}
