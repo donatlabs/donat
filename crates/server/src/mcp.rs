@@ -37,6 +37,7 @@ use crate::{gql, state::SharedState};
 mod context;
 mod journal;
 mod metrics;
+pub(crate) mod protocol;
 mod supervision;
 pub(crate) mod tenant_gate;
 
@@ -50,7 +51,9 @@ pub(crate) use supervision::{
 };
 pub use supervision::{spawn_approval_sweep, supervised_write_routes, unauthorized_approval_role};
 
-/// MCP protocol version this server implements.
+/// The legacy revision every fixture pins. The revisions served, and which
+/// era a request is answered in, are `protocol`'s (spec 015).
+#[cfg(test)]
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// HTTP transport header carrying the negotiated MCP protocol version after
 /// initialization.
@@ -465,7 +468,7 @@ pub async fn dispatch(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if let Err((status, code, msg)) = mcp_connection_headers(&headers) {
+    if let Err((status, code, msg)) = mcp_post_connection_headers(&headers) {
         return mcp_json_response(status, rpc_error(Json::Null, code, &msg));
     }
     if let Err(msg) = mcp_connection_header(&headers, state.jwt.as_ref()) {
@@ -546,10 +549,23 @@ pub async fn dispatch(
 
     match json_rpc_non_request_message(&req) {
         Ok(true) => {
-            if !headers.contains_key(MCP_PROTOCOL_VERSION_HEADER) {
+            if let Err(msg) = protocol::notification_version(&headers) {
                 return mcp_json_response(
                     StatusCode::BAD_REQUEST,
-                    rpc_error(Json::Null, -32602, "missing MCP protocol version header"),
+                    rpc_error(Json::Null, -32602, msg),
+                );
+            }
+            // A legacy notification's session id is checked as before; a
+            // modern client's is ignored.
+            if headers
+                .get(MCP_PROTOCOL_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                != Some(protocol::MODERN_VERSION)
+                && let Err(msg) = mcp_session_id_header(&headers)
+            {
+                return mcp_json_response(
+                    StatusCode::BAD_REQUEST,
+                    rpc_error(Json::Null, -32600, &msg),
                 );
             }
             return mcp_empty_response(StatusCode::ACCEPTED);
@@ -581,14 +597,50 @@ pub async fn dispatch(
         }
     };
 
-    if method != "initialize" && !headers.contains_key(MCP_PROTOCOL_VERSION_HEADER) {
-        return mcp_json_response(
-            StatusCode::BAD_REQUEST,
-            rpc_error(Json::Null, -32602, "missing MCP protocol version header"),
-        );
+    // The era decides which checks apply and how the answer is shaped. A
+    // handshake is legacy; any other request is modern when its params carry
+    // the 2026-07-28 `_meta` (spec 015).
+    //
+    // A request that is not modern-shaped has its session id checked first,
+    // as every request had before there were eras: its refusals keep their
+    // order.
+    if !protocol::is_modern_shaped(&req)
+        && let Err(msg) = mcp_session_id_header(&headers)
+    {
+        return mcp_json_response(StatusCode::BAD_REQUEST, rpc_error(Json::Null, -32600, &msg));
     }
+    let era = if method == "initialize" {
+        protocol::Era::Legacy
+    } else {
+        match protocol::classify(&req, method, &headers) {
+            Ok(era) => era,
+            Err(refusal) => return mcp_json_response(refusal.status, refusal.body(id)),
+        }
+    };
+    // A method the modern revision does not have is not found, at the HTTP
+    // level too.
+    let not_found = |id: Json| {
+        let status = if era.is_modern() {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::OK
+        };
+        mcp_json_response(status, rpc_error(id, -32601, "method not found"))
+    };
 
     match method {
+        "ping" if era.is_modern() => not_found(id),
+        "server/discover" if era.is_modern() => {
+            let instructions = {
+                let engine = state.engine.read().await;
+                metrics::initialize_instructions(&engine)
+            };
+            let result = protocol::discover_result(instructions.as_deref());
+            mcp_json_response(
+                StatusCode::OK,
+                rpc_result(id, protocol::envelope(&era, result)),
+            )
+        }
         "ping" => {
             let params = req.get("params").unwrap_or(&Json::Null);
             if let Err(msg) = ping_params_arg(params) {
@@ -603,9 +655,17 @@ pub async fn dispatch(
             // With a `context:` or a `metrics:` section the result says how
             // to use the engine's own tools. It is answered before a session
             // is resolved, so what it says is public.
+            let version = protocol::negotiate_legacy(
+                req.pointer("/params/protocolVersion")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default(),
+            );
             let result = {
                 let engine = state.engine.read().await;
-                initialize_result(metrics::initialize_instructions(&engine).as_deref())
+                initialize_result(
+                    version,
+                    metrics::initialize_instructions(&engine).as_deref(),
+                )
             };
             mcp_json_response(StatusCode::OK, rpc_result(id, result))
         }
@@ -619,9 +679,14 @@ pub async fn dispatch(
                 engine.metadata.mcp.is_configured()
             };
             if !configured {
+                // The six generic tools are the same for every caller.
+                let mut result = json!({ "tools": tool_defs() });
+                if era.is_modern() {
+                    result = protocol::cacheable(result, 300_000, "public");
+                }
                 return mcp_json_response(
                     StatusCode::OK,
-                    rpc_result(id, json!({ "tools": tool_defs() })),
+                    rpc_result(id, protocol::envelope(&era, result)),
                 );
             }
             let session = match gql::resolve_session(&state, &headers).await {
@@ -632,7 +697,15 @@ pub async fn dispatch(
                 }
             };
             let tools = configured_tool_defs(&state, &session).await;
-            mcp_json_response(StatusCode::OK, rpc_result(id, json!({ "tools": tools })))
+            // A role's own list, which changes only with a deploy.
+            let mut result = json!({ "tools": tools });
+            if era.is_modern() {
+                result = protocol::cacheable(result, 60_000, "private");
+            }
+            mcp_json_response(
+                StatusCode::OK,
+                rpc_result(id, protocol::envelope(&era, result)),
+            )
         }
         "tools/call" => {
             let started = crate::journal::CallStart::now();
@@ -646,7 +719,15 @@ pub async fn dispatch(
                     return mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &msg));
                 }
             };
-            let params = req.get("params").cloned().unwrap_or(Json::Null);
+            let mut params = req.get("params").cloned().unwrap_or(Json::Null);
+            if era.is_modern() {
+                params = match protocol::modern_call_params(&params) {
+                    Ok(params) => params,
+                    Err(msg) => {
+                        return mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &msg));
+                    }
+                };
+            }
             // Every call is journalled once, here, under the session that made
             // it — whatever tool answers it, and whatever GraphQL it runs.
             let (result, observed) =
@@ -661,9 +742,12 @@ pub async fn dispatch(
                 observed,
             )
             .await;
-            mcp_json_response(StatusCode::OK, rpc_result(id, result))
+            mcp_json_response(
+                StatusCode::OK,
+                rpc_result(id, protocol::envelope(&era, result)),
+            )
         }
-        _ => mcp_json_response(StatusCode::OK, rpc_error(id, -32601, "method not found")),
+        _ => not_found(id),
     }
 }
 
@@ -921,11 +1005,18 @@ fn json_rpc_response_result_arg(result: &Json) -> Result<(), String> {
 }
 
 fn mcp_connection_headers(headers: &HeaderMap) -> Result<(), (StatusCode, i64, String)> {
-    // Reverse proxies commonly rewrite Host/Origin. Do not make `/mcp`
-    // loopback-only when the other API surfaces are remotely deployable.
     if let Err(msg) = mcp_session_id_header(headers) {
         return Err((StatusCode::BAD_REQUEST, -32600, msg));
     }
+    mcp_post_connection_headers(headers)
+}
+
+/// The connection checks a POST gets before its body is read. The session id
+/// is not among them: a modern request ignores it, so it is checked once the
+/// era is known.
+fn mcp_post_connection_headers(headers: &HeaderMap) -> Result<(), (StatusCode, i64, String)> {
+    // Reverse proxies commonly rewrite Host/Origin. Do not make `/mcp`
+    // loopback-only when the other API surfaces are remotely deployable.
     if let Err(msg) = mcp_protocol_version_header(headers) {
         return Err((StatusCode::BAD_REQUEST, -32602, msg));
     }
@@ -1064,6 +1155,8 @@ fn is_sensitive_mcp_connection_token(token: &str, custom_jwt_header: Option<&str
                 | "cookie"
                 | "early-data"
                 | "host"
+                | "mcp-method"
+                | "mcp-name"
                 | "mcp-protocol-version"
                 | "mcp-session-id"
                 | "origin"
@@ -1176,14 +1269,12 @@ fn mcp_protocol_version_header(headers: &HeaderMap) -> Result<(), String> {
     if !is_mcp_protocol_version_shape(version) {
         return Err("invalid MCP protocol version header".to_string());
     }
-    if version == PROTOCOL_VERSION {
-        Ok(())
-    } else {
-        Err("unsupported MCP protocol version".to_string())
-    }
+    // Whether the version is served depends on the request's era, which is
+    // known only once the body is read (`protocol::classify`).
+    Ok(())
 }
 
-fn is_mcp_protocol_version_shape(version: &str) -> bool {
+pub(crate) fn is_mcp_protocol_version_shape(version: &str) -> bool {
     let bytes = version.as_bytes();
     bytes.len() == 10
         && bytes[0..4].iter().all(u8::is_ascii_digit)
@@ -1860,10 +1951,12 @@ fn list_tools_params_arg(params: &Json) -> Result<(), String> {
         return Err("'params' must be an object".to_string());
     };
     for key in map.keys() {
-        if key != "cursor" {
+        if key != "cursor" && key != "_meta" {
             return Err(unknown_name_error("unknown parameter"));
         }
     }
+    // A client's progress token, or a modern request's own `_meta`.
+    request_meta_arg(map.get("_meta"))?;
     if let Some(cursor) = map.get("cursor") {
         let Some(cursor) = cursor.as_str() else {
             return Err("'cursor' must be a string".to_string());
@@ -1996,7 +2089,7 @@ fn client_capabilities_member(map: &JsonMap<String, Json>) -> Result<(), String>
     Ok(())
 }
 
-fn implementation_member(value: Option<&Json>, key: &str) -> Result<(), String> {
+pub(crate) fn implementation_member(value: Option<&Json>, key: &str) -> Result<(), String> {
     let Some(value) = value else {
         return Err(format!("missing required parameter '{key}'"));
     };
@@ -2004,12 +2097,41 @@ fn implementation_member(value: Option<&Json>, key: &str) -> Result<(), String> 
         return Err(format!("'{key}' must be an object"));
     };
     for member in map.keys() {
-        if !matches!(member.as_str(), "name" | "title" | "version") {
+        if !matches!(
+            member.as_str(),
+            "name" | "title" | "version" | "description" | "websiteUrl" | "icons"
+        ) {
             return Err(unknown_name_error("unknown clientInfo member"));
         }
     }
     required_string_member(map, "name")?;
     required_string_member(map, "version")?;
+    // What 2025-11-25 added to an Implementation.
+    for (member, max) in [("description", 1024), ("websiteUrl", 2048)] {
+        if let Some(value) = map.get(member) {
+            let Some(value) = value.as_str() else {
+                return Err(format!("'{member}' must be a string"));
+            };
+            validate_string_len(value, member, max)?;
+        }
+    }
+    if let Some(icons) = map.get("icons") {
+        let Some(icons) = icons.as_array() else {
+            return Err("'icons' must be an array".to_string());
+        };
+        if icons.len() > 8 {
+            return Err("'icons' must have at most 8 entries".to_string());
+        }
+        if icons.iter().any(|icon| !icon.is_object()) {
+            return Err("'icons' entries must be objects".to_string());
+        }
+        validate_json_shape_budget(
+            map.get("icons").expect("icons exist"),
+            "icons",
+            MCP_MAX_META_DEPTH,
+            MCP_MAX_META_NODES,
+        )?;
+    }
     if let Some(title) = map.get("title") {
         let Some(title) = title.as_str() else {
             return Err("'title' must be a string".to_string());
@@ -2044,9 +2166,9 @@ fn ping_result() -> Json {
 /// The `initialize` result: protocol version, capabilities, server info, and
 /// — when the deployment publishes the context tools or the metric tools —
 /// how to use them.
-fn initialize_result(instructions: Option<&str>) -> Json {
+fn initialize_result(version: &str, instructions: Option<&str>) -> Json {
     let mut result = json!({
-        "protocolVersion": PROTOCOL_VERSION,
+        "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "donat", "version": env!("CARGO_PKG_VERSION") },
     });
@@ -7093,7 +7215,7 @@ mod tests {
 
     #[test]
     fn initialize_result_shape() {
-        let r = initialize_result(None);
+        let r = initialize_result(PROTOCOL_VERSION, None);
         assert_eq!(r["protocolVersion"], json!(PROTOCOL_VERSION));
         assert_eq!(r["serverInfo"]["name"], json!("donat"));
         assert!(r["capabilities"]["tools"].is_object());
@@ -7292,10 +7414,11 @@ mod tests {
         );
         mcp_protocol_version_header(&headers).unwrap();
 
+        // Whether a well-formed version is served is decided once the body
+        // says which era the request speaks (`protocol::classify`).
         let mut headers = HeaderMap::new();
         headers.insert(MCP_PROTOCOL_VERSION_HEADER, "2024-11-05".parse().unwrap());
-        let err = mcp_protocol_version_header(&headers).unwrap_err();
-        assert_eq!(err, "unsupported MCP protocol version");
+        mcp_protocol_version_header(&headers).unwrap();
 
         for version in ["20250618", "2025-6-18", "latest", "2025-06-18-preview"] {
             let mut headers = HeaderMap::new();
@@ -8108,13 +8231,12 @@ mod tests {
         assert_eq!(err.1, -32600);
         assert_eq!(err.2, "forbidden MCP fetch site");
 
+        // A well-formed version passes the connection checks; whether it is
+        // served is the era's question, asked after the body is read.
         let mut headers = HeaderMap::new();
         headers.insert("Host", "localhost".parse().unwrap());
         headers.insert(MCP_PROTOCOL_VERSION_HEADER, "2024-11-05".parse().unwrap());
-        let err = mcp_connection_headers(&headers).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1, -32602);
-        assert_eq!(err.2, "unsupported MCP protocol version");
+        mcp_connection_headers(&headers).unwrap();
 
         let mut headers = HeaderMap::new();
         headers.insert("Host", "localhost".parse().unwrap());

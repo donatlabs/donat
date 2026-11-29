@@ -2905,6 +2905,69 @@ impl Running {
         headers: &[(String, String)],
         add_mcp_protocol: bool,
     ) -> (u16, Json) {
+        let (code, body, _) = self.post_full(path, body, headers, add_mcp_protocol);
+        (code, body)
+    }
+
+    /// A request to `/mcp` as a client of MCP revision 2026-07-28 sends one:
+    /// the per-request `_meta` (version and capabilities, merged under any
+    /// `_meta` the params already carry), `MCP-Protocol-Version: 2026-07-28`,
+    /// `Mcp-Method`, and `Mcp-Name` for the methods that name a target.
+    /// `headers` are added last and override these, so a case can drop or
+    /// change one. Returns the status, the body and the response headers.
+    pub fn post_modern(
+        &self,
+        method: &str,
+        params: Json,
+        headers: &[(String, String)],
+    ) -> (u16, Json, Vec<(String, String)>) {
+        let mut params = match params {
+            Json::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        let mut meta = match params.remove("_meta") {
+            Some(Json::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        meta.entry("io.modelcontextprotocol/protocolVersion".to_string())
+            .or_insert_with(|| json!("2026-07-28"));
+        meta.entry("io.modelcontextprotocol/clientCapabilities".to_string())
+            .or_insert_with(|| json!({}));
+        meta.entry("io.modelcontextprotocol/clientInfo".to_string())
+            .or_insert_with(|| json!({ "name": "conformance", "version": "0" }));
+        params.insert("_meta".to_string(), Json::Object(meta));
+        let name = match method {
+            "tools/call" | "prompts/get" => params.get("name").and_then(Json::as_str),
+            "resources/read" => params.get("uri").and_then(Json::as_str),
+            _ => None,
+        }
+        .map(str::to_string);
+        let body =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": Json::Object(params) });
+        let mut all = vec![
+            ("MCP-Protocol-Version".to_string(), "2026-07-28".to_string()),
+            ("Mcp-Method".to_string(), method.to_string()),
+        ];
+        if let Some(name) = name {
+            all.push(("Mcp-Name".to_string(), name));
+        }
+        for (k, v) in headers {
+            all.retain(|(existing, _)| !existing.eq_ignore_ascii_case(k));
+            all.push((k.clone(), v.clone()));
+        }
+        // An empty value drops the header: how a case sends a request without one.
+        all.retain(|(_, v)| !v.is_empty());
+        self.post_full("/mcp", &body, &all, false)
+    }
+
+    /// `post`, with the response headers (lower-cased names).
+    pub fn post_full(
+        &self,
+        path: &str,
+        body: &Json,
+        headers: &[(String, String)],
+        add_mcp_protocol: bool,
+    ) -> (u16, Json, Vec<(String, String)>) {
         if path == "/v1/query" || path == "/v2/query" || path == "/v1/metadata" {
             // Admin-API paths are applied in-harness rather than POSTed.
             // Before the engine starts they accumulate into the boot
@@ -2914,7 +2977,7 @@ impl Running {
             // metadata (a no-op against the running engine) and return the
             // success body the fixture asserts.
             self.apply_doc(body);
-            return (200, json!({"message": "success"}));
+            return (200, json!({"message": "success"}), Vec::new());
         }
         self.ensure_engine();
         let headers = merge_request_headers(&self.request_headers, headers.to_vec());
@@ -2941,9 +3004,14 @@ impl Running {
         }
         let resp = req.send().expect("http request failed");
         let code = resp.status().as_u16();
+        let response_headers = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
         let text = resp.text().unwrap_or_default();
         let body = serde_json::from_str(&text).unwrap_or(Json::String(text));
-        (code, body)
+        (code, body, response_headers)
     }
 
     /// A fixture's request headers, plus whatever the suite adds to every
@@ -3890,6 +3958,7 @@ mod tests {
             "mcp_journal",
             "mcp_metrics",
             "mcp_oauth",
+            "mcp_protocol",
             "mcp_stored_queries",
             "mcp_supervision",
             "mcp_tools",
