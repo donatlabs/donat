@@ -103,6 +103,8 @@ Name the primitive **before** you write anything.
 | "when someone asks X, the assistant should …" | a knowledge example: the question, and the published tool call that answers it |
 | "show revenue by month" / "how many orders per status" | a cube in `cubes.yaml`, published by `metrics:` — not a knowledge rule about how to add rows up, and not a saved aggregate query per question |
 | "revenue is quantity times price" | a generated column in a migration, then a `sum` measure over it — a cube holds no expression |
+| "the assistant must ask a manager before …" / "a refund over 5,000 needs a manager" | `approval: { by, when }` on that published tool in `mcp.yaml`, with the threshold as a rule in `rules.yaml` — never a status column, an approvals table and a process of your own; and the tool must be the only route to that write |
+| "show me what it would do first" | `preview:` in `mcp.yaml`, naming the roles — `preview_call` runs the call and rolls it back |
 | "the assistant should remember what worked" | `context.store_query.permissions` in `mcp.yaml`, naming the roles — never a table, a role and a tool of your own, and never shared between people at run time |
 | "attach a document to it" | a file column plus `storage.yaml` |
 | "show total including tax on the record" | a computed field |

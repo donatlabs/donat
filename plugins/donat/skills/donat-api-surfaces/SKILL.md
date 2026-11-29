@@ -1,6 +1,6 @@
 ---
 name: donat-api-surfaces
-description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), or deciding which surfaces to mount.
+description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), making an agent's call wait for a person's approval or letting it preview a change, or deciding which surfaces to mount.
 ---
 
 # GraphQL, REST and MCP
@@ -616,6 +616,169 @@ tests:
         response: { jsonrpc: "2.0", id: 1, result: { isError: true } }
 ```
 
+### What waits for a person: `approval:` and `preview:`
+
+"A sale of 400 dollars or more needs a manager" and "the assistant may show
+what a change would do before making it" are not a process, an approvals
+table, a status column or a tool of your own. Each is one entry in `mcp.yaml`:
+
+| The business says | You declare |
+|---|---|
+| "Staff's assistant may show what a change would do first." | `preview: { permissions: [staff] }` |
+| "Every refund needs a manager." | `approval: { by: [manager] }` on the refund tool |
+| "A refund over 5,000 needs a manager." | `approval: { by: [manager], when: { rule: refund_needs_a_manager, with: { amount: { arg: amount } } } }`, and the rule `amount > 5000.00` in `rules.yaml` |
+| "A manager sees what waits for them and approves or rejects it." | nothing more |
+
+The petshop's sale, whole (`examples/petshop-mcp`):
+
+```yaml
+# rules.yaml
+rules:
+  - name: sale_needs_a_manager
+    description: the pet is sold at 400 dollars or more   # what the agent and the manager are told
+    parameters: { price: decimal! }
+    result: bool!
+    expression: "price >= 400.00"
+
+# mcp.yaml
+tools:
+  - name: mark_pet_sold
+    source: { saved_query: { collection: agent, query: MarkPetSold } }   # runs the command
+    permissions: [staff]
+    approval:
+      by: [manager]                   # who decides; never the role that asked
+      when:                           # leave out: every call waits
+        rule: sale_needs_a_manager    # a bool! rule of rules.yaml
+        with:
+          price: { arg: price }       # every parameter, bound to a variable of the saved query
+preview:
+  permissions: [staff]
+```
+
+A call the condition holds for is **not made**. The agent is answered with a
+request id and the time it waits until (seven days), and is told to say so to
+the user. The engine then lists, with no declaration of yours, `list_my_calls`
+to the roles the tool is published to (what became of each request, and what
+an approved call returned) and `list_pending_calls`, `approve_call` and
+`reject_call` to the roles `by` admits. An approved call is made **once, as the
+person who asked**, under their permissions, after the engine proves again
+that the tool is still published to them and that the approver could make the
+call themselves. The person who asked never decides their own call, even
+holding the approver's role, and an approver of another tenant sees nothing.
+`tools/list` adds one sentence to the tool's description saying which calls
+wait.
+
+Three rules decide whether the declaration supervises anything:
+
+- **The condition is only as good as the argument.** `when` reads the call's
+  arguments, never a row: "the price is 400 or more" is about the `price` the
+  agent sent. If nothing binds that argument to the row, the agent sells Bella
+  "at 1 dollar" and no manager hears of it. So publish a **command** whose
+  guard holds the argument to the row — the petshop's `can_sell_pet` asserts
+  that the stated price equals the listed one (`donat-commands`,
+  `donat-rules`) — and supervise the command's saved mutation.
+- **The supervised tool must be the only way to make that write.** Approval
+  supervises one published tool; it is not a permission. If `inventory_update`
+  can still set `pet.status`, the agent uses it and the approval is
+  decoration. Take the column out of the role's ordinary update permission and
+  grant it in `command_update_permissions`, which only the command can use
+  (`donat-tables-and-permissions`). Check every other tool published to the
+  same roles, and GraphQL and REST if they are mounted — `donat validate`
+  does not warn about a second route yet, so this check is yours.
+- **The approver must be able to make the call.** An approval is planned under
+  the approver's own session first, so the approver's role must be in the
+  command's `permissions` and hold what its steps read and write
+  (``approver role `manager` may not make this call`` from `donat validate`
+  says which part is missing). The approver needs no business tool of its own.
+
+What the engine refuses, so do not write it: `when` on a table tool (its
+arguments are a filter and a set — publish a saved mutation), `approval:` on an
+action (it calls outside the database and cannot be run exactly once — publish
+the command that starts the work), on a tool that only reads, or with a `by`
+that admits only the role that asks; the unauthenticated role as requester or
+approver (the engine does not start); a misspelled key (`aproval:` stops the
+load rather than publishing an unsupervised write); and a tracked
+`donat.approval_request`. A rule that must hold **whoever acts** — from any
+client, any tool, a person at a screen — is not `approval:`: it is a command
+guard, or a process `wait` when it is a step of the business
+(`donat-processes`).
+
+**`preview_call` is for "show me first".** It runs a published write — a saved
+mutation or command, a table insert, update or delete — exactly as the call
+would, as the caller, and rolls it back: the answer is what the call would
+return, how many rows it would change per table the caller may read, and
+whether it would wait for approval. What a preview cannot undo: a number drawn
+from a sequence (the real call gets another id), a deployment's own
+non-transactional code (`dblink`, an untrusted-language function), and the
+moment between preview and call — the data may change. An action, a remote
+schema and a file-upload request are refused.
+
+Requests are kept in `donat.approval_request`, which the engine's migrations
+create; decided and expired ones are removed thirty days later. The operator
+reads them with `donat approvals list` and removes one person's with
+`donat approvals forget --subject <s> --confirm <s>` — deploy-time commands,
+nothing over HTTP. With `tenancy.yaml`, they are kept per tenant and erased
+and exported with it.
+
+**The tests are in `mcp_test.yaml`**, beside `mcp.yaml`. The id and times are
+the engine's to choose: an HTTP step captures them with `capture:` (a JSON
+pointer), matches them in its own `response` as `${name}`, and later steps use
+them. Write these cases, each from a fresh stand:
+
+```yaml
+tests:
+  - name: the member of staff who asked cannot approve it, even as a manager
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: staff, X-Donat-User-Id: alice }
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params: { name: mark_pet_sold, arguments: { pet_id: 2, price: 420.00 } }
+        capture:
+          call_id: /result/structuredContent/approval/id
+          expires_at: /result/structuredContent/approval/expires_at
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              approval:
+                id: ${call_id}
+                status: pending
+                by: [manager]
+                condition: the pet is sold at 400 dollars or more
+                expires_at: ${expires_at}
+      - url: /mcp
+        headers: { X-Donat-Role: manager, X-Donat-User-Id: alice }   # same person, the approver's role
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params: { name: approve_call, arguments: { id: "${call_id}" } }
+        response: { jsonrpc: "2.0", id: 2, result: { isError: true } }
+      - sql: select status from pet where id = 2
+        expect: [{ status: available }]
+```
+
+- the call under the threshold is made at once; the one over it waits and
+  writes nothing (a `sql:` step);
+- another person in the approver's role is listed it by `list_pending_calls`,
+  approves it, the write is made, and the requester's `list_my_calls` shows
+  `executed` with the result;
+- the person who asked cannot approve it, even holding the approver's role
+  (`scripts/check_app_tests.py` refuses an `approval:` with no test that calls
+  `approve_call`);
+- a second approval is refused; a rejection is not made and its reason reaches
+  the requester;
+- an argument that does not match the row ("at 1 dollar") is refused, not
+  waved through;
+- the other tool that used to make the write now cannot;
+- with `tenancy.yaml`: an approver of another tenant is listed nothing and
+  cannot approve.
+
 ## The publishing checklist
 
 1. The permission exists and is right — publication does not grant anything.
@@ -635,6 +798,12 @@ tests:
 7. For a number: a cube names its roles and says `rows: own` or `shared` for
    each, `metrics:` publishes the tools to them, and `cubes_test.yaml` proves
    the wrong role gets nothing and a narrower role gets only its own rows.
+8. For a call that waits for a person: the supervised tool is the only way to
+   make its write (a command, and a command-only permission for the column),
+   its condition's arguments are held to the row by the command's guard, and
+   the approver's role is in the command's `permissions`.
+9. `mcp_test.yaml` proves the person who asked cannot approve their own call,
+   even in the approver's role, and that the other route to the write is shut.
 
 ## Files to read
 
@@ -649,4 +818,7 @@ tests:
   and `cubes_test.yaml` beside `cubes.yaml` — one cube, and who gets which
   number from it
 - `examples/petshop/metadata/{query_collections,rest_endpoints}.yaml`
-- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context,mcp_metrics}.rs`
+- `examples/petshop-mcp/metadata/{rules,commands}.yaml` and the `approval:` and
+  `preview:` entries of its `mcp.yaml` — a sale that waits for a manager, with
+  `mcp_test.yaml` beside it
+- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context,mcp_metrics,mcp_supervision}.rs`

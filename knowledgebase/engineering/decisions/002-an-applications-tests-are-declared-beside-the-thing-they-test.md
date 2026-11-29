@@ -80,6 +80,13 @@ Sugar that no test needed — `seed: {table: rows}`, subject-derived
 `select`/`insert`, `run: {command}` — was left out, to be added when a test
 asks for it and with its own test.
 
+A `url` step gained `capture` when a test asked for it (spec 014, the MCP
+petshop's sale that waits for a manager): the request id and expiry are the
+engine's to choose, and a later step has to name them. It is the same
+name-to-JSON-pointer `capture` the `graphql` step has; inside that step's own
+`response`, a member written as exactly `${name}` matches whatever is there
+and binds it, and everything else is still compared exactly.
+
 **The format is data, not a language, and `for` is where that line is.** A
 file is a list of facts — request → response, statement → rows, process →
 terminal — readable top to bottom without executing it in one's head.
@@ -124,6 +131,15 @@ the call that answered it, for the person it was stored for — a grant to
 write, bounded by who reads it back. A metadata directory that declares it
 must hold `mcp_test.yaml` beside `mcp.yaml` with a case; that the case asks as
 another person, and stores a call the tool refuses, is again what the skills
+teach and a reviewer checks.
+
+So is a call that waits for a person, with no baseline (added with
+[[api-surfaces/decisions/019-a-supervised-call-waits-for-a-second-person-and-runs-once-as-the-person-who-asked]]).
+`approval:` on a tool in `mcp.yaml` hands an approver the decision over
+another person's call. Here the gate reads one step further than presence:
+`mcp_test.yaml` must hold a case that calls `approve_call`, because a file
+written for `store_query` would otherwise excuse it. That the case shows the
+person who asked refused, even in the approver's role, is what the skills
 teach and a reviewer checks.
 
 ## Alternatives

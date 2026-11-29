@@ -81,6 +81,27 @@ call a named role cannot reach; what it cannot judge is below.
 - A published tool name with a dot or any character outside letters, digits
   and `_`: some MCP clients refuse it and some drop the tool without a word.
 
+**Calls that wait for a person**, where a tool in `mcp.yaml` declares
+`approval:`. The engine refuses a `by` that admits only the asking role, an
+approver who could not plan the call, `when` on a table tool and approval of
+an action; what it cannot judge is below.
+- A supervised tool whose write another tool can also make: a table tool, a
+  second saved mutation or a command published to the same roles that writes
+  the same table and column without `approval:` — or GraphQL or REST mounted
+  over the same permission. Approval supervises one tool, so the agent takes
+  the other route. The fix is a command and a command-only permission for the
+  column (`command_update_permissions`), with the column taken out of the
+  ordinary permission. `donat validate` does not warn about this yet.
+- A `when` argument nothing binds to the row: the rule reads `price` or
+  `amount` as the agent sent it, and no guard of the command asserts it equals
+  the row's value — so "at 1 dollar" passes under the threshold.
+- An approver role whose holders also ask — a manager who sells — is fine, the
+  engine refuses their own calls; one person holding both roles through one
+  shared login is not, because a subject is a person.
+- No case in `mcp_test.yaml` where the person who asked tries `approve_call`
+  in the approver's role and is refused, or none showing the other route to
+  the write is shut.
+
 **Numbers**, where `cubes.yaml` exists. The engine already refuses a cube
 that reaches a column a listed role cannot select, and a `rows:` that
 disagrees with the role's filter; what it cannot judge is below.

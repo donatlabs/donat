@@ -74,5 +74,16 @@ shown a stored pair; a knowledge example whose `source` passes for
 agent-written, or is the dump's marker respelled — the loader refuses only
 the exact labels `agent` and `stored query`.
 
+**What waits for a person** (`approval:` on a tool in `mcp.yaml`). The engine
+refuses a `by` that admits only the asking role, an approver who could not
+plan the call, `when` on a table tool, approval of an action and the
+unauthenticated role; it cannot see a second route to the same write. High: a
+supervised tool whose table and column another unsupervised route can also
+write — a table tool or another saved mutation for the same roles, or mounted
+GraphQL/REST over the same permission — so the agent takes that route; a
+`when` argument no command guard binds to the row ("at 1 dollar" passes under
+the threshold). Medium: no `mcp_test.yaml` case where the person who asked
+calls `approve_call` in the approver's role and is refused.
+
 Finish by running `donat validate --metadata-dir <dir>` if a migrated database
 is reachable, and paste its output verbatim.

@@ -193,6 +193,14 @@ tests:
         headers: { X-Donat-Role: anonymous }
         query: { query: "{ customer { id } }" }
         response: { errors: [ … ] }
+      - url: /mcp                                        # a value the engine chose: capture it
+        headers: { X-Donat-Role: staff, X-Donat-User-Id: alice }
+        body: { jsonrpc: "2.0", id: 1, method: tools/call, params: { name: mark_pet_sold, arguments: { pet_id: 2, price: 420.00 } } }
+        capture: { call_id: /result/structuredContent/approval/id }   # name → JSON pointer
+        response:                                        # exact, but `${call_id}` matches what is there
+          jsonrpc: "2.0"
+          id: 1
+          result: { isError: false, structuredContent: { approval: { id: "${call_id}", status: pending, … } } }
       - for:                                             # a table: the same steps, one row per example
           - { role: customer, field: update_orders }
           - { role: staff, field: update_refund }
