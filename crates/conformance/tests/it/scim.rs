@@ -240,3 +240,175 @@ fn scim_is_not_served_without_its_declaration() {
     let (status, _, _, body) = scim(&s, "GET", "/Users", Some("provisioner"), None);
     assert_eq!(status, 404, "{body}");
 }
+
+#[test]
+fn what_providers_send_is_read_as_they_mean_it() {
+    let s = served("scim_providers");
+    let mut db = postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect");
+    // A row the operator wrote in mixed case, with a single sign-on id that
+    // has to be percent-encoded in a path.
+    db.batch_execute(
+        "INSERT INTO donat.auth_user (user_id, user_email, user_alias) \
+         VALUES ('google-oauth2|42', 'Mixed.Case@Example.com', 'Mixed')",
+    )
+    .expect("seed a person");
+
+    // Found whatever the case, and a new one with that address is a conflict.
+    let (status, found) = provider(
+        &s,
+        "GET",
+        "/Users?filter=userName%20eq%20%22mixed.case%40example.com%22",
+        None,
+    );
+    assert_eq!(
+        (status, found["totalResults"].clone()),
+        (200, json!(1)),
+        "{found}"
+    );
+    assert_eq!(
+        found["Resources"][0]["meta"]["location"],
+        json!("/scim/v2/Users/google-oauth2%7C42")
+    );
+    let (status, _) = provider(
+        &s,
+        "POST",
+        "/Users",
+        Some(json!({ "userName": "MIXED.case@example.com" })),
+    );
+    assert_eq!(status, 409);
+
+    // The encoded id reaches the row.
+    let (status, one) = provider(&s, "GET", "/Users/google-oauth2%7C42", None);
+    assert_eq!(
+        (status, one["displayName"].clone()),
+        (200, json!("Mixed")),
+        "{one}"
+    );
+
+    // A mail beside the sign-in name does not re-address the person, and a
+    // schema-prefixed path is the attribute it names.
+    let (status, patched) = provider(
+        &s,
+        "PATCH",
+        "/Users/google-oauth2%7C42",
+        Some(json!({ "Operations": [
+            { "op": "replace", "path": "emails[type eq \"work\"].value", "value": "someone.else@example.com" },
+            { "op": "replace", "path": "urn:ietf:params:scim:schemas:core:2.0:User:active", "value": false }
+        ] })),
+    );
+    assert_eq!(status, 200, "{patched}");
+    assert_eq!(patched["userName"], json!("Mixed.Case@Example.com"));
+    assert_eq!(patched["active"], json!(false));
+
+    // A replacement that leaves `active` out does not unblock anybody.
+    let (status, replaced) = provider(
+        &s,
+        "PUT",
+        "/Users/google-oauth2%7C42",
+        Some(json!({ "userName": "mixed.case@example.com", "displayName": "Mixed Case" })),
+    );
+    assert_eq!(
+        (status, replaced["active"].clone()),
+        (200, json!(false)),
+        "{replaced}"
+    );
+
+    // An address the table would refuse is a bad value, not a refusal of the role.
+    let (status, bad) = provider(
+        &s,
+        "POST",
+        "/Users",
+        Some(json!({ "userName": "a@b@c.org" })),
+    );
+    assert_eq!(
+        (status, bad["scimType"].clone()),
+        (400, json!("invalidValue")),
+        "{bad}"
+    );
+
+    // Without a session: 401, and how to authenticate.
+    let response = reqwest::blocking::Client::new()
+        .get(format!("{}/scim/v2/Users", s.base_url()))
+        .send()
+        .expect("send");
+    assert_eq!(response.status().as_u16(), 401);
+    assert_eq!(
+        response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+    let (status, _, _, schema) = scim(
+        &s,
+        "GET",
+        "/Schemas/urn:ietf:params:scim:schemas:core:2.0:User",
+        None,
+        None,
+    );
+    assert_eq!((status, schema["name"].clone()), (200, json!("User")));
+}
+
+#[test]
+fn every_provisioning_call_is_journalled() {
+    let s = Suite::new("scim_journal").start();
+    s.setup_v1q("scim/setup.yaml");
+    s.set_scim(json!({ "role": "provisioner" }));
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<donat_metadata::McpMetadata>(
+            "journal:\n  permissions:\n    - { role: operator, rows: shared }\n",
+        )
+        .expect("mcp.yaml parses"),
+    );
+    let (status, _) = provider(
+        &s,
+        "POST",
+        "/Users",
+        Some(json!({ "userName": "ada@example.com" })),
+    );
+    assert_eq!(status, 201);
+    let (status, _) = provider(&s, "GET", "/Users/nobody", None);
+    assert_eq!(status, 404);
+
+    // The journal is written in batches; wait for both rows.
+    let mut db = postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect");
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = db
+            .query(
+                "SELECT surface, operation, role, status FROM donat.call_log ORDER BY started_at, id",
+                &[],
+            )
+            .expect("read the journal")
+            .iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3)))
+            .collect::<Vec<_>>();
+        if rows.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let scim: Vec<_> = rows
+        .iter()
+        .filter(|row| row.1.starts_with("scim "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        scim,
+        vec![
+            (
+                "rest".to_string(),
+                "scim POST /Users".to_string(),
+                "provisioner".to_string(),
+                "ok".to_string()
+            ),
+            (
+                "rest".to_string(),
+                "scim GET /Users/{id}".to_string(),
+                "provisioner".to_string(),
+                "refused".to_string()
+            ),
+        ],
+        "{rows:?}"
+    );
+}

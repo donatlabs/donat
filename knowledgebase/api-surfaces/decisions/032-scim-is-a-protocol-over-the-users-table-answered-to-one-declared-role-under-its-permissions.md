@@ -72,6 +72,19 @@ unauthorized role. The routes are listed in `/scim/v2/ServiceProviderConfig`
 as what they are: no groups, no bulk, no sort, no password change, no ETags,
 and `filter` limited to `userName eq` and `id eq`. `externalId` is not kept: providers match people by `userName`.
 
+**What the deployment must bound, and what the engine adds.** A permission
+with `filter: {}` hands the provider every row, operators' included, and a
+provider that can re-address an operator's row can recover its password at
+the new address. So the provider's permissions are bounded to the people it
+manages: the default deployment shows how, and its app test proves the
+refusal. On top of the permissions, the engine:
+
+- matches addresses case-insensitively;
+- makes creations of one address take turns on a replica;
+- never lets a PATCH's `emails` re-address a person (only `userName` does);
+- never lets sign-up or single sign-on give the provider's role;
+- journals every SCIM call.
+
 ## Alternatives
 
 | Option | Why Not |

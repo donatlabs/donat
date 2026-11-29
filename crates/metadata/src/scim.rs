@@ -71,6 +71,12 @@ pub fn problems(metadata: &Metadata) -> Vec<String> {
         problems.push("scim.role must name a role".to_string());
         return problems;
     }
+    if scim.default_role.as_deref() == Some(scim.role.as_str()) {
+        problems.push(format!(
+            "scim.default_role is scim.role `{}`: every person the provider creates could provision people",
+            scim.role
+        ));
+    }
     if let Some(default_role) = &scim.default_role
         && !declared.contains(default_role)
     {
@@ -85,21 +91,24 @@ pub fn problems(metadata: &Metadata) -> Vec<String> {
         ));
         return problems;
     };
-    let Some(select) = users
-        .select_permissions
-        .iter()
-        .find(|entry| entry.role == scim.role)
-    else {
+    // The planner's rule for which select permissions a role holds: its own
+    // entry, or for an inherited role the entries of the roles it is built of.
+    let selects = crate::roles::select_permissions(
+        &metadata.inherited_roles,
+        &users.select_permissions,
+        &scim.role,
+    );
+    if selects.is_empty() {
         problems.push(format!(
             "scim.role `{}` has no select permission on {USERS_SCHEMA}.{USERS_TABLE}: SCIM answers every request with the person it is about",
             scim.role
         ));
         return problems;
-    };
+    }
     let missing: Vec<&str> = READ_COLUMNS
         .iter()
         .copied()
-        .filter(|column| !admits(&select.permission.columns, column))
+        .filter(|column| !selects.iter().any(|select| admits(&select.columns, column)))
         .collect();
     if !missing.is_empty() {
         problems.push(format!(
@@ -109,7 +118,7 @@ pub fn problems(metadata: &Metadata) -> Vec<String> {
             READ_COLUMNS.join(", ")
         ));
     }
-    if !select.permission.allow_aggregations {
+    if !selects.iter().any(|select| select.allow_aggregations) {
         problems.push(format!(
             "scim.role `{}` needs allow_aggregations on {USERS_SCHEMA}.{USERS_TABLE}: every SCIM list says how many people it has in all",
             scim.role

@@ -46,6 +46,10 @@ select_permissions:
       filter: {}
   # The identity provider's role (scim.yaml, ADR api-surfaces/032): what a
   # SCIM User is made of, and how many there are. Never a password hash.
+  #
+  # Only the people it manages: not an operator, not another provider. Were
+  # an operator's row in reach, the provider could re-address it and recover
+  # its password at the new address — the provider would become an operator.
   - role: provisioner
     permission:
       columns:
@@ -56,7 +60,7 @@ select_permissions:
         - blocked
         - created_at
         - updated_at
-      filter: {}
+      filter: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
       allow_aggregations: true
 insert_permissions:
   # The provider creates a person by address and name, active or not. It
@@ -96,8 +100,8 @@ update_permissions:
         - user_email
         - user_alias
         - blocked
-      filter: {}
-      check: {}
+      filter: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+      check: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
   - role: operator
     permission:
       # A name, a role, a tenant, and whether they may sign in at all. Changing
@@ -113,7 +117,7 @@ update_permissions:
 delete_permissions:
   - role: provisioner
     permission:
-      filter: {}
+      filter: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
   - role: operator
     permission:
       filter: {}

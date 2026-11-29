@@ -56,8 +56,8 @@ type Config =
   | { status: 'failed'; message: string };
 
 export const SCIM_YAML = `# scim.yaml, beside the deployment's metadata
-role: provisioner      # the role the provider's access key is issued for
-default_role: employee # the role a person the provider creates is given`;
+role: provisioner        # the role the provider's access key is issued for
+# default_role: employee # optional: a declared role the provider may insert`;
 
 export const KEY_COMMAND =
   'donat auth user --email scim@example.com --role provisioner\ndonat auth key --email scim@example.com --name identity-provider';
@@ -147,7 +147,8 @@ export function ProvisioningScreen(): ReactElement {
                 <CardTitle>Set it up</CardTitle>
                 <CardDescription>
                   Both steps are made at deploy time: the declaration with the metadata, the key by whoever runs the
-                  deployment. Grant the role its permissions on the users table like any other table’s.
+                  deployment. Grant the role its permissions on the users table like any other table’s, and
+                  bound them to the people it manages: never an operator’s row.
                 </CardDescription>
               </CardHeader>
               <CardContent className="flex flex-col gap-4">
@@ -181,7 +182,7 @@ export function ProvisioningScreen(): ReactElement {
 /** What the provider may do, as `ServiceProviderConfig` says it. */
 function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
   const rows: { what: string; detail: string; served: boolean }[] = [
-    { what: 'Create people', detail: 'With the default role scim.yaml names.', served: true },
+    { what: 'Create people', detail: 'With the role scim.yaml gives them, if it names one.', served: true },
     {
       what: 'Rename and change address',
       detail: 'Partial changes (PATCH) and whole replacements.',

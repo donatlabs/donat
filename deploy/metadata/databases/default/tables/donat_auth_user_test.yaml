@@ -118,3 +118,21 @@ tests:
               message: "field 'password_hash' not found in type: 'donat_auth_user'"
       - sql: SELECT count(*)::int AS people FROM donat.auth_user
         expect: [{ people: 0 }]
+
+  - name: the identity provider cannot reach an operator's account
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role, password_hash)
+          VALUES ('user-op', 'op@example.test', 'operator', 'a-hash')
+      - as: { role: provisioner, user: user-provider }
+      - graphql: '{ donat_auth_user { user_email } }'
+        expect:
+          data: { donat_auth_user: [] }
+      - graphql: 'mutation { update_donat_auth_user(where: {user_id: {_eq: "user-op"}}, _set: {user_email: "attacker@example.test"}) { affected_rows } }'
+        expect:
+          data: { update_donat_auth_user: { affected_rows: 0 } }
+      - graphql: 'mutation { delete_donat_auth_user(where: {user_id: {_eq: "user-op"}}) { affected_rows } }'
+        expect:
+          data: { delete_donat_auth_user: { affected_rows: 0 } }
+      - sql: SELECT user_email, blocked FROM donat.auth_user WHERE user_id = 'user-op'
+        expect: [{ user_email: op@example.test, blocked: false }]

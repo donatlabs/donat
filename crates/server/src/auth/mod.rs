@@ -560,6 +560,13 @@ pub(crate) async fn database(state: &SharedState) -> Option<deadpool_postgres::C
     }
 }
 
+/// The role `scim.yaml` names, when it is declared: the identity provider's,
+/// which no sign-up or single sign-on may give anybody.
+pub(crate) async fn scim_role(state: &crate::state::AppState) -> Option<String> {
+    let engine = state.engine_snapshot().await;
+    engine.metadata.scim.as_ref().map(|scim| scim.role.clone())
+}
+
 /// Every role the metadata serving right now declares: one that holds a
 /// permission on a table, a function, a command or an action, or that an
 /// inherited role is built from.
@@ -1047,6 +1054,14 @@ pub async fn signup(
         tracing::error!(
             target: LOG,
             "DONAT_AUTH_SIGNUP_ROLE names `{role}`, which the metadata does not declare"
+        );
+        return unavailable();
+    }
+    // Anybody may register: they may not become the identity provider.
+    if scim_role(&state).await.as_deref() == Some(role.as_str()) {
+        tracing::error!(
+            target: LOG,
+            "DONAT_AUTH_SIGNUP_ROLE names `{role}`, which scim.yaml names: anybody could provision people"
         );
         return unavailable();
     }

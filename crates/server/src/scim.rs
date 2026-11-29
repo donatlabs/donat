@@ -131,18 +131,44 @@ async fn answer(
             return Ok(scim_json(StatusCode::OK, &service_provider_config()));
         }
         ("GET", "/ResourceTypes") => return Ok(scim_json(StatusCode::OK, &resource_types())),
+        ("GET", "/ResourceTypes/User") => {
+            return Ok(scim_json(StatusCode::OK, &resource_types()["Resources"][0]));
+        }
         ("GET", "/Schemas") => return Ok(scim_json(StatusCode::OK, &schemas())),
+        ("GET", _) if path == format!("/Schemas/{USER_SCHEMA}") => {
+            return Ok(scim_json(StatusCode::OK, &schemas()["Resources"][0]));
+        }
         _ => {}
     }
-    let session = crate::gql::resolve_session(state, headers)
-        .await
-        .map_err(|_| {
-            ScimError::new(
+    let session = match crate::gql::resolve_session(state, headers).await {
+        Ok(session) => session,
+        // Over the role's ceiling is not a bad credential: a provider told
+        // 401 may stop provisioning altogether.
+        Err((_, body)) if body.to_string().contains("rate-limit-exceeded") => {
+            let mut response = ScimError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                "too many requests for this role; try again in a minute",
+            )
+            .into_response();
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            return Ok(response);
+        }
+        Err(_) => {
+            let mut response = ScimError::new(
                 StatusCode::UNAUTHORIZED,
                 None,
                 "the request carries no verified session",
             )
-        })?;
+            .into_response();
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            return Ok(response);
+        }
+    };
     if session.role != scim.role {
         return Err(ScimError::new(
             StatusCode::FORBIDDEN,
@@ -163,8 +189,24 @@ async fn answer(
         session: &session,
         headers,
     };
-    let id = path.strip_prefix("/Users/").map(str::to_string);
-    match (method.as_str(), path.as_str(), id) {
+    // An id is a path segment, percent-encoded by the provider: a single
+    // sign-on id such as `google-oauth2|123` arrives as `google-oauth2%7C123`.
+    let id = path.strip_prefix("/Users/").map(|segment| {
+        percent_encoding::percent_decode_str(segment)
+            .decode_utf8_lossy()
+            .into_owned()
+    });
+    let started = crate::journal::CallStart::now();
+    let operation = format!(
+        "scim {} {}",
+        method.as_str(),
+        if id.is_some() {
+            "/Users/{id}"
+        } else {
+            path.as_str()
+        }
+    );
+    let result = match (method.as_str(), path.as_str(), id) {
         ("GET", "/Users", _) => users.list(&call, query).await,
         ("POST", "/Users", _) => {
             let user = parse_body(body)?;
@@ -190,7 +232,80 @@ async fn answer(
             None,
             "no such SCIM endpoint",
         )),
+    };
+    // One row in the journal per provisioning call, under the provider's
+    // session, as a REST call: who created, changed or removed whom is what
+    // an auditor reads first.
+    let (status, refusal) = match &result {
+        Ok(response) => (response.status(), None),
+        Err(error) => (error.status, Some(json!({ "error": error.detail }))),
+    };
+    crate::journal::record_rest(
+        state,
+        &session,
+        &started,
+        headers,
+        &operation,
+        status,
+        refusal.as_ref(),
+    )
+    .await;
+    result
+}
+
+/// `value` as an `ilike` pattern that matches only itself.
+fn like_literal(value: &str) -> String {
+    let mut pattern = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
     }
+    pattern
+}
+
+/// Creations and re-addressings of one address take turns on this replica:
+/// the check that the address is free and the write that takes it are two
+/// operations. (Two replicas can still race; the provider's own retry then
+/// finds the row.)
+async fn address_turn(email: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static TURNS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let lock = {
+        let mut turns = TURNS
+            .get_or_init(Default::default)
+            .lock()
+            .expect("the turns are not poisoned");
+        turns.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        turns.entry(email.to_string()).or_default().clone()
+    };
+    lock.lock_owned().await
+}
+
+/// What a path segment cannot hold as itself.
+const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+/// A user id as a path segment.
+fn encoded(id: &str) -> String {
+    percent_encoding::utf8_percent_encode(id, SEGMENT).to_string()
 }
 
 fn parse_body(body: &[u8]) -> Result<Json, ScimError> {
@@ -243,7 +358,12 @@ fn graphql_error(error: &Json) -> ScimError {
         .and_then(Json::as_str)
         .unwrap_or_default()
     {
-        "constraint-violation" => ScimError::new(StatusCode::CONFLICT, Some("uniqueness"), message),
+        // A unique key is a conflict; any other constraint is a value the
+        // database refuses.
+        "constraint-violation" if message.to_ascii_lowercase().contains("unique") => {
+            ScimError::new(StatusCode::CONFLICT, Some("uniqueness"), message)
+        }
+        "constraint-violation" => ScimError::bad("invalidValue", message),
         "permission-error" | "validation-failed" | "access-denied" => ScimError::new(
             StatusCode::FORBIDDEN,
             None,
@@ -322,7 +442,7 @@ impl Users {
                 "resourceType": "User",
                 "created": text(&self.created),
                 "lastModified": text(&self.updated).or_else(|| text(&self.created)),
-                "location": format!("{PREFIX}/Users/{id}"),
+                "location": format!("{PREFIX}/Users/{}", encoded(&id)),
             },
         });
         if let Some(email) = email {
@@ -385,7 +505,7 @@ impl Users {
     fn filter(&self, filter: &str) -> Result<Json, ScimError> {
         let (attribute, value) = parse_filter(filter)?;
         Ok(match attribute.as_str() {
-            "username" => json!({ &self.email: { "_eq": value.to_lowercase() } }),
+            "username" => json!({ &self.email: { "_ilike": like_literal(&value) } }),
             "id" => json!({ &self.id: { "_eq": value } }),
             _ => {
                 return Err(ScimError::bad(
@@ -423,7 +543,9 @@ impl Users {
             select = self.select,
             id = self.id,
         );
-        let mut filter = json!({ &self.email: { "_eq": email } });
+        // Whatever case a row was written in: the operator's own writes are
+        // not lower-cased by anything.
+        let mut filter = json!({ &self.email: { "_ilike": like_literal(email) } });
         if let Some(except) = except {
             filter[&self.id] = json!({ "_neq": except });
         }
@@ -447,6 +569,7 @@ impl Users {
             .email
             .clone()
             .ok_or_else(|| ScimError::bad("invalidValue", "userName is required"))?;
+        let _turn = address_turn(&email).await;
         if self.holder(call, &email, None).await?.is_some() {
             return Err(ScimError::new(
                 StatusCode::CONFLICT,
@@ -500,7 +623,9 @@ impl Users {
         let set = Person {
             email: Some(email),
             alias: Some(person.alias.clone().flatten()),
-            active: Some(person.active.unwrap_or(true)),
+            // Left out, `active` is left as it is: a replacement that forgets
+            // it must not unblock somebody.
+            active: person.active,
         };
         self.change(call, id, &set).await
     }
@@ -524,6 +649,10 @@ impl Users {
         id: &str,
         person: &Person,
     ) -> Result<Response, ScimError> {
+        let _turn = match &person.email {
+            Some(email) => Some(address_turn(email).await),
+            None => None,
+        };
         if let Some(email) = &person.email
             && self.holder(call, email, Some(id)).await?.is_some()
         {
@@ -600,7 +729,7 @@ impl Person {
         }
         let mut person = Person::default();
         for (key, value) in body.as_object().into_iter().flatten() {
-            person.take(key, value)?;
+            person.take(key, value, false)?;
         }
         if person.email.is_none()
             && let Some(email) = primary_email(body)
@@ -642,11 +771,13 @@ impl Person {
                         ));
                     };
                     for (key, value) in values {
-                        person.take(key, value)?;
+                        person.take(key, value, true)?;
                     }
                 }
-                ("add" | "replace", Some(path)) => person.take(path, value)?,
-                ("remove", Some(path)) if is_alias_path(path) => person.alias = Some(None),
+                ("add" | "replace", Some(path)) => person.take(path, value, true)?,
+                ("remove", Some(path)) if is_alias_path(&unprefixed(path)) => {
+                    person.alias = Some(None)
+                }
                 ("remove", Some(_)) => {}
                 _ => {
                     return Err(ScimError::bad(
@@ -659,12 +790,17 @@ impl Person {
         Ok(person)
     }
 
-    /// One attribute, by its SCIM name or path.
-    fn take(&mut self, key: &str, value: &Json) -> Result<(), ScimError> {
-        let lower = key.to_ascii_lowercase();
+    /// One attribute, by its SCIM name or path. Only `userName` changes the
+    /// address in a PATCH: a provider that maps its users' mail to `emails`
+    /// and their sign-in name to `userName` would otherwise re-address the
+    /// row on every sync, and stop finding it by `userName`. A whole
+    /// resource with no `userName` falls back to its primary email.
+    fn take(&mut self, key: &str, value: &Json, patch: bool) -> Result<(), ScimError> {
+        let lower = unprefixed(key);
         match lower.as_str() {
             "username" => self.email = Some(address(value)?),
             "active" => self.active = Some(boolean(value)?),
+            "emails" if patch => {}
             "emails" => {
                 if let Some(email) = primary_email(&json!({ "emails": value })) {
                     self.email.get_or_insert(email);
@@ -682,7 +818,9 @@ impl Person {
                 ));
             }
             _ if lower.starts_with("emails[") && lower.ends_with(".value") => {
-                self.email = Some(address(value)?);
+                if !patch {
+                    self.email.get_or_insert(address(value)?);
+                }
             }
             _ if is_alias_path(&lower) => {
                 self.alias = Some(match value {
@@ -701,6 +839,17 @@ impl Person {
         }
         Ok(())
     }
+}
+
+/// A path without the core User schema's prefix, lower-cased:
+/// `urn:ietf:params:scim:schemas:core:2.0:User:active` is `active`.
+fn unprefixed(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let prefix = format!("{}:", USER_SCHEMA.to_ascii_lowercase());
+    lower
+        .strip_prefix(&prefix)
+        .map(str::to_string)
+        .unwrap_or(lower)
 }
 
 fn is_alias_path(path: &str) -> bool {
@@ -734,7 +883,16 @@ fn address(value: &Json) -> Result<String, ScimError> {
     let (local, domain) = lowered
         .split_once('@')
         .ok_or_else(|| ScimError::bad("invalidValue", "userName must be an email address"))?;
-    if local.is_empty() || !domain.contains('.') || lowered.chars().any(char::is_whitespace) {
+    // The rule the table holds every address to: something, one `@`, and a
+    // domain with a dot that has something on each side.
+    let dotted = domain
+        .char_indices()
+        .any(|(at, ch)| ch == '.' && at > 0 && at + 1 < domain.len());
+    if local.is_empty()
+        || domain.contains('@')
+        || !dotted
+        || lowered.chars().any(char::is_whitespace)
+    {
         return Err(ScimError::bad(
             "invalidValue",
             "userName must be an email address",
@@ -790,7 +948,8 @@ impl Params {
                     params.start_index = value
                         .parse::<i64>()
                         .map_err(|_| ScimError::bad("invalidValue", "startIndex must be a number"))?
-                        .max(1);
+                        // GraphQL's Int is 32 bits.
+                        .clamp(1, i64::from(i32::MAX));
                 }
                 "count" => {
                     params.count = value
@@ -966,18 +1125,27 @@ mod tests {
             "Operations": [
                 { "op": "Replace", "path": "active", "value": "False" },
                 { "op": "replace", "value": { "displayName": "Ada L.", "title": "ignored" } },
-                { "op": "add", "path": "emails[type eq \"work\"].value", "value": "ADA@new.org" }
+                { "op": "add", "path": "emails[type eq \"work\"].value", "value": "ADA@mail.org" }
             ]
         }))
         .unwrap();
+        // The mail a provider sends beside the sign-in name never re-addresses
+        // the person: only userName does.
         assert_eq!(
             person,
             Person {
-                email: Some("ada@new.org".to_string()),
+                email: None,
                 alias: Some(Some("Ada L.".to_string())),
                 active: Some(false),
             }
         );
+        let renamed = Person::from_patch(&json!({ "Operations": [
+            { "op": "replace", "path": "urn:ietf:params:scim:schemas:core:2.0:User:userName", "value": "Ada@New.org" },
+            { "op": "replace", "path": "urn:ietf:params:scim:schemas:core:2.0:User:active", "value": false }
+        ] }))
+        .unwrap();
+        assert_eq!(renamed.email.as_deref(), Some("ada@new.org"));
+        assert_eq!(renamed.active, Some(false));
         let removed = Person::from_patch(
             &json!({ "Operations": [{ "op": "remove", "path": "displayName" }] }),
         )
@@ -995,8 +1163,10 @@ mod tests {
         let error = |code: &str| json!({ "message": "m", "extensions": { "code": code } });
         assert_eq!(
             graphql_error(&error("constraint-violation")).status,
-            StatusCode::CONFLICT
+            StatusCode::BAD_REQUEST
         );
+        let unique = json!({ "message": "Uniqueness violation. duplicate key", "extensions": { "code": "constraint-violation" } });
+        assert_eq!(graphql_error(&unique).status, StatusCode::CONFLICT);
         assert_eq!(
             graphql_error(&error("validation-failed")).status,
             StatusCode::FORBIDDEN
@@ -1009,5 +1179,22 @@ mod tests {
             graphql_error(&error("unexpected")).status,
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn an_address_follows_the_tables_rule() {
+        for good in ["a@b.co", "first.last@sub.example.org"] {
+            assert!(address(&json!(good)).is_ok(), "{good}");
+        }
+        for bad in ["a@b@c.d", "a@b.", "a@.b", "@b.c", "a b@c.d", "a@bc"] {
+            assert!(address(&json!(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_id_and_a_pattern_are_escaped() {
+        assert_eq!(encoded("google-oauth2|123"), "google-oauth2%7C123");
+        assert_eq!(encoded("1377aa8c-f269"), "1377aa8c-f269");
+        assert_eq!(like_literal("a_b%c\\d@x.org"), "a\\_b\\%c\\\\d@x.org");
     }
 }

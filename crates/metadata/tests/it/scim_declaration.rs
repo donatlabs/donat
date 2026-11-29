@@ -141,3 +141,26 @@ fn an_unknown_key_is_refused() {
         Err(LoadError::Yaml { .. })
     ));
 }
+
+#[test]
+fn the_provider_role_is_not_given_to_the_people_it_creates() {
+    refused(
+        deployment(
+            &format!("{}{INSERT}", select("")),
+            "role: provisioner\ndefault_role: provisioner\n",
+        ),
+        "scim.default_role is scim.role `provisioner`",
+    );
+}
+
+#[test]
+fn an_inherited_provider_role_reads_through_the_roles_it_is_built_of() {
+    let dir = deployment(&select(""), "role: provider\n");
+    std::fs::write(
+        dir.join("inherited_roles.yaml"),
+        "- role_name: provider\n  role_set: [provisioner]\n",
+    )
+    .unwrap();
+    let metadata = load_metadata_dir(&dir).expect("an inherited role holds its parts' permissions");
+    assert_eq!(metadata.scim.expect("declared").role, "provider");
+}
