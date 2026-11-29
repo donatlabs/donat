@@ -86,6 +86,10 @@ separate branches and merge independently).
 - [[decisions/022-a-device-without-a-browser-is-connected-with-a-code]] — why
   a client with no browser is connected through RFC 8628 with a code typed on
   another device, and why its polling is not counted as guessing
+- [[decisions/023-a-program-acts-through-an-access-key-that-is-still-a-signed-session]]
+  — why an access key for a program is a session the engine signed with a
+  revocable row rather than an opaque secret, why it is never the person, and
+  why service-account keys are issued at deploy time
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 
