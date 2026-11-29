@@ -223,6 +223,11 @@ the KV v2 URL layout, the namespace header and the AppRole login — follows the
 same commit's Vault secret manager, from a file outside `litellm/enterprise/`;
 register entry `PORT-2026-033`.
 
+The MCP gateway in `crates/server/src/mcp/gateway.rs` follows the same
+commit's MCP gateway as behaviour only — a pinned tool catalog, the fault
+classes and their wording — with no code translated; register entry
+`LITELLM-MCP-GATEWAY`.
+
 - Copyright (c) 2023 Berri AI
 - License: MIT —
 

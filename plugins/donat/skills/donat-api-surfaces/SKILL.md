@@ -950,6 +950,29 @@ a `shared` role counts it with `call_totals`; a role not named is refused
 `list_calls` and its refusal is journalled as `refused`; with `tenancy.yaml`,
 a `shared` reader of another tenant is listed nothing.
 
+### A company's own MCP servers: `upstreams:`
+
+When someone says "our agents should also reach Jira through donat", publish
+the server's chosen tools under your names and roles. Nothing is ever called
+with the person's donat session.
+
+```yaml
+# mcp.yaml
+upstreams:
+  - name: jira                              # a-z, digits, '_'
+    url: https://mcp.atlassian.example/mcp  # https (http only for localhost)
+    transport: streamable_http
+    credential:
+      header: { name: Authorization, scheme: Bearer, value_from_env: JIRA_MCP_TOKEN }
+    tools:
+      - { upstream: searchIssues, name: jira_search, title: Search Jira, reads_only: true, permissions: [staff] }
+```
+
+Then run `donat mcp pin --metadata-dir metadata --upstream jira`. It writes
+`metadata/mcp_upstreams/jira.yaml` with what each published tool says; review
+it and commit it. The engine serves exactly that, and refuses to start
+without it. `credential: none` is for a server that needs nothing.
+
 ## The publishing checklist
 
 1. The permission exists and is right — publication does not grant anything.

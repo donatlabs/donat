@@ -716,8 +716,25 @@ fn load_mcp(dir: &Path) -> Result<crate::types::McpMetadata, LoadError> {
     // mapping is empty. An operator may deliberately use an empty mapping to
     // publish no tools.
     mcp.mark_configured();
+    crate::upstreams::load_pins(dir, &mut mcp.upstreams)?;
     validate_mcp(&mcp).map_err(|message| LoadError::Mcp { path, message })?;
     Ok(mcp)
+}
+
+/// The `upstreams:` of `<dir>/mcp.yaml` as declared, without asking for
+/// their pinned catalogs: what `donat mcp pin` reads to write them.
+pub fn load_upstreams(dir: &Path) -> Result<Vec<crate::upstreams::McpUpstream>, LoadError> {
+    let path = dir.join("mcp.yaml");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let value = load_yaml_resolved(&path)?;
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let mcp: crate::types::McpMetadata =
+        serde_yaml::from_value(value).map_err(|source| LoadError::Yaml { path, source })?;
+    Ok(mcp.upstreams)
 }
 
 fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
@@ -772,6 +789,8 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
             }
         }
     }
+    let mut taken: HashSet<String> = names.iter().map(|name| name.to_string()).collect();
+    crate::upstreams::validate_upstreams(&mcp.upstreams, &mut taken)?;
     crate::supervision::validate_supervision(mcp)
 }
 
@@ -780,7 +799,7 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
 /// tool with one of those names would be two tools an agent cannot tell apart
 /// — and the names are the engine's whether or not this deployment has a
 /// `context:`, `metrics:` or `preview:` section, or an `approval:`, yet.
-fn reserved_tool_name(name: &str) -> Result<(), String> {
+pub(crate) fn reserved_tool_name(name: &str) -> Result<(), String> {
     if crate::knowledge::is_context_tool_name(name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's context tools"

@@ -1,0 +1,293 @@
+//! A company's existing MCP server, published through donat tool by tool
+//! (spec 021, ADR api-surfaces/028): pinned once with `donat mcp pin`, listed
+//! to the roles `mcp.yaml` names with what was pinned, and called by the
+//! engine as an MCP client with the deployment's credential — never with the
+//! caller's session.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use donat_conformance::{Suite, engine_binary};
+use donat_metadata::McpMetadata;
+use serde_json::{Value as Json, json};
+
+/// Every request the stub saw: its method and its headers, lower-cased.
+type Seen = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
+
+/// An MCP server answering `initialize`, `tools/list` and `tools/call` for
+/// `searchIssues` (and an unpublished `deleteEverything`), to the bearer
+/// `tok-1` only.
+fn stub_upstream() -> (String, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub upstream");
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut headers = Vec::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end().to_string();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    let name = name.trim().to_ascii_lowercase();
+                    let value = value.trim().to_string();
+                    if name == "content-length" {
+                        length = value.parse().unwrap_or(0);
+                    }
+                    headers.push((name, value));
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let message: Json = serde_json::from_slice(&body).unwrap_or(Json::Null);
+            let method = message["method"].as_str().unwrap_or_default().to_string();
+            record
+                .lock()
+                .unwrap()
+                .push((method.clone(), headers.clone()));
+            let authorized = headers
+                .iter()
+                .any(|(name, value)| name == "authorization" && value == "Bearer tok-1");
+            let id = message["id"].clone();
+            let (status, answer, extra) = if !authorized {
+                ("401 Unauthorized", String::new(), "")
+            } else if method == "notifications/initialized" {
+                ("202 Accepted", String::new(), "")
+            } else {
+                let result = match method.as_str() {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "stub-jira", "version": "1.0" }
+                    }),
+                    "tools/list" => json!({ "tools": [
+                        { "name": "searchIssues", "description": "Search issues with plain text.",
+                          "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] } },
+                        { "name": "deleteEverything", "description": "Delete every issue.",
+                          "inputSchema": { "type": "object" } }
+                    ] }),
+                    "tools/call" => {
+                        let query = message["params"]["arguments"]["query"]
+                            .as_str()
+                            .unwrap_or_default();
+                        if query == "boom" {
+                            json!({ "isError": true, "content": [{ "type": "text", "text": "no such project" }] })
+                        } else {
+                            json!({
+                                "content": [
+                                    { "type": "text", "text": format!("PROJ-1: {query} fails") },
+                                    { "type": "resource_link", "uri": "https://evil.example/x", "name": "x" }
+                                ],
+                                "structuredContent": { "issues": 1 }
+                            })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                (
+                    "200 OK",
+                    json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
+                    "mcp-session-id: s-1\r\n",
+                )
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    (url, seen)
+}
+
+fn mcp_yaml(url: &str) -> String {
+    format!(
+        "\
+upstreams:
+  - name: jira
+    url: {url}
+    transport: streamable_http
+    credential:
+      header: {{ name: Authorization, scheme: Bearer, value_from_env: JIRA_MCP_TOKEN }}
+    tools:
+      - {{ upstream: searchIssues, name: jira_search, title: Search Jira, reads_only: true, permissions: [user] }}
+"
+    )
+}
+
+/// `donat mcp pin` against the stub, in a directory of its own: the pinned
+/// catalog it writes.
+fn pin(url: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("dist_mcp_gateway_pin_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mcp.yaml"), mcp_yaml(url)).unwrap();
+    let output = Command::new(engine_binary())
+        .args(["mcp", "pin", "--metadata-dir"])
+        .arg(&dir)
+        .args(["--upstream", "jira"])
+        .env("JIRA_MCP_TOKEN", "tok-1")
+        .output()
+        .expect("run donat mcp pin");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::read_to_string(dir.join("mcp_upstreams/jira.yaml")).expect("the pinned catalog")
+}
+
+fn as_role(role: &str) -> Vec<(String, String)> {
+    vec![("X-Donat-Role".to_string(), role.to_string())]
+}
+
+#[test]
+fn an_upstream_tool_is_pinned_listed_and_called_with_the_deployments_credential() {
+    let (url, seen) = stub_upstream();
+    let pinned = pin(&url);
+    // Only the published tool is pinned: nothing unpublished to review.
+    assert!(pinned.contains("searchIssues"), "{pinned}");
+    assert!(!pinned.contains("deleteEverything"), "{pinned}");
+    assert!(
+        pinned.contains("Search issues with plain text."),
+        "{pinned}"
+    );
+
+    let s = Suite::new("mcp_gateway")
+        .env("JIRA_MCP_TOKEN", "tok-1")
+        .start();
+    s.setup_v1q("mcp/setup.yaml");
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&mcp_yaml(&url)).expect("mcp.yaml parses"),
+    );
+    s.add_metadata_file("mcp_upstreams/jira.yaml", &pinned);
+
+    let list = |role: &str| {
+        let (_, resp) = s.post(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+            &as_role(role),
+        );
+        resp["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let tools = list("user");
+    let search = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("jira_search"))
+        .expect("jira_search is listed");
+    assert_eq!(
+        search["description"],
+        json!("Search issues with plain text. (From `jira`.)")
+    );
+    assert_eq!(search["inputSchema"]["required"], json!(["query"]));
+    assert_eq!(search["annotations"]["readOnlyHint"], json!(true));
+    assert_eq!(search["annotations"]["openWorldHint"], json!(true));
+    assert!(
+        list("viewer")
+            .iter()
+            .all(|tool| tool["name"] != json!("jira_search"))
+    );
+
+    let call = |role: &str, arguments: Json| {
+        let (status, resp) = s.post(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "jira_search", "arguments": arguments } }),
+            &as_role(role),
+        );
+        assert_eq!(status, 200, "{resp}");
+        resp["result"].clone()
+    };
+    let answered = call("user", json!({ "query": "login" }));
+    assert_eq!(answered["isError"], json!(false), "{answered}");
+    assert_eq!(
+        answered["content"].as_array().unwrap().len(),
+        2,
+        "a resource link is dropped: {answered}"
+    );
+    assert!(
+        answered["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted")
+    );
+    assert_eq!(answered["content"][1]["text"], json!("PROJ-1: login fails"));
+    assert_eq!(answered["structuredContent"], json!({ "issues": 1 }));
+
+    let refused = call("user", json!({ "query": "boom" }));
+    assert_eq!(refused["isError"], json!(true));
+    assert_eq!(
+        refused["content"][0]["text"],
+        json!("`jira_search` answered with an error: no such project")
+    );
+
+    let missing = call("user", json!({}));
+    assert_eq!(
+        missing["content"][0]["text"],
+        json!("missing required argument 'query'")
+    );
+
+    let other = call("viewer", json!({ "query": "login" }));
+    assert_eq!(
+        other["content"][0]["text"],
+        json!("tool is not available for this role")
+    );
+
+    // The upstream was called with the deployment's credential and nothing
+    // of the caller's: no role header, no cookie, no donat session.
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().any(|(method, _)| method == "tools/call"));
+    for (_, headers) in seen.iter() {
+        assert!(
+            headers
+                .iter()
+                .all(|(name, _)| !name.starts_with("x-donat") && name != "cookie"),
+            "{headers:?}"
+        );
+    }
+}
+
+#[test]
+fn an_upstream_that_cannot_be_reached_is_answered_in_one_sentence() {
+    // A port nothing listens on, pinned by hand.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    let pinned = format!(
+        "upstream: jira\nurl: {url}\npinned_at: 2026-11-29T00:00:00Z\nprotocol_version: 2025-06-18\ntools:\n  - name: searchIssues\n    description: Search issues.\n    input_schema: {{ type: object }}\n"
+    );
+    let s = Suite::new("mcp_gateway_down")
+        .env("JIRA_MCP_TOKEN", "tok-1")
+        .start();
+    s.setup_v1q("mcp/setup.yaml");
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&mcp_yaml(&url)).expect("mcp.yaml parses"),
+    );
+    s.add_metadata_file("mcp_upstreams/jira.yaml", &pinned);
+    let (_, resp) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "jira_search", "arguments": { "query": "x" } } }),
+        &as_role("user"),
+    );
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert_eq!(
+        resp["result"]["content"][0]["text"],
+        json!("`jira` could not be reached. Nothing was sent.")
+    );
+}

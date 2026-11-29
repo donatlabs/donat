@@ -1,0 +1,70 @@
+---
+type: decision
+status: accepted
+date: 2026-11-29
+features:
+  - "[[api-surfaces]]"
+---
+
+# A company's MCP server is published tool by tool, and called with a credential that is never the session
+
+## Context
+
+A business already runs MCP servers: an issue tracker, a wiki, a vendor's
+docs. An employee's agent reaching each one separately has a separate
+sign-in, no roles, no journal and no approvals. donat already gives an agent
+one place, with all of those, for the business's own data and actions.
+
+## Decision
+
+**Declaration.** `mcp.yaml`'s `upstreams:` names an MCP server by address
+(https, or http for a loopback host) and publishes chosen tools of it, under
+the deployment's own names, to the roles it names. It is spec 021, first
+slice.
+
+**Pinned, never live.** The engine never asks an upstream what its tools
+are while it serves:
+- `donat mcp pin --upstream <name>` lists them once, with the deployment's
+  credential, and writes what each published tool says to
+  `mcp_upstreams/<name>.yaml`. The deployment reviews and commits that file.
+- The engine serves exactly that description and schema.
+- A description is text a model obeys, so every word served was in a pull
+  request.
+- `donat mcp pin --check` reports drift.
+- A pinned or declared text with a hidden character is refused at load.
+
+**A call.** The engine is the MCP client: `initialize`,
+`notifications/initialized`, `tools/call`.
+- **Credential:** what the deployment declared, `none` or a header from the
+  environment. Never the caller's session, cookie or role headers.
+- **The answer:** reduced to its text items, after a line that marks them
+  untrusted, plus its structured content. Links, images and embedded
+  resources are dropped, and nothing in an answer is ever fetched.
+- **Bounds:** the upstream's timeout, result size and concurrency per replica.
+  Redirects are refused and proxies ignored.
+- **Faults:** each is one sentence that says whether anything was sent,
+  journalled as refused or as an error.
+
+**Everything else applies unchanged:** the call journal, the per-role rate
+ceiling and tenancy, because the call is an ordinary `tools/call`.
+
+## Alternatives
+
+- **A live tool list, or one cached with a TTL:** an upstream could change
+  what every agent is told without review, and `tools/list` would fan out
+  per request.
+- **Forwarding the caller's session to the upstream:** hands donat's
+  credential to a third party.
+- **Relaying the whole answer:** a resource link is a URL some client would
+  fetch.
+
+## Consequences
+
+**Not yet in this slice** (spec 021 §3, §6, §8):
+- per-person OAuth credentials (`holder: person`);
+- `approval:` on an upstream tool, which needs the two-transaction "at most
+  once" dispatch;
+- the engine tool `describe_upstreams`, and a panel screen built on it.
+
+**Sessions.** A call opens a fresh MCP session each time, with no session
+cache yet.
