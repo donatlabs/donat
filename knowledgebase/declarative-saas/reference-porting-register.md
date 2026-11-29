@@ -38,7 +38,7 @@ register does not waive upstream obligations.
 | CAMUNDA-DMN-DOCS | [Camunda decision-table hit policies](https://docs.camunda.io/docs/8.8/components/modeler/dmn/decision-table-hit-policy/), accessed 2026-07-28 | first/unique decision-table semantics | documentation | behavior-only reference; no code, fixture, or text copy | rules decision-table tests |
 | INNGEST-DOCS | [Inngest concurrency](https://www.inngest.com/docs/guides/concurrency) and [throttling](https://www.inngest.com/docs/guides/throttling), accessed 2026-07-28 | deployment-wide concurrency and throttling concepts | documentation | behavior-only reference for shared operation capacity; no code, fixture, or text copy | two-worker capacity integration tests |
 | LITELLM-SSO | [BerriAI/litellm](https://github.com/BerriAI/litellm) ccb97776b12b23392c77c0837d471b6dbcb3f5bd | `litellm/proxy/management_endpoints/ui_sso.py`, `litellm/proxy/auth/auth_checks.py`, `litellm/rust/crates/repositories/src/user/` and the files listed in `knowledgebase/api-surfaces/research-sso-reference-behaviour.md` §0 | MIT; `litellm/enterprise/` is under a commercial license and was not read | behavior only: sign-in flow, user resolution order, claim and role mapping, admission rules; no source, fixture, or text copy, and the weak spots in §12.2 of the research note are deliberately not reproduced | `crates/conformance/tests/it/sso_login.rs`, `crates/conformance/tests/it/auth_login.rs` |
-| LITELLM-AUTH | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/proxy/mcp_server/gateway_dcr_flow.py` (refresh grant, RFC 7009 revocation), `litellm/proxy/auth/password_policy.py`, `litellm/proxy/auth/login_utils.py`, and the files each PORT-2026-02x record below names | MIT (root `LICENSE`); `litellm/enterprise/` is under a commercial license and was not read | source-level translation of the functions in PORT-2026-021…; behaviour reference for connections and revocation (`gateway_dcr_flow.py`); no file copied verbatim; no identifier, comment, message, key or environment variable in donat names the upstream | `crates/conformance/tests/it/mcp_oauth.rs`, `crates/conformance/tests/it/auth_login.rs` |
+| LITELLM-AUTH | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/proxy/mcp_server/gateway_dcr_flow.py` (refresh grant, RFC 7009 revocation), `litellm/proxy/auth/password_policy.py`, `litellm/proxy/auth/login_utils.py`, and the files each PORT-2026-02x record below names | MIT (root `LICENSE`); `litellm/enterprise/` is under a commercial license and was not read | source-level translation of the functions in PORT-2026-021, PORT-2026-022…; behaviour reference for connections and revocation (`gateway_dcr_flow.py`); no file copied verbatim; no identifier, comment, message, key or environment variable in donat names the upstream | `crates/conformance/tests/it/mcp_oauth.rs`, `crates/conformance/tests/it/auth_login.rs` |
 | RYU-JS-1.0.2 | [boa-dev/ryu-js](https://github.com/boa-dev/ryu-js) b8e8098f350af02a1ad7d21488ed41ab71ec5438 | `src/pretty/mod.rs`, `tests/d2s_test.rs`, crates.io package `ryu-js` 1.0.2 | Apache-2.0 OR BSL-1.0; Donat selects Apache-2.0 | compiled dependency for RFC 8785 / ECMAScript finite-binary64 formatting only; no upstream source is copied | `crates/connector-catalog/tests/it/remediation_red.rs` |
 | MEDUSA-PETSHOP-BEHAVIOR | [medusajs/medusa](https://github.com/medusajs/medusa) 5b732d40ee78e4c9973fdb1e0ac247b319611f51 | store catalogue, cart, checkout, payment, fulfilment, cancellation, and refund behavior | MIT; behavior-only reference | no upstream bytes are copied; independently author Donat-owned executable store behavior | `examples/petshop/metadata/**/*_test.yaml` |
 | SALEOR-PETSHOP-BEHAVIOR | [saleor/saleor](https://github.com/saleor/saleor) 8e6164e3d12327496660f91f836d5c3222d8d2b6 | product catalogue, checkout, order, payment, fulfilment, and refund behavior | BSD-3-Clause; behavior-only reference | no upstream bytes are copied; independently author Donat-owned executable store behavior | `examples/petshop/metadata/**/*_test.yaml` |
@@ -1226,6 +1226,29 @@ executed.
 - Green evidence: on 47b129b, `cargo test -p donat-conformance --test it --
   auth_login:: sso_login:: mcp_oauth::` — 70 passed, 0 failed;
   `cargo test -p donat-server --lib` — 759 passed, 0 failed
+- Reviewer: pending — the independent review of the whole feature range
+
+
+### PORT-2026-022 — sign-in by a code typed on another device
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/proxy/management_endpoints/ui_sso.py:193-195, 199
+  (start rate-limit window and count, user-code alphabet and shape), 331-341
+  (`_hash_cli_sso_secret`, `_normalize_cli_sso_user_code`,
+  `_generate_cli_sso_user_code`), 352-353 (`_is_valid_cli_sso_user_code`)
+  (SHA-256: 34f118a4b59c3ba1e41d23b01adef5ca2a9425da317195b1eebb4b56d9e9a064)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/auth/device.rs (user code, its normal form,
+  the stored form of the device code), crates/server/src/auth/oauth.rs (the
+  device-code grant at the token endpoint)
+- Adaptation: **planned, not landed** when this record was written. Decided
+  before the code: the wire protocol is RFC 8628 (device authorization
+  grant), which MCP clients and command-line tools already speak, rather than
+  the upstream's own start/poll endpoints; what is translated is the user
+  code (eight characters of an alphabet without look-alikes, shown as
+  `XXXX-XXXX`, compared after upper-casing and dropping separators), the
+  hashing of the secret half, and the per-address start limit (30 a minute).
+- Red test: crates/conformance/tests/it/mcp_oauth.rs (named when landed)
 - Reviewer: pending — the independent review of the whole feature range
 
 ### Not ported
