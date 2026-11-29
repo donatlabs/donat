@@ -5521,7 +5521,7 @@ fn require_select_permissions<'a>(
                 )
             })?;
         for column in &columns {
-            if !context.column_allowed(column) {
+            if !context.column_raw_allowed(column) {
                 return Err(PlanError::validation(
                     path,
                     format!(

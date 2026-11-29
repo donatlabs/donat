@@ -167,6 +167,8 @@ pub struct SelectQuery {
     pub single: bool,
 }
 
+pub use donat_metadata::ColumnMask;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OutputField {
     /// Response key (GraphQL alias or field name).
@@ -187,6 +189,13 @@ pub enum FieldValue {
         column: String,
         pg_type: String,
         guard: BoolExp,
+    },
+    /// A column the role reads masked: the mask is computed in the database,
+    /// and the raw value never leaves it.
+    ColumnMasked {
+        column: String,
+        pg_type: String,
+        mask: donat_metadata::ColumnMask,
     },
     /// `__typename`; the planner resolves the concrete type name.
     Typename { value: String },

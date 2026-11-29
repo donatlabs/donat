@@ -281,7 +281,7 @@ impl<'a> Planner<'a> {
             let Some(ctx) = self.table_ctx_by_name(&resolved.entry.table, role) else {
                 continue;
             };
-            if !ctx.column_allowed(&resolved.column.name) {
+            if !ctx.column_raw_allowed(&resolved.column.name) {
                 problems.push(format!(
                     "{subject}: role '{role}' cannot select {}.{}",
                     table_name(resolved.info),
@@ -320,7 +320,7 @@ impl<'a> Planner<'a> {
                 let Some(role_ctx) = self.table_ctx_by_name(&cube.table, role) else {
                     continue;
                 };
-                if !role_ctx.column_allowed(&column) {
+                if !role_ctx.column_raw_allowed(&column) {
                     problems.push(format!(
                         "{subject}: role '{role}' cannot select {}.{column}",
                         table_name(ctx.info)
@@ -1498,7 +1498,7 @@ impl MetricPlan<'_, '_> {
                 .ok_or_else(|| not_found.clone())?;
             let column = resolved.column.name.clone();
             // The deploy-time proof again, at the last moment it can be made.
-            if !ctx.column_allowed(&column) {
+            if !ctx.column_raw_allowed(&column) {
                 return Err(not_found.clone());
             }
             let guard = planner.inherited_column_guard(&ctx, &column, session, "$")?;
@@ -1542,7 +1542,7 @@ impl MetricPlan<'_, '_> {
             for name in names {
                 let column = unbound
                     .column_db_name_for_filter(&name, true)
-                    .filter(|column| ctx.column_allowed(column))
+                    .filter(|column| ctx.column_raw_allowed(column))
                     .ok_or_else(|| not_found.clone())?;
                 conjuncts.extend(planner.inherited_column_guard(&ctx, &column, session, "$")?);
             }

@@ -3941,6 +3941,7 @@ mod tests {
             "auth_env",
             "auth_keys",
             "auth_login",
+            "column_masks",
             "commands",
             "connectors",
             "cron_triggers",

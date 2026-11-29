@@ -3491,6 +3491,26 @@ pub struct SelectPermission {
     /// and refused wherever the expression does bound one (see `bounds.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unbounded: Option<crate::bounds::UnboundedReason>,
+    /// Columns this role reads masked, by name: the value is shown as the
+    /// mask says, computed in the database, and the role can neither filter,
+    /// sort, group nor aggregate by it — any of those would let it recover
+    /// the value (ADR 029).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub masks: std::collections::BTreeMap<String, ColumnMask>,
+}
+
+/// How a masked column is shown to a role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnMask {
+    /// Every character but the last four replaced: `••••1234`.
+    Last4,
+    /// The domain of an e-mail address only: `•••@example.com`.
+    EmailDomain,
+    /// A stable SHA-256 hex digest: equal values look equal, nothing more.
+    Hash,
+    /// Nothing at all: `[redacted]`.
+    Redact,
 }
 
 /// One entry of a write permission's `validate` list.
