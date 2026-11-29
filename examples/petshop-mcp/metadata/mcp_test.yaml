@@ -269,7 +269,11 @@ tests:
             structuredContent:
               path: stored_queries/6f640c53-8078-8c2c-b462-6b34ae57d08f
       # Each is refused before anything is written: a column `pet` does not
-      # have, a tool nobody published, and one of the engine's own tools.
+      # have, a tool nobody published, one of the engine's own tools — and a
+      # tool `staff` does hold, called as `staff` may call it, that changes
+      # rows. What is stored is the answer to a question, and a call that
+      # writes is not one: recalled later, it would be offered as the way to
+      # answer.
       - for:
           - tool: inventory_lookup
             arguments: { where: { owner_id: { _eq: 1 } } }
@@ -277,6 +281,10 @@ tests:
             arguments: {}
           - tool: recall_queries
             arguments: { question: pets }
+          - tool: inventory_update
+            arguments: { where: { id: { _eq: 4 } }, set: { status: sold } }
+          - tool: inventory_create
+            arguments: { objects: [{ name: Nine, status: available }] }
         do:
           - url: /mcp
             method: POST

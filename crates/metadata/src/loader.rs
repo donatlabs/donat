@@ -329,6 +329,14 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
                 .join("; "),
         });
     }
+    // Named after the directory the analyst has to open: the table is
+    // tracked there, whatever `mcp.yaml` says.
+    if let Some(message) = crate::knowledge::tracked_store_table(metadata) {
+        return Err(LoadError::Mcp {
+            path: dir.join("databases"),
+            message,
+        });
+    }
     validate_mcp_references(metadata).map_err(|message| LoadError::Mcp {
         path: dir.join("mcp.yaml"),
         message,
@@ -2265,6 +2273,113 @@ table_tools:
             );
             assert!(load_metadata_dir(&root).is_ok(), "{subject}");
         }
+    }
+
+    #[test]
+    fn store_query_subject_may_not_be_a_role_or_the_tenant() {
+        let block = |subject: &str| {
+            format!(
+                "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n    subject: {subject}\n"
+            )
+        };
+        // A role is a desk, not a person: keyed by it, everyone at the desk
+        // would read what anyone at the desk stored.
+        for subject in [
+            "X-Donat-Role",
+            "x-hasura-role",
+            "X-Donat-Default-Role",
+            "X-Hasura-Default-Role",
+            "X-Donat-Allowed-Roles",
+            "x-hasura-allowed-roles",
+        ] {
+            assert_eq!(
+                context_refusal(&block(subject), &[]),
+                format!(
+                    "context.store_query.subject `{subject}` names a role, not a person: everyone acting in the role would share one memory"
+                ),
+                "{subject}"
+            );
+        }
+
+        // Nor the tenant: the variable `tenancy.yaml` declares, under either
+        // prefix and in any case.
+        let tenancy = "\
+source: default
+variable: X-Donat-Tenant-Id
+key: tenant_id
+registry:
+  table: { schema: public, name: store }
+  key: id
+  status:
+    column: status
+    serving: [active]
+";
+        for subject in [
+            "X-Donat-Tenant-Id",
+            "x-donat-tenant-id",
+            "X-Hasura-Tenant-Id",
+        ] {
+            assert_eq!(
+                context_refusal(&block(subject), &[("tenancy.yaml", tenancy)]),
+                format!(
+                    "context.store_query.subject `{subject}` is the tenant of tenancy.yaml, not a person: everyone in the tenant would share one memory"
+                ),
+                "{subject}"
+            );
+        }
+        // Without a tenancy declaration that name is a variable like any
+        // other, and the deployment's to mean a person by.
+        let root = tempdir("store_query_subject_untenanted");
+        app_dir(&root, &block("X-Donat-Tenant-Id"), &[]);
+        assert!(load_metadata_dir(&root).is_ok());
+    }
+
+    #[test]
+    fn the_table_stored_queries_are_kept_in_may_not_be_tracked() {
+        let tracked = |permissions: &str| {
+            format!(
+                "{DATABASES}    - table: {{ schema: donat, name: stored_query }}\n{permissions}"
+            )
+        };
+        let refused = |databases: &str, context: &str| {
+            let root = tempdir("tracked_store");
+            app_dir(&root, context, &[("databases/databases.yaml", databases)]);
+            let said = refusal(&root);
+            (root, said)
+        };
+        let expected = |root: &Path| {
+            format!(
+                "invalid MCP metadata in {}: table `donat.stored_query` is tracked in source `default`; it holds what agents stored through store_query, and only the engine reads or writes it: remove it from the source's tables",
+                root.join("databases").display()
+            )
+        };
+        // With a permission that would be a second way in, with one that
+        // would read what the tools prove before they serve, and with none:
+        // whether or not this deployment lets anyone store.
+        for permissions in [
+            "      insert_permissions:\n        - role: staff\n          permission: { columns: '*', check: {} }\n",
+            "      select_permissions:\n        - role: staff\n          permission: { columns: '*', filter: {} }\n",
+            "",
+        ] {
+            for context in [
+                CONTEXT,
+                "context:\n  permissions: [customer, staff]\n  store_query:\n    permissions: [staff]\n",
+            ] {
+                let (root, said) = refused(&tracked(permissions), context);
+                assert_eq!(said, expected(&root), "{permissions}{context}");
+            }
+        }
+        // Another table of the engine's schema is not this rule's business.
+        let root = tempdir("tracked_other_engine_table");
+        app_dir(
+            &root,
+            CONTEXT,
+            &[(
+                "databases/databases.yaml",
+                &format!("{DATABASES}    - table: {{ schema: donat, name: file_uploads }}\n"),
+            )],
+        );
+        assert!(load_metadata_dir(&root).is_ok());
     }
 
     /// `DATABASES` and a second source of another kind, `archive`.

@@ -54,6 +54,10 @@ context:
   # back to the person whose agent stored it — nobody else, not even another
   # member of staff — for ninety days after it was last stored.
   #
+  # Only a call that reads can be stored: `inventory_lookup` and
+  # `catalogue_search`, never `inventory_create` or `inventory_update`. What
+  # is remembered is the answer to a question.
+  #
   # `customer` is left out on purpose: a shopper's assistant remembers
   # nothing. `anonymous` could not be named here at all — a pair belongs to a
   # person, and the engine refuses to start if the role an unauthenticated

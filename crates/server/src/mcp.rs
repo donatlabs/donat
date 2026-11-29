@@ -36,7 +36,9 @@ use crate::{gql, state::SharedState};
 
 mod context;
 
-pub(crate) use context::{ContextCatalog, compile as compile_context, store_problem};
+pub(crate) use context::{
+    ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
+};
 pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
 
 /// MCP protocol version this server implements.
@@ -2252,12 +2254,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
         }
-        let read_only = tool
-            .source
-            .saved_query
-            .as_ref()
-            .and_then(|source| saved_query_text(metadata, source))
-            .is_some_and(saved_query_is_read_only);
+        let read_only = saved_tool_reads_only(metadata, tool);
         tools.push(configured_saved_tool_definition(tool, read_only));
     }
     for table_tool in &metadata.mcp.table_tools {
@@ -2269,12 +2266,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
             ) {
                 continue;
             }
-            let (read_only, destructive) = match operation.operation {
-                donat_metadata::McpTableOperationKind::Query => (true, false),
-                donat_metadata::McpTableOperationKind::Insert => (false, false),
-                donat_metadata::McpTableOperationKind::Update
-                | donat_metadata::McpTableOperationKind::Delete => (false, true),
-            };
+            let (read_only, destructive) = table_operation_hints(operation.operation);
             tools.push(json!({
                 "name": operation.name,
                 "description": operation.description,
@@ -2288,6 +2280,49 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         }
     }
     Json::Array(tools)
+}
+
+/// What a table tool's operation does to rows, as `tools/list` annotates it:
+/// whether it only reads, and whether it can destroy what is there.
+fn table_operation_hints(operation: donat_metadata::McpTableOperationKind) -> (bool, bool) {
+    match operation {
+        donat_metadata::McpTableOperationKind::Query => (true, false),
+        donat_metadata::McpTableOperationKind::Insert => (false, false),
+        donat_metadata::McpTableOperationKind::Update
+        | donat_metadata::McpTableOperationKind::Delete => (false, true),
+    }
+}
+
+/// Whether a published saved tool only reads: it runs a saved query whose
+/// every operation is a query. An action is not, whatever it does behind its
+/// handler, and neither is a document that does not parse.
+fn saved_tool_reads_only(
+    metadata: &donat_metadata::Metadata,
+    tool: &donat_metadata::McpTool,
+) -> bool {
+    tool.source
+        .saved_query
+        .as_ref()
+        .and_then(|source| saved_query_text(metadata, source))
+        .is_some_and(saved_query_is_read_only)
+}
+
+/// Whether the published tool `name` only reads — what `tools/list` says of
+/// it in `readOnlyHint`, asked by name. A name nothing publishes does not.
+///
+/// This is the one answer to "does this tool only read": the annotation an
+/// agent is shown and the rule `store_query` applies cannot disagree.
+pub(crate) fn published_tool_reads_only(metadata: &donat_metadata::Metadata, name: &str) -> bool {
+    if let Some(tool) = metadata.mcp.tools.iter().find(|tool| tool.name == name) {
+        return saved_tool_reads_only(metadata, tool);
+    }
+    metadata
+        .mcp
+        .table_tools
+        .iter()
+        .flat_map(|table_tool| &table_tool.operations)
+        .find(|operation| operation.name == name)
+        .is_some_and(|operation| table_operation_hints(operation.operation).0)
 }
 
 fn saved_query_text<'a>(

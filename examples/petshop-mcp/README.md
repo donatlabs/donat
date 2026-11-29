@@ -215,6 +215,14 @@ What that block does, and what it cannot be made to do:
   every time it is read, so a redeploy that takes a tool or a column away from
   `staff` takes the pairs that used it out of every answer at once — and a
   redeploy back returns them.
+- **Only a call that reads.** What is stored is the answer to a question, so
+  the tool has to be one that only reads: `inventory_lookup` or
+  `catalogue_search`. `inventory_create` and `inventory_update` are published
+  to `staff` and are refused all the same — a remembered "show the sold pets"
+  must never come back as the call that marks them sold. An analyst may still
+  write an example that names such a tool, as
+  [`mark-pet-sold.md`](metadata/knowledge/examples/mark-pet-sold.md) does: a
+  person reviewed it.
 - **It expires.** Ninety days after it was last stored, a pair is gone.
 - **`customer` remembers nothing**, because the block does not name it, and
   `anonymous` could not be named at all: a pair belongs to a person, and the
@@ -231,19 +239,43 @@ line:
 ```bash
 donat memory list   --source default --metadata-dir metadata
 donat memory forget --source default --metadata-dir metadata --subject alice --confirm alice
-donat memory dump   --source default --metadata-dir metadata --out metadata/knowledge/examples
+donat memory forget --source default --metadata-dir metadata --expired
+donat memory dump   --source default --metadata-dir metadata --out review/
 ```
+
+`forget --expired` removes what has expired. The engine does that itself,
+hourly, while the block above is declared; the command is for a shop that has
+taken the block out, where nothing sweeps any more.
 
 `dump` is how a good pair becomes everybody's: it writes each one as an
 example file like [`sold-pets.md`](metadata/knowledge/examples/sold-pets.md),
-naming the role and nothing about the person. Read what it wrote, keep what is
-right, commit it and redeploy — from then on it is an example the analyst
-wrote, checked for the roles it names like every other. Promotion is a pull
-request.
+naming the role and nothing about the person. What it writes is an agent's
+call that nobody has read yet, and the engine holds it to that:
+
+- Every dumped file carries `source: stored query`, and **a file that still
+  says so does not load** — `donat validate` and the engine at start both
+  refuse the directory and name the file. Read the question and the call, and
+  when they are what you would have written, replace that line with a source
+  of your own (`source: reviewed by Dana`, or no line at all). That edit is
+  the review.
+- **A file a person wrote or reviewed is never rewritten.** Dumped into
+  `metadata/knowledge/examples`, a pair that asks what
+  [`sold-pets.md`](metadata/knowledge/examples/sold-pets.md) already asks is
+  written beside it under the next free name, and the command says which file
+  it left alone; a pair that repeats an example's call exactly adds nothing
+  and is not written. Only a file an earlier dump wrote, still unreviewed, is
+  rewritten in place, keeping any notes below its front matter.
+
+Dump into a directory of its own, as above, and move in what you keep; or
+dump straight into `metadata/knowledge/examples` and review before anything
+else — until then the directory does not load, for any command. Then commit
+and redeploy: from then on each file is an example the analyst wrote, checked
+for the roles it names like every other. Promotion is a pull request.
 
 [`mcp_test.yaml`](metadata/mcp_test.yaml), beside the declaration, proves the
 refusals: another person does not see a stored pair, a call the role's tool
-refuses is not stored, and a role the block does not name cannot store.
+refuses — or a call that writes — is not stored, and a role the block does not
+name cannot store.
 
 ## Auth
 

@@ -22,11 +22,16 @@
 //!   published to the caller's role, with arguments that tool accepts from
 //!   that role now.
 //!
+//! - **What it is for** is answering a question: only a call that reads can
+//!   be stored. A tool that inserts, updates, deletes or runs an action is
+//!   refused as a tool the role was not published, and writes nothing.
+//!
 //! The write is one statement. The same question from the same caller
 //! addresses the same row, because the row's id is derived from the caller
 //! and the question; the call a store replaces is kept once, superseded and
-//! never served; an identical store keeps no copy; and at the caller's
-//! ceiling the pair stored longest ago makes room.
+//! never served; an identical store keeps no copy; and whatever a store finds
+//! beyond the caller's ceiling — the pairs stored longest ago — makes room,
+//! taking the calls they had replaced with them.
 //!
 //! The read is one statement too, and it is the caller's own pairs and
 //! nobody else's: `recall_queries` and `list_stored_queries`, for a role that
@@ -54,12 +59,12 @@ use std::time::Duration;
 use donat_backend::{Dialect, PostgresDialect};
 use donat_catalog::Catalog;
 use donat_metadata::knowledge::{
-    self, MAX_QUESTION_BYTES, STORE_QUERY_TOOL, is_context_tool_name, stored_query_source,
+    self, MAX_QUESTION_BYTES, STORE_QUERY_TOOL, STORE_TABLE_NAME, STORE_TABLE_SCHEMA,
+    is_context_tool_name, stored_query_source,
 };
 use donat_metadata::{Metadata, TenancyMetadata};
 use donat_schema::Session;
 use serde_json::{Map as JsonMap, Value as Json, json};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
@@ -69,11 +74,11 @@ use crate::mcp::{tool_arguments, tool_err};
 use crate::state::{Engine, SharedState, SourceRuntime};
 
 /// The table the engine's migrations create for stored pairs.
-const STORE_SCHEMA: &str = "donat";
-const STORE_TABLE: &str = "stored_query";
+const STORE_SCHEMA: &str = STORE_TABLE_SCHEMA;
+const STORE_TABLE: &str = STORE_TABLE_NAME;
 
-/// The most live pairs one caller holds. The next question displaces the one
-/// stored longest ago.
+/// The most live pairs one caller holds. A store leaves the caller with no
+/// more than this: what it finds beyond it, stored longest ago, is evicted.
 const MAX_PAIRS_PER_CALLER: i64 = 200;
 /// How long a pair is kept after it was last stored.
 const EXPIRY_DAYS: i32 = 90;
@@ -270,14 +275,22 @@ impl ServingGate {
         })
     }
 
-    /// `exists (…)`: whether the registry holds the tenant of parameter
-    /// `tenant` in one of the statuses of parameter `statuses` — the gate
-    /// every tenanted read and write passes, for the one table the planner's
-    /// choke point does not reach. `indent` is what the lines of the
-    /// surrounding statement start with.
-    fn serves(&self, tenant: u8, statuses: u8, indent: &str) -> String {
+    /// `select …`: the key of the tenant of parameter `tenant`, as the
+    /// registry itself spells it, while the registry holds that tenant in one
+    /// of the statuses of parameter `statuses` — and no row otherwise.
+    ///
+    /// This is the gate every tenanted read and write passes, for the one
+    /// table the planner's choke point does not reach, and it is also where
+    /// a claim becomes a tenant. The claim is compared as a key, cast to the
+    /// key's type, so `0B9D…` and `{0b9d…}` name one tenant of a `uuid`
+    /// registry and ` 42 ` and `+042` one of an integer registry; what is
+    /// kept and read by is the registry's text for that key, so one tenant
+    /// has one spelling in the table whatever its tokens say. One row at
+    /// most, whether or not the registry's key is declared unique. `indent`
+    /// is what the lines of the surrounding statement start with.
+    fn served_key(&self, tenant: u8, statuses: u8, indent: &str) -> String {
         format!(
-            "exists (\n{indent}    select 1 from {registry} r\n{indent}    where r.{key} = (${tenant}::text)::{key_type}\n{indent}      and r.{status}::text = any (${statuses}::text[])\n{indent})",
+            "select r.{key}::text as tenant\n{indent}from {registry} r\n{indent}where r.{key} = (${tenant}::text)::{key_type}\n{indent}  and r.{status}::text = any (${statuses}::text[])\n{indent}limit 1",
             registry = self.registry,
             key = self.key,
             key_type = self.key_type,
@@ -288,17 +301,25 @@ impl ServingGate {
 
 /// The one statement a store is.
 ///
-/// Parameters: `$1` the pair's id, `$2` role, `$3` subject, `$4` tenant, `$5`
-/// question, `$6` tool, `$7` arguments, `$8` tags, `$9` the caller's ceiling,
-/// `$10` the days to expiry and, with a serving gate, `$11` the statuses a
-/// tenant is served in. Every value is a parameter.
+/// Parameters: `$1` role, `$2` subject, `$3` the tenant claim, `$4` question,
+/// `$5` tool, `$6` arguments, `$7` tags, `$8` the caller's ceiling, `$9` the
+/// days to expiry and, with a serving gate, `$10` the statuses a tenant is
+/// served in. Every value is a parameter.
 ///
 /// What it does, in the order the data flows:
 ///
-/// - `old` is the caller's row for this question, locked, so that two stores
-///   of one question take turns;
-/// - `serving` is whether the caller's tenant is being served — the gate
-///   every tenanted write passes — and is simply true without tenancy;
+/// - `caller` is the tenant the pair is kept for: the registry's own spelling
+///   of the claimed key while that tenant is being served — the gate every
+///   tenanted write passes — and no row at all otherwise, so that nothing
+///   below writes. Without tenancy it is `''`;
+/// - `pair` is the id of the caller's pair for this question: SHA-256 over a
+///   label, the role, the subject, the tenant and the question, each framed
+///   by its length so that adjacent values cannot slide into each other, with
+///   the first sixteen bytes shaped as a version 8 UUID. It is derived here,
+///   from the tenant as the registry spells it, so that the same question
+///   from the same caller is the same row however a token spells the tenant;
+/// - `old` is that row, locked, so that two stores of one question take
+///   turns;
 /// - `history` keeps the call this one replaces as a superseded copy, unless
 ///   the two are identical: storing the same pair again keeps nothing;
 /// - `written` updates the pair in place or inserts it. It reads `history`
@@ -306,57 +327,79 @@ impl ServingGate {
 ///   changed, and a statement's parts otherwise run in no promised order;
 /// - `pruned` removes the question's earlier superseded copies — one version
 ///   back and no more — and cannot see the copy `history` just made;
-/// - `evicted` removes the caller's least recently stored pair when a
-///   question that is not already live arrives at the ceiling.
+/// - `ranked` is every live pair of the caller beyond the ceiling, counting
+///   this one: the caller's other pairs from the `ceiling`th most recently
+///   stored on, as the statement saw the table when it began;
+/// - `held` locks those pairs, and takes only the ones it can: a pair another
+///   statement holds — being renewed, or being evicted by a store that ran at
+///   the same moment — is passed over, never waited for, and a pair that was
+///   stored again since this statement began is no longer the row `ranked`
+///   saw, and is left where it is;
+/// - `evicted` removes what `held` took, and `orphaned` the calls those pairs
+///   had replaced, which nothing could serve again.
+///
+/// Evicting everything beyond the ceiling, not one pair, is what makes the
+/// ceiling a bound: stores that run at the same moment each see the table
+/// without the others' pairs and can together leave the caller over it, and
+/// the next store — of any question — brings the caller back.
 ///
 /// No row is touched by two parts: `written` has the pair's own id, `history`
-/// a fresh one, `pruned` only rows superseded before the statement began, and
-/// `evicted` a live row of another question.
+/// a fresh one, `pruned` only this question's rows superseded before the
+/// statement began, `evicted` live rows of other questions, and `orphaned`
+/// the superseded rows of those.
 fn store_statement(gate: Option<&ServingGate>) -> String {
-    let serving = match gate {
-        Some(gate) => format!("select {} as ok", gate.serves(4, 11, "    ")),
-        None => "select true as ok".to_string(),
+    let caller = match gate {
+        Some(gate) => gate.served_key(3, 10, "    "),
+        None => "select $3::text as tenant".to_string(),
     };
     format!(
         "\
-with old as (
-    select tool, arguments, tags, created_at, stored_at, expires_at
-    from donat.stored_query
-    where id = $1::uuid
-    for update
+with caller as (
+    {caller}
 ),
-serving as (
-    {serving}
+pair as (
+    select c.tenant,
+           encode(set_byte(set_byte(d.bytes, 6, (get_byte(d.bytes, 6) & 15) | 128),
+                           8, (get_byte(d.bytes, 8) & 63) | 128), 'hex')::uuid as id
+    from caller c,
+         lateral (
+             select substring(sha256(string_agg(
+                        int4send(octet_length(v.bytes)) || v.bytes, ''::bytea order by v.n))
+                    from 1 for 16) as bytes
+             from (values (1, convert_to('{STORE_TABLE}', 'UTF8')),
+                          (2, convert_to($1::text, 'UTF8')),
+                          (3, convert_to($2::text, 'UTF8')),
+                          (4, convert_to(c.tenant, 'UTF8')),
+                          (5, convert_to($4::text, 'UTF8'))) v(n, bytes)
+         ) d
 ),
-live as (
-    select count(*) as n
-    from donat.stored_query
-    where role = $2::text and subject = $3::text and tenant = $4::text
-      and superseded_at is null and expires_at > now()
+old as (
+    select q.tool, q.arguments, q.tags, q.created_at, q.stored_at, q.expires_at
+    from donat.stored_query q, pair p
+    where q.id = p.id
+    for update of q
 ),
 history as (
     insert into donat.stored_query
         (id, role, subject, tenant, question, tool, arguments, tags,
          created_at, stored_at, expires_at, superseded_at)
-    select gen_random_uuid(), $2::text, $3::text, $4::text, $5::text,
+    select gen_random_uuid(), $1::text, $2::text, p.tenant, $4::text,
            o.tool, o.arguments, o.tags,
            o.created_at, o.stored_at, o.expires_at, now()
-    from old o, serving s
-    where s.ok
-      and (o.tool, o.arguments, o.tags)
-          is distinct from ($6::text, $7::jsonb, $8::text[])
+    from old o, pair p
+    where (o.tool, o.arguments, o.tags)
+          is distinct from ($5::text, $6::jsonb, $7::text[])
     returning id
 ),
 written as (
     insert into donat.stored_query
         (id, role, subject, tenant, question, tool, arguments, tags,
          stored_at, expires_at)
-    select $1::uuid, $2::text, $3::text, $4::text, $5::text,
-           $6::text, $7::jsonb, $8::text[],
-           now(), now() + make_interval(days => $10::int)
-    from serving s
-    where s.ok
-      and (select count(*) from history) >= 0
+    select p.id, $1::text, $2::text, p.tenant, $4::text,
+           $5::text, $6::jsonb, $7::text[],
+           now(), now() + make_interval(days => $9::int)
+    from pair p
+    where (select count(*) from history) >= 0
     on conflict (id) do update
         set tool = excluded.tool,
             arguments = excluded.arguments,
@@ -366,26 +409,44 @@ written as (
     returning id
 ),
 pruned as (
-    delete from donat.stored_query
-    where role = $2::text and subject = $3::text and tenant = $4::text
-      and question = $5::text
-      and superseded_at is not null
+    delete from donat.stored_query q
+    using pair p
+    where q.role = $1::text and q.subject = $2::text and q.tenant = p.tenant
+      and q.question = $4::text
+      and q.superseded_at is not null
       and exists (select 1 from history)
 ),
+ranked as (
+    select q.id, q.stored_at
+    from donat.stored_query q, pair p
+    where q.role = $1::text and q.subject = $2::text and q.tenant = p.tenant
+      and q.superseded_at is null and q.expires_at > now()
+      and q.id <> p.id
+    order by q.stored_at desc, q.id
+    offset greatest($8::bigint - 1, 0)
+),
+held as (
+    select q.id, q.question
+    from donat.stored_query q, ranked r
+    where q.id = r.id and q.stored_at = r.stored_at
+    for update of q skip locked
+),
 evicted as (
-    delete from donat.stored_query
-    where id = (
-            select id from donat.stored_query
-            where role = $2::text and subject = $3::text and tenant = $4::text
-              and superseded_at is null and expires_at > now()
-            order by stored_at, id
-            limit 1)
-      and not exists (select 1 from old o where o.expires_at > now())
-      and (select n from live) >= $9::bigint
-      and (select ok from serving)
+    delete from donat.stored_query q
+    using held h
+    where q.id = h.id
+    returning q.question
+),
+orphaned as (
+    delete from donat.stored_query q
+    using pair p
+    where q.role = $1::text and q.subject = $2::text and q.tenant = p.tenant
+      and q.superseded_at is not null
+      and q.question <> $4::text
+      and q.question in (select question from evicted)
 )
-select exists (select 1 from written) as stored,
-       (select ok from serving) as serving"
+select (select id from written) as id,
+       exists (select 1 from caller) as serving"
     )
 }
 
@@ -393,49 +454,30 @@ select exists (select 1 from written) as stored,
 /// the order `list_stored_queries` gives them — the most recently stored
 /// first.
 ///
-/// Parameters: `$1` role, `$2` subject, `$3` tenant, `$4` the most pairs a
-/// caller holds and, with a serving gate, `$5` the statuses a tenant is
-/// served in. Every value is a parameter.
+/// Parameters: `$1` role, `$2` subject, `$3` the tenant claim, `$4` the most
+/// pairs a caller holds and, with a serving gate, `$5` the statuses a tenant
+/// is served in. Every value is a parameter.
 ///
 /// A superseded copy and an expired pair are never read, whether or not the
-/// sweep has reached them; and a tenant the registry is not serving is read
+/// sweep has reached them. With a serving gate the pairs are the ones kept
+/// under the registry's spelling of the claimed key — what a store wrote —
+/// and a tenant the registry is not serving has no such key and is read
 /// nothing, as it is everywhere else.
 fn read_statement(gate: Option<&ServingGate>) -> String {
-    let serving = match gate {
-        Some(gate) => format!("\n  and {}", gate.serves(3, 5, "  ")),
-        None => String::new(),
+    let tenant = match gate {
+        Some(gate) => format!("(\n      {}\n  )", gate.served_key(3, 5, "      ")),
+        None => "$3::text".to_string(),
     };
     format!(
         "\
 select id, question, tool, arguments, tags
 from donat.stored_query
-where role = $1::text and subject = $2::text and tenant = $3::text
-  and superseded_at is null and expires_at > now(){serving}
+where role = $1::text and subject = $2::text
+  and tenant = {tenant}
+  and superseded_at is null and expires_at > now()
 order by stored_at desc, id
 limit $4::bigint"
     )
-}
-
-/// The id of a caller's live pair for a question.
-///
-/// Derived, so that the same question from the same caller is always the same
-/// row and storing it again is an update: SHA-256 over a label and the four
-/// values, each framed by its length so that adjacent values cannot slide
-/// into each other, with the first sixteen bytes shaped as a version 8 UUID.
-pub(super) fn stored_query_id(role: &str, subject: &str, tenant: &str, question: &str) -> Uuid {
-    let mut digest = Sha256::new();
-    for value in [STORE_TABLE, role, subject, tenant, question] {
-        // A value here is a role name, a claim or a bounded question: far
-        // below what four bytes count.
-        digest.update(u32::try_from(value.len()).unwrap_or(u32::MAX).to_be_bytes());
-        digest.update(value.as_bytes());
-    }
-    let digest = digest.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x80;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
 }
 
 /// The tags of a call: one string, split on commas, each part trimmed and the
@@ -453,7 +495,7 @@ pub(super) fn split_tags(tags: &str) -> Vec<String> {
 pub(crate) fn store_query_def() -> Json {
     json!({
         "name": STORE_QUERY_TOOL,
-        "description": "Store a question you answered and the tool call that answered it, so that recall_queries and list_stored_queries return it to you next time. Store by default once a call answered a clear question and the user confirmed the answer, went on to a follow-up, or said nothing against it. Do not store when the call failed, the user said the answer is wrong, the call was exploratory with no question behind it, or the user asked you not to. `nl_query` is the user's original question, not a paraphrase. The call is checked as if you made it now and is refused if your role could not make it. What you store is yours alone: no other person, role or tenant is shown it, and it expires 90 days after you last stored it. Storing the same question again replaces the call paired with it. Returns {\"path\": \"...\"}.",
+        "description": "Store a question you answered and the tool call that answered it, so that recall_queries and list_stored_queries return it to you next time. Store by default once a call answered a clear question and the user confirmed the answer, went on to a follow-up, or said nothing against it. Do not store when the call failed, the user said the answer is wrong, the call was exploratory with no question behind it, or the user asked you not to. `nl_query` is the user's original question, not a paraphrase. The call is checked as if you made it now and is refused if your role could not make it. Only a call that reads can be stored: a tool that inserts, updates, deletes or runs an action is refused. What you store is yours alone: no other person, role or tenant is shown it, and it expires 90 days after you last stored it. Storing the same question again replaces the call paired with it. Returns {\"path\": \"...\"}.",
         "annotations": {
             "title": "Store Query",
             "readOnlyHint": false,
@@ -473,7 +515,7 @@ pub(crate) fn store_query_def() -> Json {
                 "tool": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "The tool you called to answer it: one of the tools listed for you here."
+                    "description": "The tool you called to answer it: one of the tools listed for you here that only reads."
                 },
                 "arguments": {
                     "type": "object",
@@ -549,12 +591,21 @@ pub(crate) async fn call(
     })
 }
 
-/// The person a request speaks for, when it says: the non-empty value of the
-/// session variable the declaration names.
+/// What a claim that is present and says nothing becomes in a session: a
+/// token's `"sub": null` is carried as this text.
+const NULL_CLAIM: &str = "null";
+
+/// The person a request speaks for, when it says: the value of the session
+/// variable the declaration names.
+///
+/// Nobody, when the variable is missing, empty, or the text a JSON `null`
+/// claim is carried as. A session keeps every claim as text, so a token whose
+/// subject is `null` would otherwise be the person called `null` — the same
+/// person as every other such token, and one memory between them.
 fn subject_of<'a>(store: &StoreConfig, session: &'a Session) -> Option<&'a str> {
     session
         .var(&store.subject)
-        .filter(|subject| !subject.is_empty())
+        .filter(|subject| !subject.is_empty() && *subject != NULL_CLAIM)
 }
 
 /// The tenant a request speaks for: the claim `tenancy.yaml` declares, read
@@ -639,10 +690,11 @@ async fn stored_pairs(
 }
 
 /// Whether a stored pair is a call the reader's role could make now: its
-/// tool is published to the role, and the proof it passed when it was stored
-/// passes again. Asked on every read, of every row.
+/// tool is published to the role and still only reads, and the proof it
+/// passed when it was stored passes again. Asked on every read, of every row.
 fn serves(engine: &Engine, view: &RoleView, row: &StoredRow) -> bool {
     view.tools.contains(&row.tool)
+        && crate::mcp::published_tool_reads_only(&engine.metadata, &row.tool)
         && examples::prove_call(
             &engine.metadata,
             &engine.catalogs,
@@ -753,7 +805,16 @@ impl<'a> Pair<'a> {
         }
         // One answer for a tool published to another role and for a tool
         // nobody published: this is not a way to ask which tools exist.
-        if !view.tools.iter().any(|published| published == tool) {
+        //
+        // And the same answer again for a tool the role does hold that does
+        // more than read. A stored pair is the answer to a question: what is
+        // recalled for "show my orders" must not be the call that deletes
+        // them, and an agent can be talked into storing exactly that. A
+        // person who writes an example may name such a tool; an agent that
+        // stores one may not.
+        if !view.tools.iter().any(|published| published == tool)
+            || !crate::mcp::published_tool_reads_only(&engine.metadata, tool)
+        {
             return Err(format!(
                 "tool `{tool}` is not published to role `{}`",
                 view.role
@@ -831,8 +892,7 @@ async fn store_pair(
         )
     })?;
 
-    let id = stored_query_id(role, subject, &tenant, pair.question);
-    let outcome = write(engine, store, id, role, subject, &tenant, &pair)
+    let outcome = write(engine, store, role, subject, &tenant, &pair)
         .await
         .map_err(|error| {
             // What the database said is the operator's to read, not the
@@ -841,7 +901,7 @@ async fn store_pair(
             "the query could not be stored".to_string()
         })?;
     match outcome {
-        Outcome::Stored => Ok(json!({ "path": format!("{PATH_PREFIX}{id}") })),
+        Outcome::Stored(id) => Ok(json!({ "path": format!("{PATH_PREFIX}{id}") })),
         Outcome::NotServed => {
             Err("nothing was stored: your tenant is not being served".to_string())
         }
@@ -849,7 +909,8 @@ async fn store_pair(
 }
 
 enum Outcome {
-    Stored,
+    /// The id of the pair: the same for the same caller and question.
+    Stored(Uuid),
     /// The registry does not hold the caller's tenant in a serving status.
     NotServed,
 }
@@ -858,7 +919,6 @@ enum Outcome {
 async fn write(
     engine: &Engine,
     store: &StoreConfig,
-    id: Uuid,
     role: &str,
     subject: &str,
     tenant: &str,
@@ -870,7 +930,6 @@ async fn write(
         .map_err(|error| error.to_string())?;
     let arguments = Json::Object(pair.arguments.clone());
     let mut values: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
-        &id,
         &role,
         &subject,
         &tenant,
@@ -888,12 +947,12 @@ async fn write(
         .query_one(store.statement.as_str(), &values)
         .await
         .map_err(database_error)?;
-    let stored: bool = row.get("stored");
+    let stored: Option<Uuid> = row.get("id");
     let serving: bool = row.get("serving");
     match (stored, serving) {
-        (true, _) => Ok(Outcome::Stored),
-        (false, false) => Ok(Outcome::NotServed),
-        (false, true) => Err("the store statement wrote no row".to_string()),
+        (Some(id), _) => Ok(Outcome::Stored(id)),
+        (None, false) => Ok(Outcome::NotServed),
+        (None, true) => Err("the store statement wrote no row".to_string()),
     }
 }
 
@@ -952,7 +1011,9 @@ pub(super) fn sweep_interval(raw: Option<&str>) -> Duration {
 }
 
 /// Start the sweep, or nothing when the deployment lets nobody store: there
-/// is no table to sweep that it promised to keep.
+/// is no table to sweep that it promised to keep. What an earlier deployment
+/// stored in that database is the operator's to remove, with `donat memory
+/// forget --expired`.
 pub async fn spawn(state: SharedState, shutdown: CancellationToken, tasks: &TaskTracker) {
     if state.engine_snapshot().await.mcp_context.store().is_none() {
         return;
@@ -986,6 +1047,29 @@ async fn run(state: SharedState, shutdown: CancellationToken) {
     }
 }
 
+/// Remove, on `client`, everything the sweep removes — what expired, and
+/// the superseded calls nothing can serve — in batches until one is short or
+/// `stop` says to. Returns how many rows went.
+///
+/// The engine's sweep is this on a timer. `donat memory forget --expired` is
+/// this once, for a database no engine sweeps: a deployment that no longer
+/// lets any role store runs no sweep, and what was stored there would
+/// otherwise outlive its expiry for good.
+pub(crate) async fn remove_expired(
+    client: &impl tokio_postgres::GenericClient,
+    stop: impl Fn() -> bool,
+) -> Result<u64, tokio_postgres::Error> {
+    let mut removed = 0;
+    while !stop() {
+        let batch = client.execute(SWEEP_STATEMENT, &[&SWEEP_BATCH]).await?;
+        removed += batch;
+        if batch < SWEEP_BATCH.unsigned_abs() {
+            break;
+        }
+    }
+    Ok(removed)
+}
+
 /// One pass: batches until one is short, or until the deployment is
 /// stopping. Returns how many rows it removed.
 async fn sweep(state: &SharedState, shutdown: &CancellationToken) -> Result<u64, String> {
@@ -999,16 +1083,7 @@ async fn sweep(state: &SharedState, shutdown: &CancellationToken) -> Result<u64,
         .get()
         .await
         .map_err(|error| error.to_string())?;
-    let mut removed = 0;
-    while !shutdown.is_cancelled() {
-        let batch = client
-            .execute(SWEEP_STATEMENT, &[&SWEEP_BATCH])
-            .await
-            .map_err(database_error)?;
-        removed += batch;
-        if batch < SWEEP_BATCH.unsigned_abs() {
-            break;
-        }
-    }
-    Ok(removed)
+    remove_expired(&**client, || shutdown.is_cancelled())
+        .await
+        .map_err(database_error)
 }

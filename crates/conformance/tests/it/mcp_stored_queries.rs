@@ -1923,6 +1923,13 @@ const PRODUCT: &[FixtureColumn] = &[
 /// Two tenants, both served, each with products; `staff` searches them
 /// through a published tool and may store.
 fn tenanted(name: &str) -> Running {
+    tenanted_keyed(name, ALPHA, BETA, None)
+}
+
+/// That deployment with `alpha` and `beta` as the tenants' keys and, when
+/// `key_type` names one, the registry's key and the products' tenant column
+/// of that Postgres type instead of text.
+fn tenanted_keyed(name: &str, alpha: &str, beta: &str, key_type: Option<&str>) -> Running {
     let s = Suite::new(name)
         .env(
             "DONAT_GRAPHQL_JWT_SECRET",
@@ -1943,8 +1950,8 @@ fn tenanted(name: &str) -> Running {
         name: "store",
         columns: STORE,
         rows: vec![
-            vec![json!(ALPHA), json!("active")],
-            vec![json!(BETA), json!("active")],
+            vec![json!(alpha), json!("active")],
+            vec![json!(beta), json!("active")],
         ],
         role: "staff",
         allow_aggregations: false,
@@ -1954,13 +1961,23 @@ fn tenanted(name: &str) -> Running {
         name: "product",
         columns: PRODUCT,
         rows: vec![
-            vec![json!(1), json!(ALPHA), json!("alpha-one")],
-            vec![json!(2), json!(BETA), json!("beta-one")],
+            vec![json!(1), json!(alpha), json!("alpha-one")],
+            vec![json!(2), json!(beta), json!("beta-one")],
         ],
         role: "staff",
         allow_aggregations: false,
         mutations: false,
     });
+    // Before the engine reads the catalog: the fixtures create text columns.
+    if let Some(key_type) = key_type {
+        database(&s)
+            .batch_execute(&format!(
+                "ALTER TABLE \"{schema}\".store ALTER COLUMN id TYPE {key_type} USING id::{key_type}; \
+                 ALTER TABLE \"{schema}\".product ALTER COLUMN tenant_id TYPE {key_type} USING tenant_id::{key_type}",
+                schema = s.schema
+            ))
+            .expect("retype the tenant key");
+    }
     s.set_tenancy(json!({
         "source": "default",
         "variable": "X-Donat-Tenant-Id",
@@ -2262,8 +2279,8 @@ fn the_sweep_removes_expired_pairs() {
     //   5  superseded, expired                          goes
     //   6  superseded, its live pair gone (evicted)     goes
     //   7  another person's live pair                   stays
-    let mut db = database(&s);
-    db.batch_execute(
+    database(&s)
+        .batch_execute(
         "INSERT INTO donat.stored_query
            (id, role, subject, tenant, question, tool, arguments,
             created_at, stored_at, expires_at, superseded_at)
@@ -2281,40 +2298,11 @@ fn the_sweep_removes_expired_pairs() {
            ('00000000-0000-8000-8000-000000000006', 'user', 'alice', '', 'Evicted?', 'pets_lookup', '{\"limit\": 6}',
             now() - interval '9 days', now() - interval '9 days', now() + interval '81 days', now() - interval '2 days'),
            ('00000000-0000-8000-8000-000000000007', 'user', 'bob', '', 'Kept?', 'pets_lookup', '{}',
-            now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL);
-
-         -- The event the test waits on: a pass that removed something says so.
-         CREATE FUNCTION public.stored_query_swept() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-           PERFORM pg_notify('stored_query_swept', '');
-           RETURN NULL;
-         END $$;
-         CREATE TRIGGER stored_query_swept AFTER DELETE ON donat.stored_query
-           FOR EACH STATEMENT EXECUTE FUNCTION public.stored_query_swept();
-         LISTEN stored_query_swept;",
-    )
-    .expect("seed the table and listen for the sweep");
-
-    // Wait until the table holds exactly `expected`, woken by each pass that
-    // removed a row: on the event, never on the clock. The deadline only
-    // bounds a sweep that never comes.
-    let mut swept_to = |expected: &[u32], what: &str| {
-        use postgres::fallible_iterator::FallibleIterator;
-        let expected: Vec<String> = expected.iter().map(|number| seeded(*number)).collect();
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            let held = ids(&s);
-            if held == expected {
-                return;
-            }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(!left.is_zero(), "{what}: the table still holds {held:?}");
-            db.notifications()
-                .timeout_iter(left)
-                .next()
-                .expect("wait for the sweep");
-        }
-    };
+            now() - interval '1 day', now() - interval '1 day', now() + interval '89 days', NULL);",
+        )
+        .expect("seed the table");
+    // The event the test waits on: a pass that removed something says so.
+    let mut removals = Removals::watch(&s);
 
     // The first request starts the engine, and the engine sweeps as it
     // starts. Reads never waited for it: the expired pair was not served.
@@ -2322,17 +2310,20 @@ fn the_sweep_removes_expired_pairs() {
         stored_questions(&s, &as_person("user", Some("alice"))),
         ["Kept?"]
     );
-    swept_to(&[1, 2, 7], "the first pass");
+    removals.until_only(&s, &[1, 2, 7], "the first pass");
 
-    // The sweep keeps running: a pair that expires later goes on a later
-    // pass, and what is still in use stays.
+    // The sweep keeps running. The engine was started once, above, and is
+    // not started again: a pair that expires now can only go on a pass made
+    // on the interval — a second apart here — and what is still in use
+    // stays. (That a pass is made as the engine starts, with no interval to
+    // wait for, is `the_sweep_runs_as_the_engine_starts`.)
     database(&s)
         .execute(
             "UPDATE donat.stored_query SET expires_at = now() - interval '1 second' WHERE id = $1::text::uuid",
             &[&seeded(7)],
         )
         .expect("expire bob's pair");
-    swept_to(&[1, 2], "a later pass");
+    removals.until_only(&s, &[1, 2], "a later pass");
     assert_eq!(
         stored_questions(&s, &as_person("user", Some("alice"))),
         ["Kept?"]
@@ -2470,7 +2461,7 @@ fn memory_forget_by_subject_requires_confirmation_and_erases_every_role() {
     let unnamed = donat_refused(&s, &["memory", "forget", "--source", "default"]);
     assert!(
         unnamed.contains(
-            "name what to forget: --id <uuid>, as often as needed, or --subject <id> --confirm <id>"
+            "name what to forget: --id <uuid>, as often as needed, --subject <id> --confirm <id>, or --expired"
         ),
         "{unnamed}"
     );
@@ -2490,7 +2481,7 @@ fn memory_forget_by_subject_requires_confirmation_and_erases_every_role() {
         ],
     );
     assert!(
-        both.contains("--id forgets pairs and --subject forgets a person: pass one of them"),
+        both.contains("--id forgets pairs, --subject forgets a person and --expired forgets what expired: pass one of them"),
         "{both}"
     );
 
@@ -2596,9 +2587,46 @@ fn memory_forget_by_subject_requires_confirmation_and_erases_every_role() {
     assert!(forgot.contains("Forgot 0 pair(s)."), "{forgot}");
 }
 
+/// An example an analyst wrote, in a file named as a dump would name it: the
+/// question a staff agent will also store, answered for two roles.
+const BUYABLE_PETS: &str = "\
+---
+question: Which pets can I buy?
+tool: pets_available
+arguments:
+  limit: 2
+roles: [user, viewer]
+source: analyst
+---
+Only the first two: the shop window holds two.
+";
+
+/// What the loader says of a file a dump wrote and nobody has reviewed.
+const UNREVIEWED: &str = "source `stored query` marks a file `donat memory dump` wrote from what an agent stored, and nobody has reviewed it: read the question and the call, and when they are what you would have written, set a source of your own";
+
+/// Do what a reviewer does to every file a dump wrote under `dir`: read it,
+/// and put their own source where the dump's marker was.
+fn review_dumped_files(dir: &Path) -> Vec<String> {
+    let mut reviewed = Vec::new();
+    for name in file_names(dir) {
+        let path = dir.join(&name);
+        let text = std::fs::read_to_string(&path).expect("read a file");
+        if text.contains("\nsource: stored query\n") {
+            std::fs::write(
+                &path,
+                text.replace("\nsource: stored query\n", "\nsource: reviewed\n"),
+            )
+            .expect("set the reviewer's source");
+            reviewed.push(name);
+        }
+    }
+    reviewed
+}
+
 #[test]
-fn memory_dump_writes_loadable_example_files() {
+fn memory_dump_writes_example_files_that_load_once_reviewed() {
     let s = with_examples("mcp_stored_queries_cli_dump");
+    s.add_knowledge_file("examples/which-pets-can-i-buy.md", BUYABLE_PETS);
     let weekly = "Which pets were sold this week?";
     let mut tagged = sold(weekly);
     tagged["tags"] = json!("weekly, sales");
@@ -2609,6 +2637,13 @@ fn memory_dump_writes_loadable_example_files() {
         "alice",
         json!({ "nl_query": "Dogs?", "tool": "pets_by_category", "arguments": { "category": "dog" } }),
     );
+    // The question an analyst already answered, with another call.
+    stored_path(
+        &s,
+        "user",
+        "alice",
+        json!({ "nl_query": "Which pets can I buy?", "tool": "pets_available", "arguments": { "limit": 5 } }),
+    );
     // The same question with the same call, from another person: one example.
     stored_path(&s, "user", "bob", sold(weekly));
     stored_path(
@@ -2617,35 +2652,32 @@ fn memory_dump_writes_loadable_example_files() {
         "bob",
         json!({ "nl_query": "???", "tool": "pets_available", "arguments": {} }),
     );
+    let dump_to = |out: &Path, more: &[&str]| {
+        let mut arguments = vec!["memory", "dump", "--source", "default", "--out"];
+        arguments.push(out.to_str().expect("a UTF-8 path"));
+        arguments.extend_from_slice(more);
+        donat_ok(&s, &arguments)
+    };
 
-    // Into the deployment's own examples, where a reviewer will read them.
-    let out = s.metadata_dir().join("knowledge/examples");
-    let before: Vec<String> = file_names(&out);
-    assert_eq!(before, ["available-pets.md", "dogs.md", "sold-pets.md"]);
-    let out_arg = out.to_str().expect("a UTF-8 path");
-    let dumped = donat_ok(
-        &s,
-        &["memory", "dump", "--source", "default", "--out", out_arg],
-    );
+    // First into a directory of its own, where a reviewer reads them.
+    let review = std::env::temp_dir().join(format!("donat_memory_dump_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&review);
+    let dumped = dump_to(&review, &[]);
     assert!(
-        dumped.contains(&format!("Dumped 4 pair(s) to {out_arg}")),
+        dumped.contains(&format!("Dumped 5 pair(s) to {}", review.display())),
         "{dumped}"
     );
-    // A question is its file's name; one with no letter or digit is `query`;
-    // and a name an analyst's file already has, for another question, is not
-    // taken from it.
+    // A question is its file's name; one with no letter or digit is `query`.
     assert_eq!(
-        file_names(&out),
+        file_names(&review),
         [
-            "available-pets.md",
-            "dogs-2.md",
             "dogs.md",
             "query.md",
-            "sold-pets.md",
+            "which-pets-can-i-buy.md",
             "which-pets-were-sold-this-week.md",
         ]
     );
-    let weekly_file = out.join("which-pets-were-sold-this-week.md");
+    let weekly_file = review.join("which-pets-were-sold-this-week.md");
     assert_eq!(
         std::fs::read_to_string(&weekly_file).expect("read the dumped file"),
         "\
@@ -2665,27 +2697,18 @@ source: stored query
 ---
 "
     );
-    assert_eq!(
-        std::fs::read_to_string(out.join("dogs.md")).expect("read the analyst's file"),
-        DOGS,
-        "an analyst's file is not rewritten for another question"
-    );
     // Nothing a file says is about the person or the tenant.
-    for name in file_names(&out) {
-        let text = std::fs::read_to_string(out.join(&name)).expect("read a file");
+    for name in file_names(&review) {
+        let text = std::fs::read_to_string(review.join(&name)).expect("read a file");
         assert!(
             !text.contains("alice") && !text.contains("bob"),
             "{name}:\n{text}"
         );
     }
 
-    // What was dumped is an ordinary example: the deployment validates with
-    // it, proven for the role it names like any an analyst wrote.
-    let (ok, output) = validate_against(&s.metadata_dir(), s.db_url());
-    assert!(ok, "the dumped examples must validate:\n{output}");
-
-    // A reviewer adds a note; the question is stored again with another
-    // call; the next dump rewrites the same file and keeps the note.
+    // The reviewer adds a note and has not finished; the question is stored
+    // again with another call; the next dump rewrites the file the dump
+    // wrote — it still carries the dump's marker — and keeps the note.
     std::fs::write(
         &weekly_file,
         format!(
@@ -2697,10 +2720,7 @@ source: stored query
     let mut newer = sold(weekly);
     newer["arguments"] = json!({ "where": { "status": { "_eq": "sold" } }, "limit": 7 });
     stored_path(&s, "user", "alice", newer);
-    let dumped = donat_ok(
-        &s,
-        &["memory", "dump", "--source", "default", "--out", out_arg],
-    );
+    let dumped = dump_to(&review, &[]);
     // Two calls for one question now: Bob's and Alice's newer one. The one
     // stored last is written, and the dump says there were two.
     assert!(
@@ -2709,7 +2729,7 @@ source: stored query
         ),
         "{dumped}"
     );
-    assert_eq!(file_names(&out).len(), 6, "no file was added");
+    assert_eq!(file_names(&review).len(), 4, "no file was added");
     assert_eq!(
         std::fs::read_to_string(&weekly_file).expect("read the dumped file"),
         "\
@@ -2729,44 +2749,174 @@ source: stored query
 Checked against the till report.
 "
     );
-    let (ok, output) = validate_against(&s.metadata_dir(), s.db_url());
-    assert!(ok, "the dumped examples must validate:\n{output}");
 
-    // One person's pairs, somewhere else.
+    // One person's pairs, somewhere else; and nobody's.
     let bobs = std::env::temp_dir().join(format!("donat_memory_dump_bob_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&bobs);
-    let dumped = donat_ok(
-        &s,
-        &[
-            "memory",
-            "dump",
-            "--source",
-            "default",
-            "--subject",
-            "bob",
-            "--out",
-            bobs.to_str().expect("a UTF-8 path"),
-        ],
-    );
+    let dumped = dump_to(&bobs, &["--subject", "bob"]);
     assert!(dumped.contains("Dumped 2 pair(s) to "), "{dumped}");
     assert_eq!(
         file_names(&bobs),
         ["query.md", "which-pets-were-sold-this-week.md"]
     );
-    let nothing = donat_ok(
+    let nothing = dump_to(&bobs, &["--subject", "carol"]);
+    assert!(nothing.contains("No pairs to dump."), "{nothing}");
+
+    // Then into the deployment's own examples, beside what an analyst wrote.
+    let out = s.metadata_dir().join("knowledge/examples");
+    assert_eq!(
+        file_names(&out),
+        [
+            "available-pets.md",
+            "dogs.md",
+            "sold-pets.md",
+            "which-pets-can-i-buy.md"
+        ]
+    );
+    let dumped = dump_to(&out, &[]);
+    // A name an analyst's file already has is not taken from it — not for
+    // another question, and not for the same one.
+    assert_eq!(
+        file_names(&out),
+        [
+            "available-pets.md",
+            "dogs-2.md",
+            "dogs.md",
+            "query.md",
+            "sold-pets.md",
+            "which-pets-can-i-buy-2.md",
+            "which-pets-can-i-buy.md",
+            "which-pets-were-sold-this-week.md",
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("dogs.md")).expect("read the analyst's file"),
+        DOGS,
+        "an analyst's file is not rewritten for another question"
+    );
+    // The analyst's answer to the question the agent also stored is as the
+    // analyst left it, byte for byte: its call, its two roles, its notes.
+    // The agent's call is beside it, and the command says so.
+    assert_eq!(
+        std::fs::read_to_string(out.join("which-pets-can-i-buy.md"))
+            .expect("read the analyst's file"),
+        BUYABLE_PETS,
+        "an analyst's file was rewritten by a dump"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("which-pets-can-i-buy-2.md"))
+            .expect("read the dumped file"),
+        "\
+---
+question: Which pets can I buy?
+tool: pets_available
+arguments:
+  limit: 5
+roles:
+- user
+source: stored query
+---
+"
+    );
+    assert!(
+        dumped.contains(
+            "`Which pets can I buy?` is already asked by which-pets-can-i-buy.md, which a person wrote or reviewed; the stored call is written beside it as which-pets-can-i-buy-2.md"
+        ),
+        "{dumped}"
+    );
+
+    // What was dumped is an agent's call nobody has read. The deployment
+    // does not load with it as it is — the first unreviewed file is named —
+    // and so nothing can be done with the directory until it has been
+    // reviewed: not a start, not a validate, not another dump.
+    let unreviewed = format!(
+        "invalid knowledge file {}: {UNREVIEWED}",
+        out.join("dogs-2.md").display()
+    );
+    let (ok, output) = validate_against(&s.metadata_dir(), s.db_url());
+    assert!(!ok, "a dump nobody reviewed validated:\n{output}");
+    assert!(output.contains(&unreviewed), "{unreviewed}\n---\n{output}");
+    let again = donat_refused(
         &s,
         &[
             "memory",
             "dump",
             "--source",
             "default",
-            "--subject",
-            "carol",
             "--out",
-            bobs.to_str().expect("a UTF-8 path"),
+            out.to_str().expect("a UTF-8 path"),
         ],
     );
-    assert!(nothing.contains("No pairs to dump."), "{nothing}");
+    assert!(again.contains(&unreviewed), "{unreviewed}\n---\n{again}");
+
+    // The review: every dumped file read, and given a source of the
+    // reviewer's own. Now each is an ordinary example, proven for the role
+    // it names like any an analyst wrote, and the deployment validates.
+    assert_eq!(
+        review_dumped_files(&out),
+        [
+            "dogs-2.md",
+            "query.md",
+            "which-pets-can-i-buy-2.md",
+            "which-pets-were-sold-this-week.md"
+        ]
+    );
+    let (ok, output) = validate_against(&s.metadata_dir(), s.db_url());
+    assert!(ok, "the reviewed examples must validate:\n{output}");
+
+    // Dumped again, nothing changes: every stored call is already an
+    // example a person stands behind, and a reviewed file is a person's.
+    let reviewed: Vec<(String, String)> = file_names(&out)
+        .into_iter()
+        .map(|name| {
+            let text = std::fs::read_to_string(out.join(&name)).expect("read a file");
+            (name, text)
+        })
+        .collect();
+    let dumped = dump_to(&out, &[]);
+    assert!(
+        dumped.contains(
+            "`Which pets can I buy?` is already an example with the same call in which-pets-can-i-buy-2.md; nothing is written for it"
+        ),
+        "{dumped}"
+    );
+    for (name, text) in &reviewed {
+        assert_eq!(
+            &std::fs::read_to_string(out.join(name)).expect("read a file"),
+            text,
+            "{name} changed"
+        );
+    }
+    assert_eq!(file_names(&out).len(), 8, "no file was added");
+
+    // A reviewed file is not rewritten either when the agent stores another
+    // call for its question: the new call goes beside it, unreviewed, and
+    // the directory is one that does not load again.
+    let mut newest = sold(weekly);
+    newest["arguments"] = json!({ "where": { "status": { "_eq": "sold" } }, "limit": 9 });
+    stored_path(&s, "user", "alice", newest);
+    let dumped = dump_to(&out, &[]);
+    assert!(
+        dumped.contains(
+            "`Which pets were sold this week?` is already asked by which-pets-were-sold-this-week.md, which a person wrote or reviewed; the stored call is written beside it as which-pets-were-sold-this-week-2.md"
+        ),
+        "{dumped}"
+    );
+    let beside = std::fs::read_to_string(out.join("which-pets-were-sold-this-week-2.md"))
+        .expect("read the file written beside the reviewed one");
+    assert!(
+        beside.contains("limit: 9") && beside.contains("source: stored query"),
+        "{beside}"
+    );
+    assert!(
+        std::fs::read_to_string(out.join("which-pets-were-sold-this-week.md"))
+            .expect("read the reviewed file")
+            .contains("limit: 7"),
+        "the reviewed file was rewritten"
+    );
+    let (ok, output) = validate_against(&s.metadata_dir(), s.db_url());
+    assert!(!ok, "a dump nobody reviewed validated:\n{output}");
+    assert!(output.contains(UNREVIEWED), "{output}");
 
     // A dump shares nothing by itself: the engine serves what it was started
     // on, and Bob is still not shown Alice's pair.
@@ -3026,11 +3176,25 @@ context:
     let question = "Which products do we sell?";
 
     // A claim that is a key of the registry, in a serving status: stored
-    // under the claim as the token spelled it, and read back.
+    // under the key as the registry spells it, and read back.
     let served = token_for("staff", Some("1"), "person-a");
     let result = store_with(&s, &served, products(question));
     assert_eq!(result["isError"], json!(false), "{result}");
     assert_eq!(stored_questions(&s, &served), [question]);
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].tenant, "1");
+    // The same number written another way is the same key, so the same
+    // tenant and the same pair: nothing is kept under `+01` or ` 1 `.
+    for spelled in ["+01", " 1 ", "001"] {
+        let same = token_for("staff", Some(spelled), "person-a");
+        let again = store_with(&s, &same, products(question));
+        assert_eq!(
+            again["structuredContent"]["path"], result["structuredContent"]["path"],
+            "{spelled:?}: {again}"
+        );
+        assert_eq!(stored_questions(&s, &same), [question], "{spelled:?}");
+    }
     let kept = pairs(&s);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0].tenant, "1");
@@ -3154,4 +3318,1197 @@ fn memory_commands_need_the_engine_migrations() {
         .output()
         .expect("run donat");
     assert!(!output.status.success());
+}
+
+// ------------------------------------------- what an independent review found
+
+/// Call `store_query` at `url` as `user` and the person `subject`, and return
+/// the JSON-RPC `result`. A free function, so that a thread can make the call
+/// while the test holds a row.
+fn store_at(url: &str, subject: &str, arguments: Json) -> Json {
+    let response: Json = reqwest::blocking::Client::new()
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .header("X-Donat-Role", "user")
+        .header("X-Donat-User-Id", subject)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "store_query", "arguments": arguments }
+        }))
+        .send()
+        .expect("the request is answered")
+        .json()
+        .expect("the answer is JSON");
+    response["result"].clone()
+}
+
+/// Make every call in `calls` at the same moment, as `user` and `subject`,
+/// and return each call's result.
+fn at_once(s: &Running, subject: &str, calls: Vec<Json>) -> Vec<Json> {
+    let url = format!("{}/mcp", s.base_url());
+    let start = std::sync::Arc::new(std::sync::Barrier::new(calls.len()));
+    let callers: Vec<_> = calls
+        .into_iter()
+        .map(|arguments| {
+            let (url, subject, start) = (url.clone(), subject.to_string(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                store_at(&url, &subject, arguments)
+            })
+        })
+        .collect();
+    callers
+        .into_iter()
+        .map(|caller| caller.join().expect("a caller finishes"))
+        .collect()
+}
+
+/// Give `subject`, as `user`, `count` live pairs written straight into the
+/// table: `Seeded question 1` was stored longest ago, `Seeded question
+/// <count>` a minute ago. Filling a memory to its ceiling through the tool is
+/// two hundred calls; what these cases are about is the call after that.
+fn seed_live(s: &Running, subject: &str, count: i32) {
+    database(s)
+        .execute(
+            "INSERT INTO donat.stored_query \
+               (id, role, subject, tenant, question, tool, arguments, created_at, stored_at, expires_at) \
+             SELECT gen_random_uuid(), 'user', $1, '', 'Seeded question ' || n, 'pets_lookup', '{}', \
+                    at.stored, at.stored, now() + interval '89 days' \
+             FROM generate_series(1, $2::int) AS n, \
+                  LATERAL (SELECT now() - make_interval(mins => $2::int - n + 1) AS stored) AS at",
+            &[&subject, &count],
+        )
+        .expect("seed a caller's live pairs");
+}
+
+/// The questions of `subject`'s live pairs, the one stored longest ago first.
+fn live_questions(s: &Running, subject: &str) -> Vec<String> {
+    database(s)
+        .query(
+            "SELECT question FROM donat.stored_query \
+             WHERE subject = $1 AND superseded_at IS NULL AND expires_at > now() \
+             ORDER BY stored_at, id",
+            &[&subject],
+        )
+        .expect("read a caller's live pairs")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// Whether a statement on the suite's database is waiting for a row another
+/// transaction holds.
+fn a_statement_waits_for_a_lock(db: &mut postgres::Client) -> bool {
+    db.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                        WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        &[],
+    )
+    .expect("read the activity of the suite's database")
+    .get(0)
+}
+
+/// A connection that is told of every statement that removed rows from
+/// `donat.stored_query`, so that a test waits for a removal on the event and
+/// never on the clock.
+struct Removals {
+    db: postgres::Client,
+}
+
+impl Removals {
+    fn watch(s: &Running) -> Self {
+        let mut db = database(s);
+        db.batch_execute(
+            "CREATE OR REPLACE FUNCTION public.stored_query_swept() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM pg_notify('stored_query_swept', '');
+               RETURN NULL;
+             END $$;
+             DROP TRIGGER IF EXISTS stored_query_swept ON donat.stored_query;
+             CREATE TRIGGER stored_query_swept AFTER DELETE ON donat.stored_query
+               FOR EACH STATEMENT EXECUTE FUNCTION public.stored_query_swept();
+             LISTEN stored_query_swept;",
+        )
+        .expect("listen for removals");
+        Self { db }
+    }
+
+    /// Wait until the table holds exactly the seeded rows `expected`, woken
+    /// by each statement that removed a row. The deadline only bounds a
+    /// removal that never comes.
+    #[track_caller]
+    fn until_only(&mut self, s: &Running, expected: &[u32], what: &str) {
+        use postgres::fallible_iterator::FallibleIterator;
+        let expected: Vec<String> = expected.iter().map(|number| seeded(*number)).collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let held = ids(s);
+            if held == expected {
+                return;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "{what}: the table still holds {held:?}");
+            self.db
+                .notifications()
+                .timeout_iter(left)
+                .next()
+                .expect("wait for a removal");
+        }
+    }
+}
+
+/// One seeded row: `number` is the end of its id, `expires` and `superseded`
+/// are SQL for when it expires and when it was superseded.
+fn seed_row(
+    s: &Running,
+    number: u32,
+    subject: &str,
+    question: &str,
+    expires: &str,
+    superseded: &str,
+) {
+    database(s)
+        .batch_execute(&format!(
+            "INSERT INTO donat.stored_query \
+               (id, role, subject, tenant, question, tool, arguments, \
+                created_at, stored_at, expires_at, superseded_at) \
+             VALUES ('{id}', 'user', '{subject}', '', '{question}', 'pets_lookup', '{{\"limit\": {number}}}', \
+                     now() - interval '100 days', now() - interval '95 days', {expires}, {superseded})",
+            id = seeded(number),
+        ))
+        .expect("seed a row");
+}
+
+/// Start the engine and return once the pass its sweep makes as it starts is
+/// over, so that a case about what a *store* removes is not answered by the
+/// sweep instead.
+fn started_and_swept(s: &Running) {
+    seed_row(
+        s,
+        900,
+        "nobody",
+        "Expired before the engine started?",
+        "now() - interval '1 day'",
+        "NULL",
+    );
+    let before: Vec<String> = ids(s);
+    let mut removals = Removals::watch(s);
+    // The first request starts the engine.
+    listed_tools(s, "user");
+    use postgres::fallible_iterator::FallibleIterator;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while ids(s).contains(&seeded(900)) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "the engine did not sweep as it started: the table still holds {before:?}"
+        );
+        removals
+            .db
+            .notifications()
+            .timeout_iter(left)
+            .next()
+            .expect("wait for the start-up pass");
+    }
+}
+
+// F1: the ceiling under the caller's own concurrency.
+
+#[test]
+fn a_burst_of_new_questions_at_the_ceiling_is_undone_by_the_next_store() {
+    let s = served("mcp_stored_queries_burst");
+    seed_live(&s, "alice", 200);
+    assert_eq!(live_questions(&s, "alice").len(), 200);
+
+    // Two bursts of new questions, each statement seeing the memory as it was
+    // when it began: a burst may leave the caller over the ceiling.
+    for burst in 0..2 {
+        let calls = (0..8)
+            .map(|n| sold(&format!("Burst {burst}, question {n}?")))
+            .collect();
+        for result in at_once(&s, "alice", calls) {
+            assert_eq!(result["isError"], json!(false), "{result}");
+        }
+    }
+    let after_the_bursts = live_questions(&s, "alice").len();
+    assert!(after_the_bursts >= 200, "{after_the_bursts}");
+
+    // One more store, alone, and the ceiling is a ceiling again: whatever
+    // the bursts left over is gone, oldest first.
+    stored_path(&s, "user", "alice", sold("One more, asked alone?"));
+    let held = live_questions(&s, "alice");
+    assert_eq!(
+        held.len(),
+        200,
+        "after the bursts the caller held {after_the_bursts}; one store later it must be back at the ceiling"
+    );
+    assert_eq!(
+        held.last().map(String::as_str),
+        Some("One more, asked alone?")
+    );
+    // Every question of both bursts is younger than every seeded one, so all
+    // sixteen are still there.
+    for burst in 0..2 {
+        for n in 0..8 {
+            assert!(
+                held.contains(&format!("Burst {burst}, question {n}?")),
+                "{held:?}"
+            );
+        }
+    }
+    // Bob's memory is not Alice's ceiling.
+    assert_eq!(live_questions(&s, "bob").len(), 0);
+}
+
+// F6: a pair that was just renewed is not the one evicted.
+
+#[test]
+fn a_pair_being_renewed_is_not_evicted_by_a_new_question() {
+    let s = served("mcp_stored_queries_renewed");
+    seed_live(&s, "alice", 200);
+    let url = format!("{}/mcp", s.base_url());
+    let oldest = "Seeded question 1";
+    assert_eq!(live_questions(&s, "alice")[0], oldest);
+
+    // A store of the oldest question renews its pair. Held open here: what
+    // that store does to the row, in a transaction that has not finished.
+    let mut renewing = database(&s);
+    renewing
+        .batch_execute(&format!(
+            "BEGIN; \
+             UPDATE donat.stored_query \
+                SET stored_at = now(), expires_at = now() + interval '90 days' \
+              WHERE subject = 'alice' AND question = '{oldest}'"
+        ))
+        .expect("renew the oldest pair and hold it");
+
+    // A new question arrives at the ceiling, and the pair stored longest ago
+    // — as this store sees the table — is the one being renewed.
+    let storing =
+        std::thread::spawn(move || store_at(&url, "alice", sold("Which pets came in today?")));
+    // It either finishes, having left the held pair alone, or waits for it.
+    let mut activity = database(&s);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !storing.is_finished() && !a_statement_waits_for_a_lock(&mut activity) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the store neither finished nor waited"
+        );
+    }
+    renewing
+        .batch_execute("COMMIT")
+        .expect("finish the renewal");
+    let result = storing.join().expect("the store finishes");
+    assert_eq!(result["isError"], json!(false), "{result}");
+
+    // The renewal was acknowledged; its pair is there.
+    let held = live_questions(&s, "alice");
+    assert!(
+        held.contains(&oldest.to_string()),
+        "the pair that had just been renewed was evicted"
+    );
+    assert!(held.contains(&"Which pets came in today?".to_string()));
+
+    // Nothing was evicted in its place, so the caller is one over — until
+    // the next store, which leaves the renewed pair where it is.
+    stored_path(&s, "user", "alice", sold("And which went out?"));
+    let held = live_questions(&s, "alice");
+    assert_eq!(held.len(), 200, "{held:?}");
+    assert!(held.contains(&oldest.to_string()));
+}
+
+#[test]
+fn a_pair_renewed_after_a_store_began_is_not_evicted() {
+    let s = served("mcp_stored_queries_renewed_late");
+    seed_live(&s, "alice", 200);
+    let url = format!("{}/mcp", s.base_url());
+    let mine = "Which pets have we sold?";
+    // The caller's own question, stored through the tool; then one pair more
+    // than the ceiling, written past it, so that the next store has a pair
+    // to evict: the oldest, `Seeded question 2`.
+    stored_path(&s, "user", "alice", sold(mine));
+    database(&s)
+        .execute(
+            "INSERT INTO donat.stored_query \
+               (id, role, subject, tenant, question, tool, arguments, stored_at, expires_at) \
+             VALUES (gen_random_uuid(), 'user', 'alice', '', 'One too many?', 'pets_lookup', '{}', \
+                     now() - interval '30 seconds', now() + interval '89 days')",
+            &[],
+        )
+        .expect("write one pair past the ceiling");
+    let oldest = "Seeded question 2";
+    let held = live_questions(&s, "alice");
+    assert_eq!((held.len(), held[0].as_str()), (201, oldest));
+
+    // The store of `mine` begins — its view of the table is fixed — and then
+    // waits for its own pair, which is held here.
+    let mut holding = database(&s);
+    holding
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM donat.stored_query \
+             WHERE subject = 'alice' AND question = '{mine}' FOR UPDATE"
+        ))
+        .expect("hold the caller's own pair");
+    let storing = std::thread::spawn(move || store_at(&url, "alice", sold(mine)));
+    let mut activity = database(&s);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !a_statement_waits_for_a_lock(&mut activity) {
+        assert!(
+            std::time::Instant::now() < deadline && !storing.is_finished(),
+            "the store did not wait for its own pair"
+        );
+    }
+    // While it waits, the pair it would evict is renewed, and that is over
+    // before the store goes on.
+    database(&s)
+        .execute(
+            "UPDATE donat.stored_query \
+                SET stored_at = now(), expires_at = now() + interval '90 days' \
+              WHERE subject = 'alice' AND question = $1",
+            &[&oldest],
+        )
+        .expect("renew the oldest pair");
+    holding
+        .batch_execute("COMMIT")
+        .expect("let the store go on");
+    let result = storing.join().expect("the store finishes");
+    assert_eq!(result["isError"], json!(false), "{result}");
+
+    assert!(
+        live_questions(&s, "alice").contains(&oldest.to_string()),
+        "a pair renewed after the store began was evicted as the oldest"
+    );
+}
+
+// F9: what an eviction leaves behind, and what nothing sweeps.
+
+#[test]
+fn an_evicted_pair_takes_the_call_it_replaced_with_it() {
+    let s = served("mcp_stored_queries_evicted_copy");
+    seed_live(&s, "alice", 200);
+    // The oldest pair replaced an earlier call once, and the newest did too.
+    for (number, question) in [(1, "Seeded question 1"), (2, "Seeded question 200")] {
+        seed_row(
+            &s,
+            number,
+            "alice",
+            question,
+            "now() + interval '80 days'",
+            "now() - interval '1 day'",
+        );
+    }
+    // Only a store is at work below: the sweep has made its pass, and the
+    // next is an hour away.
+    started_and_swept(&s);
+    assert_eq!(rows(&s), 202);
+
+    // The 201st question evicts the oldest pair — and the call that pair had
+    // replaced, which nothing could serve again.
+    stored_path(&s, "user", "alice", sold("Which pets came in today?"));
+    assert_eq!(live_questions(&s, "alice").len(), 200);
+    assert_eq!(
+        ids(&s)
+            .into_iter()
+            .filter(|id| *id == seeded(1) || *id == seeded(2))
+            .collect::<Vec<_>>(),
+        [seeded(2)],
+        "the evicted pair's superseded call stayed behind; the kept pair's must not go"
+    );
+    assert_eq!(rows(&s), 201);
+}
+
+#[test]
+fn memory_forget_expired_removes_what_no_sweep_will() {
+    // The deployment let a role store once, and no longer does: its engine
+    // runs no sweep, and what was stored would stay for good.
+    let without = SERVED_MCP.replace("  store_query:\n    permissions: [user]\n", "");
+    assert_ne!(without, SERVED_MCP);
+    let s = served_with("mcp_stored_queries_cli_expired", &without);
+    //   1  live                                         stays
+    //   2  the call 1 replaced, superseded              stays
+    //   3  an earlier superseded call of 1's question   goes: one version back
+    //   4  live, expired                                goes
+    //   5  superseded, expired                          goes
+    //   6  superseded, its live pair gone               goes
+    //   7  another person's live pair                   stays
+    let soon = "now() + interval '80 days'";
+    seed_row(&s, 1, "alice", "Kept?", soon, "NULL");
+    seed_row(&s, 2, "alice", "Kept?", soon, "now() - interval '1 day'");
+    seed_row(&s, 3, "alice", "Kept?", soon, "now() - interval '5 days'");
+    seed_row(
+        &s,
+        4,
+        "alice",
+        "Expired?",
+        "now() - interval '1 minute'",
+        "NULL",
+    );
+    seed_row(
+        &s,
+        5,
+        "alice",
+        "Expired?",
+        "now() - interval '1 day'",
+        "now() - interval '90 days'",
+    );
+    seed_row(
+        &s,
+        6,
+        "alice",
+        "Evicted?",
+        soon,
+        "now() - interval '2 days'",
+    );
+    seed_row(&s, 7, "bob", "Kept?", soon, "NULL");
+    assert!(!listed_tools(&s, "user").contains(&"store_query".to_string()));
+
+    let forgot = donat_ok(
+        &s,
+        &["memory", "forget", "--source", "default", "--expired"],
+    );
+    assert!(forgot.contains("Forgot 4 pair(s)."), "{forgot}");
+    assert_eq!(ids(&s), [seeded(1), seeded(2), seeded(7)]);
+    let forgot = donat_ok(
+        &s,
+        &["memory", "forget", "--source", "default", "--expired"],
+    );
+    assert!(forgot.contains("Forgot 0 pair(s)."), "{forgot}");
+
+    // It is one of three ways to say what to forget, and only one is said.
+    let both = donat_refused(
+        &s,
+        &[
+            "memory",
+            "forget",
+            "--source",
+            "default",
+            "--expired",
+            "--id",
+            &seeded(1),
+        ],
+    );
+    assert!(
+        both.contains("--id forgets pairs, --subject forgets a person and --expired forgets what expired: pass one of them"),
+        "{both}"
+    );
+    assert_eq!(rows(&s), 3);
+}
+
+// F4: only a call that reads can be stored.
+
+/// The served deployment with tools that write, all published to `user`: an
+/// insert, an update and a delete on `pet`, and a saved mutation.
+fn with_tools_that_write(suite: &str) -> Running {
+    let mcp = SERVED_MCP
+        .replace(
+            "table_tools:\n",
+            "  - name: pets_rename\n    description: Rename one pet.\n    source: { saved_query: { collection: agent, query: RenamePet } }\n    permissions: [user]\n    arguments: { id: The pet's id., name: Its new name. }\ntable_tools:\n",
+        )
+        .replace(
+            "context:\n",
+            "      - { operation: insert, name: pets_add, description: Add a pet., permissions: [user] }\n      - { operation: update, name: pets_update, description: Change pets., permissions: [user] }\n      - { operation: delete, name: pets_remove, description: Remove pets., permissions: [user] }\ncontext:\n",
+        );
+    let s = served_with(suite, &mcp);
+    for operation in [
+        json!({ "type": "create_insert_permission", "args": {
+            "table": "pet", "role": "user",
+            "permission": { "check": {}, "columns": "*" } } }),
+        json!({ "type": "create_update_permission", "args": {
+            "table": "pet", "role": "user",
+            "permission": { "filter": {}, "check": {}, "columns": "*" } } }),
+        json!({ "type": "create_delete_permission", "args": {
+            "table": "pet", "role": "user",
+            "permission": { "filter": {} } } }),
+        json!({ "type": "add_query_to_collection", "args": {
+            "collection_name": "agent",
+            "query_name": "RenamePet",
+            "query": "mutation ($id: Int!, $name: String!) { update_pet_by_pk(pk_columns: {id: $id}, _set: {name: $name}) { id } }" } }),
+    ] {
+        s.post("/v1/query", &operation, &[]);
+    }
+    s
+}
+
+#[test]
+fn only_a_call_that_reads_can_be_stored() {
+    let s = with_tools_that_write("mcp_stored_queries_read_only");
+    let question = "Show my pets";
+    // Each of these is published to `user`, and each call is one `user` could
+    // make now. None of them answers a question: a pair that paired "show my
+    // pets" with one of them would be handed back as the way to show pets.
+    let writes = [
+        (
+            "pets_add",
+            json!({ "objects": [{ "id": 9, "name": "Nine", "status": "available" }] }),
+        ),
+        (
+            "pets_update",
+            json!({ "where": { "id": { "_eq": 1 } }, "set": { "name": "Renamed" } }),
+        ),
+        ("pets_remove", json!({ "where": { "id": { "_eq": 1 } } })),
+        ("pets_rename", json!({ "id": 1, "name": "Renamed" })),
+    ];
+    let listed = listed_tools(&s, "user");
+    for (tool, arguments) in &writes {
+        assert!(
+            listed.contains(&tool.to_string()),
+            "{tool} is published: {listed:?}"
+        );
+        assert_eq!(
+            refusal(
+                &s,
+                "user",
+                Some("alice"),
+                json!({ "nl_query": question, "tool": tool, "arguments": arguments }),
+            ),
+            // The words a tool that is not published is refused in.
+            format!("tool `{tool}` is not published to role `user`"),
+            "{tool}"
+        );
+    }
+    assert_eq!(rows(&s), 0);
+    // Nothing was run either: a refusal proves a call, it does not make it.
+    let pets: i64 = database(&s)
+        .query_one(
+            "SELECT count(*) FROM pet WHERE name IN ('Rex', 'Milo', 'Luna')",
+            &[],
+        )
+        .expect("count the pets")
+        .get(0);
+    assert_eq!(pets, 3);
+
+    // The tools that read are stored as before: a table tool's query and a
+    // saved query.
+    stored_path(&s, "user", "alice", sold(question));
+    stored_path(
+        &s,
+        "user",
+        "alice",
+        json!({ "nl_query": "Dogs?", "tool": "pets_by_category", "arguments": { "category": "dog" } }),
+    );
+    assert_eq!(rows(&s), 2);
+
+    // A pair that names a tool that writes — however it came to be in the
+    // table — is not served: the read proves what the store proves.
+    for (number, (tool, arguments)) in writes.iter().enumerate() {
+        database(&s)
+            .execute(
+                "INSERT INTO donat.stored_query \
+                   (id, role, subject, tenant, question, tool, arguments, expires_at) \
+                 VALUES (gen_random_uuid(), 'user', 'alice', '', $1, $2, $3::text::jsonb, now() + interval '89 days')",
+                &[
+                    &format!("Show my pets, {number}"),
+                    tool,
+                    &arguments.to_string(),
+                ],
+            )
+            .expect("seed a pair that writes");
+    }
+    assert_eq!(rows(&s), 6);
+    let mut served = stored_questions(&s, &as_person("user", Some("alice")));
+    served.sort();
+    assert_eq!(served, ["Dogs?", question]);
+    let recalled = recalled(&s, &as_person("user", Some("alice")), "Show my pets, 0");
+    assert!(
+        recalled.contains(&(question.to_string(), "agent".to_string()))
+            && recalled
+                .iter()
+                .all(|(question, _)| !question.starts_with("Show my pets, ")),
+        "{recalled:?}"
+    );
+}
+
+// The id of a pair is derived in the store statement; these are the values
+// the derivation is pinned to.
+
+#[test]
+fn the_id_of_a_pair_frames_what_it_is_derived_from() {
+    let s = served("mcp_stored_queries_id");
+    let lookup =
+        |question: &str| json!({ "nl_query": question, "tool": "pets_lookup", "arguments": {} });
+    // SHA-256 over a label, the role, the subject, the tenant and the
+    // question, each framed by its length, shaped as a version 8 UUID.
+    // Adjacent values cannot slide into each other: `ab` asking `c` is not
+    // `a` asking `bc`.
+    assert_eq!(
+        stored_path(&s, "user", "ab", lookup("c")),
+        "stored_queries/7ce7d32a-c36c-8f41-bdd0-cd82c4cd011a"
+    );
+    assert_eq!(
+        stored_path(&s, "user", "a", lookup("bc")),
+        "stored_queries/947f6d84-d421-8dc4-872d-c277a7c472c2"
+    );
+    // The length that frames a value is its length in bytes, not letters.
+    assert_eq!(
+        stored_path(&s, "user", "zoe", lookup("Сколько pets — café?")),
+        "stored_queries/e739426d-9266-81e4-88b0-d47056a229d2"
+    );
+    assert_eq!(rows(&s), 3);
+}
+
+// F5: the two refusals a deployment that stores nothing meets too.
+
+#[test]
+fn validate_refuses_the_agent_source_where_nobody_stores() {
+    // The label is reserved whether or not this deployment lets anyone
+    // store: a file that claimed it loaded before the tool existed.
+    let file = "knowledge/examples/sold-pets.md";
+    let dir = metadata_dir(&[
+        (
+            "mcp.yaml",
+            &MCP.replace("  store_query:\n    permissions: [user]\n", ""),
+        ),
+        (
+            file,
+            &SOLD_PETS.replace("roles: [user]\n", "roles: [user]\nsource: agent\n"),
+        ),
+    ]);
+    let (ok, output) = validate_against(&dir, validate_db());
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = format!(
+        "invalid knowledge file {}: source `agent` is reserved for queries an agent stored",
+        dir.join(file).display()
+    );
+    assert!(output.contains(&expected), "{expected}\n---\n{output}");
+}
+
+// F7: the subject is a person.
+
+#[test]
+fn validate_refuses_a_subject_that_is_a_role() {
+    assert_refused(
+        &[(
+            "mcp.yaml",
+            &MCP.replace(
+                "    permissions: [user]\n",
+                "    permissions: [user]\n    subject: X-Donat-Role\n",
+            ),
+        )],
+        "mcp.yaml: context.store_query.subject `X-Donat-Role` names a role, not a person: everyone acting in the role would share one memory",
+    );
+}
+
+#[test]
+fn a_custom_subject_variable_names_the_person() {
+    let mcp = SERVED_MCP.replace(
+        "    permissions: [user]\n",
+        "    permissions: [user]\n    subject: X-Donat-Employee-Id\n",
+    );
+    assert_ne!(mcp, SERVED_MCP);
+    let s = served_with("mcp_stored_queries_subject", &mcp);
+    let question = "Which pets have we sold?";
+    // The same login — one X-Donat-User-Id — on behalf of two employees.
+    let employee = |id: &str| {
+        let mut headers = as_person("user", Some("shared-login"));
+        headers.push(("X-Donat-Employee-Id".to_string(), id.to_string()));
+        headers
+    };
+    for id in ["e-1", "e-2"] {
+        let result = store_with(&s, &employee(id), sold(question));
+        assert_eq!(result["isError"], json!(false), "{result}");
+    }
+    let mut owners: Vec<String> = pairs(&s).into_iter().map(|pair| pair.subject).collect();
+    owners.sort();
+    assert_eq!(owners, ["e-1", "e-2"]);
+    // Each is read their own, and the other's is not theirs.
+    let another = "Which pets are pending?";
+    let result = store_with(&s, &employee("e-1"), sold(another));
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(stored_questions(&s, &employee("e-1")), [another, question]);
+    assert_eq!(stored_questions(&s, &employee("e-2")), [question]);
+
+    // The variable the deployment named is the one that counts: without it
+    // the request is nobody's, whatever else it carries.
+    assert_eq!(
+        message_of(&store_with(
+            &s,
+            &as_person("user", Some("shared-login")),
+            sold(question)
+        )),
+        "store_query needs to know who is storing: the request carries no x-donat-employee-id"
+    );
+    assert_eq!(
+        stored_questions(&s, &as_person("user", Some("shared-login"))),
+        Vec::<String>::new()
+    );
+    assert_eq!(rows(&s), 3);
+}
+
+/// A token for `role` whose claims are exactly `claims` beside the role.
+fn token_with(role: &str, claims: Json) -> Vec<(String, String)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is past 1970")
+        .as_secs();
+    let mut all = json!({ "iat": now, "exp": now + 3600, "roles": [role] });
+    for (name, value) in claims.as_object().expect("claims are an object") {
+        all[name] = value.clone();
+    }
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &all,
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .expect("signing jwt");
+    vec![("Authorization".to_string(), format!("Bearer {token}"))]
+}
+
+#[test]
+fn a_null_subject_claim_is_nobody() {
+    let s = tenanted("mcp_stored_queries_null_subject");
+    let question = "Which products do we sell?";
+    // A pair an engine that read the claim as text would have kept for the
+    // person called `null`: everybody whose token carries no subject.
+    database(&s)
+        .execute(
+            "INSERT INTO donat.stored_query \
+               (id, role, subject, tenant, question, tool, arguments, expires_at) \
+             VALUES (gen_random_uuid(), 'staff', 'null', $1, 'Whose is this?', 'products_lookup', '{}', \
+                     now() + interval '89 days')",
+            &[&ALPHA],
+        )
+        .expect("seed the pair of nobody in particular");
+
+    // The claim is there and says nothing: `"sub": null`.
+    let nobody = token_with("staff", json!({ "tenant": ALPHA, "sub": null }));
+    assert_eq!(
+        message_of(&store_with(&s, &nobody, products(question))),
+        "store_query needs to know who is storing: the request carries no x-donat-user-id"
+    );
+    assert_eq!(rows(&s), 1);
+    // Nor is such a caller read anything stored: only what the deployment
+    // declared, which here is nothing.
+    assert_eq!(stored_questions(&s, &nobody), Vec::<String>::new());
+    assert_eq!(
+        structured(
+            &s,
+            &nobody,
+            "recall_queries",
+            json!({ "question": "Whose is this?" })
+        ),
+        json!({ "matches": [] })
+    );
+
+    // A person is still a person.
+    let somebody = token_for("staff", Some(ALPHA), "person-a");
+    let result = store_with(&s, &somebody, products(question));
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(stored_questions(&s, &somebody), [question]);
+}
+
+// F8: the table is the engine's.
+
+#[test]
+fn validate_refuses_tracking_the_table_stored_queries_are_kept_in() {
+    for permission in [
+        "      insert_permissions:\n        - role: user\n          permission: { columns: '*', check: {} }\n",
+        "      select_permissions:\n        - role: user\n          permission: { columns: '*', filter: {} }\n",
+    ] {
+        let databases = format!(
+            "{DATABASES}    - table: {{ schema: donat, name: stored_query }}\n{permission}"
+        );
+        let dir = metadata_dir(&[("databases/databases.yaml", &databases)]);
+        let (ok, output) = validate_against(&dir, validate_db());
+        assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+        let expected = format!(
+            "invalid MCP metadata in {}: table `donat.stored_query` is tracked in source `default`; it holds what agents stored through store_query, and only the engine reads or writes it: remove it from the source's tables",
+            dir.join("databases").display()
+        );
+        assert!(output.contains(&expected), "{expected}\n---\n{output}");
+    }
+}
+
+// F11: what the tests named and did not prove.
+
+/// How many statements on the suite's database are waiting for a row
+/// another transaction holds.
+fn statements_waiting_for_a_lock(db: &mut postgres::Client) -> i64 {
+    db.query_one(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        &[],
+    )
+    .expect("read the activity of the suite's database")
+    .get(0)
+}
+
+#[test]
+fn concurrent_different_calls_for_one_question_each_keep_the_call_they_replaced() {
+    let s = served("mcp_stored_queries_concurrent_calls");
+    // Only stores are at work below: the sweep, which also removes a
+    // superseded call that is not the latest of its question, has made its
+    // pass and the next is an hour away.
+    started_and_swept(&s);
+    let url = format!("{}/mcp", s.base_url());
+    let question = "Which pets have we sold?";
+    let limited = |limit: u32| {
+        json!({
+            "nl_query": question,
+            "tool": "pets_lookup",
+            "arguments": { "where": { "status": { "_eq": "sold" } }, "limit": limit }
+        })
+    };
+    let path = stored_path(&s, "user", "alice", limited(0));
+
+    // Eight stores of the question, each with a call of its own, all begun
+    // before any of them can finish: the pair is held here until every one
+    // of them is waiting for it.
+    let mut holding = database(&s);
+    holding
+        .batch_execute("BEGIN; SELECT 1 FROM donat.stored_query WHERE subject = 'alice' FOR UPDATE")
+        .expect("hold the pair");
+    let storing: Vec<_> = (1..=8)
+        .map(|limit| {
+            let (url, arguments) = (url.clone(), limited(limit));
+            std::thread::spawn(move || store_at(&url, "alice", arguments))
+        })
+        .collect();
+    let mut activity = database(&s);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while statements_waiting_for_a_lock(&mut activity) < 8 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "eight stores of one question did not all wait for its pair"
+        );
+    }
+    holding.batch_execute("COMMIT").expect("release the pair");
+    for store in storing {
+        let result = store.join().expect("a store finishes");
+        assert_eq!(result["isError"], json!(false), "{result}");
+        assert_eq!(result["structuredContent"]["path"], json!(path));
+    }
+
+    // They took turns on the pair. Each replaced the call the one before it
+    // left, and kept that call: one live pair, and every other call exactly
+    // once — none lost, none copied twice. Stores that did not take turns
+    // would each have copied the first call, which is all any of them could
+    // see when it began.
+    let kept = pairs(&s);
+    assert_eq!(
+        kept.iter().filter(|pair| !pair.superseded).count(),
+        1,
+        "{kept:?}"
+    );
+    assert_eq!(kept[0].path, path);
+    let mut limits: Vec<u64> = kept
+        .iter()
+        .map(|pair| pair.arguments["limit"].as_u64().expect("a limit"))
+        .collect();
+    limits.sort();
+    assert_eq!(limits, (0..=8).collect::<Vec<u64>>(), "{kept:?}");
+
+    // The next store of the question keeps one version back and no more.
+    assert_eq!(stored_path(&s, "user", "alice", limited(9)), path);
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(kept[0].arguments["limit"], json!(9));
+}
+
+#[test]
+fn the_role_is_part_of_whose_a_pair_is() {
+    // Both roles may store, and both are published the same tool.
+    let mcp = SERVED_MCP.replace(
+        "  store_query:\n    permissions: [user]\n",
+        "  store_query:\n    permissions: [user, viewer]\n",
+    );
+    assert_ne!(mcp, SERVED_MCP);
+    let s = served_with("mcp_stored_queries_two_roles", &mcp);
+    let question = "Which pets are available?";
+    let available = |limit: u32| json!({ "nl_query": question, "tool": "pets_available", "arguments": { "limit": limit } });
+    // One person at two desks, asking the same question at each.
+    let at_user = stored_path(&s, "user", "alice", available(2));
+    let at_viewer = stored_path(&s, "viewer", "alice", available(3));
+    assert_ne!(at_user, at_viewer, "a role is part of the pair's id");
+    let mut owners: Vec<(String, String, Json)> = pairs(&s)
+        .into_iter()
+        .map(|pair| (pair.role, pair.subject, pair.arguments["limit"].clone()))
+        .collect();
+    owners.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        owners,
+        [
+            ("user".to_string(), "alice".to_string(), json!(2)),
+            ("viewer".to_string(), "alice".to_string(), json!(3)),
+        ]
+    );
+    // What was stored at one desk is not brought to the other, although the
+    // call would prove there too.
+    let limit_served = |role: &str| {
+        let listed = structured(
+            &s,
+            &as_person(role, Some("alice")),
+            "list_stored_queries",
+            json!({ "source": "agent" }),
+        );
+        let queries = listed["queries"].as_array().expect("queries").clone();
+        assert_eq!(queries.len(), 1, "{role}: {listed}");
+        queries[0]["arguments"]["limit"].clone()
+    };
+    assert_eq!(limit_served("user"), json!(2));
+    assert_eq!(limit_served("viewer"), json!(3));
+    // Storing again at one desk replaces that desk's call and no other.
+    assert_eq!(stored_path(&s, "viewer", "alice", available(4)), at_viewer);
+    assert_eq!(limit_served("user"), json!(2));
+    assert_eq!(limit_served("viewer"), json!(4));
+}
+
+#[test]
+fn an_inherited_role_stores_and_recalls_as_itself() {
+    let s = served("mcp_stored_queries_inherited");
+    s.post(
+        "/v1/query",
+        &json!({ "type": "add_inherited_role", "args": { "role_name": "member", "role_set": ["user"] } }),
+        &[],
+    );
+    // `member` is built on `user`, which the declaration names: it is listed
+    // the tool, and what it stores is the role's it acted in.
+    assert!(listed_tools(&s, "member").contains(&"store_query".to_string()));
+    let question = "Which pets have we sold?";
+    let path = stored_path(&s, "member", "alice", sold(question));
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        (kept[0].role.as_str(), kept[0].path.as_str()),
+        ("member", path.as_str())
+    );
+    assert_eq!(
+        stored_questions(&s, &as_person("member", Some("alice"))),
+        [question]
+    );
+    // The same person acting as `user` is at another desk.
+    assert_eq!(
+        stored_questions(&s, &as_person("user", Some("alice"))),
+        Vec::<String>::new()
+    );
+    assert_ne!(stored_path(&s, "user", "alice", sold(question)), path);
+}
+
+#[test]
+fn the_sweep_runs_as_the_engine_starts() {
+    // No interval is set, so the pass after the first is an hour away: what
+    // is removed here is removed by the pass the engine makes as it starts.
+    let s = served("mcp_stored_queries_sweep_start");
+    seed_row(
+        &s,
+        1,
+        "alice",
+        "Kept?",
+        "now() + interval '80 days'",
+        "NULL",
+    );
+    seed_row(
+        &s,
+        4,
+        "alice",
+        "Expired?",
+        "now() - interval '1 minute'",
+        "NULL",
+    );
+    let mut removals = Removals::watch(&s);
+    listed_tools(&s, "user");
+    removals.until_only(&s, &[1], "the pass made as the engine starts");
+}
+
+#[test]
+fn the_sweep_skips_a_pair_another_transaction_holds() {
+    let s = Suite::new("mcp_stored_queries_sweep_held")
+        .env("DONAT_STORED_QUERY_SWEEP_SECONDS", "1")
+        .start();
+    s.setup_v1q(&format!("{STORED}/setup.yaml"));
+    s.set_mcp_metadata(serde_yaml::from_str::<McpMetadata>(SERVED_MCP).expect("mcp.yaml parses"));
+    // Two expired pairs. A pass reaches the one that expired first, first.
+    seed_row(
+        &s,
+        1,
+        "alice",
+        "Kept?",
+        "now() + interval '80 days'",
+        "NULL",
+    );
+    seed_row(
+        &s,
+        4,
+        "alice",
+        "Expired first?",
+        "now() - interval '2 days'",
+        "NULL",
+    );
+    seed_row(
+        &s,
+        5,
+        "alice",
+        "Expired later?",
+        "now() - interval '1 day'",
+        "NULL",
+    );
+    let mut removals = Removals::watch(&s);
+    let mut holder = database(&s);
+    holder
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM donat.stored_query WHERE id = '{}' FOR UPDATE",
+            seeded(4)
+        ))
+        .expect("hold the pair that expired first");
+
+    // The engine starts and sweeps. The held pair is passed over and the
+    // other goes: a pass that waited for the held pair would be waiting on
+    // the first row it reached, with the second still in the table.
+    listed_tools(&s, "user");
+    removals.until_only(&s, &[1, 4], "a pass while a pair is held");
+
+    // Released, the pair goes on a later pass.
+    holder.batch_execute("ROLLBACK").expect("release the pair");
+    removals.until_only(&s, &[1], "a pass after the pair is released");
+}
+
+// F2: a tenant is one tenant however its claim spells the key.
+
+/// Two tenants whose registry key is a `uuid`.
+const ALPHA_ID: &str = "0b9d8a6e-4f1c-4a5b-9c3d-2e1f0a9b8c7d";
+const BETA_ID: &str = "7c1e2d3f-5a6b-4c8d-9e0f-1a2b3c4d5e6f";
+
+/// That deployment with one pair stored in each tenant — in the first by a
+/// token that spells the tenant in capitals, which the registry serves as the
+/// same key — and the first tenant then suspended, as a tenant is before it
+/// is removed.
+fn two_uuid_tenants_with_pairs(name: &str) -> Running {
+    let s = tenanted_keyed(name, ALPHA_ID, BETA_ID, Some("uuid"));
+    let question = "Which products do we sell?";
+    for (claim, person) in [
+        (ALPHA_ID.to_uppercase(), "person-a"),
+        (BETA_ID.to_string(), "person-b"),
+    ] {
+        let result = store_with(
+            &s,
+            &token_for("staff", Some(&claim), person),
+            products(question),
+        );
+        assert_eq!(result["isError"], json!(false), "{result}");
+    }
+    assert_eq!(rows(&s), 2);
+    database(&s)
+        .execute(
+            &format!(
+                "UPDATE \"{}\".store SET status = 'suspended' WHERE id = $1::text::uuid",
+                s.schema
+            ),
+            &[&ALPHA_ID],
+        )
+        .expect("suspend the tenant");
+    s
+}
+
+#[test]
+fn tenancy_erase_reaches_a_tenant_whose_claim_spelled_its_key_another_way() {
+    let s = two_uuid_tenants_with_pairs("mcp_stored_queries_erase_spelling");
+    // The operator names the tenant as the registry does.
+    let erased = donat_ok(
+        &s,
+        &[
+            "tenancy",
+            "erase",
+            "--tenant",
+            ALPHA_ID,
+            "--confirm",
+            ALPHA_ID,
+        ],
+    );
+    let left: Vec<(String, i64)> = rows_by_tenant(&s);
+    assert_eq!(
+        left,
+        [(BETA_ID.to_string(), 1)],
+        "the erased tenant's stored queries are still there:\n{erased}"
+    );
+    let line = erased
+        .lines()
+        .find(|line| line.contains("donat.stored_query"))
+        .unwrap_or_else(|| panic!("the stored queries are reported:\n{erased}"));
+    assert_eq!(line.split_whitespace().last(), Some("1"), "{erased}");
+}
+
+#[test]
+fn tenancy_export_reaches_a_tenant_whose_claim_spelled_its_key_another_way() {
+    let s = two_uuid_tenants_with_pairs("mcp_stored_queries_export_spelling");
+    // Named as the registry spells it, and as the token did: one tenant.
+    for (n, named) in [ALPHA_ID.to_string(), ALPHA_ID.to_uppercase()]
+        .iter()
+        .enumerate()
+    {
+        let out = std::env::temp_dir().join(format!(
+            "donat_tenancy_export_spelling_{n}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out);
+        donat_ok(
+            &s,
+            &[
+                "tenancy",
+                "export",
+                "--tenant",
+                named,
+                "--out",
+                out.to_str().expect("a UTF-8 path"),
+            ],
+        );
+        let exported: Json = serde_json::from_str(
+            &std::fs::read_to_string(out.join("donat.stored_query.json")).unwrap_or_else(|_| {
+                panic!("the stored queries of `{named}` are exported beside the tables")
+            }),
+        )
+        .expect("the export is JSON");
+        let exported = exported.as_array().expect("a list of rows");
+        assert_eq!(exported.len(), 1, "{exported:?}");
+        assert_eq!(exported[0]["subject"], json!("person-a"));
+        assert_eq!(exported[0]["tenant"], json!(ALPHA_ID));
+    }
+    assert_eq!(rows(&s), 2);
+}
+
+#[test]
+fn a_tenant_claim_spelled_another_way_is_the_same_tenant() {
+    let s = tenanted_keyed(
+        "mcp_stored_queries_tenant_spelling",
+        ALPHA_ID,
+        BETA_ID,
+        Some("uuid"),
+    );
+    let question = "Which products do we sell?";
+    let spelled = |claim: &str| token_for("staff", Some(claim), "person-a");
+    let path_of = |claim: &str| {
+        let result = store_with(&s, &spelled(claim), products(question));
+        assert_eq!(result["isError"], json!(false), "{claim}: {result}");
+        result["structuredContent"]["path"]
+            .as_str()
+            .expect("a store returns its path")
+            .to_string()
+    };
+    // Capitals, braces, no hyphens: the registry reads each as the key it
+    // holds, and what is kept is the registry's own spelling of it.
+    let canonical = path_of(ALPHA_ID);
+    for claim in [
+        ALPHA_ID.to_uppercase(),
+        format!("{{{ALPHA_ID}}}"),
+        ALPHA_ID.replace('-', ""),
+    ] {
+        assert_eq!(path_of(&claim), canonical, "{claim}");
+        assert_eq!(
+            stored_questions(&s, &spelled(&claim)),
+            [question],
+            "{claim}"
+        );
+    }
+    let kept = pairs(&s);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].tenant, ALPHA_ID);
+    // The other tenant is another tenant, however it is spelled.
+    assert_eq!(
+        stored_questions(
+            &s,
+            &token_for("staff", Some(&BETA_ID.to_uppercase()), "person-a")
+        ),
+        Vec::<String>::new()
+    );
 }

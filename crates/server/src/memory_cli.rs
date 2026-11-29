@@ -8,13 +8,20 @@
 //! the family of `donat connector credentials` and `donat tenancy erase`.
 //! None of these commands changes a permission, a role or the metadata.
 //!
-//! `list` reads. `forget` removes pairs by id, or everything one person
-//! stored. `dump` is how a pair reaches anyone but its writer: it writes
-//! pairs as knowledge example files, which serve nothing until a person has
-//! reviewed them, committed them and redeployed — at which point each is an
-//! example like any an analyst wrote, proven for the roles it names. Sharing
-//! is a pull request, never a run-time act, and there is no command that
-//! writes a file back into an agent's memory.
+//! `list` reads. `forget` removes pairs by id, everything one person stored,
+//! or what has expired — the engine's own sweep, run once, for a database no
+//! engine sweeps any more. `dump` is how a pair reaches anyone but its
+//! writer: it writes pairs as knowledge example files, which serve nothing
+//! until a person has reviewed them, committed them and redeployed — at which
+//! point each is an example like any an analyst wrote, proven for the roles
+//! it names. Sharing is a pull request, never a run-time act, and there is no
+//! command that writes a file back into an agent's memory.
+//!
+//! Review is not left to a habit. A dumped file carries the dump's marker as
+//! its `source`, and the loader refuses a file that still does: the reviewer
+//! reads it and puts a source of their own in its place, and that edit is
+//! what lets it load. A file without the marker is a person's — written or
+//! reviewed — and a dump never rewrites one.
 // Contains translated third-party code; see THIRD_PARTY_NOTICES.md.
 
 use std::path::{Path, PathBuf};
@@ -31,10 +38,10 @@ const EMPTY_SLUG: &str = "query";
 /// The most files one question's name is shared by: `-2` … `-999` keeps
 /// every name within what a knowledge file may be called.
 const MAX_SLUG_SUFFIX: usize = 999;
-/// The `source` of an example a dump wrote: where it came from, for the
-/// person who reviews it. Never the label a stored pair is served under,
-/// which no file may claim.
-const DUMPED_SOURCE: &str = "stored query";
+/// The `source` of an example a dump wrote: the marker of a file nobody has
+/// reviewed, which the loader refuses until a person replaces it. Never the
+/// label a stored pair is served under, which no file may claim.
+const DUMPED_SOURCE: &str = donat_metadata::knowledge::DUMPED_SOURCE;
 
 /// Which pairs a command is about. Each part narrows; none is required.
 #[derive(Debug, Default, Clone)]
@@ -244,6 +251,22 @@ pub async fn forget_subject(
     Ok(())
 }
 
+/// `donat memory forget --expired`: remove what has expired, and the
+/// superseded calls nothing can serve — exactly what the engine's sweep
+/// removes, once, now.
+///
+/// For a database no engine sweeps: a deployment that used to let a role
+/// store and no longer declares it runs no sweep, and the questions stored
+/// there would stay past their expiry for good. Nothing live is touched.
+pub async fn forget_expired(database_url: &str, source: &str) -> Result<()> {
+    let client = store(database_url, source).await?;
+    let forgotten = crate::mcp::remove_expired_stored_queries(&client, || false)
+        .await
+        .context("removing the expired stored queries")?;
+    println!("Forgot {forgotten} pair(s).");
+    Ok(())
+}
+
 /// One example a dump writes: a question, the call that answers it, and the
 /// roles whose agents stored exactly that call for it.
 #[derive(Debug, Clone, PartialEq)]
@@ -335,7 +358,19 @@ select role, question, tool, arguments, tags
     }));
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     for example in &examples {
-        write_example_file(out, example)?;
+        let question = printable(&example.question);
+        match write_example_file(out, example)? {
+            Written::New(_) | Written::Rewritten(_) => {}
+            Written::Beside { path, existing } => println!(
+                "`{question}` is already asked by {}, which a person wrote or reviewed; the stored call is written beside it as {}",
+                file_name(&existing),
+                file_name(&path)
+            ),
+            Written::AlreadyAnExample(existing) => println!(
+                "`{question}` is already an example with the same call in {}; nothing is written for it",
+                file_name(&existing)
+            ),
+        }
         if example.calls > 1 {
             println!(
                 "`{}` was stored with {} different calls; the most recently stored is written",
@@ -374,31 +409,72 @@ fn slugify(text: &str) -> String {
     }
 }
 
-/// The file a question is written to under `dir`, and the notes to keep when
-/// that file already asks it.
+/// A path's last component, for a line of output.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Where a question's example goes under `dir`.
+#[derive(Debug, PartialEq)]
+enum Place {
+    /// A name no file has.
+    New(PathBuf),
+    /// A file an earlier dump wrote for this question and nobody has reviewed
+    /// since: rewritten where it is, keeping the notes below its front matter.
+    Rewrite { path: PathBuf, notes: String },
+    /// A file a person wrote or reviewed already asks the question with
+    /// another call: it is left as it is, and the stored call goes to `path`.
+    Beside { path: PathBuf, existing: PathBuf },
+    /// A file a person wrote or reviewed already pairs the question with
+    /// this very call. There is nothing to add.
+    AlreadyAnExample(PathBuf),
+}
+
+/// Where `example` goes under `dir`: the first of `<name>.md`, `<name>-2.md`,
+/// `<name>-3.md`, … that is free, or that an earlier dump wrote for the same
+/// question.
 ///
-/// A file that asks the same question is the same example and is rewritten
-/// where it is. A file that asks another — or that is no example at all —
-/// keeps its name, and this question takes the next one: `-2`, `-3`, ….
-fn resolve_slug(base: &str, question: &str, dir: &Path) -> Result<(PathBuf, Option<String>)> {
-    let mut candidate = base.to_string();
+/// Only a file that still carries the dump's marker is the dump's to rewrite.
+/// Every other file is a person's — an analyst's example, or a dumped one a
+/// reviewer has made their own — whatever it asks: a file that asks another
+/// question keeps its name, and so does one that asks this question, with
+/// its call, its roles and its notes.
+fn place(example: &Dumped, dir: &Path) -> Result<Place> {
+    let base = slugify(&example.question);
+    let mut candidate = base.clone();
+    let mut asked_by: Option<PathBuf> = None;
     for n in 2..=MAX_SLUG_SUFFIX + 1 {
         let path = dir.join(format!("{candidate}.md"));
         if !path.exists() {
-            return Ok((path, None));
+            return Ok(match asked_by {
+                Some(existing) => Place::Beside { path, existing },
+                None => Place::New(path),
+            });
         }
         let existing = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|text| donat_metadata::knowledge::example_question_and_notes(&text));
-        if let Some((asked, notes)) = existing
-            && asked == question
-        {
-            return Ok((path, Some(notes)));
+            .and_then(|text| donat_metadata::knowledge::example_on_disk(&text))
+            .filter(|file| file.question == example.question);
+        if let Some(file) = existing {
+            if file.is_unreviewed_dump() {
+                return Ok(Place::Rewrite {
+                    path,
+                    notes: file.notes,
+                });
+            }
+            if file.tool.as_deref() == Some(example.tool.as_str())
+                && file.arguments.as_ref() == Some(&example.arguments)
+            {
+                return Ok(Place::AlreadyAnExample(path));
+            }
+            asked_by.get_or_insert(path);
         }
         candidate = format!("{base}-{n}");
     }
     anyhow::bail!(
-        "{} already holds {MAX_SLUG_SUFFIX} files named `{base}` for other questions",
+        "{} already holds {MAX_SLUG_SUFFIX} files named `{base}` that are not this question's to rewrite",
         dir.display()
     )
 }
@@ -434,13 +510,30 @@ fn render_example_file(example: &Dumped, notes: Option<&str>) -> Result<String> 
     Ok(text)
 }
 
-/// Write one example under `dir` and return where: the same question always
-/// goes to the same file, and another question never takes it.
-fn write_example_file(dir: &Path, example: &Dumped) -> Result<PathBuf> {
-    let (path, notes) = resolve_slug(&slugify(&example.question), &example.question, dir)?;
+/// What became of one example of a dump.
+#[derive(Debug, PartialEq)]
+enum Written {
+    New(PathBuf),
+    Rewritten(PathBuf),
+    Beside { path: PathBuf, existing: PathBuf },
+    AlreadyAnExample(PathBuf),
+}
+
+/// Write one example under `dir` and say what became of it: the same
+/// question goes to the file an earlier dump wrote for it, and a file a
+/// person wrote or reviewed is never written to.
+fn write_example_file(dir: &Path, example: &Dumped) -> Result<Written> {
+    let (path, notes, written) = match place(example, dir)? {
+        Place::AlreadyAnExample(existing) => return Ok(Written::AlreadyAnExample(existing)),
+        Place::New(path) => (path.clone(), None, Written::New(path)),
+        Place::Rewrite { path, notes } => (path.clone(), Some(notes), Written::Rewritten(path)),
+        Place::Beside { path, existing } => {
+            (path.clone(), None, Written::Beside { path, existing })
+        }
+    };
     std::fs::write(&path, render_example_file(example, notes.as_deref())?)
         .with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -544,10 +637,19 @@ source: stored query
 ---
 "
         );
-        // The loader reads back the question that was written.
+        // The loader's own split reads back the question that was written,
+        // and that the file is a dump nobody has reviewed.
+        let on_disk = |text: &str| {
+            let file = donat_metadata::knowledge::example_on_disk(text).expect("an example");
+            (
+                file.question.clone(),
+                file.notes.clone(),
+                file.is_unreviewed_dump(),
+            )
+        };
         assert_eq!(
-            donat_metadata::knowledge::example_question_and_notes(&text),
-            Some(("Which pets have we sold?".to_string(), String::new()))
+            on_disk(&text),
+            ("Which pets have we sold?".to_string(), String::new(), true)
         );
         // No tags, no `tags:`; a question YAML would misread is quoted.
         let awkward = pair("yes: or #no?", "staff", json!({}), &[]);
@@ -555,8 +657,8 @@ source: stored query
         assert!(!text.contains("tags"), "{text}");
         assert!(text.ends_with("---\n\nChecked.\n"), "{text}");
         assert_eq!(
-            donat_metadata::knowledge::example_question_and_notes(&text),
-            Some(("yes: or #no?".to_string(), "Checked.".to_string()))
+            on_disk(&text),
+            ("yes: or #no?".to_string(), "Checked.".to_string(), true)
         );
         // The label a stored pair is served under is never written to a file.
         assert_ne!(DUMPED_SOURCE, donat_metadata::knowledge::AGENT_SOURCE);
@@ -571,8 +673,11 @@ source: stored query
             json!({ "where": { "status": { "_eq": "sold" } } }),
             &[],
         );
-        let path = write_example_file(&dir, &first).expect("writes");
-        assert_eq!(path, dir.join("which-pets-have-we-sold.md"));
+        let path = dir.join("which-pets-have-we-sold.md");
+        assert_eq!(
+            write_example_file(&dir, &first).expect("writes"),
+            Written::New(path.clone())
+        );
 
         // A person adds notes below the front matter.
         let written = std::fs::read_to_string(&path).expect("read");
@@ -586,7 +691,10 @@ source: stored query
             json!({ "limit": 5 }),
             &[],
         );
-        assert_eq!(write_example_file(&dir, &second).expect("writes"), path);
+        assert_eq!(
+            write_example_file(&dir, &second).expect("writes"),
+            Written::Rewritten(path.clone())
+        );
         assert_eq!(names(&dir), ["which-pets-have-we-sold.md"]);
         let rewritten = std::fs::read_to_string(&path).expect("read");
         assert!(rewritten.contains("limit: 5"), "{rewritten}");
@@ -601,32 +709,107 @@ source: stored query
     }
 
     #[test]
+    fn a_file_a_person_wrote_is_never_rewritten() {
+        let dir = scratch("hand_written");
+        let question = "Which pets have we sold?";
+        // An analyst's example for the question, in the file a dump would
+        // name: its own call, two roles, notes.
+        let analysts = "---\nquestion: Which pets have we sold?\ntool: inventory_lookup\narguments:\n  where: { status: { _eq: sold } }\nroles: [customer, staff]\n---\nCount refunds as sold.\n";
+        let path = dir.join("which-pets-have-we-sold.md");
+        std::fs::write(&path, analysts).expect("write the analyst's file");
+
+        // A staff agent stored another call for it. The dump leaves the
+        // analyst's file as it is, byte for byte, and writes beside it.
+        let stored = pair(question, "staff", json!({ "limit": 5 }), &[]);
+        let beside = dir.join("which-pets-have-we-sold-2.md");
+        assert_eq!(
+            write_example_file(&dir, &stored).expect("writes"),
+            Written::Beside {
+                path: beside.clone(),
+                existing: path.clone()
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), analysts);
+        let dumped = std::fs::read_to_string(&beside).expect("read");
+        assert!(
+            dumped.contains("limit: 5") && dumped.contains("source: stored query"),
+            "{dumped}"
+        );
+        assert!(!dumped.contains("Count refunds"), "{dumped}");
+        // Dumped again, the file the dump wrote is the one rewritten.
+        let newer = pair(question, "staff", json!({ "limit": 6 }), &[]);
+        assert_eq!(
+            write_example_file(&dir, &newer).expect("writes"),
+            Written::Rewritten(beside.clone())
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), analysts);
+        assert_eq!(
+            names(&dir),
+            ["which-pets-have-we-sold-2.md", "which-pets-have-we-sold.md"]
+        );
+
+        // Reviewed — the marker replaced by the reviewer's own source — the
+        // dumped file is a person's too, and is not rewritten either.
+        let reviewed = std::fs::read_to_string(&beside)
+            .expect("read")
+            .replace("source: stored query", "source: reviewed");
+        std::fs::write(&beside, &reviewed).expect("review the file");
+        let newest = pair(question, "staff", json!({ "limit": 7 }), &[]);
+        assert_eq!(
+            write_example_file(&dir, &newest).expect("writes"),
+            Written::Beside {
+                path: dir.join("which-pets-have-we-sold-3.md"),
+                existing: path.clone()
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&beside).expect("read"), reviewed);
+
+        // A call a person already stands behind adds nothing: the analyst's
+        // own, or the reviewed one, whoever stored it and under which role.
+        let files = names(&dir);
+        for known in [
+            json!({ "where": { "status": { "_eq": "sold" } } }),
+            json!({ "limit": 6 }),
+        ] {
+            let again = pair(question, "manager", known, &["sales"]);
+            assert!(
+                matches!(
+                    write_example_file(&dir, &again).expect("nothing to write"),
+                    Written::AlreadyAnExample(_)
+                ),
+                "{again:?}"
+            );
+        }
+        assert_eq!(names(&dir), files);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), analysts);
+    }
+
+    #[test]
     fn colliding_slug_takes_a_numeric_suffix() {
         let dir = scratch("collide");
         let asked = |question: &str| pair(question, "staff", json!({}), &[]);
+        let written =
+            |question: &str| match write_example_file(&dir, &asked(question)).expect("writes") {
+                Written::New(path) | Written::Rewritten(path) => path,
+                other => panic!("{question}: {other:?}"),
+            };
         // Three questions, one name.
-        let first = write_example_file(&dir, &asked("Sold pets?")).expect("writes");
-        let second = write_example_file(&dir, &asked("sold, pets!")).expect("writes");
-        let third = write_example_file(&dir, &asked("SOLD PETS")).expect("writes");
+        let first = written("Sold pets?");
+        let second = written("sold, pets!");
+        let third = written("SOLD PETS");
         assert_eq!(first, dir.join("sold-pets.md"));
         assert_eq!(second, dir.join("sold-pets-2.md"));
         assert_eq!(third, dir.join("sold-pets-3.md"));
         // Each finds its own file again, whatever order they come in.
-        assert_eq!(
-            write_example_file(&dir, &asked("SOLD PETS")).expect("writes"),
-            third
-        );
-        assert_eq!(
-            write_example_file(&dir, &asked("Sold pets?")).expect("writes"),
-            first
-        );
+        assert_eq!(written("SOLD PETS"), third);
+        assert_eq!(written("Sold pets?"), first);
         assert_eq!(
             names(&dir),
             ["sold-pets-2.md", "sold-pets-3.md", "sold-pets.md"]
         );
         // A file of that name that is no example is left alone.
         std::fs::write(dir.join("readme.md"), "Notes, with no front matter.\n").expect("write");
-        let beside = write_example_file(&dir, &asked("Readme")).expect("writes");
+        let beside = written("Readme");
         assert_eq!(beside, dir.join("readme-2.md"));
         assert_eq!(
             std::fs::read_to_string(dir.join("readme.md")).expect("read"),

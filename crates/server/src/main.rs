@@ -180,12 +180,13 @@ enum Command {
 /// `list` reads. `forget` removes rows and changes nothing else. `dump`
 /// writes files and touches no row: it is the only way a pair reaches anyone
 /// but its writer, and only after a person has reviewed and committed what
-/// it wrote.
+/// it wrote — a dumped file does not load until its reviewer has replaced
+/// the `source` the dump gave it.
 #[derive(clap::Subcommand, Debug)]
 enum MemoryCommand {
     /// Print stored pairs, the most recently stored first. Read-only.
     List(MemoryListArgs),
-    /// Remove pairs by id, or everything one person stored.
+    /// Remove pairs by id, everything one person stored, or what expired.
     Forget(MemoryForgetArgs),
     /// Write stored pairs as knowledge example files, for review.
     Dump(MemoryDumpArgs),
@@ -233,6 +234,11 @@ struct MemoryForgetArgs {
     /// Repeat the subject. A bare flag would be too easy to paste.
     #[arg(long)]
     confirm: Option<String>,
+    /// Remove what has expired, and the replaced calls nothing can serve:
+    /// what the engine's sweep removes. For a database no engine sweeps — a
+    /// deployment that no longer lets any role store.
+    #[arg(long)]
+    expired: bool,
     #[arg(long)]
     metadata_dir: Option<PathBuf>,
 }
@@ -242,8 +248,12 @@ struct MemoryDumpArgs {
     /// Metadata source whose database holds the stored pairs.
     #[arg(long)]
     source: String,
-    /// Where to write one example file per question: normally the
-    /// deployment's `knowledge/examples`.
+    /// Where to write one example file per question: a directory to review
+    /// them in, or the deployment's `knowledge/examples`. A file a person
+    /// wrote or reviewed is never rewritten — the stored call goes beside it
+    /// — and a dumped file does not load until its `source: stored query`
+    /// has been replaced by the reviewer's own, so a deployment with an
+    /// unreviewed dump in it does not start.
     #[arg(long)]
     out: PathBuf,
     /// Only pairs stored as this role.
@@ -1663,17 +1673,25 @@ async fn run_memory_command(args: &Args, command: &MemoryCommand) -> anyhow::Res
         MemoryCommand::Forget(forget) => {
             // What to forget is named one way or the other, before anything
             // is connected to.
-            match (forget.id.is_empty(), &forget.subject) {
-                (true, None) => anyhow::bail!(
-                    "name what to forget: --id <uuid>, as often as needed, or --subject <id> \
-                     --confirm <id>"
+            let named = usize::from(!forget.id.is_empty())
+                + usize::from(forget.subject.is_some())
+                + usize::from(forget.expired);
+            match named {
+                0 => anyhow::bail!(
+                    "name what to forget: --id <uuid>, as often as needed, --subject <id> \
+                     --confirm <id>, or --expired"
                 ),
-                (false, Some(_)) => anyhow::bail!(
-                    "--id forgets pairs and --subject forgets a person: pass one of them"
+                1 => {}
+                _ => anyhow::bail!(
+                    "--id forgets pairs, --subject forgets a person and --expired forgets what \
+                     expired: pass one of them"
                 ),
-                _ => {}
             }
             let selected = selection(forget.metadata_dir.as_ref(), &forget.source)?;
+            if forget.expired {
+                return memory_cli::forget_expired(&selected.database_url, &selected.source_name)
+                    .await;
+            }
             match &forget.subject {
                 Some(subject) => {
                     memory_cli::forget_subject(

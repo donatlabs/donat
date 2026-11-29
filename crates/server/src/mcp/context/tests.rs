@@ -2801,46 +2801,33 @@ fn catalog_without(catalogs: &mut HashMap<String, Catalog>, table: &str) {
 }
 
 #[test]
-fn stored_query_id_is_stable() {
-    // The id the conformance fixture pins: `user`, as `alice`, with no
-    // tenant, asking this question.
-    assert_eq!(
-        memory::stored_query_id("user", "alice", "", "Which pets have we sold?").to_string(),
-        "714e864d-94d8-8f43-af9a-5824add3a658"
-    );
-    // It is a version 8 UUID of the RFC 9562 variant.
-    let id = memory::stored_query_id("user", "alice", "", "Which pets have we sold?");
-    assert_eq!(id.get_version_num(), 8);
-    assert_eq!(id.as_bytes()[8] & 0xc0, 0x80);
-    // Each of the four is part of it.
-    let ids = [
-        memory::stored_query_id("user", "alice", "", "Which pets have we sold?"),
-        memory::stored_query_id("viewer", "alice", "", "Which pets have we sold?"),
-        memory::stored_query_id("user", "bob", "", "Which pets have we sold?"),
-        memory::stored_query_id("user", "alice", "tenant-alpha", "Which pets have we sold?"),
-        memory::stored_query_id("user", "alice", "", "Which pets have we sold"),
-    ];
-    for (index, id) in ids.iter().enumerate() {
-        assert!(!ids[..index].contains(id), "{id}");
+fn only_a_tool_that_reads_answers_a_question() {
+    // What `store_query` accepts, and what a read serves, is a tool whose
+    // call only reads — the answer `tools/list` gives in `readOnlyHint`.
+    let reads =
+        |metadata: &Metadata, tool: &str| crate::mcp::published_tool_reads_only(metadata, tool);
+    let mut metadata = deployment();
+    // A table tool's query, and a saved query.
+    assert!(reads(&metadata, "pets_lookup"));
+    assert!(reads(&metadata, "pets_available"));
+    assert!(reads(&metadata, "pets_by_category"));
+    // A table tool that inserts, and a name nothing publishes.
+    assert!(!reads(&metadata, "audit_append"));
+    assert!(!reads(&metadata, "nobody_publishes_this"));
+    // A saved operation that is a mutation, a subscription, or no document.
+    for document in [
+        "mutation ($limit: Int) { delete_pet(where: {id: {_gt: $limit}}) { affected_rows } }",
+        "subscription { pet { id } }",
+        "query {",
+        "",
+    ] {
+        metadata.query_collections[0].definition.queries[0].query = document.to_string();
+        assert!(!reads(&metadata, "pets_available"), "{document}");
     }
-}
-
-#[test]
-fn stored_query_id_frames_its_fields() {
-    // Adjacent fields cannot slide into each other: each is framed by its
-    // length, so `ab` + `c` is not `a` + `bc`.
-    assert_eq!(
-        memory::stored_query_id("ab", "c", "", "q").to_string(),
-        "24779f83-0be5-834f-ae48-68ea36e22d92"
-    );
-    assert_eq!(
-        memory::stored_query_id("a", "bc", "", "q").to_string(),
-        "b6ce5c3e-3a69-8201-9616-0c1cd0db9c92"
-    );
-    assert_ne!(
-        memory::stored_query_id("user", "alice", "", "q"),
-        memory::stored_query_id("user", "", "alice", "q")
-    );
+    // An action, whatever its handler does.
+    metadata.mcp.tools[1].source = serde_json::from_value(json!({ "action": "reserve_pet" }))
+        .expect("tool source deserializes");
+    assert!(!reads(&metadata, "pets_by_category"));
 }
 
 #[test]

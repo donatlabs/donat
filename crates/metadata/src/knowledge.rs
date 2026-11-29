@@ -71,6 +71,16 @@ pub const STORE_QUERY_TOOL: &str = "store_query";
 /// may claim it: the label is how a reader tells what a person wrote from what
 /// an agent did.
 pub const AGENT_SOURCE: &str = "agent";
+/// The source `donat memory dump` gives every example file it writes. It is a
+/// marker, not a label: a file that still carries it is an agent's call nobody
+/// has read, and it does not load. The person who reviews the file replaces it
+/// with a source of their own, and that edit is the review.
+pub const DUMPED_SOURCE: &str = "stored query";
+/// The schema and the name of the table stored pairs are kept in. The engine's
+/// migrations create it, the engine alone reads and writes it, and no
+/// deployment may track it.
+pub const STORE_TABLE_SCHEMA: &str = "donat";
+pub const STORE_TABLE_NAME: &str = "stored_query";
 /// The session variable that names the person a stored pair belongs to, unless
 /// `context.store_query.subject` names another.
 pub const DEFAULT_STORE_SUBJECT: &str = "X-Donat-User-Id";
@@ -540,8 +550,52 @@ pub(crate) fn validate_context(context: &crate::types::McpContext) -> Result<(),
                 store.subject
             ));
         }
+        // A stored pair belongs to a person. Keyed by a role it would belong
+        // to everyone acting in that role: the shared memory this tool does
+        // not have.
+        if ROLE_VARIABLES.contains(&session_variable_name(&store.subject).as_str()) {
+            return Err(format!(
+                "context.store_query.subject `{}` names a role, not a person: everyone acting in the role would share one memory",
+                store.subject
+            ));
+        }
     }
     Ok(())
+}
+
+/// The session variables that say which role a request acts in, or may act
+/// in, without their prefix.
+const ROLE_VARIABLES: [&str; 3] = ["role", "default-role", "allowed-roles"];
+
+/// A session variable's name without its prefix, in lower case: the same
+/// variable under `X-Donat-` and under `X-Hasura-`.
+fn session_variable_name(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    ["x-donat-", "x-hasura-"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(&name)
+        .to_string()
+}
+
+/// Why a deployment may not track the table stored pairs are kept in, when
+/// one of its sources does.
+///
+/// A tracked table is a resource: a select permission on it would read what
+/// the tools prove before they serve, and an insert permission would be a
+/// second way to write a pair — one that proves nothing and takes whose it is
+/// from the caller. The table is the engine's whether or not this deployment
+/// lets anyone store yet.
+pub(crate) fn tracked_store_table(metadata: &Metadata) -> Option<String> {
+    let source = metadata.sources.iter().find(|source| {
+        source.tables.iter().any(|entry| {
+            entry.table.schema() == STORE_TABLE_SCHEMA && entry.table.name() == STORE_TABLE_NAME
+        })
+    })?;
+    Some(format!(
+        "table `{STORE_TABLE_SCHEMA}.{STORE_TABLE_NAME}` is tracked in source `{}`; it holds what agents stored through {STORE_QUERY_TOOL}, and only the engine reads or writes it: remove it from the source's tables",
+        source.name
+    ))
 }
 
 /// The source whose database holds what `store_query` records, or nothing
@@ -585,6 +639,16 @@ pub(crate) fn validate_store_query_references(metadata: &Metadata) -> Result<(),
                 "context.store_query role `{role}` is not in context.permissions, so it could store queries it could never recall"
             ));
         }
+    }
+    // Nor to a tenant: keyed by the tenant's own variable, a pair would be
+    // everybody's in the tenant.
+    if let Some(tenancy) = &metadata.tenancy
+        && session_variable_name(&tenancy.variable) == session_variable_name(&store.subject)
+    {
+        return Err(format!(
+            "context.store_query.subject `{}` is the tenant of tenancy.yaml, not a person: everyone in the tenant would share one memory",
+            store.subject
+        ));
     }
     let Some(name) = stored_query_source(metadata) else {
         return Ok(());
@@ -857,6 +921,13 @@ fn parse_example(id: String, path: &Path, text: &str) -> Result<KnowledgeExample
                 "source `{AGENT_SOURCE}` is reserved for queries an agent stored"
             ));
         }
+        // What a dump wrote is an agent's call until a person has read it.
+        // The marker is how the loader knows nobody has.
+        if source.trim() == DUMPED_SOURCE {
+            return Err(format!(
+                "source `{DUMPED_SOURCE}` marks a file `donat memory dump` wrote from what an agent stored, and nobody has reviewed it: read the question and the call, and when they are what you would have written, set a source of your own"
+            ));
+        }
     }
     ceiling("body", notes.len(), MAX_EXAMPLE_BODY_BYTES)?;
     Ok(KnowledgeExample {
@@ -872,22 +943,57 @@ fn parse_example(id: String, path: &Path, text: &str) -> Result<KnowledgeExample
     })
 }
 
-/// The question an example file asks and the notes below its front matter,
-/// as the loader reads them — or nothing when `text` is not a file the loader
-/// could read a question from.
+/// What an example file on disk says of itself, as the loader reads it: the
+/// question it asks, the call it pairs with it where the file names one, who
+/// it says wrote it, and the notes below its front matter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExampleOnDisk {
+    pub question: String,
+    pub tool: Option<String>,
+    pub arguments: Option<serde_json::Map<String, serde_json::Value>>,
+    pub source: Option<String>,
+    pub notes: String,
+}
+
+impl ExampleOnDisk {
+    /// Whether `donat memory dump` wrote this file and nobody has reviewed it
+    /// since: its source is still the dump's marker.
+    pub fn is_unreviewed_dump(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|source| source.trim() == DUMPED_SOURCE)
+    }
+}
+
+/// An example file as [`ExampleOnDisk`] — or nothing when `text` is not a file
+/// the loader could read a question from.
 ///
 /// For a writer that must not clobber a file: `donat memory dump` rewrites an
-/// example only where the file already asks the same question, and keeps the
-/// notes a person added to it. The split is the loader's own, so "the same
-/// file" means the same thing to both.
-pub fn example_question_and_notes(text: &str) -> Option<(String, String)> {
+/// example only where the file asks the same question and was itself written
+/// by a dump, and keeps the notes added to it. The split is the loader's own,
+/// so "the same file" means the same thing to both. Only the question is
+/// required: a file with keys an example does not have still says what it
+/// asks.
+pub fn example_on_disk(text: &str) -> Option<ExampleOnDisk> {
     #[derive(Deserialize)]
     struct Asked {
         question: String,
+        #[serde(default)]
+        tool: Option<String>,
+        #[serde(default)]
+        arguments: Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(default)]
+        source: Option<String>,
     }
     let FrontMatter { yaml, body, .. } = split_front_matter(text).ok()?;
     let asked: Asked = serde_yaml::from_str(&yaml).ok()?;
-    Some((asked.question, body))
+    Some(ExampleOnDisk {
+        question: asked.question,
+        tool: asked.tool,
+        arguments: asked.arguments,
+        source: asked.source,
+        notes: body,
+    })
 }
 
 /// One knowledge file as its typed front matter and its body.
@@ -1286,28 +1392,36 @@ source: analyst, interview with the shop manager
     }
 
     #[test]
-    fn an_example_files_question_and_notes_are_read_as_the_loader_reads_them() {
-        let file = "---\nquestion: Which pets have we sold?\ntool: inventory_lookup\narguments: {}\nroles: [staff]\n---\n\nCount refunds as sold.\n";
+    fn an_example_file_on_disk_is_read_as_the_loader_reads_it() {
+        let asked = |text: &str| example_on_disk(text).map(|file| (file.question, file.notes));
+        let file = "---\nquestion: Which pets have we sold?\ntool: inventory_lookup\narguments: { limit: 5 }\nroles: [staff]\nsource: analyst\n---\n\nCount refunds as sold.\n";
         assert_eq!(
-            example_question_and_notes(file),
-            Some((
-                "Which pets have we sold?".to_string(),
-                "Count refunds as sold.".to_string()
-            ))
+            example_on_disk(file),
+            Some(ExampleOnDisk {
+                question: "Which pets have we sold?".to_string(),
+                tool: Some("inventory_lookup".to_string()),
+                arguments: serde_json::json!({ "limit": 5 }).as_object().cloned(),
+                source: Some("analyst".to_string()),
+                notes: "Count refunds as sold.".to_string(),
+            })
         );
         // The split is the loader's: a byte-order mark and blank lines before
         // the fence, CRLF line endings, a quoted question.
         assert_eq!(
-            example_question_and_notes(
-                "\u{feff}\r\n---\r\nquestion: \"yes: or #no?\"\r\ntool: t\r\n---\r\n"
-            ),
+            asked("\u{feff}\r\n---\r\nquestion: \"yes: or #no?\"\r\ntool: t\r\n---\r\n"),
             Some(("yes: or #no?".to_string(), String::new()))
         );
         // Only the question is asked for: a file with keys an example does
         // not have still says what it asks.
         assert_eq!(
-            example_question_and_notes("---\nquestion: q\nowner: somebody\n---\nnotes"),
-            Some(("q".to_string(), "notes".to_string()))
+            example_on_disk("---\nquestion: q\nowner: somebody\n---\nnotes"),
+            Some(ExampleOnDisk {
+                question: "q".to_string(),
+                tool: None,
+                arguments: None,
+                source: None,
+                notes: "notes".to_string(),
+            })
         );
         // What is not a file with a question says nothing.
         for text in [
@@ -1318,8 +1432,23 @@ source: analyst, interview with the shop manager
             "---\nquestion: [not, text]\n---\n",
             "---\n: : :\n---\n",
         ] {
-            assert_eq!(example_question_and_notes(text), None, "{text:?}");
+            assert_eq!(example_on_disk(text), None, "{text:?}");
         }
+        // A file a dump wrote says so until a person changes its source.
+        let dumped = |source: &str| {
+            example_on_disk(&format!("---\nquestion: q\nsource: {source}\n---\n"))
+                .expect("a file with a question")
+                .is_unreviewed_dump()
+        };
+        assert!(dumped("stored query"));
+        assert!(dumped("\" stored query \""));
+        assert!(!dumped("analyst"));
+        assert!(
+            !example_on_disk("---\nquestion: q\n---\n")
+                .expect("a file with a question")
+                .is_unreviewed_dump()
+        );
+        assert_eq!(DUMPED_SOURCE, "stored query");
     }
 
     #[test]
@@ -2033,13 +2162,41 @@ source: analyst, interview with the shop manager
         }
         assert_eq!(AGENT_SOURCE, "agent");
         // Any other source is the file's to choose, the word included.
-        for own in ["analyst", "agents", "Agent", "stored query", "an agent"] {
+        for own in ["analyst", "agents", "Agent", "stored queries", "an agent"] {
             assert_eq!(
                 with_source(own)
                     .expect("the source is free")
                     .source
                     .as_deref(),
                 Some(own)
+            );
+        }
+    }
+
+    #[test]
+    fn a_dumped_example_is_refused_until_a_person_sets_its_source() {
+        let with_source = |source: &str| {
+            example(&format!(
+                "---\nquestion: Which pets are for sale?\ntool: catalogue_search\narguments: {{}}\nroles: [customer]\nsource: {source}\n---\n"
+            ))
+        };
+        // What `donat memory dump` writes is an agent's call nobody has read
+        // yet. It does not load as it is: review is the step that refuses.
+        for dumped in ["stored query", "\" stored query \""] {
+            assert_eq!(
+                with_source(dumped).unwrap_err(),
+                "source `stored query` marks a file `donat memory dump` wrote from what an agent stored, and nobody has reviewed it: read the question and the call, and when they are what you would have written, set a source of your own",
+                "{dumped}"
+            );
+        }
+        // Any source the reviewer writes instead is theirs.
+        for reviewed in ["analyst", "reviewed stored query", "Stored Query"] {
+            assert_eq!(
+                with_source(reviewed)
+                    .expect("a reviewed file loads")
+                    .source
+                    .as_deref(),
+                Some(reviewed)
             );
         }
     }

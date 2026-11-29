@@ -257,10 +257,12 @@ response:
         answer is wrong, the call was exploratory with no question behind it,
         or the user asked you not to. `nl_query` is the user's original
         question, not a paraphrase. The call is checked as if you made it now
-        and is refused if your role could not make it. What you store is yours
-        alone: no other person, role or tenant is shown it, and it expires 90
-        days after you last stored it. Storing the same question again
-        replaces the call paired with it. Returns {"path": "..."}.
+        and is refused if your role could not make it. Only a call that reads
+        can be stored: a tool that inserts, updates, deletes or runs an action
+        is refused. What you store is yours alone: no other person, role or
+        tenant is shown it, and it expires 90 days after you last stored it.
+        Storing the same question again replaces the call paired with it.
+        Returns {"path": "..."}.
       annotations:
         title: Store Query
         readOnlyHint: false
@@ -278,7 +280,7 @@ response:
           tool:
             type: string
             minLength: 1
-            description: "The tool you called to answer it: one of the tools listed for you here."
+            description: "The tool you called to answer it: one of the tools listed for you here that only reads."
           arguments:
             type: object
             description: The arguments you called it with.
