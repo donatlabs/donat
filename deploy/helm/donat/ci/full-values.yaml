@@ -1,0 +1,116 @@
+# Every optional part of the chart switched on, for `helm lint` / `helm
+# template` / kubeconform in CI. Not a recommendation for any one deployment.
+image:
+  tag: "0.9.0"
+  digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+imagePullSecrets:
+  - name: registry
+
+secrets:
+  existingSecret: donat
+  extraSecrets:
+    - donat-connectors
+  env:
+    DONAT_DATABASE_URL:
+      secretName: pg-app
+      key: uri
+
+env:
+  DONAT_GRAPHQL_ENABLED_APIS: graphql,rest,mcp
+  DONAT_REQUEST_TIMEOUT_SECONDS: "60"
+envConfigMaps:
+  - donat-settings
+
+login:
+  enabled: true
+  # Derived from the ingress host below: https://donat.example.com
+
+metadata:
+  source: configMap
+  files:
+    version.yaml: |
+      version: 3
+    databases/databases.yaml: |
+      - name: default
+        kind: postgres
+        configuration:
+          connection_info:
+            database_url:
+              from_env: DONAT_DATABASE_URL
+        tables: "!include default/tables/tables.yaml"
+    databases/default/tables/tables.yaml: |
+      - "!include public_note.yaml"
+    databases/default/tables/public_note.yaml: |
+      table:
+        name: note
+        schema: public
+  sources:
+    - default
+
+migrations:
+  application:
+    source: configMap
+    files:
+      V20261129000000__note.sql: |
+        create table public.note (id uuid primary key default gen_random_uuid(), body text not null);
+  podAnnotations:
+    sidecar.istio.io/inject: "false"
+
+validate:
+  where: both
+
+database:
+  sslRootCert:
+    secretName: pg-ca
+    key: ca.crt
+
+replicaCount: 3
+shutdown:
+  readinessDelaySeconds: 5
+  graceSeconds: 25
+  terminationGracePeriodSeconds: 45
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: donat
+        app.kubernetes.io/component: engine
+
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/donat
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  hosts:
+    - donat.example.com
+  tls:
+    - secretName: donat-tls
+      hosts:
+        - donat.example.com
+
+extraResources:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: '{{ include "donat.fullname" . }}-extra'
+    data:
+      release: "{{ .Release.Name }}"

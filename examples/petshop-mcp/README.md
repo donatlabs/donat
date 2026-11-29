@@ -467,6 +467,31 @@ Bella under the threshold to sell her. The person who
 operates the shop reads and clears the kept requests from the command line
 (`donat approvals list`, `donat approvals forget`).
 
+## Who called what
+
+"A manager can see who called what, and how many calls each person made" is
+one block of [`mcp.yaml`](metadata/mcp.yaml):
+
+```yaml
+journal:
+  permissions:
+    - role: staff
+      rows: own        # a member of staff reads back their own calls
+    - role: manager
+      rows: shared     # a manager reads everybody's
+  retention_days: 90
+```
+
+Every call into the shop then leaves one row in the engine's table
+`donat.call_log`: the role, the person, the tool, when, how long, and whether
+it was answered, refused or failed. What a call asked and what it returned
+are never kept. Staff and managers get three read-only tools: `list_calls`,
+`call_totals` (per person, role, tool, day) and `describe_journal`. A
+customer gets none of them. The two cases at the end of
+[`mcp_test.yaml`](metadata/mcp_test.yaml) show Alice listed her own search,
+Bob listed nothing of hers, a manager counting it, and a customer's refused
+`list_calls` journalled as refused.
+
 ## Auth
 
 The MCP request carries the same auth as the rest of the engine: a verified

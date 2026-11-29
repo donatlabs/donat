@@ -66,7 +66,7 @@ jobs:
             exit 1
           fi
 
-      - name: The plugin manifests must agree with it
+      - name: The plugin manifests and the chart must agree with it
         env:
           VERSION: ${{ inputs.version }}
         # The three manifests are read by different consumers and drift
@@ -87,9 +87,17 @@ jobs:
               fail=1
             fi
           done
+          # The Helm chart installs its appVersion's image by default; a chart
+          # left behind installs an engine older than the chart expects.
+          chart=deploy/helm/donat/Chart.yaml
+          found=$(sed -n -E 's/^appVersion:[[:space:]]*"?([^"[:space:]]+)"?[[:space:]]*$/\1/p' "$chart")
+          if [[ "$found" != "$bare" ]]; then
+            echo "::error file=$chart::appVersion is $found, releasing $bare"
+            fail=1
+          fi
           if [[ "$fail" == 1 ]]; then
-            echo "::error::Bump the plugin manifests to $bare on main first," \
-              "then dispatch again."
+            echo "::error::Bump the plugin manifests and the chart's appVersion" \
+              "to $bare on main first, then dispatch again."
             exit 1
           fi
 

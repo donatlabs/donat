@@ -1,0 +1,51 @@
+{{- /*
+The metadata and the application's migrations, when they come from values.
+
+Each is rendered twice when the migration Job is a hook: once as an ordinary
+resource for the engine, and once as a hook-scoped copy the Job mounts,
+because a hook runs before the release's ordinary resources exist. The copy is
+created one hook weight before the Job and removed once every hook has
+succeeded.
+*/ -}}
+{{- $hooked := include "donat.migrations.hooked" . -}}
+{{- $sets := list -}}
+{{- if and (eq .Values.metadata.source "configMap") .Values.metadata.files -}}
+{{- $sets = append $sets (dict "name" (include "donat.metadataConfigMapName" .) "files" .Values.metadata.files "component" "metadata" "engine" true) -}}
+{{- end -}}
+{{- if and .Values.migrations.enabled (eq .Values.migrations.application.source "configMap") .Values.migrations.application.files -}}
+{{- $sets = append $sets (dict "name" (include "donat.migrationsConfigMapName" .) "files" .Values.migrations.application.files "component" "migrations" "engine" false) -}}
+{{- end -}}
+{{- range $set := $sets }}
+{{- /* The engine reads the metadata; only the Job reads the migrations, so
+       their ordinary copy exists only when the Job is not a hook. */}}
+{{- if or $set.engine (not $hooked) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $set.name }}
+  labels:
+    {{- include "donat.commonLabels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $set.component }}
+data:
+  {{- range $path := keys $set.files | sortAlpha }}
+  {{ include "donat.fileKey" $path }}: {{ get $set.files $path | toString | quote }}
+  {{- end }}
+{{- end }}
+{{- if $hooked }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $set.name }}-hook
+  labels:
+    {{- include "donat.commonLabels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $set.component }}
+  annotations:
+    {{- with (include "donat.hookAnnotations" (dict "root" $ "weight" (include "donat.configMapHookWeight" $) "deletePolicy" "before-hook-creation,hook-succeeded")) }}{{ . | trim | nindent 4 }}{{- end }}
+data:
+  {{- range $path := keys $set.files | sortAlpha }}
+  {{ include "donat.fileKey" $path }}: {{ get $set.files $path | toString | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}

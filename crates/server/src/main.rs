@@ -1356,6 +1356,13 @@ async fn main() -> anyhow::Result<()> {
     {
         anyhow::bail!("{problem}");
     }
+    // The journal is read by a person: the role every unauthenticated request
+    // runs as may not read it.
+    if let Some(problem) =
+        donat_server::journal::unauthorized_journal_role(&metadata, unauthorized_role.as_deref())
+    {
+        anyhow::bail!("{problem}");
+    }
 
     ensure_default_source(&mut metadata);
 
@@ -1384,6 +1391,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let state: SharedState = Arc::new(AppState {
         rate_limiter: Default::default(),
+        call_journal: Default::default(),
         engine: tokio::sync::RwLock::new(Arc::new(Engine::bootstrap_checked(metadata)?)),
         connectors,
         default_url: database_url,
@@ -1476,6 +1484,11 @@ async fn main() -> anyhow::Result<()> {
     // runs only where some tool declares `approval:`.
     donat_server::mcp::spawn_approval_sweep(state.clone(), shutdown.stopping.clone(), &workers)
         .await;
+    // Every call is journalled where `journal:` declares it: the queue is
+    // written on a timer and once more as the deployment stops, and calls
+    // older than the declared days are removed.
+    donat_server::journal::spawn(state.clone(), shutdown.stopping.clone(), &workers).await;
+    donat_server::journal::spawn_sweep(state.clone(), shutdown.stopping.clone(), &workers).await;
     workers.close();
     // Liveness/readiness/version are not data APIs — always mounted.
     let mut app = Router::new()
@@ -1649,7 +1662,7 @@ async fn main() -> anyhow::Result<()> {
             panic_response,
         ))
         .layer(axum::middleware::from_fn(with_request_id))
-        .with_state(state);
+        .with_state(state.clone());
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!(%addr, "listening");
@@ -1672,7 +1685,17 @@ async fn main() -> anyhow::Result<()> {
     // the rest of the grace period to finish the item they hold, then leave
     // regardless — a drain that never ends is a deploy that never finishes.
     let grace = donat_server::shutdown::drain_grace();
-    match tokio::time::timeout(grace, workers.wait()).await {
+    // The calls those last requests made are written too, beside the wait
+    // and not after it, so a worker slow to drain cannot cost them: the
+    // journal's own loop flushed what it held when the stop began, and this is
+    // what came after.
+    let drained = async {
+        tokio::join!(
+            workers.wait(),
+            donat_server::journal::flush_remaining(&state)
+        );
+    };
+    match tokio::time::timeout(grace, drained).await {
         Ok(()) => tracing::info!(target: "donat::shutdown", "drained"),
         Err(_) => tracing::warn!(
             target: "donat::shutdown",
@@ -2349,11 +2372,16 @@ async fn graphql(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    let started = donat_server::journal::CallStart::now();
     let session = match gql::resolve_session(&state, &headers).await {
         Ok(s) => s,
         Err((status, errors)) => return (status, Json(errors)),
     };
     let (status, response) = gql::execute_full(&state, &session, &body, false, &headers).await;
+    donat_server::journal::record_graphql(
+        &state, &session, &started, &headers, &body, status, &response,
+    )
+    .await;
     (status, Json(response))
 }
 
@@ -2363,11 +2391,16 @@ async fn graphql_legacy(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    let started = donat_server::journal::CallStart::now();
     let session = match gql::resolve_session(&state, &headers).await {
         Ok(s) => s,
         Err((_, errors)) => return (StatusCode::BAD_REQUEST, Json(errors)),
     };
     let (status, response) = gql::execute(&state, &session, &body).await;
+    donat_server::journal::record_graphql(
+        &state, &session, &started, &headers, &body, status, &response,
+    )
+    .await;
     (status, Json(response))
 }
 
@@ -2376,11 +2409,16 @@ async fn relay(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    let started = donat_server::journal::CallStart::now();
     let session = match gql::resolve_session(&state, &headers).await {
         Ok(s) => s,
         Err((status, errors)) => return (status, Json(errors)),
     };
     let (status, response) = gql::execute_with(&state, &session, &body, true).await;
+    donat_server::journal::record_graphql(
+        &state, &session, &started, &headers, &body, status, &response,
+    )
+    .await;
     (status, Json(response))
 }
 

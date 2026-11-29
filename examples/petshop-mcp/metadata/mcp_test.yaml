@@ -1206,3 +1206,154 @@ tests:
       - sql: select p.status, (select count(*)::int from donat.approval_request) as requests from pet p where p.id = 2
         expect:
           - { status: available, requests: 0 }
+
+  # The journal: who called what. Every call leaves one row; staff read back
+  # their own, a manager reads everybody's, and a customer reads nothing.
+  - name: a member of staff reads back their own calls, a manager reads everybody's
+    steps:
+      - description: Alice's assistant searches the catalogue.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: catalogue_search
+            arguments: { limit: 1 }
+      # The call is written to the journal within a second.
+      - await: { row: donat.call_log }
+      - sql: select surface, operation, role, subject, status, error_code from donat.call_log
+        expect:
+          - surface: mcp
+            operation: catalogue_search
+            role: staff
+            subject: alice
+            status: ok
+            error_code: null
+      - description: >-
+          Alice is listed her call: when, how long, who, what and how it
+          ended. The id, the time and the duration are the engine's.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: list_calls
+            arguments: { tool: catalogue_search }
+        capture:
+          call_id: /result/structuredContent/calls/0/id
+          started_at: /result/structuredContent/calls/0/started_at
+          duration_ms: /result/structuredContent/calls/0/duration_ms
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              calls:
+                - id: ${call_id}
+                  started_at: ${started_at}
+                  duration_ms: ${duration_ms}
+                  surface: mcp
+                  operation: catalogue_search
+                  operation_name: null
+                  role: staff
+                  subject: alice
+                  recorded: {}
+                  status: ok
+                  error_code: null
+                  request_id: null
+              next: null
+      - description: Bob is in the same role, and is listed none of Alice's calls.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: bob
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: list_calls
+            arguments: { tool: catalogue_search }
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              calls: []
+              next: null
+      - description: A manager reads every call, Alice's among them, and counts them per person.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 4
+          method: tools/call
+          params:
+            name: call_totals
+            arguments: { by: [person], tool: catalogue_search }
+        capture:
+          average_ms: /result/structuredContent/totals/0/average_ms
+        response:
+          jsonrpc: "2.0"
+          id: 4
+          result:
+            isError: false
+            structuredContent:
+              totals:
+                - person: alice
+                  calls: 1
+                  ok: 1
+                  refused: 0
+                  error: 0
+                  average_ms: ${average_ms}
+              next: null
+
+  - name: a customer reads no journal, not even their own calls
+    steps:
+      - description: list_calls is not a customer's tool; it is refused as unknown.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: list_calls
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: true
+      # The refusal itself is journalled, as refused, under the customer.
+      - await: { row: donat.call_log }
+      - sql: select operation, role, subject, status from donat.call_log
+        expect:
+          - operation: list_calls
+            role: customer
+            subject: "1"
+            status: refused

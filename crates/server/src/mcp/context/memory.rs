@@ -684,6 +684,9 @@ fn store_pool<'a>(
 /// What the database said, for the log: its code and message when it is the
 /// database's own error.
 fn database_error(error: tokio_postgres::Error) -> String {
+    // The engine could not finish what the call needed: a journalled call
+    // that ends here is an error, not a refusal.
+    crate::journal::note_failure();
     match error.as_db_error() {
         Some(database) => format!("{}: {}", database.code().code(), database.message()),
         None => error.to_string(),

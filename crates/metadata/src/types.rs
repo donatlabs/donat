@@ -2101,6 +2101,11 @@ pub struct McpMetadata {
     /// accepted, where some tool declares `approval:`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<McpApprovals>,
+    /// Keeps one row per call into the engine in `donat.call_log`, and
+    /// publishes the engine's journal tools to the roles it names. Absent
+    /// means no call is journalled and no journal tool is listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<crate::journal::McpJournal>,
 }
 
 /// The `context:` section of `mcp.yaml`: who is served what the deployment
@@ -2248,6 +2253,7 @@ impl McpMetadata {
             && self.metrics.is_none()
             && self.preview.is_none()
             && self.approvals.is_none()
+            && self.journal.is_none()
     }
 }
 

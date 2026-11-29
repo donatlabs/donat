@@ -1,0 +1,31 @@
+{{- /* Contains adapted third-party material; see THIRD_PARTY_NOTICES.md. */ -}}
+{{- /*
+Only one of minAvailable / maxUnavailable should be set; minAvailable wins
+if both are. Neither falls back to `maxUnavailable: 1`, so an enabled but
+unconfigured budget still lets a node drain. "Set" means non-null and
+non-empty, so an explicit 0 is honoured rather than replaced.
+*/ -}}
+{{- if .Values.podDisruptionBudget.enabled -}}
+{{- $min := .Values.podDisruptionBudget.minAvailable -}}
+{{- $max := .Values.podDisruptionBudget.maxUnavailable -}}
+{{- $minSet := not (or (kindIs "invalid" $min) (eq (printf "%v" $min) "")) -}}
+{{- $maxSet := not (or (kindIs "invalid" $max) (eq (printf "%v" $max) "")) -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "donat.fullname" . }}
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: engine
+spec:
+  selector:
+    matchLabels:
+      {{- include "donat.selectorLabels" . | nindent 6 }}
+  {{- if $minSet }}
+  minAvailable: {{ $min }}
+  {{- else if $maxSet }}
+  maxUnavailable: {{ $max }}
+  {{- else }}
+  maxUnavailable: 1
+  {{- end }}
+{{- end }}

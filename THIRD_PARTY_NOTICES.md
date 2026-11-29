@@ -182,6 +182,14 @@ under the MIT License. Nothing under `enterprise/` was read. The engine's own
 login follows the same project's sign-in behaviour, recorded as a behaviour
 reference only.
 
+Parts of `crates/server/src/journal/queue.rs` — the call journal's queue
+budget, its drop of the oldest rows over budget, and the cutting of one flush
+into bounded statements — are Rust translations of functions from the same
+commit, from files outside `litellm/enterprise/`. The shape of the journal
+table, its timed flush and its retention follow the same project's spend logs
+as behaviour, with no code translated; what was taken and what was only read
+is register entry `LITELLM-SPEND-LOGS`.
+
 - Copyright (c) 2023 Berri AI
 - License: MIT —
 
@@ -203,6 +211,32 @@ reference only.
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 - What was taken, from which files and lines, each file's SHA-256, and what
-  was changed: register entries `LITELLM-SSO`, `LITELLM-AUTH` and
-  `PORT-2026-021` onward in
+  was changed: register entries `LITELLM-SSO`, `LITELLM-AUTH`,
+  `LITELLM-SPEND-LOGS`, `PORT-2026-021`, `PORT-2026-022`, `PORT-2026-030` and
+  `PORT-2026-031` in
   `knowledgebase/declarative-saas/reference-porting-register.md`.
+
+The Helm chart in `deploy/helm/donat`, the Terraform module in
+`deploy/terraform/donat` (its `versions.tf`, the example's `versions.tf` and
+`providers.tf`, and the layout of its plan-only test) and the workflow
+`.github/workflows/deploy.yml` are adapted from LiteLLM
+(<https://github.com/BerriAI/litellm>, commit
+`6d8c2e009e512c0932b6577f0fa4dcbaff4528be`): its Helm chart
+`litellm/deploy/helm/litellm/`, its Terraform modules
+`litellm/deploy/terraform/litellm/` and the workflow
+`.github/workflows/test-terraform-modules.yml`. Everything under
+`litellm/enterprise/` in that repository is under a commercial license; it was
+not read and nothing from it is used. The chart carries a copy of this notice
+in `deploy/helm/donat/THIRD_PARTY_NOTICES.md`, so that a packaged chart has it.
+
+- Copyright (c) 2023 Berri AI; the MIT License text is above.
+- What was taken, from which files, each file's SHA-256, and what was
+  changed: register entries `LITELLM-HELM` and `PORT-2026-023` …
+  `PORT-2026-029` in
+  `knowledgebase/declarative-saas/reference-porting-register.md`.
+- These files were modified: the chart was cut down to one Deployment and
+  rewritten around donat's own behaviour (its `serve`, `migrate` and
+  `validate` commands, `/readyz` and `/healthz`, the two-phase stop, Secrets
+  by reference only). The model configuration, master key, admin UI, cache,
+  metrics and autoscaler integrations were not carried over. Each adapted file
+  says so in one line near its top.

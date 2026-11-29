@@ -1,0 +1,17 @@
+---
+source: crates/server/src/mcp/journal.rs
+expression: sql
+---
+with c as (select ''::text as tenant)
+select l.recorded ->> $2::text as g0, to_char(l.started_at at time zone 'UTC', 'YYYY-MM-DD') as g1,
+       count(*) as calls,
+       count(*) filter (where l.status = 'ok') as ok,
+       count(*) filter (where l.status = 'refused') as refused,
+       count(*) filter (where l.status = 'error') as error,
+       round(avg(l.duration_ms))::bigint as average_ms
+  from donat.call_log l, c
+ where l.tenant = c.tenant
+   and l.status = $1
+ group by 1, 2
+ order by calls desc, g0 asc nulls last, g1 asc nulls last
+ limit $3 offset $4
