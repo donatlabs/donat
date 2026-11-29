@@ -9,7 +9,8 @@ Review the donat metadata in $ARGUMENTS (default: `metadata/`).
 
 Use the `donat-metadata-reviewer` agent if it is available; otherwise do the
 review inline. Load `donat-tables-and-permissions`, `donat-validators`,
-`donat-commands`, `donat-processes` and `donat-connectors` as needed.
+`donat-commands`, `donat-processes`, `donat-connectors` and
+`donat-api-surfaces` as needed.
 
 Report findings ranked by severity, each with a `file:line`, what goes wrong,
 and the concrete input or sequence that triggers it. **Do not report style.**
@@ -37,6 +38,72 @@ Look for, in this order:
   There is no admin role; this is a blocking finding.
 - A published MCP tool or REST endpoint whose role has no matching table
   permission.
+
+**What an agent is told**, where `mcp.yaml` has `context:` or `knowledge/`
+exists. The engine already refuses a file whose `applies_to` or whose example
+call a named role cannot reach; what it cannot judge is below.
+- Prose that tells a role about data its tools do not reach: a rule body, or a
+  `comment` on a published table or column, naming a column or a table no tool
+  published to that role returns. `applies_to` is checked, prose is not — read
+  each rule as each role in its `roles:`.
+- `roles:` wider than the audience: a pricing or staff-procedure rule that
+  also names `customer`, usually because it has no `applies_to` for the engine
+  to hold it to.
+- An example that is true for only one of the roles it names — the same tool
+  returns different rows to each, so "which are for sale?" answered by a
+  catalogue search is wrong for a role that sees every row.
+- `context.instructions` carrying anything that is not public: it is served
+  before authentication. Likewise the unauthenticated role in
+  `context.permissions`, which makes every file naming it public — deliberate,
+  or forgotten?
+- No case in `knowledge/knowledge_test.yaml` where a role a rule or example
+  does not name asks and is not told it, or no such file at all.
+- `context.store_query` naming a role people share a login for — a kiosk, a
+  service account, one token for a team. A stored pair belongs to a subject,
+  so everyone behind that subject shares one memory, and what one of them
+  asked is recalled for the others. Check what the block's `subject` variable
+  (default `X-Donat-User-Id`) really holds for that role: the loader refuses
+  a role variable and the tenant variable there, and can see no further — a
+  department, a device or a team id loads, and is the same finding.
+- A knowledge example whose `source` passes for agent-written — `Agent`,
+  `agent-stored`, `assistant` — or one dumped from memory and reviewed in name
+  only: its `source` changed and nothing else — `roles:` wider than who stored
+  it, a person's name or id left in `question` or `arguments`, a `source` that
+  is the dump's marker respelled (`Stored Query`, `stored-query`). The loader
+  refuses the exact label `agent` and an untouched `source: stored query`; it
+  cannot tell whether the file was read.
+- `context.store_query` with no case in `mcp_test.yaml` where another person
+  in the same role asks and is not shown the pair, or no such file.
+- Notes under an example's front matter that say more than the example's
+  roles should be told. They are served, as `notes`, to every role the file
+  names. And guidance that matters beyond that one call left there instead of
+  in a rule: an agent reads it only if it finds the example.
+- A published tool name with a dot or any character outside letters, digits
+  and `_`: some MCP clients refuse it and some drop the tool without a word.
+
+**Numbers**, where `cubes.yaml` exists. The engine already refuses a cube
+that reaches a column a listed role cannot select, and a `rows:` that
+disagrees with the role's filter; what it cannot judge is below.
+- A select permission whose `columns` or `allow_aggregations` was widened so
+  that a cube would deploy. The cube did not grant anything — the permission
+  did, to every other door as well. Was the role meant to read that column
+  row by row, and to run `<table>_aggregate` over GraphQL?
+- A cube listing roles with different column sets, where the narrower role
+  is admitted only because the cube was cut down to what it can read — or
+  the wider role lost a member it needed. Two cubes may be the honest answer.
+- `rows: shared` on a role whose filter admits *some* rows to everyone
+  (`{status: {_eq: paid}}`): correct for the engine, and misleading unless
+  the cube's `description` says what the number leaves out.
+- A `description` on a cube or a measure that claims more than the
+  declaration computes — "net revenue" over a column that includes tax —
+  or none at all on a measure an agent will have to choose between.
+- A `time_zone` nobody chose: `UTC` on a business that closes its day
+  somewhere else moves every late order into the next day and month.
+- A role in `metrics.permissions` that no cube lists, or the unauthenticated
+  role in it — deliberate, or forgotten?
+- No case in `cubes_test.yaml` where a role outside `metrics.permissions`
+  asks and gets nothing, or where a `rows: own` role is shown to get only its
+  own rows from the request a `shared` role gets everything from.
 
 **Tenancy**, where `tenancy.yaml` exists
 - A permission bounded only by tenant on a table whose rows belong to someone

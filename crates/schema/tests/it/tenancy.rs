@@ -59,6 +59,7 @@ fn catalog(product_columns: Vec<ColumnInfo>) -> HashMap<String, Catalog> {
     HashMap::from([(
         "default".to_string(),
         Catalog {
+            enums: Default::default(),
             tables,
             functions: BTreeMap::new(),
         },

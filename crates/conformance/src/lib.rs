@@ -13,8 +13,8 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -554,12 +554,141 @@ fn with_db(admin_url: &str, db: &str) -> String {
     format!("{prefix}/{db}")
 }
 
+/// The database every Postgres suite is copied from.
+///
+/// A suite needs a database with PostGIS installed and the engine's own
+/// migrations applied. Preparing one from nothing costs about 1.8 s, and a
+/// third of that could not be done in parallel: concurrent `CREATE EXTENSION
+/// postgis` race inside Postgres, so it sat behind one lock for the whole
+/// process. With a database per test, the suites queued at that lock however
+/// many threads ran them — `mcp_tools` took 109 s on four threads and 74 s on
+/// twelve.
+///
+/// Postgres copies a database in about a quarter of a second, and copies of
+/// one template do not wait for each other. So the preparation happens once
+/// per test process, into this database, and every suite database is
+/// `CREATE DATABASE ... TEMPLATE` of it.
+///
+/// The template belongs to the process that made it. It is built with this
+/// run's engine binary from this checkout's migrations, so nothing has to
+/// decide whether an older one is still current. A process cannot drop it on
+/// the way out — a static is never dropped — so the next one to start removes
+/// the templates that are too old to belong to a run still going (see
+/// [`TEMPLATE_MAX_AGE`]).
+static POSTGRES_TEMPLATE: OnceLock<String> = OnceLock::new();
+
+/// Not under `conf_`: every suite database is `conf_<suite>_<pid>_<n>`, and a
+/// suite may be called anything — one named `template` would otherwise be
+/// `conf_template_<pid>_<n>`, which reads as a template made in 1970 and is
+/// dropped as expired while its test is running.
+const TEMPLATE_PREFIX: &str = "conftemplate_";
+
+/// Longer than any run: the full crate takes about ten minutes and the slowest
+/// CI job is cut off at forty-five. Age rather than "is that process alive",
+/// because two runs against one server need not share a process table — a
+/// container sees its neighbour's pid as dead.
+const TEMPLATE_MAX_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// When a template was made, read back from `conftemplate_<unix seconds>_<pid>`.
+/// Exactly two numbers after the prefix, and nothing else.
+fn template_created_at(database: &str) -> Option<u64> {
+    let mut parts = database.strip_prefix(TEMPLATE_PREFIX)?.split('_');
+    let created_at = parts.next()?.parse::<u64>().ok()?;
+    parts.next()?.parse::<u32>().ok()?;
+    parts.next().is_none().then_some(created_at)
+}
+
+fn drop_expired_templates(client: &mut postgres::Client, now: u64) {
+    let Ok(rows) = client.query(
+        "SELECT datname FROM pg_database WHERE datname LIKE 'conftemplate_%'",
+        &[],
+    ) else {
+        return;
+    };
+    for row in rows {
+        let name: String = row.get(0);
+        let expired = template_created_at(&name)
+            .is_some_and(|created_at| now.saturating_sub(created_at) > TEMPLATE_MAX_AGE.as_secs());
+        if expired {
+            let _ = client.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+        }
+    }
+}
+
+fn build_postgres_template(admin: &str) -> Result<String> {
+    let mut client = postgres::Client::connect(admin, postgres::NoTls)
+        .with_context(|| format!("connecting to {admin} (is the postgres container up?)"))?;
+    let now = unix_now();
+    drop_expired_templates(&mut client, now);
+
+    let name = format!("{TEMPLATE_PREFIX}{now}_{}", std::process::id());
+    client.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))?;
+    client.batch_execute(&format!("CREATE DATABASE {name}"))?;
+    let url = with_db(admin, &name);
+
+    // PostGIS is used pervasively by fixtures. Another test process may be
+    // installing it in its own template at this moment, and concurrent
+    // `CREATE EXTENSION` across databases race on shared library locks —
+    // hence the retry.
+    let mut installed = Err(anyhow!("postgis was never attempted"));
+    for _ in 0..10 {
+        installed = postgres::Client::connect(&url, postgres::NoTls)
+            .and_then(|mut database| {
+                database.batch_execute("create extension if not exists postgis")
+            })
+            .map_err(anyhow::Error::from);
+        if installed.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    installed.context("installing postgis in the template database")?;
+
+    // The migration-owned runtime contract every Postgres source must carry.
+    // Each suite still runs `donat migrate` against its own copy before it
+    // serves — with its own environment, and with its metadata when it asked
+    // for that — and finds these already applied.
+    let output = Command::new(engine_binary())
+        .arg("migrate")
+        .arg("--migrations-dir")
+        .arg(workspace_root().join("migrations"))
+        .env("DONAT_DATABASE_URL", &url)
+        .env("DONAT_GRAPHQL_DATABASE_URL", &url)
+        .output()
+        .context("running donat migrate against the template database")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "donat migrate failed for the template database:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+
+    // Postgres refuses to copy a database somebody is connected to. Nothing
+    // connects to this one again, and this makes sure of it.
+    client.batch_execute(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS false"))?;
+    Ok(name)
+}
+
+fn postgres_template(admin: &str) -> &'static str {
+    POSTGRES_TEMPLATE.get_or_init(|| {
+        build_postgres_template(admin).expect("preparing the Postgres template database")
+    })
+}
+
 fn create_suite_db(name: &str) -> Result<(String, String)> {
     let admin = pg_admin_url();
+    let template = postgres_template(&admin);
     let mut client = postgres::Client::connect(&admin, postgres::NoTls)
         .with_context(|| format!("connecting to {admin} (is the postgres container up?)"))?;
     client.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))?;
-    client.batch_execute(&format!("CREATE DATABASE {name}"))?;
+    client.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE {template}"))?;
     let database_url = with_db(&admin, name);
     Ok((admin, database_url))
 }
@@ -776,6 +905,8 @@ fn default_metadata_with_configuration(
         tenancy: None,
         iam: None,
         quotas: None,
+        cubes: Vec::new(),
+        knowledge: Default::default(),
     }
 }
 
@@ -932,37 +1063,9 @@ impl Suite {
         let db_url = database.url.clone();
         let schema = database.schema.clone();
 
-        // Fresh database: postgis is used pervasively by fixtures. Concurrent
-        // CREATE EXTENSION across databases races inside Postgres (shared
-        // library/template locks) — serialize within this process and retry
-        // to cover other test processes.
-        static POSTGIS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        if backend == BackendId::Postgres {
-            let _guard = POSTGIS_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut last_err = None;
-            let mut ok = false;
-            for _ in 0..10 {
-                match postgres::Client::connect(&db_url, postgres::NoTls)
-                    .and_then(|mut c| c.batch_execute("create extension if not exists postgis"))
-                {
-                    Ok(()) => {
-                        ok = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                }
-            }
-            assert!(
-                ok,
-                "postgis init failed [{}] after retries: {:?}",
-                self.name, last_err
-            );
-        }
+        // A Postgres suite database is a copy of the process's template, so
+        // PostGIS and the engine's migrations are already in it (see
+        // `POSTGRES_TEMPLATE`).
 
         // A role reaches the engine through a verified JWT or an
         // authentication hook, and through nothing else — no header and no
@@ -1010,6 +1113,7 @@ impl Suite {
             schema,
             _database: database,
             metadata: RefCell::new(metadata),
+            knowledge_files: RefCell::new(Vec::new()),
             engine: RefCell::new(None),
             http: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -1017,6 +1121,24 @@ impl Suite {
                 .unwrap(),
         }
     }
+}
+
+/// What a suite's metadata directory is named after: its own database.
+///
+/// It used to be the suite's name, and a name is not unique — five tenancy
+/// tests start a suite called `tenancy_onboarding`, and in one test process
+/// they shared one directory. One would delete and rewrite it while another's
+/// `donat migrate` was reading it, and that test failed with an error about
+/// metadata it had never written. A suite's database name carries a counter,
+/// so two suites never share it.
+fn metadata_dir_key(db_url: &str) -> String {
+    db_url
+        .rsplit('/')
+        .next()
+        .unwrap_or(db_url)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .collect()
 }
 
 /// The spawned engine process and its endpoints.
@@ -1057,6 +1179,10 @@ pub struct Running {
     _database: SuiteDatabase,
     /// Accumulated metadata, applied lazily when the engine is spawned.
     metadata: RefCell<Metadata>,
+    /// Knowledge files, as a path under `knowledge/` and the file's text. They
+    /// are not part of the metadata value — the loader reads them from the
+    /// directory — so they are written beside it when the engine is spawned.
+    knowledge_files: RefCell<Vec<(String, String)>>,
     /// The spawned engine, started on first request (`ensure_engine`).
     engine: RefCell<Option<EngineProc>>,
     http: reqwest::blocking::Client,
@@ -2039,7 +2165,14 @@ impl Running {
     /// Serialize the accumulated metadata to a temp `version: 3` directory.
     fn write_metadata_dir(&self) -> PathBuf {
         let md = self.metadata.borrow();
-        Self::write_metadata_snapshot(&self.name, &md)
+        let dir = Self::write_metadata_snapshot(&metadata_dir_key(&self.db_url), &md);
+        for (rel, text) in self.knowledge_files.borrow().iter() {
+            let path = dir.join("knowledge").join(rel);
+            std::fs::create_dir_all(path.parent().expect("a knowledge file has a directory"))
+                .expect("create the knowledge directory");
+            std::fs::write(path, text).expect("write the knowledge file");
+        }
+        dir
     }
 
     fn write_metadata_snapshot(name: &str, md: &Metadata) -> PathBuf {
@@ -2148,6 +2281,13 @@ impl Running {
             std::fs::write(
                 dir.join("quotas.yaml"),
                 serde_yaml::to_string(quotas).expect("serialize quotas"),
+            )
+            .unwrap();
+        }
+        if !md.cubes.is_empty() {
+            std::fs::write(
+                dir.join("cubes.yaml"),
+                serde_yaml::to_string(&md.cubes).expect("serialize cubes"),
             )
             .unwrap();
         }
@@ -2398,6 +2538,28 @@ impl Running {
         *self.metadata.get_mut() = metadata;
     }
 
+    /// Stop the current child, if one is running, and redeploy what it served
+    /// with one change: `edit` is applied to the metadata the engine was
+    /// started with, and the knowledge files beside it are kept. The next
+    /// request serves the result against the same suite database.
+    pub fn restart_with(&mut self, edit: impl FnOnce(&mut Metadata)) {
+        drop(self.engine.get_mut().take());
+        edit(self.metadata.get_mut());
+    }
+
+    /// The metadata directory the running engine serves, started if it was
+    /// not: what a deploy-time command (`donat memory`, `donat tenancy`) is
+    /// pointed at with `--metadata-dir`.
+    pub fn metadata_dir(&self) -> PathBuf {
+        self.ensure_engine();
+        self.engine
+            .borrow()
+            .as_ref()
+            .expect("the engine is running")
+            ._metadata_dir
+            .clone()
+    }
+
     /// The recording cron webhook stub (only present after
     /// [`Suite::with_cron_webhook`]).
     pub fn cron_webhook(&self) -> &cron_webhook::CronWebhook {
@@ -2491,6 +2653,26 @@ impl Running {
         self.metadata.borrow_mut().quotas = Some(quotas);
     }
 
+    /// Declare cubes before the engine starts: the list a `cubes.yaml` holds.
+    /// `{schema}` is filled in the same way `set_tenancy` fills it. The
+    /// `metrics:` section that publishes them goes in with
+    /// [`Suite::set_mcp_metadata`].
+    pub fn set_cubes(&self, cubes: Json) {
+        assert!(
+            self.engine.borrow().is_none(),
+            "set_cubes must be called before the engine spawns"
+        );
+        let filled: Json = serde_json::from_str(
+            &serde_json::to_string(&cubes)
+                .expect("cube declarations serialize")
+                .replace("{schema}", &self.schema),
+        )
+        .expect("cube declarations parse");
+        let cubes: Vec<donat_metadata::Cube> =
+            serde_json::from_value(filled).expect("fixture cubes");
+        self.metadata.borrow_mut().cubes = cubes;
+    }
+
     /// Declare a file column on a tracked table before the engine starts.
     pub fn add_attachment(&self, table_name: &str, attachment: Json) {
         assert!(
@@ -2516,6 +2698,35 @@ impl Running {
         );
         mcp.mark_configured();
         self.metadata.borrow_mut().mcp = mcp;
+    }
+
+    /// Declare one knowledge file before the engine starts: `rel` is its path
+    /// under `knowledge/` (`rules/pet-ids.md`), `text` the whole file.
+    ///
+    /// The metadata value does not carry knowledge — the loader reads it from
+    /// the directory — so the file is written into the metadata directory the
+    /// engine is given, beside the `mcp.yaml` whose `context:` section serves
+    /// it.
+    pub fn add_knowledge_file(&self, rel: &str, text: &str) {
+        assert!(
+            self.engine.borrow().is_none(),
+            "add_knowledge_file must be called before the engine spawns"
+        );
+        self.knowledge_files
+            .borrow_mut()
+            .push((rel.to_string(), text.to_string()));
+    }
+
+    /// Write, rewrite or (with `None`) remove one knowledge file of the next
+    /// deployment: `rel` is its path under `knowledge/`. For a suite that
+    /// redeploys with [`Running::restart_with`]; the running engine, if any,
+    /// keeps serving the directory it was started on.
+    pub fn replace_knowledge_file(&self, rel: &str, text: Option<&str>) {
+        let mut files = self.knowledge_files.borrow_mut();
+        files.retain(|(existing, _)| existing != rel);
+        if let Some(text) = text {
+            files.push((rel.to_string(), text.to_string()));
+        }
     }
 
     /// The recording event webhook stub (only present after
@@ -3556,6 +3767,59 @@ mod tests {
     }
 
     #[test]
+    fn only_a_template_name_reads_as_a_template() {
+        assert_eq!(
+            template_created_at("conftemplate_1764360000_4242"),
+            Some(1_764_360_000)
+        );
+        assert_eq!(template_created_at("conftemplate_1764360000_4242_0"), None);
+        assert_eq!(template_created_at("conftemplate_1764360000"), None);
+        assert_eq!(template_created_at("conftemplate__4242"), None);
+        assert_eq!(template_created_at("conftemplate_checks_4242"), None);
+        assert_eq!(template_created_at("conf_template_1764360000_4242"), None);
+        assert_eq!(template_created_at("conf_mcp_tools_4242_7"), None);
+        assert_eq!(template_created_at("postgres"), None);
+    }
+
+    /// A suite database is `conf_<suite>_<pid>_<n>` and a suite may be called
+    /// anything. Whatever it is called, its database must not read as a
+    /// template: an expired "template" is dropped, and this one is in use.
+    #[test]
+    fn a_suite_database_never_reads_as_a_template() {
+        for suite in [
+            "template",
+            "template_1764360000",
+            "template_1764360000_1",
+            "conftemplate",
+            "conftemplate_1764360000",
+        ] {
+            let name = suite_database_name(suite);
+            assert_eq!(template_created_at(&name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn two_suites_of_one_name_get_two_metadata_directories() {
+        let first = suite_database_name("tenancy_onboarding");
+        let second = suite_database_name("tenancy_onboarding");
+        let admin = "postgresql://postgres:postgres@127.0.0.1:15432/postgres";
+        let first_key = metadata_dir_key(&with_db(admin, &first));
+        let second_key = metadata_dir_key(&with_db(admin, &second));
+        assert_ne!(first_key, second_key);
+        assert_eq!(first_key, first);
+        // Other backends name their database differently; the key stays a
+        // plain directory name and stays distinct.
+        assert_eq!(
+            metadata_dir_key("/tmp/donat_conf_a_12_3.sqlite"),
+            "donat_conf_a_12_3sqlite"
+        );
+        assert_eq!(
+            metadata_dir_key("http://127.0.0.1:8123/?database=conf_a_12_3"),
+            "databaseconf_a_12_3"
+        );
+    }
+
+    #[test]
     fn every_conformance_binary_is_classified() {
         const SHARED: &[&str] = &["backend_matrix"];
         const BACKEND_SPECIFIC: &[&str] = &[
@@ -3581,9 +3845,13 @@ mod tests {
             "jwk",
             "jwt",
             "jwt_claims_map",
+            "mcp_context",
+            "mcp_metrics",
             "mcp_oauth",
+            "mcp_stored_queries",
             "mcp_tools",
             "migrate",
+            "petshop_mcp_yaml",
             "petshop_yaml",
             "pethub",
             "process_activity",
@@ -3600,8 +3868,9 @@ mod tests {
         ];
 
         // A suite is a file: either a test binary of its own, directly under
-        // `tests/`, or a module of the one merged binary, under `tests/it/`.
-        // `tests/it/main.rs` only lists those modules and is not a suite.
+        // `tests/`, or a module of a merged binary — `tests/it/` for the
+        // engine's contract, `tests/system/` for whole applications. A
+        // `main.rs` there only lists those modules and is not a suite.
         let test_dir = workspace_root().join("crates/conformance/tests");
         let rust_files = |dir: &std::path::Path| {
             std::fs::read_dir(dir)
@@ -3610,13 +3879,15 @@ mod tests {
                 .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
                 .collect::<Vec<_>>()
         };
-        let merged_dir = test_dir.join("it");
         let mut test_files = rust_files(&test_dir);
-        test_files.extend(
-            rust_files(&merged_dir)
-                .into_iter()
-                .filter(|path| path != &merged_dir.join("main.rs")),
-        );
+        for merged in ["it", "system"] {
+            let merged_dir = test_dir.join(merged);
+            test_files.extend(
+                rust_files(&merged_dir)
+                    .into_iter()
+                    .filter(|path| path != &merged_dir.join("main.rs")),
+            );
+        }
         for path in &test_files {
             let source = std::fs::read_to_string(path).expect("reading conformance test source");
             assert!(

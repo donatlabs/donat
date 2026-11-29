@@ -54,8 +54,9 @@ conformance harness (`crates/conformance`).
 | Run with fixture metadata | `make run` (serves :8080) |
 | Apply schema migrations (DDL) | `donat migrate --migrations-dir migrations` (refinery) |
 | Validate metadata vs DB | `donat validate --metadata-dir <dir>` (non-zero exit on inconsistency) |
-| Conformance suite | `make conformance` (or `cargo test -p donat-conformance [--test it <module>::]`) |
-| An application's own tests (`*_test.yaml` beside its metadata) | `make app-test` (`APP_DIR=examples/petshop`) or `donat test --app-dir <app>`; in cargo, `cargo test -p donat-conformance --test it petshop_yaml::` |
+| Conformance, the engine's contract | `make conformance` (or `cargo test -p donat-conformance [--test it <module>::]`) |
+| Conformance, whole applications and the object store | `make conformance-system` (or `cargo test -p donat-conformance --test system [<module>::]`); `make conformance-all` runs both, as CI does |
+| An application's own tests (`*_test.yaml` beside its metadata) | `make app-test` (`APP_DIR=examples/petshop`) or `donat test --app-dir <app>`; in cargo, `cargo test -p donat-conformance --test system petshop_yaml::` |
 | Review snapshot changes | `cargo insta review` |
 | Format and lint gates (CI blocks on both) | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` |
 | What the change gate will ask this branch to declare | `make gate` (`GATE_BASE=<target branch>`, `GATE_BODY=<file holding the PR description>`) |
@@ -78,8 +79,11 @@ parallel-safe. Conventions: `crates/conformance/PORTING.md`.
    in `crates/conformance/fixtures` + a call in `crates/conformance/tests/it/`.
 2. Implement; add/adjust unit + insta tests in the touched crate.
 3. `cargo build -p donat-server --bin donat && cargo test -p
-   donat-conformance --test it <module>::` until green; then run the full
-   conformance crate — suites share engine semantics and regress together.
+   donat-conformance --test it <module>::` until green; then `make conformance` —
+   the contract suites share engine semantics and regress together. The
+   application suites (`make conformance-system`: Petshop, Pethub, file
+   attachments) are the slow tier: run them before a pull request; CI runs
+   them on every one.
 4. Fixtures are ground truth (exact bodies, error codes, paths, status).
    Local fixture edits are allowed ONLY for documented known-diffs and must
    carry a `# donat:` comment (see fixtures/README.md).
@@ -200,8 +204,8 @@ never cleans itself up.
 - **Full v2 metadata format** — metadata exported from existing Donat
   projects must load without conversion.
 - **Every change needs tests**: unit/insta in the touched crate AND the
-  conformance crate green (`make conformance`) after rebuilding the engine
-  binary.
+  conformance contract green (`make conformance`) after rebuilding the engine
+  binary; `make conformance-system` as well before a pull request.
 - **A tenant is declared, never repeated.** Where `tenancy.yaml` exists the
   predicate is ANDed at one choke point and the preset injected into every
   write; a tracked table with neither the key nor a declared exemption stops

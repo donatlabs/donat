@@ -1,0 +1,142 @@
+# What each role is refused on `pet`, through the only door this example
+# opens: the tools mcp.yaml publishes. A shopper, signed in or not, is shown
+# the pets that are for sale and nothing of the rest; the inventory tools are
+# staff's, and a shopper who calls one directly changes nothing.
+tests:
+  - name: a shopper sees only the pets that are for sale
+    steps:
+      # Of the six seeded pets, Shadow is pending and Nemo is sold.
+      - for:
+          - { role: anonymous }
+          - { role: customer }
+        do:
+          - url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: ${item.role}
+              X-Donat-User-Id: "1"
+            body:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params:
+                name: catalogue_search
+                arguments: { limit: 10 }
+            response:
+              jsonrpc: "2.0"
+              id: 1
+              result:
+                isError: false
+                structuredContent:
+                  pet:
+                    - { id: 1, name: Rex, price: 350.00, status: available }
+                    - { id: 2, name: Bella, price: 420.00, status: available }
+                    - { id: 3, name: Whiskers, price: 90.00, status: available }
+                    - { id: 5, name: Tweety, price: 35.00, status: available }
+
+  - name: staff see every pet, whatever its status
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: inventory_lookup
+            arguments:
+              columns: [id, status]
+              order_by: { id: asc }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              rows:
+                - { id: 1, status: available }
+                - { id: 2, status: available }
+                - { id: 3, status: available }
+                - { id: 4, status: pending }
+                - { id: 5, status: available }
+                - { id: 6, status: sold }
+
+  - name: a shopper cannot read or change the inventory
+    steps:
+      # Each call is one staff may make. A shopper is not listed the tool, and
+      # calling it by name is refused.
+      - for:
+          - role: anonymous
+            call:
+              name: inventory_lookup
+              arguments: { columns: [id, status] }
+          - role: customer
+            call:
+              name: inventory_lookup
+              arguments: { columns: [id, status] }
+          - role: anonymous
+            call:
+              name: inventory_update
+              arguments: { where: { id: { _eq: 1 } }, set: { price: 1 } }
+          - role: customer
+            call:
+              name: inventory_update
+              arguments: { where: { id: { _eq: 1 } }, set: { price: 1 } }
+          - role: anonymous
+            call:
+              name: inventory_create
+              arguments: { objects: [{ name: Free, category_id: 1, price: 0 }] }
+          - role: customer
+            call:
+              name: inventory_create
+              arguments: { objects: [{ name: Free, category_id: 1, price: 0 }] }
+        do:
+          - url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: ${item.role}
+              X-Donat-User-Id: "1"
+            body:
+              jsonrpc: "2.0"
+              id: 1
+              method: tools/call
+              params: ${item.call}
+            response:
+              jsonrpc: "2.0"
+              id: 1
+              result:
+                isError: true
+      # Nothing was written: Rex costs what he cost, and no pet was added.
+      - sql: SELECT count(*)::int AS pets, (SELECT price::text FROM pet WHERE id = 1) AS rex FROM pet
+        expect:
+          - { pets: 6, rex: "350.00" }
+      - description: The same update from staff goes through, so the role was the only reason.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: inventory_update
+            arguments:
+              where: { id: { _eq: 1 } }
+              set: { price: 1 }
+              returning: [id, price]
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              affected_rows: 1
+              returning:
+                - { id: 1, price: 1.00 }

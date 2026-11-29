@@ -1,0 +1,9 @@
+type: bulk
+args:
+- type: run_sql
+  args:
+    sql: |
+      DROP TABLE IF EXISTS iam_grant;
+      DROP TABLE IF EXISTS sale;
+      DROP TABLE IF EXISTS channel;
+      DROP TABLE IF EXISTS shop;

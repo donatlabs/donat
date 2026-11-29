@@ -1,0 +1,35 @@
+description: >
+  store_query takes the question, the tool, its arguments and tags, and
+  nothing else. In particular no argument names whose the pair is: the role,
+  the person and the tenant are read from the verified session.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 65
+  method: tools/call
+  params:
+    name: store_query
+    arguments:
+      nl_query: Which pets have we sold?
+      tool: pets_lookup
+      arguments:
+        columns: [id, name]
+        where:
+          status:
+            _eq: sold
+        order_by:
+          id: asc
+      subject: bob
+response:
+  jsonrpc: "2.0"
+  id: 65
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "unknown argument"

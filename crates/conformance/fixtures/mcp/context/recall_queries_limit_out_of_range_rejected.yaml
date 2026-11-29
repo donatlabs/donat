@@ -1,0 +1,25 @@
+description: >
+  recall_queries returns at most twenty examples; a larger limit is refused
+  rather than clamped.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 54
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: which pets
+      limit: 21
+response:
+  jsonrpc: "2.0"
+  id: 54
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "limit must be between 1 and 20"

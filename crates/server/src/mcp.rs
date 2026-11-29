@@ -29,9 +29,18 @@ use axum::{
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
+use donat_metadata::knowledge::is_bidi_control;
 use donat_schema::Session;
 
 use crate::{gql, state::SharedState};
+
+mod context;
+mod metrics;
+
+pub(crate) use context::{
+    ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
+};
+pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
 
 /// MCP protocol version this server implements.
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -583,7 +592,14 @@ pub async fn dispatch(
             if let Err(msg) = initialize_params_arg(req.get("params")) {
                 return mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &msg));
             }
-            mcp_json_response(StatusCode::OK, rpc_result(id, initialize_result()))
+            // With a `context:` or a `metrics:` section the result says how
+            // to use the engine's own tools. It is answered before a session
+            // is resolved, so what it says is public.
+            let result = {
+                let engine = state.engine.read().await;
+                initialize_result(metrics::initialize_instructions(&engine).as_deref())
+            };
+            mcp_json_response(StatusCode::OK, rpc_result(id, result))
         }
         "tools/list" => {
             let params = req.get("params").unwrap_or(&Json::Null);
@@ -2003,13 +2019,19 @@ fn ping_result() -> Json {
     json!({})
 }
 
-/// The `initialize` result: protocol version, capabilities, server info.
-fn initialize_result() -> Json {
-    json!({
+/// The `initialize` result: protocol version, capabilities, server info, and
+/// — when the deployment publishes the context tools or the metric tools —
+/// how to use them.
+fn initialize_result(instructions: Option<&str>) -> Json {
+    let mut result = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "donat", "version": env!("CARGO_PKG_VERSION") },
-    })
+    });
+    if let Some(instructions) = instructions {
+        result["instructions"] = Json::String(instructions.to_string());
+    }
+    result
 }
 
 // ------------------------------------------------------------------ tool defs
@@ -2230,17 +2252,31 @@ fn table_tool_input_schema(
 async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     let engine = state.engine.read().await;
     let metadata = &engine.metadata;
-    let mut tools = Vec::new();
+    // The engine's own context tools come first, for a role the `context:`
+    // section admits; then its metric tools, for a role the `metrics:`
+    // section admits; then what the deployment published, as it lists it.
+    //
+    // A role `context.store_query` admits is told, in two of the five, that
+    // what they return may be its own agent's — and is listed the one context
+    // tool that writes, after the five that read and before the metric tools.
+    let stores = context::stores(state, &engine, &session.role);
+    let mut tools = if engine.mcp_context.view(&session.role).is_some() {
+        context::tool_defs(metadata.mcp.metrics.is_some(), stores)
+    } else {
+        Vec::new()
+    };
+    if stores {
+        tools.push(context::store_query_def());
+    }
+    // Then the metric tools, for a role the `metrics:` section admits.
+    if metrics::admits(metadata, &session.role) {
+        tools.extend(metrics::tool_defs());
+    }
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
         }
-        let read_only = tool
-            .source
-            .saved_query
-            .as_ref()
-            .and_then(|source| saved_query_text(metadata, source))
-            .is_some_and(saved_query_is_read_only);
+        let read_only = saved_tool_reads_only(metadata, tool);
         tools.push(configured_saved_tool_definition(tool, read_only));
     }
     for table_tool in &metadata.mcp.table_tools {
@@ -2252,12 +2288,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
             ) {
                 continue;
             }
-            let (read_only, destructive) = match operation.operation {
-                donat_metadata::McpTableOperationKind::Query => (true, false),
-                donat_metadata::McpTableOperationKind::Insert => (false, false),
-                donat_metadata::McpTableOperationKind::Update
-                | donat_metadata::McpTableOperationKind::Delete => (false, true),
-            };
+            let (read_only, destructive) = table_operation_hints(operation.operation);
             tools.push(json!({
                 "name": operation.name,
                 "description": operation.description,
@@ -2271,6 +2302,49 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         }
     }
     Json::Array(tools)
+}
+
+/// What a table tool's operation does to rows, as `tools/list` annotates it:
+/// whether it only reads, and whether it can destroy what is there.
+fn table_operation_hints(operation: donat_metadata::McpTableOperationKind) -> (bool, bool) {
+    match operation {
+        donat_metadata::McpTableOperationKind::Query => (true, false),
+        donat_metadata::McpTableOperationKind::Insert => (false, false),
+        donat_metadata::McpTableOperationKind::Update
+        | donat_metadata::McpTableOperationKind::Delete => (false, true),
+    }
+}
+
+/// Whether a published saved tool only reads: it runs a saved query whose
+/// every operation is a query. An action is not, whatever it does behind its
+/// handler, and neither is a document that does not parse.
+fn saved_tool_reads_only(
+    metadata: &donat_metadata::Metadata,
+    tool: &donat_metadata::McpTool,
+) -> bool {
+    tool.source
+        .saved_query
+        .as_ref()
+        .and_then(|source| saved_query_text(metadata, source))
+        .is_some_and(saved_query_is_read_only)
+}
+
+/// Whether the published tool `name` only reads — what `tools/list` says of
+/// it in `readOnlyHint`, asked by name. A name nothing publishes does not.
+///
+/// This is the one answer to "does this tool only read": the annotation an
+/// agent is shown and the rule `store_query` applies cannot disagree.
+pub(crate) fn published_tool_reads_only(metadata: &donat_metadata::Metadata, name: &str) -> bool {
+    if let Some(tool) = metadata.mcp.tools.iter().find(|tool| tool.name == name) {
+        return saved_tool_reads_only(metadata, tool);
+    }
+    metadata
+        .mcp
+        .table_tools
+        .iter()
+        .flat_map(|table_tool| &table_tool.operations)
+        .find(|operation| operation.name == name)
+        .is_some_and(|operation| table_operation_hints(operation.operation).0)
 }
 
 fn saved_query_text<'a>(
@@ -2344,12 +2418,9 @@ fn mcp_role_allowed(
     inherited_roles: &[donat_metadata::InheritedRole],
     role: &str,
 ) -> bool {
-    permissions.iter().any(|allowed| {
-        allowed == role
-            || expand_role(inherited_roles, role)
-                .iter()
-                .any(|parent| parent == allowed)
-    })
+    // One rule for every role list of `mcp.yaml` and of a knowledge file: the
+    // loader admits a role to a tool by the same function a call is.
+    donat_metadata::role_admitted(permissions, inherited_roles, role)
 }
 
 fn error_structured_content_schema() -> Json {
@@ -2552,17 +2623,6 @@ fn sanitize_tool_message(message: String) -> (String, bool) {
     (message, sanitized)
 }
 
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-    )
-}
-
 // ------------------------------------------------------------------ dispatch
 
 /// Execute a `tools/call`: route to the named tool and return its result.
@@ -2654,9 +2714,26 @@ async fn call_configured_tool(
     name: &str,
     params: &Json,
 ) -> Json {
+    // The engine's metric tools, when the deployment publishes them; no
+    // published tool may take their names either.
+    if let Some(result) = metrics::call(state, session, name, params).await {
+        return result;
+    }
+    // What an agent stores is kept in the database. The context tool that
+    // writes it, and — for a role whose agent may store — the two that read it
+    // back, wait on a statement, so they take their own snapshot of the engine
+    // and are answered before the lock below is.
+    if let Some(result) = context::call_memory(state, session, name, params).await {
+        return result;
+    }
     let (saved, table_operation, inherited_roles) = {
         let engine = state.engine.read().await;
         let metadata = &engine.metadata;
+        // The engine's own context tools answer from what was computed when
+        // this snapshot was built; no published tool may take their names.
+        if let Some(result) = context::call(&engine.mcp_context, &session.role, name, params) {
+            return result;
+        }
         let saved = metadata
             .mcp
             .tools
@@ -2696,57 +2773,32 @@ async fn call_configured_tool(
         if !mcp_role_allowed(&operation.permissions, &inherited_roles, &session.role) {
             return tool_err("tool is not available for this role", None);
         }
-        let allowed = match operation.operation {
-            donat_metadata::McpTableOperationKind::Query => {
-                &["columns", "where", "order_by", "limit", "offset"][..]
-            }
-            donat_metadata::McpTableOperationKind::Insert => &["objects", "returning"][..],
-            donat_metadata::McpTableOperationKind::Update => &["where", "set", "returning"][..],
-            donat_metadata::McpTableOperationKind::Delete => &["where", "returning"][..],
+        let built = {
+            let engine = state.engine.read().await;
+            table_tool_gql(
+                &engine.metadata,
+                &engine.catalogs,
+                &table,
+                operation.operation,
+                params,
+                &session.role,
+                session.backend_request,
+            )
         };
-        let mut args = match tool_arguments(params, allowed) {
-            Ok(args) => args,
+        let (query, variables) = match built {
+            Ok(qv) => qv,
             Err(msg) => return tool_err(msg, None),
         };
-        let Some(map) = args.as_object_mut() else {
-            return tool_err("'arguments' must be an object", None);
-        };
-        let base = {
-            let engine = state.engine.read().await;
-            engine
-                .metadata
-                .sources
-                .iter()
-                .flat_map(|source| source.tables.iter())
-                .find(|entry| {
-                    entry.table.schema() == table.schema() && entry.table.name() == table.name()
-                })
-                .map(donat_schema::table_base_name)
-        };
-        let Some(base) = base else {
-            return tool_err("configured MCP table is not tracked", None);
-        };
-        map.insert("table".to_string(), Json::String(base));
-        return match operation.operation {
-            donat_metadata::McpTableOperationKind::Query => {
-                let mut result = crud_tool(state, session, headers, &args, build_query_gql).await;
-                if result.get("isError") == Some(&Json::Bool(false))
-                    && let Some(rows) = result.get_mut("structuredContent").map(Json::take)
-                {
-                    result["structuredContent"] = json!({ "rows": rows });
-                }
-                result
-            }
-            donat_metadata::McpTableOperationKind::Insert => {
-                crud_tool(state, session, headers, &args, build_insert_gql).await
-            }
-            donat_metadata::McpTableOperationKind::Update => {
-                crud_tool(state, session, headers, &args, build_update_gql).await
-            }
-            donat_metadata::McpTableOperationKind::Delete => {
-                crud_tool(state, session, headers, &args, build_delete_gql).await
-            }
-        };
+        let mut result = execute_crud(state, session, headers, query, variables).await;
+        if matches!(
+            operation.operation,
+            donat_metadata::McpTableOperationKind::Query
+        ) && result.get("isError") == Some(&Json::Bool(false))
+            && let Some(rows) = result.get_mut("structuredContent").map(Json::take)
+        {
+            result["structuredContent"] = json!({ "rows": rows });
+        }
+        return result;
     }
 
     tool_err(unknown_name_error("unknown tool"), None)
@@ -3082,32 +3134,56 @@ struct BuildCtx<'a> {
     can_delete: bool,
 }
 
+/// What one role may do on one tracked table, resolved from metadata and the
+/// catalog: the owned form of [`BuildCtx`]. A live call and the deploy-time
+/// proof of a worked example both build their GraphQL from this.
+struct TableCtx {
+    type_base: String,
+    roots: donat_schema::CrudRoots,
+    catalog_cols: Option<Vec<String>>,
+    selectable_cols: Option<Vec<String>>,
+    can_select: bool,
+    insertable_cols: Option<Vec<String>>,
+    can_insert: bool,
+    updatable_cols: Option<Vec<String>>,
+    can_update: bool,
+    can_delete: bool,
+    relationship_names: Vec<String>,
+    select_limit: Option<u64>,
+}
+
+impl TableCtx {
+    fn build_ctx(&self) -> BuildCtx<'_> {
+        BuildCtx {
+            type_base: &self.type_base,
+            roots: &self.roots,
+            catalog_cols: self.catalog_cols.as_deref(),
+            selectable_cols: self.selectable_cols.as_deref(),
+            relationship_names: Some(self.relationship_names.as_slice()),
+            select_limit: self.select_limit,
+            can_select: self.can_select,
+            can_insert: self.can_insert,
+            insertable_cols: self.insertable_cols.as_deref(),
+            can_update: self.can_update,
+            updatable_cols: self.updatable_cols.as_deref(),
+            can_delete: self.can_delete,
+        }
+    }
+}
+
 /// Resolve and VALIDATE a tool's `table` argument against tracked metadata,
 /// returning the GraphQL type-name base, the CRUD root names, and the catalog
 /// columns. Returns `None` if the table is not tracked — an unknown name (or
 /// an injection-crafted value) matches no entry and is rejected by the caller
 /// before any GraphQL text is built.
-async fn resolve_table(
-    state: &SharedState,
+fn table_ctx(
+    metadata: &donat_metadata::Metadata,
+    catalogs: &std::collections::HashMap<String, donat_catalog::Catalog>,
     base: &str,
     role: &str,
     backend_request: bool,
-) -> Option<(
-    String,
-    donat_schema::CrudRoots,
-    Option<Vec<String>>,
-    Option<Vec<String>>,
-    bool,
-    Option<Vec<String>>,
-    bool,
-    Option<Vec<String>>,
-    bool,
-    bool,
-    Vec<String>,
-    Option<u64>,
-)> {
-    let engine = state.engine.read().await;
-    let source = engine.metadata.sources.iter().find(|source| {
+) -> Option<TableCtx> {
+    let source = metadata.sources.iter().find(|source| {
         source
             .tables
             .iter()
@@ -3117,15 +3193,31 @@ async fn resolve_table(
         .tables
         .iter()
         .find(|t| donat_schema::table_base_name(t) == base)?;
-    let capabilities = source_capabilities(source.kind);
-    let select_perms = role_select_perms(
-        &entry.select_permissions,
-        &engine.metadata.inherited_roles,
+    Some(entry_ctx(
+        metadata,
+        catalogs,
+        source,
+        entry,
         role,
-    );
+        backend_request,
+    ))
+}
+
+/// [`table_ctx`] for a table already found in metadata.
+fn entry_ctx(
+    metadata: &donat_metadata::Metadata,
+    catalogs: &std::collections::HashMap<String, donat_catalog::Catalog>,
+    source: &donat_metadata::Source,
+    entry: &donat_metadata::TableEntry,
+    role: &str,
+    backend_request: bool,
+) -> TableCtx {
+    let capabilities = source_capabilities(source.kind);
+    let select_perms =
+        role_select_perms(&entry.select_permissions, &metadata.inherited_roles, role);
     let can_select = !select_perms.is_empty();
     let select_limit = select_limit_for_perms_value(&select_perms);
-    let cols: Option<Vec<String>> = engine.catalogs.get(&source.name).and_then(|catalog| {
+    let cols: Option<Vec<String>> = catalogs.get(&source.name).and_then(|catalog| {
         catalog
             .table(entry.table.schema(), entry.table.name())
             .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
@@ -3148,7 +3240,7 @@ async fn resolve_table(
     };
     let insert_perm = resolve_role_perm(
         &entry.insert_permissions,
-        &engine.metadata.inherited_roles,
+        &metadata.inherited_roles,
         role,
         |p| !p.backend_only || backend_request,
     );
@@ -3157,7 +3249,7 @@ async fn resolve_table(
         mutation_columns_for_perm(insert_perm.map(|p| &p.columns), cols.as_deref(), can_insert);
     let update_perm = resolve_role_perm(
         &entry.update_permissions,
-        &engine.metadata.inherited_roles,
+        &metadata.inherited_roles,
         role,
         |_| true,
     );
@@ -3167,7 +3259,7 @@ async fn resolve_table(
     let can_delete = capabilities.mutations
         && resolve_role_perm(
             &entry.delete_permissions,
-            &engine.metadata.inherited_roles,
+            &metadata.inherited_roles,
             role,
             |_| true,
         )
@@ -3182,10 +3274,10 @@ async fn resolve_table(
     } else {
         Vec::new()
     };
-    Some((
-        donat_schema::table_base_name(entry),
-        donat_schema::crud_roots(entry),
-        cols,
+    TableCtx {
+        type_base: donat_schema::table_base_name(entry),
+        roots: donat_schema::crud_roots(entry),
+        catalog_cols: cols,
         selectable_cols,
         can_select,
         insertable_cols,
@@ -3195,7 +3287,78 @@ async fn resolve_table(
         can_delete,
         relationship_names,
         select_limit,
-    ))
+    }
+}
+
+/// The builder a CRUD tool renders its GraphQL with.
+type CrudBuilder = fn(&Json, &BuildCtx) -> Result<(String, JsonMap<String, Json>), String>;
+
+/// The builder a published table tool of one kind runs.
+fn table_operation_builder(operation: donat_metadata::McpTableOperationKind) -> CrudBuilder {
+    match operation {
+        donat_metadata::McpTableOperationKind::Query => build_query_gql,
+        donat_metadata::McpTableOperationKind::Insert => build_insert_gql,
+        donat_metadata::McpTableOperationKind::Update => build_update_gql,
+        donat_metadata::McpTableOperationKind::Delete => build_delete_gql,
+    }
+}
+
+/// Everything a CRUD tool decides before it executes: resolve the `table`
+/// argument against tracked metadata for one role and build the GraphQL
+/// `(query, variables)` with `builder`. An unknown or injection-crafted
+/// `table`, and any argument the role may not use, is refused here, with the
+/// message the caller is sent.
+fn crud_gql(
+    metadata: &donat_metadata::Metadata,
+    catalogs: &std::collections::HashMap<String, donat_catalog::Catalog>,
+    args: &Json,
+    role: &str,
+    backend_request: bool,
+    builder: impl FnOnce(&Json, &BuildCtx) -> Result<(String, JsonMap<String, Json>), String>,
+) -> Result<(String, JsonMap<String, Json>), String> {
+    let base = required_table_arg(args)?;
+    let Some(table) = table_ctx(metadata, catalogs, base, role, backend_request) else {
+        return Err(unknown_table_error().to_string());
+    };
+    builder(args, &table.build_ctx())
+}
+
+/// What a call to a published table tool turns into, for one role: the
+/// GraphQL `(query, variables)` it would execute, or the refusal the caller is
+/// sent. Nothing is executed. A live call runs the result; the deploy-time
+/// proof of a worked example stops here, so an example is admissible exactly
+/// when the call it shows is.
+fn table_tool_gql(
+    metadata: &donat_metadata::Metadata,
+    catalogs: &std::collections::HashMap<String, donat_catalog::Catalog>,
+    table: &donat_metadata::QualifiedTable,
+    operation: donat_metadata::McpTableOperationKind,
+    params: &Json,
+    role: &str,
+    backend_request: bool,
+) -> Result<(String, JsonMap<String, Json>), String> {
+    let mut args = tool_arguments(params, operation.accepted_arguments())?;
+    let Some(map) = args.as_object_mut() else {
+        return Err("'arguments' must be an object".to_string());
+    };
+    let base = metadata
+        .sources
+        .iter()
+        .flat_map(|source| source.tables.iter())
+        .find(|entry| entry.table.schema() == table.schema() && entry.table.name() == table.name())
+        .map(donat_schema::table_base_name);
+    let Some(base) = base else {
+        return Err("configured MCP table is not tracked".to_string());
+    };
+    map.insert("table".to_string(), Json::String(base));
+    crud_gql(
+        metadata,
+        catalogs,
+        &args,
+        role,
+        backend_request,
+        table_operation_builder(operation),
+    )
 }
 
 /// Run a CRUD tool: build the GraphQL `(query, variables)` from the tool
@@ -3213,51 +3376,35 @@ async fn crud_tool<F>(
 where
     F: FnOnce(&Json, &BuildCtx) -> Result<(String, JsonMap<String, Json>), String>,
 {
-    let base = match required_table_arg(args) {
-        Ok(base) => base,
-        Err(msg) => return tool_err(msg, None),
-    };
-
     // Resolve + validate the table against tracked metadata. This both rejects
     // unknown/injection-crafted `table` values and yields the root-field names
     // and the default column set.
-    let Some((
-        type_base,
-        roots,
-        catalog_cols,
-        selectable_cols,
-        can_select,
-        insertable_cols,
-        can_insert,
-        updatable_cols,
-        can_update,
-        can_delete,
-        relationship_names,
-        select_limit,
-    )) = resolve_table(state, base, &session.role, session.backend_request).await
-    else {
-        return tool_err(unknown_table_error(), None);
+    let built = {
+        let engine = state.engine.read().await;
+        crud_gql(
+            &engine.metadata,
+            &engine.catalogs,
+            args,
+            &session.role,
+            session.backend_request,
+            builder,
+        )
     };
+    match built {
+        Ok((query, variables)) => execute_crud(state, session, headers, query, variables).await,
+        Err(msg) => tool_err(msg, None),
+    }
+}
 
-    let ctx = BuildCtx {
-        type_base: &type_base,
-        roots: &roots,
-        catalog_cols: catalog_cols.as_deref(),
-        selectable_cols: selectable_cols.as_deref(),
-        relationship_names: Some(relationship_names.as_slice()),
-        select_limit,
-        can_select,
-        can_insert,
-        insertable_cols: insertable_cols.as_deref(),
-        can_update,
-        updatable_cols: updatable_cols.as_deref(),
-        can_delete,
-    };
-    let (query, variables) = match builder(args, &ctx) {
-        Ok(qv) => qv,
-        Err(msg) => return tool_err(msg, None),
-    };
-
+/// Execute a built CRUD operation through the shared GraphQL pipeline and
+/// unwrap the single root field's value.
+async fn execute_crud(
+    state: &SharedState,
+    session: &Session,
+    headers: &HeaderMap,
+    query: String,
+    variables: JsonMap<String, Json>,
+) -> Json {
     let gql_body = json!({
         "query": query,
         "variables": Json::Object(variables),
@@ -4761,6 +4908,7 @@ mod tests {
         }))
         .expect("metadata deserializes");
         let catalog = donat_catalog::Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([(
                 "analytics.events".to_string(),
                 donat_catalog::TableInfo {
@@ -6864,7 +7012,7 @@ mod tests {
 
     #[test]
     fn initialize_result_shape() {
-        let r = initialize_result();
+        let r = initialize_result(None);
         assert_eq!(r["protocolVersion"], json!(PROTOCOL_VERSION));
         assert_eq!(r["serverInfo"]["name"], json!("donat"));
         assert!(r["capabilities"]["tools"].is_object());

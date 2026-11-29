@@ -360,6 +360,7 @@ mod tests {
         let mut tables = BTreeMap::new();
         tables.insert(format!("{}.{}", table.schema, table.name), table);
         Catalog {
+            enums: Default::default(),
             tables,
             functions: BTreeMap::new(),
         }
@@ -523,6 +524,7 @@ mod tests {
             );
         }
         let cat = Catalog {
+            enums: Default::default(),
             tables,
             functions: BTreeMap::new(),
         };

@@ -8,8 +8,10 @@ features:
 
 # An MCP client is handed a session a person approved
 
-Number 015 is taken by a decision on another branch; this one follows
+Follows
 [[decisions/014-the-engine-keeps-its-own-users-and-a-role-is-still-only-a-verified-token]].
+Numbers 015–017 were taken by decisions made on other branches meanwhile;
+this one was written as 016 and renumbered when they met.
 
 ## Context
 

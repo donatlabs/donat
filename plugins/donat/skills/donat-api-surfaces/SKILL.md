@@ -1,6 +1,6 @@
 ---
 name: donat-api-surfaces
-description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, or deciding which surfaces to mount.
+description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), or deciding which surfaces to mount.
 ---
 
 # GraphQL, REST and MCP
@@ -105,7 +105,7 @@ here**. Publication is an explicit act, separate from the permission.
 
 ```yaml
 tools:
-  - name: catalogue.search
+  - name: catalogue_search
     title: Search the catalogue
     description: List currently visible pets in catalogue order.
     source:
@@ -121,15 +121,15 @@ table_tools:
     description: Staff inventory operations.
     operations:
       - operation: query
-        name: inventory.lookup
+        name: inventory_lookup
         description: Search the inventory with a filter and order.
         permissions: [staff]
       - operation: insert
-        name: inventory.create
+        name: inventory_create
         description: Create an inventory item.
         permissions: [staff]
       - operation: update
-        name: inventory.update
+        name: inventory_update
         description: Update matching inventory items.
         permissions: [staff]
 ```
@@ -143,9 +143,14 @@ table_tools:
 - `permissions:` on a tool lists which roles may see and call it. A tool with a
   role the table does not grant is a tool that always fails; `donat validate`
   is the place to catch it.
-- `description` is the agent's only instruction. Write it for a model that has
-  never read your schema: what it returns, in what order, and what the
-  arguments mean.
+- `description` is what the agent reads when it picks a tool. Write it for a
+  model that has never read your schema: what it returns, in what order, and
+  what the arguments mean. What does not fit there — what a status means,
+  which tool answers which question — goes in `knowledge/`, below.
+- A tool `name` is letters, digits and underscores only, at most 64
+  characters: `catalogue_search`, never `catalogue.search`. The engine accepts
+  a dot and so does MCP, but one major client's API refuses such a name and
+  another silently drops the tool.
 
 Served at `/mcp` (streamable HTTP).
 
@@ -163,6 +168,454 @@ declare. See `donat-authentication`, "An agent signing in".
 To give an agent less than a person has, do not look for a setting: declare a
 role that is granted less, and sign the agent in as an account that holds it.
 
+### What the agent knows: `context:` and `knowledge/`
+
+`tools/list` gives an agent names and input schemas. It does not tell it that
+`pending` means reserved, that a price is in dollars, or which tool answers
+"what have we sold?". That is declared too, in files beside the metadata:
+
+```
+metadata/
+  mcp.yaml                    # gains a `context:` section
+  mcp_test.yaml               # the test beside it, once a role's agent may store
+  knowledge/
+    rules/<id>.md             # one thing the agent should know
+    examples/<id>.md          # one question, and the tool call that answers it
+    knowledge_test.yaml       # the tests beside them
+```
+
+`context:` in `mcp.yaml` is the act of publication. `knowledge/` without it
+does not load.
+
+```yaml
+context:
+  permissions: [customer, staff]   # who gets the context tools; same meaning as on a tool
+  instructions: >-                 # optional and public, at most 1,500 bytes (1,400 beside metrics:)
+    A pet shop. Prices are US dollars with two decimals.
+```
+
+With the section, the roles in `permissions` are listed five read-only tools
+the engine owns. You declare none of them, and may not name a tool of your own
+after one (nor `store_query`, the sixth, below):
+
+| Tool | What the agent gets |
+|---|---|
+| `get_instructions` | every rule its role may read, as one Markdown text |
+| `recall_queries` | the worked examples most like a `question`, best first — each with its `source` |
+| `list_stored_queries` | every worked example its role may read, optionally of one `source` |
+| `describe_schema` | the tables and columns its published tools reach, as plain text |
+| `get_context` | that text whole while it is small, its best-matching parts when it is large |
+
+**A rule** — "the assistant should know that …":
+
+```markdown
+---
+description: A pet can be bought only while its status is available.
+roles: [customer, staff]
+applies_to:
+  tools: [catalogue_search]
+  columns: [pet.status]
+---
+A pet's `status` is available (for sale), pending (reserved in a cart; do not
+offer it) or sold (gone).
+```
+
+**An example** — "when someone asks X, the assistant should …":
+
+```markdown
+---
+question: Which pets have we sold?
+tool: inventory_lookup
+arguments:
+  columns: [id, name, price]
+  where: { status: { _eq: sold } }
+roles: [staff]
+---
+```
+
+What holds for both:
+
+- **The id is the file name**: lower-case letters, digits, `-` and `_`, then
+  `.md`. There is no `id:` key. Any other file under `knowledge/` — a stray
+  note, a subdirectory — refuses the whole deployment.
+- **Every file names its roles.** `roles:` is required and may not be empty,
+  and each role must be in `context.permissions`. A role the file does not
+  name is not told a shortened version: the rule or example is simply not in
+  its answers.
+- **An example is a tool call, not SQL and not GraphQL.** `tool` is one of your
+  published tools and `arguments` is what you would send it. `donat validate`
+  and the boot build that call for every role the file names, and refuse the
+  deployment if the tool would refuse it — a filter on a column the role
+  cannot select, an argument the saved query does not declare. The one
+  engine-owned tool an example may name is `query_cube` (below): the example
+  then points at a declared number instead of restating how to compute it,
+  and it is held to the cube the same way.
+- **Name only the roles the file is true for.** The same tool returns different
+  rows to different roles. "Which pets are for sale?" → `catalogue_search` is
+  right for `customer`, who is shown only available pets, and wrong for
+  `staff`, for whom the same call returns every pet. That is two examples, or
+  one that names one role.
+- **`applies_to` is checked; prose is not.** Every tool, table and
+  `<table>.<column>` a rule lists must be reachable by every role it names
+  through the tools published to that role, or the deployment is refused. What
+  the body says is yours to keep honest: do not describe a column the role's
+  tools never return.
+- **A rule has no `tags`; an example may.** A rule is returned whole, so a tag
+  on one would be read by nothing, and the file is refused. An example's
+  `tags:` come back with it.
+- **What you write under an example's front matter is served.** The agent is
+  given an example's question, tool, arguments and tags, and the text under
+  the front matter as `notes`, to every role the file names. Put a caveat
+  about that one call there. What an agent should know whether or not it
+  finds this example goes in a rule.
+- **No invisible characters.** A zero-width space or joiner, a soft hyphen, a
+  byte-order mark anywhere but the first character of the file, or a
+  direction override refuses the file, naming the line and the code point:
+  text an agent would read and you could not see. Retype the line.
+- **Recall matches words, not meanings.** Write `question` in the words someone
+  would type; a question that shares no word with it, its tool name or its
+  arguments does not find it.
+- **`context.instructions` is public.** It is added to the answer to
+  `initialize`, which is given before anyone is authenticated. One sentence
+  about the business, nothing a role should be needed for.
+
+`describe_schema` and `get_context` print what you wrote in the table files:
+`configuration.comment` for the table and `column_config.<column>.comment` for
+each column, and only for the tables and columns the caller's published tools
+reach. Each comment lands in the middle of a line — `- price (numeric) — <your
+comment> NOT NULL` — so write a phrase with no final full stop:
+
+```yaml
+configuration:
+  comment: A pet the shop sells, one row per animal
+  column_config:
+    status:
+      comment: available (for sale), pending (reserved in a cart) or sold
+```
+
+**The test is `knowledge/knowledge_test.yaml`**, and the case that matters is
+the role a file does not name, asking and not being told:
+
+```yaml
+tests:
+  - name: a customer is told the shop's rules and not the staff's
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: customer }
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params: { name: get_instructions, arguments: {} }
+        response:                       # compared exactly, so an extra rule fails it
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              instructions: |-
+                ## rules/pet-status.md
+
+                A pet can be bought only while its status is available.
+
+                A pet's `status` is available (for sale), pending (reserved in a cart; do not
+                offer it) or sold (gone).
+      - url: /mcp
+        headers: { X-Donat-Role: anonymous }     # not in context.permissions
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params: { name: get_instructions, arguments: {} }
+        response: { jsonrpc: "2.0", id: 2, result: { isError: true } }
+```
+
+A successful answer is pinned whole — each rule is rendered as
+`## rules/<id>.md`, its description, then its body, in file-name order. A
+refusal is asserted as `isError: true` and nothing more: the runner does not
+compare a tool's `content`, nor the details of an error.
+
+### What the agent remembers: `context.store_query`
+
+"The staff assistant should remember what worked" is one block in the same
+section — not a table, a role and a tool of your own:
+
+```yaml
+context:
+  permissions: [customer, staff]
+  store_query:
+    permissions: [staff]     # each must also be in context.permissions
+```
+
+The roles it names are listed a sixth engine tool, `store_query`, the only one
+that writes. Once a call has answered a question, the agent stores the
+question, in the user's words, with the published tool and the arguments it
+used; `recall_queries` and `list_stored_queries` hand the pair back to the
+same person next time, with `source: "agent"`. An example you wrote keeps its
+own `source` (`user` when its file names none) and comes first when the two
+score alike.
+
+What the block means, none of which you declare:
+
+- **A pair belongs to the person who stored it.** It is kept for the role, the
+  person and — with `tenancy.yaml` — the tenant, all three read from the
+  verified session. No argument names any of them, and no other person, role
+  or tenant is shown the pair. The person is the session variable
+  `X-Donat-User-Id`; a deployment whose tokens name people in another variable
+  says so with `subject:` in the block. It has to be a variable that names a
+  person: `X-Donat-Role` and the variable `tenancy.yaml` declares are refused
+  at load, because either would give a whole role or a whole tenant one
+  memory. A request that names nobody — no value, an empty one, or a token
+  whose subject is `null` — stores nothing.
+- **Only a call the role could make now.** A tool not published to the role,
+  or arguments it would refuse from that role, is refused and nothing is
+  written. The check runs again on every read: unpublish a tool or narrow a
+  permission, and the pairs that needed it leave every answer at once.
+- **Only a call that reads.** What is stored is the answer to a question, so
+  the tool must be a table tool's `query` operation or a saved query that is
+  a `query` — the tools listed with `readOnlyHint: true` — or `query_cube`,
+  for a role `metrics:` admits too, held to the role's cubes the way a worked
+  example that names it is. `list_cubes` and `describe_cube` are refused, as
+  the context tools are. An insert, update or
+  delete tool, a saved mutation and an action are refused in the words an
+  unpublished tool is, even though the role holds them: recalled later, such a
+  pair would be offered as the way to answer. An example *you* write may name
+  a tool that writes; an agent's may not. Do not look for a key that allows
+  it.
+- **It expires** ninety days after it was last stored. The numbers are the
+  engine's; there is no key for them.
+- **The engine's own migrations must be applied.** The pairs are kept in
+  `donat.stored_query`, which they create; without it the deployment does not
+  start and `donat validate` names the command.
+
+What it may not become:
+
+- **Never a tracked table.** `donat.stored_query` is the engine's. Tracking it
+  — to show the pairs in a screen, to let a role insert one — is refused at
+  load: a permission on it would be a second way in that proves nothing.
+- **Never the unauthenticated role.** A pair belongs to a person; the engine
+  refuses to start when `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` is a role in the
+  block. A shared or kiosk login is the same mistake the engine cannot see:
+  everyone behind one subject shares one memory.
+- **Nothing is shared at run time.** There is no key that shows one person's
+  pair to a role or a tenant, and do not build one — no table of "shared
+  queries", no tool that copies a pair. A pair becomes everybody's the way any
+  example does: `donat memory dump --source <name> --out <dir>` writes each as
+  an example file (`source: stored query`, the role and nothing about the
+  person); a person reads them, keeps what is right, narrows `roles:`,
+  **replaces `source: stored query` with a source of their own**, commits, and
+  the deploy proves them. **Promotion is a pull request.**
+- **A dumped file does not load until it is reviewed.** `source: stored query`
+  is the dump's marker and the loader refuses it — `validate`, the engine and
+  every `donat` command on that directory. Changing that line is the review;
+  never change it for the person without them reading the question and the
+  call, and never script it. A dump does not rewrite a file a person wrote or
+  reviewed: a pair that asks the same question is written beside it
+  (`<name>-2.md`) and the command names the file it left alone.
+- **A file may not pose as memory.** `source: agent` in a knowledge example is
+  refused: that label is the engine's, for what an agent stored.
+
+**The test is `mcp_test.yaml`, beside `mcp.yaml`.** Store as one person, then
+ask as another — and store one accepted call in every refusal case, so that a
+refusal is about what was asked and not about a tool that is not there:
+
+```yaml
+tests:
+  - name: another person in the same role is not shown what was stored
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: staff, X-Donat-User-Id: alice }
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: store_query
+            arguments:
+              nl_query: Which pets have we sold?
+              tool: inventory_lookup
+              arguments: { where: { status: { _eq: sold } } }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:       # derived from role, person and question: stable
+              path: stored_queries/<the id the first run prints>
+      - url: /mcp
+        headers: { X-Donat-Role: staff, X-Donat-User-Id: bob }
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params: { name: list_stored_queries, arguments: { source: agent } }
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result: { isError: false, structuredContent: { queries: [] } }
+```
+
+Write four cases: the writer recalls its pair, labelled `agent`; another
+person does not; a call the role's tool refuses — and a call to a tool the
+role holds that writes — is not stored (assert the table with a `sql:` step on
+`donat.stored_query`); a role the block does not name cannot call
+`store_query`.
+
+### Numbers an agent can ask for: `cubes.yaml` and `metrics:`
+
+"Revenue by month, per order status, for staff; a customer sees their own" is
+not a tool that returns rows for a model to add up, not a saved aggregate
+query per question, and not a knowledge rule explaining the arithmetic. It is
+a **cube**: measures over one table, grouped by dimensions and by a time
+dimension at a grain. You declare it; the engine computes it.
+
+```
+metadata/
+  mcp.yaml              # gains a `metrics:` section
+  cubes.yaml            # a list: - "!include cubes/order_lines.yaml"
+  cubes/order_lines.yaml
+  cubes_test.yaml       # the tests beside them
+```
+
+```yaml
+# cubes/order_lines.yaml
+name: order_lines
+description: Order lines sold, and what they earned.
+table: { schema: public, name: order_item }
+measures:
+  - name: revenue
+    description: What the lines earned, in US dollars.
+    aggregate: sum                 # count | count_distinct | sum | avg | min | max
+    column: line_total
+  - name: line_count
+    aggregate: count               # count needs no column
+  - name: big_lines
+    aggregate: count
+    filter: { quantity: { _gt: 1 } }   # this table's own columns only
+  - name: average_line
+    ratio: { numerator: revenue, denominator: line_count }
+dimensions:
+  - name: status
+    column: order.status           # through an object relationship, up to three
+time_dimensions:
+  - name: ordered_at
+    column: order.created_at
+    time_zone: UTC                 # required on a timestamptz column
+permissions:
+  - role: staff
+    rows: shared                   # every staff member gets the same numbers
+  - role: customer
+    rows: own                      # each customer gets numbers over their own rows
+```
+
+```yaml
+# mcp.yaml
+metrics:
+  permissions: [staff, customer]   # who gets the three tools; a cube lists only these
+```
+
+With the section, those roles are listed three more read-only tools the engine
+owns. You declare none of them and may not name a tool after one:
+
+| Tool | What the agent gets |
+|---|---|
+| `list_cubes` | the cubes its role may query, with their members' names |
+| `describe_cube` | one cube whole: each member's type and declaration, and `rows` for its role |
+| `query_cube` | the numbers: `{columns, rows, row_count, truncated}` |
+
+What holds for a cube:
+
+- **There is no SQL in it, and no arithmetic.** A measure is one of the six
+  aggregates over a column, optionally with a `filter` that compares the
+  table's own columns with constants (`{status: {_eq: cancelled}}`, never
+  `_ceq` and its siblings, a relationship or a session variable), or one
+  `ratio` of two such measures. A quantity made of several columns — revenue is quantity
+  times unit price — is a `GENERATED ALWAYS AS (…) STORED` column in a
+  migration, and the measure sums it. See `donat-schema-and-migrations`.
+- **A cube grants nothing.** Each role it lists needs `allow_aggregations:
+  true` in its select permission on the cube's table, and must be able to
+  select every column the cube reaches — measure columns, filter columns,
+  dimensions, and the table at every relationship hop. There is no
+  "aggregate-only" access to a column a role cannot read, because a count
+  grouped by it, or a sum over one row, hands the value back. A cube that
+  would need one stops the deployment; `donat validate` names the member, the
+  role and the column.
+- **`rows:` says whose rows a role's number counts, and the engine checks
+  it.** `own` when the role's select filter on the cube's table bounds rows to
+  the caller, `shared` when every caller holding the role gets the same
+  number. Where the filter's shape proves it — the caller on every arm, or no
+  session variable at all — the wrong word refuses the load, naming the right
+  one. A filter between the two (`_or` with a public arm, `_not`, an
+  `_exists` gate, an inherited role whose parents differ) takes the word you
+  write, so write the true one: does a second caller get a different number?
+  A role served through in-tenant grants (`iam.yaml`) is always `own`. The
+  row filter itself is never repeated in the cube: it is applied before
+  anything is added up, as is the tenant where `tenancy.yaml` exists.
+- **A cube lists roles by exact name.** An inherited role that should query it
+  is listed itself.
+- **A day is counted in a declared zone.** A time dimension over `timestamptz`
+  needs `time_zone:` (an IANA name); over `date` or `timestamp` it must not
+  have one. Ask which zone the business closes its day in — do not default it.
+- **A dimension through a relationship must be an object relationship.** An
+  array relationship would multiply rows and inflate every sum; it is refused.
+- **Names are letters, digits and `_`**, at most 64, and a member name has no
+  `__`: a time bucket comes back under the key `<name>__<grain>`.
+
+What the agent sends `query_cube` is names and short strings, never a query:
+`cube`, `measures`, `dimensions`, `time_dimension` as
+`name:granularity[:start,end]` (year, quarter, month, week, day, hour,
+minute; the range includes its start and excludes its end), `filters` as
+`dim:op[:value]`, `order_by` as `member:direction`, `limit` (1,000 by
+default, 10,000 at most), `offset`. A filter may name only a declared
+dimension or time dimension. While the query allowlist is on, `query_cube`
+refuses every call.
+
+Where the deployment also has `context:`, `describe_schema` and `get_context`
+describe each role's cubes after its tables, and a worked example — or a pair
+`store_query` keeps — may name `query_cube`.
+
+**The test is `cubes_test.yaml`**, beside `cubes.yaml`, and the cases that
+matter are the two refusals: the same request giving a narrower role its own
+rows only, and a role outside `metrics.permissions` getting nothing.
+
+```yaml
+tests:
+  - name: a customer sees their own
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: customer, X-Donat-User-Id: "1" }
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: query_cube
+            arguments: { cube: order_lines, measures: [revenue], dimensions: [status] }
+        response:                       # compared exactly: staff would get two rows
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              columns: [status, revenue]
+              rows:
+                - { status: placed, revenue: 420.0 }
+              row_count: 1
+              truncated: false
+  - name: the wrong role gets nothing
+    steps:
+      - url: /mcp
+        headers: { X-Donat-Role: anonymous }     # not in metrics.permissions
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: query_cube
+            arguments: { cube: order_lines, measures: [revenue] }
+        response: { jsonrpc: "2.0", id: 1, result: { isError: true } }
+```
+
 ## The publishing checklist
 
 1. The permission exists and is right — publication does not grant anything.
@@ -173,11 +626,27 @@ role that is granted less, and sign the agent in as an account that holds it.
 4. A test asks as the *wrong* role and gets nothing.
 5. If the surface is not needed, leave it out and narrow
    `DONAT_GRAPHQL_ENABLED_APIS`.
+6. For MCP: tool names use only letters, digits and `_`. What the agent must
+   know beyond a tool's description is a rule or an example under
+   `knowledge/`, each naming its roles, published by `context:` — and
+   `knowledge/knowledge_test.yaml` asks as a role a file does not name and is
+   not told it. Where `context.store_query` lets a role's agent remember,
+   `mcp_test.yaml` stores as one person and asks as another.
+7. For a number: a cube names its roles and says `rows: own` or `shared` for
+   each, `metrics:` publishes the tools to them, and `cubes_test.yaml` proves
+   the wrong role gets nothing and a narrower role gets only its own rows.
 
 ## Files to read
 
 - [`examples/petshop-rest/`](https://github.com/donatlabs/donat/tree/main/examples/petshop-rest) — a whole REST API: five tables, saved operations,
   endpoints, migrations. The fastest complete example in the repository.
 - [`examples/petshop-mcp/metadata/mcp.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop-mcp/metadata/mcp.yaml) — the agent contract above
+- [`examples/petshop-mcp/metadata/knowledge/`](https://github.com/donatlabs/donat/tree/main/examples/petshop-mcp/metadata/knowledge) — four rules, four worked examples
+  and `knowledge_test.yaml`, which asks the five context tools as each role
+- [`examples/petshop-mcp/metadata/mcp_test.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop-mcp/metadata/mcp_test.yaml) — `store_query` for
+  `staff`: who is handed a stored pair back, and who is not
+- [`examples/petshop-mcp/metadata/cubes/order_lines.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop-mcp/metadata/cubes/order_lines.yaml)
+  and `cubes_test.yaml` beside `cubes.yaml` — one cube, and who gets which
+  number from it
 - `examples/petshop/metadata/{query_collections,rest_endpoints}.yaml`
-- `crates/conformance/tests/it/{rest_endpoints,mcp_tools}.rs`
+- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context,mcp_metrics}.rs`

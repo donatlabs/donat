@@ -1,0 +1,49 @@
+description: >
+  A stored pair is scored as a hand-written example is, and may come first.
+  Alice asks again, word for word, the question her agent stored: the pair
+  shares all five words and holds the whole question, ten in all, where the
+  two closest examples an analyst wrote share four. That is what a memory is
+  for. Of those two, equal and both hand-written, the first by question is
+  returned.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 71
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: Which dogs have we sold?
+      limit: 2
+response:
+  jsonrpc: "2.0"
+  id: 71
+  result:
+    isError: false
+    structuredContent:
+      matches:
+      - nl_query: Which dogs have we sold?
+        tool: pets_lookup
+        arguments:
+          where:
+            status:
+              _eq: sold
+          order_by:
+            name: asc
+        tags: sales,dogs
+        source: agent
+        path: stored_queries/00000000-0000-8000-8000-000000000001
+        score: 10
+      - nl_query: Which dogs do we have?
+        tool: pets_by_category
+        arguments:
+          category: dog
+        tags: ""
+        source: user
+        path: knowledge/examples/dogs.md
+        score: 4

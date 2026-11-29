@@ -1,0 +1,23 @@
+description: >
+  recall_queries refuses a question that is empty once trimmed.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 53
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: "   "
+response:
+  jsonrpc: "2.0"
+  id: 53
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "question must be a non-empty string"

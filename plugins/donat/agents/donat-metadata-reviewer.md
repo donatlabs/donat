@@ -21,6 +21,17 @@ finding regardless of how it is spelled.
    anything. Most real findings are visible only in that matrix.
 2. Read `rules.yaml`, then `commands/`, `flows/`, `connectors/`, then
    `query_collections.yaml`, `rest_endpoints.yaml`, `mcp.yaml`, `storage.yaml`.
+   Where `mcp.yaml` has a `context:` section, read every file under
+   `knowledge/` once per role in its `roles:`, with the list of tools
+   `mcp.yaml` publishes to that role beside you: the question is what this
+   role is being told, and whether its tools could have told it. Where the
+   section has `store_query:`, ask of each role it names who the subject
+   variable identifies: a person, or a login several people share. (A role
+   variable or the tenant variable there does not load; anything else does.)
+   Where `cubes.yaml` exists, read each cube once per role it lists, with
+   that role's select permission on the cube's table beside you: the question
+   is whose rows this number counts for this role, and whether the cube and
+   its description say so.
 3. Cross-check against `migrations/` — the most common structural defect is a
    constraint in the wrong layer.
 4. Where a migrated database is reachable, run
@@ -59,6 +70,30 @@ Rank by severity and give `file:line` for each.
 - An `unbounded:` reason that is present but wrong: `operator` on a role that
   holds a person's own data, `worker` on a role people log into, or `command`
   where a generic root reaches the same permission.
+- A knowledge rule body, or a `comment` on a published table or column, that
+  tells a role about a column or table no tool published to it returns. The
+  engine checks a rule's `applies_to` against each role's tools; it does not
+  read prose. Quote the sentence and name the role.
+- A rule or example whose `roles:` reach past its audience — a staff procedure
+  that also names `customer` — or `context.instructions` holding anything that
+  is not public: `initialize` answers it before authentication.
+- A select permission widened — a column added to `columns`, or
+  `allow_aggregations: true` — only so that a cube would deploy. The engine
+  refuses a cube that reaches a column a listed role cannot select, so the
+  grant is real and reaches every other surface too. Name the role, the
+  column and the cube.
+- A cube whose `description`, or a measure's, claims more than is computed, or
+  a `rows: shared` number over a filter that admits only some rows
+  (`{status: {_eq: paid}}`) with nothing saying what is left out. The engine
+  checks `rows:` against the filter; it does not read the description.
+- `context.store_query` naming a role whose subject is not one person — a
+  kiosk, a service account, a token a team shares. What one of them asked is
+  recalled for all of them: a stored pair is kept per subject, and the engine
+  cannot see that a subject is several people.
+- A knowledge example dumped from what agents stored and reviewed in name
+  only: its `source: stored query` was replaced — the loader refuses a file
+  that still carries it — and it still has a person's name or id in its
+  `question` or `arguments`, or `roles:` wider than the role that stored it.
 
 **Medium**
 - `columns: "*"` on a table whose columns will grow, or `filter: {}` broader
@@ -73,6 +108,27 @@ Rank by severity and give `file:line` for each.
 - `retry_on` including `validation` or `authentication`.
 - A credential header missing from `redaction`; `maximum_redirects` above 0.
 - A decision table with no test case for its fallback row.
+- Knowledge with no `knowledge/knowledge_test.yaml` case in which a role a
+  file does not name asks and is not told it.
+- `context.store_query` with no `mcp_test.yaml` case in which another person
+  in the same role asks and is not shown a stored pair.
+- A knowledge example whose `source` passes for agent-written (`Agent`,
+  `assistant`, `agent-stored`), or is the dump's marker respelled (`Stored
+  Query`). The loader refuses only the exact labels: `agent`, which is the
+  engine's for what an agent stored, and `stored query`, which marks a dumped
+  file nobody has reviewed.
+- A worked example that is true for only one of the roles it names, because
+  its tool returns different rows to each; or notes under an example's front
+  matter — served to every role the file names — that tell a role more than
+  it should hear, or that belong in a rule.
+- A published MCP tool name outside letters, digits and `_` (64 at most): a
+  dot loads here and is refused or dropped by some clients.
+- Cubes with no `cubes_test.yaml` case in which a role outside
+  `metrics.permissions` asks and gets nothing, and none in which a
+  `rows: own` role gets only its own rows from the request a `shared` role
+  gets everything from.
+- A cube's `time_zone` that reads like a default rather than a decision, or a
+  role in `metrics.permissions` that no cube lists.
 
 # Output
 

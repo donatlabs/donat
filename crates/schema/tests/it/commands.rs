@@ -37,6 +37,7 @@ fn column_with(name: &str, pg_type: &str, pg_typmod: i32, nullable: bool) -> Col
 
 fn catalog(relation_kind: RelationKind) -> Catalog {
     Catalog {
+        enums: Default::default(),
         tables: BTreeMap::from([(
             "public.orders".to_string(),
             TableInfo {

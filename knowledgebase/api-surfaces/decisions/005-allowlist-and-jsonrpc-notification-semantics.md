@@ -85,3 +85,15 @@ with the routing-precedence fix.
 - No code change: the reviewed behaviours are intentional. The routing fix
   (ADR-adjacent, commit on `fix/code-review-findings`) added unit tests that
   pin the 404/405 distinction so a future refactor cannot silently regress it.
+
+## Later, 2026-11-29: `query_cube` refuses under the allowlist
+
+The metric tool `query_cube`
+([[017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]])
+executes no GraphQL document, so there is nothing for an allowlist to match.
+"Never bypassed" therefore means it refuses every call while
+`DONAT_GRAPHQL_ENABLE_ALLOWLIST` is on, with the existing `query is not
+allowed`, as the MCP data tools already do. `list_cubes` and `describe_cube`
+read no rows and keep answering. Refusing `metrics:` at boot instead was
+rejected: the allowlist is the environment's flag and the section is metadata,
+and one metadata directory should not load on one server and fail on another.

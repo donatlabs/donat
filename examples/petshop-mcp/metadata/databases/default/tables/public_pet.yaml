@@ -1,38 +1,28 @@
 table:
   name: pet
   schema: public
-# Per-column documentation. Written for an LLM consuming the MCP
-# `describe_table` tool: each comment states what the column means, its type
-# and units, the exact allowed values, and how to use it in filters/joins.
+# What an agent is told about this table. `describe_schema` and `get_context`
+# print one line for the table and one per column, each cut to the columns the
+# caller's role can use through the tools mcp.yaml publishes to it. A comment
+# is one phrase with no final full stop, because the line goes on after it,
+# and it names nothing a published tool cannot reach.
 configuration:
+  comment: A pet the shop sells, one row per animal
   column_config:
     id:
-      comment: >-
-        Primary key of the pet. Auto-generated integer, unique per pet. Use it
-        to fetch a single pet (query with where {id: {_eq: N}}) or as the
-        target of order_item.pet_id.
+      comment: The pet's number; use it, never the name, to say which pet is meant
     name:
-      comment: >-
-        The pet's display name shown in the catalogue, e.g. "Rex". Free text,
-        not unique — do not use it as an identifier.
+      comment: The name on the tag, such as Rex; two pets may share one
     category_id:
-      comment: >-
-        Foreign key to category.id (integer). The catalogue section this pet
-        belongs to (e.g. Dogs, Cats). Use the `category` object relationship to
-        read the category name instead of joining manually.
+      comment: The number of the catalogue section the pet is listed in
     price:
       comment: >-
-        Sale price in US dollars as a decimal number with two places, e.g.
-        350.00. Stored as SQL numeric; defaults to 0.
+        What the shop asks for the pet, in US dollars with two decimals, such
+        as 350.00
     status:
-      comment: >-
-        Availability of the pet. Exactly one of: "available" (can be ordered),
-        "pending" (reserved / in someone's cart), or "sold" (no longer for
-        sale). To list buyable pets filter where {status: {_eq: "available"}}.
+      comment: available (for sale), pending (reserved in a cart) or sold
     description:
-      comment: >-
-        Optional free-text marketing description shown in the catalogue. May be
-        null. Not meant for filtering.
+      comment: A sentence or two shown in the catalogue; may be empty
 object_relationships:
   - name: category
     using:

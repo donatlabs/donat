@@ -125,6 +125,19 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'hdb_catalog')
   AND p.prokind = 'f'
 "#;
 
+const ENUMS_SQL: &str = r#"
+SELECT t.typname::text,
+       array_agg(e.enumlabel::text ORDER BY e.enumsortorder) AS labels
+FROM pg_enum e
+JOIN pg_type t ON e.enumtypid = t.oid
+JOIN pg_namespace n ON t.typnamespace = n.oid
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'hdb_catalog')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND n.nspname NOT LIKE 'pg_temp%'
+GROUP BY t.oid, t.typname
+ORDER BY t.typname
+"#;
+
 /// Take a full snapshot of user-visible relations.
 pub async fn introspect(client: &Client) -> Result<Catalog, tokio_postgres::Error> {
     let mut catalog = Catalog::default();
@@ -152,6 +165,20 @@ pub async fn introspect(client: &Client) -> Result<Catalog, tokio_postgres::Erro
             nullable: row.get(5),
             has_default: row.get(6),
         });
+    }
+
+    // A column reports an enum by its unqualified name, so a name two schemas
+    // both use is ambiguous and is left out.
+    let mut ambiguous = std::collections::BTreeSet::new();
+    for row in client.query(ENUMS_SQL, &[]).await? {
+        let name: String = row.get(0);
+        let labels: Vec<String> = row.get(1);
+        if catalog.enums.insert(name.clone(), labels).is_some() {
+            ambiguous.insert(name);
+        }
+    }
+    for name in ambiguous {
+        catalog.enums.remove(&name);
     }
 
     for row in client.query(PRIMARY_KEYS_SQL, &[]).await? {

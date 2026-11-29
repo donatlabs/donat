@@ -117,7 +117,11 @@ account) and then read and write inside that tenant in the same statement.
 
 The tenant joins every command idempotency scope and rides with a durable
 process instance, so two tenants that pick the same idempotency key do not
-replay each other's results, and a restarted instance keeps its tenant.
+replay each other's results, and a restarted instance keeps its tenant. What
+an agent stored through `store_query` (`donat-api-surfaces`) is keyed by the
+tenant too — the same person in another tenant is not shown it — under the
+registry's own spelling of the key, whatever spelling a token claimed it in,
+and `donat tenancy erase` and `donat tenancy export` cover it.
 
 ## In-tenant authorization: `iam.yaml`
 
@@ -314,5 +318,5 @@ table carries neither key nor exemption.
 - [`examples/pethub/metadata/tenancy.yaml`](https://github.com/donatlabs/donat/blob/main/examples/pethub/metadata/tenancy.yaml) — the whole declaration, commented
 - [`examples/pethub/metadata/iam.yaml`](https://github.com/donatlabs/donat/blob/main/examples/pethub/metadata/iam.yaml) and [`quotas.yaml`](https://github.com/donatlabs/donat/blob/main/examples/pethub/metadata/quotas.yaml) — grants and ceilings
 - [`examples/pethub/migrations/V20260819000002__pethub_tenant_column.sql`](https://github.com/donatlabs/donat/blob/main/examples/pethub/migrations/V20260819000002__pethub_tenant_column.sql) — what it costs in the database: the column and index on every table, views redefined, natural keys scoped, references made composite
-- [`crates/conformance/tests/it/pethub.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/pethub.rs) — two tenants, one query, disjoint rows
+- [`crates/conformance/tests/system/pethub.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/system/pethub.rs) — two tenants, one query, disjoint rows
 - ADRs: [097 tenancy](https://github.com/donatlabs/donat/blob/main/knowledgebase/declarative-saas/decisions/097-a-tenant-is-a-compiler-layer-not-a-filter-somebody-remembered.md), [098 grants and quotas](https://github.com/donatlabs/donat/blob/main/knowledgebase/declarative-saas/decisions/098-a-compiled-role-is-the-shape-and-a-grant-is-the-scope.md)

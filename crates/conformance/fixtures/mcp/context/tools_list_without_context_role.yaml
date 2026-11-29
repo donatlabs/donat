@@ -1,0 +1,19 @@
+description: >
+  `status_viewer` holds a permission and is not in `context.permissions`: it is
+  listed no context tool. No business tool is published to it either, so its
+  catalogue is empty.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: status_viewer
+body:
+  jsonrpc: "2.0"
+  id: 3
+  method: tools/list
+  params: {}
+response:
+  jsonrpc: "2.0"
+  id: 3
+  result:
+    tools: []

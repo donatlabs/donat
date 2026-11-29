@@ -145,7 +145,8 @@ impl SourceQueryExecutor for RecordingExecutor {
                 .map(|root| match root {
                     donat_ir::RootField::Select { alias, .. }
                     | donat_ir::RootField::Connection { alias, .. }
-                    | donat_ir::RootField::Typename { alias, .. } => alias.clone(),
+                    | donat_ir::RootField::Typename { alias, .. }
+                    | donat_ir::RootField::Metric { alias, .. } => alias.clone(),
                 })
                 .collect::<Vec<_>>();
             self.calls

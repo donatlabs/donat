@@ -1,4 +1,4 @@
-.PHONY: build test conformance app-test db-up db-down db-logs conformance-backend \
+.PHONY: build test conformance conformance-system conformance-all app-test db-up db-down db-logs conformance-backend \
 	backend-runtime conformance-matrix perf perf-matrix perf-mixed run claude codex \
 	petshop-up petshop-down petshop-system-tests wasm-core go-test \
 	lending-up lending-down lending-system-tests gate \
@@ -76,12 +76,36 @@ loop-status:
 loop-off:
 	scripts/loop-setup.sh remove
 
-# Native Postgres reference conformance suite. Spawns its own engine
-# instances, one database per suite.
+# How many suites run at once. Each one is an engine process and a database of
+# its own, so this is bounded by cores and by the server's connections (13 to
+# 18 per suite at the peak; `docker-compose.conformance.yml` allows 300). CI
+# passes 4, which is what its runners have.
+CONFORMANCE_THREADS ?= 8
+
+# The engine's contract against Postgres: what a change to the engine is
+# checked against while it is being written. Spawns its own engine instances,
+# one database per suite. The application suites are `conformance-system`; CI
+# runs every binary of the crate on every pull request.
 conformance:
 	cargo build -p donat-server --bin donat
+	@PG_URL="$${CONFORMANCE_PG_URL}" \
+		cargo test -p donat-conformance --lib --test it --test backend_matrix \
+			--test clickhouse_multi_database --test multi_source --test tandt_clickhouse_contract \
+			-- --test-threads=$(CONFORMANCE_THREADS)
+
+# Whole applications and the object store: Petshop's own tests, Pethub, file
+# attachments. The slow tier — run it before a pull request, not after every
+# edit. Needs the object store (`make db-up`).
+conformance-system:
+	cargo build -p donat-server --bin donat
 	@PG_URL="$${CONFORMANCE_PG_URL}" S3_URL="$(CONFORMANCE_S3_URL)" \
-		cargo test -p donat-conformance -- --test-threads=4
+		cargo test -p donat-conformance --test system -- --test-threads=$(CONFORMANCE_THREADS)
+
+# Everything in the crate, as CI runs it.
+conformance-all:
+	cargo build -p donat-server --bin donat
+	@PG_URL="$${CONFORMANCE_PG_URL}" S3_URL="$(CONFORMANCE_S3_URL)" \
+		cargo test -p donat-conformance -- --test-threads=$(CONFORMANCE_THREADS)
 
 # An application's own tests: every *_test.yaml beside its metadata, each on
 # a fresh database and engine. `APP_DIR` holds donat.test.yaml.

@@ -1,0 +1,25 @@
+description: >
+  A filter is `dim:op[:value]`.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 52
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      filters: ["status"]
+response:
+  jsonrpc: "2.0"
+  id: 52
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "filter expects 'dim:op[:value]', got 'status'"

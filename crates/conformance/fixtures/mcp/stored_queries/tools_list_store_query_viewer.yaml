@@ -1,0 +1,313 @@
+description: >
+  `viewer` is in `context.permissions` and not in
+  `context.store_query.permissions`: it is listed the five context tools that
+  read and its own business tools, and no `store_query`. The tool is not
+  redacted for it, it is absent.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: viewer
+body:
+  jsonrpc: "2.0"
+  id: 3
+  method: tools/list
+  params: {}
+response:
+  jsonrpc: "2.0"
+  id: 3
+  result:
+    tools:
+    - name: get_instructions
+      description: >-
+        Return the business rules that apply to your role, as Markdown: how
+        this deployment wants its data read and its questions answered. Read
+        them before you answer a question. Returns {"instructions": "..."}.
+      annotations:
+        title: Get Instructions
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties: {}
+        additionalProperties: false
+      outputSchema:
+        type: object
+        properties:
+          instructions:
+            type: string
+        required: [instructions]
+        additionalProperties: false
+    - name: recall_queries
+      description: >-
+        Recall worked examples similar to a question. Each match pairs a
+        question with the tool call that answers it: call `tool` with
+        `arguments`, adjusted to the question at hand, and read its `notes`
+        when it has any. Matches are ranked by the words they share with the
+        question. Returns {"matches": [...]}.
+      annotations:
+        title: Recall Queries
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          question:
+            type: string
+            minLength: 1
+            maxLength: 512
+            description: The question to find examples for, in the user's own words.
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 3
+            description: The most examples to return.
+        required: [question]
+        additionalProperties: false
+      outputSchema:
+        type: object
+        properties:
+          matches:
+            type: array
+            items:
+              type: object
+              properties:
+                nl_query:
+                  type: string
+                tool:
+                  type: string
+                arguments:
+                  type: object
+                tags:
+                  type: string
+                notes:
+                  type: string
+                source:
+                  type: string
+                path:
+                  type: string
+                score:
+                  type: integer
+              required: [nl_query, tool, arguments, tags, source, path, score]
+              additionalProperties: false
+        required: [matches]
+        additionalProperties: false
+    - name: list_stored_queries
+      description: >-
+        List every worked example your role may read, each a question paired
+        with the tool call that answers it and the `notes` its author left,
+        optionally only those from one `source`. Unlike recall_queries, which
+        returns the few most similar to a question, this lists them all.
+        Returns {"queries": [...]}.
+      annotations:
+        title: List Stored Queries
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          source:
+            type: string
+            description: >-
+              Only the examples from this source. An example that names none
+              has the source "user".
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            description: The most examples to return. All of them when omitted.
+        additionalProperties: false
+      outputSchema:
+        type: object
+        properties:
+          queries:
+            type: array
+            items:
+              type: object
+              properties:
+                nl_query:
+                  type: string
+                tool:
+                  type: string
+                arguments:
+                  type: object
+                tags:
+                  type: string
+                notes:
+                  type: string
+                source:
+                  type: string
+                path:
+                  type: string
+              required: [nl_query, tool, arguments, tags, source, path]
+              additionalProperties: false
+        required: [queries]
+        additionalProperties: false
+    - name: describe_schema
+      description: >-
+        Return the data the tools listed here work on, as plain text: each
+        table (a "model") with its columns, their types and descriptions, and
+        the relationships between tables. It covers only what your role can
+        reach through those tools. Returns {"schema": "..."}.
+      annotations:
+        title: Describe Schema
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties: {}
+        additionalProperties: false
+      outputSchema:
+        type: object
+        properties:
+          schema:
+            type: string
+        required: [schema]
+        additionalProperties: false
+    - name: get_context
+      description: >-
+        Return the part of the schema relevant to a question. While the schema
+        is small this is the whole text describe_schema returns (strategy
+        "full", in `schema`, and the filters are ignored). For a large schema
+        it is the models, columns and relationships that share the most words
+        with the question (strategy "search", in `results`), which `item_type`
+        and `model_name` narrow.
+      annotations:
+        title: Get Context
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          question:
+            type: string
+            minLength: 1
+            maxLength: 512
+            description: The question to find schema for, in the user's own words.
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 5
+            description: The most search results to return.
+          item_type:
+            type: string
+            enum: [model, column, relationship]
+            description: Only search results of this kind.
+          model_name:
+            type: string
+            description: Only search results that belong to this model (a table name).
+        required: [question]
+        additionalProperties: false
+      outputSchema:
+        type: object
+        properties:
+          strategy:
+            type: string
+            enum: [full, search]
+          schema:
+            type: string
+          results:
+            type: array
+            items:
+              type: object
+              properties:
+                text:
+                  type: string
+                item_type:
+                  type: string
+                  enum: [model, column, relationship]
+                model_name:
+                  type: string
+                item_name:
+                  type: string
+                data_type:
+                  type: string
+                expression:
+                  type: string
+                is_calculated:
+                  type: boolean
+              required: [text, item_type, model_name, item_name, data_type, expression, is_calculated]
+              additionalProperties: false
+        required: [strategy]
+        additionalProperties: false
+    - name: pets_available
+      description: List available pets by id.
+      annotations:
+        readOnlyHint: true
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          limit:
+            description: Maximum number of pets.
+        additionalProperties: true
+    - name: pets_lookup_viewer
+      description: Search pets by name.
+      annotations:
+        readOnlyHint: true
+        destructiveHint: false
+        openWorldHint: false
+      inputSchema:
+        type: object
+        properties:
+          columns:
+            type: array
+            items:
+              type: string
+              maxLength: 64
+              pattern: "^[_A-Za-z][_0-9A-Za-z]*$"
+            minItems: 1
+            maxItems: 64
+          where:
+            type: object
+            maxProperties: 100
+            propertyNames:
+              maxLength: 64
+              pattern: "^[_A-Za-z][_0-9A-Za-z]*$"
+          order_by:
+            description: A column order_by object or array of column order_by objects.
+            oneOf:
+            - type: object
+              minProperties: 1
+              maxProperties: 16
+              propertyNames:
+                maxLength: 64
+                pattern: "^[_A-Za-z][_0-9A-Za-z]*$"
+              additionalProperties:
+                type: string
+                enum: [asc, asc_nulls_first, asc_nulls_last, desc, desc_nulls_first, desc_nulls_last]
+            - type: array
+              minItems: 1
+              maxItems: 16
+              items:
+                type: object
+                minProperties: 1
+                maxProperties: 16
+                propertyNames:
+                  maxLength: 64
+                  pattern: "^[_A-Za-z][_0-9A-Za-z]*$"
+                additionalProperties:
+                  type: string
+                  enum: [asc, asc_nulls_first, asc_nulls_last, desc, desc_nulls_first, desc_nulls_last]
+          limit:
+            type: integer
+            minimum: 0
+            maximum: 1000
+            default: 100
+          offset:
+            type: integer
+            minimum: 0
+            maximum: 10000
+        additionalProperties: false

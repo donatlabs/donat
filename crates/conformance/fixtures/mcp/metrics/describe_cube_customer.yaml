@@ -1,0 +1,65 @@
+description: >
+  The same cube described to `customer` says `rows: own`: each customer's
+  numbers count their own sales. Nothing else differs.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: customer
+  X-Donat-User-Id: c1
+body:
+  jsonrpc: "2.0"
+  id: 21
+  method: tools/call
+  params:
+    name: describe_cube
+    arguments:
+      name: sales
+response:
+  jsonrpc: "2.0"
+  id: 21
+  result:
+    isError: false
+    structuredContent:
+      name: sales
+      description: Sales and what they earned.
+      base_object: sale
+      rows: own
+      measures:
+      - name: revenue
+        expression: sum(amount)
+        type: numeric
+      - name: units
+        expression: sum(quantity)
+        type: int8
+      - name: sale_count
+        expression: count(*)
+        type: int8
+      - name: customers
+        expression: count_distinct(customer_id)
+        type: int8
+      - name: big_sales
+        expression: 'count(*) where {"quantity":{"_gt":1}}'
+        type: int8
+      - name: average_sale
+        expression: revenue / sale_count
+        type: numeric
+      dimensions:
+      - name: status
+        expression: status
+        type: text
+      - name: region
+        expression: region.name
+        type: text
+      time_dimensions:
+      - name: sold_at
+        expression: sold_at
+        type: timestamptz
+        time_zone: America/New_York
+      - name: sold_at_utc
+        expression: sold_at
+        type: timestamptz
+        time_zone: UTC
+      - name: sold_on
+        expression: sold_on
+        type: date

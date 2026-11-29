@@ -1,0 +1,614 @@
+# What an agent is told before it calls a tool, role by role. `context:` in
+# mcp.yaml publishes the engine's five context tools to `customer` and `staff`;
+# the files under rules/ and examples/ are what they serve. Each case asks as
+# one role and pins the whole answer, so a rule or an example that reaches a
+# role it does not name fails here. The refusals that matter: a customer is
+# never told a staff rule or a staff example, and the public role, which the
+# context is not published to, cannot call a context tool at all.
+#
+# The runner does not compare `content`, and for a refusal it compares only
+# `isError: true`.
+tests:
+  - name: a customer is told the shop's rules and not the staff's
+    steps:
+      - description: >-
+          Two of the four rules name `customer`. The two that name only
+          `staff` are absent, not redacted.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: get_instructions
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              instructions: |-
+                ## rules/pet-status.md
+
+                A pet can be bought only while its status is available.
+
+                A pet's `status` is one of three values:
+
+                - **available** — for sale; a customer may order it.
+                - **pending** — reserved in somebody's cart; do not offer it.
+                - **sold** — gone; never offer it, even when it is asked for by name.
+
+                A shopper is shown only available pets, so a pet that `catalogue_search` does
+                not return for a shopper is not for sale. Answer "is Rex still for sale?" from
+                the status and from nothing else.
+
+                ## rules/prices.md
+
+                Prices are US dollars with two decimals.
+
+                `price` is what the shop asks for the pet today, in US dollars: `350.00` is
+                three hundred and fifty dollars, not cents. Quote it with a dollar sign and
+                both decimals, as in $350.00, and do not convert it to another currency.
+
+  - name: staff is told every rule
+    steps:
+      - description: Every rule names `staff`; they come in file-name order.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: get_instructions
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              instructions: |-
+                ## rules/catalogue-sections.md
+
+                A pet's category_id is the number of one of the shop's four catalogue sections.
+
+                The sections and their numbers:
+
+                - 1 — Dogs
+                - 2 — Cats
+                - 3 — Birds
+                - 4 — Fish
+
+                Every pet is listed in exactly one section. When a request to add a pet does
+                not say which, ask; do not pick a section from the pet's name.
+
+                ## rules/pet-status.md
+
+                A pet can be bought only while its status is available.
+
+                A pet's `status` is one of three values:
+
+                - **available** — for sale; a customer may order it.
+                - **pending** — reserved in somebody's cart; do not offer it.
+                - **sold** — gone; never offer it, even when it is asked for by name.
+
+                A shopper is shown only available pets, so a pet that `catalogue_search` does
+                not return for a shopper is not for sale. Answer "is Rex still for sale?" from
+                the status and from nothing else.
+
+                ## rules/price-changes.md
+
+                Change the price only of a pet that is still available, and name the pet by its id.
+
+                A pending pet is reserved at the price its shopper saw, and the price of a
+                sold pet is history: change neither. Before `inventory_update` sets a `price`,
+                look the pet up and check that its `status` is `available`.
+
+                Name the pet by `id` in `where`. Two pets may share a name, so a `where` on
+                `name` can reprice the wrong animal.
+
+                ## rules/prices.md
+
+                Prices are US dollars with two decimals.
+
+                `price` is what the shop asks for the pet today, in US dollars: `350.00` is
+                three hundred and fifty dollars, not cents. Quote it with a dollar sign and
+                both decimals, as in $350.00, and do not convert it to another currency.
+
+  - name: the public role searches the catalogue and is told nothing else
+    steps:
+      - description: >-
+          `anonymous` is not in `context.permissions`: it is listed its one
+          published tool and none of the five context tools.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: anonymous
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/list
+          params: {}
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            tools:
+              - name: catalogue_search
+                title: Search the catalogue
+                description: List currently visible pets in catalogue order.
+                annotations:
+                  readOnlyHint: true
+                  openWorldHint: false
+                inputSchema:
+                  type: object
+                  properties:
+                    limit:
+                      description: Maximum number of catalogue items to return.
+                  additionalProperties: true
+      # Each call is one a customer makes successfully in the cases below, so
+      # the role is the only reason it is refused.
+      - for:
+          - { name: get_instructions, arguments: {} }
+          - { name: recall_queries, arguments: { question: "Which pets are for sale right now?" } }
+          - { name: list_stored_queries, arguments: {} }
+          - { name: describe_schema, arguments: {} }
+          - { name: get_context, arguments: { question: "How much does a pet cost?" } }
+        do:
+          - description: A context tool refuses a role the context is not published to.
+            url: /mcp
+            method: POST
+            status: 200
+            headers:
+              X-Donat-Role: anonymous
+            body:
+              jsonrpc: "2.0"
+              id: 2
+              method: tools/call
+              params: ${item}
+            response:
+              jsonrpc: "2.0"
+              id: 2
+              result:
+                isError: true
+      - description: The tool that was published to it still answers.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: anonymous
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: catalogue_search
+            arguments: { limit: 2 }
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              pet:
+                - { id: 1, name: Rex, price: 350.00, status: available }
+                - { id: 2, name: Bella, price: 420.00, status: available }
+
+  - name: a customer's question never recalls a staff example
+    steps:
+      - description: >-
+          Staff asking what was sold are given the example that answers it,
+          then the one other example that shares a word with the question.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: recall_queries
+            arguments:
+              question: Which pets have we sold?
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              matches:
+                - nl_query: Which pets have we sold?
+                  tool: inventory_lookup
+                  arguments:
+                    columns: [id, name, price]
+                    where: { status: { _eq: sold } }
+                    order_by: { id: asc }
+                  tags: inventory,sales
+                  source: analyst
+                  path: knowledge/examples/sold-pets.md
+                  score: 10
+                - nl_query: Mark pet 4 as sold.
+                  tool: inventory_update
+                  arguments:
+                    where: { id: { _eq: 4 } }
+                    set: { status: sold }
+                    returning: [id, name, status]
+                  tags: inventory
+                  notes: >-
+                    Name the pet by its id. Two pets may share a name, and a
+                    `where` on the name would mark every one of them sold.
+                  source: user
+                  path: knowledge/examples/mark-pet-sold.md
+                  score: 1
+      - description: >-
+          The same question from a customer finds only the customer's own
+          example, on the two words it shares: the staff examples are not
+          ranked lower, they are not there.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: recall_queries
+            arguments:
+              question: Which pets have we sold?
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              matches:
+                - nl_query: Which pets are for sale right now?
+                  tool: catalogue_search
+                  arguments: { limit: 10 }
+                  tags: catalogue
+                  source: analyst, 2026-11 interview with the shop manager
+                  path: knowledge/examples/available-pets.md
+                  score: 2
+
+  - name: each role lists the worked examples that name it
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: list_stored_queries
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              queries:
+                - nl_query: Which pets are for sale right now?
+                  tool: catalogue_search
+                  arguments: { limit: 10 }
+                  tags: catalogue
+                  source: analyst, 2026-11 interview with the shop manager
+                  path: knowledge/examples/available-pets.md
+      - description: >-
+          Staff are listed the three that name `staff`, in file-name order. An
+          example that names no source has the source `user`.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: list_stored_queries
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              queries:
+                - nl_query: Add a canary named Milo for 80 dollars.
+                  tool: inventory_create
+                  arguments:
+                    objects:
+                      - { name: Milo, category_id: 3, price: 80, status: available }
+                    returning: [id, name]
+                  tags: inventory
+                  source: user
+                  path: knowledge/examples/add-pet.md
+                - nl_query: Mark pet 4 as sold.
+                  tool: inventory_update
+                  arguments:
+                    where: { id: { _eq: 4 } }
+                    set: { status: sold }
+                    returning: [id, name, status]
+                  tags: inventory
+                  notes: >-
+                    Name the pet by its id. Two pets may share a name, and a
+                    `where` on the name would mark every one of them sold.
+                  source: user
+                  path: knowledge/examples/mark-pet-sold.md
+                - nl_query: Which pets have we sold?
+                  tool: inventory_lookup
+                  arguments:
+                    columns: [id, name, price]
+                    where: { status: { _eq: sold } }
+                    order_by: { id: asc }
+                  tags: inventory,sales
+                  source: analyst
+                  path: knowledge/examples/sold-pets.md
+
+  - name: each role is described the data its own tools reach
+    steps:
+      - description: >-
+          A customer reaches `pet` through the catalogue search, which reads
+          four columns. The two it does not read are not described. After the
+          tables come the numbers the role may ask for: the one cube
+          `metrics:` and cubes.yaml publish to it, with every member it can
+          name. A cube adds no table: `order_item` is not a model here.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: describe_schema
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              schema: |
+                ### Model: pet — A pet the shop sells, one row per animal
+                  Primary key: id
+                  Columns:
+                    - id (int4) — The pet's number; use it, never the name, to say which pet is meant NOT NULL PRIMARY KEY
+                    - name (text) — The name on the tag, such as Rex; two pets may share one NOT NULL
+                    - price (numeric) — What the shop asks for the pet, in US dollars with two decimals, such as 350.00 NOT NULL
+                    - status (text) — available (for sale), pending (reserved in a cart) or sold NOT NULL
+
+                ### Cube: order_lines (base: order_item)
+                  Measures:
+                    - revenue (numeric): sum(line_total)
+                    - units (int8): sum(quantity)
+                    - line_count (int8): count(*)
+                    - orders (int8): count_distinct(order_id)
+                    - big_lines (int8): count(*) where {"quantity":{"_gt":1}}
+                    - average_line (numeric): revenue / line_count
+                  Dimensions:
+                    - status (text): order.status
+                    - pet (text): pet.name
+                  Time dimensions:
+                    - ordered_at (timestamptz): order.created_at
+      - description: >-
+          Staff reach `pet` through the inventory tools, which may use every
+          column. No published tool returns rows of `category`, `customer`,
+          `orders` or `order_item`, so none of them is described as a table
+          to anyone; the cube over order lines is described as a cube.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: describe_schema
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              schema: |
+                ### Model: pet — A pet the shop sells, one row per animal
+                  Primary key: id
+                  Columns:
+                    - id (int4) — The pet's number; use it, never the name, to say which pet is meant NOT NULL PRIMARY KEY
+                    - name (text) — The name on the tag, such as Rex; two pets may share one NOT NULL
+                    - category_id (int4) — The number of the catalogue section the pet is listed in NOT NULL
+                    - price (numeric) — What the shop asks for the pet, in US dollars with two decimals, such as 350.00 NOT NULL
+                    - status (text) — available (for sale), pending (reserved in a cart) or sold NOT NULL
+                    - description (text) — A sentence or two shown in the catalogue; may be empty
+
+                ### Cube: order_lines (base: order_item)
+                  Measures:
+                    - revenue (numeric): sum(line_total)
+                    - units (int8): sum(quantity)
+                    - line_count (int8): count(*)
+                    - orders (int8): count_distinct(order_id)
+                    - big_lines (int8): count(*) where {"quantity":{"_gt":1}}
+                    - average_line (numeric): revenue / line_count
+                  Dimensions:
+                    - status (text): order.status
+                    - pet (text): pet.name
+                  Time dimensions:
+                    - ordered_at (timestamptz): order.created_at
+      - description: >-
+          A schema this small is returned whole by `get_context`, whatever the
+          question: the same text `describe_schema` gives the role.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: get_context
+            arguments:
+              question: How much does a pet cost?
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              strategy: full
+              schema: |
+                ### Model: pet — A pet the shop sells, one row per animal
+                  Primary key: id
+                  Columns:
+                    - id (int4) — The pet's number; use it, never the name, to say which pet is meant NOT NULL PRIMARY KEY
+                    - name (text) — The name on the tag, such as Rex; two pets may share one NOT NULL
+                    - price (numeric) — What the shop asks for the pet, in US dollars with two decimals, such as 350.00 NOT NULL
+                    - status (text) — available (for sale), pending (reserved in a cart) or sold NOT NULL
+
+                ### Cube: order_lines (base: order_item)
+                  Measures:
+                    - revenue (numeric): sum(line_total)
+                    - units (int8): sum(quantity)
+                    - line_count (int8): count(*)
+                    - orders (int8): count_distinct(order_id)
+                    - big_lines (int8): count(*) where {"quantity":{"_gt":1}}
+                    - average_line (numeric): revenue / line_count
+                  Dimensions:
+                    - status (text): order.status
+                    - pet (text): pet.name
+                  Time dimensions:
+                    - ordered_at (timestamptz): order.created_at
+
+  - name: a worked example is a call that works as written
+    steps:
+      - description: The customer's example, sent as it is recalled.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: catalogue_search
+            arguments: { limit: 10 }
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              pet:
+                - { id: 1, name: Rex, price: 350.00, status: available }
+                - { id: 2, name: Bella, price: 420.00, status: available }
+                - { id: 3, name: Whiskers, price: 90.00, status: available }
+                - { id: 5, name: Tweety, price: 35.00, status: available }
+      - description: "Staff: mark pet 4 as sold."
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: inventory_update
+            arguments:
+              where: { id: { _eq: 4 } }
+              set: { status: sold }
+              returning: [id, name, status]
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              affected_rows: 1
+              returning:
+                - { id: 4, name: Shadow, status: sold }
+      - description: "Staff: which pets have we sold? The one just marked, and the one sold before."
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: inventory_lookup
+            arguments:
+              columns: [id, name, price]
+              where: { status: { _eq: sold } }
+              order_by: { id: asc }
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              rows:
+                - { id: 4, name: Shadow, price: 120.00 }
+                - { id: 6, name: Nemo, price: 15.00 }
+      - description: "Staff: add a canary named Milo for 80 dollars."
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+        body:
+          jsonrpc: "2.0"
+          id: 4
+          method: tools/call
+          params:
+            name: inventory_create
+            arguments:
+              objects:
+                - { name: Milo, category_id: 3, price: 80, status: available }
+              returning: [id, name]
+        response:
+          jsonrpc: "2.0"
+          id: 4
+          result:
+            isError: false
+            structuredContent:
+              affected_rows: 1
+              returning:
+                - { id: 7, name: Milo }

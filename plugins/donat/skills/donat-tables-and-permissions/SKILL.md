@@ -162,6 +162,18 @@ customer's cart is not expressible in the API rather than merely refused.
 root. It is off by default because a count over rows you cannot read is still
 an information channel.
 
+The same flag is what lets a role use a **cube** over the table (`cubes.yaml`,
+see `donat-api-surfaces`): a cube lists roles, and one without
+`allow_aggregations: true` on the cube's table stops the deployment. So
+setting it for a cube also gives that role `<table>_aggregate` over GraphQL —
+one decision, two doors. Nothing else about the permission changes for a
+cube. Its numbers are computed over the rows the `filter` admits, and a cube
+cannot reach a column the role's `columns` do not list: not as a measure, not
+as a dimension, not in a measure's filter, not through a relationship. There
+is no aggregate-only access to a hidden column. If a role should get a total
+over a column it may not read row by row, that is a decision to let it read
+the column, and it is made here.
+
 ## An unbounded permission says so
 
 `filter: {}` means two things and looks the same both times. It is what a

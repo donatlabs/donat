@@ -16,6 +16,22 @@ that had no test when this gate was introduced. It is a ratchet: a table in
 the baseline may stay untested, a table outside it may not, and a baseline
 entry that has gained a test must be removed — the gate fails while it is
 still listed, so the list only ever shrinks.
+
+Knowledge is held to the same rule, with no baseline. A metadata directory
+that declares a rule or a worked example (`knowledge/rules/*.md`,
+`knowledge/examples/*.md`) names the roles that may read each one, and
+`knowledge/knowledge_test.yaml` beside them, with at least one test case, is
+where a role that may not read one is shown not to get it.
+
+So are cubes. A metadata directory whose `cubes.yaml` declares a cube names
+the roles that may ask for its numbers, and `cubes_test.yaml` beside it, with
+at least one test case, is where the wrong role is shown to get nothing.
+
+So is what an agent stores, with no baseline. An `mcp.yaml` whose `context:`
+section declares `store_query:` lets a role's agent keep a question with the
+call that answered it, for the person it was stored for. `mcp_test.yaml`
+beside it, with at least one test case, is where another person is shown not
+to be handed that pair.
 """
 
 from __future__ import annotations
@@ -30,6 +46,24 @@ PERMISSION_KEYS = re.compile(
     r"^\s*(select|insert|update|delete)_permissions:\s*$", re.MULTILINE
 )
 TEST_SUFFIX = "_test.yaml"
+KNOWLEDGE_TEST = "knowledge/knowledge_test.yaml"
+CUBES = "cubes.yaml"
+CUBES_TEST = "cubes_test.yaml"
+# An entry of the top-level list: a cube written in place, or an `!include`.
+CUBE_ENTRY = re.compile(r"^-\s", re.MULTILINE)
+MCP_FILE = "mcp.yaml"
+MCP_TEST = "mcp_test.yaml"
+# `store_query` as a mapping key, however the YAML writes it: on a line of its
+# own, with its value on the same line in flow style (`store_query:
+# {permissions: [staff]}`), inside a `context:` written in flow style, quoted,
+# or with a comment after it. The scripts have no YAML parser to ask, so the
+# pattern is the key's name — not part of a longer word — followed by a colon
+# and then a space or the end of the line, read after comments are removed.
+# A sentence that happens to hold `store_query: ` reads as the key too, and
+# the cost of that is a test file the deployment should have anyway.
+STORE_QUERY_KEY = re.compile(
+    r"""(?<![\w.-])["']?store_query["']?[ \t]*:(?=[ \t]|$)""", re.MULTILINE
+)
 
 
 def tables_with_permissions(metadata_dir: Path) -> list[Path]:
@@ -48,6 +82,44 @@ def has_test_cases(test_file: Path) -> bool:
     text = test_file.read_text(encoding="utf-8")
     return re.search(r"^tests:\s*$", text, re.MULTILINE) is not None and (
         re.search(r"^\s*-\s*name:", text, re.MULTILINE) is not None
+    )
+
+
+def knowledge_files(metadata_dir: Path) -> list[Path]:
+    return sorted(metadata_dir.glob("knowledge/rules/*.md")) + sorted(
+        metadata_dir.glob("knowledge/examples/*.md")
+    )
+
+
+def declares_cubes(metadata_dir: Path) -> bool:
+    path = metadata_dir / CUBES
+    return path.exists() and CUBE_ENTRY.search(path.read_text(encoding="utf-8")) is not None
+
+
+def without_comments(text: str) -> str:
+    """The YAML without its comments: a `#` that opens a line or follows
+    white space, outside a quoted string, and everything after it."""
+    lines = []
+    for line in text.splitlines():
+        quote = None
+        for index, ch in enumerate(line):
+            if quote is not None:
+                if ch == quote:
+                    quote = None
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "#" and (index == 0 or line[index - 1] in " \t"):
+                line = line[:index]
+                break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def declares_store_query(metadata_dir: Path) -> bool:
+    mcp = metadata_dir / MCP_FILE
+    return mcp.exists() and (
+        STORE_QUERY_KEY.search(without_comments(mcp.read_text(encoding="utf-8")))
+        is not None
     )
 
 
@@ -85,6 +157,30 @@ def check(metadata_dir: Path, baseline_path: Path | None) -> list[str]:
             f"{stale}: in the baseline but no such table declares permissions; "
             "remove it"
         )
+    declared = knowledge_files(metadata_dir)
+    if declared:
+        test = metadata_dir / KNOWLEDGE_TEST
+        if not (test.exists() and has_test_cases(test)):
+            first = declared[0].relative_to(metadata_dir).as_posix()
+            problems.append(
+                f"{first}: {len(declared)} knowledge file(s) name the roles that may "
+                f"read them but there is no {KNOWLEDGE_TEST} with a test case"
+            )
+    if declares_cubes(metadata_dir):
+        test = metadata_dir / CUBES_TEST
+        if not (test.exists() and has_test_cases(test)):
+            problems.append(
+                f"{CUBES}: declares cubes, each naming the roles that may ask for its "
+                f"numbers, but there is no {CUBES_TEST} with a test case beside it"
+            )
+    if declares_store_query(metadata_dir):
+        test = metadata_dir / MCP_TEST
+        if not (test.exists() and has_test_cases(test)):
+            problems.append(
+                f"{MCP_FILE}: context.store_query lets a role's agent store what it "
+                f"asked, but there is no {MCP_TEST} with a test case showing who is "
+                "not handed it back"
+            )
     return problems
 
 
@@ -117,6 +213,57 @@ def self_test() -> int:
     case("baseline must shrink", {T + "public_t.yaml": table, T + "public_t_test.yaml": tests}, T + "public_t.yaml\n", 1)
     case("stale baseline entry", {T + "public_t.yaml": "table:\n  name: t\n"}, T + "public_t.yaml\n", 1)
 
+    rule = "---\ndescription: d\nroles: [r]\n---\nbody\n"
+    example = "---\nquestion: q\ntool: t\narguments: {}\nroles: [r]\n---\n"
+    K = "knowledge/"
+    case("knowledge with no test fails", {K + "rules/a.md": rule}, None, 1)
+    case("an example with no test fails", {K + "examples/a.md": example}, None, 1)
+    case("an empty knowledge test does not count", {K + "rules/a.md": rule, K + "knowledge_test.yaml": "tests: []\n"}, None, 1)
+    case("knowledge with a test passes", {K + "rules/a.md": rule, K + "examples/a.md": example, K + "knowledge_test.yaml": tests}, None, 0)
+    case("no knowledge needs no test", {"mcp.yaml": "tools: []\n"}, None, 0)
+    case("the baseline does not excuse knowledge", {K + "rules/a.md": rule}, K + "rules/a.md\n", 2)
+
+    cube = "- name: c\n  table: { schema: public, name: t }\n  permissions:\n    - { role: r, rows: own }\n"
+    case("cubes with no test fail", {"cubes.yaml": cube}, None, 1)
+    case("an included cube with no test fails", {"cubes.yaml": '- "!include cubes/c.yaml"\n', "cubes/c.yaml": cube}, None, 1)
+    case("an empty cube test does not count", {"cubes.yaml": cube, "cubes_test.yaml": "tests: []\n"}, None, 1)
+    case("cubes with a test pass", {"cubes.yaml": cube, "cubes_test.yaml": tests}, None, 0)
+    case("no cubes need no test", {"mcp.yaml": "tools: []\n"}, None, 0)
+    case("an empty cubes file needs no test", {"cubes.yaml": "# none yet\n[]\n"}, None, 0)
+    case("the baseline does not excuse cubes", {"cubes.yaml": cube}, "cubes.yaml\n", 2)
+
+    stores = "context:\n  permissions: [r]\n  store_query:\n    permissions: [r]\n"
+    case("a role that stores with no test fails", {"mcp.yaml": stores}, None, 1)
+    case("an empty mcp test does not count", {"mcp.yaml": stores, "mcp_test.yaml": "tests: []\n"}, None, 1)
+    case("a role that stores with a test passes", {"mcp.yaml": stores, "mcp_test.yaml": tests}, None, 0)
+    case("context tools alone need no mcp test", {"mcp.yaml": "context:\n  permissions: [r]\n"}, None, 0)
+    case("a comment that mentions store_query declares nothing", {"mcp.yaml": "# store_query:\ntools: []\n"}, None, 0)
+    case("the baseline does not excuse a role that stores", {"mcp.yaml": stores}, "mcp.yaml\n", 2)
+    # The key is a key however the YAML writes it.
+    flow = "context:\n  permissions: [r]\n  store_query: {permissions: [r]}\n"
+    case("a flow-style store_query with no test fails", {"mcp.yaml": flow}, None, 1)
+    case("a flow-style store_query with a test passes", {"mcp.yaml": flow, "mcp_test.yaml": tests}, None, 0)
+    commented = "context:\n  permissions: [r]\n  store_query: # staff remember\n    permissions: [r]\n"
+    case("a store_query with a trailing comment with no test fails", {"mcp.yaml": commented}, None, 1)
+    whole = "context: {permissions: [r], store_query: {permissions: [r]}}\n"
+    case("a context written in flow style with no test fails", {"mcp.yaml": whole}, None, 1)
+    quoted = "context:\n  permissions: [r]\n  \"store_query\":\n    permissions: [r]\n"
+    case("a quoted store_query key with no test fails", {"mcp.yaml": quoted}, None, 1)
+    spaced = "context:\n  permissions: [r]\n  store_query :\n    permissions: [r]\n"
+    case("a space before the colon is still the key", {"mcp.yaml": spaced}, None, 1)
+    case("a trailing comment that mentions store_query declares nothing", {"mcp.yaml": "context:\n  permissions: [r]  # store_query: later\n"}, None, 0)
+    named = "tools:\n  - name: store_query_report\n    description: Not store_query, a report.\n"
+    case("a name or a sentence that mentions store_query declares nothing", {"mcp.yaml": named}, None, 0)
+
+    # Cubes and a role that stores are two declarations, each with its own
+    # test beside it: one file of tests does not excuse the other.
+    both = "context:\n  permissions: [r]\n  store_query:\n    permissions: [r]\nmetrics:\n  permissions: [r]\n"
+    case("cubes and a store with neither test fail twice", {"mcp.yaml": both, "cubes.yaml": cube}, None, 2)
+    case("a cube test does not excuse a store", {"mcp.yaml": both, "cubes.yaml": cube, "cubes_test.yaml": tests}, None, 1)
+    case("an mcp test does not excuse cubes", {"mcp.yaml": both, "cubes.yaml": cube, "mcp_test.yaml": tests}, None, 1)
+    case("cubes and a store each with its test pass", {"mcp.yaml": both, "cubes.yaml": cube, "cubes_test.yaml": tests, "mcp_test.yaml": tests}, None, 0)
+    case("a metrics section alone needs no mcp test", {"mcp.yaml": "metrics:\n  permissions: [r]\n"}, None, 0)
+
     for line in failures:
         print(f"self-test FAILED: {line}", file=sys.stderr)
     if not failures:
@@ -139,11 +286,16 @@ def main() -> int:
         print(problem, file=sys.stderr)
     if problems:
         print(
-            f"\n{len(problems)} table(s) need a test beside them; see scripts/check_app_tests.py",
+            f"\n{len(problems)} declaration(s) need a test beside them; see scripts/check_app_tests.py",
             file=sys.stderr,
         )
         return 1
-    print(f"app tests: every permission-bearing table under {args.metadata_dir} has a test beside it")
+    print(
+        f"app tests: every permission-bearing table under {args.metadata_dir} has a test beside it"
+        + (", and so does its knowledge" if knowledge_files(args.metadata_dir) else "")
+        + (", and so do its cubes" if declares_cubes(args.metadata_dir) else "")
+        + (", and what its agents store" if declares_store_query(args.metadata_dir) else "")
+    )
     return 0
 
 

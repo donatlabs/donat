@@ -205,6 +205,7 @@ fn catalog() -> Catalog {
         },
     );
     Catalog {
+        enums: Default::default(),
         tables,
         functions: BTreeMap::new(),
     }
@@ -1125,6 +1126,42 @@ fn missing_required_variable_error() {
 }
 
 #[test]
+fn an_omitted_nullable_variable_is_null_and_a_null_limit_is_no_limit() {
+    // `$lim: Int` may be left out: the variable is null, and a null `limit`
+    // is a selection without one.
+    // What the role gets with no argument at all: its permission's own limit.
+    let plain = gql_select("{ article { id } }", &user());
+    let q = "query($lim: Int, $skip: Int) { article(limit: $lim, offset: $skip) { id } }";
+    let select = first_select(plan_gql(q, &user(), json!({})).unwrap());
+    assert_eq!((select.limit, select.offset), (plain.limit, None));
+    assert_eq!(format!("{select:?}"), format!("{plain:?}"));
+    // Given as null, it is the same request.
+    let select = first_select(plan_gql(q, &user(), json!({ "lim": null, "skip": null })).unwrap());
+    assert_eq!(format!("{select:?}"), format!("{plain:?}"));
+    // And a value still applies.
+    let select = first_select(plan_gql(q, &user(), json!({ "lim": 2, "skip": 4 })).unwrap());
+    assert_eq!((select.limit, select.offset), (Some(2), Some(4)));
+
+    // A null `where`, `order_by` or `distinct_on` is one that was not given.
+    let q = "query($w: article_bool_exp, $o: [article_order_by!], $d: [article_select_column!]) { article(where: $w, order_by: $o, distinct_on: $d) { id } }";
+    let select = first_select(plan_gql(q, &user(), json!({})).unwrap());
+    assert_eq!(format!("{select:?}"), format!("{plain:?}"));
+
+    // A variable the operation does not declare is nobody's to default.
+    let err = gql_err("{ article(limit: $lim) { id } }", &user());
+    assert_eq!(
+        err.message,
+        "expecting a value for non-nullable variable: \"lim\""
+    );
+    // Declared as required, it is still required.
+    let err = gql_err("query($lim: Int!) { article(limit: $lim) { id } }", &user());
+    assert_eq!(
+        err.message,
+        "expecting a value for non-nullable variable: \"lim\""
+    );
+}
+
+#[test]
 fn skip_and_include_directives_drop_fields() {
     let q = gql_select(
         "query { article { id title @skip(if: true) published @include(if: false) } }",
@@ -1708,6 +1745,7 @@ fn phone_catalog() -> Catalog {
         },
     );
     Catalog {
+        enums: Default::default(),
         tables,
         functions: BTreeMap::new(),
     }

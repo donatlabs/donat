@@ -75,6 +75,7 @@ fn col(name: &str) -> ColumnInfo {
 
 fn catalog(schema: &str, table: &str, columns: &[&str]) -> Catalog {
     Catalog {
+        enums: Default::default(),
         tables: BTreeMap::from([(
             format!("{schema}.{table}"),
             TableInfo {

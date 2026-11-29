@@ -1,8 +1,15 @@
 table:
   name: orders
   schema: public
-# Per-column documentation for the MCP `describe_table` tool.
+# Per-column documentation. No tool in mcp.yaml returns a row of this table.
+# The `order_lines` cube (../../../cubes/) reads an order's status and date
+# through the `order` relationship of a line, under the select permission
+# below, and a cube is described by its own members, not by a table's columns.
+# So no agent is told any of this today; it becomes part of the schema text
+# for a role the day a table tool or a saved query published to that role
+# reaches the table.
 configuration:
+  comment: An order a customer placed, with its fulfilment status
   column_config:
     id:
       comment: >-

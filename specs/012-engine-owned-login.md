@@ -120,7 +120,7 @@ throttled per address and per peer in memory (10 in 15 minutes).
 7. [x] Compose files, petshop example, skills, ADRs, CLAUDE.md.
 8. [x] Full verification + one independent review of the whole range.
 
-## MCP clients (ADR api-surfaces/016)
+## MCP clients (ADR api-surfaces/018)
 
 Where the login is on and MCP is served, the engine is the OAuth 2.1
 authorization server for `/mcp` (`crates/server/src/auth/oauth.rs`):

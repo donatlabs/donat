@@ -138,6 +138,22 @@ pub struct Metadata {
         skip_serializing_if = "crate::limits::LimitsMetadata::is_empty"
     )]
     pub limits: crate::limits::LimitsMetadata,
+
+    /// Declared metrics from the optional `cubes.yaml` section: measures over
+    /// one tracked table, grouped by dimensions and time grains. A deployment
+    /// that declares one must also declare `metrics:` in `mcp.yaml`, the
+    /// section that publishes the tools that serve it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cubes: Vec<crate::cubes::Cube>,
+
+    /// Business knowledge from the optional `knowledge/` directory: prose
+    /// rules and worked examples, each naming the roles that may read it.
+    ///
+    /// Not part of the serialized document. It is files beside the metadata,
+    /// read by the directory loader, and a deployment that declares it must
+    /// also declare `context:` in `mcp.yaml`, the section that serves it.
+    #[serde(skip)]
+    pub knowledge: crate::knowledge::Knowledge,
 }
 
 /// One named deployment instance of a connector module compiled into the
@@ -2068,6 +2084,75 @@ pub struct McpMetadata {
     pub table_tools: Vec<McpTableTool>,
     #[serde(default, skip_serializing_if = "McpResources::is_empty")]
     pub resources: McpResources,
+    /// Publishes the engine-owned context tools. Absent means none of them is
+    /// listed or callable, and a `knowledge/` directory is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<McpContext>,
+    /// Publishes the engine-owned metric tools over the cubes `cubes.yaml`
+    /// declares. Absent means none of them is listed or callable, and a cube
+    /// is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<McpMetrics>,
+}
+
+/// The `context:` section of `mcp.yaml`: who is served what the deployment
+/// declared for its agents to know.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpContext {
+    /// The roles that get the context tools, with the semantics of
+    /// `permissions` on a published tool. One list for all of them.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// Appended to the engine's own text in the `initialize` result. That
+    /// result is answered before a session is resolved, so this is public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Publishes the one context tool that writes. Absent means no role may
+    /// store anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_query: Option<McpStoreQuery>,
+}
+
+/// `context.store_query` in `mcp.yaml`: which roles may store a question with
+/// the published tool call that answered it, who a stored pair belongs to, and
+/// where the engine keeps it.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpStoreQuery {
+    /// The roles that get the `store_query` tool, with the semantics of
+    /// `permissions` on a published tool. Each must also be admitted by
+    /// `context.permissions`: a pair is read back through the tools that list
+    /// publishes.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// The session variable that names the person a stored pair belongs to.
+    #[serde(default = "default_store_query_subject")]
+    pub subject: String,
+    /// The Postgres source whose database holds the stored pairs. Left out, it
+    /// is the tenanted source when the deployment declares tenancy, and
+    /// `default` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+fn default_store_query_subject() -> String {
+    crate::knowledge::DEFAULT_STORE_SUBJECT.to_string()
+}
+
+/// The `metrics:` section of `mcp.yaml`: who is served the numbers the
+/// deployment declared.
+///
+/// A section of its own beside `context:`, because the context tools read no
+/// row and one of these does.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpMetrics {
+    /// The roles that get the metric tools, with the semantics of
+    /// `permissions` on a published tool. A cube may only list roles this
+    /// admits.
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }
 
 impl McpMetadata {
@@ -2083,7 +2168,11 @@ impl McpMetadata {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty() && self.table_tools.is_empty() && self.resources.is_empty()
+        self.tools.is_empty()
+            && self.table_tools.is_empty()
+            && self.resources.is_empty()
+            && self.context.is_none()
+            && self.metrics.is_none()
     }
 }
 
@@ -2141,6 +2230,29 @@ pub enum McpTableOperationKind {
     Insert,
     Update,
     Delete,
+}
+
+impl McpTableOperationKind {
+    /// The argument names a tool of this kind accepts, in the order its input
+    /// schema lists them. A call with any other key is refused.
+    pub fn accepted_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Query => &["columns", "where", "order_by", "limit", "offset"],
+            Self::Insert => &["objects", "returning"],
+            Self::Update => &["where", "set", "returning"],
+            Self::Delete => &["where", "returning"],
+        }
+    }
+
+    /// The arguments a call of this kind cannot do without.
+    pub fn required_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Query => &[],
+            Self::Insert => &["objects"],
+            Self::Update => &["where", "set"],
+            Self::Delete => &["where"],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -2973,6 +3085,15 @@ impl QualifiedTable {
             QualifiedTable::Parts(parts) => parts.last().map(String::as_str).unwrap_or(""),
         }
     }
+
+    /// The name a table goes by when nothing renames it: `<name>` in the
+    /// `public` schema and `<schema>_<name>` outside it.
+    pub fn default_base_name(&self) -> String {
+        match self.schema() {
+            "public" => self.name().to_string(),
+            schema => format!("{schema}_{}", self.name()),
+        }
+    }
 }
 
 impl fmt::Display for QualifiedTable {
@@ -3023,6 +3144,22 @@ pub struct TableEntry {
     /// signing, and collector windows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+}
+
+impl TableEntry {
+    /// The name the table goes by in every API surface — its GraphQL type and
+    /// root fields, a `table` argument, a knowledge file: `custom_name` when it
+    /// has one, otherwise [`QualifiedTable::default_base_name`].
+    pub fn base_name(&self) -> String {
+        match self
+            .configuration
+            .as_ref()
+            .and_then(|c| c.custom_name.as_ref())
+        {
+            Some(custom) => custom.clone(),
+            None => self.table.default_base_name(),
+        }
+    }
 }
 
 /// A table event trigger: a webhook called when rows change. Field names
@@ -3109,6 +3246,10 @@ fn default_event_timeout_sec() -> u64 {
 pub struct TableConfiguration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_name: Option<String>,
+    /// What the table holds, in a sentence (Donat v2 `configuration.comment`).
+    /// It heads the table in the schema text the MCP context tools serve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_root_fields: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

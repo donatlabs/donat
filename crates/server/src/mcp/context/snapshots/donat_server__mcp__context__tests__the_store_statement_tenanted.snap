@@ -1,0 +1,101 @@
+---
+source: crates/server/src/mcp/context/tests.rs
+expression: store.statement()
+---
+with caller as (
+    select r."id"::text as tenant
+    from "public"."store" r
+    where r."id" = ($3::text)::"uuid"
+      and r."state"::text = any ($10::text[])
+    limit 1
+),
+pair as (
+    select c.tenant,
+           encode(set_byte(set_byte(d.bytes, 6, (get_byte(d.bytes, 6) & 15) | 128),
+                           8, (get_byte(d.bytes, 8) & 63) | 128), 'hex')::uuid as id
+    from caller c,
+         lateral (
+             select substring(sha256(string_agg(
+                        int4send(octet_length(v.bytes)) || v.bytes, ''::bytea order by v.n))
+                    from 1 for 16) as bytes
+             from (values (1, convert_to('stored_query', 'UTF8')),
+                          (2, convert_to($1::text, 'UTF8')),
+                          (3, convert_to($2::text, 'UTF8')),
+                          (4, convert_to(c.tenant, 'UTF8')),
+                          (5, convert_to($4::text, 'UTF8'))) v(n, bytes)
+         ) d
+),
+old as (
+    select q.tool, q.arguments, q.tags, q.created_at, q.stored_at, q.expires_at
+    from donat.stored_query q, pair p
+    where q.id = p.id
+    for update of q
+),
+history as (
+    insert into donat.stored_query
+        (id, role, subject, tenant, question, tool, arguments, tags,
+         created_at, stored_at, expires_at, superseded_at)
+    select gen_random_uuid(), $1::text, $2::text, p.tenant, $4::text,
+           o.tool, o.arguments, o.tags,
+           o.created_at, o.stored_at, o.expires_at, now()
+    from old o, pair p
+    where (o.tool, o.arguments, o.tags)
+          is distinct from ($5::text, $6::jsonb, $7::text[])
+    returning id
+),
+written as (
+    insert into donat.stored_query
+        (id, role, subject, tenant, question, tool, arguments, tags,
+         stored_at, expires_at)
+    select p.id, $1::text, $2::text, p.tenant, $4::text,
+           $5::text, $6::jsonb, $7::text[],
+           now(), now() + make_interval(days => $9::int)
+    from pair p
+    where (select count(*) from history) >= 0
+    on conflict (id) do update
+        set tool = excluded.tool,
+            arguments = excluded.arguments,
+            tags = excluded.tags,
+            stored_at = excluded.stored_at,
+            expires_at = excluded.expires_at
+    returning id
+),
+pruned as (
+    delete from donat.stored_query q
+    using pair p
+    where q.role = $1::text and q.subject = $2::text and q.tenant = p.tenant
+      and q.question = $4::text
+      and q.superseded_at is not null
+      and exists (select 1 from history)
+),
+ranked as (
+    select q.id, q.stored_at
+    from donat.stored_query q, pair p
+    where q.role = $1::text and q.subject = $2::text and q.tenant = p.tenant
+      and q.superseded_at is null and q.expires_at > now()
+      and q.id <> p.id
+    order by q.stored_at desc, q.id
+    offset greatest($8::bigint - 1, 0)
+),
+held as (
+    select q.id, q.question
+    from donat.stored_query q, ranked r
+    where q.id = r.id and q.stored_at = r.stored_at
+    for update of q skip locked
+),
+evicted as (
+    delete from donat.stored_query q
+    using held h
+    where q.id = h.id
+    returning q.question
+),
+orphaned as (
+    delete from donat.stored_query q
+    using pair p
+    where q.role = $1::text and q.subject = $2::text and q.tenant = p.tenant
+      and q.superseded_at is not null
+      and q.question <> $4::text
+      and q.question in (select question from evicted)
+)
+select (select id from written) as id,
+       exists (select 1 from caller) as serving

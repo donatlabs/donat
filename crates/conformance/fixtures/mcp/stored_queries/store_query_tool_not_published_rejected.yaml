@@ -1,0 +1,32 @@
+description: >
+  `pets_lookup_viewer` exists and is published to `viewer` only. `user` may
+  not store a call to it: a stored pair is a call the caller's own role could
+  make. The refusal names the role and says nothing about whether the tool
+  exists.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 61
+  method: tools/call
+  params:
+    name: store_query
+    arguments:
+      nl_query: Which pets are called Rex?
+      tool: pets_lookup_viewer
+      arguments:
+        where:
+          name:
+            _eq: Rex
+response:
+  jsonrpc: "2.0"
+  id: 61
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "tool `pets_lookup_viewer` is not published to role `user`"

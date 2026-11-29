@@ -104,6 +104,7 @@ fn catalog(cart_has_tenant: bool, cart_fk_composite: bool) -> Catalog {
     tables.insert(key, info);
 
     Catalog {
+        enums: Default::default(),
         tables,
         functions: BTreeMap::new(),
     }

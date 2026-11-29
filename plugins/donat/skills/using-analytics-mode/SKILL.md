@@ -286,6 +286,29 @@ database.
 waiting on the supplier" needs an answer to "and if that never comes?" Left
 open, it becomes an order that sits forever and a customer who phones in.
 
+## When they name a number
+
+"Revenue by month", "orders per status", "average basket" — a number somebody
+will quote is a cube (`donat-api-surfaces`), and two readings of it lead to
+different numbers. Both are worth asking, in their words:
+
+- **Whose rows does each kind of person see?** "When a customer asks for
+  revenue, is that their own spend or the shop's?" The answer is the cube's
+  `rows: own` or `shared` for that role — and if it is not what the role's
+  access already says, the access is what is wrong, not the cube.
+- **When does a day end?** "Is an order placed at 11pm in New York part of
+  today or tomorrow for you?" That is the time dimension's zone. Do not pick
+  one for them.
+
+What you do not ask: how to compute it. Which column to sum, where the
+product of two columns lives, how the grouping works — those are yours.
+
+If they are still arguing about what the number *means* — does revenue
+include cancelled orders, tax, refunds — it is not a cube yet. Write the
+definition down as a knowledge rule first, so the assistant says the same
+thing every time, and declare the cube when the definition stops moving. A
+cube is a definition somebody will read off a dashboard as fact.
+
 ## You are the layer, not a developer
 
 Everything you build is a declaration they could in principle read and change.

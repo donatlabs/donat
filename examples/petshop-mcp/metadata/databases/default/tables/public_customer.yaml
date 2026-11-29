@@ -1,9 +1,11 @@
 table:
   name: customer
   schema: public
-# Per-column documentation. Written for an LLM consuming the MCP
-# `describe_table` tool (and surfaced as the GraphQL field description).
+# Per-column documentation. No tool in mcp.yaml reaches this table, so no
+# agent is told any of it today; it becomes part of the schema text for a role
+# the day a tool published to that role does.
 configuration:
+  comment: A shopper with an account, one row per person
   column_config:
     id:
       comment: >-

@@ -102,6 +102,73 @@ the role can't touch simply errors through the normal permission path).
 **Auth.** The MCP HTTP request carries the same headers; `resolve_session`
 applies. No tool can bypass a role.
 
+**What the agent knows.** A deployment with `mcp.yaml` may add a `context:`
+section and a `knowledge/` directory of prose rules and worked examples beside
+its metadata. The section publishes five engine-owned, read-only tools —
+`get_instructions`, `recall_queries`, `get_context`, `describe_schema`,
+`list_stored_queries` — that serve, per role and from what was loaded at boot,
+the rules and worked examples that name the caller's role and a description of
+the tables and columns the tools published to the caller reach. They run no
+SQL and no model. That description is built from the table and column
+comments in the metadata, each rendered as one line of visible text: a comment
+is not refused at load for a line break or a hidden character, it is folded
+and cleaned where it is served. See
+[[decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]].
+
+**What the agent remembers.** `context.store_query` in the same section names
+the roles that get a sixth tool, `store_query`, and its only write: it records
+a question with the published tool call that answered it. The call is proven
+for the caller's role before anything is written, by the proof a worked
+example passes at deploy time, and it has to be a call that only reads: a
+stored pair is the answer to a question. The pair is kept in the engine's own
+table, `donat.stored_query` — which no deployment may track — keyed by the
+role, the person and the tenant the verified session names — no argument
+names any of them, and the tenant is kept as the registry spells its key — in
+one statement that updates the same question in place, keeps the call it
+replaces once, and evicts whatever it finds beyond the caller's ceiling. For
+a role that may store, `recall_queries` and `list_stored_queries` read the
+caller's own pairs back with one statement, prove each again for the reader —
+a pair whose tool was
+unpublished or whose call the role can no longer make is left out, not
+deleted — and rank them on one scale with the examples an analyst wrote, a
+hand-written example first on a tie; every row says which it is in `source`,
+and `agent` is a source no file may claim. A pair expires ninety days after it
+was last stored; a drainable sweep, running only where a role may store,
+removes what expired. The operator's side is deploy-time: `donat memory list`,
+`forget` and `dump` — the last writes knowledge example files that do not
+load until a person has replaced the source the dump gave them, and never
+writes to a file a person wrote, so that a pair reaches anyone but its writer
+only through a reviewed pull request — and `donat tenancy erase` and `export`
+cover the table. See
+[[decisions/016-a-stored-query-belongs-to-the-person-who-stored-it-and-is-proven-again-on-every-read]].
+
+**What the agent can count.** A deployment may declare *cubes* in
+`cubes.yaml` — measures over one tracked table, grouped by dimensions and by
+time dimensions at a grain — and publish them with a `metrics:` section of
+`mcp.yaml`, which names the roles that get `list_cubes`, `describe_cube` and
+`query_cube`. A measure is typed (one of six aggregate functions over a
+column, an optional filter, or a ratio of two measures) and never SQL. Every
+role a cube lists must be allowed to aggregate the table and to select every
+column the cube reaches, and says whether a number counts the caller's own
+rows or everybody's; the load and the boot check both. `query_cube` is the one
+MCP tool that does not execute a GraphQL document: it is planned into the IR
+as a `Metric` root and rendered as one Postgres statement, under the same
+`permission_predicate` — role filter, tenant, grants — every other read
+passes. See
+[[decisions/017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]].
+`list_cubes` and `describe_cube` read no row and answer in the context tools'
+envelope; `query_cube` returns its rows in `structuredContent` only, takes no
+`sql_only`, and refuses every call while the query allowlist is on. Where the
+deployment also has `context:`, a role's cubes are described after its tables
+by `describe_schema` and `get_context`, and a worked example may name
+`query_cube` — as may a pair `store_query` keeps, for a role `metrics:` admits,
+proven against that role's cubes when it is stored and on every read.
+
+**Tool names.** The engine accepts any unique tool name, a dot included. The
+examples and the skills use only letters, digits and underscores, at most 64
+characters (`catalogue_search`), because at least one widely used client
+refuses a dotted name and another filters the tool out.
+
 ## Conformance
 
 TDD-first, same harness. Two extensions to `crates/conformance`:
@@ -112,7 +179,10 @@ TDD-first, same harness. Two extensions to `crates/conformance`:
    `tests/rest_endpoints.rs`.
 2. **MCP**: fixtures express a JSON-RPC call to `/mcp` (`tools/list`,
    `tools/call`) and compare the JSON-RPC result. New fixtures under
-   `fixtures/mcp/`, driver `tests/mcp_tools.rs`.
+   `fixtures/mcp/`, driver `tests/mcp_tools.rs`. The context tools have their
+   own suite, `tests/it/mcp_context.rs` with fixtures under
+   `fixtures/mcp/context/`; the harness drops `result.content` before it
+   compares, so what a context tool puts there is asserted in Rust.
 
 Each engine-behaviour change still starts from a failing conformance case;
 the full conformance crate must stay green after rebuilding the `donat`
@@ -123,6 +193,18 @@ binary.
 The `examples/petshop` project gains `query_collections.yaml` +
 `rest_endpoints.yaml` (e.g. `GET pet/:id`, `GET pets`, `POST pet`) and README
 notes showing REST calls and how to point an MCP client at `/mcp`.
+
+`examples/petshop-mcp` is the MCP surface alone, and the proof of the context
+tools: a `context:` section, four rules and four worked examples under
+`metadata/knowledge/`, and `knowledge/knowledge_test.yaml`, which calls the
+five tools as each role and pins the answers — a customer is told no staff
+rule, and the public role, which the context is not published to, cannot call
+one. It is also the proof of what an agent remembers: `context.store_query`
+gives `staff` the write tool, and `mcp_test.yaml`, beside `mcp.yaml`, stores a
+pair and shows who is not handed it back — another member of staff, a
+customer — and that a call the role's tool refuses, and a role the block does
+not name, store nothing. `donat test` runs both, and so does the conformance
+crate (`tests/system/petshop_mcp_yaml.rs`).
 
 ## Risks
 

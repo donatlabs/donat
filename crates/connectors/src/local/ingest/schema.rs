@@ -692,12 +692,12 @@ fn parse_iso(text: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
 /// Whether an Excel serial names a date `calamine`'s conversion can carry.
 ///
 /// The upper end is 9999-12-31 and the lower end is the epoch itself.
-/// `calamine` has no guard of its own: it takes `.floor() as u64`, which
-/// saturates a non-finite or enormous value to `u64::MAX`, and then adds the
-/// epoch offset — an overflow that panics in debug and wraps into a truncated
-/// year in release. This is the one place the range is written down, so both
-/// callers (a bare number, and a cell the file itself typed as a date) refuse
-/// the same set.
+/// `calamine`'s own guard is not a refusal: before 0.37 a non-finite or
+/// enormous value saturated through `.floor() as u64` and overflowed on the
+/// epoch offset — a panic in debug, a truncated year in release — and since
+/// then it is read as 9999-12-31, which is a date nobody wrote. This is the
+/// one place the range is written down, so both callers (a bare number, and a
+/// cell the file itself typed as a date) refuse the same set.
 pub(crate) fn is_representable_serial(serial: f64) -> bool {
     serial.is_finite() && (0.0..2_958_466.0).contains(&serial)
 }

@@ -134,3 +134,39 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
+
+## Source-level ports
+
+### WrenAI (Apache-2.0)
+
+Parts of `crates/metadata/src/knowledge.rs`, `crates/metadata/src/cubes.rs`,
+`crates/schema/src/metrics.rs`, `crates/server/src/mcp/metrics.rs`, of
+`crates/server/src/mcp/context/` (`mod.rs`, `search.rs`, `schema_text.rs`,
+`tools.rs`, `cubes.rs`, `memory.rs`) and of `crates/server/src/memory_cli.rs`
+are Rust translations of functions from WrenAI
+(<https://github.com/Canner/WrenAI>, commit
+`7ec42c34e26ae883d7a8dbed8423a936463b592d`), which is licensed under the
+Apache License, Version 2.0. The engine-owned context tools that the `context:`
+section of `mcp.yaml` publishes, `store_query` among them, and the metric
+tools that its `metrics:` section publishes, take their names, arguments and
+result keys from the same project's MCP server
+(`core/wren/src/wren/mcp_server.py`), and the text the `initialize` result
+carries follows the order of that file's workflow prompt. The commands that
+list, forget and dump what `store_query` recorded (`donat memory`) follow the
+same project's memory commands, and the file writer of the dump is a
+translation of its.
+
+- Copyright 2024 Canner, Inc.
+- License: Apache License, Version 2.0 — the same text as this repository's
+  `LICENSE`. The upstream repository ships no `NOTICE` file.
+- What was taken, from which files and lines, each file's SHA-256, and what
+  was changed: register entries `WRENAI-CONTEXT`, `WRENAI-CONTEXT-TOOLS`,
+  `WRENAI-STORE-QUERY`, `WRENAI-STORE-SOURCE`, `WRENAI-METRICS`,
+  `WRENAI-METRICS-SQL` and `PORT-2026-001` … `PORT-2026-020` in
+  `knowledgebase/declarative-saas/reference-porting-register.md`. A record
+  there marked "planned, not landed" names code that is not in this repository
+  yet.
+- These files were modified: every ported function was translated from
+  Python or Rust into this engine's Rust, renamed, retyped to donat's
+  metadata, and changed as the register records. Each Rust file that holds
+  translated code says so in one line near its top.

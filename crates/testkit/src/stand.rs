@@ -292,16 +292,25 @@ fn run_migrate(cfg: &StandConfig, env: &[(String, String)], extra: &[String]) ->
 /// the engine changes. A Postgres advisory lock serializes concurrent
 /// builders (parallel cases, and parallel test binaries).
 ///
-/// The name also says **whose** template it is — which application's — ahead
-/// of the content hash: `apptest_tpl_<application>_<content>_p<port>`. Two
-/// applications' suites share one Postgres (and, since the suites became one
-/// test binary, one process), and "a template with other content" is only a
-/// stale build when it is the *same* application's. Without the application
-/// in the name, each suite reclaimed the other's live template as stale, and
-/// the other's next case failed copying a database that had just been
-/// dropped.
+/// The name also says whose template it is: `apptest_tpl_<application>_<content>_p<port>`,
+/// where the application is the metadata directory it was built from. Cleanup
+/// reclaims a template whose content is out of date, and "out of date" only
+/// means something within one application — two applications tested at the
+/// same time have different content by definition, and each used to drop the
+/// other's template as stale while its cases were being copied from it.
 fn template_name(cfg: &StandConfig, providers_url: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
+    let application = {
+        let dir = cfg
+            .metadata_dir
+            .canonicalize()
+            .unwrap_or_else(|_| cfg.metadata_dir.clone());
+        let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+        digest[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
     let mut hasher = Sha256::new();
     let mut feed_dir = |dir: &Path| -> Result<()> {
         let mut files = Vec::new();
@@ -350,46 +359,32 @@ fn template_name(cfg: &StandConfig, providers_url: &str) -> Result<String> {
     // as a suffix, not in the hash, so cleanup can tell "same content, another
     // worker's port" from "stale content".
     let port = providers_url.rsplit(':').next().unwrap_or("0");
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    // Which application this is: where its metadata lives. The path, not the
-    // content — the content is what changes between a live template and a
-    // stale one, and the application is what stays the same.
-    let application = Sha256::digest(
-        cfg.metadata_dir
-            .canonicalize()
-            .unwrap_or_else(|_| cfg.metadata_dir.clone())
-            .to_string_lossy()
-            .as_bytes(),
-    );
     Ok(format!(
-        "apptest_tpl_{}_{}_p{port}",
-        hex(&application[..4]),
-        hex(&digest[..6]),
+        "{TEMPLATE_PREFIX}{application}_{}_p{port}",
+        digest[..6]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     ))
 }
 
-/// Whether `candidate` is a stale build of the application `template`
-/// belongs to: the same application, other content.
-///
-/// A template of another application is not stale, whatever its content —
-/// its own suite may be copying from it right now. Neither is a sibling
-/// worker's template of the same content under another port, nor a name this
-/// function does not recognise: a database nobody can prove is stale is left
-/// alone.
-fn is_stale_build(template: &str, candidate: &str) -> bool {
-    fn parts(name: &str) -> Option<(&str, &str)> {
-        let rest = name.strip_prefix("apptest_tpl_")?;
-        let (application, rest) = rest.split_once('_')?;
-        let (content, port) = rest.split_once("_p")?;
-        (!application.is_empty() && !content.is_empty() && !port.is_empty())
-            .then_some((application, content))
-    }
-    match (parts(template), parts(candidate)) {
-        (Some((application, content)), Some((theirs, their_content))) => {
-            application == theirs && content != their_content
-        }
-        _ => false,
-    }
+const TEMPLATE_PREFIX: &str = "apptest_tpl_";
+
+/// Whether `candidate` is an out-of-date template of the application that
+/// `template` belongs to: the same application, other content. Another
+/// worker's template of the same content (it differs only in its port) is
+/// current, and a template of another application is not ours to judge.
+fn is_out_of_date_template(candidate: &str, template: &str) -> bool {
+    let Some(rest) = template.strip_prefix(TEMPLATE_PREFIX) else {
+        return false;
+    };
+    let Some((application, content_and_port)) = rest.split_once('_') else {
+        return false;
+    };
+    let content = content_and_port.split('_').next().unwrap_or("");
+    let same_application = format!("{TEMPLATE_PREFIX}{application}_");
+    let same_content = format!("{same_application}{content}_");
+    candidate.starts_with(&same_application) && !candidate.starts_with(&same_content)
 }
 
 fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
@@ -435,14 +430,15 @@ fn ensure_template(
         if exists {
             return Ok(());
         }
-        // Reclaim this application's stale builds — and only those. Another
-        // application's template is in use by its own suite.
-        for candidate in admin.query(
+        // Reclaim this application's templates of other content. A sibling
+        // worker's template (same content, another port) and every other
+        // application's templates are left alone.
+        for row in admin.query(
             "SELECT datname FROM pg_database WHERE datname LIKE 'apptest_tpl_%'",
             &[],
         )? {
-            let name: String = candidate.get(0);
-            if is_stale_build(template, &name) {
+            let name: String = row.get(0);
+            if is_out_of_date_template(&name, template) {
                 let _ =
                     admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
             }
@@ -672,49 +668,49 @@ pub fn free_port() -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{child_environment, is_stale_build};
+    use super::{child_environment, is_out_of_date_template};
 
-    /// The race this guards: two applications' suites share one Postgres, and
-    /// each used to reclaim the other's live template as "stale" — so the
-    /// other's next case failed copying a database that had just been dropped.
+    /// Two applications tested in one run have different content by
+    /// definition. Treating "different content" as "stale" made each drop the
+    /// other's template while cases were being copied from it.
     #[test]
-    fn only_the_same_applications_other_content_is_a_stale_build() {
-        let ours = "apptest_tpl_aaaa1111_c0ffee000001_p19740";
-        // The same application, built from other content: stale.
-        assert!(is_stale_build(
-            ours,
-            "apptest_tpl_aaaa1111_c0ffee000002_p19740"
+    fn cleanup_reclaims_only_this_applications_older_templates() {
+        let mine = "apptest_tpl_aaaa1111_0f9e78945035_p19738";
+
+        // The same application, other content: out of date.
+        assert!(is_out_of_date_template(
+            "apptest_tpl_aaaa1111_5be2c0d91a77_p19738",
+            mine
         ));
-        assert!(is_stale_build(
-            ours,
-            "apptest_tpl_aaaa1111_c0ffee000002_p19999"
+        assert!(is_out_of_date_template(
+            "apptest_tpl_aaaa1111_5be2c0d91a77_p20001_building",
+            mine
         ));
-        assert!(is_stale_build(
-            ours,
-            "apptest_tpl_aaaa1111_c0ffee000002_p19740_building"
+
+        // The same content on another worker's port, and the template itself.
+        assert!(!is_out_of_date_template(
+            "apptest_tpl_aaaa1111_0f9e78945035_p20417",
+            mine
         ));
-        // Another application's template is somebody else's, whatever it holds.
-        assert!(!is_stale_build(
-            ours,
-            "apptest_tpl_bbbb2222_c0ffee000002_p19740"
+        assert!(!is_out_of_date_template(mine, mine));
+        assert!(!is_out_of_date_template(
+            "apptest_tpl_aaaa1111_0f9e78945035_p19738_building",
+            mine
         ));
-        assert!(!is_stale_build(
-            ours,
-            "apptest_tpl_bbbb2222_c0ffee000001_p19740"
+
+        // Another application's template, whatever its content.
+        assert!(!is_out_of_date_template(
+            "apptest_tpl_bbbb2222_5be2c0d91a77_p19738",
+            mine
         ));
-        // The same content under another worker's port is a sibling, and the
-        // template itself is not stale.
-        assert!(!is_stale_build(
-            ours,
-            "apptest_tpl_aaaa1111_c0ffee000001_p19787"
+        // A template named before applications were part of the name, and
+        // databases that are not templates at all.
+        assert!(!is_out_of_date_template(
+            "apptest_tpl_5be2c0d91a77_p19738",
+            mine
         ));
-        assert!(!is_stale_build(ours, ours));
-        // A name in a shape this does not know is left alone: another
-        // checkout of this repository may still be naming templates that way,
-        // and be copying from one right now.
-        assert!(!is_stale_build(ours, "apptest_tpl_c0ffee000002_p19740"));
-        assert!(!is_stale_build(ours, "apptest_tpl_"));
-        assert!(!is_stale_build(ours, "conf_something"));
+        assert!(!is_out_of_date_template("apptest_shop_1234_7", mine));
+        assert!(!is_out_of_date_template("postgres", mine));
     }
 
     fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {

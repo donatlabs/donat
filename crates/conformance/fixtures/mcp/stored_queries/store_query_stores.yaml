@@ -1,0 +1,37 @@
+description: >
+  `user`, as the person `alice`, stores a question with the call that answered
+  it. `pets_lookup` is published to `user` and accepts these arguments from
+  it, so the pair is kept and the result is its path. The path is derived
+  from the role, the person, the tenant and the question — there is no
+  tenancy here — so the same question from the same person is always this
+  one, however often it is stored.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 60
+  method: tools/call
+  params:
+    name: store_query
+    arguments:
+      nl_query: Which pets have we sold?
+      tool: pets_lookup
+      arguments:
+        columns: [id, name]
+        where:
+          status:
+            _eq: sold
+        order_by:
+          id: asc
+      tags: inventory, sales
+response:
+  jsonrpc: "2.0"
+  id: 60
+  result:
+    isError: false
+    structuredContent:
+      path: stored_queries/714e864d-94d8-8f43-af9a-5824add3a658

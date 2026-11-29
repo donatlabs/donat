@@ -125,7 +125,7 @@ keep an expensive technique from firing on cheap problems.
 | `donat-commands` | Steps in one transaction, every step kind and value reference, guards, idempotency, process effects |
 | `donat-processes` | Durable state machines: connector requests, waits on verified signals, timers, branching, bounded fan-out, the ambiguity pattern |
 | `donat-connectors` | HTTP provider contracts: typed responses, success contracts, error classes, bounds, retry, capacity, redaction, idempotency evidence |
-| `donat-api-surfaces` | Saved operations, RESTified endpoints, MCP tools |
+| `donat-api-surfaces` | Saved operations, RESTified endpoints, MCP tools, and what an agent is told (`context:`, `knowledge/`) |
 | `donat-file-attachments` | File columns, the object store, the request/upload/complete flow |
 | `donat-multitenancy` | Serving more than one customer organisation: `tenancy.yaml` and the compiled tenant predicate, in-tenant grants, plan ceilings, and composing a platform over a domain with `extends` |
 | `donat-authentication` | Login, users and SSO: donat verifies tokens and never issues them — provider choice, claim mapping, and the default-role trap |

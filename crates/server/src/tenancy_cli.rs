@@ -187,10 +187,17 @@ pub async fn plan(
 
 use donat_schema::tenancy_offboard::{Offboarding, Reach, plan_offboarding};
 
-async fn offboarding(
-    metadata_dir: &std::path::Path,
-    database_url: &str,
-) -> anyhow::Result<(Offboarding, tokio_postgres::Client)> {
+/// What a tenant's export and removal walk: the tables in order, the
+/// connection, and how the tenant is named in what its agents stored.
+struct Walk {
+    plan: Offboarding,
+    client: tokio_postgres::Client,
+    /// The registry key's type, quoted for a cast, where the deployment
+    /// declares tenancy and the registry is there to read.
+    key_type: Option<String>,
+}
+
+async fn offboarding(metadata_dir: &std::path::Path, database_url: &str) -> anyhow::Result<Walk> {
     let metadata = donat_metadata::load_metadata_dir(metadata_dir)
         .with_context(|| format!("loading metadata from {}", metadata_dir.display()))?;
     let (client, connection) = tokio_postgres::connect(database_url, crate::pgtls::connector())
@@ -207,7 +214,20 @@ async fn offboarding(
         }
         anyhow::bail!("the walk cannot be ordered; nothing was read or removed");
     }
-    Ok((plan, client))
+    let key_type = metadata.tenancy.as_ref().and_then(|tenancy| {
+        let registry = &tenancy.registry;
+        let table = catalog.table(registry.table.schema(), registry.table.name())?;
+        let key = table
+            .columns
+            .iter()
+            .find(|column| column.name == registry.key)?;
+        Some(donat_backend::PostgresDialect.quote_type_name(key.sql_type()))
+    });
+    Ok(Walk {
+        plan,
+        client,
+        key_type,
+    })
 }
 
 /// `SELECT`/`DELETE` over one table, however the tenant is reached on it.
@@ -228,6 +248,38 @@ fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// What an agent stored through `store_query`, kept by the engine in a table
+/// of its own. It is not tracked, so the walk over tracked tables does not
+/// reach it; it carries the tenant in a text column, as the registry spells
+/// the key, and a tenant's export and removal include it by name.
+const STORED_QUERIES: &str = "donat.stored_query";
+
+/// `column = <the tenant>` for that table, with the tenant as parameter `$1`.
+///
+/// The engine keeps the registry's own text for a tenant's key, whatever
+/// spelling a token claimed it in. The operator's spelling is brought to the
+/// same text here, through the key's type — as the walk over the tables
+/// compares a typed column to the same literal — so that `0B9D…` and `0b9d…`
+/// name one tenant to this table too.
+fn stored_tenant_is(column: &str, key_type: Option<&str>) -> String {
+    match key_type {
+        Some(key_type) => format!("{column} = (($1::text)::{key_type})::text"),
+        None => format!("{column} = $1::text"),
+    }
+}
+
+/// Whether this database holds the table at all: one the engine's migrations
+/// have not reached has nothing of the tenant's in it.
+async fn holds_stored_queries<C: tokio_postgres::GenericClient>(
+    client: &C,
+) -> anyhow::Result<bool> {
+    Ok(client
+        .query_one("SELECT to_regclass('donat.stored_query') IS NOT NULL", &[])
+        .await
+        .context("looking for donat.stored_query")?
+        .get(0))
+}
+
 /// Read one tenant's rows out, in the reverse of the removal order — parents
 /// before children, which is how a person reads them.
 pub async fn export(
@@ -236,7 +288,11 @@ pub async fn export(
     tenant: &str,
     out: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let (plan, client) = offboarding(metadata_dir, database_url).await?;
+    let Walk {
+        plan,
+        client,
+        key_type,
+    } = offboarding(metadata_dir, database_url).await?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
 
     let mut total = 0usize;
@@ -259,6 +315,29 @@ pub async fn export(
         let path = out.join(format!("{}.json", step.table));
         std::fs::write(&path, serde_json::to_vec_pretty(&rows)?)
             .with_context(|| format!("writing {}", path.display()))?;
+    }
+    // What the tenant's agents stored: the live pairs and the calls they
+    // replaced, beside the tables' files.
+    if holds_stored_queries(&client).await? {
+        let rows: serde_json::Value = client
+            .query_one(
+                &format!(
+                    "SELECT coalesce(json_agg(t ORDER BY t.stored_at, t.id), '[]'::json) \
+                     FROM donat.stored_query AS t WHERE {}",
+                    stored_tenant_is("t.tenant", key_type.as_deref())
+                ),
+                &[&tenant],
+            )
+            .await
+            .with_context(|| format!("reading {STORED_QUERIES}"))?
+            .get(0);
+        let count = rows.as_array().map(Vec::len).unwrap_or_default();
+        total += count;
+        if count > 0 {
+            let path = out.join(format!("{STORED_QUERIES}.json"));
+            std::fs::write(&path, serde_json::to_vec_pretty(&rows)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
     }
     println!("wrote {total} row(s) for `{tenant}` to {}", out.display());
     println!(
@@ -288,7 +367,11 @@ pub async fn erase(
         .as_ref()
         .context("this deployment declares no tenancy, so it has no tenant to remove")?;
 
-    let (plan, mut client) = offboarding(metadata_dir, database_url).await?;
+    let Walk {
+        plan,
+        mut client,
+        key_type,
+    } = offboarding(metadata_dir, database_url).await?;
 
     // Two deliberate acts with a gap between them, and the gap is where
     // somebody notices.
@@ -339,6 +422,24 @@ pub async fn erase(
             .with_context(|| format!("removing from {}", step.table))?;
         if removed > 0 {
             println!("  {:<40} {removed}", step.table);
+        }
+        total += removed;
+    }
+    // What the tenant's agents stored goes in the same transaction: a tenant
+    // is not removed while something it asked is kept.
+    if holds_stored_queries(&transaction).await? {
+        let removed = transaction
+            .execute(
+                &format!(
+                    "DELETE FROM donat.stored_query WHERE {}",
+                    stored_tenant_is("tenant", key_type.as_deref())
+                ),
+                &[&tenant],
+            )
+            .await
+            .with_context(|| format!("removing from {STORED_QUERIES}"))?;
+        if removed > 0 {
+            println!("  {STORED_QUERIES:<40} {removed}");
         }
         total += removed;
     }

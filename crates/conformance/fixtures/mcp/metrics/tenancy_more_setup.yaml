@@ -1,0 +1,86 @@
+# More of the tenanted deployment: a related table that is tenanted too, and
+# in-tenant grants. Applied after `tenancy_setup.yaml`.
+#
+# Sale 3 is alpha's and points at channel 2, which is beta's: a dimension read
+# through the relationship must give alpha no beta name. `clerk` is served
+# through grants: person-a may read alpha's sales, person-b only beta's.
+type: bulk
+args:
+
+- type: run_sql
+  args:
+    sql: |
+      CREATE TABLE channel (
+        id INT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES shop,
+        name TEXT NOT NULL
+      );
+
+      INSERT INTO channel VALUES
+        (1, 'tenant-alpha', 'web'),
+        (2, 'tenant-beta', 'beta-only-channel');
+
+      ALTER TABLE sale ADD COLUMN channel_id INT REFERENCES channel;
+      UPDATE sale SET channel_id = 1 WHERE id IN (1, 2);
+      UPDATE sale SET channel_id = 2 WHERE id = 3;
+
+      CREATE TABLE iam_grant (
+        id INT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES shop,
+        user_id TEXT NOT NULL,
+        action TEXT NOT NULL
+      );
+
+      INSERT INTO iam_grant VALUES
+        (1, 'tenant-alpha', 'person-a', 'sale:read'),
+        (2, 'tenant-beta', 'person-b', 'sale:read');
+
+- type: track_table
+  args:
+    schema: public
+    name: channel
+
+- type: track_table
+  args:
+    schema: public
+    name: iam_grant
+
+- type: create_object_relationship
+  args:
+    table: sale
+    name: channel
+    using:
+      foreign_key_constraint_on: channel_id
+
+- type: create_select_permission
+  args:
+    table: channel
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+
+- type: create_select_permission
+  args:
+    table: channel
+    role: clerk
+    permission:
+      filter: {}
+      columns: '*'
+
+- type: create_select_permission
+  args:
+    table: iam_grant
+    role: manager
+    permission:
+      filter: {}
+      columns: '*'
+
+- type: create_select_permission
+  args:
+    table: sale
+    role: clerk
+    permission:
+      filter: {}
+      columns: '*'
+      allow_aggregations: true

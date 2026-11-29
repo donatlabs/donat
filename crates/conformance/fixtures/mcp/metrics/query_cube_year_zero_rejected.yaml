@@ -1,0 +1,26 @@
+description: >
+  There is no year 0 in the calendar Postgres reads a date in, so a range that
+  starts there is refused as a bound that is not a date.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 56
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      time_dimension: "sold_on:month:0000-01-01,2024-01-01"
+response:
+  jsonrpc: "2.0"
+  id: 56
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "dateRange bound '0000-01-01' must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS"

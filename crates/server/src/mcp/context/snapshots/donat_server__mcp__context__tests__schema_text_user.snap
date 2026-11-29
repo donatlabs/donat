@@ -1,0 +1,28 @@
+---
+source: crates/server/src/mcp/context/tests.rs
+expression: "schema_text(&described(), &typed_catalogs(), \"user\")"
+---
+### Model: category — A kind of pet
+  Primary key: id
+  Columns:
+    - id (int4) NOT NULL PRIMARY KEY
+    - name (text) NOT NULL
+    - pets (array) [relationship: category_pets]
+
+### Model: pet — A pet in the shop's inventory
+  Primary key: id
+  Columns:
+    - id (int4) NOT NULL PRIMARY KEY
+    - name (text) — The name on the tag NOT NULL
+    - status (text) — available, pending or sold
+    - category_id (int4)
+    - price (numeric)
+    - category (object) [relationship: pet_category]
+
+### Relationship: category_pets
+  category → pet (one_to_many)
+  Condition: category.id = pet.category_id
+
+### Relationship: pet_category
+  pet → category (many_to_one)
+  Condition: pet.category_id = category.id

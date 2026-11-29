@@ -236,7 +236,7 @@ What we pay:
   `POST /auth/logout/everywhere` ("Sign out everywhere" on the account
   screen), which moves `sessions_valid_after` for the caller's own row — from
   the person at their own browser only: not a bearer, not a session an
-  application was handed (016), not a page on another site — or a password
+  application was handed (018), not a page on another site — or a password
   change.
 - **Registration tells a stranger whether an address has an account**
   (`email_taken`), which the login is careful not to. Without email

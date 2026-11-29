@@ -52,9 +52,19 @@ metadata/
   connectors/*.yaml
   query_collections.yaml     # saved GraphQL operations
   rest_endpoints.yaml        # URLs bound to saved operations
-  mcp.yaml                   # which tables/queries are agent-visible
+  mcp.yaml                   # which tables/queries are agent-visible; `context:`, `metrics:`
+  knowledge/                 # what an agent is told, published by `context:`
+    rules/<id>.md            # one rule per file: front matter, then prose
+    examples/<id>.md         # one question and the tool call that answers it
+  cubes.yaml                 # a list of "!include cubes/<name>.yaml", published by `metrics:`
+  cubes/<name>.yaml          # one cube: measures, dimensions, the roles that may ask
+  cubes_test.yaml            # who gets which number, and who gets none
   storage.yaml               # object store, signing, GC, upload limits
 ```
+
+`knowledge/` is the one place the files are Markdown rather than YAML, and the
+one place a stray file stops the deployment: every file there is either a rule,
+an example or a `*_test.yaml`. See `donat-api-surfaces`.
 
 `!include` values are written as quoted strings — `"!include tables.yaml"` —
 not as bare YAML tags. Copy the spelling from an existing file.

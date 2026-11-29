@@ -1,4 +1,4 @@
-//! Every conformance suite, as one test binary.
+//! The engine-contract suites, as one test binary.
 //!
 //! A file directly under `tests/` is a crate of its own: Cargo compiles it and
 //! links it against the whole dependency graph separately. With one file per
@@ -14,9 +14,13 @@
 //!
 //! Suites still own their databases (`conf_<name>_<pid>_<n>`), so sharing a
 //! process changes nothing about isolation. What it does change is how many
-//! engines can be up at once: `--test-threads` now bounds the whole crate, not
-//! one suite file at a time. `make conformance` and CI pass `--test-threads=4`
-//! for the reason `jwt.rs` gives — the shared Postgres has 100 connections.
+//! engines can be up at once: `--test-threads` bounds the whole binary, not
+//! one suite file at a time, and each suite holds 13 to 18 connections at its
+//! peak. `make conformance` takes the count from `CONFORMANCE_THREADS`; CI
+//! passes 4.
+//!
+//! The application suites — `petshop_yaml`, `pethub`, `file_attachments` — are
+//! a binary of their own, `tests/system/`: see its `main.rs` for why.
 //!
 //! Four suites stay directly under `tests/` — `backend_matrix`,
 //! `clickhouse_multi_database`, `multi_source`, `tandt_clickhouse_contract`.
@@ -38,7 +42,6 @@ mod connectors;
 mod cron_triggers;
 mod enabled_apis;
 mod event_triggers;
-mod file_attachments;
 mod graphql_mutations;
 mod graphql_queries;
 mod introspection_descriptions;
@@ -46,11 +49,12 @@ mod invoke_triggers;
 mod jwk;
 mod jwt;
 mod jwt_claims_map;
+mod mcp_context;
+mod mcp_metrics;
 mod mcp_oauth;
+mod mcp_stored_queries;
 mod mcp_tools;
 mod migrate;
-mod pethub;
-mod petshop_yaml;
 mod process_activity;
 mod process_inbound;
 mod processes;

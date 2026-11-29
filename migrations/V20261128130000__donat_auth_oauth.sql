@@ -3,7 +3,7 @@
 --
 -- An MCP client that is told `401` at `/mcp` discovers this server, registers
 -- itself, sends the person to approve it, and exchanges the code it gets back
--- for a token (knowledgebase/api-surfaces/decisions/016-*). The token is an
+-- for a token (knowledgebase/api-surfaces/decisions/018-*). The token is an
 -- ordinary session of the person's — same signature, same one role, ended by
 -- the same things — so nothing here is a second kind of credential. These
 -- three tables hold only what that exchange has to remember between requests.

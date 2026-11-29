@@ -1,0 +1,34 @@
+description: >
+  A dimension through an object relationship. The sale with no region is a
+  group of its own with a null key, and nulls come last in ascending order.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 34
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      dimensions: ["region"]
+response:
+  jsonrpc: "2.0"
+  id: 34
+  result:
+    isError: false
+    structuredContent:
+      columns: ["region", "revenue"]
+      rows:
+        - region: "North"
+          revenue: 130.0
+        - region: "South"
+          revenue: 120.5
+        - region: null
+          revenue: 20.0
+      row_count: 3
+      truncated: false

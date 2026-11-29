@@ -50,6 +50,10 @@ reasoning never has to be reconstructed.
 - [[decisions/014-reuse-backend-connections-and-snapshot-metadata]] — backend
   connections are pooled and allowlist, REST, remote SDL, and subscription
   documents are compiled outside the steady-state request path.
+- [[decisions/016-bundled-sqlite-held-at-3-54-0]] — `libsqlite3-sys` is pinned
+  to the one release that both closes RUSTSEC-2026-0459 and still passes a
+  scalar subquery's JSON through as JSON; the pin is released by wrapping the
+  dialect's subqueries in `json(..)`.
 
 ## One-paragraph shape
 

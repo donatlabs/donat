@@ -122,3 +122,25 @@ What this does not do is decide whether a declared reason is *correct*.
 `unbounded: operator` on a permission that should have been bounded is still
 wrong; it is merely wrong in writing, where a reviewer can see it and argue with
 it, instead of wrong by omission where nobody could.
+
+## Later, 2026-11-29: the same analysis decides whose rows a metric counts
+
+A declared metric
+([[api-surfaces/decisions/017-a-metric-is-a-declared-cube-and-query-cube-is-planned-not-written]])
+is the same number computed over different rows for different roles: the
+shop's revenue for staff, one customer's spend for a customer. Each role a
+cube lists therefore declares `rows: own` or `rows: shared`, and the load
+checks the word against the same walk — but `binds_caller`'s "no" means "not
+provably bound", which is not a proof of `shared`, and a check that refuses in
+both directions needs a proof for each. So the cube check asks a three-valued
+question (`caller_dependence`): bound on every arm, and for an inherited role
+in every parent, must be `own`; no session variable anywhere, in any parent,
+must be `shared`; anything between — an `_or` with an unbound arm, a `_not`,
+an `_exists` gate, parents that disagree — takes the author's word. An
+`_exists` is a bound for `binds_caller` and not for the cube check: it gates
+every row or none. The tenant variable is not a caller bound there either: a
+number scoped only by tenant is the same number for every caller in that
+tenant, which is `shared`.
+Unlike `unbounded:`, the declaration is required whatever
+`unbounded_permissions` says, because a cube is new metadata and no exported
+project can be broken by it.

@@ -4,10 +4,12 @@
 //! sqlgen) consumes these types and never re-reads YAML.
 
 pub mod bounds;
+pub mod cubes;
 pub mod documents;
 pub mod iam;
 pub mod ingest;
 pub mod invoke;
+pub mod knowledge;
 pub mod limits;
 mod loader;
 pub mod local;
@@ -15,12 +17,18 @@ pub mod media;
 mod phone;
 pub mod quotas;
 pub mod recurrence;
+mod roles;
 pub mod tenancy;
 mod types;
 
 pub use bounds::{
     BoundsError, PermissionsMetadata, UnboundedPolicy, UnboundedReason, binds_caller,
     validate_permission_bounds,
+};
+pub use cubes::{
+    Aggregate, Cube, CubePermission, CubeRows, Dimension, METRIC_TOOL_NAMES, Measure, MemberKind,
+    QUERY_CUBE, QUERY_CUBE_ARGUMENTS, Ratio, TimeDimension, cube_table, cubes_in_view,
+    split_column_path,
 };
 pub use documents::{
     DOCUMENT_CAPABILITY, DocumentTemplate, DocumentTemplateBounds, DocumentTemplateError,
@@ -40,6 +48,7 @@ pub use invoke::{
     Bind, Foreach, InvokeSession, InvokeTarget, ThenCommand, Unnest, cron_target, event_target,
     validate_invoke_targets,
 };
+pub use knowledge::{Knowledge, KnowledgeAppliesTo, KnowledgeExample, KnowledgeRule};
 pub use limits::{Ceiling, LimitsMetadata};
 pub use loader::{LoadError, load_metadata_dir};
 pub use local::{
@@ -63,6 +72,7 @@ pub use recurrence::{
     RECURRENCE_OPERATIONS, RecurrenceDeclarationError, RecurrenceMetadata, RecurrencePolicy,
     parse_window_seconds, validate_recurrence_declarations,
 };
+pub use roles::{declared_roles, role_admitted, select_permissions};
 pub use tenancy::{
     ColumnBinding, CrossTenantRead, SharedAccess, SubjectBinding, TableScope, TenancyBinding,
     TenancyDeclarationError, TenancyMetadata, TenancyTrust, TenantExemption, TenantKeyOverride,

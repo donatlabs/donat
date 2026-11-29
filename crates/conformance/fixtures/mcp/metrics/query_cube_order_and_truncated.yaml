@@ -1,0 +1,33 @@
+description: >
+  An order by a measure with a limit is a genuine top one: `delivered` has three
+  sales. Two more groups exist, and `truncated` says so; `row_count` counts the
+  rows returned.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 39
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["sale_count"]
+      dimensions: ["status"]
+      order_by: ["sale_count:desc"]
+      limit: 1
+response:
+  jsonrpc: "2.0"
+  id: 39
+  result:
+    isError: false
+    structuredContent:
+      columns: ["status", "sale_count"]
+      rows:
+        - status: "delivered"
+          sale_count: 3
+      row_count: 1
+      truncated: true

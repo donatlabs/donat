@@ -1,0 +1,27 @@
+description: >
+  An offset is skipped as asked, so it is held to what the statement can say:
+  Postgres reads it as a bigint. A larger one is refused here, and not by the
+  database in its own words.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 55
+  method: tools/call
+  params:
+    name: query_cube
+    arguments:
+      cube: "sales"
+      measures: ["revenue"]
+      offset: 9223372036854775808
+response:
+  jsonrpc: "2.0"
+  id: 55
+  result:
+    isError: true
+    content:
+    - type: text
+      text: "query_cube offset must be at most 9223372036854775807, got 9223372036854775808."

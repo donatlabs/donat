@@ -218,7 +218,7 @@ sits on top of a business domain whose YAML it never edits — collisions are
 refused rather than silently overridden. `examples/pethub` is that worked
 example: it composes `examples/petshop` and adds tenancy, grants and ceilings in
 four files. `git diff examples/petshop` staying empty is the acceptance
-criterion, and `crates/conformance/tests/it/pethub.rs` asserts it rather than
+criterion, and `crates/conformance/tests/system/pethub.rs` asserts it rather than
 assuming it.
 
 **Inside a tenant, `iam.yaml` lets the tenant decide.** A compiled role is the
@@ -298,7 +298,7 @@ so filters, error contracts and policy cannot drift by transport.
 |---|---|
 | **GraphQL** | Queries, mutations, subscriptions, Relay, aggregates, relationships, computed fields, JSONB and PostGIS. |
 | **REST** | Metadata-declared endpoints over saved operations; path, query and body become variables. |
-| **MCP** | Permission-aware tools. A separate `mcp.yaml` publishes a small, role-scoped agent contract. |
+| **MCP** | Permission-aware tools. A separate `mcp.yaml` publishes a small, role-scoped agent contract, and its `context:` section serves the business's own rules and worked examples — Markdown files under `knowledge/` — to the agent, cut to its role. |
 | **Commands & Processes** | Transactional domain operations and durable flows, exposed as ordinary mutations. |
 | **Events & actions** | Event triggers, durable cron delivery, verified inbound webhooks, typed synchronous actions. |
 | **Files** | Presigned upload and download URLs for declared file columns on any S3-compatible store, public files served straight from a CDN, and orphaned objects collected in the background. No file byte passes through the engine. |
@@ -356,7 +356,8 @@ serves:
 - **MCP** — <http://localhost:8080/mcp>
 
 For focused surfaces, see [REST-only](examples/petshop-rest) and
-[MCP-only](examples/petshop-mcp).
+[MCP-only](examples/petshop-mcp) — the second also shows what an agent is told
+before it calls a tool, and the tests that prove who is told what.
 
 To embed the engine **inside a Go application** instead of running it beside
 one, start with the [Go SDK](sdk/go) — it documents where your code plugs in,

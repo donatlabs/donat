@@ -697,6 +697,11 @@ pub struct Engine {
     pub(crate) rest_queries: crate::rest::CompiledRestQueries,
     /// Parsed role permission SDLs for remote schemas.
     pub(crate) remote_permission_schemas: crate::remote::CompiledRemoteSchemas,
+    /// What each role the context tools are published to is told: the tables
+    /// and columns the tools published to it reach, and the knowledge it may
+    /// read. Compiled, and proven, with the snapshot; empty without a
+    /// `context:` section in `mcp.yaml`.
+    pub(crate) mcp_context: Arc<crate::mcp::ContextCatalog>,
 }
 
 /// Stages 1-7 of Process candidate construction. The value contains only
@@ -709,6 +714,7 @@ pub struct PureEngineCandidate {
     pub process_catalog: Arc<crate::processes::CompiledProcessCatalog>,
     pub process_effects: Arc<ProcessEffectContractCatalog>,
     pub compiled: Option<Arc<CompiledMultiSourceSchema>>,
+    mcp_context: Arc<crate::mcp::ContextCatalog>,
 }
 
 impl PureEngineCandidate {
@@ -746,6 +752,79 @@ fn tenancy_candidate_error(
     ))
 }
 
+/// Every catalog-backed problem with the declared cubes, joined into the one
+/// error a failed publication carries.
+///
+/// A cube lists roles, and the engine either serves it to every one of them
+/// over columns that role may select or does not start. They are joined so
+/// that an operator sees every member a role cannot read, not the first.
+fn metric_candidate_error(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+) -> Option<PlanError> {
+    let errors = donat_schema::validate_metric_catalog(metadata, catalogs);
+    if errors.is_empty() {
+        return None;
+    }
+    Some(PlanError::validation(
+        "cubes",
+        errors
+            .iter()
+            .map(|error| error.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
+}
+
+/// Every time dimension of a cube over `source` whose zone that source's
+/// database does not know, joined into the one error a failed publication
+/// carries — the sentences `donat validate` reports them with.
+fn metric_zone_error(
+    metadata: &Metadata,
+    source: &str,
+    known: &std::collections::HashSet<String>,
+) -> Option<PlanError> {
+    let unknown = crate::validate::unknown_cube_zones(metadata, source, known);
+    if unknown.is_empty() {
+        return None;
+    }
+    Some(PlanError::validation(
+        "cubes",
+        unknown
+            .iter()
+            .map(|problem| problem.strip_prefix("cubes: ").unwrap_or(problem))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
+}
+
+/// Each role's published view, with the deployment's knowledge proven against
+/// it — or the first reason it cannot be served.
+///
+/// A knowledge file names roles, and the engine either serves it to every one
+/// of them or does not start: a rule about a table a named role cannot reach,
+/// or a worked example its tool would refuse, is a declaration the runtime
+/// would otherwise quietly drop. `donat validate` reports every such reason;
+/// a boot needs only one to stop.
+fn compile_mcp_context(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+) -> Result<Arc<crate::mcp::ContextCatalog>, PlanError> {
+    // A role that may store needs somewhere to store: the table the engine's
+    // migrations create, in the source the declaration names.
+    if let Some(problem) = crate::mcp::store_problem(metadata, catalogs) {
+        return Err(PlanError::validation("$.mcp.context.store_query", problem));
+    }
+    crate::mcp::compile_context(metadata, catalogs)
+        .map(Arc::new)
+        .map_err(|problems| {
+            PlanError::validation(
+                "$.knowledge",
+                problems.into_iter().next().unwrap_or_default(),
+            )
+        })
+}
+
 /// Compile one all-or-nothing serving candidate in dependency order without
 /// touching a database or publishing mutable state.
 pub fn compile_pure_engine_candidate(
@@ -759,6 +838,13 @@ pub fn compile_pure_engine_candidate(
     // so a migration that drops a tenant column fails the publication rather
     // than the next request.
     if let Some(error) = tenancy_candidate_error(metadata, catalogs) {
+        return Err(error);
+    }
+    // A cube that reaches a column one of its roles cannot select must not
+    // reach a listener either: there is no aggregate-only reading of a hidden
+    // column that does not hand it back. On every reload too, so a migration
+    // that drops a column a measure sums fails the publication.
+    if let Some(error) = metric_candidate_error(metadata, catalogs) {
         return Err(error);
     }
     let rule_catalog = Arc::new(compile_rule_catalog(metadata)?);
@@ -795,6 +881,7 @@ pub fn compile_pure_engine_candidate(
             infer_function_permissions,
         )?,
     ));
+    let mcp_context = compile_mcp_context(metadata, catalogs)?;
 
     Ok(PureEngineCandidate {
         rule_catalog,
@@ -803,6 +890,7 @@ pub fn compile_pure_engine_candidate(
         process_catalog,
         process_effects,
         compiled,
+        mcp_context,
     })
 }
 
@@ -838,6 +926,7 @@ impl Engine {
             allowed_queries,
             rest_queries,
             remote_permission_schemas,
+            mcp_context: Arc::default(),
         }
     }
 
@@ -886,6 +975,7 @@ impl Engine {
             command_catalog.clone(),
             infer_function_permissions,
         )?);
+        let mcp_context = compile_mcp_context(&metadata, &catalogs)?;
         let allowed_queries = compile_allowed_queries(&metadata);
         let rest_queries = crate::rest::compile_saved_queries(&metadata);
         let remote_permission_schemas = crate::remote::compile_permission_schemas(&metadata);
@@ -902,6 +992,7 @@ impl Engine {
             allowed_queries,
             rest_queries,
             remote_permission_schemas,
+            mcp_context,
         })
     }
 
@@ -928,6 +1019,7 @@ impl Engine {
             allowed_queries,
             rest_queries,
             remote_permission_schemas,
+            mcp_context: candidate.mcp_context,
         }
     }
 }
@@ -1751,7 +1843,19 @@ impl AppState {
                         unreachable!("PostgreSQL staging returned a non-PostgreSQL runtime")
                     };
                     let client = pool.get().await?;
-                    (donat_catalog::introspect(&client).await?, runtime)
+                    let catalog = donat_catalog::introspect(&client).await?;
+                    // The loader knows the zones compiled into the engine; a
+                    // statement reads this database's own copy. A zone only the
+                    // engine knows would boot and then fail every request.
+                    let known = crate::validate::database_zones(
+                        &client,
+                        &crate::validate::cube_time_zones(&metadata),
+                    )
+                    .await?;
+                    if let Some(error) = metric_zone_error(&metadata, name, &known) {
+                        return Err(error.into());
+                    }
+                    (catalog, runtime)
                 }
                 SourceKind::Sqlite => {
                     let runtime =
@@ -2025,6 +2129,7 @@ mod snapshot_tests {
         }))
         .expect("metadata deserializes");
         let catalog = Catalog {
+            enums: Default::default(),
             tables: BTreeMap::from([(
                 "public.item".to_string(),
                 TableInfo {

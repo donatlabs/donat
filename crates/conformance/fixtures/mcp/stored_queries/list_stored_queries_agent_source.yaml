@@ -1,0 +1,42 @@
+description: >
+  `source: agent` lists what the caller's agent stored and no example an
+  analyst wrote: no knowledge file can claim that source.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 75
+  method: tools/call
+  params:
+    name: list_stored_queries
+    arguments:
+      source: agent
+response:
+  jsonrpc: "2.0"
+  id: 75
+  result:
+    isError: false
+    structuredContent:
+      queries:
+      - nl_query: How many cats are pending?
+        tool: pets_by_category
+        arguments:
+          category: cat
+        tags: ""
+        source: agent
+        path: stored_queries/00000000-0000-8000-8000-000000000002
+      - nl_query: Which dogs have we sold?
+        tool: pets_lookup
+        arguments:
+          where:
+            status:
+              _eq: sold
+          order_by:
+            name: asc
+        tags: sales,dogs
+        source: agent
+        path: stored_queries/00000000-0000-8000-8000-000000000001

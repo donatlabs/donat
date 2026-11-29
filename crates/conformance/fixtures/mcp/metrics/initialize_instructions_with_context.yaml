@@ -1,0 +1,35 @@
+description: >
+  A deployment with both a `context:` and a `metrics:` section tells a client
+  one workflow: the four steps of the context tools, then the step about
+  metrics, numbered after them. Without `metrics:` the first four are the
+  whole text, as they were.
+url: /mcp
+method: POST
+status: 200
+body:
+  jsonrpc: "2.0"
+  id: 1
+  method: initialize
+  params:
+    protocolVersion: "2025-06-18"
+    capabilities: {}
+    clientInfo:
+      name: conformance
+      version: "0"
+response:
+  jsonrpc: "2.0"
+  id: 1
+  result:
+    protocolVersion: "2025-06-18"
+    capabilities:
+      tools: {}
+    serverInfo:
+      name: donat
+      version: "0.1.0"
+    instructions: |-
+      Follow this workflow to answer a question with this server's tools:
+      1. Call `describe_schema`, or `get_context` with the question, to understand the data the tools work on.
+      2. Call `get_instructions` for business rules that affect how to interpret the data.
+      3. Call `recall_queries` for worked examples similar to the question, or `list_stored_queries` to browse all of them.
+      4. Call the tool the example or the schema points to, with arguments shaped like the example's.
+      5. For named metrics, call `list_cubes` and `describe_cube`, then `query_cube`, instead of fetching rows and adding them up.

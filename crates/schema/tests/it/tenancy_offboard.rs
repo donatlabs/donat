@@ -70,6 +70,7 @@ fn catalog(cyclic: bool) -> Catalog {
         tables.insert(key, info);
     }
     Catalog {
+        enums: Default::default(),
         tables,
         functions: BTreeMap::new(),
     }
