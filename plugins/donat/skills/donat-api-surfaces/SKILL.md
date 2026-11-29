@@ -682,9 +682,16 @@ Three rules decide whether the declaration supervises anything:
   can still set `pet.status`, the agent uses it and the approval is
   decoration. Take the column out of the role's ordinary update permission and
   grant it in `command_update_permissions`, which only the command can use
-  (`donat-tables-and-permissions`). Check every other tool published to the
-  same roles, and GraphQL and REST if they are mounted — `donat validate`
-  does not warn about a second route yet, so this check is yours.
+  (`donat-tables-and-permissions`). A column the command's guard compares
+  with is part of the write too: if staff may re-price Bella to 399, sell her
+  and re-price her back, the guard passes — keep that column out of reach as
+  well (the petshop bounds staff's re-pricing below the threshold). Other
+  tools published to the same roles, and GraphQL and REST if they are
+  served, are routes round the approval: `donat validate` prints a
+  `warning: $.mcp.approval: tool ... can make the same write without it
+  through ...` line for each one it sees and still passes, so read its
+  output, not only its exit code. An MCP-only deployment
+  (`DONAT_GRAPHQL_ENABLED_APIS=mcp`) has no GraphQL or REST route.
 - **The approver must be able to make the call.** An approval is planned under
   the approver's own session first, so the approver's role must be in the
   command's `permissions` and hold what its steps read and write
@@ -707,17 +714,36 @@ guard, or a process `wait` when it is a step of the business
 mutation or command, a table insert, update or delete — exactly as the call
 would, as the caller, and rolls it back: the answer is what the call would
 return, how many rows it would change per table the caller may read, and
-whether it would wait for approval. What a preview cannot undo: a number drawn
+whether it would wait for approval. A call that would wait is not run: its
+preview says who decides and has no result and no changes, because what the
+call would return is what the approval is there to hold. What a preview cannot undo: a number drawn
 from a sequence (the real call gets another id), a deployment's own
 non-transactional code (`dblink`, an untrusted-language function), and the
 moment between preview and call — the data may change. An action, a remote
 schema and a file-upload request are refused.
 
+What the engine refuses at the call, and says why: an argument with more
+decimal places than the column it is written to keeps (`399.995` into a
+`numeric(10,2)` under `price >= 400.00` would be judged under and stored as
+`400.00`) — and at deploy time a `decimal` condition whose argument the engine
+cannot follow to a numeric or integer column; arguments over 16,384 bytes or
+holding a character a reader cannot see; a person's 101st waiting call. An
+approval is refused, and the request left waiting, when the requester's
+session from the engine's own login has ended since they asked (blocked,
+another role, signed out everywhere), and when the database was only busy
+(the approver is told to try again).
+
 Requests are kept in `donat.approval_request`, which the engine's migrations
-create; decided and expired ones are removed thirty days later. The operator
-reads them with `donat approvals list` and removes one person's with
-`donat approvals forget --subject <s> --confirm <s>` — deploy-time commands,
-nothing over HTTP. With `tenancy.yaml`, they are kept per tenant and erased
+create, with the requester's **whole session** — every variable a token or an
+authentication hook put in it, a credential an auth hook passes along
+included — for up to 37 days; decided and expired ones are removed thirty
+days after. An approver's in-tenant grants are not consulted: "could make the
+call" is the approver's compiled role, and the call is held to the
+requester's grants. The operator
+reads them with `donat approvals list` and erases one person with
+`donat approvals forget --subject <s> --confirm <s> [--tenant <t>]` — what
+they asked is removed and their name is cleared from what they decided;
+deploy-time commands, nothing over HTTP. With `tenancy.yaml`, they are kept per tenant and erased
 and exported with it.
 
 **The tests are in `mcp_test.yaml`**, beside `mcp.yaml`. The id and times are
@@ -775,7 +801,8 @@ tests:
   the requester;
 - an argument that does not match the row ("at 1 dollar") is refused, not
   waved through;
-- the other tool that used to make the write now cannot;
+- the other tool that used to make the write now cannot, and neither can an
+  edit of a column the guard compares with (re-price, then sell);
 - with `tenancy.yaml`: an approver of another tenant is listed nothing and
   cannot approve.
 

@@ -85,7 +85,13 @@ petshop's sale that waits for a manager): the request id and expiry are the
 engine's to choose, and a later step has to name them. It is the same
 name-to-JSON-pointer `capture` the `graphql` step has; inside that step's own
 `response`, a member written as exactly `${name}` matches whatever is there
-and binds it, and everything else is still compared exactly.
+and binds it, and everything else is still compared exactly. Because such a
+member matches anything, the runner refuses two ways a step could pass
+whatever happened (the spec 014 review): a captured value must be a string
+or a number — an id, a time, a count the engine chose — never a boolean,
+null, an object or a list; and a placeholder for the step's own capture may
+not stand on `isError`, `status`, `code`, `error` or `errors`, the members
+that say what happened rather than what the engine chose.
 
 **The format is data, not a language, and `for` is where that line is.** A
 file is a list of facts — request → response, statement → rows, process →

@@ -30,8 +30,10 @@ finding regardless of how it is spelled.
    variable or the tenant variable there does not load; anything else does.)
    Where a tool declares `approval:`, list every other route to the same
    table and column — other published tools for the same roles, GraphQL and
-   REST if mounted — and read the command's guards for what holds each
-   argument `when` reads to the row.
+   REST if mounted (`donat validate` prints a `warning:` line for each it
+   sees, and passes), and any edit of a column the command's guard compares
+   with — and read the command's guards for what holds each argument `when`
+   reads to the row.
    Where `cubes.yaml` exists, read each cube once per role it lists, with
    that role's select permission on the cube's table beside you: the question
    is whose rows this number counts for this role, and whether the cube and

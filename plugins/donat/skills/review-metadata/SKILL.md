@@ -91,10 +91,20 @@ an action; what it cannot judge is below.
   over the same permission. Approval supervises one tool, so the agent takes
   the other route. The fix is a command and a command-only permission for the
   column (`command_update_permissions`), with the column taken out of the
-  ordinary permission. `donat validate` does not warn about this yet.
+  ordinary permission — or, for GraphQL and REST, a deployment that does not
+  serve them (`DONAT_GRAPHQL_ENABLED_APIS=mcp`). `donat validate` prints a
+  `warning: $.mcp.approval: tool ... can make the same write without it
+  through ...` line for each route it sees and still passes: read every
+  warning line, not only the exit code. A re-pricing or any other edit of a
+  column the command's guard compares with is a route too (re-price, sell,
+  re-price back).
 - A `when` argument nothing binds to the row: the rule reads `price` or
   `amount` as the agent sent it, and no guard of the command asserts it equals
   the row's value — so "at 1 dollar" passes under the threshold.
+- An argument whose session holds a credential: a kept call stores the
+  requester's whole session for up to 37 days, and `donat tenancy export`
+  writes it out. An authentication hook that puts a token in a session
+  variable has put it there too.
 - An approver role whose holders also ask — a manager who sells — is fine, the
   engine refuses their own calls; one person holding both roles through one
   shared login is not, because a subject is a person.
