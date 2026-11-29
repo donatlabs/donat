@@ -42,6 +42,15 @@ pub fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
 }
 
+/// A way to resolve sessions, for `donat validate` runs that are about the
+/// metadata. `validate` refuses what `serve` would refuse at start-up — a
+/// deployment that can resolve no session among it — so a case that checks
+/// something else hands it the JWT configuration a deployment would have.
+pub const VALIDATE_SESSION_ENV: (&str, &str) = (
+    "DONAT_GRAPHQL_JWT_SECRET",
+    r#"{"type":"HS256","key":"conformance-validate-only-key-0123456789abcdef"}"#,
+);
+
 // ------------------------------------------------------------------ engine
 //
 // The harness sets up each suite WITHOUT the engine's runtime admin API

@@ -21,7 +21,7 @@
 // with only the binary's reachability, so everything the integration tests
 // reach through the library facade was reported dead here.
 use donat_server::{
-    codegen, connector_webhook, connectors, cron, events, gql, jwt, mcp, migrate, processes, rest,
+    codegen, connector_webhook, connectors, cron, events, gql, mcp, migrate, processes, rest,
     state, validate, ws,
 };
 
@@ -710,6 +710,13 @@ struct MigrateArgs {
     /// Metadata source to migrate. Valid only with a metadata directory.
     #[arg(long)]
     source: Option<String>,
+    /// Apply the SQL migrations and nothing else: no metadata check, no
+    /// Process revisions, no event-trigger DDL. With a metadata directory the
+    /// migrations go to the selected source's own database, resolved from its
+    /// `connection_info` as `validate` resolves it — which is how a second
+    /// Postgres source gets its schema before its metadata is deployed.
+    #[arg(long)]
+    schema_only: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -720,6 +727,12 @@ struct ValidateArgs {
     /// Metadata source to validate.
     #[arg(long)]
     source: Option<String>,
+    /// The metadata is served by a program that embeds the engine and hands
+    /// it each session itself, not by `donat serve`: do not check how `serve`
+    /// would resolve sessions (`DONAT_GRAPHQL_JWT_SECRET`, the auth hook, the
+    /// unauthorized role, `DONAT_AUTH_*`), which such a program never reads.
+    #[arg(long)]
+    embedded: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -824,6 +837,12 @@ pub(crate) fn resolve_migrate_selection(
     };
 
     let selected = resolve_metadata_source(global, metadata_dir, cli.source.as_deref(), &read_env)?;
+    if cli.schema_only {
+        return Ok(DeploymentSelection::RefineryOnly {
+            database_url: selected.database_url,
+            migrations_dir: cli.migrations_dir.clone(),
+        });
+    }
     Ok(DeploymentSelection::MetadataSource {
         metadata_dir: selected.metadata_dir,
         source_name: selected.source_name,
@@ -1065,12 +1084,18 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::Validate(v)) => {
             let selected = resolve_validate_selection(&args, v, |name| std::env::var(name))?;
-            let problems = validate::check_source_consistency(
+            let mut problems = validate::check_source_consistency(
                 &selected.database_url,
                 &selected.metadata_dir,
                 &selected.source_name,
             )
             .await?;
+            // Whatever `serve` would refuse about how sessions are resolved,
+            // through the call `serve` makes. Reported beside the metadata's
+            // own problems, so one run names everything.
+            if !v.embedded {
+                problems.extend(serve_session_problems(&selected.metadata_dir));
+            }
             // Advisories, not inconsistencies: printed, and the exit code is
             // the problems' alone.
             if let Ok(metadata) = donat_metadata::load_metadata_dir(&selected.metadata_dir) {
@@ -1186,61 +1211,13 @@ async fn main() -> anyhow::Result<()> {
             .as_deref(),
     );
     let stringify_numerics = serve.map(|s| s.stringify_numeric_types).unwrap_or(false);
-    let unauthorized_role = std::env::var("DONAT_GRAPHQL_UNAUTHORIZED_ROLE").ok();
     let allowlist_enabled = std::env::var("DONAT_GRAPHQL_ENABLE_ALLOWLIST")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let auth_hook = std::env::var("DONAT_GRAPHQL_AUTH_HOOK").ok().map(|url| {
-        let mode =
-            std::env::var("DONAT_GRAPHQL_AUTH_HOOK_MODE").unwrap_or_else(|_| "GET".to_string());
-        (url, mode)
-    });
-    // A deployment still configured for the login this engine no longer has
-    // is told so, rather than started without one.
-    let retired = donat_server::auth::config::retired_variables(
-        std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()),
-    );
-    if !retired.is_empty() {
-        anyhow::bail!(
-            "{}",
-            donat_server::auth::config::retired_variables_message(&retired)
-        );
-    }
-    // The engine's own login. Like every other part of authentication, a
-    // configuration the engine cannot honor stops the boot rather than
-    // quietly leaving the deployment without a way in.
-    let auth = donat_server::auth::AuthConfig::from_env()
-        .map_err(|e| anyhow::anyhow!("the login configuration is unusable: {e}"))?
-        .map(donat_server::auth::Auth::new)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("the session signing key is unusable: {e}"))?;
-    // A JWT configuration the engine cannot parse stops the boot. Dropping it
-    // would disable token verification without saying so, and every request
-    // would silently become the unauthorized role.
-    let jwt = std::env::var("DONAT_GRAPHQL_JWT_SECRET")
-        .ok()
-        .filter(|raw| !raw.trim().is_empty())
-        .map(|raw| jwt::JwtConfig::from_env_value(&raw))
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("DONAT_GRAPHQL_JWT_SECRET is unusable: {e}"))?;
-    // One key, one issuer. Configured as an outside issuer's key too, the
-    // session key would let a session be verified on that path — where
-    // nothing checks it against its row, so a blocked user's session would
-    // go on being answered.
-    if let Some(auth) = &auth
-        && std::env::var("DONAT_GRAPHQL_JWT_SECRET")
-            .is_ok_and(|raw| auth.config.shares_key_with(&raw))
-    {
-        anyhow::bail!(
-            "DONAT_GRAPHQL_JWT_SECRET verifies with the same key DONAT_AUTH_SESSION_KEY signs \
-             with. They are two issuers and need two keys: generate another for one of them."
-        );
-    }
-    require_a_way_to_answer(
-        jwt.is_some() || auth.is_some(),
-        auth_hook.is_some(),
-        unauthorized_role.is_some(),
-    )?;
+    // How a request comes to carry a session. A configuration the engine
+    // cannot honour stops the boot here, and `validate` refuses it through
+    // this same call, so the deploy gate cannot pass what this would refuse.
+    let sessions = donat_server::session_resolution::SessionResolution::from_env()?;
     let infer_function_permissions = std::env::var("DONAT_GRAPHQL_INFER_FUNCTION_PERMISSIONS")
         .map(|v| !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
@@ -1310,52 +1287,18 @@ async fn main() -> anyhow::Result<()> {
         },
     };
 
-    // A tenanted deployment whose tokens cannot carry a tenant refuses every
-    // request to every tenanted table, one at a time, for as long as it runs.
-    // The one place that is worth learning is here.
-    //
-    // Checked where it can be: a `claims_map` is an exhaustive list, so a
-    // tenant variable missing from it can never arrive. Only where the
-    // claims_map is what actually answers — an auth hook returns a session
-    // before the JWT configuration is ever consulted, so its map is dead
-    // configuration and refusing over it would stop a deployment whose every
-    // request does carry a tenant. The engine's own sessions carry the tenant
-    // of the user's row under whatever the declaration names, so they need no
-    // check of this kind.
-    if let Some(tenancy) = &metadata.tenancy
-        && auth_hook.is_none()
-        && jwt
-            .as_ref()
-            .and_then(|jwt| jwt.can_carry(&tenancy.variable))
-            == Some(false)
-    {
-        anyhow::bail!(
-            "source `{}` declares tenancy on {}, but nothing in this deployment says where a \
-             token carries it: DONAT_GRAPHQL_JWT_SECRET declares a claims_map and that map has \
-             no entry for this variable, so add one naming the claim the provider puts the \
-             tenant in. Without it every request to a tenanted table is refused for carrying \
-             no tenant.",
-            tenancy.source,
-            tenancy.variable,
-        );
-    }
-
-    // A stored query is kept for a person. The role every unauthenticated
-    // request runs as is nobody in particular, so it may not be one that
-    // stores — and only here are both the role and the declaration known.
-    if let Some(problem) =
-        donat_server::mcp::unauthorized_store_role(&metadata, unauthorized_role.as_deref())
-    {
+    // What the metadata asks of a session that this configuration cannot
+    // give: a tenant no token can carry, a role every unauthenticated request
+    // runs as that may store or approve.
+    if let Some(problem) = sessions.refusal_for(&metadata) {
         anyhow::bail!("{problem}");
     }
-    // A request for approval, and a decision, belong to a person: the role
-    // every unauthenticated request runs as may be neither a requester nor an
-    // approver of a supervised tool.
-    if let Some(problem) =
-        donat_server::mcp::unauthorized_approval_role(&metadata, unauthorized_role.as_deref())
-    {
-        anyhow::bail!("{problem}");
-    }
+    let donat_server::session_resolution::SessionResolution {
+        auth,
+        jwt,
+        auth_hook,
+        unauthorized_role,
+    } = sessions;
 
     ensure_default_source(&mut metadata);
 
@@ -1657,28 +1600,38 @@ async fn main() -> anyhow::Result<()> {
     // `with_connect_info` because the login needs the caller's address:
     // failed sign-ins are counted per peer as well as per account, or one
     // address could try every account in turn (see `donat_server::auth`).
-    axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown({
         let stopping = shutdown.stopping.clone();
         async move { stopping.cancelled().await }
-    })
-    .await?;
+    });
 
-    // The listener is closed and every request that was in flight has been
-    // answered. The background workers were told at the same moment; give them
-    // the rest of the grace period to finish the item they hold, then leave
-    // regardless — a drain that never ends is a deploy that never finishes.
+    // Once the listener closes, the requests in flight and the background
+    // workers (told at the same moment) share one grace period, then the
+    // process leaves regardless — a drain that never ends is a deploy that
+    // never finishes, and one bound is what an orchestrator can be sized to.
     let grace = donat_server::shutdown::drain_grace();
-    match tokio::time::timeout(grace, workers.wait()).await {
-        Ok(()) => tracing::info!(target: "donat::shutdown", "drained"),
-        Err(_) => tracing::warn!(
+    let drained =
+        donat_server::shutdown::drain(server.into_future(), &shutdown.stopping, grace, &workers)
+            .await?;
+    if drained.requests && drained.workers {
+        tracing::info!(target: "donat::shutdown", "drained");
+    } else {
+        tracing::warn!(
             target: "donat::shutdown",
             grace_seconds = grace.as_secs(),
-            "background workers did not finish within the grace period; exiting anyway"
-        ),
+            requests_answered = drained.requests,
+            workers_finished = drained.workers,
+            "the drain did not finish within the grace period; exiting anyway"
+        );
+        // Returning would drop the runtime, which waits without a bound for
+        // every blocking task still running (a SQLite or MySQL query, a
+        // password hash). The grace is the bound an orchestrator was sized
+        // to, so the process leaves now, as it said it would.
+        std::process::exit(0);
     }
     Ok(())
 }
@@ -1702,6 +1655,7 @@ async fn run_tenancy_command(args: &Args, command: &TenancyCommand) -> anyhow::R
                 &ValidateArgs {
                     metadata_dir: export.metadata_dir.clone(),
                     source: export.source.clone(),
+                    embedded: false,
                 },
                 |name| std::env::var(name),
             )?;
@@ -1719,6 +1673,7 @@ async fn run_tenancy_command(args: &Args, command: &TenancyCommand) -> anyhow::R
                 &ValidateArgs {
                     metadata_dir: erase.metadata_dir.clone(),
                     source: erase.source.clone(),
+                    embedded: false,
                 },
                 |name| std::env::var(name),
             )?;
@@ -1757,6 +1712,7 @@ async fn run_tenancy_command(args: &Args, command: &TenancyCommand) -> anyhow::R
         &ValidateArgs {
             metadata_dir,
             source,
+            embedded: false,
         },
         |name| std::env::var(name),
     )?;
@@ -2001,6 +1957,27 @@ async fn run_approvals_command(args: &Args, command: &ApprovalsCommand) -> anyho
                 }
             }
         }
+    }
+}
+
+/// What `serve` would refuse at start-up about how sessions are resolved, as
+/// validation problems.
+///
+/// The environment is read by the same call `serve` makes, so a deployment
+/// that passes here does not fail there on a session key, a JWT
+/// configuration, a key shared by two issuers, or having no way to resolve a
+/// session at all. The metadata is read again only for the checks that need
+/// both; a directory that does not load is already a consistency problem.
+fn serve_session_problems(metadata_dir: &Path) -> Vec<String> {
+    let prefix = "serve would refuse to start";
+    match donat_server::session_resolution::SessionResolution::from_env() {
+        Err(error) => vec![format!("{prefix}: {error}")],
+        Ok(sessions) => donat_metadata::load_metadata_dir(metadata_dir)
+            .ok()
+            .and_then(|metadata| sessions.refusal_for(&metadata))
+            .map(|problem| format!("{prefix}: {problem}"))
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -2276,41 +2253,6 @@ async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<
     }
 }
 
-/// Why a deployment that can answer nobody must not boot, if it is one.
-///
-/// A role reaches this engine from a verified JWT or from an authentication
-/// hook. Nothing else names one: no header, no shared secret. A deployment
-/// with neither can still serve a public surface — every request becomes
-/// `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` — but a deployment with neither AND no
-/// unauthorized role has no session to run any request under, so every
-/// request it will ever receive is already decided. Saying that at boot beats
-/// discovering it one denied request at a time.
-fn missing_authentication(
-    jwt: bool,
-    auth_hook: bool,
-    unauthorized_role: bool,
-) -> Option<&'static str> {
-    (!jwt && !auth_hook && !unauthorized_role).then_some(
-        "no session can be resolved: set DONAT_GRAPHQL_JWT_SECRET to verify \
-         tokens, DONAT_GRAPHQL_AUTH_HOOK to resolve them elsewhere, or \
-         DONAT_GRAPHQL_UNAUTHORIZED_ROLE to serve every request as one \
-         explicit role. This engine has no admin role and honors no role \
-         header on its own, so without one of the three every request is \
-         denied.",
-    )
-}
-
-fn require_a_way_to_answer(
-    jwt: bool,
-    auth_hook: bool,
-    unauthorized_role: bool,
-) -> anyhow::Result<()> {
-    match missing_authentication(jwt, auth_hook, unauthorized_role) {
-        Some(message) => Err(anyhow::anyhow!(message)),
-        None => Ok(()),
-    }
-}
-
 /// Liveness: is this process alive at all.
 ///
 /// Deliberately static, and deliberately not a database check. A liveness
@@ -2391,8 +2333,7 @@ mod tests {
 
     use super::{
         Args, DeploymentSelection, EnabledApis, MetadataSourceSelection, MigrateArgs, ValidateArgs,
-        missing_authentication, parse_enabled_apis, require_a_way_to_answer,
-        resolve_migrate_selection, resolve_validate_selection,
+        parse_enabled_apis, resolve_migrate_selection, resolve_validate_selection,
     };
 
     static NEXT_METADATA_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -2567,30 +2508,6 @@ mod tests {
         assert!(!body.to_string().contains("handler exploded"));
     }
 
-    /// A deployment that can resolve no session at all must not boot, and any
-    /// one of the three ways to resolve one is enough to let it.
-    #[test]
-    fn a_deployment_that_can_answer_nobody_refuses_to_boot() {
-        let message =
-            missing_authentication(false, false, false).expect("nothing can resolve a session");
-        assert!(message.contains("DONAT_GRAPHQL_JWT_SECRET"));
-        assert!(message.contains("DONAT_GRAPHQL_AUTH_HOOK"));
-        assert!(message.contains("DONAT_GRAPHQL_UNAUTHORIZED_ROLE"));
-        assert!(require_a_way_to_answer(false, false, false).is_err());
-        for (jwt, auth_hook, unauthorized_role) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-            (true, true, true),
-        ] {
-            assert!(
-                missing_authentication(jwt, auth_hook, unauthorized_role).is_none(),
-                "jwt={jwt} auth_hook={auth_hook} unauthorized_role={unauthorized_role} must boot"
-            );
-            assert!(require_a_way_to_answer(jwt, auth_hook, unauthorized_role).is_ok());
-        }
-    }
-
     struct TestMetadataDir {
         path: PathBuf,
     }
@@ -2642,6 +2559,7 @@ mod tests {
             migrations_dir: PathBuf::from("schema-migrations"),
             metadata_dir,
             source: source.map(str::to_owned),
+            schema_only: false,
         }
     }
 
@@ -2649,6 +2567,7 @@ mod tests {
         ValidateArgs {
             metadata_dir,
             source: source.map(str::to_owned),
+            embedded: false,
         }
     }
 
@@ -2857,6 +2776,65 @@ mod tests {
             metadata.path(),
             "secondary",
             "postgres://secondary",
+        );
+    }
+
+    /// `--schema-only` sends the SQL migrations to the named source's own
+    /// database and asks for nothing else; without it the same arguments
+    /// still deploy that source's metadata, as they always have.
+    #[test]
+    fn schema_only_migrates_the_named_source_and_nothing_else() {
+        let metadata = TestMetadataDir::new(
+            r#"
+- name: primary
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url: postgres://primary
+  tables: []
+- name: billing
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: BILLING_DATABASE_URL
+  tables: []
+"#,
+        );
+        let global = args(None, Some("postgres://must-not-win"), None);
+        let read_env = |name: &str| match name {
+            "BILLING_DATABASE_URL" => Ok("postgres://billing".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let mut cli = migrate_args(Some(metadata.path().to_path_buf()), Some("billing"));
+        cli.schema_only = true;
+        let selection =
+            resolve_migrate_selection(&global, &cli, read_env).expect("the source resolves");
+        expect_refinery_url(selection, "postgres://billing");
+
+        cli.schema_only = false;
+        let selection =
+            resolve_migrate_selection(&global, &cli, read_env).expect("the source resolves");
+        assert_eq!(
+            selection,
+            DeploymentSelection::MetadataSource {
+                metadata_dir: metadata.path().to_path_buf(),
+                source_name: "billing".to_owned(),
+                database_url: "postgres://billing".to_owned(),
+                migrations_dir: Some(PathBuf::from("schema-migrations")),
+            }
+        );
+
+        // A source whose variable is unset is refused, never migrated into
+        // the default database instead.
+        let mut cli = migrate_args(Some(metadata.path().to_path_buf()), Some("billing"));
+        cli.schema_only = true;
+        let error =
+            resolve_migrate_selection(&global, &cli, |_| Err(std::env::VarError::NotPresent))
+                .expect_err("an unset source URL must not fall back");
+        assert!(
+            error.to_string().contains("BILLING_DATABASE_URL"),
+            "unexpected error: {error:#}"
         );
     }
 

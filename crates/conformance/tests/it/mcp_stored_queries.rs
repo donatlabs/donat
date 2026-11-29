@@ -30,8 +30,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use donat_conformance::{
-    FixtureColumn, FixtureColumnType, Running, Suite, TableFixture, Transport, engine_binary,
-    fixture_root, pg_admin_url,
+    FixtureColumn, FixtureColumnType, Running, Suite, TableFixture, Transport,
+    VALIDATE_SESSION_ENV, engine_binary, fixture_root, pg_admin_url,
 };
 use donat_metadata::McpMetadata;
 use serde_json::{Value as Json, json};
@@ -236,6 +236,7 @@ fn validate_against(metadata_dir: &Path, db: &str) -> (bool, String) {
     let output = Command::new(engine_binary())
         .args(["validate", "--metadata-dir"])
         .arg(metadata_dir)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
         .env("DONAT_DATABASE_URL", db)
         .output()
         .expect("run donat validate");
@@ -485,6 +486,42 @@ fn engine_refuses_to_publish_store_query_to_the_unauthorized_role() {
     let output = refused_boot(&dir, &db, "user");
     let expected = "context.store_query is published to `user`, the role an unauthenticated request runs as; a stored query belongs to a person";
     assert!(output.contains(expected), "{expected}\n---\n{output}");
+}
+
+/// The deploy gate refuses it too, in the same words, through the check
+/// `serve` runs: otherwise the release passes `validate` and its replicas
+/// never start.
+#[test]
+fn validate_refuses_store_query_published_to_the_unauthorized_role() {
+    let dir = metadata_dir(&[]);
+    let output = Command::new(engine_binary())
+        .args(["validate", "--metadata-dir"])
+        .arg(&dir)
+        .env("DONAT_DATABASE_URL", validate_db())
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "user")
+        .output()
+        .expect("run donat validate");
+    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+    said.push_str(&String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success(), "validate passed:\n{said}");
+    let expected = "serve would refuse to start: context.store_query is published to `user`, the role an unauthenticated request runs as; a stored query belongs to a person";
+    assert!(said.contains(expected), "{expected}\n---\n{said}");
+
+    // A role that may not store is a deployment `serve` starts, and so is
+    // this gate's.
+    let output = Command::new(engine_binary())
+        .args(["validate", "--metadata-dir"])
+        .arg(&dir)
+        .env("DONAT_DATABASE_URL", validate_db())
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")
+        .output()
+        .expect("run donat validate");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 // --------------------------------------------------------- the store tool

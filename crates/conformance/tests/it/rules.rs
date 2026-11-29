@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use donat_conformance::{engine_binary, pg_admin_url};
+use donat_conformance::{VALIDATE_SESSION_ENV, engine_binary, pg_admin_url};
 
 const DUPLICATE_NAMES: &str = include_str!("../../fixtures/rules/duplicate_names.yaml");
 const INVALID_SOURCE: &str = include_str!("../../fixtures/rules/invalid_source.yaml");
@@ -70,6 +70,7 @@ fn validate(db_url: &str, metadata_dir: &Path) -> (bool, String) {
     let output = Command::new(engine_binary())
         .args(["validate", "--metadata-dir"])
         .arg(metadata_dir)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
         .env("DONAT_DATABASE_URL", db_url)
         .output()
         .expect("run donat validate");

@@ -8,11 +8,13 @@ this chart with the same inputs.
 What a release does, in order:
 
 1. **Migrate** (pre-install / pre-upgrade hook Job): the engine's own `donat.*`
-   schema from the image, then the application's SQL migrations, then the
-   Process revisions and event-trigger DDL the metadata implies.
+   schema from the image, then the application's SQL migrations (and those of
+   any further Postgres source, in its own database), then the Process
+   revisions and event-trigger DDL the metadata implies.
 2. **Validate** (`donat validate`, last step of that Job by default): the
-   metadata against the schema as it now is, and every credential the
-   metadata names resolved from the environment. A failure stops the release
+   metadata against the schema as it now is, every credential the metadata
+   names resolved from the environment, and everything `serve` would refuse
+   at start-up about how sessions are resolved. A failure stops the release
    before any running replica is replaced.
 3. **Serve**: the Deployment reads the metadata at boot and runs no DDL.
 
@@ -132,9 +134,27 @@ A metadata or migration change in values rolls the replicas, because the
 engine reads both at boot only; in image mode the new tag does that.
 
 With several Postgres sources, list them in `metadata.sources`. Each one gets
-its Process revisions deployed and its own `validate`. The SQL migrations,
-the engine's and the application's, go to `DONAT_DATABASE_URL` only, so
-another source's schema has to be applied some other way.
+its Process revisions deployed and its own `validate`. The engine's and the
+application's SQL migrations go to `DONAT_DATABASE_URL`. Each further source
+whose schema the Job should apply is listed in `migrations.extraSources`:
+
+```yaml
+metadata:
+  source: image
+  sources: [default, billing]
+migrations:
+  extraSources:
+    - name: billing
+      path: /srv/app/migrations-billing   # in your image; omit for the engine's schema only
+```
+
+The Job runs `donat migrate --schema-only --source billing` with the engine's
+migrations and then with `path`. The engine finds the database from the
+source's `connection_info` in the metadata, as `validate` does (an unset
+`from_env` variable is refused, never replaced by the default database), so the
+variable its `from_env` names belongs in the Secret. An entry without a name,
+a name twice, a relative path, a name missing from `metadata.sources`, or a
+list with no metadata to resolve it against is refused at render time.
 
 ## The engine's own login
 
@@ -149,13 +169,12 @@ host from the ingress, or `http` for a host the ingress serves over TLS, is
 refused.
 
 The engine refuses to boot with the URL and no key, and with the key and no
-URL, so the switch has to match the Secret. `donat validate` does not read
-the login configuration, so a mismatch passes the Job and shows up as new
-pods that will not start. The old replicas keep serving, because the
-Deployment never becomes ready. The same is true of the other refusals the
-engine makes only at `serve`: an unusable `DONAT_GRAPHQL_JWT_SECRET`, one key
-used both to sign sessions and to verify outside tokens, and no way at all to
-resolve a session.
+URL, so the switch has to match the Secret. `donat validate` reads the login
+configuration through the same code `serve` does, so a mismatch fails the
+Job, and the old release goes on serving, instead of showing up as new pods
+that never become ready. The same holds for the engine's other refusals about
+sessions: an unusable `DONAT_GRAPHQL_JWT_SECRET`, one key used both to sign
+sessions and to verify outside tokens, and no way at all to resolve a session.
 
 The first person is created from where the database already is, never over
 HTTP:
@@ -168,9 +187,12 @@ kubectl exec -it deploy/donat -- donat auth invite --email you@example.com --rol
 
 On `SIGTERM` the engine answers `/readyz` with `503 DRAINING` and keeps
 serving for `shutdown.readinessDelaySeconds` (default 5), then stops accepting
-and drains for up to `shutdown.graceSeconds` (default 25). The chart sets
-`terminationGracePeriodSeconds` to delay + grace + 10 so the drain finishes
-before `SIGKILL`, and refuses a value that does not exceed delay + grace.
+and drains in-flight requests and worker items for up to
+`shutdown.graceSeconds` (default 15), one deadline for both. The chart sets
+`terminationGracePeriodSeconds` to delay + grace + 10 (30 with the defaults)
+so the drain finishes before `SIGKILL`, and refuses a value that does not
+exceed delay + grace. The defaults are the engine's own, so a manifest written
+by hand without a grace period also stops inside Kubernetes' default 30 s.
 
 Readiness is `/readyz`, liveness and startup are `/healthz`. Neither probes
 the database, so a database blip neither empties the rotation nor
@@ -219,6 +241,7 @@ ServiceMonitor; logs are structured (`logFormat: json`) with the caller's
 | `migrations.enabled` | `true` | Render the migration Job. |
 | `migrations.engineDir` | `/usr/share/donat/migrations` | The engine's own migrations, in the image. |
 | `migrations.application.source` / `path` / `files` / `existingConfigMap` | `none` / `/etc/donat/migrations` / `{}` / `""` | The application's SQL migrations, as for metadata (a flat directory). |
+| `migrations.extraSources` | `[]` | Further Postgres sources (`name`, optional absolute `path`) whose schema the Job applies to their own database; each also listed in `metadata.sources`. |
 | `migrations.processRevisions` | `true` | Deploy Process revisions and event-trigger DDL after the schema. |
 | `migrations.hooks.helm.enabled` / `weight` | `true` / `"0"` | Run the Job as a Helm pre-install / pre-upgrade hook; its ConfigMaps take `weight` - 1. With no hook, the Job name carries a hash of what it runs. |
 | `migrations.hooks.argocd.enabled` | `false` | Run it as an Argo CD PreSync hook. |
@@ -230,7 +253,7 @@ ServiceMonitor; logs are structured (`logFormat: json`) with the caller's
 | `panel.enabled` | `true` | Serve the platform panel from the image on the same origin. |
 | `replicaCount` | `2` | When autoscaling is off. |
 | `extraArgs` | `[]` | Arguments after `donat serve`. |
-| `shutdown.readinessDelaySeconds` / `graceSeconds` | `5` / `25` | The two-phase stop. |
+| `shutdown.readinessDelaySeconds` / `graceSeconds` | `5` / `15` | The two-phase stop. |
 | `shutdown.terminationGracePeriodSeconds` | delay + grace + 10 | Must exceed delay + grace. |
 | `readinessProbe` / `livenessProbe` / `startupProbe` | `/readyz` / `/healthz` / `/healthz` | |
 | `resources` | 100m / 128Mi requested, 512Mi limit | |

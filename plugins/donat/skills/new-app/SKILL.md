@@ -72,8 +72,10 @@ Work in this order and stop for confirmation after step 2:
    `dump-core-config` → the app. Mount the engine's `migrations/` from a
    pinned engine version; never a floating tag beside a copied schema.
 
-8. **Verify and report**: `donat migrate`, `donat validate --metadata-dir
-   metadata`, `go test ./...`, and the stand up. Report the actual output — in
+8. **Verify and report**: `donat migrate`, `donat validate --embedded
+   --metadata-dir metadata` (the Go host resolves its own sessions; an app
+   served by `donat serve` drops `--embedded` and runs it with the engine's
+   environment), `go test ./...`, and the stand up. Report the actual output — in
    tech mode pasted, in analytics mode as scenarios, including the refusals.
 
 Do not add commands, processes or connectors in this pass. A permission-checked

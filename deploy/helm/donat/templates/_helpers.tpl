@@ -155,6 +155,7 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- if and $app.files $app.existingConfigMap -}}
 {{- fail "migrations.application.files and migrations.application.existingConfigMap are two answers to one question; set one" -}}
 {{- end -}}
+{{- include "donat.extraSourcesCheck" . -}}
 {{- if not (has .Values.validate.where (list "job" "initContainer" "both" "none")) -}}
 {{- fail (printf "validate.where must be one of job, initContainer, both, none (got %q)" .Values.validate.where) -}}
 {{- end -}}
@@ -196,6 +197,49 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- end -}}
 {{- end -}}
 {{- $_ := include "donat.publicUrl" . -}}
+{{- end -}}
+
+{{/*
+`migrations.extraSources`: each entry is one more Postgres source whose schema
+the Job applies with `donat migrate --schema-only --source <name>`. The engine
+finds that source's database in the metadata, so there has to be metadata,
+and the Job has to run. A source the Job migrates but neither deploys Process
+revisions for nor validates would pass the gate unchecked, so its name has to
+be in `metadata.sources` as well.
+*/}}
+{{- define "donat.extraSourcesCheck" -}}
+{{- $extra := .Values.migrations.extraSources | default list -}}
+{{- if $extra -}}
+{{- if eq .Values.metadata.source "none" -}}
+{{- fail "migrations.extraSources needs metadata: the engine finds each source's database in it (metadata.source is none)" -}}
+{{- end -}}
+{{- if not .Values.migrations.enabled -}}
+{{- fail "migrations.extraSources is applied by the migration Job, which migrations.enabled turns off" -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range $index, $entry := $extra -}}
+{{- if not (kindIs "map" $entry) -}}
+{{- fail (printf "migrations.extraSources[%d] must be a map with a name and an optional path" $index) -}}
+{{- end -}}
+{{- $name := $entry.name | default "" | toString -}}
+{{- if not $name -}}
+{{- fail (printf "migrations.extraSources[%d] has no name: name the metadata source whose database it migrates" $index) -}}
+{{- end -}}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]+$" $name) -}}
+{{- fail (printf "migrations.extraSources[%d].name %q is not a source name (letters, digits, _ . -)" $index $name) -}}
+{{- end -}}
+{{- if hasKey $seen $name -}}
+{{- fail (printf "migrations.extraSources names %s twice" $name) -}}
+{{- end -}}
+{{- $_ := set $seen $name true -}}
+{{- if and $entry.path (not (regexMatch "^/[^'\\n\\r]*$" (toString $entry.path))) -}}
+{{- fail (printf "migrations.extraSources[%d].path must be an absolute directory in the image (got %q)" $index (toString $entry.path)) -}}
+{{- end -}}
+{{- if not (has $name ($.Values.metadata.sources | default list)) -}}
+{{- fail (printf "migrations.extraSources names %s, which metadata.sources does not list: the Job would migrate it without deploying its Process revisions or validating it" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "donat.terminationGracePeriodSeconds" -}}
