@@ -1111,8 +1111,53 @@ async fn run_mcp_command(command: &McpCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // A credential whose variable holds a secret reference is read from the
+    // store first, before the runtime starts any thread and before anything
+    // reads the environment (ADR operations/012).
+    resolve_secret_references()?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+/// Replace every environment variable whose value is a secret reference with
+/// the secret, or refuse to start naming each one that could not be read.
+fn resolve_secret_references() -> anyhow::Result<()> {
+    let vars = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
+    let references = donat_server::secrets::references(vars);
+    if references.is_empty() {
+        return Ok(());
+    }
+    let reader = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let resolved = reader.block_on(donat_server::secrets::resolve(
+        &donat_server::secrets::ProcessEnvironment,
+        &references,
+    ));
+    // The runtime that read them is gone, and with it every thread it ran.
+    drop(reader);
+    match resolved {
+        Ok(secrets) => {
+            for (name, value) in secrets {
+                // SAFETY: no other thread exists yet — the reading runtime has
+                // been dropped and the engine's has not been built — so nothing
+                // can read the environment while it is written.
+                unsafe { std::env::set_var(name, value) };
+            }
+            Ok(())
+        }
+        Err(problems) => anyhow::bail!(
+            "these secret references could not be read: {}",
+            problems.join("; ")
+        ),
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     init_logging(std::env::var("DONAT_LOG_FORMAT").ok().as_deref());
 
     let args = Args::parse();

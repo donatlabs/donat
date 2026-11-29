@@ -49,6 +49,9 @@ close gaps between the internal-component threat model recorded in
 
 ## Related
 
+- [[decisions/012-a-credential-may-be-a-reference-read-from-a-secret-store-at-start-up]]
+  — `vault://mount/path#key` in any credential's variable is read from Vault
+  (token, AppRole or Kubernetes) before anything reads the environment
 - [[declarative-saas/decisions/002-durable-process-operational-contracts]] —
   owns the operator contract for durable Processes: the drain requirement the
   shutdown work implements, and the two read-only CLI diagnostics
