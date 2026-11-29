@@ -204,6 +204,8 @@ pub async fn authorization_server(State(state): State<SharedState>) -> Response 
         "authorization_endpoint": format!("{base}/oauth/authorize"),
         "token_endpoint": format!("{base}/oauth/token"),
         "registration_endpoint": format!("{base}/oauth/register"),
+        "revocation_endpoint": format!("{base}/oauth/revoke"),
+        "revocation_endpoint_auth_methods_supported": ["none"],
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
@@ -556,7 +558,7 @@ pub async fn describe(
 /// host alone says too little: a page on a site that hosts anybody's pages
 /// is not that site. A client listening on the person's own machine is said
 /// to be exactly that.
-fn answer_address(redirect_uri: &str) -> String {
+pub(crate) fn answer_address(redirect_uri: &str) -> String {
     let Ok(url) = url::Url::parse(redirect_uri) else {
         return String::new();
     };
@@ -770,57 +772,64 @@ pub async fn token(
         )
     };
 
-    // Who the token would be for, and under which role, as the grant says.
-    let (client_id, user_id, granted_role, session_issued_at) = match field("grant_type") {
-        "authorization_code" => {
-            let grant = match clients::redeem_code(&database, field("code")).await {
-                Ok(Some(grant)) => grant,
-                Ok(None) => return invalid_grant(),
-                Err(error) => return failed(error),
-            };
-            if grant.client_id != field("client_id")
-                || grant.redirect_uri != field("redirect_uri")
-                || !pkce_matches(field("code_verifier"), &grant.code_challenge)
-            {
-                return invalid_grant();
-            }
-            // A code is an approval given under the sessions the person had
-            // then. One given before those sessions were ended — a password
-            // changed in the minute between — is as dead as they are. The
-            // row's own trigger deletes such a code; this is the same rule
-            // for one that reached the table some other way.
-            (
-                grant.client_id,
-                grant.user_id,
-                grant.user_role,
-                grant.session_issued_at,
-            )
-        }
-        "refresh_token" => {
-            let refresh =
-                match clients::redeem_refresh_token(&database, field("refresh_token")).await {
-                    Ok(Some(refresh)) => refresh,
+    // Who the token would be for, and under which role, as the grant says —
+    // and, for a refresh, which connection it continues. A code starts one
+    // once everything below agrees.
+    let (client_id, user_id, granted_role, session_issued_at, continuing, redirect_uri) =
+        match field("grant_type") {
+            "authorization_code" => {
+                let grant = match clients::redeem_code(&database, field("code")).await {
+                    Ok(Some(grant)) => grant,
                     Ok(None) => return invalid_grant(),
                     Err(error) => return failed(error),
                 };
-            if refresh.client_id != field("client_id") {
-                return invalid_grant();
+                if grant.client_id != field("client_id")
+                    || grant.redirect_uri != field("redirect_uri")
+                    || !pkce_matches(field("code_verifier"), &grant.code_challenge)
+                {
+                    return invalid_grant();
+                }
+                // A code is an approval given under the sessions the person had
+                // then. One given before those sessions were ended — a password
+                // changed in the minute between — is as dead as they are. The
+                // row's own trigger deletes such a code; this is the same rule
+                // for one that reached the table some other way.
+                (
+                    grant.client_id,
+                    grant.user_id,
+                    grant.user_role,
+                    grant.session_issued_at,
+                    None,
+                    grant.redirect_uri,
+                )
             }
-            (
-                refresh.client_id,
-                refresh.user_id,
-                refresh.user_role,
-                refresh.session_issued_at,
-            )
-        }
-        _ => {
-            return oauth_error(
-                StatusCode::BAD_REQUEST,
-                "unsupported_grant_type",
-                "this server exchanges an authorization code or a refresh token",
-            );
-        }
-    };
+            "refresh_token" => {
+                let refresh =
+                    match clients::redeem_refresh_token(&database, field("refresh_token")).await {
+                        Ok(Some(refresh)) => refresh,
+                        Ok(None) => return invalid_grant(),
+                        Err(error) => return failed(error),
+                    };
+                if refresh.client_id != field("client_id") {
+                    return invalid_grant();
+                }
+                (
+                    refresh.client_id,
+                    refresh.user_id,
+                    refresh.user_role,
+                    refresh.session_issued_at,
+                    Some(refresh.grant_id),
+                    String::new(),
+                )
+            }
+            _ => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "unsupported_grant_type",
+                    "this server exchanges an authorization code or a refresh token",
+                );
+            }
+        };
 
     // The grant is a note that somebody approved; the session is for the
     // person as their row stands now. Blocked, gone, given another role, or
@@ -856,29 +865,45 @@ pub async fn token(
     }
     auth.throttle.forgive(&client_key, now);
 
+    let grant_id = match continuing {
+        Some(grant_id) => grant_id,
+        None => match clients::create_grant(
+            &database,
+            &clients::Approval {
+                client_id: &client_id,
+                user_id: &user.user_id,
+                user_role: &granted_role,
+                redirect_uri: &redirect_uri,
+                code_challenge: "",
+                session_issued_at,
+            },
+        )
+        .await
+        {
+            Ok(grant_id) => grant_id,
+            Err(error) => return failed(error),
+        },
+    };
     let refresh_token = flow::random_urlsafe(32);
-    if let Err(error) = clients::issue_refresh_token(
-        &database,
-        &refresh_token,
-        &client_id,
-        &user.user_id,
-        &granted_role,
-        session_issued_at,
-    )
-    .await
-    {
+    if let Err(error) = clients::issue_refresh_token(&database, &refresh_token, &grant_id).await {
         return failed(error);
     }
     auth.standings.forget(&user.user_id);
-    // Said in the session itself that it is an application's: it does
-    // everything the person's does except what only the person may.
+    // Said in the session itself that it is an application's, under which
+    // connection: it does everything the person's does except what only the
+    // person may, and it ends with the connection.
+    let lifetime = auth.config.application_session_seconds;
     let access_token = super::session_token(
         &state,
         auth,
         &user,
         &granted_role,
         super::issue_time(&user),
-        Some(&client_id),
+        Some(&super::session::Application {
+            client: &client_id,
+            grant: &grant_id,
+            lifetime,
+        }),
     )
     .await;
     (
@@ -887,11 +912,84 @@ pub async fn token(
         axum::Json(json!({
             "access_token": access_token,
             "token_type": "Bearer",
-            "expires_in": auth.config.session_seconds,
+            "expires_in": lifetime,
             "refresh_token": refresh_token,
         })),
     )
         .into_response()
+}
+
+/// `POST /oauth/revoke` (RFC 7009) — an application signs itself out.
+///
+/// It hands back its refresh token or its access token, and the connection the
+/// token belongs to ends whole: every refresh token in its line, and the
+/// sessions already issued under it, which are refused from the next request
+/// on. Only the client the connection was issued to can end it this way.
+///
+/// The answer is `200` for anything that is not a known client's mistake —
+/// a token already dead, another client's, not a token at all — because
+/// telling them apart would make this an oracle for which tokens are good
+/// (§2.2). A client nobody registered is refused (§2.2.1, `invalid_client`).
+pub async fn revoke(
+    State(state): State<SharedState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let field = |name: &str| form.get(name).map(String::as_str).unwrap_or("");
+    let unavailable = || {
+        oauth_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "the revocation could not be recorded; the token still stands — try again",
+        )
+    };
+    let Some(database) = super::database(&state).await else {
+        return unavailable();
+    };
+    let client_id = match field("client_id").parse::<uuid::Uuid>() {
+        Ok(id) => match clients::find(&database, &id).await {
+            Ok(Some(client)) => client.client_id,
+            Ok(None) => {
+                return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "unknown client");
+            }
+            Err(error) => {
+                tracing::error!(target: LOG, "a client could not be read: {error}");
+                return unavailable();
+            }
+        },
+        Err(_) => return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "unknown client"),
+    };
+    let token = field("token");
+    // An access token is one of this engine's sessions, verified as any is;
+    // anything else is looked up as a refresh token.
+    let ended = if super::session::issued_here(&auth.config, token)
+        && auth.verifier.session(token, None, false).is_ok()
+    {
+        match super::session::unverified_claims(token).and_then(|claims| {
+            claims
+                .get("grant_id")
+                .and_then(Json::as_str)
+                .map(str::to_string)
+        }) {
+            Some(grant_id) => clients::revoke_grant(&database, &grant_id, &client_id).await,
+            None => Ok(None),
+        }
+    } else {
+        clients::revoke_by_refresh_token(&database, token, &client_id).await
+    };
+    match ended {
+        // This replica stops answering the connection's sessions now; any
+        // other learns within the few seconds it remembers a connection for.
+        Ok(Some(grant_id)) => auth.grants.forget(&grant_id),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(target: LOG, "a revocation could not be recorded: {error}");
+            return unavailable();
+        }
+    }
+    (StatusCode::OK, [no_store()], axum::Json(json!({}))).into_response()
 }
 
 #[cfg(test)]

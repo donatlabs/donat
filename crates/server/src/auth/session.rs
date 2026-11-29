@@ -52,15 +52,32 @@ pub fn claims(
 /// was sent as a cookie.
 const CLIENT_CLAIM: &str = "client_id";
 
-/// [`claims`], for a session handed to the application `client` when there is
-/// one.
+/// The claim naming the connection a session handed to an application belongs
+/// to: one approval, and every token issued under it. Ending the connection —
+/// the application handing its token back, or the person ending it from their
+/// account — ends the sessions that carry it on the next request, not when
+/// they would have expired.
+const GRANT_CLAIM: &str = "grant_id";
+
+/// A session handed to an application: which one, under which connection, and
+/// for how long.
+#[derive(Debug, Clone, Copy)]
+pub struct Application<'a> {
+    pub client: &'a str,
+    pub grant: &'a str,
+    /// Seconds. Shorter than a browser's day by default: an application renews
+    /// with its refresh token, and a token copied out of one is worth an hour.
+    pub lifetime: u64,
+}
+
+/// [`claims`], for a session handed to an application when there is one.
 pub fn claims_for(
     config: &AuthConfig,
     user: &User,
     role: &str,
     tenancy_variable: Option<&str>,
     issued_at: u64,
-    client: Option<&str>,
+    application: Option<&Application<'_>>,
 ) -> Json {
     let mut variables = json!({
         // One role, so there is nothing to select between and nothing a
@@ -73,7 +90,7 @@ pub fn claims_for(
         "iss": config.public_url,
         "sub": user.user_id,
         "iat": issued_at,
-        "exp": issued_at + config.session_seconds,
+        "exp": issued_at + application.map_or(config.session_seconds, |app| app.lifetime),
     });
     if let Some(tenant) = &user.tenant_id {
         // Said twice: once where permissions read it, and once under a fixed
@@ -87,8 +104,9 @@ pub fn claims_for(
     if let Some(email) = &user.user_email {
         claims["email"] = json!(email);
     }
-    if let Some(client) = client {
-        claims[CLIENT_CLAIM] = json!(client);
+    if let Some(application) = application {
+        claims[CLIENT_CLAIM] = json!(application.client);
+        claims[GRANT_CLAIM] = json!(application.grant);
     }
     claims[CLAIMS_NAMESPACE] = variables;
     claims
@@ -105,19 +123,19 @@ pub fn mint(
     mint_for(config, user, role, tenancy_variable, issued_at, None)
 }
 
-/// Sign a session for `user` under `role`, handed to the application `client`
-/// when there is one.
+/// Sign a session for `user` under `role`, handed to an application when
+/// there is one.
 pub fn mint_for(
     config: &AuthConfig,
     user: &User,
     role: &str,
     tenancy_variable: Option<&str>,
     issued_at: u64,
-    client: Option<&str>,
+    application: Option<&Application<'_>>,
 ) -> String {
     jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-        &claims_for(config, user, role, tenancy_variable, issued_at, client),
+        &claims_for(config, user, role, tenancy_variable, issued_at, application),
         &jsonwebtoken::EncodingKey::from_secret(config.session_key()),
     )
     .expect("an HS256 token over a JSON object always encodes")
@@ -162,6 +180,8 @@ pub struct Issued {
     /// The application this session was handed to, or `None` for one a
     /// person signed in for themselves.
     pub client: Option<String>,
+    /// The connection an application's session belongs to.
+    pub grant: Option<String>,
 }
 
 impl Issued {
@@ -179,11 +199,18 @@ impl Issued {
             issued_at: claims.get("iat")?.as_i64()?,
             // Present in any form, it is an application's: a claim that is
             // there and unreadable is not read as absent.
-            client: claims.get(CLIENT_CLAIM).map(|client| match client {
-                Json::String(client) => client.clone(),
-                other => other.to_string(),
-            }),
+            client: claims.get(CLIENT_CLAIM).map(text_of),
+            grant: claims.get(GRANT_CLAIM).map(text_of),
         })
+    }
+}
+
+/// A claim as text, whatever shape it arrived in: a claim that is there and
+/// unreadable is not read as absent.
+fn text_of(value: &Json) -> String {
+    match value {
+        Json::String(text) => text.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -201,6 +228,39 @@ pub fn still_stands(issued: &Issued, standing: Option<&Standing>) -> bool {
         && standing.user_role.as_deref() == Some(issued.role.as_str())
         && standing.tenant_id == issued.tenant
         && issued.issued_at >= standing.sessions_valid_after
+}
+
+/// What this replica recently learned about connections: whether each still
+/// stands. Reused for as long as a row's standing is, and dropped at once for a
+/// connection this replica ended itself.
+#[derive(Default)]
+pub struct Grants {
+    recent: Mutex<HashMap<String, (Instant, bool)>>,
+}
+
+impl Grants {
+    pub fn recent(&self, grant_id: &str) -> Option<bool> {
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent
+            .get(grant_id)
+            .filter(|(at, _)| at.elapsed() < STANDING_TTL)
+            .map(|(_, stands)| *stands)
+    }
+
+    pub fn remember(&self, grant_id: &str, stands: bool) {
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        if recent.len() >= STANDING_CAPACITY {
+            recent.clear();
+        }
+        recent.insert(grant_id.to_string(), (Instant::now(), stands));
+    }
+
+    pub fn forget(&self, grant_id: &str) {
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(grant_id);
+    }
 }
 
 /// How long one answer about a row is reused.
@@ -448,6 +508,7 @@ mod tests {
             tenant: tenant.map(str::to_string),
             issued_at: at,
             client: None,
+            grant: None,
         }
     }
 
@@ -464,18 +525,33 @@ mod tests {
         let own = Issued::from_verified(&theirs, "operator").expect("a session");
         assert_eq!(own.client, None);
 
+        let issued_at = now();
         let handed = mint_for(
             &config,
             &user(),
             "operator",
             None,
-            now(),
-            Some("0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11"),
+            issued_at,
+            Some(&Application {
+                client: "0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11",
+                grant: "6f1d2b6e-0c4e-4a51-9b9b-0b6f0c1e2d3a",
+                lifetime: 600,
+            }),
         );
         let application = Issued::from_verified(&handed, "operator").expect("a session");
         assert_eq!(
             application.client.as_deref(),
             Some("0b5c2f0e-7a0e-4f0c-9d55-0d6c1f3d7a11")
+        );
+        assert_eq!(
+            application.grant.as_deref(),
+            Some("6f1d2b6e-0c4e-4a51-9b9b-0b6f0c1e2d3a")
+        );
+        assert_eq!(own.grant, None);
+        // It lives as long as an application's session does, not a browser's.
+        assert_eq!(
+            unverified_claims(&handed).expect("claims")["exp"].as_u64(),
+            Some(issued_at + 600)
         );
         // Otherwise the same session: the same person, the same role, and the
         // ordinary verifier takes it.

@@ -25,6 +25,10 @@ pub const SECURE_SESSION_COOKIE: &str = "__Host-donat_session";
 const MIN_SESSION_KEY_BYTES: usize = 32;
 
 const DEFAULT_SESSION_SECONDS: u64 = 24 * 60 * 60;
+/// What a session handed to an application lives by default. An application
+/// renews with its refresh token without asking anybody, so its session can be
+/// short: a token copied out of one is worth an hour, not a day.
+const DEFAULT_APPLICATION_SESSION_SECONDS: u64 = 60 * 60;
 const MIN_SESSION_SECONDS: u64 = 60;
 const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
 
@@ -39,6 +43,7 @@ pub const PASSWORD_MAX_LENGTH: usize = 1024;
 const VARIABLES: &[&str] = &[
     "DONAT_AUTH_PUBLIC_URL",
     "DONAT_AUTH_SESSION_DURATION",
+    "DONAT_AUTH_APPLICATION_SESSION_DURATION",
     "DONAT_AUTH_PASSWORD",
     "DONAT_AUTH_PASSWORD_MIN_LENGTH",
     "DONAT_AUTH_SIGNUP_ROLE",
@@ -91,6 +96,8 @@ pub struct AuthConfig {
     session_key: String,
     /// How long a session lasts.
     pub session_seconds: u64,
+    /// Seconds a session handed to an application (an MCP client) lives.
+    pub application_session_seconds: u64,
     /// Signing in with an email address and a password, when it is a way in.
     pub password: Option<PasswordPolicy>,
     /// The role somebody who registers themselves gets. Absent, nobody can.
@@ -266,6 +273,15 @@ impl AuthConfig {
             })?,
             None => DEFAULT_SESSION_SECONDS,
         };
+        let application_session_seconds = match get("DONAT_AUTH_APPLICATION_SESSION_DURATION") {
+            Some(raw) => parse_duration(&raw).ok_or_else(|| {
+                AuthConfigError(format!(
+                    "DONAT_AUTH_APPLICATION_SESSION_DURATION must be a duration such as \"1h\" \
+                     or \"15m\" between {MIN_SESSION_SECONDS}s and 30d, not {raw:?}"
+                ))
+            })?,
+            None => DEFAULT_APPLICATION_SESSION_SECONDS,
+        };
 
         let mut providers = Vec::new();
         if let Some(provider) = google(&get)? {
@@ -411,6 +427,7 @@ impl AuthConfig {
             public_url,
             session_key,
             session_seconds,
+            application_session_seconds,
             password: password_on.then_some(PasswordPolicy { min_length }),
             signup_role,
             recovery,
@@ -909,6 +926,7 @@ mod tests {
         assert!(config.cookie_secure);
         assert_eq!(config.cookie, "__Host-donat_session");
         assert_eq!(config.session_seconds, 24 * 60 * 60);
+        assert_eq!(config.application_session_seconds, 60 * 60);
         assert_eq!(config.password, Some(PasswordPolicy { min_length: 8 }));
         assert_eq!(config.signup_role, None);
         assert!(!config.recovery);

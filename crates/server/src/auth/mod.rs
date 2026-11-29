@@ -53,6 +53,7 @@ pub struct Auth {
     verifier: JwtConfig,
     throttle: throttle::Throttle,
     standings: session::Standings,
+    pub(crate) grants: session::Grants,
 }
 
 impl Auth {
@@ -62,6 +63,7 @@ impl Auth {
             config,
             throttle: throttle::Throttle::default(),
             standings: session::Standings::default(),
+            grants: session::Grants::default(),
         })
     }
 }
@@ -202,6 +204,36 @@ pub async fn resolve(
     if !session::still_stands(&issued, standing.as_ref()) {
         return Some(Err(session_ended()));
     }
+    // A session handed to an application ends with its connection.
+    if let Some(grant_id) = &issued.grant {
+        let stands = match auth.grants.recent(grant_id) {
+            Some(stands) => stands,
+            None => {
+                let looked_up = match state.default_pool().await {
+                    Some(pool) => match pool.get().await {
+                        Ok(client) => clients::grant_stands(&client, grant_id)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                    None => Err("no Postgres default source".to_string()),
+                };
+                match looked_up {
+                    Ok(stands) => {
+                        auth.grants.remember(grant_id, stands);
+                        stands
+                    }
+                    Err(error) => {
+                        tracing::error!(target: LOG, "a connection could not be checked: {error}");
+                        return Some(Err(session_ended()));
+                    }
+                }
+            }
+        };
+        if !stands {
+            return Some(Err(session_ended()));
+        }
+    }
     Some(Ok(OwnSession {
         role: verified.role,
         vars: verified.vars,
@@ -335,15 +367,15 @@ pub(crate) fn issue_time(user: &User) -> u64 {
     now_seconds().max(u64::try_from(user.sessions_valid_from).unwrap_or(0))
 }
 
-/// Mint a session for `user` under `role`: the token itself. `client` names
-/// the application it is handed to, when it is handed to one.
+/// Mint a session for `user` under `role`: the token itself, handed to an
+/// application when `application` says which.
 pub(crate) async fn session_token(
     state: &SharedState,
     auth: &Auth,
     user: &User,
     role: &str,
     issued_at: u64,
-    client: Option<&str>,
+    application: Option<&session::Application<'_>>,
 ) -> String {
     let tenancy_variable = state
         .engine_snapshot()
@@ -358,7 +390,7 @@ pub(crate) async fn session_token(
         role,
         tenancy_variable.as_deref(),
         issued_at,
-        client,
+        application,
     )
 }
 
@@ -1135,6 +1167,95 @@ pub async fn logout_everywhere(State(state): State<SharedState>, headers: Header
         ],
     )
         .into_response()
+}
+
+/// `GET /auth/applications` — the applications the caller has connected.
+///
+/// Each is one approval: what the application calls itself, where its answers
+/// went, when it was connected and when it last renewed. The person at their
+/// own browser only ([`person`]): an application does not get to read which
+/// others its person trusts.
+pub async fn applications(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let Some(own) = person(&state, auth, &headers).await else {
+        return refusal(
+            StatusCode::UNAUTHORIZED,
+            "not_signed_in",
+            "sign in to see the applications connected to this account",
+        );
+    };
+    let Some(client) = database(&state).await else {
+        return unavailable();
+    };
+    match clients::connections(&client, &own.user_id).await {
+        Ok(connections) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::Json(json!({
+                "applications": connections
+                    .iter()
+                    .map(|connection| json!({
+                        "id": connection.grant_id,
+                        "client_name": connection.client_name,
+                        "redirect_address": oauth::answer_address(&connection.redirect_uri),
+                        "connected_at": connection.connected_at,
+                        "last_used_at": connection.last_used_at,
+                    }))
+                    .collect::<Vec<_>>(),
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(target: LOG, "connections could not be read: {error}");
+            unavailable()
+        }
+    }
+}
+
+/// `DELETE /auth/applications/{id}` — end one connected application.
+///
+/// Its refresh tokens go, and the sessions it holds are refused from the next
+/// request on. The caller's own connections only; another person's id is
+/// answered as one that does not exist.
+pub async fn end_application(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return not_configured();
+    };
+    let Some(own) = person(&state, auth, &headers).await else {
+        return refusal(
+            StatusCode::UNAUTHORIZED,
+            "not_signed_in",
+            "sign in to end an application's connection",
+        );
+    };
+    let Some(client) = database(&state).await else {
+        return unavailable();
+    };
+    match clients::end_connection(&client, &id, &own.user_id).await {
+        Ok(true) => {
+            auth.grants.forget(&id);
+            (
+                StatusCode::NO_CONTENT,
+                [(header::CACHE_CONTROL, "no-store")],
+            )
+                .into_response()
+        }
+        Ok(false) => refusal(
+            StatusCode::NOT_FOUND,
+            "application_not_found",
+            "no such application is connected to this account",
+        ),
+        Err(error) => {
+            tracing::error!(target: LOG, "a connection could not be ended: {error}");
+            unavailable()
+        }
+    }
 }
 
 /// `POST /auth/logout` — the same, for a page that asks rather than navigates.

@@ -1370,6 +1370,11 @@ async fn main() -> anyhow::Result<()> {
             .route(
                 "/auth/logout/everywhere",
                 small(post(auth::logout_everywhere)),
+            )
+            .route("/auth/applications", bounded(get(auth::applications)))
+            .route(
+                "/auth/applications/{id}",
+                bounded(axum::routing::delete(auth::end_application)),
             );
         if auth.config.password.is_some() {
             app = app
@@ -1412,7 +1417,8 @@ async fn main() -> anyhow::Result<()> {
                     small(get(oauth::authorize).post(oauth::approve)),
                 )
                 .route("/oauth/client", bounded(get(oauth::describe)))
-                .route("/oauth/token", small(post(oauth::token)));
+                .route("/oauth/token", small(post(oauth::token)))
+                .route("/oauth/revoke", small(post(oauth::revoke)));
         }
     }
     // Data APIs are mounted only when enabled (deploy-time flag); a disabled

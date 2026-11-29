@@ -154,53 +154,80 @@ pub async fn redeem_code(
     }))
 }
 
-/// Record a refresh token for one client acting for one person.
+/// Record a connection: one approval, redeemed. Answers its id, which every
+/// refresh token in its line and every session issued under it carries.
+pub async fn create_grant(
+    client: &deadpool_postgres::Client,
+    approval: &Approval<'_>,
+) -> Result<String, tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "insert into donat.auth_grant \
+               (client_id, user_id, user_role, redirect_uri, session_issued_at) \
+             values ($1::text::uuid, $2, $3, $4, $5) returning grant_id::text",
+            &[
+                &approval.client_id,
+                &approval.user_id,
+                &approval.user_role,
+                &approval.redirect_uri,
+                &approval.session_issued_at,
+            ],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// Record a refresh token in a connection's line.
 pub async fn issue_refresh_token(
     client: &deadpool_postgres::Client,
     token: &str,
-    client_id: &str,
-    user_id: &str,
-    user_role: &str,
-    session_issued_at: i64,
+    grant_id: &str,
 ) -> Result<(), tokio_postgres::Error> {
     client
         .execute(
-            "insert into donat.auth_refresh_token \
-               (token_hash, client_id, user_id, user_role, session_issued_at) \
-             values ($1, $2::text::uuid, $3, $4, $5)",
-            &[
-                &stored_form(token),
-                &client_id,
-                &user_id,
-                &user_role,
-                &session_issued_at,
-            ],
+            "insert into donat.auth_refresh_token (token_hash, grant_id) \
+             values ($1, $2::text::uuid)",
+            &[&stored_form(token), &grant_id],
         )
         .await?;
     Ok(())
 }
 
-/// What a refresh token stood for.
+/// What a refresh token stood for: its connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refresh {
+    pub grant_id: String,
     pub client_id: String,
     pub user_id: String,
     pub user_role: String,
-    /// When the session that approved the first of its line was issued; see
+    /// When the session that approved the connection was issued; see
     /// [`Grant::session_issued_at`].
     pub session_issued_at: i64,
 }
 
-/// Redeem a refresh token: delete it, and answer with what it stood for.
-/// Single-use, like a code — its successor is issued by the caller.
+/// Redeem a refresh token: delete it, note that its connection was used, and
+/// answer with what the connection stands for. Single-use, like a code — its
+/// successor is issued by the caller.
+///
+/// A token already redeemed is simply not found, and refuses only itself: two
+/// windows of one client share a stored token, and the one that renews second
+/// presents what the first already rotated before it recovers from the shared
+/// copy. Ending the connection over that would sign the person out of every
+/// window. A connection ends when it is revoked, not when it is replayed.
 pub async fn redeem_refresh_token(
     client: &deadpool_postgres::Client,
     token: &str,
 ) -> Result<Option<Refresh>, tokio_postgres::Error> {
     let row = client
         .query_opt(
-            "delete from donat.auth_refresh_token where token_hash = $1 and expires_at > now() \
-             returning client_id::text, user_id, user_role, session_issued_at",
+            "with spent as ( \
+               delete from donat.auth_refresh_token \
+               where token_hash = $1 and expires_at > now() returning grant_id \
+             ) \
+             update donat.auth_grant g set last_used_at = now() from spent \
+             where g.grant_id = spent.grant_id \
+             returning g.grant_id::text, g.client_id::text, g.user_id, g.user_role, \
+                       g.session_issued_at",
             &[&stored_form(token)],
         )
         .await?;
@@ -211,11 +238,126 @@ pub async fn redeem_refresh_token(
         )
         .await?;
     Ok(row.map(|row| Refresh {
-        client_id: row.get(0),
-        user_id: row.get(1),
-        user_role: row.get(2),
-        session_issued_at: row.get(3),
+        grant_id: row.get(0),
+        client_id: row.get(1),
+        user_id: row.get(2),
+        user_role: row.get(3),
+        session_issued_at: row.get(4),
     }))
+}
+
+/// Whether a connection still stands.
+pub async fn grant_stands(
+    client: &deadpool_postgres::Client,
+    grant_id: &str,
+) -> Result<bool, tokio_postgres::Error> {
+    let Ok(grant_id) = grant_id.parse::<uuid::Uuid>() else {
+        return Ok(false);
+    };
+    let row = client
+        .query_one(
+            "select exists (select 1 from donat.auth_grant where grant_id = $1::text::uuid)",
+            &[&grant_id.to_string()],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// End the connection a refresh token belongs to, if it belongs to
+/// `client_id`. Answers the connection it ended, for the caller to forget —
+/// never for the client to be told.
+pub async fn revoke_by_refresh_token(
+    client: &deadpool_postgres::Client,
+    token: &str,
+    client_id: &str,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let row = client
+        .query_opt(
+            "delete from donat.auth_grant g using donat.auth_refresh_token t \
+             where t.token_hash = $1 and g.grant_id = t.grant_id \
+               and g.client_id = $2::text::uuid \
+             returning g.grant_id::text",
+            &[&stored_form(token), &client_id],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+/// End a connection by its id, if it belongs to `client_id`.
+pub async fn revoke_grant(
+    client: &deadpool_postgres::Client,
+    grant_id: &str,
+    client_id: &str,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let Ok(grant_id) = grant_id.parse::<uuid::Uuid>() else {
+        return Ok(None);
+    };
+    let row = client
+        .query_opt(
+            "delete from donat.auth_grant \
+             where grant_id = $1::text::uuid and client_id = $2::text::uuid \
+             returning grant_id::text",
+            &[&grant_id.to_string(), &client_id],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+/// One of a person's connections, as their account shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub grant_id: String,
+    pub client_name: Option<String>,
+    pub redirect_uri: String,
+    /// RFC 3339, UTC.
+    pub connected_at: String,
+    pub last_used_at: String,
+}
+
+/// The connections `user_id` holds, newest first.
+pub async fn connections(
+    client: &deadpool_postgres::Client,
+    user_id: &str,
+) -> Result<Vec<Connection>, tokio_postgres::Error> {
+    let rows = client
+        .query(
+            "select g.grant_id::text, c.client_name, g.redirect_uri, \
+                    to_char(g.created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+                    to_char(g.last_used_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+             from donat.auth_grant g join donat.auth_client c using (client_id) \
+             where g.user_id = $1 order by g.created_at desc",
+            &[&user_id],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| Connection {
+            grant_id: row.get(0),
+            client_name: row.get(1),
+            redirect_uri: row.get(2),
+            connected_at: row.get(3),
+            last_used_at: row.get(4),
+        })
+        .collect())
+}
+
+/// End one of `user_id`'s connections. `false` when there is no such
+/// connection of theirs.
+pub async fn end_connection(
+    client: &deadpool_postgres::Client,
+    grant_id: &str,
+    user_id: &str,
+) -> Result<bool, tokio_postgres::Error> {
+    let Ok(grant_id) = grant_id.parse::<uuid::Uuid>() else {
+        return Ok(false);
+    };
+    let ended = client
+        .execute(
+            "delete from donat.auth_grant where grant_id = $1::text::uuid and user_id = $2",
+            &[&grant_id.to_string(), &user_id],
+        )
+        .await?;
+    Ok(ended > 0)
 }
 
 #[cfg(test)]
