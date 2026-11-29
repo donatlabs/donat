@@ -36,6 +36,16 @@ row, and also against its own row: present, not revoked (or still inside a
 rotation's grace period), not expired, and its role still declared — the
 answer remembered a few seconds per replica, like a person's standing.
 
+**A key outlives nothing the person ended.** Issuing or rotating one checks
+the asking session again against the person's row as it is read for the key —
+not only against what the replica remembered a few seconds ago — and the key
+is written by a statement that locks the row and finds the session still
+standing. Without both, a cookie whose session was ended on another replica
+could, inside that memory, be turned into a key with a fresh issue time. A
+replica that revokes or rotates a key forgets it under the id its claim
+carries, however the request spelled it, and a lookup already under way when
+it forgot does not bring the old answer back.
+
 **A key is never the person.** Like an application's session it cannot do
 what only the person at their own browser may: issue, list, rotate or revoke
 keys, approve an application or a device, list or end connections, sign out

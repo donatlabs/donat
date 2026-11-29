@@ -57,6 +57,21 @@ And the person's row changing, through the trigger 018 already had.
 **A replay refuses only itself.** A used refresh token is not found and
 answers `invalid_grant`; the chain lives on. Only a revocation ends it.
 
+**A connection is written only while its approval still stands.** The grant
+is inserted by a statement that locks the person's row and finds it not
+blocked, in the role approved, and with no sessions ended since the approving
+session was issued — so a password change committed between the token
+endpoint's read and its write refuses the connection, rather than being
+outlived by a row its trigger ran too early to delete. A session naming an
+application and no connection (the shape before this decision) is refused.
+A client is handed refresh tokens only if it registered for `refresh_token`,
+and uses only the grants it registered for (`unauthorized_client`).
+Revocation is bounded per client address like every OAuth route.
+
+**A connection nothing can renew is gone.** One with no live refresh token,
+last used more than thirty days ago, is swept when the person's list is read
+or another connection of theirs is recorded, and is never listed.
+
 **An application's session lives an hour.** A browser keeps its day
 (`DONAT_AUTH_SESSION_DURATION`); a session handed to an application defaults
 to one hour (`DONAT_AUTH_APPLICATION_SESSION_DURATION`). An application

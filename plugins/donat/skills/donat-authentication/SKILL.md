@@ -317,9 +317,12 @@ changed). So:
   *write* that header rather than pass a client's own through: registration
   and the token endpoint are open to anybody and counted per client address.
 - **An agent with no browser** (on a server, over SSH, in CI) signs in with a
-  code: it registers for the device grant, shows `XXXX-XXXX`, and the person
-  types it at `/device` in the panel on any device where they are signed in
-  (RFC 8628). Nothing to configure.
+  code (RFC 8628): it registers for the device grant — and for
+  `refresh_token` too, or it is handed no refresh token — and shows
+  `XXXX-XXXX`. The engine serves the whole flow; the screen the person types
+  the code into is the panel's `/device` page, which a panel has to provide.
+  Until yours does, the person approves from a browser where they are signed
+  in, with `POST /oauth/device` and `{"user_code": "XXXX-XXXX", "approve": true}`.
 - **A program with no person in front of it** uses an access key: a person
   issues one for themselves on their account (`POST /auth/keys`), or an
   operator issues one for a service account at deploy time
@@ -328,9 +331,15 @@ changed). So:
   signed for that row's one role, with an expiry (1–365 days), rotation with a
   grace period, and revocation; it ends when its person's sessions end. Give
   the service account a role granted exactly what the job needs.
+  `donat auth set-password` ends the row's sessions, keys and connections too,
+  and a stand that runs it on every `docker compose up` does that to its
+  operator at every start — so issue keys for a separate service-account row,
+  never for the operator a stand re-passwords.
 - **To admit only named clients**, set `DONAT_AUTH_ALLOWED_CLIENTS` to the
   redirect-address prefixes you trust (and `device` for code sign-in);
-  registration and every later use check it.
+  registration and every later use check it — the consent screen, the device
+  page, and the token endpoint, so a client the list stops naming can no
+  longer renew or collect a code either.
 - A client that cannot do any of this still works the old way: send a session
   as `Authorization: Bearer`.
 

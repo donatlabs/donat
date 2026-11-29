@@ -34,9 +34,11 @@ host exactly, port where named, path at a `/` boundary after normalisation —
 so `https://claude.ai` admits no `claude.ai.evil.com`. Unset, registration is
 open as before. Set, it is checked at registration and again at every use
 (the authorization endpoint, the consent screen's description and decision,
-device authorization), so a client registered before the list existed is
-refused afterwards, in place. Connections that already exist are not ended by
-changing the list; a person ends them, or the deployment ends them all.
+device authorization, the device page, and the token endpoint for a code, a
+device poll and a refresh alike), so a client registered before the list
+existed is refused afterwards, in place, and stops renewing. A connection
+that already exists is not deleted by changing the list, but it cannot renew:
+the session it holds lives out its hour, and then it is over.
 
 **`donat.auth_event` is a journal of sign-ins, a table under ordinary
 permissions.** The engine appends one row per sign-in, failed sign-in (with
@@ -45,11 +47,17 @@ everywhere, recovery link actually recorded, invitation accepted, connection
 made, ended or revoked, device approved or denied, key issued, rotated or
 revoked — never per request or per token refresh, and never a password,
 token, code or key. Writes are best-effort and off the request's path: a
-journal that cannot be written fails nothing. Throttled attempts are
-journaled at most once a window per address and client, because a throttle
-that wrote a row per refusal would hand anybody a way to fill a table. A
-deployment reads it the way it reads anything: the default stack tracks it
-read-only for `operator`, with a test beside it proving nobody else sees it.
+journal that cannot be written fails nothing. What anybody can cause is
+journaled a bounded number of times: a sign-in refused for its credentials at
+most twenty times a window per client network, and a throttled attempt once a
+window per address typed and client, at most ten per network — where a
+network is an IPv4 address or an IPv6 /64, because an IPv6 client picks any
+address of its /64 — since a journal that wrote a row per refusal would hand
+anybody a way to fill a table. What was typed into the address field is kept
+only if it is shaped like an address; anything else (a password typed in the
+wrong field) is recorded as "not an address". A deployment reads it the way
+it reads anything: the default stack tracks it read-only for `operator`, with
+a test beside it proving nobody else sees it.
 
 ## Alternatives
 
@@ -70,4 +78,5 @@ run.
 What we pay: the journal grows without a sweep (a deployment that needs a
 retention declares one); self-registration, the deploy-time commands and
 refused single sign-ons are not journaled yet; and a client allowlist changed
-after the fact stops new use, not connections already made.
+after the fact ends a connection already made only when its session next
+expires, up to an hour later.

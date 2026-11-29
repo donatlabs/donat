@@ -1209,8 +1209,9 @@ executed.
   its error code `weak_password`, and a breached password is a new code
   `breached_password`; the screening request goes through the engine's shared
   HTTP client, its base address is configurable and must be https or
-  loopback; a lookup that failed at sign-in is not recorded, so the next
-  sign-in tries again (upstream records the time either way); setting a
+  loopback; a lookup that failed at sign-in is recorded like one that was
+  made, as upstream records the time either way, so while the service is down
+  a person waits on it once a day rather than at every sign-in; setting a
   password clears the last-check time; a session that must change its password
   is refused everywhere but the password change, the session report and
   sign-out (upstream lists its own three routes), and a password set by an

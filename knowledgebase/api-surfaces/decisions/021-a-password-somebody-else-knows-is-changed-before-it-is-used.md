@@ -49,7 +49,13 @@ nothing else; `DONAT_AUTH_PASSWORD_BREACH_API` points it elsewhere (https or
 loopback). A found password is refused with `breached_password`. At sign-in
 the password is screened again at most once a day, and one found breached
 marks the row as above. Screening fails open: a lookup that cannot be made
-refuses nobody and fails no sign-in.
+refuses nobody and fails no sign-in — and is noted like one that was made, so
+while the service is down each person waits on it once a day, not at every
+sign-in.
+
+**A new password differs from the current one.** Changing a password into
+itself is refused (`same_password`), for every session: for the restricted
+one it would clear the mark and keep the password the operator knows.
 
 ## Alternatives
 
