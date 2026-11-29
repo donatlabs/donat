@@ -1,0 +1,61 @@
+---
+type: decision
+status: accepted
+date: 2026-11-29
+features:
+  - "[[operations]]"
+---
+
+# A credential may be a reference, read from a secret store at start-up
+
+## Context
+
+Every credential a deployment declares is named by an environment variable:
+`from_env`, `value_from_env`, `DONAT_DATABASE_URL`, the session key. A
+platform team keeps those values in a secret store (HashiCorp Vault first),
+not in a manifest. Without the engine's help it needs a sidecar or an
+operator to copy them into the environment, or a way to change every place
+the engine reads one.
+
+## Decision
+
+An environment variable whose value is a **secret reference** is replaced by
+the secret it names, once, at start-up (`crates/server/src/secrets.rs`):
+before the runtime starts a thread, and before anything reads the
+environment. Every declaration keeps working unchanged, `donat validate`
+reads the same references, and a reference that cannot be read stops the
+command. The refusal names the variable and the reference, never a value.
+
+**The first store is HashiCorp Vault KV v2:** `vault://<mount>/<path>#<key>`.
+The engine signs in with:
+
+- `VAULT_TOKEN`;
+- AppRole (`DONAT_VAULT_APPROLE_ROLE_ID`, `DONAT_VAULT_APPROLE_SECRET_ID`);
+- or its Kubernetes service account (`DONAT_VAULT_KUBERNETES_ROLE`).
+
+It connects at `VAULT_ADDR`, in `VAULT_NAMESPACE` when that is set. The URL
+layout, the namespace header and the AppRole login follow the reference
+recorded as `PORT-2026-033`.
+
+**Rotation is a restart.** A rolling restart, after the store changes,
+re-reads every reference. The environment of a running process is not
+written again, because that is not safe once other threads exist.
+
+## Alternatives
+
+- **A `value_from:` block on every credential field:** the same requirement
+  spelled in a dozen places, and every one of them a place to forget.
+- **Reading the store lazily, where each credential is used:** a credential
+  that cannot be read would fail on first use, long after the deploy gate
+  passed.
+- **Re-reading in a background loop:** every credential the engine holds
+  would need to be swappable. It is a later decision, if a store's lease is
+  shorter than a deployment's life.
+
+## Consequences
+
+- AWS Secrets Manager, Azure Key Vault and Google Secret Manager are further
+  schemes of the same reference. Each adds a sign-in and a read, never a
+  change to a declaration.
+- A secret is in the process environment for the life of the process, as one
+  given directly would be.

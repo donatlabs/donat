@@ -218,6 +218,11 @@ every request and the failed ones, the end-to-end latency histogram and its
 bucket bounds — follow the same commit's Prometheus integration, from files
 outside `litellm/enterprise/`; register entry `PORT-2026-032`.
 
+Reading a credential from HashiCorp Vault in `crates/server/src/secrets.rs` —
+the KV v2 URL layout, the namespace header and the AppRole login — follows the
+same commit's Vault secret manager, from a file outside `litellm/enterprise/`;
+register entry `PORT-2026-033`.
+
 - Copyright (c) 2023 Berri AI
 - License: MIT —
 

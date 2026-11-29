@@ -1636,6 +1636,28 @@ right: 2` — nothing was written) and
 - Green evidence: the same case, and `telemetry::tests` in donat-server.
 - Reviewer: pending
 
+### PORT-2026-033 — reading a credential from HashiCorp Vault
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/secret_managers/hashicorp_secret_manager.py:151-215 (AppRole
+  login), 276-330 (namespace header, KV v2 URL layout)
+  (SHA-256: 05eb8358695ac64a2a5aad460a96049bee10c957185f5bdd94f1cd77501b5ac3)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md (LiteLLM)
+- Destination: crates/server/src/secrets.rs
+- Adaptation: the KV v2 URL (`/v1/<mount>/data/<path>`), the
+  `X-Vault-Namespace` header and the AppRole login body and token path are
+  taken. Changed: a secret is named by a reference in the variable that holds
+  the credential (`vault://mount/path#key`) instead of by a lookup the
+  application makes; it is read once at start-up, before any thread exists,
+  and written into the environment; Kubernetes service-account login is added;
+  TLS-certificate login and token caching across calls are not taken (one
+  resolution per start); no secret value is ever put in a message.
+- Red test: donat-conformance
+  `secret_store::a_credential_is_read_from_vault_before_anything_reads_it`
+- Green evidence: the same suite (`secret_store::`), and `secrets::tests` in
+  donat-server.
+- Reviewer: pending
+
 ### Not ported
 
 Recorded so that nobody ports them by assuming they were missed:

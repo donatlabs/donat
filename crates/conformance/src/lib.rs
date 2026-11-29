@@ -3975,6 +3975,7 @@ mod tests {
             "rest_endpoints",
             "roles_inheritance",
             "rules",
+            "secret_store",
             "security",
             "sso_login",
             "subscriptions",

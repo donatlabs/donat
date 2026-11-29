@@ -278,6 +278,16 @@ outcome, their duration, MCP tool calls — on a port of its own
 it. Datadog and an OpenTelemetry Collector scrape the same endpoint. Logs are
 structured (`logFormat: json`) with the caller's `x-request-id` as a field.
 
+## Credentials from Vault
+
+Any credential's variable may hold a reference instead of the value:
+`vault://<mount>/<path>#<key>` (KV v2). The engine reads it once at start-up,
+before anything else, signing in with `VAULT_TOKEN`, AppRole
+(`DONAT_VAULT_APPROLE_ROLE_ID`, `DONAT_VAULT_APPROLE_SECRET_ID`) or its
+Kubernetes service account (`DONAT_VAULT_KUBERNETES_ROLE`), at `VAULT_ADDR`.
+A reference that cannot be read stops the pod — and the migration Job's
+`donat validate` — naming the variable. Rotation is a rolling restart.
+
 ## Values
 
 | Value | Default | Meaning |
