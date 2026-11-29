@@ -705,7 +705,7 @@ fn validate_mcp(mcp: &crate::types::McpMetadata) -> Result<(), String> {
 /// would be two tools an agent cannot tell apart — and the names are the
 /// engine's whether or not this deployment has a `context:` section yet.
 fn reserved_tool_name(name: &str) -> Result<(), String> {
-    if crate::knowledge::CONTEXT_TOOL_NAMES.contains(&name) {
+    if crate::knowledge::is_context_tool_name(name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's context tools"
         ));
@@ -791,7 +791,7 @@ fn validate_mcp_references(metadata: &Metadata) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    crate::knowledge::validate_store_query_references(metadata)
 }
 
 fn action_output_has_relationships(
@@ -2097,6 +2097,319 @@ table_tools:
                 "get_context"
             ]
         );
+    }
+
+    /// What `mcp.yaml` is refused with when its `context:` section is `context`.
+    fn context_refusal(context: &str, extra: &[(&str, &str)]) -> String {
+        let root = tempdir("store_query");
+        app_dir(&root, context, extra);
+        match load_metadata_dir(&root).expect_err("the section must be refused") {
+            LoadError::Mcp { path, message } => {
+                assert_eq!(path, root.join("mcp.yaml"));
+                message
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn store_query_section_loads_with_defaults() {
+        let root = tempdir("store_query_defaults");
+        app_dir(
+            &root,
+            "context:\n  permissions: [customer, staff]\n  store_query:\n    permissions: [staff]\n",
+            &[],
+        );
+        let metadata = load_metadata_dir(&root).expect("the section loads");
+        let context = metadata.mcp.context.as_ref().expect("context is declared");
+        let store = context
+            .store_query
+            .as_ref()
+            .expect("store_query is declared");
+        assert_eq!(store.permissions, ["staff"]);
+        assert_eq!(store.subject, "X-Donat-User-Id");
+        assert_eq!(store.source, None);
+        // Without a tenancy declaration the pairs are kept in `default`.
+        assert_eq!(
+            crate::knowledge::stored_query_source(&metadata),
+            Some("default")
+        );
+
+        // Every key spelled out.
+        let root = tempdir("store_query_explicit");
+        app_dir(
+            &root,
+            "context:\n  permissions: [customer, staff]\n  store_query:\n    permissions: [staff]\n    subject: X-Donat-Employee-Id\n    source: default\n",
+            &[],
+        );
+        let metadata = load_metadata_dir(&root).expect("the section loads");
+        let store = metadata
+            .mcp
+            .context
+            .as_ref()
+            .and_then(|context| context.store_query.as_ref())
+            .expect("store_query is declared");
+        assert_eq!(store.subject, "X-Donat-Employee-Id");
+        assert_eq!(store.source.as_deref(), Some("default"));
+
+        // A context without the block publishes no write tool, and serializes
+        // as it did before the block existed.
+        let root = tempdir("store_query_absent");
+        app_dir(&root, CONTEXT, &[]);
+        let metadata = load_metadata_dir(&root).expect("the section loads");
+        let context = metadata.mcp.context.as_ref().expect("context is declared");
+        assert!(context.store_query.is_none());
+        assert_eq!(crate::knowledge::stored_query_source(&metadata), None);
+        assert_eq!(
+            serde_json::to_value(context).expect("context serializes"),
+            serde_json::json!({ "permissions": ["customer", "staff"] })
+        );
+    }
+
+    #[test]
+    fn store_query_without_roles_is_refused() {
+        for block in ["store_query: {}", "store_query:\n    permissions: []"] {
+            assert_eq!(
+                context_refusal(
+                    &format!("context:\n  permissions: [customer, staff]\n  {block}\n"),
+                    &[]
+                ),
+                "context.store_query must declare at least one role",
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_query_refuses_unknown_keys() {
+        let root = tempdir("store_query_keys");
+        app_dir(
+            &root,
+            "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n    tenant: X-Donat-Tenant-Id\n",
+            &[],
+        );
+        let error = load_metadata_dir(&root).expect_err("the key is unknown");
+        assert!(
+            error.to_string().contains("unknown field `tenant`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn store_query_role_must_be_declared() {
+        // Read before whether the context admits it: a role nothing grants
+        // anything to is a misspelling, and that is the more useful thing to
+        // be told.
+        assert_eq!(
+            context_refusal(
+                "context:\n  permissions: [customer, staff]\n  store_query:\n    permissions: [staff, staf]\n",
+                &[]
+            ),
+            "context.store_query role `staf` holds no permission anywhere in this deployment"
+        );
+    }
+
+    #[test]
+    fn store_query_role_must_be_in_context() {
+        assert_eq!(
+            context_refusal(
+                "context:\n  permissions: [customer]\n  store_query:\n    permissions: [staff]\n",
+                &[]
+            ),
+            "context.store_query role `staff` is not in context.permissions, so it could store queries it could never recall"
+        );
+
+        // The matching is a published tool's: an inherited role is admitted
+        // when the context names a role it is composed of.
+        let root = tempdir("store_query_inherited");
+        app_dir(
+            &root,
+            "context:\n  permissions: [customer]\n  store_query:\n    permissions: [member]\n",
+            &[(
+                "inherited_roles.yaml",
+                "- role_name: member\n  role_set: [customer]\n",
+            )],
+        );
+        assert!(load_metadata_dir(&root).is_ok());
+    }
+
+    #[test]
+    fn store_query_subject_must_be_a_session_variable() {
+        let refused = |subject: &str| {
+            context_refusal(
+                &format!(
+                    "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n    subject: {subject}\n"
+                ),
+                &[],
+            )
+        };
+        for subject in ["user_id", "Authorization", "X-User-Id", "X-Donat-", "\"\""] {
+            let named = subject.trim_matches('"');
+            assert_eq!(
+                refused(subject),
+                format!(
+                    "context.store_query.subject `{named}` must be a session variable (X-Donat-…)"
+                ),
+                "{subject}"
+            );
+        }
+        // Either prefix, in any case, as a session stores it.
+        for subject in ["x-donat-user-id", "X-Hasura-User-Id", "X-DONAT-EMPLOYEE"] {
+            let root = tempdir("store_query_subject");
+            app_dir(
+                &root,
+                &format!(
+                    "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n    subject: {subject}\n"
+                ),
+                &[],
+            );
+            assert!(load_metadata_dir(&root).is_ok(), "{subject}");
+        }
+    }
+
+    /// `DATABASES` and a second source of another kind, `archive`.
+    fn with_archive(kind: &str) -> String {
+        format!("{DATABASES}- name: archive\n  kind: {kind}\n  configuration: {{}}\n  tables: []\n")
+    }
+
+    #[test]
+    fn store_query_source_must_be_a_postgres_source_of_the_deployment() {
+        let block = |source: &str| {
+            format!(
+                "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n    source: {source}\n"
+            )
+        };
+        assert_eq!(
+            context_refusal(&block("warehouse"), &[]),
+            "context.store_query.source `warehouse` is not a source of this deployment"
+        );
+        assert_eq!(
+            context_refusal(
+                &block("archive"),
+                &[("databases/databases.yaml", &with_archive("sqlite"))]
+            ),
+            "context.store_query.source `archive` is not a Postgres source; stored queries are kept in Postgres"
+        );
+
+        // The default is held to the same two rules: a deployment with no
+        // source named `default` has to say where the pairs are kept.
+        let renamed = DATABASES.replace("- name: default", "- name: shop");
+        assert_eq!(
+            context_refusal(
+                "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n",
+                &[("databases/databases.yaml", &renamed)]
+            ),
+            "context.store_query.source `default` is not a source of this deployment"
+        );
+        let root = tempdir("store_query_named_source");
+        app_dir(
+            &root,
+            &block("shop"),
+            &[("databases/databases.yaml", &renamed)],
+        );
+        let metadata = load_metadata_dir(&root).expect("the named source exists");
+        assert_eq!(
+            crate::knowledge::stored_query_source(&metadata),
+            Some("shop")
+        );
+    }
+
+    #[test]
+    fn store_query_source_must_be_the_tenanted_source() {
+        // Two Postgres sources, of which `archive` is the tenanted one.
+        let tenancy = "\
+source: archive
+variable: X-Donat-Tenant-Id
+key: tenant_id
+registry:
+  table: { schema: public, name: store }
+  key: id
+  status:
+    column: status
+    serving: [active]
+";
+        assert_eq!(
+            context_refusal(
+                "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n    source: default\n",
+                &[
+                    ("databases/databases.yaml", &with_archive("postgres")),
+                    ("tenancy.yaml", tenancy),
+                ]
+            ),
+            "context.store_query.source must be the tenanted source `archive`, so that erasing a tenant erases what it stored"
+        );
+
+        // Left out, the source is the tenanted one. (The directory still does
+        // not load: this tenancy declaration names a registry nothing tracks,
+        // and that is tenancy's to refuse, after `mcp.yaml` passed.)
+        let root = tempdir("store_query_tenanted_default");
+        app_dir(
+            &root,
+            "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n",
+            &[
+                ("databases/databases.yaml", &with_archive("postgres")),
+                ("tenancy.yaml", tenancy),
+            ],
+        );
+        let error = load_metadata_dir(&root).expect_err("the registry is not tracked");
+        assert!(matches!(error, LoadError::Tenancy { .. }), "{error}");
+    }
+
+    #[test]
+    fn store_query_is_a_reserved_tool_name() {
+        let name = crate::knowledge::STORE_QUERY_TOOL;
+        assert_eq!(name, "store_query");
+        let saved = format!(
+            "tools:\n  - name: {name}\n    description: A saved query.\n    source:\n      saved_query: {{ collection: agent, query: Pets }}\n    permissions: [staff]\n"
+        );
+        let table = format!(
+            "table_tools:\n  - table: {{ schema: public, name: pet }}\n    operations:\n      - {{ operation: query, name: {name}, description: Search pets., permissions: [staff] }}\n"
+        );
+        for mcp in [saved, table] {
+            // The name is the engine's whether or not this deployment
+            // publishes the write tool, or any context tool, yet.
+            for context in [
+                "",
+                "context:\n  permissions: [staff]\n",
+                "context:\n  permissions: [staff]\n  store_query:\n    permissions: [staff]\n",
+            ] {
+                let root = tempdir("reserved_store_query");
+                metadata_dir(
+                    &root,
+                    &[
+                        ("databases/databases.yaml", DATABASES),
+                        ("mcp.yaml", &format!("{mcp}{context}")),
+                    ],
+                );
+                assert_eq!(
+                    refusal(&root),
+                    mcp_refusal(
+                        &root,
+                        "tool name `store_query` is reserved for the engine's context tools"
+                    )
+                );
+            }
+        }
+        // The five read tools keep their list: its length and order are how
+        // they are listed and dispatched.
+        assert!(!crate::knowledge::CONTEXT_TOOL_NAMES.contains(&name));
+
+        // Nor may knowledge name it as a business tool.
+        let message = "tool `store_query` is one of the engine's context tools; name a published business tool";
+        let rel = "knowledge/examples/remember.md";
+        let root = tempdir("example_store_query");
+        staff_tool_dir(&root, &[(rel, &example_for("[staff]", name, "{}"))]);
+        assert_eq!(refusal(&root), knowledge_refusal(&root, rel, message));
+        let rel = "knowledge/rules/remember.md";
+        let root = tempdir("rule_store_query");
+        staff_tool_dir(
+            &root,
+            &[(
+                rel,
+                &rule_for("[staff]", "applies_to:\n  tools: [store_query]\n"),
+            )],
+        );
+        assert_eq!(refusal(&root), knowledge_refusal(&root, rel, message));
     }
 
     /// `catalogue_search` for both roles, and `inventory_add` for `staff` only.

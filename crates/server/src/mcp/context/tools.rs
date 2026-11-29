@@ -577,6 +577,7 @@ mod tests {
         let context = |instructions: Option<&str>| McpContext {
             permissions: vec!["user".to_string()],
             instructions: instructions.map(str::to_string),
+            store_query: None,
         };
         assert_eq!(initialize_instructions(&context(None)), WORKFLOW);
         assert_eq!(initialize_instructions(&context(Some(""))), WORKFLOW);
@@ -598,6 +599,7 @@ mod tests {
         let context = McpContext {
             permissions: vec!["user".to_string()],
             instructions: Some(longest),
+            store_query: None,
         };
         let bytes = initialize_instructions(&context).len();
         assert!(bytes <= 2_000, "initialize.instructions is {bytes} bytes");
