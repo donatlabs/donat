@@ -134,3 +134,30 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
+
+## Source-level ports
+
+### WrenAI (Apache-2.0)
+
+Parts of `crates/metadata/src/knowledge.rs` and of
+`crates/server/src/mcp/context/` (`mod.rs`, `search.rs`, `schema_text.rs`,
+`tools.rs`) are Rust translations of functions from WrenAI
+(<https://github.com/Canner/WrenAI>, commit
+`7ec42c34e26ae883d7a8dbed8423a936463b592d`), which is licensed under the
+Apache License, Version 2.0. The engine-owned context tools that the `context:`
+section of `mcp.yaml` publishes take their names, arguments and result keys
+from the same project's MCP server (`core/wren/src/wren/mcp_server.py`), and
+the text the `initialize` result carries follows the order of that file's
+workflow prompt.
+
+- Copyright 2024 Canner, Inc.
+- License: Apache License, Version 2.0 — the same text as this repository's
+  `LICENSE`. The upstream repository ships no `NOTICE` file.
+- What was taken, from which files and lines, each file's SHA-256, and what
+  was changed: register entries `WRENAI-CONTEXT`, `WRENAI-CONTEXT-TOOLS` and
+  `PORT-2026-001` … `PORT-2026-009` in
+  `knowledgebase/declarative-saas/reference-porting-register.md`.
+- These files were modified: every ported function was translated from
+  Python or Rust into this engine's Rust, renamed, retyped to donat's
+  metadata, and changed as the register records. Each Rust file that holds
+  translated code says so in one line near its top.

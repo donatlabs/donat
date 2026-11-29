@@ -413,6 +413,38 @@ column_config:
 }
 
 #[test]
+fn table_configuration_comment_deserializes_and_round_trips() {
+    // A table's own description (`configuration.comment`) was dropped on load
+    // before the schema text needed it. It must survive a serialize ->
+    // deserialize cycle, and stay out of the output when absent.
+    let cfg: TableConfiguration =
+        serde_yaml::from_str("custom_name: pets\ncomment: A pet in the shop's inventory\n")
+            .expect("configuration.comment must deserialize");
+    assert_eq!(
+        cfg.comment.as_deref(),
+        Some("A pet in the shop's inventory")
+    );
+
+    let out = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(out["comment"], json!("A pet in the shop's inventory"));
+    let back: TableConfiguration = serde_json::from_value(out).unwrap();
+    assert_eq!(
+        back.comment.as_deref(),
+        Some("A pet in the shop's inventory")
+    );
+    assert_eq!(back.custom_name.as_deref(), Some("pets"));
+
+    let without: TableConfiguration = serde_yaml::from_str("custom_name: pets\n").unwrap();
+    assert!(without.comment.is_none());
+    assert!(
+        serde_json::to_value(&without)
+            .unwrap()
+            .get("comment")
+            .is_none()
+    );
+}
+
+#[test]
 fn full_v2_metadata_document_is_accepted() {
     // A single-document v2 export (the /v1/metadata shape): sources with
     // inline tables plus the top-level sections.

@@ -45,6 +45,15 @@ rather than assert it. Two things worth taking: per-tenant resource limits,
 which nothing here bounds, and RLS as a second fence for the tenant alone.
 1 research note. **Status: draft, August 2026.**
 
+### [[platform/research-wrenai-deep-read|WrenAI, read for what an agent needs]]
+What WrenAI does to make an agent understand a business — knowledge files, a
+schema rendered for a prompt, example recall, a governed agent service — read
+at one commit to decide what is ported. The ideas ranked, a port map with
+source lines and destinations, and what does not transfer because its agents
+write SQL and ours call published tools. What was ported is in
+[[declarative-saas/reference-porting-register]].
+1 research note. **Status: draft, November 2026.**
+
 ## Cross-cutting
 
 - [[security-audit|Security & dependency audit]] — SQL-gen injection review, ranked findings (internal-microservice threat model), library assessment (2026-06-13)

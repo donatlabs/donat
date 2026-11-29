@@ -1,0 +1,54 @@
+description: >
+  A question that is, whole, a part of an example's question adds five to that
+  example's score. Every example shares the two words of "which pets", so
+  without the bonus all three would tie and be ordered by question, the dogs
+  example first; the two whose question contains "which pets" score seven and
+  come before it.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 51
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: "  Which pets "
+      limit: 3
+response:
+  jsonrpc: "2.0"
+  id: 51
+  result:
+    isError: false
+    structuredContent:
+      matches:
+      - nl_query: Which pets are available?
+        tool: pets_available
+        arguments:
+          limit: 2
+        tags: catalogue
+        path: knowledge/examples/available-pets.md
+        score: 7
+      - nl_query: Which pets have we sold?
+        tool: pets_lookup
+        arguments:
+          columns: [id, name]
+          where:
+            status:
+              _eq: sold
+          order_by:
+            id: asc
+        tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
+        path: knowledge/examples/sold-pets.md
+        score: 7
+      - nl_query: Which dogs do we have?
+        tool: pets_by_category
+        arguments:
+          category: dog
+        tags: ""
+        path: knowledge/examples/dogs.md
+        score: 2

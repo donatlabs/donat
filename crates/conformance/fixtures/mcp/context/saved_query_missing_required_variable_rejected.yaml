@@ -1,0 +1,27 @@
+description: >
+  A variable a saved query declares as required is still required. The query
+  behind `pets_by_category` declares `$category: String!`, and a call without
+  it is refused by the GraphQL layer, as it was.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 61
+  method: tools/call
+  params:
+    name: pets_by_category
+    arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 61
+  result:
+    isError: true
+    structuredContent:
+      errors:
+      - extensions:
+          path: $.selectionSet.pet.args.where.category.name._eq
+          code: validation-failed
+        message: 'expecting a value for non-nullable variable: "category"'

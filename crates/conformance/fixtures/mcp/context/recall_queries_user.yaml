@@ -1,0 +1,48 @@
+description: >
+  recall_queries ranks the worked examples in the caller's view by the words
+  they share with the question, counting the words of the example's question
+  and of its tool call. "sold dogs by category" shares three with the dogs
+  example (`dogs`, and `by` and `category` from the tool name) and two with the
+  sold-pets example (`sold`, and `by` from `order_by`); the third example
+  shares none and is dropped. A match carries the `notes` of its file when the
+  file has a body; the notes are returned, and are not searched.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 50
+  method: tools/call
+  params:
+    name: recall_queries
+    arguments:
+      question: sold dogs by category
+response:
+  jsonrpc: "2.0"
+  id: 50
+  result:
+    isError: false
+    structuredContent:
+      matches:
+      - nl_query: Which dogs do we have?
+        tool: pets_by_category
+        arguments:
+          category: dog
+        tags: ""
+        path: knowledge/examples/dogs.md
+        score: 3
+      - nl_query: Which pets have we sold?
+        tool: pets_lookup
+        arguments:
+          columns: [id, name]
+          where:
+            status:
+              _eq: sold
+          order_by:
+            id: asc
+        tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
+        path: knowledge/examples/sold-pets.md
+        score: 2

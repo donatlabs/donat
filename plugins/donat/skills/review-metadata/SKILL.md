@@ -9,7 +9,8 @@ Review the donat metadata in $ARGUMENTS (default: `metadata/`).
 
 Use the `donat-metadata-reviewer` agent if it is available; otherwise do the
 review inline. Load `donat-tables-and-permissions`, `donat-validators`,
-`donat-commands`, `donat-processes` and `donat-connectors` as needed.
+`donat-commands`, `donat-processes`, `donat-connectors` and
+`donat-api-surfaces` as needed.
 
 Report findings ranked by severity, each with a `file:line`, what goes wrong,
 and the concrete input or sequence that triggers it. **Do not report style.**
@@ -37,6 +38,32 @@ Look for, in this order:
   There is no admin role; this is a blocking finding.
 - A published MCP tool or REST endpoint whose role has no matching table
   permission.
+
+**What an agent is told**, where `mcp.yaml` has `context:` or `knowledge/`
+exists. The engine already refuses a file whose `applies_to` or whose example
+call a named role cannot reach; what it cannot judge is below.
+- Prose that tells a role about data its tools do not reach: a rule body, or a
+  `comment` on a published table or column, naming a column or a table no tool
+  published to that role returns. `applies_to` is checked, prose is not — read
+  each rule as each role in its `roles:`.
+- `roles:` wider than the audience: a pricing or staff-procedure rule that
+  also names `customer`, usually because it has no `applies_to` for the engine
+  to hold it to.
+- An example that is true for only one of the roles it names — the same tool
+  returns different rows to each, so "which are for sale?" answered by a
+  catalogue search is wrong for a role that sees every row.
+- `context.instructions` carrying anything that is not public: it is served
+  before authentication. Likewise the unauthenticated role in
+  `context.permissions`, which makes every file naming it public — deliberate,
+  or forgotten?
+- No case in `knowledge/knowledge_test.yaml` where a role a rule or example
+  does not name asks and is not told it, or no such file at all.
+- Notes under an example's front matter that say more than the example's
+  roles should be told. They are served, as `notes`, to every role the file
+  names. And guidance that matters beyond that one call left there instead of
+  in a rule: an agent reads it only if it finds the example.
+- A published tool name with a dot or any character outside letters, digits
+  and `_`: some MCP clients refuse it and some drop the tool without a word.
 
 **Tenancy**, where `tenancy.yaml` exists
 - A permission bounded only by tenant on a table whose rows belong to someone

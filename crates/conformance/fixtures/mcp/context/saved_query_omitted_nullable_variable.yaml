@@ -1,0 +1,31 @@
+description: >
+  A saved-query tool whose query declares a nullable variable runs when the
+  argument is left out. `pets_available` is `query ($limit: Int) { pet(order_by:
+  {id: asc}, limit: $limit) { id name } }`, and `tools/list` marks no argument
+  of it required: a call without `limit` is one without a limit, and returns
+  every pet the caller may see.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: viewer
+body:
+  jsonrpc: "2.0"
+  id: 60
+  method: tools/call
+  params:
+    name: pets_available
+    arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 60
+  result:
+    isError: false
+    structuredContent:
+      pet:
+      - id: 1
+        name: Rex
+      - id: 2
+        name: Milo
+      - id: 3
+        name: Luna

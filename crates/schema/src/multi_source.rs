@@ -19,7 +19,8 @@ use crate::commands::{CompiledCommandCatalog, validate_and_extract_finalized_com
 use crate::introspection::{build_schema_json, execute_introspection_schema_lazy};
 use crate::naming::table_base_name;
 use crate::plan::{
-    Fragments, Plan, PlanError, Planner, PlannerIndex, Session, flatten, value_to_json,
+    Fragments, Plan, PlanError, Planner, PlannerIndex, Session, effective_variables, flatten,
+    value_to_json,
 };
 use crate::process_effects::{FinalizedCommandCatalog, ProcessEffectContractCatalog};
 
@@ -1218,21 +1219,6 @@ fn operation_name_of<'a>(operation: &'a OperationDefinition<'static, String>) ->
         OperationDefinition::Subscription(subscription) => subscription.name.as_deref(),
         OperationDefinition::SelectionSet(_) => None,
     }
-}
-
-fn effective_variables(
-    variables: &JsonMap<String, Json>,
-    definitions: &[graphql_parser::query::VariableDefinition<'static, String>],
-) -> Result<JsonMap<String, Json>, PlanError> {
-    let mut vars = variables.clone();
-    for definition in definitions {
-        if !vars.contains_key(&definition.name)
-            && let Some(default) = &definition.default_value
-        {
-            vars.insert(definition.name.clone(), value_to_json(default, &vars, "$")?);
-        }
-    }
-    Ok(vars)
 }
 
 struct CollectedField {

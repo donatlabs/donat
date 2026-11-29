@@ -5,19 +5,11 @@ use donat_metadata::{QualifiedTable, TableEntry};
 /// The base GraphQL name of a table: `custom_name`/custom root field if set,
 /// otherwise `<name>` for the `public` schema and `<schema>_<name>` else.
 pub fn table_base_name(entry: &TableEntry) -> String {
-    if let Some(config) = &entry.configuration
-        && let Some(custom) = &config.custom_name
-    {
-        return custom.clone();
-    }
-    default_base_name(&entry.table)
+    entry.base_name()
 }
 
 pub fn default_base_name(table: &QualifiedTable) -> String {
-    match table.schema() {
-        "public" => table.name().to_string(),
-        schema => format!("{schema}_{}", table.name()),
-    }
+    table.default_base_name()
 }
 
 /// Stable Pascal-case component used by generated command result and row type

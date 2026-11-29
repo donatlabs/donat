@@ -8,6 +8,7 @@ pub mod documents;
 pub mod iam;
 pub mod ingest;
 pub mod invoke;
+pub mod knowledge;
 pub mod limits;
 mod loader;
 pub mod local;
@@ -15,6 +16,7 @@ pub mod media;
 mod phone;
 pub mod quotas;
 pub mod recurrence;
+mod roles;
 pub mod tenancy;
 mod types;
 
@@ -40,6 +42,7 @@ pub use invoke::{
     Bind, Foreach, InvokeSession, InvokeTarget, ThenCommand, Unnest, cron_target, event_target,
     validate_invoke_targets,
 };
+pub use knowledge::{Knowledge, KnowledgeAppliesTo, KnowledgeExample, KnowledgeRule};
 pub use limits::{Ceiling, LimitsMetadata};
 pub use loader::{LoadError, load_metadata_dir};
 pub use local::{
@@ -63,6 +66,7 @@ pub use recurrence::{
     RECURRENCE_OPERATIONS, RecurrenceDeclarationError, RecurrenceMetadata, RecurrencePolicy,
     parse_window_seconds, validate_recurrence_declarations,
 };
+pub use roles::{declared_roles, role_admitted};
 pub use tenancy::{
     ColumnBinding, CrossTenantRead, SharedAccess, SubjectBinding, TableScope, TenancyBinding,
     TenancyDeclarationError, TenancyMetadata, TenancyTrust, TenantExemption, TenantKeyOverride,

@@ -1,0 +1,33 @@
+description: >
+  With a `source` argument list_stored_queries returns only the examples whose
+  source equals it, and `limit` cuts the list. A file that names no source is
+  listed under `user`: two of the three examples are, and the limit keeps the
+  first.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 21
+  method: tools/call
+  params:
+    name: list_stored_queries
+    arguments:
+      source: user
+      limit: 1
+response:
+  jsonrpc: "2.0"
+  id: 21
+  result:
+    isError: false
+    structuredContent:
+      queries:
+      - nl_query: Which pets are available?
+        tool: pets_available
+        arguments:
+          limit: 2
+        tags: catalogue
+        source: user
+        path: knowledge/examples/available-pets.md

@@ -1,0 +1,53 @@
+description: >
+  list_stored_queries returns every worked example in the caller's view, in id
+  order. An example's payload is the published tool call that answers its
+  question. `source` is the file's own, or `user` when the file names none;
+  `tags` is the tag list joined by commas. `notes` is the body of the example's
+  file, and is there only for an example that has one: the sold-pets example
+  does, the other two do not.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: user
+body:
+  jsonrpc: "2.0"
+  id: 20
+  method: tools/call
+  params:
+    name: list_stored_queries
+    arguments: {}
+response:
+  jsonrpc: "2.0"
+  id: 20
+  result:
+    isError: false
+    structuredContent:
+      queries:
+      - nl_query: Which pets are available?
+        tool: pets_available
+        arguments:
+          limit: 2
+        tags: catalogue
+        source: user
+        path: knowledge/examples/available-pets.md
+      - nl_query: Which dogs do we have?
+        tool: pets_by_category
+        arguments:
+          category: dog
+        tags: ""
+        source: user
+        path: knowledge/examples/dogs.md
+      - nl_query: Which pets have we sold?
+        tool: pets_lookup
+        arguments:
+          columns: [id, name]
+          where:
+            status:
+              _eq: sold
+          order_by:
+            id: asc
+        tags: inventory,sales
+        notes: Sold pets stay in the table; nothing is deleted.
+        source: analyst
+        path: knowledge/examples/sold-pets.md

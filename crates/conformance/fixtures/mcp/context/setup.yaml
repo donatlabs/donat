@@ -1,0 +1,141 @@
+# The deployment the context-tool fixtures run against.
+#
+# `user` reads everything, `viewer` reads a pet's id and name, and
+# `status_viewer` reads a pet's status. `order_item` is readable by `user` and
+# published by no tool, so no context tool may mention it. The tools that are
+# published, and the knowledge files, are declared by the test module
+# (`tests/it/mcp_context.rs`): `mcp.yaml` and `knowledge/` are files beside the
+# metadata, not operations on it.
+type: bulk
+args:
+
+- type: run_sql
+  args:
+    sql: |
+      CREATE TABLE category (
+        id INT PRIMARY KEY,
+        name TEXT NOT NULL
+      );
+
+      CREATE TABLE pet (
+        id INT PRIMARY KEY,
+        name TEXT NOT NULL,
+        status TEXT,
+        category_id INT REFERENCES category (id)
+      );
+
+      CREATE TABLE order_item (
+        id INT PRIMARY KEY,
+        label TEXT NOT NULL
+      );
+
+      INSERT INTO category (id, name) VALUES
+        (1, 'dog'),
+        (2, 'cat');
+
+      INSERT INTO pet (id, name, status, category_id) VALUES
+        (1, 'Rex', 'available', 1),
+        (2, 'Milo', 'pending', 2),
+        (3, 'Luna', 'sold', 2);
+
+      INSERT INTO order_item (id, label) VALUES
+        (1, 'first');
+
+- type: track_table
+  args:
+    schema: public
+    name: category
+    configuration:
+      comment: A kind of pet
+
+- type: track_table
+  args:
+    schema: public
+    name: pet
+    configuration:
+      comment: A pet in the shop's inventory
+      column_config:
+        name:
+          comment: The name on the tag
+        status:
+          comment: available, pending or sold
+
+- type: track_table
+  args:
+    schema: public
+    name: order_item
+
+- type: create_object_relationship
+  args:
+    table: pet
+    name: category
+    using:
+      foreign_key_constraint_on: category_id
+
+- type: create_array_relationship
+  args:
+    table: category
+    name: pets
+    using:
+      foreign_key_constraint_on:
+        table: pet
+        column: category_id
+
+- type: create_select_permission
+  args:
+    table: category
+    role: user
+    permission:
+      filter: {}
+      columns: '*'
+
+- type: create_select_permission
+  args:
+    table: pet
+    role: user
+    permission:
+      filter: {}
+      columns: '*'
+
+- type: create_select_permission
+  args:
+    table: pet
+    role: viewer
+    permission:
+      filter: {}
+      columns:
+      - id
+      - name
+
+- type: create_select_permission
+  args:
+    table: pet
+    role: status_viewer
+    permission:
+      filter: {}
+      columns:
+      - status
+
+- type: create_select_permission
+  args:
+    table: order_item
+    role: user
+    permission:
+      filter: {}
+      columns: '*'
+
+- type: create_query_collection
+  args:
+    name: agent
+    definition:
+      queries:
+      - name: AvailablePets
+        query: |
+          query ($limit: Int) {
+            pet(order_by: {id: asc}, limit: $limit) { id name }
+          }
+      - name: PetsByCategory
+        query: |
+          query ($category: String!) {
+            pet(where: {category: {name: {_eq: $category}}}, order_by: {id: asc}) { id category { id name } }
+          }

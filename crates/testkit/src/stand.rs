@@ -291,8 +291,26 @@ fn run_migrate(cfg: &StandConfig, env: &[(String, String)], extra: &[String]) ->
 /// reused across runs and rebuilt exactly when a migration, the metadata or
 /// the engine changes. A Postgres advisory lock serializes concurrent
 /// builders (parallel cases, and parallel test binaries).
+///
+/// The name also says whose template it is: `apptest_tpl_<application>_<content>_p<port>`,
+/// where the application is the metadata directory it was built from. Cleanup
+/// reclaims a template whose content is out of date, and "out of date" only
+/// means something within one application — two applications tested at the
+/// same time have different content by definition, and each used to drop the
+/// other's template as stale while its cases were being copied from it.
 fn template_name(cfg: &StandConfig, providers_url: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
+    let application = {
+        let dir = cfg
+            .metadata_dir
+            .canonicalize()
+            .unwrap_or_else(|_| cfg.metadata_dir.clone());
+        let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+        digest[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
     let mut hasher = Sha256::new();
     let mut feed_dir = |dir: &Path| -> Result<()> {
         let mut files = Vec::new();
@@ -342,12 +360,31 @@ fn template_name(cfg: &StandConfig, providers_url: &str) -> Result<String> {
     // worker's port" from "stale content".
     let port = providers_url.rsplit(':').next().unwrap_or("0");
     Ok(format!(
-        "apptest_tpl_{}_p{port}",
+        "{TEMPLATE_PREFIX}{application}_{}_p{port}",
         digest[..6]
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     ))
+}
+
+const TEMPLATE_PREFIX: &str = "apptest_tpl_";
+
+/// Whether `candidate` is an out-of-date template of the application that
+/// `template` belongs to: the same application, other content. Another
+/// worker's template of the same content (it differs only in its port) is
+/// current, and a template of another application is not ours to judge.
+fn is_out_of_date_template(candidate: &str, template: &str) -> bool {
+    let Some(rest) = template.strip_prefix(TEMPLATE_PREFIX) else {
+        return false;
+    };
+    let Some((application, content_and_port)) = rest.split_once('_') else {
+        return false;
+    };
+    let content = content_and_port.split('_').next().unwrap_or("");
+    let same_application = format!("{TEMPLATE_PREFIX}{application}_");
+    let same_content = format!("{same_application}{content}_");
+    candidate.starts_with(&same_application) && !candidate.starts_with(&same_content)
 }
 
 fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
@@ -393,16 +430,18 @@ fn ensure_template(
         if exists {
             return Ok(());
         }
-        // Same content prefix, another port: a sibling worker's template.
-        // A different prefix is a stale build to reclaim.
-        let prefix = &template[..template.rfind("_p").unwrap_or(template.len())];
-        for stale in admin.query(
-            "SELECT datname FROM pg_database WHERE datname LIKE 'apptest_tpl_%' \
-             AND position($1 in datname) <> 1",
-            &[&prefix],
+        // Reclaim this application's templates of other content. A sibling
+        // worker's template (same content, another port) and every other
+        // application's templates are left alone.
+        for row in admin.query(
+            "SELECT datname FROM pg_database WHERE datname LIKE 'apptest_tpl_%'",
+            &[],
         )? {
-            let name: String = stale.get(0);
-            let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+            let name: String = row.get(0);
+            if is_out_of_date_template(&name, template) {
+                let _ =
+                    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+            }
         }
         let building = format!("{template}_building");
         admin.batch_execute(&format!("DROP DATABASE IF EXISTS {building} WITH (FORCE)"))?;
@@ -610,7 +649,50 @@ fn free_port() -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::child_environment;
+    use super::{child_environment, is_out_of_date_template};
+
+    /// Two applications tested in one run have different content by
+    /// definition. Treating "different content" as "stale" made each drop the
+    /// other's template while cases were being copied from it.
+    #[test]
+    fn cleanup_reclaims_only_this_applications_older_templates() {
+        let mine = "apptest_tpl_aaaa1111_0f9e78945035_p19738";
+
+        // The same application, other content: out of date.
+        assert!(is_out_of_date_template(
+            "apptest_tpl_aaaa1111_5be2c0d91a77_p19738",
+            mine
+        ));
+        assert!(is_out_of_date_template(
+            "apptest_tpl_aaaa1111_5be2c0d91a77_p20001_building",
+            mine
+        ));
+
+        // The same content on another worker's port, and the template itself.
+        assert!(!is_out_of_date_template(
+            "apptest_tpl_aaaa1111_0f9e78945035_p20417",
+            mine
+        ));
+        assert!(!is_out_of_date_template(mine, mine));
+        assert!(!is_out_of_date_template(
+            "apptest_tpl_aaaa1111_0f9e78945035_p19738_building",
+            mine
+        ));
+
+        // Another application's template, whatever its content.
+        assert!(!is_out_of_date_template(
+            "apptest_tpl_bbbb2222_5be2c0d91a77_p19738",
+            mine
+        ));
+        // A template named before applications were part of the name, and
+        // databases that are not templates at all.
+        assert!(!is_out_of_date_template(
+            "apptest_tpl_5be2c0d91a77_p19738",
+            mine
+        ));
+        assert!(!is_out_of_date_template("apptest_shop_1234_7", mine));
+        assert!(!is_out_of_date_template("postgres", mine));
+    }
 
     fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items

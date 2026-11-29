@@ -16,6 +16,12 @@ that had no test when this gate was introduced. It is a ratchet: a table in
 the baseline may stay untested, a table outside it may not, and a baseline
 entry that has gained a test must be removed — the gate fails while it is
 still listed, so the list only ever shrinks.
+
+Knowledge is held to the same rule, with no baseline. A metadata directory
+that declares a rule or a worked example (`knowledge/rules/*.md`,
+`knowledge/examples/*.md`) names the roles that may read each one, and
+`knowledge/knowledge_test.yaml` beside them, with at least one test case, is
+where a role that may not read one is shown not to get it.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ PERMISSION_KEYS = re.compile(
     r"^\s*(select|insert|update|delete)_permissions:\s*$", re.MULTILINE
 )
 TEST_SUFFIX = "_test.yaml"
+KNOWLEDGE_TEST = "knowledge/knowledge_test.yaml"
 
 
 def tables_with_permissions(metadata_dir: Path) -> list[Path]:
@@ -48,6 +55,12 @@ def has_test_cases(test_file: Path) -> bool:
     text = test_file.read_text(encoding="utf-8")
     return re.search(r"^tests:\s*$", text, re.MULTILINE) is not None and (
         re.search(r"^\s*-\s*name:", text, re.MULTILINE) is not None
+    )
+
+
+def knowledge_files(metadata_dir: Path) -> list[Path]:
+    return sorted(metadata_dir.glob("knowledge/rules/*.md")) + sorted(
+        metadata_dir.glob("knowledge/examples/*.md")
     )
 
 
@@ -85,6 +98,15 @@ def check(metadata_dir: Path, baseline_path: Path | None) -> list[str]:
             f"{stale}: in the baseline but no such table declares permissions; "
             "remove it"
         )
+    declared = knowledge_files(metadata_dir)
+    if declared:
+        test = metadata_dir / KNOWLEDGE_TEST
+        if not (test.exists() and has_test_cases(test)):
+            first = declared[0].relative_to(metadata_dir).as_posix()
+            problems.append(
+                f"{first}: {len(declared)} knowledge file(s) name the roles that may "
+                f"read them but there is no {KNOWLEDGE_TEST} with a test case"
+            )
     return problems
 
 
@@ -117,6 +139,16 @@ def self_test() -> int:
     case("baseline must shrink", {T + "public_t.yaml": table, T + "public_t_test.yaml": tests}, T + "public_t.yaml\n", 1)
     case("stale baseline entry", {T + "public_t.yaml": "table:\n  name: t\n"}, T + "public_t.yaml\n", 1)
 
+    rule = "---\ndescription: d\nroles: [r]\n---\nbody\n"
+    example = "---\nquestion: q\ntool: t\narguments: {}\nroles: [r]\n---\n"
+    K = "knowledge/"
+    case("knowledge with no test fails", {K + "rules/a.md": rule}, None, 1)
+    case("an example with no test fails", {K + "examples/a.md": example}, None, 1)
+    case("an empty knowledge test does not count", {K + "rules/a.md": rule, K + "knowledge_test.yaml": "tests: []\n"}, None, 1)
+    case("knowledge with a test passes", {K + "rules/a.md": rule, K + "examples/a.md": example, K + "knowledge_test.yaml": tests}, None, 0)
+    case("no knowledge needs no test", {"mcp.yaml": "tools: []\n"}, None, 0)
+    case("the baseline does not excuse knowledge", {K + "rules/a.md": rule}, K + "rules/a.md\n", 2)
+
     for line in failures:
         print(f"self-test FAILED: {line}", file=sys.stderr)
     if not failures:
@@ -139,11 +171,14 @@ def main() -> int:
         print(problem, file=sys.stderr)
     if problems:
         print(
-            f"\n{len(problems)} table(s) need a test beside them; see scripts/check_app_tests.py",
+            f"\n{len(problems)} declaration(s) need a test beside them; see scripts/check_app_tests.py",
             file=sys.stderr,
         )
         return 1
-    print(f"app tests: every permission-bearing table under {args.metadata_dir} has a test beside it")
+    print(
+        f"app tests: every permission-bearing table under {args.metadata_dir} has a test beside it"
+        + (", and so does its knowledge" if knowledge_files(args.metadata_dir) else "")
+    )
     return 0
 
 

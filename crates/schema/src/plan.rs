@@ -1287,15 +1287,7 @@ impl<'a> Planner<'a> {
             }
         };
 
-        // Effective variables: provided ones + defaults from the definition.
-        let mut vars = variables.clone();
-        for vd in var_definitions {
-            if !vars.contains_key(&vd.name)
-                && let Some(default) = &vd.default_value
-            {
-                vars.insert(vd.name.clone(), value_to_json(default, &vars, "$")?);
-            }
-        }
+        let vars = effective_variables(variables, var_definitions)?;
 
         // Before anything walks them. A spread that reaches itself makes
         // every later traversal — this planner's included — recurse until the
@@ -1589,6 +1581,10 @@ impl<'a> Planner<'a> {
                         op: CompareOp::Eq(Scalar::Json(value)),
                     });
                 }
+                // An optional argument given as null is one that was not
+                // given: no filter, no order, no limit.
+                (_, "where" | "order_by" | "limit" | "offset" | "distinct_on")
+                    if value.is_null() => {}
                 (_, "where") => {
                     let where_path = format!("{path}.args.where");
                     user_where =
@@ -3331,6 +3327,34 @@ fn parse_order_direction(
         }
     };
     Ok(res)
+}
+
+/// The variables an operation runs with: the ones the request gave, then the
+/// default of each one it left out, then null for each nullable one that has
+/// no default.
+///
+/// A variable declared without `!` may be left out of a request, and is null
+/// when it is. Only a variable the operation declares as required, or does
+/// not declare at all, has no value: that one is refused where it is used.
+pub(crate) fn effective_variables(
+    variables: &JsonMap<String, Json>,
+    definitions: &[graphql_parser::query::VariableDefinition<'static, String>],
+) -> Result<JsonMap<String, Json>, PlanError> {
+    let mut vars = variables.clone();
+    for definition in definitions {
+        if vars.contains_key(&definition.name) {
+            continue;
+        }
+        if let Some(default) = &definition.default_value {
+            vars.insert(definition.name.clone(), value_to_json(default, &vars, "$")?);
+        } else if !matches!(
+            definition.var_type,
+            graphql_parser::query::Type::NonNullType(_)
+        ) {
+            vars.insert(definition.name.clone(), Json::Null);
+        }
+    }
+    Ok(vars)
 }
 
 /// Resolve a GraphQL value to JSON, substituting variables.

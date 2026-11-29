@@ -51,3 +51,18 @@ Remote MCP operators must configure their proxy correctly. A deployment gains
 a small, role-scoped, human-described tool contract while retaining the
 single GraphQL permission and execution pipeline. The older generic mode
 remains available only when no `mcp.yaml` is configured.
+
+## Later, 2026-11-28: `context:` is one more publication entry
+
+`mcp.yaml` gained a `context:` section that publishes five engine-owned,
+read-only tools — `get_instructions`, `recall_queries`, `get_context`,
+`describe_schema`, `list_stored_queries` — to the roles its one `permissions`
+list names
+([[015-engine-owned-context-tools-are-published-through-mcp-yaml]]). Nothing in
+this decision moved. The file is still an allowlist: the engine owning a tool
+does not publish it, the section does, with the same role semantics as every
+other entry, and the tools appear in no mode without it. The generic mode that
+runs when no `mcp.yaml` exists is unchanged and gets none of them. The context
+tools execute no GraphQL, so they grant no data permission and are no bypass;
+what they describe is bounded by the tools the same file publishes to the
+caller's role.

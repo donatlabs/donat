@@ -1028,6 +1028,7 @@ async fn main() -> anyhow::Result<()> {
             tenancy: None,
             iam: None,
             quotas: None,
+            knowledge: Default::default(),
         },
     };
 

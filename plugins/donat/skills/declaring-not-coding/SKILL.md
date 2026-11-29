@@ -29,6 +29,7 @@ So there is an order of preference, and you go down it, never sideways:
 |---|---|
 | `migrations/V*.sql` | DDL: tables, columns, types, keys, unique constraints, `CHECK`, indexes. Seed data. |
 | `metadata/**/*.yaml` | Every declarative surface. This is where nearly everything goes. |
+| `metadata/knowledge/{rules,examples}/*.md` | What an agent is told: a rule, or a question paired with a published tool call. Front matter plus prose, each file naming its roles. |
 | A registered function for a declared action or event trigger | Tier 2 below. Named in the metadata, typed, checked at boot. |
 | A SQL function **declared** as a `computed_fields` entry | The one place a function is a donat primitive rather than a hiding place. |
 | `docker-compose.yml`, env samples | The stand, not the product. |
@@ -98,6 +99,8 @@ Name the primitive **before** you write anything.
 | "the provider calls us back" | an inbound connector webhook — no service needed |
 | "a partner needs a URL to call" | a REST endpoint over a saved operation |
 | "our AI assistant should be able to …" | an MCP tool, with its role |
+| "the assistant should know that …" | a knowledge rule naming the roles that may read it — never a system prompt pasted into a client |
+| "when someone asks X, the assistant should …" | a knowledge example: the question, and the published tool call that answers it |
 | "attach a document to it" | a file column plus `storage.yaml` |
 | "show total including tax on the record" | a computed field |
 | "people need to log in" | an identity provider plus a claim mapping — never a users table and a password column |

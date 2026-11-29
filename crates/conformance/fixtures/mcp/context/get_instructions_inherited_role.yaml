@@ -1,0 +1,29 @@
+description: >
+  An inherited role is served the rules of the roles under it. No rule names
+  `manager`; it is `user`, and is admitted wherever `user` is. The rule about
+  `pet.status` applies to a column `manager` cannot see through any tool
+  published to it — its own select permission on `pet` leaves `status` out —
+  so that rule is withheld, and the rule about pet ids is served.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 12
+  method: tools/call
+  params:
+    name: get_instructions
+response:
+  jsonrpc: "2.0"
+  id: 12
+  result:
+    isError: false
+    structuredContent:
+      instructions: |-
+        ## rules/pet-ids.md
+
+        Pets are identified by id, never by name.
+
+        Two pets may share a name. Ask for the id.

@@ -102,6 +102,24 @@ the role can't touch simply errors through the normal permission path).
 **Auth.** The MCP HTTP request carries the same headers; `resolve_session`
 applies. No tool can bypass a role.
 
+**What the agent knows.** A deployment with `mcp.yaml` may add a `context:`
+section and a `knowledge/` directory of prose rules and worked examples beside
+its metadata. The section publishes five engine-owned, read-only tools —
+`get_instructions`, `recall_queries`, `get_context`, `describe_schema`,
+`list_stored_queries` — that serve, per role and from what was loaded at boot,
+the rules and worked examples that name the caller's role and a description of
+the tables and columns the tools published to the caller reach. They run no
+SQL and no model. That description is built from the table and column
+comments in the metadata, each rendered as one line of visible text: a comment
+is not refused at load for a line break or a hidden character, it is folded
+and cleaned where it is served. See
+[[decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]].
+
+**Tool names.** The engine accepts any unique tool name, a dot included. The
+examples and the skills use only letters, digits and underscores, at most 64
+characters (`catalogue_search`), because at least one widely used client
+refuses a dotted name and another filters the tool out.
+
 ## Conformance
 
 TDD-first, same harness. Two extensions to `crates/conformance`:
@@ -112,7 +130,10 @@ TDD-first, same harness. Two extensions to `crates/conformance`:
    `tests/rest_endpoints.rs`.
 2. **MCP**: fixtures express a JSON-RPC call to `/mcp` (`tools/list`,
    `tools/call`) and compare the JSON-RPC result. New fixtures under
-   `fixtures/mcp/`, driver `tests/mcp_tools.rs`.
+   `fixtures/mcp/`, driver `tests/mcp_tools.rs`. The context tools have their
+   own suite, `tests/it/mcp_context.rs` with fixtures under
+   `fixtures/mcp/context/`; the harness drops `result.content` before it
+   compares, so what a context tool puts there is asserted in Rust.
 
 Each engine-behaviour change still starts from a failing conformance case;
 the full conformance crate must stay green after rebuilding the `donat`
@@ -123,6 +144,14 @@ binary.
 The `examples/petshop` project gains `query_collections.yaml` +
 `rest_endpoints.yaml` (e.g. `GET pet/:id`, `GET pets`, `POST pet`) and README
 notes showing REST calls and how to point an MCP client at `/mcp`.
+
+`examples/petshop-mcp` is the MCP surface alone, and the proof of the context
+tools: a `context:` section, four rules and four worked examples under
+`metadata/knowledge/`, and `knowledge/knowledge_test.yaml`, which calls the
+five tools as each role and pins the answers — a customer is told no staff
+rule, and the public role, which the context is not published to, cannot call
+one. `donat test` runs it, and so does the conformance crate
+(`tests/system/petshop_mcp_yaml.rs`).
 
 ## Risks
 

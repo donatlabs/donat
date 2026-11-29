@@ -401,7 +401,7 @@ pub fn validate_iam_declaration(metadata: &Metadata) -> Vec<IamDeclarationError>
 
     // A governed role that exists nowhere is a rule that will never fire, and
     // a rule that never fires reads as protection that is not there.
-    let declared_roles = declared_roles(metadata, &iam.source);
+    let declared_roles = crate::roles::declared_roles_in_source(metadata, &iam.source);
     for (index, role) in iam.governed_roles.iter().enumerate() {
         if !declared_roles.contains(role) {
             errors.push(IamDeclarationError::new(
@@ -417,32 +417,4 @@ pub fn validate_iam_declaration(metadata: &Metadata) -> Vec<IamDeclarationError>
 fn is_session_variable(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.starts_with("x-donat-") || name.starts_with("x-hasura-")
-}
-
-fn declared_roles(metadata: &Metadata, source_name: &str) -> BTreeSet<String> {
-    let mut roles = BTreeSet::new();
-    for source in metadata.sources.iter().filter(|s| s.name == source_name) {
-        for entry in &source.tables {
-            for role in entry
-                .select_permissions
-                .iter()
-                .map(|p| &p.role)
-                .chain(entry.insert_permissions.iter().map(|p| &p.role))
-                .chain(entry.update_permissions.iter().map(|p| &p.role))
-                .chain(entry.delete_permissions.iter().map(|p| &p.role))
-                .chain(entry.command_select_permissions.iter().map(|p| &p.role))
-                .chain(entry.command_insert_permissions.iter().map(|p| &p.role))
-                .chain(entry.command_update_permissions.iter().map(|p| &p.role))
-                .chain(entry.command_delete_permissions.iter().map(|p| &p.role))
-            {
-                roles.insert(role.clone());
-            }
-        }
-    }
-    for command in metadata.commands.iter().filter(|c| c.source == source_name) {
-        for permission in &command.permissions {
-            roles.insert(permission.role.clone());
-        }
-    }
-    roles
 }

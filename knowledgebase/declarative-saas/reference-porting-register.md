@@ -53,6 +53,7 @@ register does not waive upstream obligations.
 | CSV-1.4.0 | crates.io package `csv` 1.4.0 | compiled dependency; record reading only | Unlicense OR MIT; Donat selects MIT | compiled dependency only; no upstream source is copied; the header binding, the row bounds, and the coercion rules are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_is_deterministic` |
 | ZIP-8.6.0 | crates.io package `zip` 8.6.0 | compiled dependency; central-directory reading and deflate extraction, with `default-features = false` so `deflate` is the only compression method built | MIT | compiled dependency only; no upstream source is copied; the ordered bounds — entry count and declared expansion before extraction, real uncompressed bytes during it — are Donat-owned | `crates/connectors/tests/local_ingest.rs::ingest_bounds_precede_decompression` |
 | RRULE-0.14.0 | crates.io package `rrule` 0.14.0 | compiled dependency; RFC 5545 `RRULE` parsing, validation, and occurrence iteration only, with `default-features = false` so neither the `cli-tool` binary nor the deprecated `exrule` handling is built | MIT OR Apache-2.0; Donat selects Apache-2.0 | compiled dependency only; no upstream source is copied. The expansion is driven over naive wall-clock time and the zone is resolved by Donat, so the library's own DST behaviour never runs; the pre-expansion boundedness arithmetic, the declared DST policy, and the refusal of anything that would read the machine's timezone are Donat-owned | `crates/connectors/src/local/recurrence.rs::recurrence_rejects_unbounded_rules` |
+| WRENAI-CONTEXT | [Canner/WrenAI](https://github.com/Canner/WrenAI) 7ec42c34e26ae883d7a8dbed8423a936463b592d | `core/wren-context-loader/src/project.rs`, `core/wren/src/wren/memory/{markdown.py,index_backend.py,schema_indexer.py,store.py}`, `core/wren/src/wren/context_adapter.py`, `core/wren/src/wren/mcp_server.py` | Apache-2.0 (root `LICENSE` path map; `core/wren/pyproject.toml`, `core/wren-context-loader/Cargo.toml`) | source-level translation of the functions in PORT-2026-001…009; interface reference for the context tools' names, arguments and result keys (`WRENAI-CONTEXT-TOOLS`); no file copied verbatim; no identifier, comment, message or key in donat names the upstream | `crates/metadata/src/knowledge.rs` tests; `crates/server/src/mcp/context` tests and `crates/conformance/tests/it/mcp_context.rs` |
 
 ## Verified behavior references
 
@@ -125,8 +126,436 @@ register does not waive upstream obligations.
   `stripe_checkout_posts_form_and_returns_typed_session` covers the resulting
   form contract.
 
-No source-level port is made by these records, so `THIRD_PARTY_NOTICES.md` is
-not created or changed for this slice.
+### WRENAI-CONTEXT-TOOLS — interface reference
+
+- Upstream: [Canner/WrenAI](https://github.com/Canner/WrenAI) @
+  `7ec42c34e26ae883d7a8dbed8423a936463b592d`
+- Source: `core/wren/src/wren/mcp_server.py:342-469`
+  (`_register_knowledge_tools`: `get_instructions` 343-351, `recall_queries`
+  353-368, `get_context` 370-413, `describe_schema` 415-428,
+  `list_stored_queries` 430-469)
+  (SHA-256: `dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea`)
+- License: Apache-2.0.
+- Selected behavior: the names of the five engine-owned context tools, their
+  parameter names and defaults (`limit` 3 for `recall_queries`, 5 for
+  `get_context`), the keys of their results and the titles in their
+  annotations follow this file, so that an agent or a skill written against
+  the upstream's MCP server finds the same tools here. The tool descriptions
+  are Donat's own sentences. What each returns is Donat's: rules and examples
+  scoped to the caller's role, an example whose payload is a published tool
+  call rather than SQL, and a schema text over the role's published surface.
+  Not taken: `used_legacy` in the `get_instructions` result, the `note` of the
+  full-text fallback, and every other tool that file registers.
+- Destination: `crates/server/src/mcp/context/tools.rs` (`tool_defs`, `call`),
+  published by the `context:` section of `mcp.yaml`. **Landed.** The one
+  function body of this file that is translated, and its workflow prose, have
+  their own record: PORT-2026-009.
+- First Donat test: donat-conformance
+  `mcp_context::context_tools_are_listed_before_the_published_ones_for_an_admitted_role`,
+  which failed listing only the three published tools, and the fixture
+  `fixtures/mcp/context/tools_list_with_context.yaml`.
+
+No source-level port is made by the records of this section; the translations
+are under "Source-level ports" below, and `THIRD_PARTY_NOTICES.md` carries
+their notice.
+
+## Source-level ports
+
+Each record below is a translation of named upstream functions into Donat's
+Rust, admitted under the rule at the top of this file. `WRENAI-CONTEXT` in
+"Active references" is the reference they share. PORT-2026-001 … 004 were each
+written before their code, as the admission rule requires. PORT-2026-005 … 009
+were listed here as planned — source, hash and destination — before any of
+their code existed, and their full records were written in the same change as
+the code, which is as early as their adaptations could be stated. Every record
+names the test that failed first. Line ranges are against the commit named and
+were re-read at the source when the record was written; every file hash was
+re-taken from that checkout on 2026-11-28. The checkout was read and hashed
+only, never executed.
+
+Per the attribution rule in
+[[api-surfaces/decisions/015-engine-owned-context-tools-are-published-through-mcp-yaml]],
+this register, that decision and `THIRD_PARTY_NOTICES.md` are the only places
+that name the upstream. A Rust file holding translated code carries the single
+line `// Contains translated third-party code; see THIRD_PARTY_NOTICES.md.`
+and nothing more specific.
+
+### PORT-2026-001 — knowledge front-matter splitting
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren-context-loader/src/project.rs:1379 (fence constant),
+  1858 (unclosed-fence message), 1869-1930 (`front_matter`, `leading_block`,
+  `split_lines`)
+  (SHA-256: 317f13b82ff3b98d88e4a06fc7c3a47c9b300e652263e0197abb58ae37314607)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/metadata/src/knowledge.rs (`split_front_matter`,
+  `split_lines`)
+- Adaptation: `leading_block` and `front_matter` become one
+  `split_front_matter`; `split_lines` keeps its shape. Changed: a text that
+  does not open with a fence is an error, where upstream answers "no front
+  matter"; the text after the closing fence is returned as the body, joined
+  with `\n` and trimmed, where upstream returns only the block; the file line
+  the block starts on is returned too, so that a YAML error is reported
+  against the file's own line numbers; the set of line endings is narrowed to
+  `\n`, `\r\n`, `\r`, U+2028 and U+2029 — U+000B, U+000C, U+001C–U+001E and
+  U+0085, which upstream also treats as line ends, stay inside their line here
+  and are refused as control characters; the unclosed-fence message is
+  reworded. Not ported: `parse_front_matter_yaml` (1860-1867) — merge keys are
+  not applied, and the block is deserialized into a typed struct that refuses
+  unknown keys, `<<` among them.
+- Red test: donat-metadata `knowledge::tests::unclosed_front_matter_is_an_error`
+- Green evidence: `cargo test -p donat-metadata --lib knowledge::` on 2026-11-28
+  — `test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 49 filtered
+  out`, among them
+  `unclosed_front_matter_is_an_error`,
+  `front_matter_skips_bom_and_leading_blank_lines`,
+  `indented_fence_does_not_close_front_matter` and
+  `cr_only_and_paragraph_separator_line_endings_split`. Red before the
+  implementation: the same command against functions that accepted everything
+  failed 16 of these 17.
+- Reviewer: pending — the independent review of the whole feature range
+  (CLAUDE.md, "Quality Review at Feature Completion")
+
+### PORT-2026-002 — knowledge id rule
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren-context-loader/src/project.rs:1932-1942
+  (`is_declared_default_id`)
+  (SHA-256: 317f13b82ff3b98d88e4a06fc7c3a47c9b300e652263e0197abb58ae37314607)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/metadata/src/knowledge.rs (`is_knowledge_id`)
+- Adaptation: the predicate is translated unchanged and renamed. It is applied
+  to the stem of a file name, where upstream applies it to an id declared
+  inside a file.
+- Red test: donat-metadata `knowledge::tests::file_name_must_be_a_slug`
+- Green evidence: the run recorded under PORT-2026-001;
+  `file_name_must_be_a_slug` failed before the implementation and passes.
+- Reviewer: pending — as PORT-2026-001
+
+### PORT-2026-003 — example loader
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/markdown.py:44-93 (`parse_query_markdown`,
+  `load_query_pairs`)
+  (SHA-256: d11221419a23b3ea4ce2503064aafd7ccc6fad386d29ae36d2275fe680e87154)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/metadata/src/knowledge.rs (`load_knowledge`,
+  `parse_example`)
+- Adaptation: structure only — the files of one directory read in sorted
+  order, each a front-matter mapping and a kept body. Changed: a malformed
+  file is a load error naming the file, where upstream returns an empty
+  mapping (61) and skips the file (84-85); the payload is `tool` and
+  `arguments` (a JSON object), not `sql`; `nl` is `question`; `roles` is added
+  and required; there is no `datasource`; `source` has no default, where
+  upstream defaults it to `user`; unknown keys are refused; the front matter
+  is split by PORT-2026-001's function rather than by this file's own line
+  scan; items are ordered by id; every field has a byte ceiling. Rule files
+  go through the same loader: upstream reads rules as unstructured text, so
+  the rule format is Donat's own.
+- Red test: donat-metadata
+  `knowledge::tests::unknown_front_matter_key_names_the_file`
+- Green evidence: the run recorded under PORT-2026-001;
+  `unknown_front_matter_key_names_the_file` and
+  `rules_and_examples_load_in_file_name_order` failed before the
+  implementation and pass. `cargo test -p donat-metadata` as a whole:
+  66 unit and 191 integration tests passed, none failed.
+- Reviewer: pending — as PORT-2026-001
+
+### PORT-2026-004 — served form of the rules
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/context_adapter.py:1357-1360 (`rules_document`)
+  (SHA-256: 37178cb267f1b3664426527e395eb416011b429a5818abd432c54b17b0f64c0f).
+  Read as the behaviour the tool serves, not translated:
+  core/wren/src/wren/context.py:872-889 (`load_rules`)
+  (SHA-256: ebf1c4cf31ab442450c80fa150fc5275fdf2ff303624e4cdb50ac27caa5690d6).
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/mod.rs (`render_instructions`)
+- Adaptation: one expression — each rule under a `## <path>` heading, rules
+  joined by one blank line. Changed: the heading is `## rules/<stem>.md`, the
+  file's place under `knowledge/`, where upstream prints the path it stored;
+  the rule's `description` line stands between the heading and the body,
+  where upstream has only the file's content; no newline is appended to the
+  joined text; the rules are the ones in the caller's role view, in id order,
+  where upstream serves every rule to its one reader; a role whose text is
+  over 262,144 bytes stops the deployment, where upstream has no bound. Not
+  taken from `load_rules`: the legacy `instructions.md` and the `used_legacy`
+  flag.
+- Red test: donat-conformance
+  `mcp_context::validate_refuses_rules_that_exceed_what_get_instructions_returns`
+  — it computes the byte count from the served form and failed with "the
+  deployment unexpectedly validated" against an engine without it.
+- Green evidence: `cargo test -p donat-server --lib mcp::context` on
+  2026-11-28 — `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured;
+  512 filtered out`, among them
+  `instructions_render_each_rule_under_its_file_name` and
+  `instructions_at_the_ceiling_are_served_and_one_byte_more_is_refused`; and
+  `cargo test -p donat-conformance --test it mcp_context::` — `test result:
+  ok. 12 passed; 0 failed`.
+- Reviewer: pending — as PORT-2026-001
+
+### How PORT-2026-005 … 009 were seen to fail
+
+The five records below landed together, on 2026-11-28, behind one conformance
+module. It was red twice, and each record names the run it failed in.
+
+- **Run A — no context tool exists.** `cargo test -p donat-conformance --test
+  it mcp_context:: -- --test-threads=4` against the engine as the previous
+  slice left it: `test result: FAILED. 13 passed; 6 failed`. The six were
+  every test that calls a tool or reads `initialize`; each failed on its first
+  step, with `unknown tool` or with `instructions` missing from the
+  `initialize` result. `mcp_context_tools` runs its fixtures in order and stops
+  at the first that differs, which was `initialize_instructions.yaml`.
+- **Run B — the first three tools served, the two searches not.** The same
+  command with `get_instructions`, `list_stored_queries`, `describe_schema`,
+  `tools/list` and `initialize` implemented and `recall_queries` and
+  `get_context` still answering `unknown tool`: `test result: FAILED. 15
+  passed; 4 failed`. `mcp_context_tools` passed its first eleven fixtures and
+  stopped at `recall_queries_user.yaml`;
+  `get_context_searches_a_large_schema` got past `describe_schema` and failed
+  at `get_context`. This run was made after the fact, by switching the two
+  tools off in a finished implementation, to record the state a
+  tool-by-tool order would have passed through.
+
+The unit tests of `crates/server/src/mcp/context` were written beside the code
+they test, not before it, and are green evidence only.
+
+### PORT-2026-005 — lexical search over worked examples
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/index_backend.py:26-30 (`_TOKEN_RE`,
+  `_tokens`), 91-107 (`GrepIndex.search`)
+  (SHA-256: 90f05ccb7641bdd6d295de0ad453d7c12f7fd7c955dd26ab7eb34dd2c398f59f)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/search.rs (`tokens`,
+  `Question::new`, `Question::score`, `rank`, `Document::of`,
+  `Document::of_example`); the `recall_queries` arm of `answer` in
+  `crates/server/src/mcp/context/tools.rs` runs them
+- Adaptation: the rule is translated unchanged — lower-case, every run of
+  `[a-z0-9]`, runs of two characters or more, as a set; one point per shared
+  word; five more when the whole trimmed, lower-cased question is inside the
+  example's lower-cased question; zero scores dropped; a stable sort by score
+  descending, then question; cut to the limit. No normalization, folding or
+  stemming is added. Changed: the payload whose words count beside the
+  question's is the tool call — the tool's name, a space, and the compact JSON
+  of `arguments` — where upstream uses the SQL text; the corpus is the
+  examples in the caller's role view, where upstream reads every file for its
+  one reader; the `datasource` filter (98-99) is not ported, there being no
+  such field; the one function is split into a scorer and a ranker so that
+  PORT-2026-008's schema search runs the same code over other texts; and what
+  a question is matched against — the word set and the lower-cased phrase of
+  each example and of each schema item — is a `Document` built once when the
+  engine compiles its state, where upstream tokenises every file on every
+  search. The scores and the order are the same. The row a match is returned
+  as is PORT-2026-009.
+- Red test: donat-conformance `mcp_context::mcp_context_tools`, at the fixture
+  `fixtures/mcp/context/recall_queries_user.yaml` (run B: the expected two
+  matches against `unknown tool`).
+- Green evidence: `cargo test -p donat-server --lib mcp::context::search` on
+  2026-11-28 — `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured;
+  568 filtered out`, among them `ascii_tokens_match_the_reference_rule`,
+  `score_counts_shared_tokens`, `whole_question_substring_adds_five`,
+  `ties_break_by_question`, `zero_score_is_dropped` and
+  `search_is_deterministic_across_runs`; and
+  `cargo test -p donat-conformance --test it mcp_context:: -- --test-threads=4` — `test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 343 filtered out`,
+  with the fixtures `recall_queries_user.yaml`,
+  `recall_queries_substring_bonus.yaml` and `recall_queries_viewer_empty.yaml`.
+- Reviewer: pending — as PORT-2026-001
+
+### PORT-2026-006 — schema text
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/schema_indexer.py:94-124
+  (`describe_schema`), 127-152 (`_describe_model`), 155-196
+  (`_describe_column`), 216-227 (`_describe_relationship`), 611-624
+  (`_prop_description`, `_prop_value`: an empty description is an absent one)
+  (SHA-256: d2bc99e486bcd89e02a582f0944240ec821a3a22860c2e5fcd3c7ea1d08f4f01)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/schema_text.rs
+  (`describe_schema`, `describe_model`, `describe_column`,
+  `describe_relationship`). What the text is rendered from — `build`, the
+  `Schema` of one role's view — is Donat's own, as is
+  `crates/server/src/mcp/context/reach.rs`.
+- Adaptation: the line shapes are translated unchanged: `### Model: <name>`
+  with ` — <description>`, `  Primary key: …`, `  Columns:`, a column line of
+  `    - <name> (<type>)` then ` — <description>`, ` [relationship: <name>]`,
+  ` NOT NULL`, ` PRIMARY KEY` in upstream's order, `### Relationship: <name>`,
+  `  <from> → <to> (<join type>)`, `  Condition: …` only when there is one, a
+  blank line after each block, the lines joined by a newline, and `?` for an
+  unknown type. Changed: the input is the caller's published view, built per
+  role at boot, where upstream renders its one manifest; a model is a tracked
+  table under the name an agent sees, in name order; a type is the database's
+  own name for it (`int4`), and `object` or `array` for a relationship field;
+  a primary key is one or more columns joined by `, `, printed — and its
+  columns marked — only when the role sees all of them; a relationship is
+  named `<model>_<field>`, has the join type `many_to_one` (object) or
+  `one_to_many` (array), and its condition is built from the column pairs the
+  metadata or the catalog gives and printed only when the role sees every
+  column of it; ` [write only]` is added for a column the role may write and
+  not read; a column is printed under its GraphQL field name where the table
+  renames it; a relationship is printed only when the role may select both of
+  its tables, and its condition only when the role reads — not merely writes
+  — every column of it; and every name and type, like every description, is
+  folded to one line of visible text before it is printed (`name`,
+  `one_line`), where upstream prints its manifest's strings as they are. Not
+  ported, there being no counterpart: the catalog/schema line
+  (102-106), the layer tag (131-133), the data scope (142-144), the
+  calculated, derived-from, accepted-values and test annotations of a column
+  (164-167, 173-181, 188-194), views and cubes (116-122, 230-306), and the
+  type checks of `_as_list`, `_iter_section` and `_relationship_models`
+  (26-57, 73-91, 199-213), which guard a hand-written manifest.
+- Red test: donat-conformance
+  `mcp_context::get_context_searches_a_large_schema`, whose first call is
+  `describe_schema` (run A: `unknown tool`). The fixture
+  `fixtures/mcp/context/describe_schema_user.yaml` was written before the code
+  and was not reached in run A, which stopped one fixture earlier.
+- Green evidence: `cargo test -p donat-server --lib mcp::context` on
+  2026-11-28 — `test result: ok. 63 passed; 0 failed; 0 ignored; 0 measured;
+  512 filtered out`, among them the insta snapshots `schema_text_user` and
+  `schema_text_viewer` (both read before they were accepted),
+  `relationship_to_invisible_table_is_omitted`,
+  `primary_key_line_needs_every_key_column_visible` and
+  `a_join_is_told_only_when_the_role_sees_both_of_its_columns`; and the
+  conformance run recorded under PORT-2026-005, with the fixtures
+  `describe_schema_user.yaml`, `describe_schema_viewer.yaml` and
+  `describe_schema_hides_unpublished_table.yaml`.
+- Reviewer: pending — as PORT-2026-001
+
+### PORT-2026-007 — schema search items
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/schema_indexer.py:309-331
+  (`extract_schema_items`, the model, column and relationship loops), 366-401
+  (`_model_record`, the twenty-column cap at 373), 404-448 (`_column_record`),
+  451-474 (`_relationship_record`), 647-653 (`_column_constraints`)
+  (SHA-256: d2bc99e486bcd89e02a582f0944240ec821a3a22860c2e5fcd3c7ea1d08f4f01)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/schema_text.rs (`schema_items`,
+  `model_record`, `column_record`, `relationship_record`,
+  `column_constraints`, `SchemaItem`; `index` pairs each item with the
+  `Document` it is searched by, once per role)
+- Adaptation: the sentence templates and the record fields `text`,
+  `item_type`, `model_name`, `item_name`, `data_type`, `expression`,
+  `is_calculated` are translated unchanged, the cap of twenty columns in a
+  model's sentence included. Changed: the records are of the caller's view;
+  `mdl_hash` and `indexed_at` are not produced, there being no index to
+  invalidate; a field upstream leaves null is an empty string; a
+  relationship's ` Condition: ….` sentence is left out when the role may not
+  see the join, where upstream prints it empty; `is_calculated` is always
+  false. Not ported: the layer, data-scope, calculated, derived-from,
+  accepted-values and test parts of the sentences, and the view and cube
+  records (333-358, 477-608).
+- Red test: donat-conformance
+  `mcp_context::get_context_searches_a_large_schema` (run B: `get_context`
+  answered `unknown tool` where search results were expected).
+- Green evidence: `cargo test -p donat-server --lib mcp::context::schema_text`
+  on 2026-11-28 — `test result: ok. 11 passed; 0 failed; 0 ignored; 0
+  measured; 564 filtered out`, among them
+  `schema_items_are_one_sentence_per_model_column_and_relationship` and
+  `schema_items_cap_columns_at_twenty`; and the conformance run recorded under
+  PORT-2026-005, in which `get_context_searches_a_large_schema` reads the
+  sentences of a forty-table deployment.
+- Reviewer: pending — as PORT-2026-001
+
+### PORT-2026-008 — whole schema text or search
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/schema_indexer.py:60-70
+  (`SCHEMA_DESCRIBE_THRESHOLD` and its rationale)
+  (SHA-256: d2bc99e486bcd89e02a582f0944240ec821a3a22860c2e5fcd3c7ea1d08f4f01);
+  core/wren/src/wren/memory/store.py:313-344 (`get_context`). Read as the
+  behaviour the search branch has, not translated: store.py:346-377
+  (`_search_schema` — the `item_type` and `model_name` equality filters, then
+  the limit)
+  (SHA-256: e918732d1a90232966c8b895102ad29fbe29a18e23108dd2e40d854806742647)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/schema_text.rs
+  (`SCHEMA_DESCRIBE_THRESHOLD`, `served_whole`, `get_context`,
+  `search_schema`)
+- Adaptation: the switch is translated unchanged — the whole text, with
+  `strategy: full`, when it is at most 30,000 characters, counted as
+  characters; otherwise `strategy: search` — and so is the fact that the
+  filters are ignored while the whole text is served. Changed, and the one
+  deliberate difference in ranking: upstream searches an embedding index, and
+  Donat has no embedding model, so the items of PORT-2026-007 are ranked by
+  PORT-2026-005's lexical score over each item's `text`, with the
+  whole-question bonus applied to that text, items scoring nothing dropped,
+  and equal scores ordered by item type, then model, then item name. The
+  text and the items are those of the caller's role, so a `model_name`
+  outside its view matches nothing. Whether the text is served whole is
+  decided once per role when the engine compiles its state (`served_whole`),
+  not counted again on each call. The `threshold` parameter and the manifest
+  hash (336, 342) are not ported.
+- Red test: donat-conformance
+  `mcp_context::get_context_searches_a_large_schema` (run B, as
+  PORT-2026-007). The fixture `fixtures/mcp/context/get_context_full.yaml` was
+  written before the code and was not reached in either run.
+- Green evidence: the unit run recorded under PORT-2026-007, among them
+  `full_strategy_at_exactly_30000_characters`, `search_strategy_at_30001` and
+  `schema_search_filters_before_it_ranks_and_breaks_ties_by_kind_model_and_name`;
+  and the conformance run recorded under PORT-2026-005, with the fixture
+  `get_context_full.yaml` and `get_context_searches_a_large_schema`, which
+  sees `strategy: search` for the role that reaches forty tables and
+  `strategy: full` for the role that reaches one.
+- Reviewer: pending — as PORT-2026-001
+
+### PORT-2026-009 — worked-example rows, their listing, and the workflow text
+
+- Upstream: Canner/WrenAI @ 7ec42c34e26ae883d7a8dbed8423a936463b592d
+- Source: core/wren/src/wren/memory/index_backend.py:33-45 (`_pair_to_result`)
+  (SHA-256: 90f05ccb7641bdd6d295de0ad453d7c12f7fd7c955dd26ab7eb34dd2c398f59f);
+  core/wren/src/wren/mcp_server.py:451-469 (the branch of
+  `list_stored_queries` that reads the files), 616-656 (`_workflow_text`,
+  prose re-expressed)
+  (SHA-256: dd2d1cff010cd8c479f5625f036c14e8da9d2ce683c461d7a88d4843dba82aea)
+- License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/mcp/context/tools.rs (`StoredExample::new`,
+  `StoredExample::recalled`, `StoredExample::listed`,
+  `stored_queries_result`, the `recall_queries` and `list_stored_queries` arms
+  of `answer`, `WORKFLOW`, `initialize_instructions`)
+- Adaptation: a match is `nl_query`, the payload, `tags`, `path` and `score`,
+  and a listed example the same without `score` and with `source`; a source
+  the file does not name is `user`; a `source` argument keeps the examples
+  whose source equals it and an empty one filters nothing; the list is cut to
+  `limit`. Changed: the payload is `tool` and `arguments`, where upstream has
+  `sql_query` and `datasource`; `tags` is the comma-joined string in both
+  tools, where upstream's file-reading branch returns the front-matter list
+  as it found it; `path` is the file's place under the metadata directory
+  (`knowledge/examples/<stem>.md`), never the path it was read from; the
+  examples are the ones in the caller's role view, in id order; a row also
+  carries `notes`, the body of the example's file, when the file has one —
+  upstream has no such field; `limit` is
+  bounded (1–1000, and 1–20 for recall) and refused outside its range, where
+  upstream caps the list at 10,000. The branch that reads an index (442-450)
+  is not ported. The workflow text keeps upstream's opening sentence shape
+  and its order — schema, then rules, then examples, then the call — and is
+  rewritten for these five tools and a published tool call; the steps about
+  resources, SQL, dry runs, cubes and storing a query are not taken. It is
+  served as `initialize.instructions`, where upstream serves a prompt.
+- Red test: donat-conformance `mcp_context::mcp_context_tools`, at the fixture
+  `fixtures/mcp/context/initialize_instructions.yaml` (run A: the result had
+  no `instructions`). The fixture `list_stored_queries_user.yaml` was written
+  before the code and was not reached in run A.
+- Green evidence: the unit run recorded under PORT-2026-006, among them
+  `list_stored_queries_lists_the_callers_examples_in_id_order`,
+  `recall_queries_ranks_the_callers_examples` and
+  `initialize_instructions_fit_in_2000_bytes`; the conformance run recorded
+  under PORT-2026-005, with the fixtures `initialize_instructions.yaml`,
+  `list_stored_queries_user.yaml` and `list_stored_queries_by_source.yaml`;
+  and the whole contract binary, `cargo test -p donat-conformance --test it -- --test-threads=8` — `test result: ok. 362 passed; 0 failed`.
+- Reviewer: pending — as PORT-2026-001
+
+### Not ported
+
+Recorded so that nobody ports them by assuming they were missed:
+`core/wren/src/wren/declared_defaults.py:185-198` (SHA-256:
+`8a346fd3df63d6bbae15786eb6953e38b00e835a7cbff092601d0b109c192a7a`), the
+Python twin of PORT-2026-001's source, read as a behaviour reference only;
+`slugify` at `core/wren/src/wren/memory/markdown.py:32-37`, because Donat
+writes no knowledge file at run time; and the paged schema index and the
+id-resolving reader of `core/wren/src/wren/context_adapter.py` (619-629,
+1047-1180), which an earlier design planned to translate and the accepted one
+does not use.
 
 ## Per-port record template
 

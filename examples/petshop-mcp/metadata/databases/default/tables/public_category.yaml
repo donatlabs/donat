@@ -1,8 +1,11 @@
 table:
   name: category
   schema: public
-# Per-column documentation for the MCP `describe_table` tool.
+# Per-column documentation. No tool in mcp.yaml reaches this table, so no
+# agent is told any of it today; it becomes part of the schema text for a role
+# the day a tool published to that role does.
 configuration:
+  comment: A section of the catalogue, such as Dogs or Cats
   column_config:
     id:
       comment: >-
