@@ -608,3 +608,56 @@ tests:
               affected_rows: 1
               returning:
                 - { id: 7, name: Milo }
+
+  # Skills: a playbook is served to the roles it names (spec 016). Staff is
+  # listed it and reads it; a customer, whom it does not name, is refused it
+  # exactly as a file that does not exist.
+  - name: staff is listed the sell-a-pet skill
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: "2"
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: list_skills
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              skills:
+                - uri: skill://sell-a-pet/SKILL.md
+                  name: sell-a-pet
+                  description: Sell a pet to a customer, from finding it to marking it sold. Use when a customer wants to buy a pet.
+                  files: 2
+                  bytes: 848
+
+  - name: a customer cannot read the sell-a-pet skill
+    steps:
+      - url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: read_skill_file
+            arguments:
+              uri: skill://sell-a-pet/SKILL.md
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: true

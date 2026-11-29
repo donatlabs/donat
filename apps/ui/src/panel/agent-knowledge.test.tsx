@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { KnowledgeScreen, rulesOf, schemaItemsOf } from './agent-knowledge';
+import { KnowledgeScreen, rulesOf, schemaItemsOf, skillBody } from './agent-knowledge';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -128,6 +128,57 @@ describe('KnowledgeScreen', () => {
     stubMcp({ tools: CONTEXT, calls: { ...answers, list_stored_queries: () => ok({ queries: [] }) } });
     renderAgent(<KnowledgeScreen />);
     expect((await screen.findByTestId('knowledge-examples-empty')).textContent).toMatch(/no worked examples yet/i);
+  });
+});
+
+describe('skills on the Knowledge screen', () => {
+  const SKILL_MD = '---\nname: sell-a-pet\ndescription: Sell a pet.\nmetadata:\n  donat-roles: staff\n---\n# Selling a pet\n\n1. Find it with `catalogue_search`.\n';
+  const REFERENCE = '# What a sale needs\n\nA listed price.\n';
+  const skills = {
+    list_skills: () =>
+      ok({ skills: [{ uri: 'skill://sell-a-pet/SKILL.md', name: 'sell-a-pet', description: 'Sell a pet.', files: 2, bytes: 120 }] }),
+    read_skill_file: (args: Record<string, unknown>) =>
+      args.uri === 'skill://sell-a-pet/SKILL.md'
+        ? ok({
+            uri: args.uri, mimeType: 'text/markdown', size: SKILL_MD.length, text: SKILL_MD,
+            files: [
+              { uri: 'skill://sell-a-pet/SKILL.md', size: SKILL_MD.length },
+              { uri: 'skill://sell-a-pet/references/what-a-sale-needs.md', size: REFERENCE.length },
+            ],
+          })
+        : ok({ uri: args.uri, mimeType: 'text/markdown', size: REFERENCE.length, text: REFERENCE }),
+  };
+
+  it('lists the skills the role is served and opens one with its files', async () => {
+    const { sent } = stubMcp({ tools: [...CONTEXT, 'list_skills', 'read_skill_file'], calls: { ...answers, ...skills } });
+    renderAgent(<KnowledgeScreen />);
+    const listed = await screen.findAllByTestId('knowledge-skill');
+    expect(listed.map((item) => item.textContent)).toEqual(['sell-a-petSell a pet.']);
+    expect((await screen.findByTestId('knowledge-stat-Skills')).textContent).toBe('1');
+
+    fireEvent.click(listed[0]!);
+    const dialog = await screen.findByTestId('skill-dialog');
+    await waitFor(() => expect(dialog.textContent).toContain('Selling a pet'));
+    expect(dialog.textContent).not.toContain('donat-roles');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'references/what-a-sale-needs.md' }));
+    await waitFor(() => expect(screen.getByTestId('skill-dialog').textContent).toContain('What a sale needs'));
+    expect(callsOf(sent, 'read_skill_file').map((call) => call.arguments?.uri)).toContain(
+      'skill://sell-a-pet/references/what-a-sale-needs.md',
+    );
+  });
+
+  it('shows no skills card to a role not listed list_skills', async () => {
+    const { sent } = stubMcp({ tools: CONTEXT, calls: answers });
+    renderAgent(<KnowledgeScreen />);
+    await screen.findByTestId('knowledge-rules');
+    expect(screen.queryByTestId('knowledge-skills-card')).toBeNull();
+    expect(callsOf(sent, 'list_skills')).toEqual([]);
+  });
+
+  it('reads a skill without its front matter', () => {
+    expect(skillBody(SKILL_MD)).toBe('# Selling a pet\n\n1. Find it with `catalogue_search`.');
+    expect(skillBody('No front matter.')).toBe('No front matter.');
+    expect(skillBody('See [what a sale needs](references/what-a-sale-needs.md).')).toBe('See what a sale needs.');
   });
 });
 

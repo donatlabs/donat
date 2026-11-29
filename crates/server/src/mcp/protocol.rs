@@ -355,11 +355,20 @@ pub fn cacheable(mut result: Json, ttl_ms: u64, scope: &str) -> Json {
 
 /// `server/discover`: what the engine serves, public like `initialize`'s
 /// instructions.
-pub fn discover_result(instructions: Option<&str>) -> Json {
+pub fn discover_result(instructions: Option<&str>, skills: bool) -> Json {
     let mut result = json!({
         "supportedVersions": SUPPORTED_VERSIONS,
         "capabilities": { "tools": {} },
     });
+    // A deployment that serves skills to any role says so; which skills is
+    // each role's own answer (spec 016).
+    if skills {
+        result["capabilities"] = json!({
+            "tools": {},
+            "resources": {},
+            "extensions": { "io.modelcontextprotocol/skills": {} }
+        });
+    }
     if let Some(instructions) = instructions {
         result["instructions"] = Json::String(instructions.to_string());
     }
@@ -560,10 +569,17 @@ mod tests {
 
     #[test]
     fn discover_says_every_version_served() {
-        let result = discover_result(None);
+        let result = discover_result(None, false);
         assert_eq!(result["supportedVersions"], json!(SUPPORTED_VERSIONS));
         assert!(result.get("instructions").is_none());
-        assert_eq!(discover_result(Some("x"))["instructions"], json!("x"));
+        assert_eq!(
+            discover_result(Some("x"), false)["instructions"],
+            json!("x")
+        );
+        assert_eq!(
+            discover_result(None, true)["capabilities"]["extensions"],
+            json!({ "io.modelcontextprotocol/skills": {} })
+        );
     }
 
     #[test]

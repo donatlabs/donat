@@ -59,6 +59,7 @@ mod memory;
 mod reach;
 mod schema_text;
 mod search;
+pub(crate) mod skills;
 mod tools;
 
 pub(crate) use examples::prove_call;
@@ -137,6 +138,12 @@ impl ContextCatalog {
         self.instructions.as_deref()
     }
 
+    /// Whether any role is served a skill: the deployment declares the
+    /// Skills extension.
+    pub(crate) fn serves_skills(&self) -> bool {
+        self.views.values().any(|view| !view.skills.is_empty())
+    }
+
     /// The view of `role`, when the context tools are published to it.
     pub(crate) fn view(&self, role: &str) -> Option<&RoleView> {
         self.views.get(role)
@@ -165,6 +172,9 @@ pub(crate) struct RoleView {
     /// The worked examples the role may read, as indexes into
     /// `Metadata.knowledge.examples`, in id order.
     pub(crate) examples: Vec<usize>,
+    /// The skills the role is served, as indexes into
+    /// `Metadata.knowledge.skills`, in name order (spec 016).
+    pub(crate) skills: Vec<usize>,
     /// What `get_instructions` answers this role: every rule in `rules`,
     /// rendered and joined. Empty when the role may read no rule.
     pub(crate) instructions: String,
@@ -291,6 +301,18 @@ pub(crate) fn compile(
                 && examples::admissible(metadata, catalogs, example, &view.role)
             {
                 view.examples.push(index);
+            }
+        }
+    }
+    for (index, skill) in knowledge.skills.iter().enumerate() {
+        // A role the skill names was proven at load: every tool it names is
+        // published to it. A role merely admitted through inheritance is
+        // served the skill only when that holds for it too.
+        for view in views.values_mut() {
+            if skills::serves(metadata, view, skill, |roles, role| {
+                surface.admits(roles, role)
+            }) {
+                view.skills.push(index);
             }
         }
     }
@@ -538,6 +560,7 @@ impl<'a> Surface<'a> {
             tables,
             rules: Vec::new(),
             examples: Vec::new(),
+            skills: Vec::new(),
             instructions: String::new(),
             schema_whole: schema_text::served_whole(&schema_text),
             schema_items,
