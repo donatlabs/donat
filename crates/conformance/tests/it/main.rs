@@ -38,6 +38,7 @@ mod agg_relay_introspection;
 mod auth_env;
 mod auth_keys;
 mod auth_login;
+mod column_masks;
 mod commands;
 mod connectors;
 mod cron_triggers;

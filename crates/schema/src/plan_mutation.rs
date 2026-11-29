@@ -3509,7 +3509,7 @@ impl<'a> Planner<'a> {
                 })?;
             let require_select = |columns: Vec<&String>| -> Result<(), PlanError> {
                 for column in columns {
-                    if !select.column_allowed(column) {
+                    if !select.column_raw_allowed(column) {
                         return Err(PlanError::validation(
                             &step_path,
                             format!(

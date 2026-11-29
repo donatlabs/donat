@@ -7111,6 +7111,7 @@ mod tests {
     fn select_perm(cols: donat_metadata::Columns) -> donat_metadata::SelectPermission {
         donat_metadata::SelectPermission {
             unbounded: None,
+            masks: Default::default(),
             columns: cols,
             filter: json!({}),
             limit: None,

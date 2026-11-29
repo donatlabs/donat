@@ -1068,6 +1068,7 @@ fn build_role_independent_schema(
                     // through, and never re-validated — so it carries no
                     // `unbounded:` reason rather than a made-up one.
                     unbounded: None,
+                    masks: Default::default(),
                     limit: None,
                     allow_aggregations: true,
                     computed_fields: table
