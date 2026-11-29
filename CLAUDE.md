@@ -138,6 +138,32 @@ code written without this are invalid and must be redone. After work with
 meaningful trade-offs, capture an ADR (template:
 `knowledgebase/_templates/decision.md`).
 
+## BLOCKING RULE: The Design System Is the Reference (apps/ui)
+
+**Every screen and component in `apps/ui` starts from the "Donat" design
+system, never from a blank file or from memory.** Before writing or changing
+markup:
+
+1. Find the reference in DS Manager through the `ds-manager` MCP server
+   (`get_skill`, `list_blocks`, `view_page`, `find_rules`/`read_rules`,
+   `list_components`): the ProBlocks block closest to the screen (account,
+   settings, sign-in, tables, description lists, forms, empty states, app
+   shells…) and the rules of every kit component it uses. The shadcn MCP
+   server and the `shadcn` skill cover component APIs and examples.
+2. Build from that reference: its layout, its component choices, its spacing
+   and states. Use only `src/components/ui/*` and the system's tokens — no
+   other kit, no raw colours (`src/design-system.test.ts` refuses them).
+3. Name the block the screen follows in its doc comment
+   (`/** … the account block (account-1) … */`), so a reviewer can open it.
+4. If no block or component fits, say so to the user and propose one; do not
+   improvise a look. A visual change to the system itself happens in DS
+   Manager and is reinstalled (`components.json`, `src/components/ui`,
+   `src/styles.css` are the system's files — never edited by hand).
+
+UI work is handed over as screenshots of every screen through the
+`ui-screenshots` skill (`.claude/skills/ui-screenshots`). See
+`knowledgebase/platform/decisions/005-*`.
+
 ## Quality Review at Feature Completion
 
 There is no per-commit review gate. Each TDD slice must still have its focused

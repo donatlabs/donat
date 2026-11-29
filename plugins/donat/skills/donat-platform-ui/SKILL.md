@@ -194,8 +194,10 @@ Report back as a screen walkthrough, not a component tree:
 ## Where to look
 
 The framework is published on npm and MIT-licensed — `@refinest/core`,
-`@refinest/field-types`, `@refinest/react`, `@refinest/ui-shadcn`,
-`@refinest/file-storage`.
+`@refinest/field-types`, `@refinest/react`, `@refinest/file-storage`. Only its
+headless half is used: the look comes from the product's shadcn design system,
+installed with the shadcn CLI into `components/ui`, and the four generic pages
+are built from those components. Do not add `@refinest/ui-shadcn` back.
 
 A reference app has this shape, and it is worth copying wholesale:
 
@@ -207,6 +209,8 @@ apps/ui/src/
   data/<provider>.ts         the Hasura-shaped data provider
   data/resource-mappings.ts  table, primary key, select fields, fixed filters
   pages/resources/*.tsx      four generic pages — list, show, create, edit
+  panel/*.tsx                the screens those pages render, on the design system
+  components/ui/*            the design system, installed; never edited by hand
   app.tsx                    routes from generateRouteDescriptors(app)
 ```
 

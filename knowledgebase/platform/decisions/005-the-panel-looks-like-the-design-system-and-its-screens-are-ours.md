@@ -1,0 +1,103 @@
+---
+type: decision
+status: accepted
+date: 2026-11-29
+features:
+  - "[[platform]]"
+---
+
+# The panel looks like the design system, and its screens are ours
+
+## Context
+
+`apps/ui` rendered every screen through `@refinest/ui-shadcn`: a compiled kit
+of shadcn primitives (Radix-based) plus whole screens — a resource list with
+filters and saved views, a record page with tabs, a form engine, field
+renderers. The panel's look was whatever that kit shipped, its tokens were
+copied by hand into `styles.css`, and its components were compiled, so no
+design decision could reach them except a colour variable.
+
+Two things changed. The kit's author stopped maintaining it, so it is a
+dependency with no future. And the product now has a design system — "Donat",
+kept in DS Manager (shadcndesign.com) as a shadcn `base-nova` system: tokens,
+fonts, radius, component styles, and application blocks (sign-in, settings,
+tables, description lists, forms, empty states). The ask was that the panel
+follow it in its components and its patterns, not only its colours.
+
+The kit's sources were recoverable from its published sourcemaps (132 files,
+about 27 000 lines), so porting it was an option.
+
+## Decision
+
+**The design system is the source of every visual decision.** It is installed
+into `apps/ui` with the shadcn CLI from its published registry
+(`components.json`, `src/components/ui/*`, the theme in `src/styles.css`);
+those files are the system's and are changed in DS Manager and reinstalled,
+not edited here. The panel's own code uses only those components and tokens.
+
+**The screens are written for this panel, on the system's patterns, in
+`src/panel/`.** List (the table block: search, bordered table with a muted
+header, row menu, rows-per-page pager), record (the description-list block),
+form (the form block: a card of labelled `Field`s with description and error,
+actions in the footer), empty/error/loading states (the empty block), the shell
+(the system's `Sidebar`), and the screens outside the shell (the sign-in block).
+
+**The headless half of refinest stays** — `@refinest/core`, `react`,
+`field-types`, `context`: the registry the stands declare resources in, URL
+list state, data hooks, actions. It has no look, its version is pinned, and
+the data provider (`src/data/donat-data-provider.ts`) is written against it.
+Only `@refinest/ui-shadcn` goes.
+
+What a form sends is decided in one place (`src/panel/resource-form.tsx`):
+create sends only what was typed; edit sends every field the role may update,
+an emptied one as `null`; a create-only field is shown read-only on edit
+rather than offered and silently dropped.
+
+## Alternatives
+
+| Option | Why Not |
+|--------|---------|
+| Keep the kit, map the system's tokens onto it | Colours and radius only. Component styles, the system's patterns and its blocks never reach compiled components, and the kit is abandoned. |
+| Port the kit's recovered sources and restyle them | 22 000 lines in the transitive closure, most for features this panel does not use (saved views, wizards, a docs panel, rich text, files). Restyling would leave two vocabularies side by side and keep a fork of a dead project alive here. |
+| Install the system's components next to the kit | Two Buttons, two Inputs: the screens built by the kit would keep its look, so the panel would be less consistent than before. |
+| Drop refinest entirely | Re-implements the registry, URL state and data hooks for no visible gain. Possible later; nothing in `src/panel` depends on more than its hooks. |
+
+## Consequences
+
+The panel looks like the product, in light and dark, and a change made in DS
+Manager reaches every screen with one reinstall. The screens are ~1 500 lines
+of code we read and own instead of a compiled dependency.
+
+What we pay: the screens cover the field kinds stands declare today (string,
+email, number, boolean, date-time, relation) and the list features the panel
+uses (search, sort, paging, row actions). A stand that needs a new kind — an
+enum, a file — needs it added in `src/panel/`, where the kit would have had
+one. The installed system also brings its whole component set and their
+dependencies (charts, code highlighting) whether or not a screen uses them;
+the bundler drops what is not imported, the lockfile does not.
+
+The registry URL that installs the system names the DS Manager account, and
+this repository is public, so it is not committed: `components.json` carries
+no registry, and the install command (system and blocks) comes from the
+`ds-manager` MCP server's `install_commands` when it is needed.
+
+## Amendment, 2026-11-29: blocks are the reference, and a stand declares how a record is presented
+
+Each screen now follows a named DS Manager block (CLAUDE.md, "The Design
+System Is the Reference"; `src/design-system.test.ts` refuses a screen that
+names none): lists the table block (table-1) with its whole toolbar — search,
+faceted filters, reset, a View menu for columns, row selection with a bulk
+bar, a status column; records the record view block (view-4) — header, line
+tabs with one tab per resource pointing at the record, summary cards, a
+details column; the account the account block (account-1).
+
+What those blocks show that a resource definition does not say — what names a
+record, the line under it, whether it is a person with an avatar, its state as
+a badge, which fields deserve a tile — is declared per resource as a
+`presentation` next to its definition (`stands/types.ts`), never inferred
+from a resource's name in a screen. A status may `cover` a field (a person's
+"Blocked"), so the list does not say it twice and the field stays filterable.
+
+Not taken from the blocks: facet counts (the engine's users table has
+aggregates off, so a count would be a second query per facet), and bulk
+actions beyond delete (no stand declares one yet).
