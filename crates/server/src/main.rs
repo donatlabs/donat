@@ -1645,6 +1645,26 @@ async fn run() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(with_request_id))
         .with_state(state.clone());
 
+    // What the engine counts is served on a port of its own, for the
+    // deployment's scraper and never beside the API: it stops listening when
+    // the stop begins, like the API does.
+    if let Some(metrics_port) =
+        donat_server::telemetry::metrics_port().map_err(anyhow::Error::msg)?
+    {
+        let metrics_addr = SocketAddr::from(([0, 0, 0, 0], metrics_port));
+        let metrics_listener = tokio::net::TcpListener::bind(metrics_addr).await?;
+        tracing::info!(addr = %metrics_addr, "serving metrics");
+        let stopping = shutdown.stopping.clone();
+        workers.spawn(async move {
+            let served = axum::serve(metrics_listener, donat_server::telemetry::router())
+                .with_graceful_shutdown(async move { stopping.cancelled().await })
+                .await;
+            if let Err(error) = served {
+                tracing::warn!(%error, "the metrics listener stopped");
+            }
+        });
+    }
+
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!(%addr, "listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;

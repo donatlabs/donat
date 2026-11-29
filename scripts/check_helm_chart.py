@@ -38,6 +38,9 @@ REFUSALS: list[tuple[list[str], str]] = [
     (["--set", "env.DONAT_GRAPHQL_JWT_SECRET=x"], "looks like a credential"),
     (["--set", "env.DONAT_PORT=9090"], "is set by the chart"),
     (["--set", "env.DONAT_METADATA_DIR=/x"], "is set by the chart"),
+    (["--set", "env.DONAT_METRICS_PORT=9090"], "is set by the chart"),
+    # The metrics are never served beside the API.
+    (["--set", "metrics.enabled=true", "--set", "metrics.port=8080"], "'not' failed"),
     (["--set", "livenessProbe.httpGet.path=/readyz"], "livenessProbe points at /readyz"),
     (["--set", "readinessProbe.httpGet.path=/healthz"], "readinessProbe must be an httpGet on /readyz"),
     (
@@ -126,6 +129,9 @@ REFUSALS: list[tuple[list[str], str]] = [
 
 # (arguments, text the rendered output must contain)
 RENDERS: list[tuple[list[str], str]] = [
+    # What the engine counts is on its own port, and only when asked for.
+    (["--set", "metrics.enabled=true"], "name: DONAT_METRICS_PORT"),
+    (["--set", "metrics.enabled=true", "--set", "metrics.serviceMonitor.enabled=true"], "kind: ServiceMonitor"),
     # The drain finishes before SIGKILL: delay + grace + 10, which with the
     # engine's own defaults (5 + 15) is Kubernetes' default 30.
     ([], "terminationGracePeriodSeconds: 30"),
@@ -168,6 +174,8 @@ RENDERS: list[tuple[list[str], str]] = [
 
 # Text a render must NOT contain.
 ABSENT: list[tuple[list[str], str]] = [
+    # Off unless asked for: no metrics port by default.
+    ([], "DONAT_METRICS_PORT"),
     (["-f", "{chart}/ci/full-values.yaml", "--show-only", "templates/migrations-job.yaml"],
      "- name: DONAT_METADATA_DIR"),
 ]

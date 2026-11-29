@@ -64,6 +64,62 @@ landed; v0.9.0 does not have it. Until 0.10.0 is published, set `image.tag`
 to an image built from this repository
 (`docker build -t <registry>/donat:<tag> .`).
 
+## Verifying the image
+
+Every released image (`ghcr.io/donatlabs/donat` and its Docker Hub mirror
+`docker.io/partyproject/donat`) is signed keylessly with cosign by this
+repository's release workflow (`.github/workflows/release.yml`) at a version
+tag. Nobody holds a signing key: the signature's certificate names the
+workflow and the tag, GitHub's OIDC issuer vouches for it, and the public
+Sigstore transparency log records it. Each image also carries SLSA build
+provenance and signed SPDX SBOM attestations. There is one SBOM per platform
+for the image's operating-system packages, and one each for the engine's
+`Cargo.lock` and the panel's `package-lock.json`. The binary and the built
+panel list none of their dependencies, so a scan of the image alone finds
+only the Debian packages. The lockfile SBOMs are supersets of what ships:
+they include development and build-only dependencies. Releases from 0.10.0
+on are signed. Earlier images are not.
+
+With cosign 3, before installing a version:
+
+```sh
+cosign verify ghcr.io/donatlabs/donat:0.10.0 \
+  --certificate-identity-regexp '^https://github\.com/donatlabs/donat/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+  --certificate-oidc-issuer-regexp '^https://token\.actions\.githubusercontent\.com$'
+```
+
+The output names the digest that was verified. Put it in `image.digest`,
+and the chart renders `repository:tag@digest`, so the cluster pulls the
+bytes you checked and not whatever the tag points at later:
+
+```yaml
+image:
+  tag: "0.10.0"
+  digest: "sha256:…"   # from `cosign verify`, or the release notes
+```
+
+The SBOM and the provenance verify the same way:
+
+```sh
+cosign verify-attestation ghcr.io/donatlabs/donat:0.10.0 --type spdxjson \
+  --certificate-identity-regexp '^https://github\.com/donatlabs/donat/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+  --certificate-oidc-issuer-regexp '^https://token\.actions\.githubusercontent\.com$'
+
+gh attestation verify oci://ghcr.io/donatlabs/donat:0.10.0 --repo donatlabs/donat \
+  --cert-identity-regex '^https://github\.com/donatlabs/donat/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$'
+```
+
+`verify-attestation` prints every SBOM it verified. The same SBOMs are files
+on each GitHub release (`donat-<version>-image-linux-<arch>.spdx.json`,
+`donat-<version>-cargo.spdx.json`, `donat-<version>-panel-npm.spdx.json`).
+An admission controller (Sigstore
+policy-controller, Kyverno) can enforce the same identity and issuer at pull
+time. The chart installs none.
+
+The identity is anchored on purpose. An image the workflow published from a
+manual run on a branch (a `latest` with no release behind it) is signed
+`…/release.yml@refs/heads/<branch>`, and the command above refuses it.
+
 ## Metadata and migrations
 
 Both come from one of three places (`metadata.source`,
@@ -215,9 +271,12 @@ Process transitions claim their rows with `FOR UPDATE SKIP LOCKED`.
 `podDisruptionBudget` a budget (`maxUnavailable: 1` when neither bound is
 given).
 
-The engine has no `/metrics` endpoint yet, so the chart ships no
-ServiceMonitor; logs are structured (`logFormat: json`) with the caller's
-`x-request-id` as a field.
+`metrics.enabled` serves what the engine counts — calls by surface, role and
+outcome, their duration, MCP tool calls — on a port of its own
+(`metrics.port`, never 8080, never through the Ingress), and
+`metrics.serviceMonitor.enabled` adds a Prometheus Operator ServiceMonitor for
+it. Datadog and an OpenTelemetry Collector scrape the same endpoint. Logs are
+structured (`logFormat: json`) with the caller's `x-request-id` as a field.
 
 ## Credentials from Vault
 

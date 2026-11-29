@@ -168,7 +168,7 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- if and .Values.database.sslRootCert.secretName .Values.database.sslRootCert.configMapName -}}
 {{- fail "database.sslRootCert names both a Secret and a ConfigMap; name one" -}}
 {{- end -}}
-{{- $owned := list "DONAT_PORT" "DONAT_METADATA_DIR" "DONAT_SHUTDOWN_READINESS_DELAY_SECONDS" "DONAT_SHUTDOWN_GRACE_SECONDS" "DONAT_AUTH_PUBLIC_URL" "DONAT_UI_DIR" "DONAT_LOG_FORMAT" "DONAT_PG_SSL_ROOT_CERT" -}}
+{{- $owned := list "DONAT_PORT" "DONAT_METRICS_PORT" "DONAT_METADATA_DIR" "DONAT_SHUTDOWN_READINESS_DELAY_SECONDS" "DONAT_SHUTDOWN_GRACE_SECONDS" "DONAT_AUTH_PUBLIC_URL" "DONAT_UI_DIR" "DONAT_LOG_FORMAT" "DONAT_PG_SSL_ROOT_CERT" -}}
 {{- range $name, $value := .Values.env -}}
 {{- if has $name $owned -}}
 {{- fail (printf "env.%s is set by the chart; use its own value instead (see values.yaml)" $name) -}}
@@ -311,6 +311,10 @@ not finished applying.
 {{- if .serve }}
 - name: DONAT_PORT
   value: "8080"
+{{- if $v.metrics.enabled }}
+- name: DONAT_METRICS_PORT
+  value: {{ $v.metrics.port | int | quote }}
+{{- end }}
 - name: DONAT_SHUTDOWN_READINESS_DELAY_SECONDS
   value: {{ $v.shutdown.readinessDelaySeconds | int | quote }}
 - name: DONAT_SHUTDOWN_GRACE_SECONDS

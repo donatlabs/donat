@@ -30,6 +30,7 @@ close gaps between the internal-component threat model recorded in
   `validate` resolves the credentials `serve` will need, and
   `DONAT_LOG_FORMAT=json` gives a collector something to read
 - [[decisions/008-a-cluster-deployment-is-a-chart-that-refuses-what-the-engine-would]]
+- [[decisions/011-what-the-engine-counts-is-served-on-a-port-of-its-own]]
   — `deploy/helm/donat` and `deploy/terraform/donat`: a pre-upgrade Job that
   migrates and validates before any replica is replaced, probes and grace
   period matched to the two-phase stop, credentials only by Secret reference,
@@ -40,6 +41,11 @@ close gaps between the internal-component threat model recorded in
   function, a stop is bounded by delay + grace (5 + 15 by default, inside
   Kubernetes' 30 s), and `migrate --schema-only --source` applies a second
   Postgres source's schema to its own database
+- [[decisions/010-a-released-image-is-signed-by-the-workflow-that-built-it]]
+  — keyless cosign signatures over each published digest, signed SPDX SBOMs
+  (image packages and the lockfiles it is built from), SLSA provenance, a
+  documented `cosign verify` the release smoke runs, and a CI check that
+  refuses an image pushed without them
 
 ## Related
 
