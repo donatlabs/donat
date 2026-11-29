@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Donat — site prototype v4 (control center for your company's AI)</title>
+<title>Donat: the business layer for AI agents</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
@@ -54,13 +54,13 @@
   }
   @keyframes infinite-scroll { from { transform: translateX(0) } to { transform: translateX(calc(-50%)) } }
   @utility animate-infinite-scroll { animation: infinite-scroll 20s linear infinite; will-change: transform; }
-  body.hide-tags .block-tag, body.hide-tags .roadmap-tag { display: none; }
+  .roadmap-tag { display: none !important; } body.show-roadmap .roadmap-tag { display: inline-flex !important; }
   .navlink[aria-current="page"] { color: var(--color-foreground); background: var(--color-muted); }
 </style>
 </head>
 <body>
 <div id="app"></div>
-<button onclick="document.body.classList.toggle('hide-tags')" class="fixed right-4 bottom-4 z-50 rounded-full bg-foreground px-3.5 py-2 font-mono text-xs text-background">toggle block labels</button>
+
 
 <script>
 /* ============================================================
@@ -77,7 +77,7 @@ const L = {
   contact: "#/contact", security: "#/security",
 };
 const RM = `<span class="roadmap-tag">roadmap</span>`;
-const tag = (name) => `<span class="block-tag">${name}</span>`;
+const tag = (name) => `<!-- @citrus/${name} -->`;
 const ic = (n, cls = "") => `<i data-lucide="${n}" class="${cls}"></i>`;
 const link = (href, label, cls) => `<a href="${href}"${href.startsWith("http") ? ' target="_blank" rel="noopener"' : ""} class="${cls}">${label}</a>`;
 
@@ -110,7 +110,7 @@ function lpNavbar8(current) {
       <a href="${item.featured.href}" class="inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-3 font-medium text-ring transition-colors hover:bg-primary/10">${item.featured.ctaLabel}</a>
     </div></div></div>`;
   return `<nav class="sticky top-0 isolate z-50 border-b border-border/60 bg-background/95 py-3 backdrop-blur supports-[backdrop-filter]:bg-background/75">
-  <span class="block-tag" style="top:auto;bottom:-22px;right:auto;left:8px">lp-navbar-8</span>
+  <!-- @citrus/lp-navbar-8 -->
   <div class="navbar-wrapper"><div class="relative flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
     <div class="relative z-10 flex items-center justify-between"><a href="#/" aria-label="Go to homepage" class="flex h-5 items-center gap-2 font-heading text-lg font-medium tracking-tight"><span class="relative inline-flex size-5 rounded-full bg-primary"><span class="m-auto size-2 rounded-full bg-foreground"></span></span>Donat</a></div>
     <div class="pointer-events-none absolute inset-x-0 hidden justify-center lg:flex"><div class="pointer-events-auto relative" id="navmenu">
@@ -148,10 +148,10 @@ function heroSection11(p) {
 
 function heroSection6(p) {
   return `<section class="relative bg-muted/60" aria-labelledby="hero-section-6-heading">${tag("hero-section-6")}
-  <div class="wrapper"><div class="mx-auto flex max-w-2xl flex-col items-center text-center">
+  <div class="wrapper"><div class="mx-auto flex max-w-6xl flex-col items-center text-center">
     <div class="tagline">${p.tagline}</div>
-    <h1 id="hero-section-6-heading" class="heading-xl">${p.title}</h1>
-    <p class="mb-6 max-w-lg sm:mb-8 paragraph">${p.description}</p>
+    <h1 id="hero-section-6-heading" class="heading-xl text-balance">${p.title}</h1>
+    <p class="mb-6 max-w-xl sm:mb-8 paragraph">${p.description}</p>
     ${link(p.cta[1], p.cta[0], "btn btn-default")}
   </div></div></section>`;
 }
@@ -168,7 +168,7 @@ function logoSection8(p) {
 function statsSection2(p) {
   return `<section class="relative bg-background" aria-labelledby="stats-section-2-heading">${tag("stats-section-2" + (p.note ? " · " + p.note : ""))}
   <div class="wrapper"><div class="flex flex-col gap-10 md:gap-12">
-    <div class="flex max-w-2xl flex-col"><div class="tagline">${p.tagline}</div><h2 id="stats-section-2-heading" class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
+    <div class="flex max-w-4xl flex-col"><div class="tagline">${p.tagline}</div><h2 id="stats-section-2-heading" class="heading-lg">${p.title}</h2><p class="paragraph max-w-2xl">${p.description}</p></div>
     <div class="flex flex-col gap-6 md:flex-row md:gap-8">${p.stats.map(([v, d]) => `<div class="flex flex-col"><p class="heading-md">${v}</p><p class="paragraph-sm">${d}</p></div>`).join("")}</div>
     ${p.footnote ? `<p class="paragraph-sm text-xs">${p.footnote}</p>` : ""}
   </div></div></section>`;
@@ -177,7 +177,7 @@ function statsSection2(p) {
 function comparisonSection6(p) {
   return `<section class="relative bg-background">${tag("comparison-section-6")}
   <div class="flex flex-col gap-10 md:gap-14 wrapper">
-    <div class="flex flex-col md:max-w-xl"><div class="tagline">${p.tagline}</div><h2 class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
+    <div class="flex flex-col md:max-w-4xl"><div class="tagline">${p.tagline}</div><h2 class="heading-lg">${p.title}</h2><p class="paragraph max-w-2xl">${p.description}</p></div>
     <ul class="flex flex-col divide-y divide-border">${p.items.map(([i, f, our, theirs]) => `<li class="grid grid-cols-1 items-start gap-6 py-8 first:pt-0 last:pb-0 md:grid-cols-2 md:py-12 lg:grid-cols-3 lg:gap-8">
       <div class="col-span-1 flex flex-col gap-3 md:col-span-2 lg:col-span-1 lg:flex-row lg:items-center">${ic(i, "size-5 text-primary")}<h3 class="text-lg font-medium lg:text-xl">${f}</h3></div>
       <div class="col-span-1 flex flex-col gap-2"><h4 class="text-base font-medium lg:text-lg">${p.ourTitle}</h4><p class="paragraph-sm">${our}</p></div>
@@ -188,7 +188,7 @@ function comparisonSection6(p) {
 function bentoGrid3(p) {
   return `<section class="relative bg-background" aria-labelledby="bento-grid-3-heading">${tag("bento-grid-3")}
   <div class="wrapper">
-    <div class="mx-auto mb-10 flex max-w-xl flex-col items-center text-center md:mb-12"><div class="tagline">${p.tagline}</div><h2 id="bento-grid-3-heading" class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
+    <div class="mx-auto mb-10 flex max-w-4xl flex-col items-center text-center md:mb-12"><div class="tagline">${p.tagline}</div><h2 id="bento-grid-3-heading" class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
     <div class="grid grid-cols-1 gap-3 lg:grid-cols-6">${p.cards.map(c => `<div class="card gap-6 pt-3 ${c.span}">
       <div class="card-header grid-cols-[minmax(0,1fr)] gap-0 px-3"><div class="flex aspect-[16/8] min-h-[280px] w-full flex-col justify-center gap-2 rounded-xl bg-muted/60 p-5 text-sm">${c.media}</div></div>
       <div class="card-content gap-0 px-6"><h3 class="heading-sm">${c.title}</h3><p class="paragraph-sm">${c.description}</p>${c.href ? `<a href="${c.href}" class="btn btn-link mt-3 h-auto px-0 font-medium">Learn more ${ic("arrow-right")}</a>` : ""}</div></div>`).join("")}</div>
@@ -198,7 +198,7 @@ function bentoGrid3(p) {
 function featureSection24(p) {
   return `<section class="relative bg-background" aria-labelledby="feature-section-24-heading">${tag("feature-section-24")}
   <div class="wrapper">
-    <div class="mx-auto mb-12 flex max-w-2xl flex-col items-center text-center md:mb-16"><div class="tagline">${p.tagline}</div><h2 id="feature-section-24-heading" class="heading-lg">${p.title}</h2><p class="text-pretty paragraph">${p.description}</p></div>
+    <div class="mx-auto mb-12 flex max-w-4xl flex-col items-center text-center md:mb-16"><div class="tagline">${p.tagline}</div><h2 id="feature-section-24-heading" class="heading-lg">${p.title}</h2><p class="text-pretty paragraph">${p.description}</p></div>
     <ol class="grid grid-cols-1 lg:gap-8 ${p.steps.length === 3 ? "lg:grid-cols-3" : "lg:grid-cols-4"}">${p.steps.map(([t, d, dur], i) => { const last = i === p.steps.length - 1; return `<li class="relative grid grid-cols-[2.5rem_minmax(0,1fr)] gap-x-4 lg:flex lg:flex-col lg:gap-6 ${last ? "" : "pb-8 lg:pb-0"}">
       ${last ? "" : `<span aria-hidden="true" class="absolute top-12 bottom-2 left-5 w-px bg-border lg:top-5 lg:right-[-1.5rem] lg:bottom-auto lg:left-12 lg:h-px lg:w-auto"></span>`}
       <span aria-hidden="true" class="relative flex size-10 items-center justify-center rounded-full bg-background text-sm font-medium text-foreground tabular-nums ring-1 ring-foreground/15">${String(i + 1).padStart(2, "0")}</span>
@@ -210,7 +210,7 @@ function featureSection24(p) {
 function comparisonSection3(p) {
   return `<section class="relative bg-muted/60">${tag("comparison-section-3")}
   <div class="flex flex-col items-center gap-8 md:gap-12 wrapper">
-    <div class="mx-auto flex flex-col items-center text-center md:max-w-xl"><div class="tagline">${p.tagline}</div><h2 class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
+    <div class="mx-auto flex flex-col items-center text-center md:max-w-4xl"><div class="tagline">${p.tagline}</div><h2 class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
     <div class="grid w-full max-w-3xl grid-cols-1 gap-4 md:grid-cols-2">${p.cards.map(c => `<div class="card shadow-xs">
       <div class="card-header flex flex-col gap-3">${c.head}</div>
       <div class="card-content"><ul class="divide-y">${c.features.map(([l, v]) => `<li class="flex items-center justify-between py-4 text-sm last:pb-0"><span class="text-foreground/90">${l}</span><span class="text-foreground">${v === true ? ic("check", "size-5") : v === false ? ic("x", "size-5 text-muted-foreground") : v}</span></li>`).join("")}</ul></div></div>`).join("")}</div>
@@ -235,7 +235,7 @@ function logoSection9(p) { // tabs = [allLabel, ...categories]; IntegrationCard 
     <div class="flex min-w-0 flex-col"><h3 class="mb-0.5 sm:mb-1 heading-xs">${it[0]}</h3><p class="text-xs text-muted-foreground sm:mb-3">${it[1]}</p><p class="hidden sm:block paragraph-sm">${it[2]}</p></div></li>`;
   return `<section class="relative bg-background" aria-labelledby="logo-section-9-heading">${tag("logo-section-9")}
   <div class="wrapper">
-    <div class="mx-auto mb-10 flex max-w-2xl flex-col items-center text-center md:mb-12"><div class="tagline">${p.tagline}</div><h2 id="logo-section-9-heading" class="heading-lg">${p.title}</h2><p class="text-pretty paragraph">${p.description}</p></div>
+    <div class="mx-auto mb-10 flex max-w-4xl flex-col items-center text-center md:mb-12"><div class="tagline">${p.tagline}</div><h2 id="logo-section-9-heading" class="heading-lg">${p.title}</h2><p class="text-pretty paragraph">${p.description}</p></div>
     <div class="mb-8 flex justify-center">
       <div role="tablist" class="flex max-w-full flex-wrap items-center justify-center gap-y-1 rounded-2xl bg-muted p-[3px] text-muted-foreground">${tabs.map((t, i) => `<button role="tab" data-tab="${t}" ${i === 0 ? 'data-active=""' : ""} onclick="pickTab(this)" class="relative inline-flex flex-none items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-transparent px-3 py-1 text-sm font-medium text-foreground/60 hover:text-foreground data-[active]:bg-background data-[active]:text-foreground data-[active]:shadow-sm sm:px-4">${t}<span class="text-xs text-muted-foreground tabular-nums">${i === 0 ? p.integrations.length : p.integrations.filter(x => x[1] === t).length}</span></button>`).join("")}</div>
     </div>
@@ -254,7 +254,7 @@ function pickTab(btn) {
 function comparisonSection4(p) { // three ProductCards
   return `<section class="relative bg-muted/60">${tag("comparison-section-4")}
   <div class="flex flex-col items-center gap-8 md:gap-12 wrapper">
-    <div class="mx-auto flex flex-col items-center text-center md:max-w-xl"><div class="tagline">${p.tagline}</div><h2 class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
+    <div class="mx-auto flex flex-col items-center text-center md:max-w-4xl"><div class="tagline">${p.tagline}</div><h2 class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
     <div class="grid w-full max-w-5xl grid-cols-1 gap-3 lg:grid-cols-3">${p.cards.map(c => `<div class="card shadow-xs">
       <div class="card-header flex flex-col">${c.head}</div>
       <div class="card-content"><ul class="divide-y">${c.features.map(([l, v]) => `<li class="flex items-center justify-between py-4 text-sm last:pb-0"><span class="text-foreground/90">${l}</span><span class="text-foreground">${v === true ? ic("check", "size-5") : v === false ? ic("x", "size-5 text-muted-foreground") : v}</span></li>`).join("")}</ul></div></div>`).join("")}</div>
@@ -276,7 +276,7 @@ function contactSection1(p) {
         <button type="submit" class="btn btn-default w-full">${p.submitLabel}</button>
       </div></fieldset>
     </form>
-    <template id="contact-thanks"><div class="w-full rounded-xl bg-muted/60 p-6 text-center ring-1 ring-foreground/10"><div class="heading-xs">Thanks — we’ll be in touch.</div><p class="paragraph-sm">We usually answer within one working day.</p></div></template>
+    <template id="contact-thanks"><div class="w-full rounded-xl bg-muted/60 p-6 text-center ring-1 ring-foreground/10"><div class="heading-xs">Thanks, we’ll be in touch.</div><p class="paragraph-sm">We usually answer within one working day.</p></div></template>
   </div></div></section>`;
 }
 
@@ -285,7 +285,7 @@ function comparisonSection2(p) {
   const cell = (v) => v === true ? ic("check", "size-5") : v === false ? ic("x", "size-5 text-muted-foreground") : `<span class="text-sm text-muted-foreground">${v}</span>`;
   return `<section class="relative bg-background">${tag("comparison-section-2")}
   <div class="flex flex-col gap-8 md:gap-12 wrapper">
-    <div class="mx-auto flex flex-col items-center text-center md:max-w-xl"><div class="tagline">${p.tagline}</div><h2 class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
+    <div class="mx-auto flex flex-col items-center text-center md:max-w-4xl"><div class="tagline">${p.tagline}</div><h2 class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
     <div class="hidden overflow-x-auto rounded-2xl border lg:block"><div class="min-w-[920px]">
       <table class="w-full caption-bottom text-sm"><thead class="[&_tr]:border-b"><tr class="h-14 border-b">
         <th class="w-[25%] h-10 px-2"></th>
@@ -315,7 +315,7 @@ function faqSection3(p) {
   return `<section class="relative bg-background" aria-labelledby="faq-section-3-heading">${tag("faq-section-3")}
   <div class="wrapper"><div class="flex w-full flex-col gap-12 sm:gap-16">
     <div class="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
-      <div class="flex max-w-xl flex-col items-center text-center md:items-start md:text-left"><div class="tagline">${p.tagline}</div><h2 id="faq-section-3-heading" class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
+      <div class="flex max-w-3xl flex-col items-center text-center md:items-start md:text-left"><div class="tagline">${p.tagline}</div><h2 id="faq-section-3-heading" class="heading-lg">${p.title}</h2><p class="paragraph">${p.description}</p></div>
       <div class="flex flex-col gap-3 md:flex-row">${link(L.contact, "Contact us", "btn btn-outline")}${link(L.docs, "View documentation", "btn btn-outline")}</div>
     </div>
     <div class="grid grid-cols-1 gap-x-6 gap-y-8 md:grid-cols-2" role="list">${p.items.map(([q, a]) => `<div class="flex flex-col gap-3" role="listitem"><h3 class="mb-0 heading-sm">${q}</h3><p class="paragraph-sm">${a}</p></div>`).join("")}</div>
@@ -326,7 +326,7 @@ function ctaSection6(p) {
   return `<section class="relative bg-background" aria-labelledby="cta-section-6-heading">${tag("cta-section-6")}
   <div class="wrapper"><div class="rounded-2xl bg-muted px-6 py-16 sm:px-8 md:p-16">
     <div class="flex flex-col items-center justify-between gap-8 text-center md:flex-row md:text-left">
-      <div class="flex max-w-xl flex-col"><div class="text-muted-foreground tagline">${p.tagline}</div><h2 id="cta-section-6-heading" class="text-foreground heading-md">${p.title}</h2><p class="text-muted-foreground paragraph">${p.description}</p></div>
+      <div class="flex max-w-2xl flex-col"><div class="text-muted-foreground tagline">${p.tagline}</div><h2 id="cta-section-6-heading" class="text-foreground heading-md">${p.title}</h2><p class="text-muted-foreground paragraph">${p.description}</p></div>
       <div class="flex flex-col gap-3 md:flex-row">${link(p.primary[1], p.primary[0], "btn btn-default")}${link(p.secondary[1], p.secondary[0], "btn btn-outline")}</div>
     </div></div></div></section>`;
 }
@@ -395,7 +395,7 @@ const PANEL_MEMORY = PANEL("Memory", `
   ${row(`<span>Revenue by month, this year</span><span class="text-xs text-muted-foreground">3 days ago</span>`)}
   ${row(`<span>Orders stuck in shipping for over a week</span><span class="text-xs text-muted-foreground">last week</span>`)}
   ${row(`<span>Refunds by reason, last quarter</span><span class="text-xs text-muted-foreground">2 weeks ago</span>`)}
-  <div class="mt-auto text-xs text-muted-foreground">Kept for 90 days. A colleague never sees these — their assistant has its own.</div>`);
+  <div class="mt-auto text-xs text-muted-foreground">Kept for 90 days. A colleague never sees these. Their assistant has its own.</div>`);
 
 const PANEL_APPROVALS = PANEL("Approvals", `
   <div class="flex items-center justify-between"><div class="font-medium">Waiting for you</div><span class="badge badge-secondary">manager</span></div>
@@ -413,11 +413,11 @@ const PANEL_APPROVALS = PANEL("Approvals", `
 const CHAT = `<div class="card w-full gap-0 py-0 shadow-xs">
   <div class="flex items-center justify-between border-b px-4 py-2.5"><div class="flex items-center gap-2 text-sm font-medium">${ic("message-square", "size-4 text-muted-foreground")}Claude <span class="font-normal text-muted-foreground">· Donat</span></div><span class="badge badge-outline">${ic("user-round")}ana · support</span></div>
   <div class="flex flex-col gap-2.5 p-4">
-    <div class="ml-auto max-w-[85%] rounded-xl bg-muted px-3 py-2 text-sm">Order #4821 arrived damaged. Can we refund it in full — $640?</div>
+    <div class="ml-auto max-w-[85%] rounded-xl bg-muted px-3 py-2 text-sm">Order #4821 arrived damaged. Can we refund it in full ($640)?</div>
     <div class="flex items-center justify-between rounded-lg border px-3 py-1.5 font-mono text-[11px] text-muted-foreground"><span><span class="text-foreground">get_instructions</span> · 4 rules for support</span>${ic("check", "size-3.5 text-success")}</div>
     <div class="flex items-center justify-between rounded-lg border px-3 py-1.5 font-mono text-[11px] text-muted-foreground"><span><span class="text-foreground">order_lookup</span> · #4821 · delivered</span>${ic("check", "size-3.5 text-success")}</div>
     <div class="flex items-center justify-between rounded-lg border px-3 py-1.5 font-mono text-[11px] text-muted-foreground"><span><span class="text-foreground">refund_order</span> · $640.00</span><span class="flex items-center gap-1 text-warning">${ic("clock", "size-3.5")}waiting</span></div>
-    <div class="text-sm">The order was delivered on Monday. Refunds of $500 or more need a manager, so I’ve sent it for approval — it will run as you once approved.</div>
+    <div class="text-sm">The order was delivered on Monday. Refunds of $500 or more need a manager, so I’ve sent it for approval. It will run as you once approved.</div>
   </div></div>`;
 
 const TOOLS_LIST = (who, tools) => `<div class="card w-full gap-0 py-0 shadow-xs">
@@ -556,7 +556,7 @@ const CASES = [
     rule: "Write-offs over $1,000 wait for the CFO. Reminders also go out every Monday on a schedule.",
     after: "4 minutes",
     beforeShort: "Month-end means exports, a reconciliation spreadsheet and a week of reminder emails.",
-    afterShort: "Overdue is a declared metric; reminders go out from Xero data through Postmark — on request and every Monday." },
+    afterShort: "Overdue is a declared metric; reminders go out from Xero data through Postmark, on request and every Monday." },
   { team: "People & HR", title: "Onboarding in one request.", icon: "users",
     before: [["Follow the onboarding doc step by step", "2 hours"], ["Open tickets for laptop and access", "per hire"], ["Book the first-week meetings", "30 min"]],
     ask: "Onboard Maria Lopez as a designer, starting Monday.",
@@ -589,17 +589,17 @@ const pages = {
   "#/": () => [
     heroSection11({
       tagline: "The open-source business layer for AI agents",
-      title: "Where AI learns your business — and gets real work done.",
-      description: "Connectors tell an agent where your data lives. Donat tells it what your business means, what each person may see and what it may do — inside the assistants your people already use.",
-      bullets: ["A knowledge base every assistant reads before it answers", "Your databases and metrics become tools, cut to each person", "65+ apps and your processes — with a second person where it matters", "Business logic in configuration — no programmers"],
-      primary: ["Plan a rollout", "#/rollout"], secondary: ["See how it works", "#/knowledge"],
+      title: "Where AI learns your business and gets real work done.",
+      description: "Connectors tell an agent where your data lives. Donat tells it what your business means, what each person may see and what it may do, inside the assistants your people already use.",
+      bullets: ["A knowledge base every assistant reads before it answers", "Your databases and metrics become tools, cut to each person", "65+ apps and your processes, with a second person where it matters", "Business logic in configuration, with no programmers"],
+      primary: ["Plan a rollout", "#/rollout"], secondary: ["Let our agent set it up", "#/rollout"],
       media: PANEL_KNOWLEDGE,
     }),
     logoSection8({ title: "Set up once in Donat. Used from the assistant each person already has.", logos: CLIENTS }),
     comparisonSection4({
       tagline: "Any data · any assistant · any process",
-      title: "Your company’s processes, safely open to agents.",
-      description: "Whatever your teams work with, and whichever assistant they prefer — Donat makes the company’s work available to it, inside the rules the business set.",
+      title: "Your processes, safely open to agents.",
+      description: "Whatever your teams work with, and whichever assistant they prefer, Donat makes the company’s work available to it, inside the rules the business set.",
       cards: [
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("database")}</span><div><div class="heading-xs mb-0">Every data source</div><div class="text-xs text-muted-foreground">what agents can reach</div></div></div>`,
           features: [["PostgreSQL, MySQL, SQLite", true], ["ClickHouse", true], ["Snowflake, BigQuery, Redshift" + RM, true], ["SQL Server" + RM, true], ["Metrics, spreadsheets and files", true]] },
@@ -610,6 +610,25 @@ const pages = {
       ],
     }),
 
+    featureSection1({
+      tagline: "Onboarding by agent",
+      title: "Hand us your systems. Our agent builds the setup.",
+      description: "Point Donat at your database, your apps and your policy documents. An AI agent reads them, asks the people who own each process what it can’t infer, and drafts the whole setup (roles and permissions, metrics, knowledge, tools and approval rules) with a test proving every refusal. Your team reviews it in plain language. Nothing goes live until the engine says it holds.",
+      primary: ["Start onboarding", L.contact], secondary: ["How onboarding works", "#/rollout"],
+      media: `<div class="card w-full gap-0 py-0 shadow-xs">
+  <div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="flex items-center gap-2 font-medium">${ic("sparkles", "size-4 text-muted-foreground")}Draft setup · Acme</span><span class="badge badge-secondary">ready for review</span></div>
+  <div class="flex flex-col divide-y text-sm">${[
+    ["users", "Roles proposed", "Support · Sales · Finance · Manager"],
+    ["database", "Tables reviewed", "42 · 6 hold personal data, flagged"],
+    ["chart-column", "Metrics proposed", "Revenue · refunds · overdue invoices +3"],
+    ["book-open", "Rules drafted", "12 from refund-policy.pdf and the sales handbook"],
+    ["wrench", "Tools per role", "18 published, nothing else reachable"],
+    ["user-check", "Approval rules", "Refunds ≥ $500 · discounts > 15%"],
+    ["flask-conical", "Tests written", "31 · every refusal proven · all passing"],
+  ].map(([i, t, d]) => `<div class="grid grid-cols-[1.25rem_8.5rem_minmax(0,1fr)] items-center gap-2 px-4 py-2.5">${ic(i, "size-4 text-muted-foreground")}<span class="font-medium">${t}</span><span class="truncate text-muted-foreground">${d}</span></div>`).join("")}</div>
+  <div class="flex items-center justify-between gap-3 border-t bg-muted/40 px-4 py-3 text-sm"><span class="flex items-center gap-2 text-muted-foreground">${ic("message-circle-question", "size-4")}3 questions for you, such as “Who approves refunds over $500?”</span><span class="btn btn-sm btn-default">Review</span></div>
+</div>`,
+    }),
     statsSection2({
       tagline: "The problem", note: "third-party figures, verify before launch",
       title: "Everyone has an assistant. Nobody runs them.",
@@ -617,14 +636,14 @@ const pages = {
       stats: [[">90%", "of organisations: employees do AI work through personal accounts the company does not control."], ["82%", "found an AI agent or workflow in the past year that IT did not know about."], ["87% → 47%", "have adopted agents; fewer than half have clear governance for them."], ["1 in 5", "companies has a mature model for governing autonomous agents."]],
       footnote: `Sources: <a class="underline" href="https://www.5wpr.com/new/5w-releases-the-ai-at-work-index-2026-the-productivity-is-in-the-shadows/">5W AI at Work Index 2026</a> · <a class="underline" href="https://cloudsecurityalliance.org/blog/2026/04/28/the-shadow-ai-agent-problem-in-enterprise-environments">Cloud Security Alliance</a> · <a class="underline" href="https://www.onetrust.com/resources/onetrust-2026-ai-ready-governance-report/">OneTrust 2026</a> · Deloitte State of AI in the Enterprise 2026 (as cited by <a class="underline" href="https://www.cio.com/article/4223955/your-ai-agent-may-have-made-the-decision-but-your-company-owns-the-risk.html">CIO</a>)`,
     }),
-    CASES_TABLE("What changes, team by team.", "The same company, the same people, the same assistants — with the business’s knowledge, data and rules behind them. <a class=\"underline text-foreground\" href=\"#/use-cases\">See every use case →</a>"),
+    CASES_TABLE("What changes, team by team.", "The same company, the same people, the same assistants, with the business’s knowledge, data and rules behind them. <a class=\"underline text-foreground\" href=\"#/use-cases\">See every use case →</a>"),
     bentoGrid3({
-      tagline: "The control center", title: "Five things the business decides. One place to decide them.",
+      tagline: "The control center", title: "Five decisions. One place to make them.",
       description: "Each is declared once, checked before it goes live, and visible in the panel.",
       cards: [
         { span: "lg:col-span-3", title: "Knowledge base", description: "What every assistant must know: your rules, definitions and worked examples, by role.", href: "#/knowledge",
           media: row(`<span class="flex items-center gap-2">${ic("file-text", "size-4 text-muted-foreground")}Refunds of $500 or more need a manager</span><span class="badge badge-outline">support</span>`) + row(`<span class="flex items-center gap-2">${ic("file-text", "size-4 text-muted-foreground")}Never promise a delivery date</span><span class="badge badge-outline">everyone</span>`) + row(`<span class="flex items-center gap-2">${ic("message-square", "size-4 text-muted-foreground")}“What did we refund this week?” → refunds</span><span class="badge badge-outline">example</span>`) },
-        { span: "lg:col-span-3", title: "Memory", description: "What each assistant learned for its own person — and the best of it, promoted to company knowledge after review.", href: "#/memory",
+        { span: "lg:col-span-3", title: "Memory", description: "What each assistant learned for its own person, and the best of it, promoted to company knowledge after review.", href: "#/memory",
           media: row(`<span>Revenue by month</span><span class="badge badge-outline">Ana</span>`) + row(`<span>Orders stuck in shipping</span><span class="badge badge-outline">Ana</span>`) + row(`<span class="flex items-center gap-2">${ic("arrow-up-right", "size-4 text-muted-foreground")}Promote to knowledge</span><span class="badge badge-secondary">for review</span>`) },
         { span: "lg:col-span-2", title: "Data & tools", description: "Your database, metrics and 65+ connected apps, published as tools per role.", href: "#/tools",
           media: row(`<span class="font-mono text-xs">product_search</span><span class="badge badge-outline">everyone</span>`) + row(`<span class="font-mono text-xs">query_cube</span><span class="badge badge-outline">support</span>`) + row(`<span class="font-mono text-xs">refund_order</span><span class="badge badge-outline">support</span>`) },
@@ -636,8 +655,8 @@ const pages = {
     }),
     featureSection24({
       tagline: "How it works", title: "Know. Answer. Act.",
-      description: "Three things an assistant needs to be useful at work — each one declared by the business and enforced by the engine.",
-      steps: [["Know", "“Add our refund policy and the meaning of ‘active customer’ to the knowledge base.” Definitions, rules and worked examples, reviewed like documents.", "Knowledge · memory"], ["Answer", "“What did we refund last month, by reason?” The assistant asks a declared metric, under the person’s own permissions — no guessed SQL.", "Data sources · metrics"], ["Act", "“Refund order #4821 and tell the customer.” A published operation runs, a manager approves if the rule says so, the apps are updated.", "Operations · apps · approvals"]],
+      description: "Three things an assistant needs to be useful at work, each one declared by the business and enforced by the engine.",
+      steps: [["Know", "“Add our refund policy and the meaning of ‘active customer’ to the knowledge base.” Definitions, rules and worked examples, reviewed like documents.", "Knowledge · memory"], ["Answer", "“What did we refund last month, by reason?” The assistant asks a declared metric, under the person’s own permissions, no guessed SQL.", "Data sources · metrics"], ["Act", "“Refund order #4821 and tell the customer.” A published operation runs, a manager approves if the rule says so, the apps are updated.", "Operations · apps · approvals"]],
       primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs],
     }),
     comparisonSection2({
@@ -652,16 +671,16 @@ const pages = {
         ["Actions with approval rules", true, false, false],
         ["Business logic without code", true, false, false],
         ["Works in the assistants you already use", true, true, true],
-        ["Open source, runs on your stack", "Apache-2.0", "—", "varies"],
+        ["Open source, runs on your stack", "Apache-2.0", false, "varies"],
       ],
       cta: ["Talk to us", L.contact],
     }),
     faqSection3({
       tagline: "FAQ", title: "Frequently asked questions", description: "What leaders ask before rolling assistants out to the whole company.",
       items: [
-        ["Is Donat an AI model or a chatbot?", "Neither. Your people keep the assistant they already use. Donat is a layer behind it — the company’s knowledge, memory, data and rules — not another chat app to adopt."],
-        ["Which assistants does it work with?", "Any client that speaks MCP — Claude, ChatGPT, Claude Code, Cursor and others. The setup is the same in each."],
-        ["Who maintains the knowledge base?", "The people who own the process. They describe a rule; an analyst’s agent writes it down; it is reviewed like a document and checked before it goes live."],
+        ["Is Donat an AI model or a chatbot?", "Neither. Your people keep the assistant they already use. Donat is a layer behind it (the company’s knowledge, memory, data and rules), not another chat app to adopt."],
+        ["Which assistants does it work with?", "Any client that speaks MCP: Claude, ChatGPT, Claude Code, Cursor and others. The setup is the same in each."],
+        ["Who sets it up, and who keeps it current?", "Our agent drafts the setup from your systems and short interviews with process owners; your team reviews it. After that, owners describe changes in plain words and the agent updates the configuration, checked before it goes live."],
         ["Can one employee see another’s data or memory?", "No. Every answer is planned under the person’s own role, and a memory is recalled only for the person it was stored for."],
         ["What stops an assistant doing something costly?", "Only published tools exist, each within the person’s permissions. Your rules decide which calls wait for a second person."],
         ["Where does our data live?", "In your own database. Run Donat yourself as one open-source binary, or let us host it for you" + RM + "."],
@@ -673,15 +692,15 @@ const pages = {
   ],
 
   "#/knowledge": () => [
-    heroSection6({ tagline: "Knowledge base", title: "Write it once. Every assistant knows it.", description: "Your rules, definitions and worked examples in one knowledge base — told to every assistant before it answers, and only what the reader’s role may read.", cta: ["Plan a rollout", "#/rollout"] }),
-    featureSection1({ tagline: "One brief for everyone", title: "The pricing rule stops living in five places.", description: "A rule is a short note in plain language, with the roles that may read it and the tools it applies to. Change it once and every assistant — in Claude, ChatGPT or anywhere else — follows the new version.", primary: ["See an example", L.knowledgeExample], media: CHAT }),
+    heroSection6({ tagline: "Knowledge base", title: "Write it once. Every assistant knows it.", description: "Your rules, definitions and worked examples in one knowledge base, told to every assistant before it answers, and only what the reader’s role may read.", cta: ["Plan a rollout", "#/rollout"] }),
+    featureSection1({ tagline: "One brief for everyone", title: "The pricing rule stops living in five places.", description: "A rule is a short note in plain language, with the roles that may read it and the tools it applies to. Change it once and every assistant follows the new version, in Claude, ChatGPT or anywhere else.", primary: ["See an example", L.knowledgeExample], media: CHAT }),
     featureSection2({ tagline: "See what each role is told", title: "Open the panel and read the brief.", description: "The Knowledge screen shows exactly what an assistant is told when it works for a given role: the rules, what the data means, and the worked examples it can follow.", media: PANEL_KNOWLEDGE }),
     featureSection13({ tagline: "What a knowledge base holds", title: "Built for the business, checked like software.", features: [
       ["Rules in plain language", "One note per rule: “refunds of $500 or more need a manager.”"],
       ["Worked examples", "A question paired with the right tool, so assistants answer the way your team would."],
       ["Cut to each role", "A customer’s assistant never reads the support handbook."],
       ["Tied to tools and fields", "A rule names the tools and columns it is about, so it is told at the right moment."],
-      ["Yours, in your repository", "Every rule is a file you own — reviewed, versioned and diffable. Take it with you; it runs without us."],
+      ["Yours, in your repository", "Every rule is a file you own: reviewed, versioned and diffable. Take it with you; it runs without us."],
       ["The same in every client", "No per-app prompts to keep in sync: one source, every assistant."],
       ["Import what you already wrote" + RM, "Bring policies in from Notion, Confluence and Google Drive; each becomes a draft rule a person approves."],
       ["Edit in the panel" + RM, "Process owners change a rule in the panel; it is reviewed and checked like any other change."],
@@ -690,17 +709,17 @@ const pages = {
   ],
 
   "#/memory": () => [
-    heroSection6({ tagline: "Memory", title: "Assistants that learn — and never gossip.", description: "Each assistant remembers what answered a question, for its own person only. The best answers become company knowledge, after someone reviews them.", cta: ["Plan a rollout", "#/rollout"] }),
-    featureSection1({ tagline: "Personal memory", title: "It remembers what worked.", description: "When a question gets a good answer, the assistant can keep the question and the tool call that answered it. Next time it starts from there — for that person, under their permissions as they are today.", media: PANEL_MEMORY }),
+    heroSection6({ tagline: "Memory", title: "Assistants that learn and never gossip.", description: "Each assistant remembers what answered a question, for its own person only. The best answers become company knowledge, after someone reviews them.", cta: ["Plan a rollout", "#/rollout"] }),
+    featureSection1({ tagline: "Personal memory", title: "It remembers what worked.", description: "When a question gets a good answer, the assistant can keep the question and the tool call that answered it. Next time it starts from there, for that person, under their permissions as they are today.", media: PANEL_MEMORY }),
     comparisonSection3({ tagline: "Two kinds of memory", title: "Personal memory, company knowledge.", description: "What one assistant learns stays with one person. What the company decides is true is shared on purpose.", cards: [
       { head: `<span class="badge badge-secondary">${ic("brain")}Memory</span><div class="heading-xs mb-0">Learned by one assistant</div>`, features: [["Who sees it", "One person"], ["How it is added", "Automatically"], ["What it can hold", "Read-only answers"], ["How long it stays", "90 days"], ["Re-checked on every read", true]] },
       { head: `<span class="badge badge-secondary">${ic("book-open")}Knowledge</span><div class="heading-xs mb-0">Decided by the company</div>`, features: [["Who sees it", "Roles you name"], ["How it is added", "Reviewed by a person"], ["What it can hold", "Rules and examples"], ["How long it stays", "Until changed"], ["Re-checked on every read", true]] },
     ] }),
-    featureSection24({ tagline: "From memory to knowledge", title: "Good answers don’t stay private by accident — or public by accident.", description: "A loop the business controls: assistants propose, people decide.",
-      steps: [["Ask", "An employee asks their assistant a question it has not seen before.", "Every day"], ["Remember", "The assistant keeps the question and the call that answered it — for that person only.", "Automatic"], ["Review", "The stored answers are exported as draft examples. They do not count until a person approves them.", "Weekly"], ["Share", "An approved example joins the knowledge base, for the roles you name.", "On approval"]],
+    featureSection24({ tagline: "From memory to knowledge", title: "Nothing is shared by accident.", description: "A loop the business controls: assistants propose, people decide.",
+      steps: [["Ask", "An employee asks their assistant a question it has not seen before.", "Every day"], ["Remember", "The assistant keeps the question and the call that answered it, for that person only.", "Automatic"], ["Review", "The stored answers are exported as draft examples. They do not count until a person approves them.", "Weekly"], ["Share", "An approved example joins the knowledge base, for the roles you name.", "On approval"]],
       primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs] }),
     featureSection13({ tagline: "Guarantees", title: "Memory that cannot leak.", features: [
-      ["One person, one memory", "Scoped to the person, their role and their company — taken from the sign-in, never from the request."],
+      ["One person, one memory", "Scoped to the person, their role and their company, taken from the sign-in, never from the request."],
       ["Re-proven on every read", "If someone loses access, their old answers stop working too."],
       ["Read-only answers only", "Nothing that changed data is ever kept for replay."],
       ["Bounded", "Up to 200 answers per person, swept after 90 days."],
@@ -712,7 +731,7 @@ const pages = {
   ],
 
   "#/tools": () => [
-    heroSection6({ tagline: "Data sources", title: "Your data, understood — not just connected.", description: "Connect your databases. Then tell assistants what the data means: the metrics, definitions and examples that turn tables into answers your business would sign.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Data sources", title: "Your data, understood. Not just connected.", description: "Connect your databases. Then tell assistants what the data means: the metrics, definitions and examples that turn tables into answers your business would sign.", cta: ["Plan a rollout", "#/rollout"] }),
     comparisonSection4({ tagline: "What you connect", title: "Databases, meaning and files.", description: "The data stays where it is. Donat plans each answer as one query, under the person asking.",
       cards: [
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("database")}</span><div><div class="heading-xs mb-0">Databases</div><div class="text-xs text-muted-foreground">where the data lives</div></div></div>`,
@@ -722,96 +741,96 @@ const pages = {
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("folder")}</span><div><div class="heading-xs mb-0">Files</div><div class="text-xs text-muted-foreground">what people bring</div></div></div>`,
           features: [["CSV and Excel uploads", true], ["Every rejected row listed", true], ["Attachments on records", true], ["Images resized safely", true], ["Same permissions as the row", true]] },
       ] }),
-    featureSection1({ tagline: "Correct, not confidently wrong", title: "Numbers come from definitions, not guesses.", description: "Revenue means one thing in your company. Declare it once — what is summed, how it can be split, who may ask — and every assistant gets the same number, planned by the engine under the person’s own row filter. There is no tool that lets a model write its own SQL.", primary: ["See a metric", GH + "/blob/main/examples/petshop-mcp/metadata/cubes.yaml"],
+    featureSection1({ tagline: "Correct, not confidently wrong", title: "Numbers come from definitions, not guesses.", description: "Revenue means one thing in your company. Declare it once (what is summed, how it can be split, who may ask) and every assistant gets the same number, planned by the engine under the person’s own row filter. There is no tool that lets a model write its own SQL.", primary: ["See a metric", GH + "/blob/main/examples/petshop-mcp/metadata/cubes.yaml"],
       media: `<div class="card w-full gap-0 py-0 shadow-xs"><div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="font-medium">Revenue</span><span class="badge badge-secondary">metric</span></div><dl class="grid grid-cols-[8rem_minmax(0,1fr)] gap-y-2.5 px-4 py-4 text-sm"><dt class="text-muted-foreground">Means</dt><dd>What order lines earned, in US dollars</dd><dt class="text-muted-foreground">Split by</dt><dd>Month · region · status · product</dd><dt class="text-muted-foreground">Who may ask</dt><dd>Support, finance; customers see their own</dd><dt class="text-muted-foreground">Also</dt><dd>Orders · units · average order</dd></dl><div class="border-t px-4 py-3 text-xs text-muted-foreground">Checked against permissions before it goes live.</div></div>` }),
-    featureSection2({ tagline: "Published, not exposed", title: "An assistant sees only the tools its person may use.", description: "Nothing is reachable because it exists. The business lists what each role’s assistant may use; everything else is not there at all — not hidden, absent.", media: TOOLS_LIST("support", [["product_search", "query", "The products the caller may see"], ["order_lookup", "table", "Find an order and its status"], ["query_cube", "metric", "Revenue, orders, refunds — by month, by region"], ["describe_schema", "knowledge", "What the data means, for support"], ["get_instructions", "knowledge", "The rules written for support"]]) }),
-    comparisonSection3({ tagline: "One question, two people", title: "Every answer is cut to the person who asked.", description: "Same data, same question. What comes back depends on who signed in — enforced by the engine, not by a prompt.", cards: [
+    featureSection2({ tagline: "Published, not exposed", title: "An assistant sees only the tools its person may use.", description: "Nothing is reachable because it exists. The business lists what each role’s assistant may use; everything else is not there at all: not hidden, absent.", media: TOOLS_LIST("support", [["product_search", "query", "The products the caller may see"], ["order_lookup", "table", "Find an order and its status"], ["query_cube", "metric", "Revenue, orders, refunds, by month, by region"], ["describe_schema", "knowledge", "What the data means, for support"], ["get_instructions", "knowledge", "The rules written for support"]]) }),
+    comparisonSection3({ tagline: "One question, two people", title: "Every answer is cut to the person who asked.", description: "Same data, same question. What comes back depends on who signed in, enforced by the engine, not by a prompt.", cards: [
       { head: `<span class="badge badge-secondary">support · Ana</span><div class="heading-xs mb-0">“Show me this week’s orders”</div>`, features: [["Every order, every customer", true], ["Revenue of the whole company", true], ["Internal notes on orders", true], ["Cost prices", false]] },
       { head: `<span class="badge badge-secondary">customer · Ben</span><div class="heading-xs mb-0">“Show me this week’s orders”</div>`, features: [["Their own orders", true], ["Their own spend", true], ["Internal notes on orders", false], ["Another customer’s orders", false]] },
     ] }),
-    CTA_BOTTOM("Turn your data into answers you can trust."),
+    CTA_BOTTOM("Answers you can trust."),
   ],
 
   "#/integrations": () => [
-    heroSection6({ tagline: "Apps", title: "Reach every app the company runs on.", description: "65+ ready connectors, built-in documents and imports, and any HTTP API you describe. Assistants work through them inside your rules — and never see a single key.", cta: ["Plan a rollout", "#/rollout"] }),
-    logoSection9({ tagline: "Ready connectors", title: "Works with the apps your teams already use", description: "Where your data sources are what the business knows, apps are where the work happens: nearly 500 operations across messaging, email, files, CRM, support, finance and engineering — each typed, retried and kept within bounds.", allLabel: "All",
+    heroSection6({ tagline: "Apps", title: "Reach every app the company runs on.", description: "65+ ready connectors, built-in documents and imports, and any HTTP API you describe. Assistants work through them inside your rules, and never see a single key.", cta: ["Plan a rollout", "#/rollout"] }),
+    logoSection9({ tagline: "Ready connectors", title: "Works with the apps your teams already use", description: "Where your data sources are what the business knows, apps are where the work happens: nearly 500 operations across messaging, email, files, CRM, support, finance and engineering, each typed, retried and kept within bounds.", allLabel: "All",
       categories: ["Communication", "Email", "Files & docs", "Work management", "Sales & support", "Commerce & finance", "Scheduling & forms", "People & time", "Engineering", "AI & built-in"],
       integrations: INTEGRATIONS, browseAll: ["See how a connector is described", L.connectorExample], browseNote: "Plus any HTTP API, described in one file" }),
-    featureSection1({ tagline: "Custom connectors", title: "Your own systems, too.", description: "Your ERP, your warehouse, the internal service nobody else has a connector for. Describe its operations once — what goes in, what comes back, which answers count as success — and it works like any ready connector: typed, retried, rate-limited, with its keys kept in the deployment.", primary: ["See a custom connector", L.connectorExample],
-      media: `<div class="card w-full gap-0 py-0 shadow-xs"><div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="font-medium">Acme ERP</span><span class="badge badge-secondary">custom connector</span></div><div class="flex flex-col divide-y">${[["stock.get", "Stock level for a product"], ["order.create", "Create a sales order"], ["invoice.get", "Fetch an invoice"], ["shipment.track", "Where a shipment is"]].map(([o, d]) => `<div class="flex items-center justify-between gap-3 px-4 py-2.5"><div><div class="font-mono text-xs">${o}</div><div class="text-xs text-muted-foreground">${d}</div></div>${ic("check", "size-4 text-primary")}</div>`).join("")}</div><div class="border-t px-4 py-3 text-xs text-muted-foreground">Keys come from the deployment’s environment — never from the assistant, never from a file.</div></div>` }),
+    featureSection1({ tagline: "Custom connectors", title: "Your own systems, too.", description: "Your ERP, your warehouse, the internal service nobody else has a connector for. Describe its operations once (what goes in, what comes back, which answers count as success) and it works like any ready connector: typed, retried, rate-limited, with its keys kept in the deployment.", primary: ["See a custom connector", L.connectorExample],
+      media: `<div class="card w-full gap-0 py-0 shadow-xs"><div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="font-medium">Acme ERP</span><span class="badge badge-secondary">custom connector</span></div><div class="flex flex-col divide-y">${[["stock.get", "Stock level for a product"], ["order.create", "Create a sales order"], ["invoice.get", "Fetch an invoice"], ["shipment.track", "Where a shipment is"]].map(([o, d]) => `<div class="flex items-center justify-between gap-3 px-4 py-2.5"><div><div class="font-mono text-xs">${o}</div><div class="text-xs text-muted-foreground">${d}</div></div>${ic("check", "size-4 text-primary")}</div>`).join("")}</div><div class="border-t px-4 py-3 text-xs text-muted-foreground">Keys come from the deployment’s environment, never from the assistant, never from a file.</div></div>` }),
     featureSection24({ tagline: "How an assistant uses them", title: "The assistant asks. The workflow calls.", description: "An assistant never talks to Slack or Salesforce directly. It calls a tool you published; the engine runs the workflow behind it.",
       steps: [["Ask", "“Open a Jira ticket for order #4821 and tell the customer in Zendesk.”", "Instantly"], ["Start", "The published tool starts a declared workflow, under the person’s role.", "Within the request"], ["Call", "The workflow calls Jira and Zendesk, with retries, rate limits and typed answers.", "Seconds"], ["Record", "Every step is kept: what was sent, what came back, what happens next.", "Always"]],
       primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs] }),
     featureSection13({ tagline: "Safe by construction", title: "Connectors that can’t be misused.", features: [
       ["Keys never reach the assistant", "Credentials come from the deployment; OAuth tokens are sealed and refreshed by the engine."],
       ["Typed answers", "A provider’s response is checked into your own vocabulary before anything uses it."],
-      ["Sent once, even on retry", "Idempotency keys where the provider has them — and an explicit rule for what an unknown outcome means where it doesn’t."],
+      ["Sent once, even on retry", "Idempotency keys where the provider has them, and an explicit rule for what an unknown outcome means where it doesn’t."],
       ["Bounded", "Timeouts, rate limits, response size limits and allowed hosts for every call."],
       ["Refused before sending", "A call with a missing credential or a wrong input never leaves the building."],
       ["Every step on record", "What was sent and what came back is kept for every workflow."],
       ["Act as yourself" + RM, "Each person connects their own Google, Microsoft or Slack account; the assistant acts with exactly their access."],
-      ["Apps as ready-made tools" + RM, "Publish an app operation straight to assistants — no workflow needed for a simple lookup."],
+      ["Apps as ready-made tools" + RM, "Publish an app operation straight to assistants, no workflow needed for a simple lookup."],
     ] }),
     CTA_BOTTOM("Connect the systems you already run."),
   ],
 
 
   "#/logic": () => [
-    heroSection6({ tagline: "Business logic", title: "Your business logic. No programmers.", description: "Prices, discounts, approval thresholds, refunds, onboarding steps — written as configuration your team can read, checked by the engine before it goes live. Nothing to code, review or maintain.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Business logic", title: "Your business logic. No programmers.", description: "Prices, discounts, approval thresholds, refunds, onboarding steps, written as configuration your team can read, checked by the engine before it goes live. Nothing to code, review or maintain.", cta: ["Plan a rollout", "#/rollout"] }),
     comparisonSection6({ tagline: "Configuration, not code", title: "Change a rule in an afternoon, not a sprint.", description: "The same requirement, two ways to get it live.", ourTitle: "With Donat", theirTitle: "With code",
       items: [
         ["percent", "A new discount rule", "Someone describes it; the agent adds one row to a decision table; it is reviewed and live the same day.", "A ticket, a developer, a code review, a release window."],
         ["user-check", "A new approval threshold", "One line: refunds of $500 or more need a manager. Every assistant and screen follows it at once.", "The threshold is hard-coded in three services, and one of them is forgotten."],
-        ["list-checks", "A multi-step operation", "A refund is declared as ordered steps with checks between them — all or nothing, safe to repeat.", "Transaction plumbing, retry handling and a reconciliation script someone has to own."],
-        ["eye", "Knowing what the rule says", "The person who asked reads the configuration and recognises their own sentence — and the test that proves it.", "Only the developer who wrote it knows, until they leave."],
+        ["list-checks", "A multi-step operation", "A refund is declared as ordered steps with checks between them, all or nothing, safe to repeat.", "Transaction plumbing, retry handling and a reconciliation script someone has to own."],
+        ["eye", "Knowing what the rule says", "The person who asked reads the configuration and recognises their own sentence, and the test that proves it.", "Only the developer who wrote it knows, until they leave."],
       ] }),
-    bentoGrid3({ tagline: "What you can declare", title: "Everything a business decides, in configuration.", description: "Each piece is plain text your team can read, checked and tested before it reaches anyone.",
+    bentoGrid3({ tagline: "What you can declare", title: "Every business rule, in configuration.", description: "Each piece is plain text your team can read, checked and tested before it reaches anyone.",
       cards: [
         { span: "lg:col-span-3", title: "Rules & decision tables", description: "Typed conditions and ordered tables: pricing, eligibility, routing, risk. Written once, used everywhere a decision is made.", media: `<div class="card w-full gap-0 py-0 shadow-xs text-xs">
   <div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="font-medium">Discount by customer tier</span><span class="badge badge-secondary">decision table</span></div>
   <table class="w-full text-sm"><thead><tr class="border-b"><th class="h-9 px-4 text-left font-medium">Tier</th><th class="h-9 px-4 text-left font-medium">Order total</th><th class="h-9 px-4 text-right font-medium">Discount</th></tr></thead>
   <tbody>${[["Gold", "$1,000 or more", "12%"], ["Gold", "any", "8%"], ["Silver", "$1,000 or more", "6%"], ["Silver", "any", "3%"], ["any", "any", "0%"]].map(([a, b, c]) => `<tr class="border-b last:border-0"><td class="px-4 py-2">${a}</td><td class="px-4 py-2 text-muted-foreground">${b}</td><td class="px-4 py-2 text-right font-medium tabular-nums">${c}</td></tr>`).join("")}</tbody></table>
   <div class="border-t px-4 py-3 text-sm text-muted-foreground">Rows are read top to bottom; the first match wins. Every assistant, screen and API uses this same table.</div></div>` },
-        { span: "lg:col-span-3", title: "Operations", description: "A refund, a booking, a transfer: ordered steps with a check before each write — all or nothing, and safe when someone presses twice.",
+        { span: "lg:col-span-3", title: "Operations", description: "A refund, a booking, a transfer: ordered steps with a check before each write, all or nothing, and safe when someone presses twice.",
           media: [["shield-check", "Check: order is delivered"], ["shield-check", "Check: amount within the refund window"], ["database", "Record the refund"], ["database", "Restock the items"], ["play", "Start: notify the customer"]].map(([i, t]) => row(`<span class="flex items-center gap-2">${ic(i, "size-4 text-muted-foreground")}${t}</span>`)).join("") },
-        { span: "lg:col-span-2", title: "Validation", description: "What a value may be — for everyone, or only for one role, with the message you choose.", media: row(`<span class="flex items-center gap-2">${ic("circle-alert", "size-4 text-destructive")}Discounts above 15% need a reason</span>`) + row(`<span class="flex items-center gap-2">${ic("circle-alert", "size-4 text-destructive")}Delivery date can’t be in the past</span>`) },
+        { span: "lg:col-span-2", title: "Validation", description: "What a value may be: for everyone, or only for one role, with the message you choose.", media: row(`<span class="flex items-center gap-2">${ic("circle-alert", "size-4 text-destructive")}Discounts above 15% need a reason</span>`) + row(`<span class="flex items-center gap-2">${ic("circle-alert", "size-4 text-destructive")}Delivery date can’t be in the past</span>`) },
         { span: "lg:col-span-2", title: "Workflows", description: "Steps that wait for people, timers and other systems.", href: "#/workflows", media: row(`<span class="flex items-center gap-2">${ic("clock", "size-4 text-warning")}Waiting for the returned item</span><span class="text-xs text-muted-foreground">14 days</span>`) },
-        { span: "lg:col-span-2", title: "Who may do what", description: "Rows, fields and actions per role — and per company, when you serve several.", media: row(`<span>Support</span><span class="text-xs text-muted-foreground">refund under $500</span>`) + row(`<span>Manager</span><span class="text-xs text-muted-foreground">approve any refund</span>`) },
+        { span: "lg:col-span-2", title: "Who may do what", description: "Rows, fields and actions per role, and per company, when you serve several.", media: row(`<span>Support</span><span class="text-xs text-muted-foreground">refund under $500</span>`) + row(`<span>Manager</span><span class="text-xs text-muted-foreground">approve any refund</span>`) },
       ] }),
-    featureSection1({ tagline: "Readable by the person who asked", title: "The discount policy is a table, not a function.", description: "Sales owns the discount policy, so sales should be able to read it. In Donat it is a table in plain terms — tier, order total, discount — that every assistant, screen and API applies the same way.", primary: ["See the decision table", L.rulesExample], media: `<div class="card w-full gap-0 py-0 shadow-xs">
+    featureSection1({ tagline: "Readable by the person who asked", title: "The discount policy is a table, not a function.", description: "Sales owns the discount policy, so sales should be able to read it. In Donat it is a table in plain terms (tier, order total, discount) that every assistant, screen and API applies the same way.", primary: ["See the decision table", L.rulesExample], media: `<div class="card w-full gap-0 py-0 shadow-xs">
   <div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="font-medium">Discount by customer tier</span><span class="badge badge-secondary">decision table</span></div>
   <table class="w-full text-sm"><thead><tr class="border-b"><th class="h-9 px-4 text-left font-medium">Tier</th><th class="h-9 px-4 text-left font-medium">Order total</th><th class="h-9 px-4 text-right font-medium">Discount</th></tr></thead>
   <tbody>${[["Gold", "$1,000 or more", "12%"], ["Gold", "any", "8%"], ["Silver", "$1,000 or more", "6%"], ["Silver", "any", "3%"], ["any", "any", "0%"]].map(([a, b, c]) => `<tr class="border-b last:border-0"><td class="px-4 py-2">${a}</td><td class="px-4 py-2 text-muted-foreground">${b}</td><td class="px-4 py-2 text-right font-medium tabular-nums">${c}</td></tr>`).join("")}</tbody></table>
   <div class="border-t px-4 py-3 text-sm text-muted-foreground">Rows are read top to bottom; the first match wins. Every assistant, screen and API uses this same table.</div></div>` }),
     featureSection24({ tagline: "How a rule goes live", title: "From a sentence to live logic.", description: "Nobody writes code. An analyst works with an AI agent; the engine is the reviewer that never gets tired.",
-      steps: [["Say it", "“Gold customers get 12% off orders of $1,000 or more.”", "One sentence"], ["Declared", "The agent adds the row to the decision table and a test beside it.", "Minutes"], ["Checked", "The engine refuses anything that doesn’t add up — a missing field, an unreachable branch, a test that fails.", "Before go-live"], ["Live", "Every assistant, screen and API applies the new rule on its next request.", "Same day"]],
+      steps: [["Say it", "“Gold customers get 12% off orders of $1,000 or more.”", "One sentence"], ["Declared", "The agent adds the row to the decision table and a test beside it.", "Minutes"], ["Checked", "The engine refuses anything that doesn’t add up: a missing field, an unreachable branch, a test that fails.", "Before go-live"], ["Live", "Every assistant, screen and API applies the new rule on its next request.", "Same day"]],
       primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs] }),
     featureSection13({ tagline: "Why it holds", title: "Configuration you can trust in production.", features: [
       ["Checked like a compiler", "A rule that names a missing field or can never match is a failed deploy, not a bug in production."],
       ["A test beside every rule", "“A Silver customer gets 3% on a small order” is a test that runs on every change."],
-      ["One source for every channel", "Assistants, screens and APIs read the same rule — no second copy to drift."],
+      ["One source for every channel", "Assistants, screens and APIs read the same rule; no second copy to drift."],
       ["Reviewed and versioned", "Every change is a readable diff with a history, like any business document."],
-      ["No one-off scripts", "There is nowhere to put a quick fix that skips the rules — by design."],
+      ["No one-off scripts", "There is nowhere to put a quick fix that skips the rules, by design."],
       ["Honest about limits", "When something can’t be declared, the agent says so instead of improvising code."],
       ["Answer checks before release" + RM, "A set of golden questions is replayed against every change, so a new rule never quietly breaks an answer."],
     ] }),
-    CTA_BOTTOM("Take business logic off the developers’ backlog."),
+    CTA_BOTTOM("No more tickets for logic."),
   ],
 
   "#/workflows": () => [
     heroSection6({ tagline: "Workflows", title: "Work that takes longer than a chat.", description: "Some requests end in an answer. Others start a refund that waits for a courier, a contract that waits for a signature, an invoice that goes out on the first of the month. Donat runs those too.", cta: ["Plan a rollout", "#/rollout"] }),
-    bentoGrid3({ tagline: "What you can declare", title: "Five ways work gets done without anyone watching.", description: "Each is described once, checked before it goes live, and survives a restart.",
+    bentoGrid3({ tagline: "What you can declare", title: "Work that runs while nobody watches.", description: "Each is described once, checked before it goes live, and survives a restart.",
       cards: [
-        { span: "lg:col-span-3", title: "Long-running workflows", description: "Steps that wait for a person, a timer or a provider — with retries, deadlines and an undo for every step that already happened.",
+        { span: "lg:col-span-3", title: "Long-running workflows", description: "Steps that wait for a person, a timer or a provider, with retries, deadlines and an undo for every step that already happened.",
           media: [["check", "Payment captured", "text-success"], ["check", "Courier booked", "text-success"], ["clock", "Waiting for delivery · up to 5 days", "text-warning"], ["circle", "Close the order", "text-muted-foreground"]].map(([i, t, c]) => row(`<span class="flex items-center gap-2">${ic(i, "size-4 " + c)}${t}</span>`)).join("") },
-        { span: "lg:col-span-3", title: "Documents", description: "Invoices and statements as PDF, responsive emails, spreadsheets and calendar invites — rendered from your templates, inside the engine.",
+        { span: "lg:col-span-3", title: "Documents", description: "Invoices and statements as PDF, responsive emails, spreadsheets and calendar invites, rendered from your templates, inside the engine.",
           media: `<div class="grid grid-cols-3 gap-2">${[["file-text", "Invoice", "PDF"], ["mail", "Receipt", "Email"], ["sheet", "Report", "XLSX"]].map(([i, t, k]) => `<div class="flex flex-col items-center gap-2 rounded-lg bg-background p-4 ring-1 ring-foreground/10">${ic(i, "size-6 text-muted-foreground")}<span class="text-sm font-medium">${t}</span><span class="badge badge-outline">${k}</span></div>`).join("")}</div>` },
         { span: "lg:col-span-2", title: "On a schedule", description: "Every night, every Monday, on the first of the month.", media: row(`<span class="flex items-center gap-2">${ic("calendar-clock", "size-4 text-muted-foreground")}Send overdue reminders</span><span class="text-xs text-muted-foreground">daily 09:00</span>`) + row(`<span class="flex items-center gap-2">${ic("calendar-clock", "size-4 text-muted-foreground")}Monthly statements</span><span class="text-xs text-muted-foreground">1st</span>`) },
         { span: "lg:col-span-2", title: "When data changes", description: "A new order, a status that flips, a refund that is recorded.", media: row(`<span class="flex items-center gap-2">${ic("zap", "size-4 text-muted-foreground")}Order shipped → email customer</span>`) + row(`<span class="flex items-center gap-2">${ic("zap", "size-4 text-muted-foreground")}Refund over $500 → notify finance</span>`) },
         { span: "lg:col-span-2", title: "When another system calls", description: "Verified events from Stripe and other providers, and spreadsheets people upload.", media: row(`<span class="flex items-center gap-2">${ic("webhook", "size-4 text-muted-foreground")}Stripe · payment completed</span><span class="badge badge-outline">verified</span>`) + row(`<span class="flex items-center gap-2">${ic("file-spreadsheet", "size-4 text-muted-foreground")}price-list.xlsx</span><span class="badge badge-outline">412 rows</span>`) },
       ] }),
     featureSection2({ tagline: "A history you can check", title: "Every step of every workflow, on the record.", description: "Open any workflow and see what happened, in order: what it was asked, what each provider answered, what it waited for and who decided. The history can be verified end to end, so nobody has to take a summary’s word for it.",
-      media: `<div class="card w-full gap-0 py-0 shadow-xs"><div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="font-medium">Return &amp; refund · order #4821</span><span class="badge badge-secondary">in progress</span></div><ol class="flex flex-col gap-3 p-4 text-sm">${[["10:02", "Started by Ana (support) from Claude"], ["10:02", "Rule: refunds of $500 or more → wait for a manager"], ["10:09", "Approved by Maria (manager)"], ["10:09", "Stripe · refund created · re_3P…"], ["10:10", "Zendesk · customer notified"], ["—", "Waiting for the returned item · up to 14 days"]].map(([t, e]) => `<li class="grid grid-cols-[3rem_minmax(0,1fr)] gap-3"><span class="font-mono text-xs text-muted-foreground">${t}</span><span>${e}</span></li>`).join("")}</ol></div>` }),
+      media: `<div class="card w-full gap-0 py-0 shadow-xs"><div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="font-medium">Return &amp; refund · order #4821</span><span class="badge badge-secondary">in progress</span></div><ol class="flex flex-col gap-3 p-4 text-sm">${[["10:02", "Started by Ana (support) from Claude"], ["10:02", "Rule: refunds of $500 or more → wait for a manager"], ["10:09", "Approved by Maria (manager)"], ["10:09", "Stripe · refund created · re_3P…"], ["10:10", "Zendesk · customer notified"], ["later", "Waiting for the returned item · up to 14 days"]].map(([t, e]) => `<li class="grid grid-cols-[3rem_minmax(0,1fr)] gap-3"><span class="font-mono text-xs text-muted-foreground">${t}</span><span>${e}</span></li>`).join("")}</ol></div>` }),
     CTA_BOTTOM("Hand the long work to workflows."),
   ],
 
@@ -823,14 +842,14 @@ const pages = {
   "#/security": () => [
     heroSection6({ tagline: "Security", title: "No back door. Not even for us.", description: "Every answer and every action runs as one signed-in person, under permissions the business declared. There is no admin role, no shared secret and no runtime admin API to steal.", cta: ["Talk to us", L.contact] }),
     featureSection13({ tagline: "By construction", title: "Guarantees, not settings.", features: [
-      ["No admin role", "There is no role that bypasses permissions — it was removed, not disabled."],
+      ["No admin role", "There is no role that bypasses permissions; it was removed, not disabled."],
       ["A role comes from a verified sign-in", "No header, prompt or parameter can grant one."],
       ["One person, one session", "An assistant acts with exactly its person’s role, and loses access when they do."],
       ["Tenants declared once", "Each company’s data is separated at one choke point, for every answer and write."],
       ["Keys stay in the deployment", "Connector credentials come from the environment or are sealed; no response ever contains one."],
       ["Change only through review", "No runtime admin API: schema and rules change through reviewed migrations and configuration."],
     ] }),
-    comparisonSection6({ tagline: "Threats we design out", title: "What goes wrong elsewhere, and why it can’t here.", description: "Each line is enforced by the engine, not by a policy someone has to remember.", ourTitle: "With Donat", theirTitle: "The usual way",
+    comparisonSection6({ tagline: "Threats we design out", title: "Why it can’t happen here.", description: "Each line is enforced by the engine, not by a policy someone has to remember.", ourTitle: "With Donat", theirTitle: "The usual way",
       items: [
         ["key-round", "A leaked shared key", "There is no shared key to leak; every call carries a person’s verified session.", "One service account behind every assistant; whoever finds the key has everything."],
         ["message-square-warning", "Prompt injection asks for more", "The engine plans every call under the caller’s role; a prompt cannot widen it.", "The model is asked nicely not to read the salary table."],
@@ -840,30 +859,30 @@ const pages = {
     faqSection3({ tagline: "Security FAQ", title: "Questions from security teams", description: "What usually comes up in a security review.", items: [
       ["Where does our data live?", "In your own Postgres. Donat is one open-source binary you run next to it; nothing is sent to us."],
       ["Does Donat see our model prompts?", "No. The assistant and its model are your provider’s. Donat answers tool calls and nothing else."],
-      ["How are connector credentials stored?", "Taken from the deployment’s environment, or — for OAuth — sealed with a key only the deployment holds and refreshed by the engine."],
+      ["How are connector credentials stored?", "Taken from the deployment’s environment or, for OAuth, sealed with a key only the deployment holds and refreshed by the engine."],
       ["Can we audit what an assistant did?", "Every workflow keeps a verifiable step-by-step history, every approval records who asked, who decided and why, and every tool call is logged" + RM + "."],
-      ["Is the code available?", "Yes. Donat is open source under Apache-2.0 — it runs without us."],
+      ["Is the code available?", "Yes. Donat is open source under Apache-2.0, and it runs without us."],
       ["Can we separate customers or subsidiaries?", "Yes. Tenants are declared once and applied to every answer and write."],
     ] }),
-    CTA_BOTTOM("Bring your security team. We’ll bring the guarantees."),
+    CTA_BOTTOM("Bring your security team."),
   ],
 
 
   "#/use-cases": () => [
-    heroSection6({ tagline: "Use cases", title: "What changes when assistants know the business.", description: "Six teams, six ordinary requests. Before: exports, chats and copy-paste. With Donat: one question to the assistant they already use — inside the rules the business set.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Use cases", title: "Assistants that know your business.", description: "Six teams, six ordinary requests. Before: exports, chats and copy-paste. With Donat: one question to the assistant they already use, inside the rules the business set.", cta: ["Plan a rollout", "#/rollout"] }),
     CASES_TABLE("Before and after, team by team.", "Every example runs on the same building blocks: a knowledge base, declared metrics, published operations, approval rules and connected apps."),
     ...CASES.map((c, i) => (i % 2 ? featureSection2 : featureSection1)({ tagline: c.team, title: c.title, description: c.afterShort + " " + c.rule, media: BEFORE_AFTER(c) })),
     CTA_BOTTOM("Which team goes first?"),
   ],
 
   "#/approvals": () => [
-    heroSection6({ tagline: "Approvals", title: "Let assistants act. Keep a person on what matters.", description: "Your rules decide which actions wait for a second person. The approver sees exactly what was asked; the action then runs once — as the person who asked.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Approvals", title: "Agents act. People decide.", description: "Your rules decide which actions wait for a second person. The approver sees exactly what was asked; the action then runs once, as the person who asked.", cta: ["Plan a rollout", "#/rollout"] }),
     featureSection1({ tagline: "The approver’s inbox", title: "Decide in the panel, or from your own assistant.", description: "A manager sees what waits for them, who asked, from which assistant, and why the rule stopped it. Approve, or reject with a reason the requester will read.", media: PANEL_APPROVALS }),
     featureSection24({ tagline: "What happens", title: "Ask, wait, decide, run once.", description: "Nothing runs twice, and nothing runs for someone who no longer may.",
-      steps: [["Ask", "Ana asks her assistant to refund order #4821 — $640.", "Instantly"], ["Wait", "The rule “refunds of $500 or more” holds; the call waits for a manager.", "Until decided"], ["Decide", "A manager approves or rejects with a reason — in the panel or their own assistant.", "Minutes"], ["Run once", "The engine checks Ana still may do this, then runs it once, as Ana.", "On approval"]],
+      steps: [["Ask", "Ana asks her assistant to refund order #4821 for $640.", "Instantly"], ["Wait", "The rule “refunds of $500 or more” holds; the call waits for a manager.", "Until decided"], ["Decide", "A manager approves or rejects with a reason, in the panel or their own assistant.", "Minutes"], ["Run once", "The engine checks Ana still may do this, then runs it once, as Ana.", "On approval"]],
       primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs] }),
     featureSection13({ tagline: "Control", title: "Oversight that holds up at scale.", features: [
-      ["Rules decide, not habit", "Only the actions your rules name wait — so approvers aren’t buried in routine."],
+      ["Rules decide, not habit", "Only the actions your rules name wait, so approvers aren’t buried in routine."],
       ["Preview before acting", "An assistant can show what a change would do, then roll it back."],
       ["Re-checked at approval", "A requester who was blocked or changed role in the meantime is refused."],
       ["Runs exactly once", "An approved action cannot be replayed or run twice."],
@@ -873,30 +892,43 @@ const pages = {
     ] }),
     comparisonSection6({ tagline: "Why it matters", title: "What usually goes wrong when agents act.", description: "Each of these is a structural guarantee, not a setting to remember.", ourTitle: "With Donat", theirTitle: "The usual way",
       items: [["zap", "An action nobody checked", "Risky calls wait for a second person and run once, as the requester.", "The agent calls the API directly; the first human to see it is the customer."], ["layers", "Approval fatigue", "Only the actions your rules name wait; everything else runs within permissions.", "Everything needs a click, so people click without reading."], ["user-x", "Acting for someone who left", "The requester is re-checked when the decision lands.", "The queued action runs with yesterday’s access."]] }),
-    CTA_BOTTOM("Put a person on the decisions that matter."),
+    CTA_BOTTOM("Keep people on what matters."),
   ],
 
   "#/rollout": () => [
-    heroSection6({ tagline: "Rollout", title: "One setup. The whole company. Every assistant.", description: "Connect your company login, map your roles, publish one address. Each employee connects the assistant they already use — and gets exactly their role’s setup.", cta: ["Talk to us", L.contact] }),
-    featureSection24({ tagline: "Rollout plan", title: "From pilot to company-wide in four steps.", description: "The setup is the same for ten people or ten thousand.",
-      steps: [["Connect your login", "Google, Microsoft Entra or any OIDC provider — or Donat’s own sign-in.", "Day one"], ["Map roles", "Decide what each role’s assistant knows, reaches and may do.", "First week"], ["Pilot", "One team connects; you watch what assistants are told, remember and wait for.", "Two weeks"], ["Roll out", "Share one address. Every new hire gets their role’s setup on first sign-in.", "Ongoing"]],
+    heroSection6({ tagline: "Rollout", title: "One setup for the whole company.", description: "Connect your company login, map your roles, publish one address. Each employee connects the assistant they already use, and gets exactly their role’s setup.", cta: ["Talk to us", L.contact] }),
+    featureSection24({ tagline: "Rollout plan", title: "You hand over access. We do the setup.", description: "Nobody on your side writes configuration. The agent drafts it, your people review it, the engine refuses anything that doesn’t hold.",
+      steps: [["Hand over access", "Read access to your database, the apps you use and your policy documents, plus your company login.", "Day one"], ["Agent drafts the setup", "Roles, permissions, metrics, knowledge, tools and approval rules, with a test for every refusal. It asks process owners what it can’t infer.", "First week"], ["Review and pilot", "Your team reads the draft in plain language; one team connects and tries it.", "Two weeks"], ["Roll out", "Share one address. Every new hire gets their role’s setup on first sign-in.", "Ongoing"]],
       primary: ["Talk to us", L.contact], secondary: ["Read the docs", L.docs] }),
+    featureSection1({ tagline: "What the agent hands you", title: "A complete draft, not a blank page.", description: "The draft reads as the sentences it came from: “support may refund orders under $500”, “a customer sees only their own orders”. Every permission has a test proving what it refuses, and anything the agent could not declare is listed as an open question, never improvised.", primary: ["Start onboarding", L.contact], media: `<div class="card w-full gap-0 py-0 shadow-xs">
+  <div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="flex items-center gap-2 font-medium">${ic("sparkles", "size-4 text-muted-foreground")}Draft setup · Acme</span><span class="badge badge-secondary">ready for review</span></div>
+  <div class="flex flex-col divide-y text-sm">${[
+    ["users", "Roles proposed", "Support · Sales · Finance · Manager"],
+    ["database", "Tables reviewed", "42 · 6 hold personal data, flagged"],
+    ["chart-column", "Metrics proposed", "Revenue · refunds · overdue invoices +3"],
+    ["book-open", "Rules drafted", "12 from refund-policy.pdf and the sales handbook"],
+    ["wrench", "Tools per role", "18 published, nothing else reachable"],
+    ["user-check", "Approval rules", "Refunds ≥ $500 · discounts > 15%"],
+    ["flask-conical", "Tests written", "31 · every refusal proven · all passing"],
+  ].map(([i, t, d]) => `<div class="grid grid-cols-[1.25rem_8.5rem_minmax(0,1fr)] items-center gap-2 px-4 py-2.5">${ic(i, "size-4 text-muted-foreground")}<span class="font-medium">${t}</span><span class="truncate text-muted-foreground">${d}</span></div>`).join("")}</div>
+  <div class="flex items-center justify-between gap-3 border-t bg-muted/40 px-4 py-3 text-sm"><span class="flex items-center gap-2 text-muted-foreground">${ic("message-circle-question", "size-4")}3 questions for you, such as “Who approves refunds over $500?”</span><span class="btn btn-sm btn-default">Review</span></div>
+</div>` }),
     featureSection2({ tagline: "Connecting takes a minute", title: "Each person signs in as themselves.", description: "Adding Donat to an assistant opens one consent screen. The person signs in with the company login and sees what their assistant will be allowed to do. Block a person, and their assistant’s access ends with it.", media: CONSENT }),
     featureSection13({ tagline: "Built for company-wide", title: "Everything a rollout needs, nothing it doesn’t.", features: [
-      ["Every MCP client", "Claude, ChatGPT, Claude Code, Cursor — one setup, the same in each."],
+      ["Every MCP client", "Claude, ChatGPT, Claude Code, Cursor: one setup, the same in each."],
       ["Your company login", "Single sign-on with the provider you already use."],
       ["One role per session", "Every call is planned under the person’s role; there is no admin role."],
       ["Change once, everyone gets it", "Update a rule or a tool; every assistant follows on its next question."],
       ["Separate companies, separate data", "Tenants are declared once and applied to every answer."],
-      ["Runs where your data is", "One open-source binary next to your database — or let us run it" + RM + "."],
+      ["Runs where your data is", "One open-source binary next to your database, or let us run it" + RM + "."],
       ["Users from your directory" + RM, "People and groups provisioned from your identity provider with SCIM."],
-      ["Adoption and usage" + RM, "Which teams use assistants, for what, and which questions went unanswered — so you know what to teach next."],
+      ["Adoption and usage" + RM, "Which teams use assistants, for what, and which questions went unanswered, so you know what to teach next."],
     ] }),
     faqSection3({ tagline: "Rollout FAQ", title: "Questions from IT and security", description: "What usually comes up before a company-wide rollout.", items: [
       ["Do employees need new accounts?", "No. They sign in with the company login; Donat issues a session for exactly one role."],
       ["Can we start with one team?", "Yes. Roles decide who gets what; a pilot is a role with a few people in it."],
-      ["What happens when someone leaves?", "Blocking them in your login ends their sessions — including their assistant’s."],
-      ["Can we see what assistants did?" + RM, "Yes. Every tool call is logged with who asked, from which assistant and what came back — searchable in the panel."],
+      ["What happens when someone leaves?", "Blocking them in your login ends their sessions, including their assistant’s."],
+      ["Can we see what assistants did?" + RM, "Yes. Every tool call is logged with who asked, from which assistant and what came back, searchable in the panel."],
       ["Is there an admin backdoor?", "No. There is no admin role and no shared secret; every access goes through a declared permission."],
     ] }),
     ctaSection12({ tagline: "Get started", title: "Connect the first assistant today.", description: "Start from the example application to see the whole setup working, then describe your own business.",
@@ -905,6 +937,7 @@ const pages = {
   ],
 };
 
+if (new URLSearchParams(location.search).has("roadmap")) document.body.classList.add("show-roadmap");
 function render() {
   const route = pages[location.hash] ? location.hash : "#/";
   document.getElementById("app").innerHTML = lpNavbar8(route) + pages[route]().join("") + footer4();
