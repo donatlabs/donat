@@ -1,9 +1,9 @@
 ---
 source: crates/server/src/mcp/supervision/store.rs
-assertion_line: 451
+assertion_line: 463
 expression: list_pending_statement(Some(&gate))
 ---
-select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject,
+select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.reason,
        to_char(r.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as requested_at, to_char(r.expires_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as expires_at,
        (extract(epoch from r.created_at) * 1000000)::bigint as created_us
   from donat.approval_request r, (select r."id"::text as tenant

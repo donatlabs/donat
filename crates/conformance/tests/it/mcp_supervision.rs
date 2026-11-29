@@ -571,8 +571,8 @@ fn migrations_before_approval_requests() -> &'static Path {
             std::fs::copy(&path, dir.join(name)).expect("copy a migration");
         }
         assert_eq!(
-            left_out, 3,
-            "one migration creates donat.approval_request and two extend it"
+            left_out, 4,
+            "one migration creates donat.approval_request and three extend it"
         );
         dir
     })
@@ -607,6 +607,44 @@ fn validate_refuses_supervision_without_engine_migrations() {
     let dir = metadata_dir(&[("mcp.yaml", &unsupervised_mcp())]);
     let (ok, output) = validate_against(&dir, &db);
     assert!(ok, "the deployment must validate:\n{output}");
+}
+
+/// Every engine migration but the one that adds the reason a person gives
+/// (spec 017): a database migrated before it.
+fn migrations_before_the_reason() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "donat_migrations_before_the_reason_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the migrations directory");
+        for entry in std::fs::read_dir(engine_migrations()).expect("read the engine's migrations") {
+            let path = entry.expect("a migration file").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("a migration has a name")
+                .to_string();
+            if !name.contains("__donat_approval_request_reason") {
+                std::fs::copy(&path, dir.join(name)).expect("copy a migration");
+            }
+        }
+        dir
+    })
+}
+
+#[test]
+fn validate_refuses_supervision_on_a_table_without_the_reason() {
+    let db = fresh_db(
+        "conf_mcp_supervision_before_reason",
+        Some(migrations_before_the_reason()),
+    );
+    let (ok, output) = validate_against(&metadata_dir(&[]), &db);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = "$.mcp.approval: approval on tool `sell_pet_tool` needs the column reason of donat.approval_request in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations";
+    assert!(output.contains(expected), "{expected}\n---\n{output}");
 }
 
 /// A port nothing is listening on at the moment it is returned.
@@ -4580,4 +4618,228 @@ fn an_approver_s_in_tenant_grants_are_not_consulted() {
         .expect("read Rex")
         .get(0);
     assert_eq!(renamed, "Rexy");
+}
+
+// ------------------------------------------- asking the person (spec 017)
+
+/// `tools/call` of `name` in revision 2026-07-28 as `role`/`subject`, from a
+/// client declaring `capabilities`, with `responses` as `inputResponses`
+/// when there are any; the JSON-RPC `result`.
+#[track_caller]
+fn call_modern(
+    s: &donat_conformance::Running,
+    role: &str,
+    subject: &str,
+    name: &str,
+    arguments: Json,
+    capabilities: Json,
+    responses: Option<Json>,
+) -> Json {
+    let mut params = json!({
+        "name": name,
+        "arguments": arguments,
+        "_meta": { "io.modelcontextprotocol/clientCapabilities": capabilities }
+    });
+    if let Some(responses) = responses {
+        params["inputResponses"] = responses;
+    }
+    let (status, response, _) = s.post_modern("tools/call", params, &as_person(role, subject));
+    assert_eq!(status, 200, "{response}");
+    assert!(response.get("error").is_none(), "{response}");
+    response["result"].clone()
+}
+
+/// The reason kept with each request, oldest first.
+fn reasons(s: &donat_conformance::Running) -> Vec<Option<String>> {
+    database(s)
+        .query(
+            "SELECT reason FROM donat.approval_request ORDER BY created_at, id",
+            &[],
+        )
+        .expect("read the reasons")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[test]
+fn a_client_that_can_ask_has_the_person_confirm_before_a_request_is_kept() {
+    let s = served("mcp_supervision_elicit");
+    let form = json!({ "elicitation": { "form": {} } });
+    let sale = json!({ "id": 2, "price": 420 });
+    let pets_before = pets(&s);
+
+    // Asked first: what would be done, who decides and why, and room for a
+    // reason. Nothing is kept, and no state is issued to carry.
+    let asked = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        sale.clone(),
+        form.clone(),
+        None,
+    );
+    assert_eq!(asked["resultType"], json!("input_required"), "{asked}");
+    assert!(asked.get("requestState").is_none(), "{asked}");
+    let request = &asked["inputRequests"]["approval"];
+    assert_eq!(request["method"], json!("elicitation/create"), "{asked}");
+    assert_eq!(request["params"]["mode"], json!("form"));
+    assert_eq!(
+        request["params"]["message"],
+        json!(format!(
+            "Your agent asks to call sell_pet_tool with {{\"id\":2,\"price\":420}}. It needs approval by manager, because {CONDITION}. Send it to them for a decision?"
+        ))
+    );
+    assert_eq!(
+        request["params"]["requestedSchema"]["properties"]["reason"]["type"],
+        json!("string")
+    );
+    assert_eq!(
+        requests(&s),
+        vec![],
+        "nothing is kept before the person answers"
+    );
+
+    // Declined: nothing is made and nothing waits.
+    let declined = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        sale.clone(),
+        form.clone(),
+        Some(json!({ "approval": { "action": "decline" } })),
+    );
+    assert_eq!(declined["isError"], json!(false), "{declined}");
+    assert_eq!(declined["resultType"], json!("complete"));
+    assert_eq!(
+        declined["structuredContent"]["approval"],
+        json!({ "status": "not_sent", "by": ["manager"] })
+    );
+    assert_eq!(requests(&s), vec![]);
+
+    // A reason the engine cannot keep is asked again, saying why.
+    let again = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        sale.clone(),
+        form.clone(),
+        Some(json!({ "approval": { "action": "accept", "content": { "reason": "a\u{0007}b" } } })),
+    );
+    assert_eq!(again["resultType"], json!("input_required"), "{again}");
+    assert!(
+        again["inputRequests"]["approval"]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The reason must be plain text. Your agent asks"),
+        "{again}"
+    );
+    assert_eq!(requests(&s), vec![]);
+
+    // Confirmed with a reason: kept, with it, and shown to who decides.
+    let kept = waiting(&call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        sale.clone(),
+        form.clone(),
+        Some(
+            json!({ "approval": { "action": "accept", "content": { "reason": "  The buyer pays cash today  " } } }),
+        ),
+    ));
+    assert_eq!(
+        reasons(&s),
+        vec![Some("The buyer pays cash today".to_string())]
+    );
+    assert_eq!(pets(&s), pets_before, "the pet is not sold");
+    let pending = pending_for(&s, "manager", "carol");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0]["id"], kept["id"]);
+    assert_eq!(pending[0]["reason"], json!("The buyer pays cash today"));
+    let mine = listed(&my_calls(&s, "clerk", "alice", json!({})));
+    assert_eq!(mine[0]["reason"], json!("The buyer pays cash today"));
+
+    // Confirmed without a reason: kept, with none.
+    waiting(&call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 1, "price": 500 }),
+        form.clone(),
+        Some(json!({ "approval": { "action": "accept", "content": {} } })),
+    ));
+    assert_eq!(
+        reasons(&s),
+        vec![Some("The buyer pays cash today".to_string()), None]
+    );
+    let pending = pending_for(&s, "manager", "carol");
+    assert!(pending[1].get("reason").is_none(), "{pending:?}");
+
+    // A call that needs no approval is not asked about.
+    let made = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 1, "price": 350 }),
+        form,
+        None,
+    );
+    assert_eq!(made["resultType"], json!("complete"), "{made}");
+    assert_eq!(made["isError"], json!(false), "{made}");
+}
+
+#[test]
+fn a_client_that_cannot_ask_is_answered_as_before() {
+    let s = served("mcp_supervision_no_elicit");
+    let sale = json!({ "id": 2, "price": 420 });
+    // A modern client without form mode — no capability, or URL mode only —
+    // and a legacy one: the call waits at once, and nobody is asked.
+    for capabilities in [json!({}), json!({ "elicitation": { "url": {} } })] {
+        let answered = call_modern(
+            &s,
+            "clerk",
+            "alice",
+            "sell_pet_tool",
+            sale.clone(),
+            capabilities,
+            None,
+        );
+        assert_eq!(answered["resultType"], json!("complete"), "{answered}");
+        waiting(&answered);
+    }
+    waiting(&call_tool(&s, "clerk", "alice", "sell_pet_tool", sale));
+    assert_eq!(reasons(&s), vec![None], "one request, no reason");
+    // An answer nobody asked for is ignored, as the revision says.
+    let answered = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 1, "price": 500 }),
+        json!({}),
+        Some(json!({ "approval": { "action": "accept", "content": { "reason": "unasked" } } })),
+    );
+    waiting(&answered);
+    assert_eq!(reasons(&s), vec![None, None]);
+
+    // A call that waits already is not asked about again, from a client that
+    // could ask: its answer is the request that waits.
+    let again = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+        json!({ "elicitation": { "form": {} } }),
+        None,
+    );
+    assert_eq!(again["resultType"], json!("complete"), "{again}");
+    waiting(&again);
+    assert_eq!(reasons(&s), vec![None, None], "no new request, no reason");
 }

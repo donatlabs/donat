@@ -273,6 +273,10 @@ fn client_capabilities(value: &Json) -> Result<ClientCapabilities, String> {
         };
         match key.as_str() {
             "elicitation" => {
+                // An empty object is form mode: "equivalent to { form: {} }".
+                if inner.is_empty() {
+                    capabilities.elicitation_form = true;
+                }
                 for mode in ["form", "url"] {
                     if let Some(member) = inner.get(mode) {
                         if !member.is_object() {
@@ -373,6 +377,91 @@ pub fn discover_result(instructions: Option<&str>, skills: bool) -> Json {
         result["instructions"] = Json::String(instructions.to_string());
     }
     cacheable(result, 300_000, "public")
+}
+
+/// What a modern `tools/call` may be asked of its user, and what the user
+/// already answered: the client's elicitation modes and the request's
+/// `inputResponses`. Set for the duration of one call (spec 017).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Elicitation {
+    pub form: bool,
+    pub responses: JsonMap<String, Json>,
+}
+
+tokio::task_local! {
+    static ELICITATION: Elicitation;
+}
+
+/// Run `call` with `elicitation` readable by everything it calls; with
+/// `None` — a legacy request — nothing may be asked.
+pub async fn eliciting<F: std::future::Future>(
+    elicitation: Option<Elicitation>,
+    call: F,
+) -> F::Output {
+    match elicitation {
+        Some(elicitation) => ELICITATION.scope(elicitation, call).await,
+        None => call.await,
+    }
+}
+
+/// The elicitation of the call being answered, when its client may be asked
+/// in form mode.
+pub fn form_elicitation() -> Option<Elicitation> {
+    ELICITATION
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|elicitation| elicitation.form)
+}
+
+/// The `inputResponses` of a modern `tools/call`, shape already checked by
+/// [`modern_call_params`].
+pub fn input_responses(params: &Json) -> JsonMap<String, Json> {
+    params
+        .get("inputResponses")
+        .and_then(Json::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// An `InputRequiredResult` asking the user, in form mode, for what
+/// `requested_schema` describes, under the key `key`. The engine issues no
+/// `requestState`: the retried call carries everything it needs.
+pub fn ask_form(key: &str, message: &str, requested_schema: Json) -> Json {
+    json!({
+        "resultType": "input_required",
+        "inputRequests": {
+            key: {
+                "method": "elicitation/create",
+                "params": { "mode": "form", "message": message, "requestedSchema": requested_schema }
+            }
+        }
+    })
+}
+
+/// What the user answered under `key`: accepted with its content, declined
+/// (or dismissed), or not answered in a shape the engine can use.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    Accepted(JsonMap<String, Json>),
+    Declined,
+    Unanswered,
+}
+
+pub fn answer(responses: &JsonMap<String, Json>, key: &str) -> Answer {
+    let Some(response) = responses.get(key) else {
+        return Answer::Unanswered;
+    };
+    match response.get("action").and_then(Json::as_str) {
+        Some("accept") => Answer::Accepted(
+            response
+                .get("content")
+                .and_then(Json::as_object)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        Some("decline" | "cancel") => Answer::Declined,
+        _ => Answer::Unanswered,
+    }
 }
 
 /// A modern `tools/call`'s parameters with what the revision added taken
@@ -559,6 +648,11 @@ mod tests {
         }))
         .unwrap();
         assert!(read.elicitation_form && read.elicitation_url);
+        // `{}` is form mode, as the revision says.
+        let empty = client_capabilities(&json!({ "elicitation": {} })).unwrap();
+        assert!(empty.elicitation_form && !empty.elicitation_url);
+        let url_only = client_capabilities(&json!({ "elicitation": { "url": {} } })).unwrap();
+        assert!(!url_only.elicitation_form);
         assert!(read.extensions.contains("io.modelcontextprotocol/skills"));
         assert_eq!(
             client_capabilities(&json!({ "elicitation": "yes" })).unwrap_err(),
@@ -592,5 +686,61 @@ mod tests {
             "'requestState' was not issued by this server"
         );
         assert!(modern_call_params(&json!({ "inputResponses": { "a": 1 } })).is_err());
+    }
+
+    #[test]
+    fn an_answer_is_accepted_declined_or_not_given() {
+        let responses = json!({
+            "a": { "action": "accept", "content": { "reason": "stock" } },
+            "d": { "action": "decline" },
+            "c": { "action": "cancel" },
+            "x": { "action": "maybe" }
+        });
+        let responses = responses.as_object().unwrap();
+        assert_eq!(
+            answer(responses, "a"),
+            Answer::Accepted(json!({ "reason": "stock" }).as_object().unwrap().clone())
+        );
+        assert_eq!(answer(responses, "d"), Answer::Declined);
+        assert_eq!(answer(responses, "c"), Answer::Declined);
+        assert_eq!(answer(responses, "x"), Answer::Unanswered);
+        assert_eq!(answer(responses, "missing"), Answer::Unanswered);
+        let asked = ask_form(
+            "approval",
+            "Send it?",
+            json!({ "type": "object", "properties": {} }),
+        );
+        assert_eq!(asked["resultType"], json!("input_required"));
+        assert_eq!(
+            asked["inputRequests"]["approval"]["method"],
+            json!("elicitation/create")
+        );
+        assert_eq!(
+            asked["inputRequests"]["approval"]["params"]["mode"],
+            json!("form")
+        );
+        assert!(asked.get("requestState").is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_form_capable_call_may_be_asked() {
+        assert_eq!(form_elicitation(), None);
+        let form = Elicitation {
+            form: true,
+            responses: JsonMap::new(),
+        };
+        assert_eq!(
+            eliciting(Some(form.clone()), async { form_elicitation() }).await,
+            Some(form)
+        );
+        let none = Elicitation {
+            form: false,
+            responses: JsonMap::new(),
+        };
+        assert_eq!(
+            eliciting(Some(none), async { form_elicitation() }).await,
+            None
+        );
+        assert_eq!(eliciting(None, async { form_elicitation() }).await, None);
     }
 }
