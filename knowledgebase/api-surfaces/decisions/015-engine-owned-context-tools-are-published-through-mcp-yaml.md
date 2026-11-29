@@ -416,3 +416,15 @@ the context tools still run no SQL, no GraphQL and read no row — the cube
 blocks are deploy-time declarations and catalog types, cut to the role — and
 the three metric tools are published by their own section because one of them
 does read rows. This lands with the tools; the register says when.
+
+Two details of how it landed. `get_context` accepts the seven kinds for
+`item_type` in every deployment and names all seven when it refuses one, and
+its definition in `tools/list` lists the four cube kinds only where the
+deployment has a `metrics:` section: a deployment without one is listed the
+tool it was always listed, byte for byte. And the `initialize` text is no
+longer under 2,000 bytes in every deployment. The step about metrics is 125
+bytes, so `context:` and `metrics:` together with the longest
+`context.instructions` the loader allows come to 2,098; the bound on
+`context.instructions` was not lowered for deployments that publish both, and
+a client that cuts instructions at 2,000 bytes cuts the end of the
+deployment's own text there.

@@ -1022,12 +1022,12 @@ fn context_tools_refuse_bad_arguments_by_name() {
         (
             "get_context",
             json!({ "question": "pets", "item_type": "table" }),
-            "item_type must be one of model, column, relationship",
+            "item_type must be one of model, column, relationship, cube, measure, cube_dimension, time_dimension",
         ),
         (
             "get_context",
             json!({ "question": "pets", "item_type": 1 }),
-            "item_type must be one of model, column, relationship",
+            "item_type must be one of model, column, relationship, cube, measure, cube_dimension, time_dimension",
         ),
         (
             "get_context",

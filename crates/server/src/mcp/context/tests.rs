@@ -1872,7 +1872,7 @@ fn an_examples_notes_are_returned_when_it_has_any() {
         ("recall_queries", "matches"),
         ("list_stored_queries", "queries"),
     ] {
-        let def = tool_defs()
+        let def = tool_defs(false)
             .into_iter()
             .find(|def| def["name"] == json!(tool))
             .expect("the tool is defined");

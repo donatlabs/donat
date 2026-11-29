@@ -1443,3 +1443,364 @@ fn a_cube_is_scoped_by_the_tenant() {
 
     s.teardown_v1q(&format!("{METRICS}/tenancy_teardown.yaml"));
 }
+
+// ------------------------------------------------- cubes in the context tools
+
+/// A deployment that publishes both the context tools and the metric tools:
+/// `manager` and `customer` get both, `analyst` the metric tools alone, and
+/// `manager` a table tool over `sale` besides.
+const CONTEXT_MCP: &str = "\
+table_tools:
+  - table: { schema: public, name: sale }
+    operations:
+      - { operation: query, name: sales_lookup, description: Search sales., permissions: [manager] }
+context:
+  permissions: [manager, customer]
+metrics:
+  permissions: [manager, customer, analyst]
+";
+
+/// A worked example that points at the cube instead of restating the metric.
+const REVENUE_BY_MONTH: &str = "\
+---
+question: What did we earn each month?
+tool: query_cube
+arguments:
+  cube: sales
+  measures: [revenue]
+  time_dimension: sold_at:month
+roles: [manager, customer]
+---
+Months are counted in New York.
+";
+
+/// The deployment of the metric fixtures, with the context tools published
+/// beside the metric tools and one worked example that asks the cube.
+fn served_with_context(suite: &str) -> Running {
+    let s = Suite::new(suite).start();
+    s.setup_v1q(&format!("{METRICS}/setup.yaml"));
+    s.set_mcp_metadata(serde_yaml::from_str::<McpMetadata>(CONTEXT_MCP).expect("mcp.yaml parses"));
+    s.set_cubes(served_cubes());
+    s.add_knowledge_file("examples/revenue-by-month.md", REVENUE_BY_MONTH);
+    s
+}
+
+/// The names `tools/list` gives `role`, in order.
+#[track_caller]
+fn listed_tools(s: &Running, role: &str) -> Vec<String> {
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        &as_role(role),
+    );
+    assert_eq!(status, 200, "{response}");
+    response["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list returns a list: {response}"))
+        .iter()
+        .map(|tool| {
+            tool["name"]
+                .as_str()
+                .expect("a tool has a name")
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn the_context_tools_describe_the_callers_cubes() {
+    let s = served_with_context("mcp_metrics_context");
+
+    for fixture in [
+        "initialize_instructions_with_context.yaml",
+        "describe_schema_with_cube.yaml",
+        "describe_schema_with_cube_customer.yaml",
+    ] {
+        s.check_query_f(&format!("{METRICS}/{fixture}"), Transport::Http);
+    }
+
+    // The context tools, then the metric tools, then what the deployment
+    // published.
+    assert_eq!(
+        listed_tools(&s, "manager"),
+        [
+            "get_instructions",
+            "recall_queries",
+            "list_stored_queries",
+            "describe_schema",
+            "get_context",
+            "list_cubes",
+            "describe_cube",
+            "query_cube",
+            "sales_lookup",
+        ]
+    );
+    assert_eq!(
+        listed_tools(&s, "analyst"),
+        ["list_cubes", "describe_cube", "query_cube"]
+    );
+    assert_eq!(listed_tools(&s, "user"), Vec::<String>::new());
+
+    // A small schema is served whole by `get_context`, cubes included.
+    let context = call(
+        &s,
+        "customer",
+        "get_context",
+        json!({ "question": "revenue by month" }),
+    );
+    assert_eq!(context["isError"], json!(false), "{context}");
+    assert_eq!(context["structuredContent"]["strategy"], json!("full"));
+    let schema = context["structuredContent"]["schema"]
+        .as_str()
+        .expect("the schema text");
+    assert!(
+        schema.starts_with("### Cube: sales (base: sale)\n"),
+        "{schema}"
+    );
+
+    // `item_type` takes the four kinds a cube adds, and its refusal lists
+    // all seven.
+    for kind in ["cube", "measure", "cube_dimension", "time_dimension"] {
+        let result = call(
+            &s,
+            "manager",
+            "get_context",
+            json!({ "question": "revenue", "item_type": kind }),
+        );
+        assert_eq!(result["isError"], json!(false), "{kind}: {result}");
+    }
+    assert_eq!(
+        refusal(
+            &s,
+            "manager",
+            "get_context",
+            json!({ "question": "revenue", "item_type": "metric" })
+        ),
+        "item_type must be one of model, column, relationship, cube, measure, cube_dimension, time_dimension"
+    );
+
+    // The worked example is recalled as the call it is, and the call works as
+    // it is written.
+    for role in ["manager", "customer"] {
+        let recalled = call(
+            &s,
+            role,
+            "recall_queries",
+            json!({ "question": "what did we earn each month" }),
+        );
+        assert_eq!(recalled["isError"], json!(false), "{recalled}");
+        let matches = recalled["structuredContent"]["matches"]
+            .as_array()
+            .expect("matches");
+        assert_eq!(matches.len(), 1, "{recalled}");
+        let example = &matches[0];
+        assert_eq!(example["nl_query"], json!("What did we earn each month?"));
+        assert_eq!(example["tool"], json!("query_cube"));
+        assert_eq!(
+            example["arguments"],
+            json!({ "cube": "sales", "measures": ["revenue"], "time_dimension": "sold_at:month" })
+        );
+        assert_eq!(example["notes"], json!("Months are counted in New York."));
+        assert_eq!(
+            example["path"],
+            json!("knowledge/examples/revenue-by-month.md")
+        );
+    }
+    let recalled = call(
+        &s,
+        "manager",
+        "recall_queries",
+        json!({ "question": "what did we earn each month" }),
+    );
+    let example = &recalled["structuredContent"]["matches"][0];
+    let answer = call(
+        &s,
+        "manager",
+        example["tool"].as_str().expect("a tool"),
+        example["arguments"].clone(),
+    );
+    assert_eq!(answer["isError"], json!(false), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["rows"],
+        json!([
+            { "sold_at__month": "2024-01-01T00:00:00", "revenue": 150.0 },
+            { "sold_at__month": "2024-02-01T00:00:00", "revenue": 30.0 },
+            { "sold_at__month": "2024-03-01T00:00:00", "revenue": 90.5 }
+        ])
+    );
+
+    s.teardown_v1q(&format!("{METRICS}/teardown.yaml"));
+}
+
+/// The deployment of the validate cases with the context tools published
+/// beside the metric tools and one worked example that asks the cube, with
+/// `files` written over it.
+fn context_dir(files: &[(&str, &str)]) -> PathBuf {
+    let dir = metadata_dir(DATABASES, CUBES);
+    let base = [
+        ("mcp.yaml", CONTEXT_MCP),
+        ("knowledge/examples/revenue-by-month.md", REVENUE_BY_MONTH),
+    ];
+    for (rel, content) in base.iter().chain(files) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().expect("a file has a directory"))
+            .expect("create metadata directory");
+        std::fs::write(path, content).expect("write metadata file");
+    }
+    dir
+}
+
+/// `REVENUE_BY_MONTH` with one piece of text replaced, which must be there.
+fn example_with(old: &str, new: &str) -> String {
+    assert!(
+        REVENUE_BY_MONTH.contains(old),
+        "the example has no `{old}` to replace"
+    );
+    REVENUE_BY_MONTH.replacen(old, new, 1)
+}
+
+/// `donat validate` refuses the deployment whose example is `example`, and
+/// says `expected` about it.
+#[track_caller]
+fn assert_example_refused(example: &str, expected: &str) {
+    let dir = context_dir(&[("knowledge/examples/revenue-by-month.md", example)]);
+    let (ok, output) = validate(&dir);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    assert!(
+        output.contains(expected),
+        "validate must say:\n{expected}\nbut said:\n{output}"
+    );
+}
+
+#[test]
+fn validate_accepts_an_example_that_asks_a_cube() {
+    let dir = context_dir(&[]);
+    let (ok, output) = validate(&dir);
+    assert!(ok, "the deployment must validate:\n{output}");
+}
+
+#[test]
+fn validate_refuses_example_with_unknown_cube_measure() {
+    // An agent sends a worked example as it is written, so one the tool would
+    // refuse teaches a mistake. It is refused for every role it names, in the
+    // words the call would be.
+    let example = example_with("measures: [revenue]", "measures: [profit]");
+    for role in ["manager", "customer"] {
+        assert_example_refused(
+            &example,
+            &format!(
+                "$.knowledge: example:revenue-by-month: tool `query_cube` refuses these arguments for role `{role}`: Unknown measure 'profit' in cube 'sales'"
+            ),
+        );
+    }
+}
+
+#[test]
+fn validate_refuses_a_cube_example_the_tool_would_refuse() {
+    let refused = |message: &str| {
+        format!(
+            "$.knowledge: example:revenue-by-month: tool `query_cube` refuses these arguments for role `manager`: {message}"
+        )
+    };
+    // A word the grammar does not have.
+    assert_example_refused(
+        &example_with("sold_at:month", "sold_at:fortnight"),
+        &refused(
+            "Unknown granularity 'fortnight'. Expected one of: year, quarter, month, week, day, hour, minute",
+        ),
+    );
+    // A name of the wrong kind: `status` is a dimension, not a time dimension.
+    assert_example_refused(
+        &example_with("sold_at:month", "status:month"),
+        &refused("Unknown time dimension 'status' in cube 'sales'"),
+    );
+    // A value its dimension cannot hold.
+    assert_example_refused(
+        &example_with(
+            "  time_dimension: sold_at:month\n",
+            "  filters: ['sold_on:gte:yesterday']\n",
+        ),
+        &refused("Filter value 'yesterday' for dimension 'sold_on' is not a valid timestamp"),
+    );
+    // A cube that does not exist.
+    assert_example_refused(
+        &example_with("cube: sales", "cube: ghost"),
+        &refused("Cube 'ghost' not found."),
+    );
+}
+
+#[test]
+fn validate_refuses_a_cube_example_for_a_role_outside_the_cubes_view() {
+    // `analyst` is admitted to the context tools here, and to the metric
+    // tools, and no cube lists it: the example names a role that would be
+    // told the cube does not exist.
+    let mcp = CONTEXT_MCP.replace(
+        "context:\n  permissions: [manager, customer]",
+        "context:\n  permissions: [manager, customer, analyst]",
+    );
+    assert_ne!(mcp, CONTEXT_MCP);
+    let dir = context_dir(&[
+        ("mcp.yaml", &mcp),
+        (
+            "knowledge/examples/revenue-by-month.md",
+            &example_with("roles: [manager, customer]", "roles: [manager, analyst]"),
+        ),
+    ]);
+    let (ok, output) = validate(&dir);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = "$.knowledge: example:revenue-by-month: tool `query_cube` refuses these arguments for role `analyst`: Cube 'sales' not found.";
+    assert!(output.contains(expected), "{expected}\n---\n{output}");
+    // And only for that role.
+    assert!(!output.contains("for role `manager`"), "{output}");
+}
+
+#[test]
+fn validate_refuses_a_cube_example_the_loader_can_refuse() {
+    // What needs no database is refused when the metadata is read, and names
+    // the file.
+    let rel = "knowledge/examples/revenue-by-month.md";
+    let refused = |dir: &Path, message: &str| {
+        format!(
+            "invalid knowledge file {}: {message}",
+            dir.join(rel).display()
+        )
+    };
+    let cases = [
+        (
+            example_with("  time_dimension: sold_at:month\n", "  sql_only: true\n"),
+            "argument `sql_only` is not accepted by tool `query_cube` (accepted: cube, measures, dimensions, time_dimension, filters, order_by, limit, offset)",
+        ),
+        (
+            example_with("  measures: [revenue]\n", ""),
+            "tool `query_cube` requires argument `measures`",
+        ),
+        (
+            example_with("tool: query_cube", "tool: describe_cube"),
+            "tool `describe_cube` is one of the engine's metric tools; name a published business tool",
+        ),
+    ];
+    for (example, message) in cases {
+        let dir = context_dir(&[(rel, &example)]);
+        let (ok, output) = validate(&dir);
+        assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+        let expected = refused(&dir, message);
+        assert!(output.contains(&expected), "{expected}\n---\n{output}");
+    }
+
+    // `user` holds a permission and the metric tools are not published to it.
+    let mcp = CONTEXT_MCP.replace(
+        "context:\n  permissions: [manager, customer]",
+        "context:\n  permissions: [manager, customer, user]",
+    );
+    let dir = context_dir(&[
+        ("mcp.yaml", &mcp),
+        (
+            rel,
+            &example_with("roles: [manager, customer]", "roles: [manager, user]"),
+        ),
+    ]);
+    let (ok, output) = validate(&dir);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = refused(&dir, "tool `query_cube` is not published to role `user`");
+    assert!(output.contains(&expected), "{expected}\n---\n{output}");
+}

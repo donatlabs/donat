@@ -812,11 +812,35 @@ executed.
   (`_describe_cube`), 337-358 and 497-608 (the cube records)
   (SHA-256: d2bc99e486bcd89e02a582f0944240ec821a3a22860c2e5fcd3c7ea1d08f4f01)
 - License: Apache-2.0; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
-- Destination: crates/server/src/mcp/context/ (schema text, search items) —
-  **planned, not landed**
-- Adaptation: to be completed when the cubes reach the context tools.
+- Destination: crates/server/src/mcp/context/cubes.rs (`describe`,
+  `describe_cube`, `describe_dimension`, `records`, `cube_record`,
+  `member_record`), with the four item kinds added to `ItemType` in
+  crates/server/src/mcp/context/schema_text.rs
+- Adaptation: a block and its records are rendered per role, for the cubes in
+  that role's view and no others, from the typed declaration: a member's type
+  is the one computed from the catalog and its expression the readable
+  rendering `describe_cube` returns, so neither can be missing and the
+  upstream's "when present" branches are not ported. The hierarchies block is
+  not ported; a record has no hash and no timestamp. A dimension's expression
+  is left out of its line when it is the dimension's own name, as upstream;
+  `model_name` is the base table for a cube and the cube for a member, and
+  only a measure is `is_calculated`, as upstream. Every name, type and
+  expression is made one line of visible text before it is printed, by the
+  rule the rest of the schema text is held to. `get_context` lists the four
+  kinds in its definition only where the deployment publishes the metric
+  tools, and names all seven in its refusal everywhere.
 - Red test: donat-server insta `schema_text_with_cube`
-- Green evidence: pending
+- Green evidence: `cargo test -p donat-server --lib mcp::` on 2026-11-29 —
+  `test result: ok. 282 passed; 0 failed`, among them
+  `mcp::context::cubes::tests::schema_text_with_cube`,
+  `a_cube_is_four_kinds_of_search_item`,
+  `get_context_search_finds_a_cube_by_what_it_measures` and
+  `search_never_returns_a_cube_outside_the_callers_view`; and `cargo test -p
+  donat-conformance --test it mcp` — `test result: ok. 150 passed; 0 failed`,
+  among them `mcp_metrics::the_context_tools_describe_the_callers_cubes`
+  (`describe_schema_with_cube.yaml`). Red: the unit tests were written with
+  the module they test; the conformance test failed before it, the engine
+  refusing to start on a worked example that named `query_cube`
 - Reviewer: pending — as PORT-2026-010
 
 ### PORT-2026-016 — selected metric test cases

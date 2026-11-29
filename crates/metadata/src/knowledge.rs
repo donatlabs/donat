@@ -386,6 +386,9 @@ impl References<'_> {
 
     fn example(&self, example: &KnowledgeExample) -> Result<(), String> {
         self.roles(&example.roles)?;
+        if example.tool == crate::cubes::QUERY_CUBE {
+            return self.metric_example(example);
+        }
         let tool = self.tool(&example.tool, &example.roles)?;
         // A table tool's arguments are a fixed list. A saved query's and an
         // action's are their own variables, which the engine checks.
@@ -417,6 +420,44 @@ impl References<'_> {
         Ok(())
     }
 
+    /// An example that asks a cube: `query_cube` is published by the
+    /// `metrics:` section to every role the example names, and the call names
+    /// only arguments the tool takes, a cube and a measure among them.
+    ///
+    /// Whether the cube is one each role may query, and whether the request
+    /// fits it, the engine proves with the call's own parser and validator.
+    fn metric_example(&self, example: &KnowledgeExample) -> Result<(), String> {
+        let tool = &example.tool;
+        let Some(metrics) = &self.metadata.mcp.metrics else {
+            return Err(format!("tool `{tool}` is not published in mcp.yaml"));
+        };
+        if let Some(role) = example
+            .roles
+            .iter()
+            .find(|role| !self.admits(&metrics.permissions, role))
+        {
+            return Err(format!("tool `{tool}` is not published to role `{role}`"));
+        }
+        let accepted = crate::cubes::QUERY_CUBE_ARGUMENTS;
+        if let Some(argument) = example
+            .arguments
+            .keys()
+            .find(|key| !accepted.contains(&key.as_str()))
+        {
+            return Err(format!(
+                "argument `{argument}` is not accepted by tool `{tool}` (accepted: {})",
+                accepted.join(", ")
+            ));
+        }
+        if let Some(argument) = ["cube", "measures"]
+            .iter()
+            .find(|name| !example.arguments.contains_key(**name))
+        {
+            return Err(format!("tool `{tool}` requires argument `{argument}`"));
+        }
+        Ok(())
+    }
+
     /// Every role a file names is one the deployment declares and one the
     /// context tools are published to.
     fn roles(&self, roles: &[String]) -> Result<(), String> {
@@ -441,6 +482,11 @@ impl References<'_> {
         if CONTEXT_TOOL_NAMES.contains(&name) {
             return Err(format!(
                 "tool `{name}` is one of the engine's context tools; name a published business tool"
+            ));
+        }
+        if crate::cubes::METRIC_TOOL_NAMES.contains(&name) {
+            return Err(format!(
+                "tool `{name}` is one of the engine's metric tools; name a published business tool"
             ));
         }
         let mcp = &self.metadata.mcp;

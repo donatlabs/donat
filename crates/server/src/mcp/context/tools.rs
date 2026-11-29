@@ -112,7 +112,12 @@ fn example_properties() -> JsonMap<String, Json> {
 
 /// The definitions of the five tools as `tools/list` gives them, in the order
 /// they are listed: before every tool the deployment published.
-pub(crate) fn tool_defs() -> Vec<Json> {
+///
+/// `cubes` is whether the deployment publishes the metric tools: where it
+/// does, a schema item may be one of the four kinds a cube adds, and
+/// `get_context` says so. Without them the definitions are what they were.
+pub(crate) fn tool_defs(cubes: bool) -> Vec<Json> {
+    let item_types = ItemType::names(cubes);
     let mut recalled = example_properties();
     recalled.insert("score".to_string(), json!({ "type": "integer" }));
     let mut stored = example_properties();
@@ -214,7 +219,7 @@ pub(crate) fn tool_defs() -> Vec<Json> {
                     },
                     "item_type": {
                         "type": "string",
-                        "enum": ItemType::NAMES,
+                        "enum": item_types,
                         "description": "Only search results of this kind."
                     },
                     "model_name": {
@@ -233,7 +238,7 @@ pub(crate) fn tool_defs() -> Vec<Json> {
                         "items": object_schema(
                             json!({
                                 "text": { "type": "string" },
-                                "item_type": { "type": "string", "enum": ItemType::NAMES },
+                                "item_type": { "type": "string", "enum": item_types },
                                 "model_name": { "type": "string" },
                                 "item_name": { "type": "string" },
                                 "data_type": { "type": "string" },
@@ -464,12 +469,9 @@ fn answer(
             let limit = limit_arg(&args, MAX_SEARCH_LIMIT)?.unwrap_or(DEFAULT_CONTEXT_LIMIT);
             let item_type = match args.get("item_type").filter(|value| !value.is_null()) {
                 None => None,
-                Some(value) => Some(
-                    value
-                        .as_str()
-                        .and_then(ItemType::parse)
-                        .ok_or("item_type must be one of model, column, relationship")?,
-                ),
+                Some(value) => Some(value.as_str().and_then(ItemType::parse).ok_or_else(|| {
+                    format!("item_type must be one of {}", ItemType::NAMES.join(", "))
+                })?),
             };
             let model_name = optional_string_arg(&args, "model_name")?;
             Ok(
@@ -555,7 +557,7 @@ mod tests {
 
     #[test]
     fn the_five_tools_are_defined_in_the_order_their_names_are_reserved_in() {
-        let defs = tool_defs();
+        let defs = tool_defs(false);
         let names: Vec<&str> = defs
             .iter()
             .map(|def| def["name"].as_str().expect("a tool has a name"))
@@ -578,6 +580,45 @@ mod tests {
             assert_eq!(def["inputSchema"]["additionalProperties"], json!(false));
             assert_eq!(def["outputSchema"]["type"], json!("object"));
         }
+    }
+
+    #[test]
+    fn the_kinds_get_context_lists_are_the_ones_the_deployment_has() {
+        let kinds = |cubes: bool| {
+            let defs = tool_defs(cubes);
+            let get_context = defs
+                .iter()
+                .find(|def| def["name"] == json!("get_context"))
+                .expect("get_context is defined")
+                .clone();
+            let input = get_context["inputSchema"]["properties"]["item_type"]["enum"].clone();
+            let output = get_context["outputSchema"]["properties"]["results"]["items"]
+                ["properties"]["item_type"]["enum"]
+                .clone();
+            // A result is of a kind a call may ask for.
+            assert_eq!(input, output);
+            input
+        };
+        // Without the metric tools a deployment has no cube to find, and the
+        // definition is the one it always had.
+        assert_eq!(kinds(false), json!(["model", "column", "relationship"]));
+        assert_eq!(
+            kinds(true),
+            json!([
+                "model",
+                "column",
+                "relationship",
+                "cube",
+                "measure",
+                "cube_dimension",
+                "time_dimension"
+            ])
+        );
+        // Nothing else in the five definitions depends on it.
+        let mut with = tool_defs(true);
+        let without = tool_defs(false);
+        with[4] = without[4].clone();
+        assert_eq!(with, without);
     }
 
     #[test]

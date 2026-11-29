@@ -2237,7 +2237,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     // The engine's own context tools come first, for a role the `context:`
     // section admits; then what the deployment published, as it lists it.
     let mut tools = if engine.mcp_context.view(&session.role).is_some() {
-        context::tool_defs()
+        context::tool_defs(metadata.mcp.metrics.is_some())
     } else {
         Vec::new()
     };

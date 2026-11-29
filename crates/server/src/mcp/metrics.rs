@@ -766,6 +766,42 @@ pub(super) fn parse_request(args: &Json) -> Result<MetricRequest, String> {
     })
 }
 
+/// What `query_cube` would answer `role` if it were sent `arguments`, when
+/// that is a refusal: everything a call is held to short of planning and
+/// executing it. A worked example is a call an agent will send as written, so
+/// each one is put through this when the engine compiles its state.
+///
+/// Nothing when the call would be planned — or when the cube's source was not
+/// introspected, so there are no types to hold a value against. `donat
+/// validate` reads one database; an example over another is proven at boot,
+/// where every source is read.
+pub(super) fn example_refusal(
+    metadata: &Metadata,
+    catalogs: &std::collections::HashMap<String, donat_catalog::Catalog>,
+    arguments: &JsonMap<String, Json>,
+    role: &str,
+) -> Option<String> {
+    if arguments
+        .keys()
+        .any(|key| !QUERY_CUBE_ARGUMENTS.contains(&key.as_str()))
+    {
+        return Some(super::unknown_name_error("unknown argument"));
+    }
+    let request = match parse_request(&Json::Object(arguments.clone())) {
+        Ok(request) => request,
+        Err(message) => return Some(message),
+    };
+    let cube = match cube_in_view(metadata, role, &request.cube) {
+        Ok(cube) => cube,
+        Err(message) => return Some(message),
+    };
+    let (source, _) = donat_metadata::cube_table(metadata, cube)?;
+    let catalog = catalogs.get(&source.name)?;
+    Planner::for_source(metadata, source, catalog)
+        .validate_metric_request(cube, &request)
+        .err()
+}
+
 /// A refusal in the shape a GraphQL error has, for the answers that are one:
 /// the planner's, and the allowlist's.
 fn errors_body(path: &str, code: &str, message: &str) -> Json {

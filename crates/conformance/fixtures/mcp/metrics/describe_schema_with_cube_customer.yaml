@@ -1,0 +1,38 @@
+description: >
+  `customer` is published no tool over a table, so its schema has no model.
+  The cube it may query is described all the same: a cube adds no model, and
+  its block names every column the cube reaches.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: customer
+  X-Donat-User-Id: c1
+body:
+  jsonrpc: "2.0"
+  id: 61
+  method: tools/call
+  params:
+    name: describe_schema
+response:
+  jsonrpc: "2.0"
+  id: 61
+  result:
+    isError: false
+    structuredContent:
+      schema: |
+        ### Cube: sales (base: sale)
+          Measures:
+            - revenue (numeric): sum(amount)
+            - units (int8): sum(quantity)
+            - sale_count (int8): count(*)
+            - customers (int8): count_distinct(customer_id)
+            - big_sales (int8): count(*) where {"quantity":{"_gt":1}}
+            - average_sale (numeric): revenue / sale_count
+          Dimensions:
+            - status (text)
+            - region (text): region.name
+          Time dimensions:
+            - sold_at (timestamptz)
+            - sold_at_utc (timestamptz): sold_at
+            - sold_on (date)

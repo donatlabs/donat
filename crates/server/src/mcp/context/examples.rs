@@ -14,6 +14,12 @@
 //!   required is missing, and a value has the JSON kind its GraphQL type
 //!   takes.
 //!
+//! - a call to **`query_cube`** goes through that tool's own argument parser
+//!   and the cube's own validator, once for every role the example names — so
+//!   a measure the cube does not have, a filter value its dimension cannot
+//!   hold, or a cube the role may not query is refused here in the words the
+//!   caller would be sent.
+//!
 //! Nothing is planned or executed, so this does not prove the call returns
 //! rows; an application test that makes the call does.
 //!
@@ -92,18 +98,39 @@ fn table_tool_refusal(
     .err()
 }
 
+/// Whether an example's call is to `query_cube`: the one engine-owned tool a
+/// worked example may name. It points at a declared metric instead of
+/// restating it.
+pub(super) fn asks_a_cube(example: &KnowledgeExample) -> bool {
+    example.tool == donat_metadata::QUERY_CUBE
+}
+
+/// What `query_cube` answers `role` when it is sent the example's call, when
+/// that is a refusal.
+fn cube_refusal(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    example: &KnowledgeExample,
+    role: &str,
+) -> Option<String> {
+    crate::mcp::metrics::example_refusal(metadata, catalogs, &example.arguments, role)
+}
+
 /// Whether the call an example shows is one its tool accepts from `role`.
 ///
 /// This is the proof [`prove`] makes for each role the file names, asked for
-/// one role: a table tool builds its GraphQL as that role. What a saved query
-/// or an action is held to is the same for every role, and [`prove`] has
-/// reported it.
+/// one role: a table tool builds its GraphQL as that role, and `query_cube`
+/// looks for the cube in that role's view. What a saved query or an action is
+/// held to is the same for every role, and [`prove`] has reported it.
 pub(super) fn admissible(
     metadata: &Metadata,
     catalogs: &HashMap<String, Catalog>,
     example: &KnowledgeExample,
     role: &str,
 ) -> bool {
+    if asks_a_cube(example) {
+        return cube_refusal(metadata, catalogs, example, role).is_none();
+    }
     table_tool(metadata, example).is_none_or(|(entry, operation)| {
         table_tool_refusal(metadata, catalogs, entry, operation, example, role).is_none()
     })
@@ -119,6 +146,20 @@ pub(super) fn prove(
 ) {
     let id = &example.id;
     let tool = &example.tool;
+
+    if asks_a_cube(example) {
+        for (index, role) in example.roles.iter().enumerate() {
+            if example.roles[..index].contains(role) {
+                continue;
+            }
+            if let Some(message) = cube_refusal(metadata, catalogs, example, role) {
+                problems.push(format!(
+                    "{id}: tool `{tool}` refuses these arguments for role `{role}`: {message}"
+                ));
+            }
+        }
+        return;
+    }
 
     if let Some(saved) = metadata.mcp.tools.iter().find(|saved| saved.name == *tool) {
         if let Err(message) = crate::mcp::tool_arbitrary_arguments(&call_params(example)) {

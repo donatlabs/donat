@@ -54,7 +54,11 @@ pub const MAX_PATH_RELATIONSHIPS: usize = 3;
 
 /// The engine serves its metric tools under these names, in the same list as
 /// the tools a deployment publishes, so a published tool may not take one.
-pub const METRIC_TOOL_NAMES: [&str; 3] = ["list_cubes", "describe_cube", "query_cube"];
+pub const METRIC_TOOL_NAMES: [&str; 3] = ["list_cubes", "describe_cube", QUERY_CUBE];
+
+/// The metric tool that computes. It is the one a worked example may name:
+/// an example that asks a cube points at the metric instead of restating it.
+pub const QUERY_CUBE: &str = "query_cube";
 
 /// The arguments `query_cube` takes, in the order its definition lists them.
 /// Anything else is refused before it is read.
@@ -2042,5 +2046,147 @@ registry:
                 (MemberKind::TimeDimension, "ordered_at", "order.created_at"),
             ]
         );
+    }
+
+    /// The metric tools and the context tools, both for staff and customers.
+    const METRICS_AND_CONTEXT: &str = "\
+metrics:
+  permissions: [staff, customer]
+context:
+  permissions: [staff, customer, auditor]
+";
+
+    /// A worked example calling `tool` with `arguments`, readable by `roles`.
+    fn example(roles: &str, tool: &str, arguments: &str) -> String {
+        format!(
+            "---\nquestion: What did the lines earn?\ntool: {tool}\narguments: {arguments}\nroles: {roles}\n---\n"
+        )
+    }
+
+    fn load_example(mcp: &str, cubes: &str, example: &str) -> Result<(), String> {
+        load_with(
+            DATABASES,
+            mcp,
+            cubes,
+            &[("knowledge/examples/revenue.md", example)],
+        )
+        .map(|_| ())
+    }
+
+    fn example_refused(message: &str) -> Result<(), String> {
+        Err(format!(
+            "invalid knowledge file <dir>/knowledge/examples/revenue.md: {message}"
+        ))
+    }
+
+    #[test]
+    fn a_worked_example_may_ask_a_cube() {
+        let asks = "{ cube: order_lines, measures: [revenue], time_dimension: 'ordered_at:month' }";
+        assert_eq!(
+            load_example(
+                METRICS_AND_CONTEXT,
+                CUBE,
+                &example("[staff, customer]", "query_cube", asks)
+            ),
+            Ok(())
+        );
+        // Every argument the tool takes may be written.
+        let every = "{ cube: order_lines, measures: [revenue], dimensions: [status], \
+                     time_dimension: 'ordered_at:month', filters: ['status:eq:placed'], \
+                     order_by: ['revenue:desc'], limit: 10, offset: 0 }";
+        assert_eq!(
+            load_example(
+                METRICS_AND_CONTEXT,
+                CUBE,
+                &example("[staff]", "query_cube", every)
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_example_asking_a_cube_names_roles_the_metric_tools_are_published_to() {
+        let asks = "{ cube: order_lines, measures: [revenue] }";
+        // `auditor` is admitted to the context tools and not to the metric
+        // tools: it could be shown the example and could not make the call.
+        assert_eq!(
+            load_example(
+                METRICS_AND_CONTEXT,
+                CUBE,
+                &example("[staff, auditor]", "query_cube", asks)
+            ),
+            example_refused("tool `query_cube` is not published to role `auditor`")
+        );
+        // Without a `metrics:` section the tool is nobody's.
+        assert_eq!(
+            load_example(
+                "context:\n  permissions: [staff]\n",
+                "[]\n",
+                &example("[staff]", "query_cube", asks)
+            ),
+            example_refused("tool `query_cube` is not published in mcp.yaml")
+        );
+    }
+
+    #[test]
+    fn an_example_asking_a_cube_names_only_arguments_the_tool_takes() {
+        let cases = [
+            (
+                "{ cube: order_lines, measures: [revenue], sql_only: true }",
+                "argument `sql_only` is not accepted by tool `query_cube` (accepted: cube, measures, dimensions, time_dimension, filters, order_by, limit, offset)",
+            ),
+            (
+                "{ measures: [revenue] }",
+                "tool `query_cube` requires argument `cube`",
+            ),
+            (
+                "{ cube: order_lines }",
+                "tool `query_cube` requires argument `measures`",
+            ),
+        ];
+        for (arguments, message) in cases {
+            assert_eq!(
+                load_example(
+                    METRICS_AND_CONTEXT,
+                    CUBE,
+                    &example("[staff]", "query_cube", arguments)
+                ),
+                example_refused(message),
+                "{arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_metric_tools_that_compute_nothing_are_not_an_example_or_a_rules_tool() {
+        // An example is a question and the call that answers it. Listing and
+        // describing cubes answers no question about the business.
+        for tool in ["list_cubes", "describe_cube"] {
+            assert_eq!(
+                load_example(METRICS_AND_CONTEXT, CUBE, &example("[staff]", tool, "{}")),
+                example_refused(&format!(
+                    "tool `{tool}` is one of the engine's metric tools; name a published business tool"
+                ))
+            );
+        }
+        // A rule applies to tools a deployment published; the engine's own
+        // are not a thing a rule is about, the three metric tools included.
+        for tool in METRIC_TOOL_NAMES {
+            let rule = format!(
+                "---\ndescription: A rule.\nroles: [staff]\napplies_to:\n  tools: [{tool}]\n---\nBody.\n"
+            );
+            let loaded = load_with(
+                DATABASES,
+                METRICS_AND_CONTEXT,
+                CUBE,
+                &[("knowledge/rules/numbers.md", &rule)],
+            );
+            assert_eq!(
+                loaded.map(|_| ()),
+                Err(format!(
+                    "invalid knowledge file <dir>/knowledge/rules/numbers.md: tool `{tool}` is one of the engine's metric tools; name a published business tool"
+                ))
+            );
+        }
     }
 }

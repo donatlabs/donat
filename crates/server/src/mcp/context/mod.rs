@@ -44,6 +44,7 @@ use reach::{TableRef, Tables};
 use schema_text::IndexedItem;
 use tools::StoredExample;
 
+mod cubes;
 mod examples;
 mod reach;
 mod schema_text;
@@ -245,7 +246,7 @@ pub(crate) fn compile(
         examples::prove(metadata, catalogs, example, &mut problems);
         for view in views.values_mut() {
             if surface.admits(&example.roles, &view.role)
-                && view.tools.contains(&example.tool)
+                && (view.tools.contains(&example.tool) || examples::asks_a_cube(example))
                 && examples::admissible(metadata, catalogs, example, &view.role)
             {
                 view.examples.push(index);
@@ -472,7 +473,13 @@ impl<'a> Surface<'a> {
             })
             .collect();
         let schema = schema_text::build(&self.tables, &tables);
-        let schema_text = schema_text::describe_schema(&schema);
+        // The numbers the role may ask for, when the deployment publishes the
+        // metric tools to it: described after the tables, and searched with
+        // them.
+        let cubes = cubes::cubes_of(self.metadata, self.catalogs, role);
+        let schema_text = cubes::describe(schema_text::describe_schema(&schema), &cubes);
+        let mut schema_items = schema_text::index(&schema);
+        schema_items.extend(schema_text::index_items(cubes::records(&cubes)));
         RoleView {
             role: role.to_string(),
             tools,
@@ -481,7 +488,7 @@ impl<'a> Surface<'a> {
             examples: Vec::new(),
             instructions: String::new(),
             schema_whole: schema_text::served_whole(&schema_text),
-            schema_items: schema_text::index(&schema),
+            schema_items,
             schema_text,
         }
     }

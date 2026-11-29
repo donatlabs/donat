@@ -1,0 +1,52 @@
+description: >
+  A role admitted to both the context tools and the metric tools is told its
+  cubes by describe_schema, after the models and relationships: one block a
+  cube, each member with its computed type and — where it is not just the
+  member's own name — the declaration it stands for. `manager` reaches `sale`
+  through a table tool, so the table is a model too; `region`, which only the
+  cube reads, is not.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: manager
+body:
+  jsonrpc: "2.0"
+  id: 60
+  method: tools/call
+  params:
+    name: describe_schema
+response:
+  jsonrpc: "2.0"
+  id: 60
+  result:
+    isError: false
+    structuredContent:
+      schema: |
+        ### Model: sale
+          Primary key: id
+          Columns:
+            - id (int4) NOT NULL PRIMARY KEY
+            - customer_id (text) NOT NULL
+            - region_id (int4)
+            - status (text) NOT NULL
+            - amount (numeric) NOT NULL
+            - quantity (int4) NOT NULL
+            - sold_at (timestamptz) NOT NULL
+            - sold_on (date) NOT NULL
+
+        ### Cube: sales (base: sale)
+          Measures:
+            - revenue (numeric): sum(amount)
+            - units (int8): sum(quantity)
+            - sale_count (int8): count(*)
+            - customers (int8): count_distinct(customer_id)
+            - big_sales (int8): count(*) where {"quantity":{"_gt":1}}
+            - average_sale (numeric): revenue / sale_count
+          Dimensions:
+            - status (text)
+            - region (text): region.name
+          Time dimensions:
+            - sold_at (timestamptz)
+            - sold_at_utc (timestamptz): sold_at
+            - sold_on (date)
