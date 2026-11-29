@@ -54,6 +54,14 @@ write SQL and ours call published tools. What was ported is in
 [[declarative-saas/reference-porting-register]].
 1 research note. **Status: draft, November 2026.**
 
+### [[platform/research-roadmap-after-agent-features|After the agent features]]
+What is still missing once knowledge, memory, metrics, login and supervised
+actions are on main: skills served per role over MCP, the protocol revision
+that needs, an Agent Plugin package, and what an enterprise platform team asks
+of a self-hosted AI gateway (per-call journal, masking, secret stores,
+telemetry, Helm, an MCP gateway, SCIM), with which reference files may be read
+under which licence. 1 research note. **Status: draft, November 2026.**
+
 ## Cross-cutting
 
 - [[security-audit|Security & dependency audit]] — SQL-gen injection review, ranked findings (internal-microservice threat model), library assessment (2026-06-13)
