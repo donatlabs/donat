@@ -1577,10 +1577,60 @@ fn merge_single<T>(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
-    use crate::knowledge::tests::{EXAMPLE, RULE, tempdir, write};
+    // The same scratch directory and sample files the knowledge module's own
+    // tests use. Kept here as well: a test helper is private to its module.
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    /// A fresh, empty directory standing in for a metadata directory.
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "donat_metadata_loader_{tag}_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    const RULE: &str = "\
+---
+description: A pet can be bought only while its status is \"available\".
+roles: [customer, staff]
+applies_to:
+  tools: [catalogue_search]
+  tables: [pet]
+  columns: [pet.status]
+---
+A pet's `status` is one of three values.
+
+Answer from the status and nothing else.
+";
+
+    const EXAMPLE: &str = "\
+---
+question: Which pets are for sale right now?
+tool: catalogue_search
+arguments:
+  limit: 10
+roles: [customer]
+tags: [catalogue]
+source: analyst, interview with the shop manager
+---
+\"For sale\" means status available.
+";
 
     /// The smallest metadata directory that loads, plus `extra` files.
     fn metadata_dir(root: &Path, extra: &[(&str, &str)]) {

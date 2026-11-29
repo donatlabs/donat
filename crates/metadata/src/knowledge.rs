@@ -950,7 +950,7 @@ fn check_tags(tags: &[String]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -958,7 +958,7 @@ pub(crate) mod tests {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     /// A fresh, empty directory standing in for a metadata directory.
-    pub(crate) fn tempdir(tag: &str) -> PathBuf {
+    fn tempdir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "donat_metadata_knowledge_{tag}_{}_{}",
             std::process::id(),
@@ -971,13 +971,13 @@ pub(crate) mod tests {
         dir
     }
 
-    pub(crate) fn write(root: &Path, rel: &str, content: &str) {
+    fn write(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
 
-    pub(crate) const RULE: &str = "\
+    const RULE: &str = "\
 ---
 description: A pet can be bought only while its status is \"available\".
 roles: [customer, staff]
@@ -991,7 +991,7 @@ A pet's `status` is one of three values.
 Answer from the status and nothing else.
 ";
 
-    pub(crate) const EXAMPLE: &str = "\
+    const EXAMPLE: &str = "\
 ---
 question: Which pets are for sale right now?
 tool: catalogue_search
