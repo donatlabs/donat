@@ -38,6 +38,7 @@ register does not waive upstream obligations.
 | CAMUNDA-DMN-DOCS | [Camunda decision-table hit policies](https://docs.camunda.io/docs/8.8/components/modeler/dmn/decision-table-hit-policy/), accessed 2026-07-28 | first/unique decision-table semantics | documentation | behavior-only reference; no code, fixture, or text copy | rules decision-table tests |
 | INNGEST-DOCS | [Inngest concurrency](https://www.inngest.com/docs/guides/concurrency) and [throttling](https://www.inngest.com/docs/guides/throttling), accessed 2026-07-28 | deployment-wide concurrency and throttling concepts | documentation | behavior-only reference for shared operation capacity; no code, fixture, or text copy | two-worker capacity integration tests |
 | LITELLM-SSO | [BerriAI/litellm](https://github.com/BerriAI/litellm) ccb97776b12b23392c77c0837d471b6dbcb3f5bd | `litellm/proxy/management_endpoints/ui_sso.py`, `litellm/proxy/auth/auth_checks.py`, `litellm/rust/crates/repositories/src/user/` and the files listed in `knowledgebase/api-surfaces/research-sso-reference-behaviour.md` §0 | MIT; `litellm/enterprise/` is under a commercial license and was not read | behavior only: sign-in flow, user resolution order, claim and role mapping, admission rules; no source, fixture, or text copy, and the weak spots in §12.2 of the research note are deliberately not reproduced | `crates/conformance/tests/it/sso_login.rs`, `crates/conformance/tests/it/auth_login.rs` |
+| LITELLM-AUTH | [BerriAI/litellm](https://github.com/BerriAI/litellm) 6d8c2e009e512c0932b6577f0fa4dcbaff4528be | `litellm/proxy/mcp_server/gateway_dcr_flow.py` (refresh grant, RFC 7009 revocation), `litellm/proxy/auth/password_policy.py`, `litellm/proxy/auth/login_utils.py`, and the files each PORT-2026-02x record below names | MIT (root `LICENSE`); `litellm/enterprise/` is under a commercial license and was not read | source-level translation of the functions in PORT-2026-021…; behaviour reference for connections and revocation (`gateway_dcr_flow.py`); no file copied verbatim; no identifier, comment, message, key or environment variable in donat names the upstream | `crates/conformance/tests/it/mcp_oauth.rs`, `crates/conformance/tests/it/auth_login.rs` |
 | RYU-JS-1.0.2 | [boa-dev/ryu-js](https://github.com/boa-dev/ryu-js) b8e8098f350af02a1ad7d21488ed41ab71ec5438 | `src/pretty/mod.rs`, `tests/d2s_test.rs`, crates.io package `ryu-js` 1.0.2 | Apache-2.0 OR BSL-1.0; Donat selects Apache-2.0 | compiled dependency for RFC 8785 / ECMAScript finite-binary64 formatting only; no upstream source is copied | `crates/connector-catalog/tests/it/remediation_red.rs` |
 | MEDUSA-PETSHOP-BEHAVIOR | [medusajs/medusa](https://github.com/medusajs/medusa) 5b732d40ee78e4c9973fdb1e0ac247b319611f51 | store catalogue, cart, checkout, payment, fulfilment, cancellation, and refund behavior | MIT; behavior-only reference | no upstream bytes are copied; independently author Donat-owned executable store behavior | `examples/petshop/metadata/**/*_test.yaml` |
 | SALEOR-PETSHOP-BEHAVIOR | [saleor/saleor](https://github.com/saleor/saleor) 8e6164e3d12327496660f91f836d5c3222d8d2b6 | product catalogue, checkout, order, payment, fulfilment, and refund behavior | BSD-3-Clause; behavior-only reference | no upstream bytes are copied; independently author Donat-owned executable store behavior | `examples/petshop/metadata/**/*_test.yaml` |
@@ -1177,6 +1178,37 @@ executed.
   `query_cube_order_and_truncated.yaml`, and the refusals of
   `query_cube_refusals_have_exact_text`.
 - Reviewer: as PORT-2026-014
+
+
+### PORT-2026-021 — password composition rules and breached-password screening
+
+- Upstream: BerriAI/litellm @ 6d8c2e009e512c0932b6577f0fa4dcbaff4528be
+- Source: litellm/proxy/auth/password_policy.py:29 (`HIBP_TIMEOUT_SECONDS`),
+  35-55 (`_has_uppercase`, `_has_lowercase`, `_has_digit`,
+  `_has_special_character`), 86-95 (`_policy_violations`), 118-123
+  (`_is_suffix_in_range_response`), 126-143 (`_is_password_breached`)
+  (SHA-256: ab139caae9737ad1339d5e994822199030779c0360df67e16ecf94a315895920);
+  litellm/proxy/auth/login_utils.py:62-75 (`BREACH_RECHECK_INTERVAL`,
+  `_breach_recheck_due`), 78-108 (`screen_login_password_for_breach`), 63
+  (`PASSWORD_RESET_ALLOWED_ROUTES`, as the list of what a session that must
+  change its password may still do)
+  (SHA-256: 5763792fbd8c69d0be39ce6b5b8c96cfae85c1dce59a9dd02c104d1039840460)
+- License: MIT; notice in THIRD_PARTY_NOTICES.md "Source-level ports"
+- Destination: crates/server/src/auth/password.rs (composition checks, range
+  parser, the screening request), crates/server/src/auth/mod.rs (login-time
+  screening, the session that may only change its password),
+  crates/server/src/auth/config.rs (`DONAT_AUTH_PASSWORD_REQUIRE`,
+  `DONAT_AUTH_PASSWORD_BREACH_CHECK`, `DONAT_AUTH_PASSWORD_BREACH_API`)
+- Adaptation: **planned, not landed** when this record was written; the
+  record is completed in the same change as the code. Decided before the code:
+  composition rules and screening are off by default (upstream: on), because
+  the login's existing rule is length only and screening sends a request to a
+  third party; the minimum length keeps donat's own default and floor; a
+  session that must change its password is refused everywhere but the
+  password change, the session report and sign-out, where upstream lists its
+  own three routes.
+- Red test: crates/conformance/tests/it/auth_login.rs (named when landed)
+- Reviewer: pending — the independent review of the whole feature range
 
 ### Not ported
 

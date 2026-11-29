@@ -75,6 +75,10 @@ separate branches and merge independently).
   the engine is the OAuth 2.1 authorization server for its own `/mcp`, why the
   token is the person's ordinary session with no scopes, and why a code is
   issued only from a consent screen
+- [[decisions/020-a-connected-application-is-a-row-the-person-can-end]] —
+  why an approval is a row every token of an application names, why ending
+  it ends the sessions already issued at once, why a replayed refresh token
+  refuses only itself, and why an application's session lives an hour
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 

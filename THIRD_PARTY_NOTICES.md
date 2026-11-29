@@ -170,3 +170,39 @@ translation of its.
   Python or Rust into this engine's Rust, renamed, retyped to donat's
   metadata, and changed as the register records. Each Rust file that holds
   translated code says so in one line near its top.
+
+
+### LiteLLM (MIT)
+
+Parts of `crates/server/src/auth/password.rs` and of the login in
+`crates/server/src/auth/mod.rs` are Rust translations of functions from
+LiteLLM (<https://github.com/BerriAI/litellm>, commit
+`6d8c2e009e512c0932b6577f0fa4dcbaff4528be`), whose code outside its `enterprise/` directory is licensed
+under the MIT License. Nothing under `enterprise/` was read. The engine's own
+login follows the same project's sign-in behaviour, recorded as a behaviour
+reference only.
+
+- Copyright (c) 2023 Berri AI
+- License: MIT —
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+- What was taken, from which files and lines, each file's SHA-256, and what
+  was changed: register entries `LITELLM-SSO`, `LITELLM-AUTH` and
+  `PORT-2026-021` onward in
+  `knowledgebase/declarative-saas/reference-porting-register.md`.
