@@ -1441,17 +1441,27 @@ pub(crate) fn compile(
             ));
         } else {
             approval_source = Some(source.clone());
-            if let Some(catalog) = catalogs.get(source.as_str())
-                && catalog
-                    .table(APPROVAL_TABLE_SCHEMA, APPROVAL_TABLE_NAME)
-                    .is_none()
-            {
-                problems.push((
-                    APPROVAL_PATH,
-                    format!(
-                        "approval on tool `{first}` needs {APPROVAL_TABLE_SCHEMA}.{APPROVAL_TABLE_NAME} in source `{source}`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
-                    ),
-                ));
+            if let Some(catalog) = catalogs.get(source.as_str()) {
+                // The table, and its latest column: a database migrated
+                // before the reason a person gives (spec 017) has the one and
+                // not the other.
+                let missing = match catalog.table(APPROVAL_TABLE_SCHEMA, APPROVAL_TABLE_NAME) {
+                    None => Some(format!("{APPROVAL_TABLE_SCHEMA}.{APPROVAL_TABLE_NAME}")),
+                    Some(table) if !table.columns.iter().any(|column| column.name == "reason") => {
+                        Some(format!(
+                            "the column reason of {APPROVAL_TABLE_SCHEMA}.{APPROVAL_TABLE_NAME}"
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                if let Some(missing) = missing {
+                    problems.push((
+                        APPROVAL_PATH,
+                        format!(
+                            "approval on tool `{first}` needs {missing} in source `{source}`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations"
+                        ),
+                    ));
+                }
             }
         }
     }

@@ -71,6 +71,7 @@ mod remote_schemas;
 mod rest_endpoints;
 mod roles_inheritance;
 mod rules;
+mod scim;
 mod secret_store;
 mod security;
 mod sso_login;

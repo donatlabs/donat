@@ -1,0 +1,11 @@
+# An identity provider provisions this deployment's people over SCIM 2.0
+# (/scim/v2, ADR api-surfaces/032). It authenticates with an access key issued
+# at deploy time for `provisioner`:
+#
+#   donat auth user --email scim@example.com --role provisioner
+#   donat auth key --email scim@example.com --name identity-provider
+#
+# What it may read and write is `provisioner`'s permissions on donat.auth_user
+# and nothing else. No `default_role`: a provisioned person's role is decided
+# by their first single sign-on, or by the operator.
+role: provisioner

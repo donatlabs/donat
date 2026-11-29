@@ -106,6 +106,7 @@ separate branches and merge independently).
 - [[decisions/027-a-skill-is-a-reviewed-file-served-to-the-roles-it-names-and-every-tool-it-names-is-theirs]]
 - [[decisions/028-a-companys-mcp-server-is-published-tool-by-tool-and-called-with-a-credential-that-is-never-the-session]]
 - [[decisions/029-a-masked-column-is-computed-in-the-database-and-is-never-a-filter]]
+- [[decisions/032-scim-is-a-protocol-over-the-users-table-answered-to-one-declared-role-under-its-permissions]]
   — why `journal:` in `mcp.yaml` keeps one row per GraphQL, REST and MCP call
   in `donat.call_log` and publishes `list_calls`, `call_totals` and
   `describe_journal`, why a row comes only from the verified session and keeps

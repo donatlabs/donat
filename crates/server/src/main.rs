@@ -21,7 +21,7 @@
 // with only the binary's reachability, so everything the integration tests
 // reach through the library facade was reported dead here.
 use donat_server::{
-    codegen, connector_webhook, connectors, cron, events, gql, mcp, migrate, processes, rest,
+    codegen, connector_webhook, connectors, cron, events, gql, mcp, migrate, processes, rest, scim,
     state, validate, ws,
 };
 
@@ -1453,6 +1453,7 @@ async fn run() -> anyhow::Result<()> {
             tenancy: None,
             iam: None,
             quotas: None,
+            scim: None,
             cubes: Vec::new(),
             knowledge: Default::default(),
         },
@@ -1727,6 +1728,9 @@ async fn run() -> anyhow::Result<()> {
     if enabled_apis.rest {
         app = app.route("/api/rest/{*path}", bounded(any(rest::dispatch)));
     }
+    // An identity provider's provisioning (ADR api-surfaces/032). Answered
+    // only where `scim.yaml` is declared, and only to the role it names.
+    app = app.route("/scim/v2/{*path}", bounded(any(scim::dispatch)));
     if enabled_apis.mcp {
         app = app.route(
             "/mcp",

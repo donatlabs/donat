@@ -18,6 +18,8 @@ import { ResourceListBody } from './pages/resources/list';
 import { ResourceShowBody } from './pages/resources/show';
 import { ApprovalsScreen } from './panel/agent-approvals';
 import { JournalScreen } from './panel/agent-journal';
+import { ProvisioningScreen } from './panel/provisioning';
+
 import { ServersScreen } from './panel/agent-servers';
 import { KnowledgeScreen } from './panel/agent-knowledge';
 import { MemoryScreen } from './panel/agent-memory';
@@ -125,6 +127,8 @@ export function AppRoutes(): ReactElement {
         <Route path="/agent/numbers" element={<NumbersScreen />} />
         <Route path="/agent/approvals" element={<ApprovalsScreen />} />
         <Route path="/agent/calls" element={<JournalScreen />} />
+        <Route path="/settings/provisioning" element={<ProvisioningScreen />} />
+
         <Route path="/agent/servers" element={<ServersScreen />} />
         {resourceRoutes.map((descriptor) => (
           <Route

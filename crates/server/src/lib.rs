@@ -34,6 +34,7 @@ pub mod processes;
 pub mod ratelimit;
 pub mod remote;
 pub mod rest;
+pub mod scim;
 pub mod secrets;
 pub mod session_resolution;
 pub mod shutdown;
