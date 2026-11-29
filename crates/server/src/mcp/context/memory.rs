@@ -1048,8 +1048,23 @@ pub(crate) async fn remove_expired(
             break;
         }
     }
-    // Facts expire on the same clock, history included (ADR 030).
-    while !stop() {
+    Ok(removed)
+}
+
+/// Remove, on `client`, the facts that expired, history included (ADR
+/// api-surfaces/030), as [`remove_expired`] does pairs. A database the facts'
+/// migration has not reached has none: `donat memory forget --expired` may be
+/// run on one, where no boot check ever asked for the table.
+pub(crate) async fn remove_expired_facts(
+    client: &impl tokio_postgres::GenericClient,
+    stop: impl Fn() -> bool,
+) -> Result<u64, tokio_postgres::Error> {
+    let present: bool = client
+        .query_one("select to_regclass('donat.agent_fact') is not null", &[])
+        .await?
+        .get(0);
+    let mut removed = 0;
+    while present && !stop() {
         let batch = client
             .execute(SWEEP_FACTS_STATEMENT, &[&SWEEP_BATCH])
             .await?;
@@ -1082,7 +1097,11 @@ async fn sweep(state: &SharedState, shutdown: &CancellationToken) -> Result<u64,
         .get()
         .await
         .map_err(|error| error.to_string())?;
-    remove_expired(&**client, || shutdown.is_cancelled())
+    let pairs = remove_expired(&**client, || shutdown.is_cancelled())
         .await
-        .map_err(database_error)
+        .map_err(database_error)?;
+    let facts = remove_expired_facts(&**client, || shutdown.is_cancelled())
+        .await
+        .map_err(database_error)?;
+    Ok(pairs + facts)
 }

@@ -42,7 +42,8 @@ mod supervision;
 pub(crate) mod tenant_gate;
 
 pub(crate) use context::{
-    ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
+    ContextCatalog, compile as compile_context, remove_expired_facts,
+    remove_expired_stored_queries, store_problem,
 };
 pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
 pub(crate) use supervision::{

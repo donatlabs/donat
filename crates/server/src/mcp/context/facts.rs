@@ -131,6 +131,26 @@ limit $5",
     )
 }
 
+/// The index that keeps one live fact per topic.
+const LIVE_INDEX: &str = "agent_fact_live_idx";
+
+fn is_live_conflict(error: &tokio_postgres::Error) -> bool {
+    error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+        && error
+            .as_db_error()
+            .and_then(|database| database.constraint())
+            == Some(LIVE_INDEX)
+}
+
+/// What the caller is told when the database fails: a sentence. What the
+/// database said is the operator's to read — it may name a table, a type or
+/// a value — and goes to the log.
+fn failed(error: tokio_postgres::Error, sentence: &str) -> String {
+    let detail = memory::database_error(error);
+    tracing::warn!(target: "donat::mcp", error = %detail, "{sentence}");
+    sentence.to_string()
+}
+
 /// One text argument: present, one line, visible, within `max` bytes.
 fn text_arg<'a>(args: &'a Json, name: &str, max: usize) -> Result<&'a str, String> {
     let Some(value) = args.get(name).and_then(Json::as_str).map(str::trim) else {
@@ -201,11 +221,14 @@ async fn remember(
     let topic = text_arg(&args, "topic", MAX_TOPIC_BYTES)?.to_lowercase();
     let fact = text_arg(&args, "fact", MAX_FACT_BYTES)?;
     let (subject, tenant) = caller_of(engine, store, session)?;
-    let client = memory::store_pool(engine, store)?
+    let mut client = memory::store_pool(engine, store)?
         .get()
         .await
         .map_err(|error| format!("the memory's database could not be reached: {error}"))?;
     let days = memory::EXPIRY_DAYS;
+    // The one topic about the one thing, for the one person: what the lock
+    // below serializes.
+    let key = [session.role.as_str(), &subject, &tenant, about, &topic].join("\u{1f}");
     let mut values: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
         &session.role,
         &subject,
@@ -220,15 +243,48 @@ async fn remember(
         statuses = serving.clone();
         values.push(&statuses);
     }
-    let rows = client
-        .query(&store.remember_fact_statement, &values)
-        .await
-        .map_err(memory::database_error)?;
+    // Calls on the same topic at once take turns: each waits on the lock,
+    // and its statement then starts after the one before committed, so it
+    // sees that one's fact and closes it — the later fact wins. Without the
+    // lock the later statement's snapshot predates the earlier's new row and
+    // meets it in the index of live ones. A tenant claimed in two spellings
+    // takes two locks; that rare meeting is asked again.
+    let mut attempts = 0;
+    let rows = loop {
+        match remember_once(&mut client, &key, &store.remember_fact_statement, &values).await {
+            Ok(rows) => break rows,
+            Err(error) if attempts < 2 && is_live_conflict(&error) => attempts += 1,
+            Err(error) => {
+                return Err(failed(
+                    error,
+                    "the fact could not be remembered. Nothing was changed.",
+                ));
+            }
+        }
+    };
     let Some(row) = rows.first() else {
         return Err("your tenant is not being served, so nothing was remembered".to_string());
     };
     let replaced: i32 = row.get(1);
     Ok(json!({ "remembered": true, "replaced": replaced > 0 }))
+}
+
+/// One attempt: the topic's lock, then the statement, in one transaction.
+async fn remember_once(
+    client: &mut deadpool_postgres::Object,
+    key: &str,
+    statement: &str,
+    values: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
+    let tx = client.transaction().await?;
+    tx.execute(
+        "select pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+        &[&key],
+    )
+    .await?;
+    let rows = tx.query(statement, values).await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 async fn recall(
@@ -264,7 +320,7 @@ async fn recall(
     let rows = client
         .query(&store.recall_facts_statement, &values)
         .await
-        .map_err(memory::database_error)?;
+        .map_err(|error| failed(error, "your facts could not be read."))?;
     let facts: Vec<Json> = rows
         .iter()
         .map(|row| {

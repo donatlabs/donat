@@ -65,8 +65,8 @@ mod tools;
 
 pub(crate) use examples::prove_call;
 pub(crate) use memory::{
-    call as call_memory, remove_expired as remove_expired_stored_queries, store_problem,
-    store_query_def, stores,
+    call as call_memory, remove_expired as remove_expired_stored_queries, remove_expired_facts,
+    store_problem, store_query_def, stores,
 };
 pub use memory::{spawn as spawn_stored_query_sweep, unauthorized_store_role};
 pub(crate) use schema_text::one_line;

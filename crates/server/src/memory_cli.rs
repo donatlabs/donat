@@ -282,7 +282,11 @@ pub async fn forget_expired(database_url: &str, source: &str) -> Result<()> {
     let forgotten = crate::mcp::remove_expired_stored_queries(&client, || false)
         .await
         .context("removing the expired stored queries")?;
+    let facts = crate::mcp::remove_expired_facts(&client, || false)
+        .await
+        .context("removing the expired facts")?;
     println!("Forgot {forgotten} pair(s).");
+    println!("Forgot {facts} fact(s).");
     Ok(())
 }
 

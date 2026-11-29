@@ -356,3 +356,47 @@ fn forgetting_a_person_removes_the_facts_their_agents_remembered() {
         vec![triple("customer 42", "payment", "pays by card")]
     );
 }
+
+#[test]
+fn two_facts_on_one_topic_at_once_leave_one_live() {
+    let s = served("agent_facts_concurrent", MCP);
+    let url = format!("{}/mcp", s.base_url());
+    for round in 0..5 {
+        let barrier = std::sync::Barrier::new(4);
+        let answers: Vec<Json> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|n| {
+                    let (url, barrier) = (&url, &barrier);
+                    scope.spawn(move || {
+                        let request = reqwest::blocking::Client::new()
+                            .post(url)
+                            .header("X-Donat-Role", "user")
+                            .header("X-Donat-User-Id", "alice")
+                            .header("MCP-Protocol-Version", "2025-06-18")
+                            .header("Accept", "application/json, text/event-stream")
+                            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                                "name": "remember_fact",
+                                "arguments": { "about": "customer 42", "topic": "payment", "fact": format!("answer {round}-{n}") }
+                            } }));
+                        barrier.wait();
+                        request.send().expect("send").json::<Json>().expect("a JSON answer")
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a call"))
+                .collect()
+        });
+        for answer in answers {
+            assert_eq!(answer["result"]["isError"], json!(false), "{answer}");
+        }
+    }
+    assert_eq!(recalled(&s, "user", "alice", json!({})).len(), 1);
+    let mut db = postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect");
+    let total: i64 = db
+        .query_one("SELECT count(*) FROM donat.agent_fact", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(total, 20, "every fact is kept, all but one closed");
+}
