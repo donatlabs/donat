@@ -2276,6 +2276,16 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     if metrics::admits(metadata, &session.role) {
         tools.extend(metrics::tool_defs());
     }
+    // Then `preview_call`, for a role the `preview:` section admits, naming
+    // the tools that role may preview.
+    if engine.mcp_supervision.previews(metadata, &session.role) {
+        let previewable = engine
+            .mcp_supervision
+            .previewable_tools(metadata, &session.role);
+        if !previewable.is_empty() {
+            tools.push(supervision::preview_tool_def(&previewable));
+        }
+    }
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
@@ -2704,6 +2714,11 @@ async fn call_configured_tool(
     // The engine's metric tools, when the deployment publishes them; no
     // published tool may take their names either.
     if let Some(result) = metrics::call(state, session, name, params).await {
+        return result;
+    }
+    // `preview_call` runs a published write and rolls it back; it waits on
+    // the database, so it takes its own snapshot of the engine.
+    if let Some(result) = supervision::call_preview(state, session, name, params).await {
         return result;
     }
     // What an agent stores is kept in the database. The context tool that

@@ -1,0 +1,35 @@
+description: >
+  Bella is listed at 420.00, and selling a pet at 400 dollars or more needs
+  a manager: the preview says the call would wait, by whom and why, beside
+  what it would have done.
+url: /mcp
+method: POST
+status: 200
+headers:
+  X-Donat-Role: clerk
+  X-Donat-User-Id: alice
+body:
+  jsonrpc: "2.0"
+  id: 12
+  method: tools/call
+  params:
+    name: preview_call
+    arguments:
+      tool: sell_pet_tool
+      arguments: { id: 2, price: 420.0 }
+response:
+  jsonrpc: "2.0"
+  id: 12
+  result:
+    isError: false
+    structuredContent:
+      tool: sell_pet_tool
+      committed: false
+      result:
+        update_pet_by_pk: { id: 2, name: Bella, price: 420, status: sold }
+      changes:
+      - { table: audit, inserted: 1, updated: 0, deleted: 0 }
+      - { table: pet, inserted: 0, updated: 1, deleted: 0 }
+      approval:
+        by: [manager]
+        condition: the pet is sold at 400 dollars or more

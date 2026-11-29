@@ -26,6 +26,10 @@ use graphql_parser::query::{
 };
 use serde_json::Value as Json;
 
+mod preview;
+
+pub(crate) use preview::{call as call_preview, tool_def as preview_tool_def};
+
 /// The path a problem with an `approval:` block is reported under.
 const APPROVAL_PATH: &str = "$.mcp.approval";
 /// The path a problem with the `preview:` section is reported under.
@@ -59,8 +63,12 @@ pub(crate) struct ConditionBinding {
     pub(crate) parameter: String,
     pub(crate) argument: String,
     /// The value an omitted argument takes: the saved query's default, else
-    /// null for a nullable variable.
-    pub(crate) default: Json,
+    /// null for a nullable variable. Nothing for a required variable with no
+    /// default: a call that omits it cannot be judged.
+    pub(crate) default: Option<Json>,
+    /// The parameter's type as rules.yaml spells it, without `!`: what a
+    /// refusal says the argument must be.
+    pub(crate) expected: String,
 }
 
 /// `approval.when`, proven: a boolean rule whose every parameter is bound to
@@ -72,6 +80,60 @@ pub(crate) struct Condition {
     /// The rule's description as one line of visible text: what an agent and
     /// an approver are told about why a call waits.
     pub(crate) description: Option<String>,
+}
+
+impl Condition {
+    /// Whether a call with `arguments` waits: the rule over the bound
+    /// arguments, an omitted one taking its default. An error is never read
+    /// as false — a condition that cannot be judged refuses the call, with a
+    /// sentence that says nothing was done.
+    pub(crate) fn holds(
+        &self,
+        rules: &RuleCatalog,
+        arguments: &serde_json::Map<String, Json>,
+    ) -> Result<bool, String> {
+        let Some(rule) = rules.rule(&self.rule) else {
+            return Err(format!(
+                "approval rule `{}` is not in this deployment. Nothing was done.",
+                self.rule
+            ));
+        };
+        let mut bindings = donat_rules::RuleBindings::new();
+        for binding in &self.bindings {
+            if let Some(value) = arguments
+                .get(&binding.argument)
+                .cloned()
+                .or_else(|| binding.default.clone())
+            {
+                bindings.insert(binding.parameter.clone(), value);
+            }
+        }
+        let argument = |parameter: &str| {
+            self.bindings
+                .iter()
+                .find(|binding| binding.parameter == parameter)
+        };
+        rules.evaluate_bool(rule, &bindings).map_err(|error| match &error {
+            donat_rules::RuleError::InvalidBinding { name, .. } => match argument(name) {
+                Some(binding) => format!(
+                    "argument `{}` cannot be read by approval rule `{}`: it must be {}. Nothing was done.",
+                    binding.argument, self.rule, binding.expected
+                ),
+                None => format!("approval rule `{}` could not be judged: {error}. Nothing was done.", self.rule),
+            },
+            donat_rules::RuleError::MissingBinding { name } => match argument(name) {
+                Some(binding) => format!(
+                    "argument `{}` is required by approval rule `{}`. Nothing was done.",
+                    binding.argument, self.rule
+                ),
+                None => format!("approval rule `{}` could not be judged: {error}. Nothing was done.", self.rule),
+            },
+            _ => format!(
+                "approval rule `{}` could not be judged: {error}. Nothing was done.",
+                self.rule
+            ),
+        })
+    }
 }
 
 /// One supervised tool's `approval:` block, compiled.
@@ -92,7 +154,6 @@ pub(crate) struct ToolSupervision {
 /// Everything about supervision decided when the engine compiled its state.
 /// Empty for a deployment without `mcp.yaml`.
 #[derive(Debug, Default)]
-#[cfg_attr(not(test), allow(dead_code))] // `preview_call` reads it in the next slice.
 pub(crate) struct SupervisionCatalog {
     /// Every published tool by name.
     tools: BTreeMap<String, ToolSupervision>,
@@ -107,7 +168,6 @@ pub(crate) struct SupervisionCatalog {
     eligible: BTreeMap<String, Vec<(String, String)>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // `preview_call` reads it in the next slice.
 impl SupervisionCatalog {
     /// What the engine compiled about the published tool `name`.
     pub(crate) fn tool(&self, name: &str) -> Option<&ToolSupervision> {
@@ -121,12 +181,14 @@ impl SupervisionCatalog {
     }
 
     /// The source every waiting call is kept in.
+    #[cfg_attr(not(test), allow(dead_code))] // Read by the request path, slice 5.
     pub(crate) fn approval_source(&self) -> Option<&str> {
         self.approval_source.as_deref()
     }
 
     /// The `(tool, requester role)` pairs `approver` may decide, as two
     /// parallel lists — the shape the statements take them in.
+    #[cfg_attr(not(test), allow(dead_code))] // Read by the approver tools, slice 7.
     pub(crate) fn eligible_pairs(&self, approver: &str) -> (Vec<String>, Vec<String>) {
         self.eligible
             .get(approver)
@@ -492,7 +554,11 @@ fn compile_condition(
         bindings.push(ConditionBinding {
             parameter: parameter.clone(),
             argument: variable.name.clone(),
-            default: variable.default.clone().unwrap_or(Json::Null),
+            default: variable
+                .default
+                .clone()
+                .or_else(|| (!variable.non_null).then_some(Json::Null)),
+            expected: spelled.trim_end_matches('!').to_string(),
         });
     }
     Ok(Some(Condition {

@@ -743,3 +743,49 @@ fn a_deployment_without_attachments_has_no_upload_surface() {
     );
     assert_eq!(status, 404, "no /v1/files surface without attachments");
 }
+
+// ---------------------------------------------------------------------------
+// Preview (spec 014)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn preview_of_a_file_upload_request_is_refused() {
+    // A signed upload URL works outside the database: a preview cannot undo
+    // handing one out, so a tool that requests one is not previewed.
+    let s = suite("preview_upload");
+    s.edit_metadata(|metadata| {
+        metadata.query_collections = serde_json::from_value(json!([{
+            "name": "agent",
+            "definition": { "queries": [{
+                "name": "RequestPhoto",
+                "query": "mutation { donat_request_file_upload(attachment: public_pet_photo, file_name: \"cat.png\", media_type: \"image/png\", size: 10) { id url } }"
+            }] }
+        }]))
+        .expect("query collections");
+    });
+    s.set_mcp_metadata(
+        serde_yaml::from_str(
+            "tools:\n  - name: request_photo\n    description: Ask for a photo upload.\n    source: { saved_query: { collection: agent, query: RequestPhoto } }\n    permissions: [customer]\ntable_tools:\n  - table: { schema: public, name: pet }\n    operations:\n      - { operation: insert, name: pets_insert, description: Add a pet., permissions: [customer] }\npreview:\n  permissions: [customer]\n",
+        )
+        .expect("mcp.yaml parses"),
+    );
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "preview_call", "arguments": { "tool": "request_photo" } }
+        }),
+        &headers("alice"),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["result"]["isError"], json!(true), "{response}");
+    assert_eq!(
+        response["result"]["content"][0]["text"],
+        json!(
+            "tool `request_photo` requests a file upload, which hands out a link that works outside the database; it cannot be previewed"
+        )
+    );
+    assert_eq!(upload_row_count(s.db_url(), "pending"), 0);
+}

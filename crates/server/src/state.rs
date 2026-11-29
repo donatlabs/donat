@@ -705,7 +705,6 @@ pub struct Engine {
     /// Which published tools can be previewed, what each supervised tool's
     /// calls wait on, who may decide them, and where they are kept. Compiled,
     /// and proven, with the snapshot; empty without `mcp.yaml`.
-    #[allow(dead_code)] // `preview_call` reads it in the next slice.
     pub(crate) mcp_supervision: Arc<crate::mcp::SupervisionCatalog>,
 }
 

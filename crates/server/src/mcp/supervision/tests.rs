@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use donat_catalog::{Catalog, ColumnInfo, RelationKind, TableInfo};
 use donat_metadata::Metadata;
-use serde_json::{Value as Json, json};
+use serde_json::json;
 
 use super::*;
 
@@ -318,7 +318,8 @@ fn a_supervised_tool_compiles_its_condition_and_who_decides() {
             bindings: vec![ConditionBinding {
                 parameter: "price".to_string(),
                 argument: "price".to_string(),
-                default: Json::Null,
+                default: None,
+                expected: "decimal".to_string(),
             }],
             // One line of visible text, as a table comment is served.
             description: Some("the pet is sold at 400 dollars or more".to_string()),
@@ -682,5 +683,5 @@ fn the_condition_binding_carries_the_querys_default() {
         .and_then(|tool| tool.approval.clone())
         .and_then(|approval| approval.condition)
         .expect("a condition");
-    assert_eq!(condition.bindings[0].default, json!(false));
+    assert_eq!(condition.bindings[0].default, Some(json!(false)));
 }

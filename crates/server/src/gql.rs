@@ -104,7 +104,7 @@ pub async fn execute_source_query_plans<E: SourceQueryExecutor + Sync>(
     .collect()
 }
 
-fn assemble_multi_source_response(
+pub(crate) fn assemble_multi_source_response(
     response: &[QueryResponseSlot],
     source_data: impl IntoIterator<Item = Json>,
 ) -> Json {
