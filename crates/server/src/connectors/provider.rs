@@ -1324,10 +1324,10 @@ pub(crate) fn resolve_optional_secret(
 
 /// Resolve one environment variable, reporting its *name* and never its value.
 /// Availability was already checked by startup validation; this is the second
-/// half of the same answer.
+/// half of the same answer. The value is the one as of now: an instance
+/// compiled again after a rotation reads the rotated one (ADR operations/014).
 fn resolve_environment(variable: &str) -> Result<String, String> {
-    std::env::var(variable)
-        .ok()
+    crate::secrets::current(variable)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("environment variable `{variable}` is unavailable"))
 }

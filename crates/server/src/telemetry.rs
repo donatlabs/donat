@@ -66,6 +66,12 @@ pub(crate) struct Registry {
     /// `reason` (`queue_full`, `export_failed`) → spans that never reached
     /// the collector.
     pub(crate) spans_dropped: BTreeMap<String, u64>,
+    /// `variable` → secret references read again whose value had changed
+    /// (ADR operations/014).
+    pub(crate) secret_rotations: BTreeMap<String, u64>,
+    /// `variable` → secret references that could not be read again, their
+    /// last good value kept.
+    pub(crate) secret_refresh_failures: BTreeMap<String, u64>,
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -114,6 +120,41 @@ pub fn count_dropped_spans(reason: &str, spans: u64) {
     }
     if let Ok(mut registry) = registry().lock() {
         *registry.spans_dropped.entry(reason.into()).or_default() += spans;
+    }
+}
+
+/// Start counting rotations and refresh failures of `variable`, at 0: a
+/// series that appears at its first failure hides that failure from a rate.
+pub fn register_secret_variable(variable: &str) {
+    if let Ok(mut registry) = registry().lock() {
+        registry
+            .secret_rotations
+            .entry(variable.into())
+            .or_default();
+        registry
+            .secret_refresh_failures
+            .entry(variable.into())
+            .or_default();
+    }
+}
+
+/// Count one secret reference read again whose value had changed.
+pub fn count_secret_rotation(variable: &str) {
+    if let Ok(mut registry) = registry().lock() {
+        *registry
+            .secret_rotations
+            .entry(variable.into())
+            .or_default() += 1;
+    }
+}
+
+/// Count one secret reference that could not be read again.
+pub fn count_secret_refresh_failure(variable: &str) {
+    if let Ok(mut registry) = registry().lock() {
+        *registry
+            .secret_refresh_failures
+            .entry(variable.into())
+            .or_default() += 1;
     }
 }
 
@@ -262,6 +303,33 @@ pub fn render() -> String {
                 out,
                 "donat_otlp_spans_dropped_total{{reason=\"{}\"}} {count}",
                 label(reason)
+            );
+        }
+    }
+    // Secret references read again, only where the deployment re-reads them.
+    if !registry.secret_rotations.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP donat_secret_rotations_total Secret references read again whose value had changed, by variable.\n# TYPE donat_secret_rotations_total counter"
+        );
+        for (variable, count) in &registry.secret_rotations {
+            let _ = writeln!(
+                out,
+                "donat_secret_rotations_total{{variable=\"{}\"}} {count}",
+                label(variable)
+            );
+        }
+    }
+    if !registry.secret_refresh_failures.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP donat_secret_refresh_failures_total Secret references that could not be read again, their last value kept, by variable.\n# TYPE donat_secret_refresh_failures_total counter"
+        );
+        for (variable, count) in &registry.secret_refresh_failures {
+            let _ = writeln!(
+                out,
+                "donat_secret_refresh_failures_total{{variable=\"{}\"}} {count}",
+                label(variable)
             );
         }
     }

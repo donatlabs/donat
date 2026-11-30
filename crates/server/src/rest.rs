@@ -196,7 +196,9 @@ pub async fn dispatch(
                 auth,
                 &headers,
                 &signed,
-                &|name| std::env::var(name).ok(),
+                // Read per request: a rotated shared secret is checked from
+                // the next one (ADR operations/014).
+                &crate::secrets::current,
                 now,
             ) {
                 // One status for every rejection: a prober must not learn

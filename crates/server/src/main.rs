@@ -1186,21 +1186,23 @@ fn main() -> anyhow::Result<()> {
     // A credential whose variable holds a secret reference is read from the
     // store first, before the runtime starts any thread and before anything
     // reads the environment (ADR operations/012).
-    resolve_secret_references()?;
+    let references = resolve_secret_references()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run())
+        .block_on(run(references))
 }
 
 /// Replace every environment variable whose value is a secret reference with
 /// the secret, or refuse to start naming each one that could not be read.
-fn resolve_secret_references() -> anyhow::Result<()> {
+/// Returns the references read (variable → reference): what `serve` reads
+/// again when `DONAT_SECRETS_REFRESH_SECONDS` asks (ADR operations/014).
+fn resolve_secret_references() -> anyhow::Result<std::collections::BTreeMap<String, String>> {
     let vars = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
     let references = donat_server::secrets::references(vars);
     if references.is_empty() {
-        return Ok(());
+        return Ok(references);
     }
     let reader = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1219,7 +1221,7 @@ fn resolve_secret_references() -> anyhow::Result<()> {
                 // can read the environment while it is written.
                 unsafe { std::env::set_var(name, value) };
             }
-            Ok(())
+            Ok(references)
         }
         Err(problems) => anyhow::bail!(
             "these secret references could not be read: {}",
@@ -1228,7 +1230,7 @@ fn resolve_secret_references() -> anyhow::Result<()> {
     }
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run(secret_references: std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
     init_logging(std::env::var("DONAT_LOG_FORMAT").ok().as_deref());
 
     let args = Args::parse();
@@ -1342,6 +1344,11 @@ async fn run() -> anyhow::Result<()> {
                         .into_iter()
                         .map(|problem| format!("serve would refuse to start: {problem}")),
                 );
+                // How often `serve` would read its secret references again
+                // (ADR operations/014).
+                if let Err(problem) = donat_server::secrets::refresh::interval_from_env() {
+                    problems.push(format!("serve would refuse to start: {problem}"));
+                }
             }
             // Advisories, not inconsistencies: printed, and the exit code is
             // the problems' alone.
@@ -1478,6 +1485,7 @@ async fn run() -> anyhow::Result<()> {
     // Where metrics and spans are pushed, if anywhere (ADR operations/013).
     // A malformed address or a header reference that cannot be read stops
     // the boot here, and `validate` refuses it through the same call.
+    let mut otlp_refreshable = Vec::new();
     let otlp = donat_server::otlp::from_env(&donat_server::secrets::ProcessEnvironment)
         .await
         .map_err(|problems| {
@@ -1487,6 +1495,7 @@ async fn run() -> anyhow::Result<()> {
             )
         })?
         .map(|config| {
+            otlp_refreshable = config.refreshable_headers();
             donat_server::otlp::Exporter::new(&config).map(|exporter| {
                 (
                     std::sync::Arc::new(exporter),
@@ -1497,6 +1506,10 @@ async fn run() -> anyhow::Result<()> {
         })
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    // Whether secret references are read again while serving, and how often
+    // (ADR operations/014). `validate` refuses a bad value through this call.
+    let secrets_refresh =
+        donat_server::secrets::refresh::interval_from_env().map_err(anyhow::Error::msg)?;
     let infer_function_permissions = std::env::var("DONAT_GRAPHQL_INFER_FUNCTION_PERMISSIONS")
         .map(|v| !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
@@ -1590,6 +1603,11 @@ async fn run() -> anyhow::Result<()> {
     }
 
     ensure_default_source(&mut metadata);
+
+    // What the refresh loop would read to no effect: references the engine
+    // consumed once, above or below, before it serves.
+    let read_once =
+        donat_server::secrets::refresh::read_once_at_start_up(&secret_references, &metadata);
 
     // Connector configuration is fully validated before this process opens a
     // listener. The immutable registry retains runtime credentials privately;
@@ -1742,6 +1760,44 @@ async fn run() -> anyhow::Result<()> {
             requests_answered.clone(),
             &workers,
         );
+    }
+    // Secret references read again on a timer, when the deployment asks
+    // (ADR operations/014): a credential read where it is used takes the
+    // value last read on its next use.
+    if let Some(interval) = secrets_refresh {
+        let mut references = secret_references.clone();
+        for (variable, reference, value) in &otlp_refreshable {
+            donat_server::secrets::refresh::store().seed(variable, value.clone());
+            references.insert(variable.clone(), reference.clone());
+        }
+        if references.is_empty() {
+            tracing::warn!(
+                target: "donat::secrets",
+                "{} is set but no variable is a secret reference: nothing is read again",
+                donat_server::secrets::refresh::REFRESH_VARIABLE
+            );
+        } else {
+            if interval.as_secs() < donat_server::secrets::refresh::RECOMMENDED_MINIMUM_SECONDS {
+                tracing::warn!(
+                    target: "donat::secrets",
+                    interval_seconds = interval.as_secs(),
+                    "secret references are read again more often than once a minute: every pass signs in to each store and reads every reference"
+                );
+            }
+            if !read_once.is_empty() {
+                tracing::info!(
+                    target: "donat::secrets",
+                    variables = %read_once.join(", "),
+                    "these secret references are read once, at start-up: a change to them takes a restart"
+                );
+            }
+            donat_server::secrets::refresh::spawn(
+                references,
+                interval,
+                shutdown.stopping.clone(),
+                &workers,
+            );
+        }
     }
     workers.close();
     // Liveness/readiness/version are not data APIs — always mounted.

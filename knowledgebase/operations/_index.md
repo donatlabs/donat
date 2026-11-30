@@ -53,11 +53,19 @@ close gaps between the internal-component threat model recorded in
   a caller's `traceparent` is continued, a span carries no query, token or
   raw path, and a collector that is down fails no request
 
+- [[decisions/014-a-secret-reference-may-be-read-again-and-a-credential-is-read-where-it-is-used]]
+  — `DONAT_SECRETS_REFRESH_SECONDS` reads every secret reference again in a
+  drainable loop; a credential read where it is used takes the value last
+  read (connector instances are compiled again), a failing store keeps the
+  last good value, both counted by variable; what is consumed at start-up
+  still takes a restart
+
 ## Related
 
 - [[decisions/012-a-credential-may-be-a-reference-read-from-a-secret-store-at-start-up]]
   — `vault://mount/path#key` in any credential's variable is read from Vault
-  (token, AppRole or Kubernetes) before anything reads the environment
+  (token, AppRole or Kubernetes) before anything reads the environment;
+  amended by 014
 - [[declarative-saas/decisions/002-durable-process-operational-contracts]] —
   owns the operator contract for durable Processes: the drain requirement the
   shutdown work implements, and the two read-only CLI diagnostics

@@ -50,7 +50,12 @@ pub async fn receive(
     Path(instance): Path<String>,
     request: Request,
 ) -> Response {
-    let Some(connector) = state.connectors.webhook_instance(&instance) else {
+    // The instance as compiled now, so a rotated signing secret verifies the
+    // next delivery (ADR operations/014).
+    let Some(live) = state.connectors.live_instance(&instance) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(connector) = live.webhook() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let source_name = connector.source_name().to_owned();

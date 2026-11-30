@@ -236,6 +236,26 @@ pub(crate) fn metrics_request(
         &start,
         &now,
     ));
+    metrics.extend(counter(
+        "donat_secret_rotations_total",
+        "Secret references read again whose value had changed, by variable.",
+        registry
+            .secret_rotations
+            .iter()
+            .map(|(variable, count)| (vec![("variable", variable.as_str())], *count)),
+        &start,
+        &now,
+    ));
+    metrics.extend(counter(
+        "donat_secret_refresh_failures_total",
+        "Secret references that could not be read again, their last value kept, by variable.",
+        registry
+            .secret_refresh_failures
+            .iter()
+            .map(|(variable, count)| (vec![("variable", variable.as_str())], *count)),
+        &start,
+        &now,
+    ));
     json!({
         "resourceMetrics": [{
             "resource": resource.to_json(),

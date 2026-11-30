@@ -4062,6 +4062,7 @@ mod tests {
             "rules",
             "scim",
             "scim_groups",
+            "secret_rotation",
             "secret_store",
             "security",
             "sso_login",

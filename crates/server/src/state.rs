@@ -260,7 +260,9 @@ pub(crate) fn validate_connector_operation_defaults(
     }
 }
 
-fn connector_environment_variables(
+/// Every environment variable a connector instance's configuration names,
+/// each with the field that names it.
+pub(crate) fn connector_environment_variables(
     config: &ConnectorConfig,
 ) -> impl Iterator<Item = (Cow<'_, str>, &str)> {
     let base_url = match config.base_url.as_ref() {

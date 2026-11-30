@@ -360,7 +360,7 @@ async fn tick(
 /// Resolve the webhook URL (literal/template or `webhook_from_env`).
 fn webhook_url(trigger: &EventTrigger) -> String {
     if let Some(env) = &trigger.webhook_from_env {
-        std::env::var(env).unwrap_or_default()
+        crate::secrets::current(env).unwrap_or_default()
     } else {
         resolve_url_template(trigger.webhook.as_deref().unwrap_or_default())
     }

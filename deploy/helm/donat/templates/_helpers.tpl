@@ -168,7 +168,7 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- if and .Values.database.sslRootCert.secretName .Values.database.sslRootCert.configMapName -}}
 {{- fail "database.sslRootCert names both a Secret and a ConfigMap; name one" -}}
 {{- end -}}
-{{- $owned := list "DONAT_PORT" "DONAT_METRICS_PORT" "DONAT_METADATA_DIR" "DONAT_SHUTDOWN_READINESS_DELAY_SECONDS" "DONAT_SHUTDOWN_GRACE_SECONDS" "DONAT_AUTH_PUBLIC_URL" "DONAT_UI_DIR" "DONAT_LOG_FORMAT" "DONAT_PG_SSL_ROOT_CERT" "DONAT_OTLP_ENDPOINT" "DONAT_OTLP_HEADERS" "DONAT_OTLP_SERVICE_NAME" "DONAT_OTLP_INTERVAL_SECONDS" "DONAT_OTLP_PROPAGATE" -}}
+{{- $owned := list "DONAT_PORT" "DONAT_METRICS_PORT" "DONAT_METADATA_DIR" "DONAT_SHUTDOWN_READINESS_DELAY_SECONDS" "DONAT_SHUTDOWN_GRACE_SECONDS" "DONAT_AUTH_PUBLIC_URL" "DONAT_UI_DIR" "DONAT_LOG_FORMAT" "DONAT_PG_SSL_ROOT_CERT" "DONAT_OTLP_ENDPOINT" "DONAT_OTLP_HEADERS" "DONAT_OTLP_SERVICE_NAME" "DONAT_OTLP_INTERVAL_SECONDS" "DONAT_OTLP_PROPAGATE" "DONAT_SECRETS_REFRESH_SECONDS" -}}
 {{- include "donat.otlpCheck" . -}}
 {{- range $name, $value := .Values.env -}}
 {{- if has $name $owned -}}
@@ -359,6 +359,11 @@ not finished applying.
 {{- if or $v.database.sslRootCert.secretName $v.database.sslRootCert.configMapName }}
 - name: DONAT_PG_SSL_ROOT_CERT
   value: /etc/donat/pg-ca/{{ $v.database.sslRootCert.key }}
+{{- end }}
+{{- /* In every container, so `validate` refuses what `serve` would. */ -}}
+{{- if not (kindIs "invalid" $v.secrets.refreshSeconds) }}
+- name: DONAT_SECRETS_REFRESH_SECONDS
+  value: {{ $v.secrets.refreshSeconds | int | quote }}
 {{- end }}
 {{- /* In every container, so `validate` checks what `serve` will read. */ -}}
 {{- with $v.otlp }}

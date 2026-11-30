@@ -1014,6 +1014,65 @@ pub struct ConnectorRegistry {
     /// upstream name. Each runtime is that of the source the upstream's
     /// credentials are kept in.
     upstream_credentials: BTreeMap<String, Arc<CredentialRuntime>>,
+    /// The metadata this registry was compiled from, kept so an instance can
+    /// be compiled again once a secret it read has been rotated (ADR
+    /// operations/014). `None` where no instance is declared.
+    compiled_from: Option<Arc<Metadata>>,
+    /// Instances compiled again after a rotation, by name, each with the
+    /// rotation count of every variable it reads at the time. The registry's
+    /// own map keeps the instance compiled at start-up: what it says about an
+    /// instance besides its requests (fingerprints, specs) does not depend on
+    /// a credential.
+    recompiled: std::sync::RwLock<BTreeMap<String, Recompiled>>,
+}
+
+/// One instance compiled again after a rotation.
+struct Recompiled {
+    versions: Vec<u64>,
+    instance: Arc<dyn RegisteredConnector>,
+}
+
+/// Compile one declared instance with the module table, against the
+/// environment as it is now: what start-up does for each instance, and what a
+/// rotation does again for the one whose secret changed.
+fn compile_instance(
+    metadata: &Metadata,
+    instance: &donat_metadata::ConnectorInstance,
+    source_name: &str,
+    executable_specs: &mut BTreeMap<OperationId, Arc<OperationSpec>>,
+) -> Result<Arc<dyn RegisteredConnector>, ConnectorRegistryError> {
+    // The module table is the only way in. There is no dynamic fallback: a
+    // name it does not carry is rejected, exactly as startup validation
+    // already rejected it.
+    let Some(module) = compiled_module(&instance.module) else {
+        return Err(ConnectorRegistryError::UnknownModule {
+            instance: instance.name.clone(),
+            module: instance.module.clone(),
+        });
+    };
+    // The declaration this instance is compiled against. It is the constant
+    // one for every module but `twilio`, whose declaration is completed by
+    // this deployment's own Account SID; a configuration that cannot complete
+    // one was already refused by that module's validator, and is refused
+    // again here rather than assumed.
+    let Some(connector) = module.declaration().resolve(instance) else {
+        return Err(ConnectorRegistryError::InvalidConfiguration {
+            instance: instance.name.clone(),
+            message: format!(
+                "connector module `{}` cannot be declared from this instance's configuration",
+                instance.module
+            ),
+        });
+    };
+    let registered = (module.build)(&mut ModuleContext {
+        metadata,
+        instance,
+        definition: module.definition(),
+        connector: &connector,
+        executable_specs,
+        source_name,
+    })?;
+    Ok(Arc::from(registered))
 }
 
 impl ConnectorRegistry {
@@ -1059,15 +1118,12 @@ impl ConnectorRegistry {
             if donat_metadata::is_local(&instance.module) {
                 continue;
             }
-            // The module table is the only way in. There is no dynamic
-            // fallback: a name it does not carry is rejected, exactly as
-            // startup validation already rejected it.
-            let Some(module) = compiled_module(&instance.module) else {
+            if compiled_module(&instance.module).is_none() {
                 return Err(ConnectorRegistryError::UnknownModule {
                     instance: instance.name.clone(),
                     module: instance.module.clone(),
                 });
-            };
+            }
             let source_name = source_name
                 .as_deref()
                 .expect("connector instances have one Postgres source");
@@ -1076,30 +1132,10 @@ impl ConnectorRegistry {
                 .expect("the connector source operation table was initialized")
                 .entry(instance.name.clone())
                 .or_insert_with(BTreeMap::new);
-            // The declaration this instance is compiled against. It is the
-            // constant one for every module but `twilio`, whose declaration is
-            // completed by this deployment's own Account SID; a configuration
-            // that cannot complete one was already refused by that module's
-            // validator, and is refused again here rather than assumed.
-            let Some(connector) = module.declaration().resolve(instance) else {
-                return Err(ConnectorRegistryError::InvalidConfiguration {
-                    instance: instance.name.clone(),
-                    message: format!(
-                        "connector module `{}` cannot be declared from this instance's configuration",
-                        instance.module
-                    ),
-                });
-            };
-            let registered = (module.build)(&mut ModuleContext {
-                metadata,
-                instance,
-                definition: module.definition(),
-                connector: &connector,
-                executable_specs,
-                source_name,
-            })?;
-            instances.insert(instance.name.clone(), Arc::from(registered));
+            let registered = compile_instance(metadata, instance, source_name, executable_specs)?;
+            instances.insert(instance.name.clone(), registered);
         }
+        let compiled_from = (!instances.is_empty()).then(|| Arc::new(metadata.clone()));
         Ok(Self {
             instances,
             operation_specs,
@@ -1122,6 +1158,8 @@ impl ConnectorRegistry {
                 .collect(),
             credentials: None,
             upstream_credentials: BTreeMap::new(),
+            compiled_from,
+            recompiled: Default::default(),
         })
     }
 
@@ -1136,7 +1174,75 @@ impl ConnectorRegistry {
             person_instances: BTreeMap::new(),
             credentials: None,
             upstream_credentials: BTreeMap::new(),
+            compiled_from: None,
+            recompiled: Default::default(),
         }
+    }
+
+    /// The instance `name` as it is to be used now: the one compiled at
+    /// start-up, or — once a secret it reads has been rotated (ADR
+    /// operations/014) — one compiled again with the rotated value, so the
+    /// next request carries it. An instance that cannot be compiled with the
+    /// rotated value keeps the one it had, and the log names it with the
+    /// reason, which names variables and never a value.
+    pub(crate) fn live_instance(&self, name: &str) -> Option<Arc<dyn RegisteredConnector>> {
+        let compiled = self.instances.get(name)?;
+        let store = crate::secrets::refresh::store();
+        // Nothing was rotated in this process: the common case reads no lock.
+        if store.generation() == 0 {
+            return Some(Arc::clone(compiled));
+        }
+        let (Some(metadata), Some(source_name)) = (&self.compiled_from, &self.source_name) else {
+            return Some(Arc::clone(compiled));
+        };
+        let Some(declared) = metadata
+            .connectors
+            .iter()
+            .find(|instance| instance.name == name)
+        else {
+            return Some(Arc::clone(compiled));
+        };
+        let versions: Vec<u64> = crate::state::connector_environment_variables(&declared.config)
+            .map(|(_, variable)| store.version(variable))
+            .collect();
+        if versions.iter().all(|version| *version == 0) {
+            return Some(Arc::clone(compiled));
+        }
+        let previous = {
+            let recompiled = self
+                .recompiled
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match recompiled.get(name) {
+                Some(entry) if entry.versions == versions => {
+                    return Some(Arc::clone(&entry.instance));
+                }
+                Some(entry) => Arc::clone(&entry.instance),
+                None => Arc::clone(compiled),
+            }
+        };
+        let instance = match compile_instance(metadata, declared, source_name, &mut BTreeMap::new())
+        {
+            Ok(instance) => {
+                tracing::info!(target: "donat::secrets", connector = %name, "connector instance compiled again with a rotated secret");
+                instance
+            }
+            Err(error) => {
+                tracing::warn!(target: "donat::secrets", connector = %name, %error, "connector instance could not be compiled with a rotated secret: it keeps the one it had");
+                previous
+            }
+        };
+        self.recompiled
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                name.to_string(),
+                Recompiled {
+                    versions,
+                    instance: Arc::clone(&instance),
+                },
+            );
+        Some(instance)
     }
 
     /// The session variable naming the person whose account a request of
@@ -1388,7 +1494,8 @@ impl ConnectorRegistry {
         holder: Option<&crate::credentials::declaration::Holder>,
     ) -> Result<ConnectorSuccess, ConnectorFailure> {
         use crate::credentials::declaration::Holder;
-        let Some(registered) = self.instances.get(instance) else {
+        // As compiled now: a rotated secret reaches this request.
+        let Some(registered) = self.live_instance(instance) else {
             return Err(ConnectorFailure::new(
                 ConnectorErrorClass::Invariant,
                 "connector_invariant",
@@ -1414,7 +1521,7 @@ impl ConnectorRegistry {
             };
             return credential::execute_with_credential(
                 credentials,
-                Arc::clone(registered),
+                registered,
                 &holder,
                 instance,
                 operation,
@@ -1495,6 +1602,65 @@ mod tests {
     fn metadata(connectors: serde_json::Value) -> donat_metadata::Metadata {
         serde_json::from_value(json!({ "version": 3, "connectors": connectors }))
             .expect("connector metadata deserializes")
+    }
+
+    /// ADR operations/014: once a secret an instance reads is rotated, the
+    /// next use gets an instance compiled with the new value, compiled once
+    /// per rotation; a value the module refuses keeps the instance it had.
+    #[test]
+    fn an_instance_is_compiled_again_once_a_secret_it_reads_is_rotated() {
+        use std::sync::Arc;
+        // Named for this test alone: the store is the process's.
+        const KEY: &str = "ROTATION_UNIT_TEST_CONNECTOR_KEY";
+        // SAFETY: a variable no other test reads.
+        unsafe { std::env::set_var(KEY, "Bearer first") };
+        let metadata: donat_metadata::Metadata = serde_json::from_value(json!({
+            "version": 3,
+            "sources": [{ "name": "default", "kind": "postgres", "configuration": {} }],
+            "connectors": [{
+                "name": "logistics",
+                "module": "http",
+                "config": {
+                    "endpoint_identity": "logistics_test",
+                    "credential_identity": "logistics_test_credential",
+                    "base_url": "https://provider.example.test",
+                    "headers": [{ "name": "Authorization", "value_from_env": KEY }]
+                }
+            }]
+        }))
+        .expect("metadata deserializes");
+        let registry = super::ConnectorRegistry::build(&metadata).expect("the instance compiles");
+        let header = |instance: &Arc<dyn super::RegisteredConnector>| {
+            instance
+                .http_connector()
+                .and_then(|http| http.configured_header("authorization"))
+                .map(str::to_owned)
+        };
+        let compiled = Arc::clone(registry.instances.get("logistics").unwrap());
+        let live = registry.live_instance("logistics").unwrap();
+        assert!(
+            Arc::ptr_eq(&live, &compiled),
+            "nothing it reads was rotated"
+        );
+        assert_eq!(header(&live).as_deref(), Some("Bearer first"));
+
+        let store = crate::secrets::refresh::store();
+        assert!(store.record(KEY, "Bearer second".into(), Some("Bearer first")));
+        let live = registry.live_instance("logistics").unwrap();
+        assert!(!Arc::ptr_eq(&live, &compiled));
+        assert_eq!(header(&live).as_deref(), Some("Bearer second"));
+        assert!(
+            Arc::ptr_eq(&registry.live_instance("logistics").unwrap(), &live),
+            "compiled once per rotation"
+        );
+        // What the registry says besides requests is the start-up instance's.
+        assert_eq!(header(&compiled).as_deref(), Some("Bearer first"));
+
+        // A value no header can carry: the instance it had is kept.
+        assert!(store.record(KEY, "Bearer bad\nvalue".into(), Some("Bearer second")));
+        let kept = registry.live_instance("logistics").unwrap();
+        assert!(Arc::ptr_eq(&kept, &live));
+        assert_eq!(header(&kept).as_deref(), Some("Bearer second"));
     }
 
     fn messages(metadata: &donat_metadata::Metadata) -> String {

@@ -613,7 +613,9 @@ pub(crate) fn resolve_headers(headers: &[ActionHeader]) -> Vec<(String, String)>
         .filter_map(|h| {
             let value = match (&h.value, &h.value_from_env) {
                 (Some(v), _) => Some(v.clone()),
-                (None, Some(env)) => std::env::var(env).ok(),
+                // The value as of this delivery: a rotated secret reference
+                // reaches the next one (ADR operations/014).
+                (None, Some(env)) => crate::secrets::current(env),
                 (None, None) => None,
             };
             value.map(|v| (h.name.clone(), v))

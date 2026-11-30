@@ -8,6 +8,14 @@ features:
 
 # A credential may be a reference, read from a secret store at start-up
 
+> **Note, 2026-11-30.** Rotation no longer has to be a restart:
+> [[014-a-secret-reference-may-be-read-again-and-a-credential-is-read-where-it-is-used]]
+> adds `DONAT_SECRETS_REFRESH_SECONDS`, a drainable loop that reads every
+> reference again into a store of its own — the environment is still written
+> once, here — and makes every credential read where it is used take the value
+> last read. What the engine consumes once at start-up (database URLs, the
+> session key, `DONAT_CREDENTIAL_KEY`, TLS material) still takes a restart.
+
 ## Context
 
 Every credential a deployment declares is named by an environment variable:
@@ -39,7 +47,9 @@ recorded as `PORT-2026-033`.
 
 **Rotation is a restart.** A rolling restart, after the store changes,
 re-reads every reference. The environment of a running process is not
-written again, because that is not safe once other threads exist.
+written again, because that is not safe once other threads exist. (Amended by
+ADR 014: with `DONAT_SECRETS_REFRESH_SECONDS` set, references are read again
+while the engine runs, into a store beside the environment.)
 
 ## Alternatives
 
@@ -50,7 +60,9 @@ written again, because that is not safe once other threads exist.
   passed.
 - **Re-reading in a background loop:** every credential the engine holds
   would need to be swappable. It is a later decision, if a store's lease is
-  shorter than a deployment's life.
+  shorter than a deployment's life. (Taken in ADR 014, opt-in: the credentials
+  read where they are used are swappable; those consumed at start-up are
+  not, and the log names them.)
 
 ## Consequences
 
