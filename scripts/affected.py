@@ -94,6 +94,7 @@ ENGINE_INPUTS = {
     # it for `--test` names.
     "plugins/": {"checks"},
     "llms.txt": {"checks"},
+    "onboarding.md": {"checks"},
     "scripts/check_": {"checks"},
     "scripts/vendor/": {"checks"},
     "Makefile": {"checks", "wasm", "lending"},

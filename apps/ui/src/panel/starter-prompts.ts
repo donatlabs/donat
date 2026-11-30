@@ -1,16 +1,20 @@
 /**
  * The sentences a person pastes into the assistant they already use —
  * ChatGPT, Claude, Gemini — to start building on donat. Each sends the
- * assistant to the guide first (`llms.txt`: what donat is, how the work is
- * done, where the sources and the documentation are, how a result is
- * checked), then says what is wanted, with a gap for the person's own words.
+ * assistant to the onboarding instruction first (`onboarding.md`: how the
+ * work is done, how a result is checked, the rules, and where the skills
+ * are), then says what is wanted, with a gap for the person's own words.
  * None carries an address, a key or a password: what the assistant needs
  * from this deployment it is told by the person, or reads over MCP once
  * connected.
  */
 
-/** The guide an assistant reads first, published beside the site. */
-export const GUIDE_URL = 'https://donatlabs.github.io/donat/llms.txt';
+/**
+ * The onboarding instruction an assistant reads first, published beside the
+ * site: how the work is done, how it is checked, the rules. Not `llms.txt`,
+ * which is an index of donat for any model and tells none of them to act.
+ */
+export const GUIDE_URL = 'https://donatlabs.github.io/donat/onboarding.md';
 
 export interface StarterPrompt {
   id: 'new' | 'existing-database' | 'change';

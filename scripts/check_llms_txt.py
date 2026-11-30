@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The page an assistant reads first: `llms.txt`, kept equal to the skills.
+"""`llms.txt`, the index of donat for a language model, kept equal to the skills.
 
 Usage:
     check_llms_txt.py            refuse a llms.txt that differs from what the
@@ -8,12 +8,11 @@ Usage:
                                  llms-full.txt: the page plus every skill)
     check_llms_txt.py --self-test
 
-A person who has never heard of donat pastes one sentence into the assistant
-they already use — ChatGPT, Claude, Gemini — with a link to this page. The
-page has to tell that assistant everything it needs to start: what donat is,
-how the work is done, where the sources and the documentation are, and how a
-result is checked. The documentation is the builder plugin's skills, so the
-page lists them from their own front matter; a skill added, renamed or
+`llms.txt` (llmstxt.org) is an index: what donat is and where its
+documentation is. It tells a model nothing to do; the instruction an assistant
+follows when a person asks it to build on donat is `onboarding.md`, which the
+index links and the panel's prompts name. The documentation is the builder
+plugin's skills, so the index lists them from their own front matter; a skill added, renamed or
 re-described without the page changing is refused here, because an assistant
 would then be sent to a skill that is not there or miss one that is.
 """
@@ -28,6 +27,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SKILLS = REPO / "plugins" / "donat" / "skills"
 PAGE = REPO / "llms.txt"
+ONBOARDING = REPO / "onboarding.md"
 RAW = "https://raw.githubusercontent.com/donatlabs/donat/main"
 TREE = "https://github.com/donatlabs/donat/tree/main"
 
@@ -39,73 +39,28 @@ HEADER = """\
 > processes, integrations, and the GraphQL, REST and MCP surfaces over them.
 > Everything is SQL migrations and YAML files. Nobody writes application code.
 
-You are helping someone build or change an application on donat. They know
-their business; you write the declarations. Read this page first, then the
-skills it lists before you write anything they cover.
+Its documentation is a set of skills, one per kind of declaration, listed
+below. An assistant asked to build or change an application on donat starts
+with the onboarding instruction.
 
-## How the work is done
+## Start
 
-1. Fix what "done" means in one sentence with the person, in their words.
-2. Write the declarations: a SQL migration for the schema
-   (`migrations/V<timestamp>__<name>.sql`), a YAML file per table under
-   `metadata/databases/default/tables/` with its per-role permissions, and a
-   `*_test.yaml` beside every file that grants a role something, proving both
-   what the role may do and what it is refused.
-3. Check them with the engine, never by reading them yourself:
-   - `donat migrate --migrations-dir migrations` applies the schema;
-   - `donat validate --metadata-dir metadata` refuses anything inconsistent
-     with the database, with a message that names the file and the fix;
-   - `donat test --app-dir .` runs every `*_test.yaml` against a fresh stand.
-   Fix what they say and run them again until all three pass.
-4. Show the person what changed in their words: who can now see or do what.
+- [Onboarding instruction](""" + RAW + """/onboarding.md): how an assistant
+  builds on donat with a person: the work, the checks, an existing database,
+  the rules
 
-If you cannot run commands yourself (a chat with no terminal), give the
-person each file in full with its path, then the exact commands above, and
-ask them to paste the output back. Never say a declaration works until the
-engine has said so.
+## Sources
 
-## An existing database
-
-Do not retype its tables. Declare it as a source of its own, with its address
-from an environment variable and a tables file, then run
-`donat introspect --metadata-dir metadata --source <name> --summary <name>.json`.
-That writes one file per table, with relationships from the foreign keys and
-no permissions. Read the summary, tell the person what is there, and propose
-what each role may see before writing any permission. Never write a migration
-for a database the company already runs. Never ask for a password in the
-chat: the address goes in an environment variable on their machine or in
-their deployment's secrets.
-
-## Rules that are never broken
-
-- No application code: no scripts, services, triggers written by hand, or
-  client-side checks. If something cannot be declared, say so.
-- No admin role and no bypass: every read and write goes through a role's
-  explicit permission. A role comes only from a verified sign-in.
-- A table is invisible to every role until a permission grants it, and every
-  grant has a test beside it that proves the refusal too.
-- A value rule goes where it binds everyone (a database constraint) or one
-  role (a validator), never in the client.
-
-## Sources and documentation
-
-- Source code, issues and releases: https://github.com/donatlabs/donat
-- A whole store built this way, tests included, with no code:
-  """ + TREE + """/examples/petshop
-- The same store served to assistants over MCP:
-  """ + TREE + """/examples/petshop-mcp
-- Run the engine: the container image `ghcr.io/donatlabs/donat` (its
-  entrypoint is `donat`, so `docker run ghcr.io/donatlabs/donat validate …`
-  works too), or `make up` in a checkout for a local stand with sign-in and
-  the panel. Releases: https://github.com/donatlabs/donat/releases
-- Every skill below in one file: https://donatlabs.github.io/donat/llms-full.txt
-- In Claude Code, the same skills install as a plugin:
-  `/plugin marketplace add donatlabs/donat` then `/plugin install donat@donat`.
+- [Repository](https://github.com/donatlabs/donat): source code, issues and
+  releases
+- [Petshop](""" + TREE + """/examples/petshop): a whole store built only from
+  declarations, tests included
+- [Petshop over MCP](""" + TREE + """/examples/petshop-mcp): the same store
+  served to assistants
+- [Everything in one file](https://donatlabs.github.io/donat/llms-full.txt):
+  this page, the onboarding instruction and every skill
 
 ## Skills
-
-Read the one that matches the task before writing. Start with
-`using-donat` and `donat-app-architecture`.
 """
 
 
@@ -143,6 +98,9 @@ def render(root: Path = SKILLS, repo: Path = REPO) -> str:
 
 def render_full(root: Path = SKILLS, repo: Path = REPO) -> str:
     parts = [render(root, repo)]
+    onboarding = repo / "onboarding.md"
+    if onboarding.exists():
+        parts.append(f"\n---\n\n<!-- onboarding.md -->\n\n{onboarding.read_text(encoding='utf-8')}")
     for name, _, path in skills(root):
         body = path.read_text(encoding="utf-8")
         parts.append(f"\n---\n\n<!-- skill: {name} ({path.relative_to(repo).as_posix()}) -->\n\n{body}")
@@ -194,6 +152,9 @@ def main() -> int:
             args.full.write_text(render_full(), encoding="utf-8")
             print(f"wrote {args.full}")
         return 0
+    if not ONBOARDING.exists():
+        print("onboarding.md is missing: llms.txt sends assistants to it", file=sys.stderr)
+        return 1
     current = PAGE.read_text(encoding="utf-8") if PAGE.exists() else ""
     if current != page:
         print(

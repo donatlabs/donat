@@ -32,7 +32,7 @@ import { ErrorState, RetryButton } from './states';
  * their role, and nothing more.
  *
  * Below the setup, "Start with a prompt": the sentences to paste into any
- * assistant, connected or not, that send it to the guide first
+ * assistant, connected or not, that send it to the onboarding instruction first
  * (`starter-prompts.ts`), each in the same settings-11 code block as a
  * client's snippet, with "Open in Claude" and "Open in ChatGPT" beside its
  * copy button, as documentation sites offer them.
@@ -107,7 +107,7 @@ export function AssistantsSettingsScreen(): ReactElement {
 
 /**
  * The sentences that start an assistant on donat. They need no connection:
- * a chat in a browser reads the guide and works from what the person pastes
+ * a chat in a browser reads the onboarding instruction and works from what the person pastes
  * back, and a connected one also reads this deployment over MCP.
  */
 function StartWithAPrompt(): ReactElement {
@@ -116,8 +116,9 @@ function StartWithAPrompt(): ReactElement {
       title="Start with a prompt"
       description={
         <>
-          Open one in Claude or ChatGPT, or copy it into any assistant. It reads the guide first ({GUIDE_URL}): where
-          the sources and the documentation are and how a change is checked. Fill in the part in angle brackets.
+          Open one in Claude or ChatGPT, or copy it into any assistant. It reads the onboarding instruction first
+          ({GUIDE_URL}): how the work is done and checked, and where the documentation is. Fill in the part in angle
+          brackets.
         </>
       }
       testId="assistants-prompts"
