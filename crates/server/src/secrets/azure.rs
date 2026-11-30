@@ -29,6 +29,7 @@ const CLIENT_SECRET: &str = "AZURE_CLIENT_SECRET";
 const FEDERATED_TOKEN_FILE: &str = "AZURE_FEDERATED_TOKEN_FILE";
 const AUTHORITY_HOST: &str = "AZURE_AUTHORITY_HOST";
 const KEYVAULT_ENDPOINT: &str = "DONAT_AZURE_KEYVAULT_ENDPOINT";
+const KEYVAULT_SUFFIX: &str = "DONAT_AZURE_KEYVAULT_SUFFIX";
 const DEFAULT_AUTHORITY: &str = "https://login.microsoftonline.com";
 const API_VERSION: &str = "7.4";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,7 +84,49 @@ pub fn parse_azure(reference: &str) -> Result<AzureReference, String> {
 pub(super) struct KeyVault {
     http: reqwest::Client,
     token: String,
+    /// The domain vaults are under in this cloud: `vault.azure.net`, …
+    suffix: String,
     endpoint: Option<String>,
+    /// The one vault an override without `{vault}` has read for.
+    overridden: std::sync::Mutex<Option<String>>,
+}
+
+/// The Key Vault domain of the cloud an authority host signs in to: the
+/// public cloud, China or US Government; `DONAT_AZURE_KEYVAULT_SUFFIX` for
+/// any other.
+fn vault_suffix(env: &dyn Environment, authority: &str) -> Result<String, String> {
+    if let Some(suffix) = env.get(KEYVAULT_SUFFIX) {
+        if suffix.is_empty()
+            || !suffix
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '.')
+        {
+            return Err(format!("{KEYVAULT_SUFFIX} is not a domain"));
+        }
+        return Ok(suffix);
+    }
+    let host = reqwest::Url::parse(authority)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default();
+    Ok(match host.as_str() {
+        "login.chinacloudapi.cn" => "vault.azure.cn",
+        "login.microsoftonline.us" => "vault.usgovcloudapi.net",
+        _ => "vault.azure.net",
+    }
+    .to_string())
+}
+
+/// An address a credential may be sent to: https, or plain http on this host
+/// only (a stand).
+pub(super) fn secure_url(variable: &str, url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| format!("{variable} is not a URL"))?;
+    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback) {
+        Ok(())
+    } else {
+        Err(format!("{variable} must be an https URL"))
+    }
 }
 
 impl KeyVault {
@@ -106,7 +149,6 @@ impl KeyVault {
         let mut form = vec![
             ("grant_type", "client_credentials".to_string()),
             ("client_id", client),
-            ("scope", "https://vault.azure.net/.default".to_string()),
         ];
         match (env.get(CLIENT_SECRET), env.get(FEDERATED_TOKEN_FILE)) {
             (Some(secret), _) => form.push(("client_secret", secret)),
@@ -132,6 +174,9 @@ impl KeyVault {
         let authority = env
             .get(AUTHORITY_HOST)
             .unwrap_or_else(|| DEFAULT_AUTHORITY.to_string());
+        secure_url(AUTHORITY_HOST, &authority)?;
+        let suffix = vault_suffix(env, &authority)?;
+        form.push(("scope", format!("https://{suffix}/.default")));
         let url = format!(
             "{}/{tenant}/oauth2/v2.0/token",
             authority.trim_end_matches('/')
@@ -162,14 +207,33 @@ impl KeyVault {
         Ok(Self {
             http,
             token,
+            suffix,
             endpoint: env.get(KEYVAULT_ENDPOINT),
+            overridden: std::sync::Mutex::new(None),
         })
     }
 
     pub(super) async fn read(&self, reference: &AzureReference) -> Result<String, String> {
+        // An override names the vault with `{vault}`; one without it stands
+        // for a single vault, so references to two would read one.
         let base = match &self.endpoint {
-            Some(endpoint) => endpoint.trim_end_matches('/').to_string(),
-            None => format!("https://{}.vault.azure.net", reference.vault),
+            Some(endpoint) if endpoint.contains("{vault}") => endpoint
+                .replace("{vault}", &reference.vault)
+                .trim_end_matches('/')
+                .to_string(),
+            Some(endpoint) => {
+                let mut overridden = self.overridden.lock().expect("not poisoned");
+                match overridden.as_deref() {
+                    Some(vault) if vault != reference.vault => {
+                        return Err(format!(
+                            "{KEYVAULT_ENDPOINT} stands for one vault; name it with {{vault}} to read from more than one"
+                        ));
+                    }
+                    _ => *overridden = Some(reference.vault.clone()),
+                }
+                endpoint.trim_end_matches('/').to_string()
+            }
+            None => format!("https://{}.{}", reference.vault, self.suffix),
         };
         let url = format!(
             "{base}/secrets/{}?api-version={API_VERSION}",
@@ -208,6 +272,44 @@ impl KeyVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Env(Vec<(&'static str, &'static str)>);
+    impl Environment for Env {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        }
+        fn file(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn each_cloud_has_its_vault_domain_and_sign_in_is_https() {
+        let none = Env(vec![]);
+        assert_eq!(
+            vault_suffix(&none, DEFAULT_AUTHORITY).unwrap(),
+            "vault.azure.net"
+        );
+        assert_eq!(
+            vault_suffix(&none, "https://login.chinacloudapi.cn/").unwrap(),
+            "vault.azure.cn"
+        );
+        assert_eq!(
+            vault_suffix(&none, "https://login.microsoftonline.us").unwrap(),
+            "vault.usgovcloudapi.net"
+        );
+        let named = Env(vec![(KEYVAULT_SUFFIX, "vault.example.cloud")]);
+        assert_eq!(
+            vault_suffix(&named, DEFAULT_AUTHORITY).unwrap(),
+            "vault.example.cloud"
+        );
+        assert!(secure_url("X", "https://login.microsoftonline.com").is_ok());
+        assert!(secure_url("X", "http://127.0.0.1:8080").is_ok());
+        assert!(secure_url("X", "http://login.example.com").is_err());
+    }
 
     #[test]
     fn a_reference_names_a_vault_a_secret_and_maybe_a_key() {

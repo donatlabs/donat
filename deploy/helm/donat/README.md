@@ -298,7 +298,9 @@ engine reads it once at start-up, before anything else.
 - `azkv://<vault>/<secret>[#<key>]`: an Azure Key Vault secret, signed in as
   the application `AZURE_TENANT_ID` / `AZURE_CLIENT_ID` with
   `AZURE_CLIENT_SECRET`, or on AKS with workload identity
-  (`AZURE_FEDERATED_TOKEN_FILE`, which the webhook injects).
+  (`AZURE_FEDERATED_TOKEN_FILE`, which the webhook injects). China and US
+  Government are recognised from `AZURE_AUTHORITY_HOST`; any other cloud sets
+  `DONAT_AZURE_KEYVAULT_SUFFIX`. Managed identity (IMDS) is not read yet.
 - `gcpsm://projects/<p>/secrets/<s>[/versions/<v>][#<key>]`: a Google Secret
   Manager secret, as the service account of the metadata server (GKE workload
   identity, Compute Engine) or of the key file

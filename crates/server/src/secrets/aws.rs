@@ -408,12 +408,34 @@ fn container_endpoint(env: &dyn Environment) -> Result<Option<(String, Option<St
         ),
         (None, token) => token,
     };
-    if let Some(uri) = env.get(CONTAINER_FULL_URI) {
-        return Ok(Some((uri, authorization)));
+    // As the SDKs read them: the ECS path first, then a full URI, which must
+    // be https or one of the agents' own addresses.
+    if let Some(path) = env.get(CONTAINER_RELATIVE_URI) {
+        return Ok(Some((format!("http://169.254.170.2{path}"), authorization)));
     }
-    Ok(env
-        .get(CONTAINER_RELATIVE_URI)
-        .map(|path| (format!("http://169.254.170.2{path}"), authorization)))
+    let Some(uri) = env.get(CONTAINER_FULL_URI) else {
+        return Ok(None);
+    };
+    let url =
+        reqwest::Url::parse(&uri).map_err(|_| format!("{CONTAINER_FULL_URI} is not a URL"))?;
+    let agent = matches!(
+        url.host_str(),
+        Some(
+            "127.0.0.1"
+                | "localhost"
+                | "[::1]"
+                | "169.254.170.2"
+                | "169.254.170.23"
+                | "[fd00:ec2::23]"
+        )
+    );
+    if url.scheme() == "https" || (url.scheme() == "http" && agent) {
+        Ok(Some((uri, authorization)))
+    } else {
+        Err(format!(
+            "{CONTAINER_FULL_URI} must be https, or http to the container credential agent"
+        ))
+    }
 }
 
 /// Temporary credentials from the container's credential endpoint.

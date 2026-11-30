@@ -369,6 +369,7 @@ fn an_aws_reference_that_cannot_be_read_says_why_and_never_a_value() {
 fn stub_clouds(database_url: String, answers: usize) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub clouds");
     let addr = format!("http://{}", listener.local_addr().unwrap());
+    let token_uri = format!("{addr}/token");
     std::thread::spawn(move || {
         for stream in listener.incoming().take(answers) {
             let Ok(mut stream) = stream else { continue };
@@ -396,6 +397,16 @@ fn stub_clouds(database_url: String, answers: usize) -> String {
             reader.read_exact(&mut body).unwrap();
             let body = String::from_utf8_lossy(&body).into_owned();
             let header = |name: &str| headers.get(name).cloned().unwrap_or_default();
+            // The claims of the assertion a key file's account signed.
+            let claims = || -> Option<serde_json::Value> {
+                use base64::Engine as _;
+                let assertion = body.split("assertion=").nth(1)?.split('&').next()?;
+                let payload = assertion.split('.').nth(1)?;
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload)
+                    .ok()?;
+                serde_json::from_slice(&bytes).ok()
+            };
             let path = request_line
                 .split_whitespace()
                 .nth(1)
@@ -444,8 +455,15 @@ fn stub_clouds(database_url: String, answers: usize) -> String {
                     refused("403 Forbidden", serde_json::json!({}))
                 }
             } else if path == "/token" {
+                let claims = claims().unwrap_or_default();
+                let lifetime =
+                    claims["exp"].as_i64().unwrap_or(0) - claims["iat"].as_i64().unwrap_or(0);
                 if body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer")
-                    && body.contains("assertion=ey")
+                    && claims["iss"] == serde_json::json!("donat@acme.iam.gserviceaccount.com")
+                    && claims["aud"] == serde_json::json!(token_uri)
+                    && claims["scope"]
+                        == serde_json::json!("https://www.googleapis.com/auth/cloud-platform")
+                    && (1..=3600).contains(&lifetime)
                 {
                     ok(serde_json::json!({ "access_token": "gcp-token" }))
                 } else {
@@ -562,6 +580,18 @@ fn a_credential_is_read_from_azure_key_vault_with_a_secret_or_a_federated_token(
     assert!(ok, "{said}");
 
     // A secret the vault does not hold: its code, never its message.
+    // An endpoint override without `{vault}` reads for one vault only.
+    let clouds = stub_clouds(database_url.clone(), 2);
+    let mut env = azure(&clouds);
+    env.push(("AZURE_CLIENT_SECRET", "s3cret".to_string()));
+    env.push((
+        "DONAT_TEST_SECOND_SECRET",
+        "azkv://kv-b/db#database_url".to_string(),
+    ));
+    let (ok, said) = validate_with(&dir, "azkv://kv/db#database_url", &env);
+    assert!(!ok);
+    assert!(said.contains("stands for one vault"), "{said}");
+
     let clouds = stub_clouds(database_url, 2);
     let mut env = azure(&clouds);
     env.push(("AZURE_CLIENT_SECRET", "s3cret".to_string()));
@@ -617,6 +647,23 @@ fn a_credential_is_read_from_google_secret_manager_as_the_service_account() {
     ];
     let (ok, said) = validate_with(&dir, "gcpsm://projects/acme/secrets/db#database_url", &env);
     assert!(ok, "{said}");
+
+    // Only a service account's key file is read.
+    let external = dir.join("gcp-external.json");
+    std::fs::write(&external, r#"{"type":"external_account","audience":"x"}"#).unwrap();
+    let (ok, said) = validate_with(
+        &dir,
+        "gcpsm://projects/acme/secrets/db#database_url",
+        &[(
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            external.display().to_string(),
+        )],
+    );
+    assert!(!ok);
+    assert!(
+        said.contains("the key file is `external_account`"),
+        "{said}"
+    );
 
     let clouds = stub_clouds(database_url, 2);
     let env = vec![

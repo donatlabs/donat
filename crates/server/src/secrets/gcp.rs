@@ -196,6 +196,17 @@ async fn token_from_key_file(http: &reqwest::Client, key: &str) -> Result<String
             .map(str::to_string)
             .ok_or_else(|| format!("the key file has no `{name}`"))
     };
+    // Only a service account's key: an external account (workload identity
+    // federation) or a person's credentials are other files.
+    match key.get("type").and_then(Json::as_str) {
+        Some("service_account") => {}
+        other => {
+            return Err(format!(
+                "the key file is `{}`, and only a service account's key (`service_account`) is read",
+                other.unwrap_or("of no type")
+            ));
+        }
+    }
     let email = field("client_email")?;
     let private_key = field("private_key")?;
     let token_uri = key
@@ -203,6 +214,7 @@ async fn token_from_key_file(http: &reqwest::Client, key: &str) -> Result<String
         .and_then(Json::as_str)
         .unwrap_or("https://oauth2.googleapis.com/token")
         .to_string();
+    super::azure::secure_url("the key file's token_uri", &token_uri)?;
     let now = chrono::Utc::now().timestamp();
     let claims = json!({
         "iss": email, "scope": SCOPE, "aud": token_uri, "iat": now, "exp": now + 3600

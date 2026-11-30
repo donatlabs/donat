@@ -72,6 +72,9 @@ written again, because that is not safe once other threads exist.
   were added 2026-11-30** the same way: `azkv://` signs in to Entra ID with a
   client secret or the AKS federated token; `gcpsm://` takes the metadata
   server's token or signs the key file's RS256 assertion. Each reads only the
-  variables the cloud's own SDKs read. Instance profiles remain.
+  variables the cloud's own SDKs read, sends a credential only over https (or
+  to this host, for a stand) and, for Azure, signs in and reads in the cloud
+  the authority host names. Instance profiles and Azure managed identity
+  remain.
 - A secret is in the process environment for the life of the process, as one
   given directly would be.
