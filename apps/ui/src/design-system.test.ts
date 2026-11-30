@@ -61,7 +61,7 @@ describe('the design system is the only source of the look', () => {
     expect(screens.length).toBeGreaterThan(12);
     // A block name as DS Manager lists it (`list_blocks`): category, dash, number.
     const block =
-      /\b(?:account|app-shell|card|description-list|dialog|empty-section|form|list|navbar|page-header|section|section-header|settings|sign-in|sign-up|table|table-header|view|workspace)-\d+\b/;
+      /\b(?:account|agent|app-shell|card|description-list|dialog|empty-section|form|list|navbar|page-header|section|section-header|settings|sign-in|sign-up|table|table-header|view|workspace)-\d+\b/;
     const unnamed = screens.filter(({ text }) => !block.test(text)).map(({ path }) => path);
     expect(unnamed).toEqual([]);
   });

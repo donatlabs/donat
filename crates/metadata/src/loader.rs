@@ -827,6 +827,11 @@ pub(crate) fn reserved_tool_name(name: &str) -> Result<(), String> {
             "tool name `{name}` is reserved for the engine's supervision tools"
         ));
     }
+    if name == crate::upstreams::DESCRIBE_UPSTREAMS {
+        return Err(format!(
+            "tool name `{name}` is reserved for the engine's gateway tools"
+        ));
+    }
     if crate::journal::is_journal_tool_name(name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's journal tools"
@@ -2273,6 +2278,21 @@ table_tools:
                     );
                 }
             }
+        }
+        // The gateway's own tool, likewise.
+        for mcp in [saved("describe_upstreams"), table("describe_upstreams")] {
+            let root = tempdir("reserved_tool_name");
+            metadata_dir(
+                &root,
+                &[("databases/databases.yaml", DATABASES), ("mcp.yaml", &mcp)],
+            );
+            assert_eq!(
+                refusal(&root),
+                mcp_refusal(
+                    &root,
+                    "tool name `describe_upstreams` is reserved for the engine's gateway tools"
+                )
+            );
         }
         assert_eq!(
             crate::knowledge::CONTEXT_TOOL_NAMES,

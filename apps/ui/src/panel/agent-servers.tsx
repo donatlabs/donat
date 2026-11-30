@@ -1,0 +1,191 @@
+import { useState, type ReactElement } from 'react';
+import { CheckIcon, PencilIcon, ServerIcon } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Card } from '@/components/ui/card';
+import { Separator } from '@/components/ui/separator';
+import { Skeleton } from '@/components/ui/skeleton';
+import { cn } from '@/lib/utils';
+import { AgentEmpty, AgentGate, AgentPage, ReadOnlyNote, ToolName, useToolCall } from './agent';
+import { PageHeader } from './page';
+import { ErrorState, RetryButton } from './states';
+
+/**
+ * The company MCP servers this role reaches through the engine, and the tools
+ * of each it is given: the connectors block (agent-5) — the list of
+ * connectors with a status line on the left, the selected one's detail and
+ * its tools grouped by what they do on the right. Read from
+ * `describe_upstreams`, which answers from the pinned catalogue and calls no
+ * server.
+ *
+ * Read-only. Which servers are published, which of their tools, to which
+ * roles, and with which credential is `mcp.yaml` and `donat mcp pin`: there
+ * is nothing to connect or disconnect from a screen, so the block's connect
+ * buttons and permission menus are not drawn.
+ */
+
+const TITLE = 'Servers';
+const DESCRIPTION =
+  'The MCP servers your company already runs, reached through this deployment. Your agent sees only the tools of them your role is given, exactly as they were reviewed.';
+
+export interface UpstreamTool {
+  name: string;
+  upstream: string;
+  title?: string | null;
+  description?: string | null;
+  reads_only: boolean;
+}
+
+export interface Upstream {
+  name: string;
+  host?: string | null;
+  server?: { name: string; version?: string | null } | null;
+  pinned_at?: string | null;
+  protocol_version?: string | null;
+  tools: UpstreamTool[];
+}
+
+export function ServersScreen(): ReactElement {
+  return (
+    <AgentGate screen="servers" title={TITLE} description={DESCRIPTION} testId="agent-servers">
+      {() => <Servers />}
+    </AgentGate>
+  );
+}
+
+function Servers(): ReactElement {
+  const described = useToolCall<{ upstreams: Upstream[] }>('describe_upstreams', {});
+  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const upstreams = described.status === 'ready' ? described.data.upstreams : [];
+  const selected = upstreams.find((upstream) => upstream.name === selectedName) ?? upstreams[0];
+
+  return (
+    <AgentPage testId="agent-servers">
+      <PageHeader title={TITLE} description={DESCRIPTION} />
+      <ReadOnlyNote title="Servers are added at deploy time">
+        A server and its tools are declared in{' '}
+        <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">mcp.yaml</code> and reviewed
+        with <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">donat mcp pin</code>. A tool
+        whose server changes it is served as it was reviewed until it is pinned again.
+      </ReadOnlyNote>
+      {described.status === 'failed' ? (
+        <ErrorState
+          title="The servers could not be read"
+          description={described.message}
+          action={<RetryButton onRetry={described.reload} />}
+        />
+      ) : described.status !== 'ready' ? (
+        <div className="flex flex-col gap-2 rounded-xl border p-4" aria-busy="true">
+          <Skeleton className="h-12 w-full" />
+          <Skeleton className="h-12 w-full" />
+        </div>
+      ) : upstreams.length === 0 || !selected ? (
+        <AgentEmpty
+          testId="servers-empty"
+          title="No server is published to your role"
+          description="Your role is given no tool of a company MCP server."
+          items={[]}
+        />
+      ) : (
+        <div className="grid items-start gap-6 lg:grid-cols-[20rem_minmax(0,1fr)]">
+          <Card className="gap-0 py-0">
+            <h2 className="mb-0 border-b px-4 py-3 text-sm heading-xs">Connected</h2>
+            <ul className="flex flex-col gap-1 p-1.5" data-testid="servers-list">
+              {upstreams.map((upstream) => {
+                const active = upstream.name === selected.name;
+                return (
+                  <li key={upstream.name}>
+                    <button
+                      type="button"
+                      aria-current={active ? 'true' : undefined}
+                      onClick={() => setSelectedName(upstream.name)}
+                      className={cn(
+                        'flex w-full items-center gap-3 rounded-lg p-2 text-left outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring',
+                        active && 'bg-muted hover:bg-muted',
+                      )}
+                    >
+                      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-background">
+                        <ServerIcon className="size-4 text-muted-foreground" />
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-sm font-medium">{upstream.name}</span>
+                        <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+                          <CheckIcon className="size-3.5 shrink-0" />
+                          <span className="truncate">
+                            {upstream.tools.length} {upstream.tools.length === 1 ? 'tool' : 'tools'}
+                            {upstream.host ? ` · ${upstream.host}` : ''}
+                          </span>
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </Card>
+          <Detail upstream={selected} />
+        </div>
+      )}
+    </AgentPage>
+  );
+}
+
+function Detail({ upstream }: { upstream: Upstream }): ReactElement {
+  const groups: { label: string; tools: UpstreamTool[] }[] = [
+    { label: 'Read', tools: upstream.tools.filter((tool) => tool.reads_only) },
+    { label: 'Write', tools: upstream.tools.filter((tool) => !tool.reads_only) },
+  ].filter((group) => group.tools.length > 0);
+  return (
+    <Card className="gap-0 py-0" data-testid="server-detail">
+      <div className="flex flex-col gap-1 border-b px-4 py-4">
+        <h2 className="mb-0 heading-xs">{upstream.name}</h2>
+        <p className="text-sm text-muted-foreground">
+          {upstream.server
+            ? `It says it is ${upstream.server.name}${upstream.server.version ? ` ${upstream.server.version}` : ''}`
+            : 'A company MCP server'}
+          {upstream.host ? `, at ${upstream.host}` : ''}.
+        </p>
+      </div>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2 px-4 py-4 text-sm">
+        <dt className="text-muted-foreground">Reviewed</dt>
+        <dd data-testid="server-pinned">{upstream.pinned_at ? upstream.pinned_at.slice(0, 10) : 'Not pinned'}</dd>
+        <dt className="text-muted-foreground">Protocol</dt>
+        <dd className="font-mono text-xs leading-5">{upstream.protocol_version ?? '–'}</dd>
+        <dt className="text-muted-foreground">Called with</dt>
+        <dd>The deployment’s credential, never your session</dd>
+      </dl>
+      <Separator />
+      <div className="flex flex-col gap-4 px-4 py-4">
+        <h3 className="mb-0 text-sm font-medium">Tools your role is given</h3>
+        {groups.map((group) => (
+          <section key={group.label} className="flex flex-col gap-2" aria-label={group.label}>
+            <h4 className="mb-0 flex items-center gap-1.5 text-xs text-muted-foreground">
+              {group.label === 'Write' ? <PencilIcon className="size-3.5" /> : <CheckIcon className="size-3.5" />}
+              {group.label}
+            </h4>
+            <ul className="divide-y rounded-lg border" data-testid={`server-tools-${group.label.toLowerCase()}`}>
+              {group.tools.map((tool) => (
+                <li key={tool.name} className="flex flex-col gap-1 p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">{tool.title ?? tool.name}</span>
+                    <ToolName name={tool.name} />
+                    {tool.reads_only ? null : (
+                      <Badge variant="outline" className="font-normal">
+                        Changes data there
+                      </Badge>
+                    )}
+                  </div>
+                  {tool.description ? (
+                    <p className="text-sm text-pretty text-muted-foreground">{tool.description}</p>
+                  ) : null}
+                  <p className="text-xs text-muted-foreground">
+                    Its name there: <span className="font-mono">{tool.upstream}</span>
+                  </p>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))}
+      </div>
+    </Card>
+  );
+}

@@ -9,6 +9,7 @@ import {
   LockIcon,
   ScrollTextIcon,
   type LucideIcon,
+  ServerIcon,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { CodeBlock, CodeBlockContent } from '@/components/ui/code-block';
@@ -59,7 +60,7 @@ import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
 
 /** One agent screen: where it lives, and the tools that make it. */
 export interface AgentScreen {
-  key: 'knowledge' | 'memory' | 'numbers' | 'approvals' | 'journal';
+  key: 'knowledge' | 'memory' | 'numbers' | 'approvals' | 'journal' | 'servers';
   path: string;
   label: string;
   icon: LucideIcon;
@@ -111,6 +112,14 @@ export const AGENT_SCREENS: AgentScreen[] = [
     icon: ScrollTextIcon,
     all: [],
     any: ['list_calls', 'call_totals', 'describe_journal'],
+  },
+  {
+    key: 'servers',
+    path: '/agent/servers',
+    label: 'Servers',
+    icon: ServerIcon,
+    all: [],
+    any: ['describe_upstreams'],
   },
 ];
 

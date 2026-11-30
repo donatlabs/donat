@@ -2545,6 +2545,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     }
     // Then the tools of a company's MCP servers, as they were pinned.
     tools.extend(gateway::tool_defs(metadata, &session.role));
+    tools.extend(gateway::describe_def(metadata, &session.role));
     Json::Array(tools)
 }
 

@@ -992,6 +992,10 @@ Then run `donat mcp pin --metadata-dir metadata --upstream jira`. It writes
 it and commit it. The engine serves exactly that, and refuses to start
 without it. `credential: none` is for a server that needs nothing.
 
+A role given any upstream tool is also listed `describe_upstreams`, which
+says which servers it reaches and what each was pinned as, without calling
+any of them. The panel's Servers screen is built on it. Nothing to declare.
+
 ## The publishing checklist
 
 1. The permission exists and is right — publication does not grant anything.
