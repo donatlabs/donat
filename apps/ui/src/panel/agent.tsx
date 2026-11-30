@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
-import { Link, useLocation } from 'react-router';
+import { Link, useLocation, useSearchParams } from 'react-router';
 import {
   BookOpenIcon,
   BrainIcon,
   ChartColumnIcon,
   ClipboardCheckIcon,
+  CodeIcon,
   Link2Icon,
   LockIcon,
   MessageCircleQuestionIcon,
   ScrollTextIcon,
   type LucideIcon,
   ServerIcon,
+  UsersIcon,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
-import { CodeBlock, CodeBlockContent } from '@/components/ui/code-block';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card';
+import { CodeBlock, CodeBlockActions, CodeBlockContent, CodeBlockCopyButton } from '@/components/ui/code-block';
 import {
   Dialog,
   DialogContent,
@@ -21,22 +25,27 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
   SidebarMenu,
+  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
 } from '@/components/ui/sidebar';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { useAuth } from '../auth/auth-context';
 import { createMcpClient, mcpErrorMessage, type McpClient } from '../data/mcp-client';
 import { useStand } from '../stands/stand-context';
-import { formatWhen as formatMoment } from './format';
 import { Page, PageHeader } from './page';
 import { useRefreshable } from './refresh';
-import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
+import { EmptyState, ErrorState, RetryButton } from './states';
+import { DataTable, type Column } from './table';
 
 /**
  * What the agent screens share: which of them a role has, the client they
@@ -317,6 +326,8 @@ export function useToolCall<T>(
 /**
  * A screen's frame until `tools/list` has answered: the title, then either the
  * screen — given the tools the role is published — or why it is not here.
+ * While it waits it draws the skeleton the screens' own lists draw, so a first
+ * load is one skeleton, not a spinner and then a skeleton.
  */
 export function AgentGate({
   screen,
@@ -338,7 +349,7 @@ export function AgentGate({
     <Page testId={testId}>
       <PageHeader title={title} description={description} />
       {tools.status === 'loading' ? (
-        <LoadingState />
+        <ScreenSkeleton />
       ) : tools.status === 'failed' ? (
         <ErrorState
           title="The engine's tools could not be listed"
@@ -361,10 +372,14 @@ export function AgentGate({
  * The sidebar's Agent group: one entry per agent screen the role is given.
  * Nothing at all — not an empty heading — for a role given none, and nothing
  * while the answer is coming or when the engine could not be asked.
+ *
+ * Approvals carries how many calls wait for the person (`SidebarMenuBadge`,
+ * as the workspace blocks mark an entry) when the role decides any.
  */
 export function AgentNav(): ReactElement | null {
   const tools = useAgentTools();
   const { pathname } = useLocation();
+  const pending = pendingLabel(usePendingCount(tools.status === 'ready' && tools.tools.has('list_pending_calls')));
   if (tools.status !== 'ready') return null;
   const shown = AGENT_SCREENS.filter((screen) => offers(screen, tools.tools));
   if (shown.length === 0) return null;
@@ -382,6 +397,12 @@ export function AgentNav(): ReactElement | null {
                   <Icon />
                   <span>{screen.label}</span>
                 </SidebarMenuButton>
+                {screen.key === 'approvals' && pending ? (
+                  <SidebarMenuBadge data-testid="agent-nav-pending">
+                    {pending}
+                    <span className="sr-only"> waiting for you</span>
+                  </SidebarMenuBadge>
+                ) : null}
               </SidebarMenuItem>
             );
           })}
@@ -420,7 +441,7 @@ export function ArgumentChips({ args, className }: { args: Record<string, unknow
   );
 }
 
-/** A tool's name, as code. */
+/** A tool's name, as code: what a call called, never a message about a tool. */
 export function ToolName({ name }: { name: string }): ReactElement {
   return (
     <Badge variant="outline" className="font-mono font-normal">
@@ -437,6 +458,33 @@ export function tagsOf(tags: string | undefined): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Tags, the one way: outline badges in the body font, as workspace-3 marks a
+ * memory's category. Nothing at all when there are none.
+ */
+export function TagList({
+  tags,
+  className,
+}: {
+  /** The engine's comma-separated text, or the tags themselves. */
+  tags: string | string[] | undefined;
+  className?: string;
+}): ReactElement | null {
+  const list = Array.isArray(tags) ? tags : tagsOf(tags);
+  if (list.length === 0) return null;
+  return (
+    <ul className={cn('flex min-w-0 flex-wrap gap-1.5', className)} aria-label="Tags" data-testid="tag-list">
+      {list.map((tag) => (
+        <li key={tag} className="flex">
+          <Badge variant="outline" className="font-normal">
+            {tag}
+          </Badge>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** A question paired with a tool call, as `list_stored_queries` returns one. */
 export interface WorkedExample {
   nl_query: string;
@@ -451,9 +499,41 @@ export interface WorkedExample {
 /** What only the caller's own agent stored carries this source. */
 export const AGENT_SOURCE = 'agent';
 
+/** "Show the call": the one button that opens a question's call, on every screen that lists one. */
+export function ShowCallButton({
+  question,
+  onOpen,
+}: {
+  /** The question whose call it opens, for the button's name. */
+  question: string;
+  onOpen: () => void;
+}): ReactElement {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Show the call for: ${question}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpen();
+            }}
+          />
+        }
+      >
+        <CodeIcon />
+      </TooltipTrigger>
+      <TooltipContent>Show the call</TooltipContent>
+    </Tooltip>
+  );
+}
+
 /**
  * One question and the call that answers it, whole: the dialog block
- * (dialog-1) with the call's arguments as code and the author's notes.
+ * (dialog-1) with the call's arguments as code, a copy button on them, and the
+ * author's notes.
  */
 export function CallDialog({
   example,
@@ -463,6 +543,7 @@ export function CallDialog({
   onClose: () => void;
 }): ReactElement {
   const stored = example?.source === AGENT_SOURCE;
+  const json = example ? JSON.stringify(example.arguments, null, 2) : '';
   return (
     <Dialog open={example !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg" data-testid="call-dialog">
@@ -478,14 +559,13 @@ export function CallDialog({
             </DialogHeader>
             <div className="flex flex-wrap items-center gap-2">
               <ToolName name={example.tool} />
-              {tagsOf(example.tags).map((tag) => (
-                <Badge key={tag} variant="secondary" className="font-normal">
-                  {tag}
-                </Badge>
-              ))}
+              <TagList tags={example.tags} />
             </div>
             <CodeBlock size="sm">
-              <CodeBlockContent wrap>{JSON.stringify(example.arguments, null, 2)}</CodeBlockContent>
+              <CodeBlockActions>
+                <CodeBlockCopyButton value={json} aria-label="Copy the arguments" />
+              </CodeBlockActions>
+              <CodeBlockContent wrap>{json}</CodeBlockContent>
             </CodeBlock>
             {example.notes ? (
               <p className="rounded-lg border bg-muted/30 px-3.5 py-3 text-sm leading-relaxed text-pretty">
@@ -500,15 +580,10 @@ export function CallDialog({
 }
 
 /**
- * A moment, as these screens print one: the panel's one policy
- * (`format.ts`) — the reader's locale and zone, the year when it is not this
- * year's. Prefer `<When>` (`when.tsx`), which adds the full timestamp.
+ * Read-only, said once, directly under a page's header, in the muted note the
+ * workspace blocks (workspace-3) use for a state: what this screen cannot
+ * change, and where it is changed instead.
  */
-export function formatWhen(iso: string | null | undefined): string {
-  return formatMoment(iso);
-}
-
-/** Read-only, said once, in the muted note the workspace blocks use for a state. */
 export function ReadOnlyNote({ title, children }: { title: string; children: ReactNode }): ReactElement {
   return (
     <div role="note" className="flex flex-col gap-3 rounded-xl border bg-muted/50 p-4 sm:flex-row sm:items-center">
@@ -521,4 +596,293 @@ export function ReadOnlyNote({ title, children }: { title: string; children: Rea
       </div>
     </div>
   );
+}
+
+/* ------------------------------------------------- the screens' furniture */
+
+const SKELETON_COLUMNS: Column<never>[] = ['first', 'second', 'third', 'fourth'].map((key, index) => ({
+  key,
+  header: <Skeleton className={cn('h-3', index === 0 ? 'w-20' : 'w-12')} />,
+  cell: () => null,
+  from: index === 3 ? 'lg' : undefined,
+}));
+
+/**
+ * An agent screen that is still loading: the table block's (table-1) frame
+ * with its header kept and skeleton rows under it — the skeleton a `DataTable`
+ * draws, said once for a screen that does not yet know its columns.
+ */
+export function ScreenSkeleton({ rows = 5 }: { rows?: number }): ReactElement {
+  return (
+    <div role="status" aria-live="polite" className="flex flex-col" data-testid="screen-skeleton">
+      <span className="sr-only">Loading…</span>
+      <DataTable columns={SKELETON_COLUMNS} rows={undefined} rowKey={() => ''} skeletonRows={rows} />
+    </div>
+  );
+}
+
+/** One view of a screen, as its tab names it. */
+export interface ScreenTab<T extends string> {
+  value: T;
+  label: string;
+  /** Beside the label: how many there are, when the screen knows. */
+  count?: ReactNode;
+}
+
+/**
+ * Which view of a screen is open, kept in the URL (`?view=totals`) so a link
+ * and a reload show the same one. The first view is the default and is left
+ * out of the URL; `clear` names parameters that belong to one view (its open
+ * item) and go when the view changes.
+ */
+export function useScreenView<T extends string>(
+  values: readonly T[],
+  { param = 'view', clear = [] }: { param?: string; clear?: string[] } = {},
+): [T, (next: T) => void] {
+  const [search, setSearch] = useSearchParams();
+  const fallback = values[0]!;
+  const asked = search.get(param);
+  const value = asked !== null && (values as readonly string[]).includes(asked) ? (asked as T) : fallback;
+  const clearKey = clear.join(',');
+  const set = useCallback(
+    (next: T) =>
+      setSearch(
+        (current) => {
+          const updated = new URLSearchParams(current);
+          if (next === fallback) updated.delete(param);
+          else updated.set(param, next);
+          for (const name of clearKey ? clearKey.split(',') : []) updated.delete(name);
+          return updated;
+        },
+        { replace: true },
+      ),
+    [fallback, param, clearKey, setSearch],
+  );
+  return [value, set];
+}
+
+/**
+ * A screen's views: section-header-3's line tabs under the page header, which
+ * become a Select below `md`, each with its count when it has one.
+ */
+export function ScreenTabs<T extends string>({
+  tabs,
+  value,
+  onChange,
+  label,
+  testId,
+}: {
+  tabs: ScreenTab<T>[];
+  value: T;
+  onChange: (next: T) => void;
+  /** What the views are, for assistive technology: "Views". */
+  label: string;
+  testId?: string;
+}): ReactElement {
+  const count = (tab: ScreenTab<T>) =>
+    tab.count === undefined || tab.count === null ? null : (
+      <span className="text-xs text-muted-foreground tabular-nums">{tab.count}</span>
+    );
+  return (
+    <>
+      <div className="md:hidden">
+        <Select
+          value={value}
+          onValueChange={(next) => next && onChange(String(next) as T)}
+          items={tabs.map((tab) => ({ value: tab.value, label: tab.label }))}
+        >
+          <SelectTrigger className="w-full" aria-label={label} data-testid={testId ? `${testId}-select` : undefined}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {tabs.map((tab) => (
+              <SelectItem key={tab.value} value={tab.value}>
+                {tab.label}
+                {count(tab)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="hidden md:block">
+        <Tabs value={value} onValueChange={(next) => onChange(String(next) as T)}>
+          <TabsList variant="line" className="w-full justify-start" aria-label={label} data-testid={testId}>
+            {tabs.map((tab) => (
+              <TabsTrigger key={tab.value} value={tab.value} className="flex-none">
+                {tab.label}
+                {count(tab)}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+      </div>
+    </>
+  );
+}
+
+/**
+ * Whose records a screen shows, said beside its title (section-header-3's
+ * badge) in the same words on every screen: only the person's own, or
+ * everyone's — the engine's answer, never the panel's choice.
+ */
+export function ScopeBadge({
+  rows,
+  tenanted = false,
+  testId,
+}: {
+  rows: 'own' | 'shared';
+  /** Everyone's within one tenant, where the deployment has tenants. */
+  tenanted?: boolean;
+  testId?: string;
+}): ReactElement {
+  return rows === 'own' ? (
+    <Badge variant="outline" data-testid={testId}>
+      <LockIcon />
+      Only yours
+    </Badge>
+  ) : (
+    <Badge variant="outline" data-testid={testId}>
+      <UsersIcon />
+      {tenanted ? 'Everyone’s in your tenant' : 'Everyone’s'}
+    </Badge>
+  );
+}
+
+/** One figure at a glance. */
+export interface StatTile {
+  key: string;
+  label: string;
+  /** `null` while it is being counted. */
+  value: ReactNode | null;
+  /** Under the figure: what it is a share of, what to do about it. */
+  note?: ReactNode;
+  icon?: LucideIcon;
+  /** The note is a warning: drawn in the destructive colour. */
+  alert?: boolean;
+}
+
+/**
+ * A row of figures: workspace-2's stat tiles (`grid-cols-2 gap-3`, four
+ * across from `lg` with `gap-4`). With `onSelect` each tile is a button that
+ * filters the list under it, pressed while its filter is on — workspace-1's
+ * "Show" on its attention banner, made the tile itself.
+ */
+export function StatTiles({
+  tiles,
+  selected,
+  onSelect,
+  label,
+  testId,
+  tileTestId,
+}: {
+  tiles: StatTile[];
+  selected?: string | null;
+  onSelect?: (key: string) => void;
+  /** What the tiles count, for assistive technology. */
+  label?: string;
+  testId?: string;
+  tileTestId?: string;
+}): ReactElement {
+  return (
+    <div
+      className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4"
+      role={label ? 'group' : undefined}
+      aria-label={label}
+      data-testid={testId}
+    >
+      {tiles.map((tile) => {
+        const Icon = tile.icon;
+        const pressed = selected === tile.key;
+        const card = (
+          <Card
+            className={cn(
+              'h-full gap-1.5',
+              onSelect && 'transition-colors group-hover/tile:bg-muted/40',
+              pressed && 'ring-2 ring-primary',
+            )}
+          >
+            <CardHeader>
+              <CardDescription className="flex items-center gap-1.5">
+                {Icon ? <Icon className="size-4" aria-hidden="true" /> : null}
+                {tile.label}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-1.5">
+              <span className="font-heading text-xl font-semibold tracking-tight tabular-nums sm:text-2xl">
+                {tile.value === null ? <Skeleton className="h-7 w-16" /> : tile.value}
+              </span>
+              {tile.note !== undefined ? (
+                <span
+                  className={cn(
+                    'text-xs text-pretty tabular-nums',
+                    tile.alert ? 'text-destructive' : 'text-muted-foreground',
+                  )}
+                >
+                  {tile.note}
+                </span>
+              ) : null}
+            </CardContent>
+          </Card>
+        );
+        return onSelect ? (
+          <button
+            key={tile.key}
+            type="button"
+            aria-pressed={pressed}
+            onClick={() => onSelect(tile.key)}
+            className="group/tile rounded-xl text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+            data-testid={tileTestId}
+          >
+            {card}
+          </button>
+        ) : (
+          <div key={tile.key} data-testid={tileTestId}>
+            {card}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------- what waits for you */
+
+/** How many waiting calls the nav and the tab count before they say "20+". */
+export const PENDING_PEEK = 20;
+
+// The counts on screen, told when a decision changes what waits.
+const pendingListeners = new Set<() => void>();
+
+/** A call was decided: every count of what waits asks again. */
+export function announcePendingChange(): void {
+  for (const listener of [...pendingListeners]) listener();
+}
+
+/**
+ * How many calls wait for the person's decision: the first page of
+ * `list_pending_calls`, at most {@link PENDING_PEEK}, with `more` when the
+ * engine has a next page. `null` while unknown, or when `enabled` is false
+ * (the role decides nothing, and nothing is asked).
+ */
+export function usePendingCount(enabled: boolean): { count: number; more: boolean } | null {
+  const peek = useToolCall<{ calls: unknown[]; next: string | null }>(
+    'list_pending_calls',
+    enabled ? { limit: PENDING_PEEK } : null,
+  );
+  const { refresh } = peek;
+  useEffect(() => {
+    if (!enabled) return;
+    pendingListeners.add(refresh);
+    return () => {
+      pendingListeners.delete(refresh);
+    };
+  }, [enabled, refresh]);
+  if (peek.status !== 'ready') return null;
+  return { count: peek.data.calls.length, more: Boolean(peek.data.next) };
+}
+
+/** A pending count as a badge says it: "3", "20+"; `null` for none or unknown. */
+export function pendingLabel(pending: { count: number; more: boolean } | null): string | null {
+  if (!pending || pending.count === 0) return null;
+  return pending.more ? `${pending.count}+` : String(pending.count);
 }

@@ -98,29 +98,19 @@ describe('every screen uses the shared primitives', () => {
     // An id is an `IdValue` (cut by CSS, copied whole); a moment is a `<When>`
     // (the reader's day, not the UTC date a cut ISO string gives).
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-approvals.tsx': 1,
-      'panel/agent-journal.tsx': 3,
-      'panel/agent-memory.tsx': 1,
-      'panel/agent-unanswered.tsx': 2,
     };
     expect(countByFile(/\.slice\(0,\s*(?:8|10)\)/)).toEqual(ALLOWED_UNTIL_PHASE_2);
   });
 
   it('prints dates and numbers in the reader’s locale, never a fixed one', () => {
     // `format.ts` is the one policy: `formatWhen`, `formatNumber`, `<When>`.
-    const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-approvals.tsx': 1,
-      'panel/agent-journal.tsx': 7,
-      'panel/agent-numbers.tsx': 2,
-      'panel/agent-unanswered.tsx': 1,
-    };
+    const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {};
     expect(countByFile(/['"]en-US['"]/)).toEqual(ALLOWED_UNTIL_PHASE_2);
   });
 
   it('keeps each agent screen to itself: one never imports another', () => {
     // What two screens share lives in `agent.tsx` or a primitive, not in one of them.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-unanswered.tsx': 1,
     };
     const imports = Object.fromEntries(
       Object.entries(countByFile(/from '\.\/agent-[a-z]+'/)).filter(([path]) => /^panel\/agent-[a-z]+\.tsx$/.test(path)),
@@ -137,7 +127,6 @@ describe('every screen uses the shared primitives', () => {
     // `role="alert"` is FormError's (components/auth-card.tsx) and
     // ErrorState's (panel/states.tsx); every other refusal is one of them.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-knowledge.tsx': 4,
     };
     expect(countByFile(/role=["']alert["']/, ['components/auth-card.tsx', 'panel/states.tsx'])).toEqual(
       ALLOWED_UNTIL_PHASE_2,
