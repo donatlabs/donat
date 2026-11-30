@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, type ReactElement, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, useState, type ReactElement, type ReactNode } from 'react';
 import { useNavigate } from 'react-router';
 import {
   createDispatcher,
@@ -296,18 +296,24 @@ export function DeleteRecordsDialog({
   const { mutateAsync: deleteOne } = useDeleteOne(resource);
   const single = singularLabel(def, resource).toLowerCase();
   const plural = pluralLabel(def, resource).toLowerCase();
-  const count = records.length;
+  // What is still to delete. Each record leaves this list the moment the
+  // engine deletes it, so after a refusal the dialog names, counts and asks
+  // for only what is left, and trying again never sends a delete twice.
+  // Taken once: each opening mounts the dialog anew with its own records.
+  const [remaining, setRemaining] = useState<Doomed[]>(records);
+  const count = remaining.length;
   const several = count > 1;
   const what = several ? `${count} ${plural}` : single;
   const description = [presentation.deleteDescription, 'This cannot be undone.'].filter(Boolean).join(' ');
-  const confirmText = presentation.typeToDelete ? (several ? `${count} ${plural}` : records[0]?.name) : undefined;
+  const confirmText = presentation.typeToDelete ? (several ? `${count} ${plural}` : remaining[0]?.name) : undefined;
 
   async function remove(): Promise<void> {
     let done = 0;
     try {
-      for (const record of records) {
+      for (const record of remaining) {
         await deleteOne({ id: record.id });
         done += 1;
+        setRemaining((left) => left.filter((other) => other.id !== record.id));
       }
     } catch (error) {
       const reason = failureMessage(error, 'The engine refused the delete.');
@@ -334,7 +340,7 @@ export function DeleteRecordsDialog({
         className="flex max-h-40 flex-col gap-1 overflow-y-auto rounded-lg border bg-muted/40 p-2 text-sm"
         aria-label={several ? `The ${plural} to delete` : `The ${single} to delete`}
       >
-        {records.map((record) => (
+        {remaining.map((record) => (
           <li key={record.id} className="min-w-0 truncate font-medium">
             {record.name}
           </li>

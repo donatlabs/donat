@@ -538,6 +538,111 @@ describe('the account’s connections', () => {
     await waitFor(() => expect(screen.queryByTestId('key-dialog')).toBeNull());
   });
 
+  /** Issue a key named `name` and wait until its value is on screen. */
+  async function issueKey(name = 'Scratch') {
+    fireEvent.click(await screen.findByTestId('key-new'));
+    fireEvent.change(await screen.findByTestId('key-name'), { target: { value: name } });
+    fireEvent.click(screen.getByTestId('key-create'));
+    await screen.findByTestId('key-value');
+  }
+
+  const issuing = () => ({
+    'GET /auth/keys': json({ keys: [] }),
+    'POST /auth/keys': json({ id: 'k-1', name: 'Scratch', key: 'eyJ.scratch', expires_at: '2027-02-27T10:00:00Z' }, 201),
+  });
+
+  it('keeps the key on screen when somebody clicks outside the dialog', async () => {
+    mount(<AccessKeysCard />, issuing());
+    await issueKey();
+
+    const backdrop = document.querySelector('[data-slot="dialog-overlay"]');
+    expect(backdrop).not.toBeNull();
+    fireEvent.pointerDown(backdrop!);
+    fireEvent.mouseDown(backdrop!);
+    fireEvent.click(backdrop!);
+
+    expect(screen.getByTestId('key-value')).toBeDefined();
+    expect(screen.getByTestId('key-dialog')).toBeDefined();
+  });
+
+  /**
+   * Regression: the panel runs on `<BrowserRouter>`, and the browser's Back
+   * once left the page with the key on screen and nothing asked.
+   */
+  it('asks before the browser’s Back throws an uncopied key away, and stays on the page', async () => {
+    mount(<AccessKeysCard />, issuing());
+    await issueKey();
+    // An entry is held in front of the page's own while the key is uncopied.
+    expect(window.history.state).toMatchObject({ donatLeaveGuard: true });
+
+    // Back: the browser pops the held entry and says so.
+    window.history.replaceState(null, '');
+    act(() => window.dispatchEvent(new PopStateEvent('popstate', { state: null })));
+
+    expect(await screen.findByTestId('key-close-question')).toBeDefined();
+    expect(screen.getByTestId('key-value')).toBeDefined();
+    // Held again, so the next Back asks too.
+    expect(window.history.state).toMatchObject({ donatLeaveGuard: true });
+
+    // Once copied, leaving is the person's business: the held entry goes.
+    fireEvent.click(screen.getByTestId('key-copy'));
+    await waitFor(() => expect(window.history.state).not.toMatchObject({ donatLeaveGuard: true }));
+  });
+
+  it('asks the browser to confirm a reload or a closed tab while the key is uncopied, and only then', async () => {
+    mount(<AccessKeysCard />, issuing());
+    const leave = () => {
+      const event = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    fireEvent.click(await screen.findByTestId('key-new'));
+    await screen.findByTestId('key-name');
+    // Nothing issued yet: nothing to lose.
+    expect(leave()).toBe(false);
+
+    fireEvent.change(screen.getByTestId('key-name'), { target: { value: 'Scratch' } });
+    fireEvent.click(screen.getByTestId('key-create'));
+    await screen.findByTestId('key-value');
+    expect(leave()).toBe(true);
+
+    fireEvent.click(screen.getByTestId('key-copy'));
+    await waitFor(() => expect(screen.getByTestId('key-copy')).toHaveAttribute('aria-label', 'Key copied'));
+    expect(leave()).toBe(false);
+  });
+
+  it('keeps the replacement key on screen until it is copied, the same as a new one', async () => {
+    const engine = mount(<AccessKeysCard />, {
+      'GET /auth/keys': json({
+        keys: [{ id: 'k-1', name: 'Nightly', created_at: '2026-11-29T10:00:00Z', expires_at: '2099-01-01T00:00:00Z', last_used_at: null, revoke_at: null }],
+      }),
+      'POST /auth/keys/k-1/rotate': json({ id: 'k-2', name: 'Nightly', key: 'eyJ.replacement', expires_at: '2099-01-01T00:00:00Z' }, 201),
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Nightly' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Replace' }));
+    fireEvent.click(await screen.findByTestId('key-rotate-confirm'));
+
+    const value = (await screen.findByTestId('key-value')) as HTMLInputElement;
+    expect(value.value).toBe('eyJ.replacement');
+    expect(engine.calls.some((call) => call.method === 'POST' && call.path === '/auth/keys/k-1/rotate')).toBe(true);
+    const dialog = screen.getByTestId('key-rotate-dialog');
+    expect(within(dialog).queryByRole('button', { name: 'Close' })).toBeNull();
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(await screen.findByTestId('key-close-question')).toBeDefined();
+    fireEvent.click(screen.getByTestId('key-keep-open'));
+    fireEvent.click(screen.getByTestId('key-done'));
+    expect(await screen.findByTestId('key-close-question')).toBeDefined();
+    expect(screen.getByTestId('key-value')).toBeDefined();
+
+    fireEvent.click(screen.getByTestId('key-copy'));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('eyJ.replacement'));
+    fireEvent.click(screen.getByTestId('key-done'));
+    await waitFor(() => expect(screen.queryByTestId('key-rotate-dialog')).toBeNull());
+  });
+
   it('says when the old key stops before a replacement is made', async () => {
     mount(<AccessKeysCard />, {
       'GET /auth/keys': json({

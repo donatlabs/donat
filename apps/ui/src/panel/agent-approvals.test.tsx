@@ -499,6 +499,21 @@ describe('ApprovalsScreen, as the person who asked', () => {
     expect(said.textContent).toContain('your account at `jira` is not connected');
   });
 
+  /**
+   * Regression: a status the panel did not know fell back to "Waiting", and
+   * its outcome to "Approved … made once, as you".
+   */
+  it('shows a status it does not know as that word, neutral, and claims no outcome for it', async () => {
+    const cancelled = { ...WAITING, id: 'x', status: 'cancelled', decided_at: '2026-11-29T14:00:00Z', result: null };
+    stubMcp({ tools: REQUESTER, calls: { list_my_calls: () => ok({ calls: [cancelled] }) } });
+    renderAgent(<ApprovalsScreen />);
+    const item = within(await screen.findByTestId('approvals-mine')).getByTestId('approvals-mine-item');
+    const badge = within(item).getByText('cancelled');
+    expect(badge.closest('[data-slot="badge"]')?.className ?? badge.className).toContain('text-muted-foreground');
+    expect(item.textContent).not.toMatch(/Waiting|Approved|made once/);
+    expect(item.textContent).not.toMatch(/Waits for a decision/);
+  });
+
   it('says a result the engine did not keep was not kept', async () => {
     const omitted = { ...WAITING, id: 'f', status: 'executed', decided_by: { role: 'manager' }, result: null, result_omitted: true };
     stubMcp({ tools: REQUESTER, calls: { list_my_calls: () => ok({ calls: [omitted] }) } });

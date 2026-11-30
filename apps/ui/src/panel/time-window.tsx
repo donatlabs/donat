@@ -8,10 +8,10 @@ import { useRefreshable } from './refresh';
  * The time a list or a count covers, the one way: workspace-2's period
  * select (a calendar icon, one preset list) and a window whose end is pinned.
  *
- * The end is pinned to the minute the range was chosen (or the screen
- * opened), so paging with a cursor, or counting two totals, asks about the
- * same window rather than one that has moved on by a minute. The header's
- * Refresh moves the end to now. The range is kept in the URL (`?range=7d`),
+ * The end is pinned to the minute after the range was chosen (or the screen
+ * opened; see `windowEnd`), so paging with a cursor, or counting two totals,
+ * asks about the same window rather than one that has moved on by a minute.
+ * The header's Refresh moves the end past now. The range is kept in the URL (`?range=7d`),
  * so a link to a screen shows the same window.
  */
 
@@ -32,11 +32,23 @@ export const RANGES: readonly RangeOption[] = [
   { value: ALL_KEPT, label: 'Everything kept', hours: null },
 ];
 
-/** Now, rounded down to the minute, as an ISO string. */
-export function minuteNow(now: Date = new Date()): string {
-  const at = new Date(now.getTime());
-  at.setUTCSeconds(0, 0);
-  return at.toISOString();
+/**
+ * The end of a window opened `now`: the start of the next minute, as an ISO
+ * string.
+ *
+ * Rounded up, not down and not the exact instant. The engine counts a call
+ * when `started_at < to`, so an end rounded down hid everything made in the
+ * minute the screen opened, and Refresh asked the same end again. An end
+ * after now holds every call made before the screen opened (and Refresh,
+ * within the minute, asks a window that already holds what came since).
+ * A whole minute rather than the instant keeps the same window the same
+ * arguments: two counts read together, a cached answer and the pager's reset
+ * key all agree within the minute. "Next minute" is strict: at 12:00:00.000
+ * the end is 12:01, so a call stamped later in that millisecond still counts.
+ */
+export function windowEnd(now: Date = new Date()): string {
+  const minute = 60_000;
+  return new Date(Math.floor(now.getTime() / minute) * minute + minute).toISOString();
 }
 
 /** The start of a window of `range` ending at `to`; `undefined` for everything kept or a range not offered. */
@@ -73,11 +85,11 @@ export function useTimeWindow({
   const [search, setSearch] = useSearchParams();
   const asked = search.get(param);
   const range = asked && ranges.some((option) => option.value === asked) ? asked : defaultRange;
-  const [to, setTo] = useState(() => minuteNow());
+  const [to, setTo] = useState(() => windowEnd());
 
   const setRange = useCallback(
     (next: string) => {
-      setTo(minuteNow());
+      setTo(windowEnd());
       setSearch(
         (current) => {
           const updated = new URLSearchParams(current);
@@ -93,7 +105,7 @@ export function useTimeWindow({
 
   // The header's Refresh asks about the window up to now.
   useRefreshable(
-    useCallback(() => setTo(minuteNow()), []),
+    useCallback(() => setTo(windowEnd()), []),
     false,
   );
 

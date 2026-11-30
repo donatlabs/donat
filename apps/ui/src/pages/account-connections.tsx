@@ -471,10 +471,63 @@ function IssuedValue({
   );
 }
 
+/** Marks the history entry `useLeaveGuard` pushes in front of the page's own. */
+const LEAVE_GUARD = 'donatLeaveGuard';
+
+function guarded(state: unknown): boolean {
+  return typeof state === 'object' && state !== null && (state as Record<string, unknown>)[LEAVE_GUARD] === true;
+}
+
+/**
+ * While `active`, leaving the page asks first: closing the tab or reloading
+ * gets the browser's own question (`beforeunload`), and the browser's Back
+ * calls `onLeave` instead of leaving.
+ *
+ * The panel runs on `<BrowserRouter>`, which has no `useBlocker`, so Back is
+ * held the old way: an entry for the same address is pushed in front of the
+ * page's own, and when Back pops it the router sees the address it already
+ * shows (nothing unmounts), `onLeave` asks, and the entry goes back in front
+ * so the next Back is held too. A pop that lands on another such entry (one
+ * left behind by StrictMode's mount, unmount, mount) is not a leave. When the
+ * guard ends while its entry is still the current one, the entry is popped,
+ * so it leaves nothing behind in the history to step through.
+ */
+function useLeaveGuard(active: boolean, onLeave: () => void): void {
+  const leave = useRef(onLeave);
+  leave.current = onLeave;
+  useEffect(() => {
+    if (!active) return;
+    const hold = () => {
+      const state = window.history.state as Record<string, unknown> | null;
+      window.history.pushState({ ...(state ?? {}), [LEAVE_GUARD]: true }, '');
+    };
+    const onPop = (event: PopStateEvent) => {
+      if (guarded(event.state)) return;
+      hold();
+      leave.current();
+    };
+    const onUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // Older browsers ask only when a return value is set.
+      event.returnValue = '';
+    };
+    hold();
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('beforeunload', onUnload);
+      if (guarded(window.history.state)) window.history.back();
+    };
+  }, [active]);
+}
+
 /**
  * The dialog a key is issued in, new or replacing another. While a value is on
  * screen it has no close button, a click outside does nothing, and Escape asks
- * the same question Done asks before anything was copied.
+ * the same question Done asks before anything was copied. Until it is copied,
+ * the browser's Back asks that question too, and reloading or closing the tab
+ * gets the browser's own.
  */
 function KeyDialog({
   open,
@@ -506,6 +559,8 @@ function KeyDialog({
     setAsking(false);
     onClose();
   };
+
+  useLeaveGuard(open && issued !== null && !copied, () => setAsking(true));
 
   return (
     <Dialog

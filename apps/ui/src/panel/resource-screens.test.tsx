@@ -63,7 +63,8 @@ function mount(
     users = [ADA, GRACE] as Record<string, unknown>[],
     events = EVENTS as Record<string, unknown>[],
     found = true,
-  }: { users?: Record<string, unknown>[]; events?: Record<string, unknown>[]; found?: boolean } = {},
+    refuse = [] as string[],
+  }: { users?: Record<string, unknown>[]; events?: Record<string, unknown>[]; found?: boolean; refuse?: string[] } = {},
 ) {
   const sent: Sent[] = [];
   const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
@@ -83,6 +84,9 @@ function mount(
     sent.push(body);
     const { query = '', variables = {} } = body;
     if (query.includes('_aggregate')) return json({ data: { meta: { aggregate: { count: events.length } } } });
+    if (query.includes('delete_donat_auth_user_by_pk(') && refuse.includes(String(variables.id))) {
+      return json({ errors: [{ message: 'permission denied', extensions: { code: 'permission-error', path: '$' } }] });
+    }
     const byId = (rows: Record<string, unknown>[]) => (found ? (rows.find((row) => row.id === variables.id) ?? null) : null);
     const data = query.includes('delete_donat_auth_user_by_pk(')
       ? { item: byId(users) }
@@ -232,6 +236,35 @@ describe('a list a role manages (users)', () => {
     expect(within(dialog).getByRole('button', { name: 'Delete 2 users' })).toBeDisabled();
     expect(dialog.textContent).toContain('2 users');
   });
+
+  /**
+   * Regression: after Ada went and Grace was refused, the dialog still said
+   * "Delete 2 users", and trying again sent Ada's delete a second time.
+   */
+  it('keeps only what is left after a refused delete, so trying again never deletes twice', async () => {
+    const sent = mount('/users', { refuse: ['u-grace'] });
+    const deletes = () =>
+      sent.filter((body) => (body.query ?? '').includes('delete_donat_auth_user_by_pk(')).map((body) => body.variables.id);
+    const frame = await table();
+    await waitFor(() => expect(within(frame).getByText('Grace Hopper')).toBeDefined(), { timeout: 5000 });
+    fireEvent.click(within(frame).getByRole('checkbox', { name: 'Select every row on this page' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByTestId('delete-dialog');
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: '2 users' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete 2 users' }));
+
+    expect((await within(dialog).findByTestId('delete-dialog-error')).textContent).toContain('1 of 2 were deleted before it');
+    expect(deletes()).toEqual(['u-ada', 'u-grace']);
+    // What is left, and only that, is named, counted and asked for.
+    const doomed = within(dialog).getByRole('list', { name: 'The user to delete' });
+    expect(within(doomed).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Grace Hopper']);
+    const again = within(dialog).getByRole('button', { name: 'Delete user' });
+    expect(again).toBeDisabled();
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'Grace Hopper' } });
+    fireEvent.click(again);
+
+    await waitFor(() => expect(deletes()).toEqual(['u-ada', 'u-grace', 'u-grace']));
+  });
 });
 
 describe('a list on a phone (invitations)', () => {
@@ -318,6 +351,24 @@ describe('a record', () => {
     const row = within(card).getByText('Password recovery').closest('tr') as HTMLElement;
     fireEvent.click(row);
     await waitFor(() => expect(location()).toBe(`/invitations/${INVITATION.id}`));
+  });
+
+  /**
+   * Regression: the route reused the record page, so the Invitations tab
+   * stayed chosen on the invitation, which has no such tab — no tab, no panel.
+   */
+  it('opens a row followed from a related tab on its overview, never on a tab it does not have', async () => {
+    mount('/users/u-ada');
+    fireEvent.click(await screen.findByRole('tab', { name: 'Invitations' }, { timeout: 5000 }));
+    const panel = await screen.findByRole('tabpanel');
+    const row = (await within(panel).findByText('Password recovery')).closest('tr') as HTMLElement;
+    fireEvent.click(row);
+
+    await waitFor(() => expect(location()).toBe(`/invitations/${INVITATION.id}`));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute('aria-selected', 'true'), {
+      timeout: 5000,
+    });
+    expect(screen.getByRole('tabpanel')).toBeDefined();
   });
 
   it('says a record that is not there is not there, with a way back', async () => {
