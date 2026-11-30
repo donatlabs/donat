@@ -1790,7 +1790,10 @@ async fn run() -> anyhow::Result<()> {
     {
         use donat_server::connect;
         app = app
-            .route("/connect/{upstream}", bounded(get(connect::start)))
+            .route(
+                "/connect/{upstream}",
+                bounded(get(connect::ask)).merge(small(post(connect::start))),
+            )
             .route(
                 "/connect/{upstream}/callback",
                 bounded(get(connect::callback)),
@@ -2286,12 +2289,25 @@ fn serve_session_problems(metadata_dir: &Path) -> Vec<String> {
     let prefix = "serve would refuse to start";
     match donat_server::session_resolution::SessionResolution::from_env() {
         Err(error) => vec![format!("{prefix}: {error}")],
-        Ok(sessions) => donat_metadata::load_metadata_dir(metadata_dir)
-            .ok()
-            .and_then(|metadata| sessions.refusal_for(&metadata))
-            .map(|problem| format!("{prefix}: {problem}"))
-            .into_iter()
-            .collect(),
+        Ok(sessions) => {
+            let Ok(metadata) = donat_metadata::load_metadata_dir(metadata_dir) else {
+                return Vec::new();
+            };
+            sessions
+                .refusal_for(&metadata)
+                // A person connecting their own upstream account needs the
+                // engine's own login and its own callback (ADR
+                // api-surfaces/033); `serve` refuses without them.
+                .or_else(|| {
+                    donat_server::connect::boot_problem(
+                        &metadata,
+                        sessions.auth.as_ref().map(|auth| &auth.config),
+                    )
+                })
+                .map(|problem| format!("{prefix}: {problem}"))
+                .into_iter()
+                .collect()
+        }
     }
 }
 

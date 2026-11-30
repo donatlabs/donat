@@ -1034,9 +1034,10 @@ should have to run a command per person — add `connect: person` beside
 `holder: person` (leave `person:` at its default). It needs the engine's own
 sign-in (`DONAT_AUTH_PUBLIC_URL`, `DONAT_AUTH_SESSION_KEY`), and the
 `redirect_uri` registered at the provider must be
-`<DONAT_AUTH_PUBLIC_URL>/connect/jira/callback`; the engine refuses to start
-otherwise. A signed-in person then connects at `<public URL>/connect/jira`
-(the panel's Servers screen links it), an agent whose client supports URL
+`<DONAT_AUTH_PUBLIC_URL>/connect/jira/callback`; `donat validate` and the
+engine refuse otherwise. A signed-in person then connects from
+`<public URL>/connect/jira`, which asks them to confirm on the panel's Servers
+screen before anything starts, an agent whose client supports URL
 elicitation is asked to send them there, and each person can disconnect only
 their own account. Leave `connect` out and connecting stays an operator's
 `--holder` command.

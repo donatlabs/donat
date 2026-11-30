@@ -5,17 +5,28 @@
 //! by each person, signed in to the engine in their browser, instead of by an
 //! operator running `donat connector authorize --holder` for them:
 //!
-//! - `GET /connect/<upstream>` starts an authorization **for whoever is signed
-//!   in** — person and tenant read from the engine's own session, the way a
-//!   call reads them; nothing in the URL names either — and sends the browser
-//!   to the provider with PKCE (S256) and a fresh `state`.
+//! - `GET /connect/<upstream>` writes nothing. It is the address an agent's
+//!   client sends its person to (URL-mode elicitation): signed in, the browser
+//!   is sent on to the panel's page that names the person and the upstream and
+//!   asks them to confirm; nobody signed in is sent to sign in, and back.
+//! - `POST /connect/<upstream>`, the form on that page, starts the
+//!   authorization **for whoever is signed in** — person and tenant read from
+//!   the engine's own session, the way a call reads them — from a page on this
+//!   origin only. One flow per person and upstream is pending at a time. The
+//!   browser goes to the provider with PKCE (S256) and a fresh `state`.
 //! - `GET /connect/<upstream>/callback` finishes it: the `state` must be one
 //!   issued to the person signed in now, for this upstream, unused and under
 //!   ten minutes old. The code is exchanged with the verifier kept for it, and
 //!   the token is stored for that person — the row the operator's command
 //!   would write, through the same function.
 //! - `POST /connect/<upstream>/disconnect` removes the signed-in person's own
-//!   row, from a page on this origin only.
+//!   row, from a page on this origin only, after telling the provider when it
+//!   publishes a revocation endpoint.
+//!
+//! Starting is a POST from a page that names the person because a GET that
+//! started a flow could be fired by any site at a signed-in visitor: with a
+//! provider that skips consent, a stranger's account could be bound to their
+//! calls, or a person who disconnected on purpose silently reconnected.
 //!
 //! What these routes can write is one row whose holder is the signed-in
 //! person, at the provider, client, scopes and redirect the deployment
@@ -54,8 +65,16 @@ pub const PENDING_MINUTES: i64 = 10;
 /// How long a token exchange or a database checkout of these routes gets.
 const BUDGET: Duration = Duration::from_secs(30);
 
+/// How long telling the provider about a disconnection may take: it is a
+/// courtesy, and the row goes either way.
+const REVOCATION_BUDGET: Duration = Duration::from_secs(10);
+
 /// The panel screen a finished or refused connection lands on.
 const SERVERS_SCREEN: &str = "/agent/servers";
+
+/// The name a refusal no signed-in person caused is counted under, per
+/// client network, before it is journaled.
+const JOURNAL_ROUTE: &str = "connect";
 
 /// Whether any upstream lets a person connect their own account — and so
 /// whether the routes are mounted at all.
@@ -73,7 +92,7 @@ fn connected_by_person(upstream: &McpUpstream) -> bool {
 /// Why the deployment may not start as configured: a `connect: person`
 /// upstream needs the engine's own sign-in — the browser session the routes
 /// read the person from — and must have registered the engine's own callback
-/// with the provider as its redirect.
+/// with the provider as its redirect. `donat validate` says the same.
 pub fn boot_problem(metadata: &Metadata, auth: Option<&crate::auth::AuthConfig>) -> Option<String> {
     for upstream in metadata.mcp.upstreams.iter() {
         let Some(oauth2) = upstream
@@ -130,6 +149,18 @@ async fn signed_in(state: &SharedState, headers: &HeaderMap) -> Option<crate::au
     }
 }
 
+/// Whether the request says it came from a page on this deployment: an
+/// `Origin` naming the engine's public URL, exactly.
+fn from_this_origin(state: &SharedState, headers: &HeaderMap) -> bool {
+    let Some(auth) = state.auth.as_ref() else {
+        return false;
+    };
+    headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        == Some(auth.config.public_url.as_str())
+}
+
 /// The holder the signed-in person is at `upstream`: their id and tenant, read
 /// from their session exactly as a call reads them.
 async fn holder(
@@ -159,10 +190,17 @@ fn see_other(location: &str) -> Response {
         .into_response()
 }
 
-/// The panel's Servers screen, saying how a connection ended.
+/// The panel's Servers screen, with one `key=value` of what happened.
 fn to_servers(key: &str, value: &str) -> Response {
     let value: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
     see_other(&format!("{SERVERS_SCREEN}?{key}={value}"))
+}
+
+/// Sign in, then come back to the start of connecting `upstream`.
+fn to_sign_in(upstream: &str) -> Response {
+    let back: String =
+        url::form_urlencoded::byte_serialize(connect_path(upstream).as_bytes()).collect();
+    see_other(&format!("/login?redirect={back}"))
 }
 
 fn not_found() -> Response {
@@ -178,27 +216,61 @@ fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
         .into_response()
 }
 
-/// One journal row, with no token, code or state in it.
-fn record(
-    state: &SharedState,
-    kind: Kind,
-    own: Option<&crate::auth::OwnSession>,
+/// Who a step is journaled under: the person signed in, if anybody; else the
+/// client network a refusal nobody signed in caused is counted against.
+struct Caller {
+    own: Option<crate::auth::OwnSession>,
     address: Option<String>,
-    detail: serde_json::Value,
-) {
-    let mut event = Event::new(kind).detail(detail);
-    if let Some(own) = own {
-        event = event.user(&own.user_id);
-    }
-    if let Some(address) = address {
-        event = event.address(address);
-    }
-    journal::record(state, event);
 }
 
-fn address(state: &SharedState, headers: &HeaderMap, peer: SocketAddr) -> Option<String> {
-    let auth = state.auth.as_ref()?;
-    Some(crate::auth::client_address(&auth.config, headers, peer))
+impl Caller {
+    async fn of(state: &SharedState, headers: &HeaderMap, peer: SocketAddr) -> Self {
+        Caller {
+            own: signed_in(state, headers).await,
+            address: state
+                .auth
+                .as_ref()
+                .map(|auth| crate::auth::client_address(&auth.config, headers, peer)),
+        }
+    }
+
+    /// One journal row, with no token, code or state in it. A refusal no
+    /// signed-in person caused is journaled a bounded number of times per
+    /// client network ([`crate::auth::Auth::may_journal_anonymous`]), as the
+    /// login journals a refused sign-in: anybody can cause one, as often as
+    /// they like.
+    fn record(&self, state: &SharedState, kind: Kind, detail: serde_json::Value) {
+        if self.own.is_none() {
+            let network = self
+                .address
+                .as_deref()
+                .map(crate::auth::client_network)
+                .unwrap_or_default();
+            let allowed = state
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.may_journal_anonymous(JOURNAL_ROUTE, &network));
+            if !allowed {
+                return;
+            }
+        }
+        let mut event = Event::new(kind).detail(detail);
+        if let Some(own) = &self.own {
+            event = event.user(&own.user_id);
+        }
+        if let Some(address) = &self.address {
+            event = event.address(address.clone());
+        }
+        journal::record(state, event);
+    }
+
+    fn refused(&self, state: &SharedState, upstream: &str, step: &str, reason: &str) {
+        self.record(
+            state,
+            Kind::UpstreamConnectRefused,
+            json!({ "upstream": upstream, "step": step, "reason": reason }),
+        );
+    }
 }
 
 /// What a pending connection's verifier is sealed under: the upstream, the
@@ -233,17 +305,27 @@ async fn checkout(runtime: &CredentialRuntime) -> Option<deadpool_postgres::Clie
         .ok()
 }
 
-/// Remove the pending connections that can no longer finish.
-async fn sweep(client: &deadpool_postgres::Client) -> Result<u64, tokio_postgres::Error> {
-    client
-        .execute(
-            "DELETE FROM donat.upstream_connect WHERE expires_at <= now()",
-            &[],
-        )
-        .await
+/// `GET /connect/{upstream}`: writes nothing. Signed in, on to the panel's
+/// page that asks the person to confirm; nobody signed in, to sign in first.
+pub async fn ask(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(upstream): Path<String>,
+) -> Response {
+    if target(&state, &upstream).await.is_none() {
+        return not_found();
+    }
+    let caller = Caller::of(&state, &headers, peer).await;
+    if caller.own.is_none() {
+        caller.refused(&state, &upstream, "ask", "signed_out");
+        return to_sign_in(&upstream);
+    }
+    to_servers("confirm", &upstream)
 }
 
-/// `GET /connect/{upstream}`.
+/// `POST /connect/{upstream}`: start connecting, for the person signed in,
+/// from a page on this origin.
 pub async fn start(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -253,36 +335,30 @@ pub async fn start(
     let Some(runtime) = target(&state, &upstream).await else {
         return not_found();
     };
-    let address = address(&state, &headers, peer);
-    let Some(own) = signed_in(&state, &headers).await else {
-        record(
-            &state,
-            Kind::UpstreamConnectRefused,
-            None,
-            address,
-            json!({ "upstream": upstream, "step": "start", "reason": "signed_out" }),
+    let caller = Caller::of(&state, &headers, peer).await;
+    if !from_this_origin(&state, &headers) {
+        caller.refused(&state, &upstream, "start", "cross_origin");
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "cross_origin",
+            "connect from a page on this deployment",
         );
-        let back: String =
-            url::form_urlencoded::byte_serialize(connect_path(&upstream).as_bytes()).collect();
-        return see_other(&format!("/login?redirect={back}"));
+    }
+    let Some(own) = caller.own.as_ref() else {
+        caller.refused(&state, &upstream, "start", "signed_out");
+        return to_sign_in(&upstream);
     };
     let refused = |reason: &str| {
-        record(
-            &state,
-            Kind::UpstreamConnectRefused,
-            Some(&own),
-            address.clone(),
-            json!({ "upstream": upstream, "step": "start", "reason": reason }),
-        );
+        caller.refused(&state, &upstream, "start", reason);
         to_servers("connect_error", reason)
     };
-    let Some(holder) = holder(&state, &runtime, &upstream, &own).await else {
+    let Some(holder) = holder(&state, &runtime, &upstream, own).await else {
         return refused("not_a_person");
     };
     let Some(declaration) = runtime.declaration(&upstream) else {
         return not_found();
     };
-    let Some(client) = checkout(&runtime).await else {
+    let Some(mut client) = checkout(&runtime).await else {
         return refused("unavailable");
     };
     let request = authorize::begin(declaration);
@@ -292,9 +368,19 @@ pub async fn start(
         request.verifier().as_bytes(),
     );
     let (holder_tenant, person) = holder.columns();
+    // One pending flow per person and upstream: starting again replaces the
+    // one before, in the transaction that writes the new one.
     let written = async {
-        sweep(&client).await?;
-        client
+        let transaction = client.transaction().await?;
+        transaction
+            .execute(
+                "DELETE FROM donat.upstream_connect
+                 WHERE expires_at <= now()
+                    OR (source = $1 AND upstream = $2 AND holder = $3 AND holder_tenant = $4)",
+                &[&runtime.source(), &upstream, &person, &holder_tenant],
+            )
+            .await?;
+        transaction
             .execute(
                 "INSERT INTO donat.upstream_connect
                    (state_hash, source, upstream, holder, holder_tenant, verifier, expires_at)
@@ -309,17 +395,16 @@ pub async fn start(
                     &(PENDING_MINUTES as i32),
                 ],
             )
-            .await
+            .await?;
+        transaction.commit().await
     }
     .await;
     if written.is_err() {
         return refused("unavailable");
     }
-    record(
+    caller.record(
         &state,
         Kind::UpstreamConnectStarted,
-        Some(&own),
-        address,
         json!({ "upstream": upstream }),
     );
     see_other(&request.url)
@@ -344,19 +429,12 @@ pub async fn callback(
     let Some(runtime) = target(&state, &upstream).await else {
         return not_found();
     };
-    let address = address(&state, &headers, peer);
-    let own = signed_in(&state, &headers).await;
+    let caller = Caller::of(&state, &headers, peer).await;
     let refused = |reason: &str| {
-        record(
-            &state,
-            Kind::UpstreamConnectRefused,
-            own.as_ref(),
-            address.clone(),
-            json!({ "upstream": upstream, "step": "callback", "reason": reason }),
-        );
+        caller.refused(&state, &upstream, "callback", reason);
         to_servers("connect_error", reason)
     };
-    let Some(signed) = own.as_ref() else {
+    let Some(signed) = caller.own.as_ref() else {
         return refused("signed_out");
     };
     let Some(holder) = holder(&state, &runtime, &upstream, signed).await else {
@@ -377,7 +455,12 @@ pub async fn callback(
     // issued to, for this upstream, in time: another person presenting it
     // reads nothing and spends nothing.
     let pending = async {
-        sweep(&client).await?;
+        client
+            .execute(
+                "DELETE FROM donat.upstream_connect WHERE expires_at <= now()",
+                &[],
+            )
+            .await?;
         client
             .query_opt(
                 "DELETE FROM donat.upstream_connect
@@ -430,11 +513,9 @@ pub async fn callback(
     .await;
     match written {
         Ok(_) => {
-            record(
+            caller.record(
                 &state,
                 Kind::UpstreamConnected,
-                own.as_ref(),
-                address,
                 json!({ "upstream": upstream }),
             );
             to_servers("connected", &upstream)
@@ -460,51 +541,27 @@ pub async fn disconnect(
     let Some(runtime) = target(&state, &upstream).await else {
         return not_found();
     };
-    let Some(auth) = state.auth.as_ref() else {
-        return not_found();
-    };
-    let address = address(&state, &headers, peer);
+    let caller = Caller::of(&state, &headers, peer).await;
     // A page on this origin, and saying so: a request that names no origin,
     // or another, is not the person's own screen.
-    let origin = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok());
-    if origin != Some(auth.config.public_url.as_str()) {
-        record(
-            &state,
-            Kind::UpstreamConnectRefused,
-            None,
-            address,
-            json!({ "upstream": upstream, "step": "disconnect", "reason": "cross_origin" }),
-        );
+    if !from_this_origin(&state, &headers) {
+        caller.refused(&state, &upstream, "disconnect", "cross_origin");
         return refusal(
             StatusCode::FORBIDDEN,
             "cross_origin",
             "disconnect from a page on this deployment",
         );
     }
-    let Some(own) = signed_in(&state, &headers).await else {
-        record(
-            &state,
-            Kind::UpstreamConnectRefused,
-            None,
-            address,
-            json!({ "upstream": upstream, "step": "disconnect", "reason": "signed_out" }),
-        );
+    let Some(own) = caller.own.as_ref() else {
+        caller.refused(&state, &upstream, "disconnect", "signed_out");
         return refusal(
             StatusCode::UNAUTHORIZED,
             "not_signed_in",
             "sign in to disconnect your account",
         );
     };
-    let Some(holder) = holder(&state, &runtime, &upstream, &own).await else {
-        record(
-            &state,
-            Kind::UpstreamConnectRefused,
-            Some(&own),
-            address,
-            json!({ "upstream": upstream, "step": "disconnect", "reason": "not_a_person" }),
-        );
+    let Some(holder) = holder(&state, &runtime, &upstream, own).await else {
+        caller.refused(&state, &upstream, "disconnect", "not_a_person");
         return refusal(
             StatusCode::FORBIDDEN,
             "not_a_person",
@@ -518,6 +575,7 @@ pub async fn disconnect(
             "the credential store could not be reached",
         );
     };
+    revoke_at_provider(&runtime, &client, &upstream, &holder).await;
     let (holder_tenant, person) = holder.columns();
     match store::delete_holder(
         &**client,
@@ -530,11 +588,9 @@ pub async fn disconnect(
     .await
     {
         Ok(removed) => {
-            record(
+            caller.record(
                 &state,
                 Kind::UpstreamDisconnected,
-                Some(&own),
-                address,
                 json!({ "upstream": upstream, "removed": removed }),
             );
             StatusCode::NO_CONTENT.into_response()
@@ -544,6 +600,53 @@ pub async fn disconnect(
             "unavailable",
             "the credential store could not be reached",
         ),
+    }
+}
+
+/// Tell the provider the person's refresh token is no longer wanted, when it
+/// publishes a revocation endpoint — best-effort, bounded, and before the row
+/// goes, as `donat connector credentials revoke` does. Nothing here can keep
+/// the row: a provider that refuses or does not answer is the provider's to
+/// expire.
+async fn revoke_at_provider(
+    runtime: &CredentialRuntime,
+    client: &tokio_postgres::Client,
+    upstream: &str,
+    holder: &Holder,
+) {
+    let Some(declaration) = runtime
+        .declaration(upstream)
+        .filter(|declaration| declaration.revocation_endpoint.is_some())
+    else {
+        return;
+    };
+    let (holder_tenant, person) = holder.columns();
+    let Ok(subjects) = store::subjects_of(
+        client,
+        runtime.source(),
+        CREDENTIAL_CONNECTOR,
+        upstream,
+        holder_tenant,
+        person,
+    )
+    .await
+    else {
+        return;
+    };
+    for subject in subjects {
+        let identity = declaration.identity_for(&subject, holder);
+        let Ok(Some(row)) = store::read(client, &identity).await else {
+            continue;
+        };
+        let Some(sealed) = row.refresh_token_sealed.as_ref() else {
+            continue;
+        };
+        let Ok(token) = runtime.key().open(&identity, sealed) else {
+            continue;
+        };
+        if let Ok(token) = token.expose_str() {
+            let _ = authorize::revoke_at_provider(declaration, token, REVOCATION_BUDGET).await;
+        }
     }
 }
 

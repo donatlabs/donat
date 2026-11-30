@@ -414,16 +414,31 @@ pub async fn complete_for(
         .await
         .map_err(|error| AuthorizeError::Store(error.to_string()))?;
 
-    // The last check, and the only one that needs the database: this instance
-    // must not already belong to another provider account. `store::upsert`
-    // keys on the subject, so approving as a different account would insert
-    // rather than replace, print `authorized`, and leave every activity on the
-    // instance failing `credential_ambiguous` from then on. Nothing has been
-    // written at this point, so the refusal still leaves the database as it
-    // found it. (Two `authorize` runs racing each other would both read an
-    // empty table; this is a deploy-time command an operator runs at a
-    // terminal, and the request path refuses the outcome either way.)
+    // The last check, and the only one that needs the database: this holder
+    // must not already hold another provider account at this instance.
+    // `store::upsert` keys on the subject, so approving as a different account
+    // would insert rather than replace, report success, and leave every call
+    // for the holder failing `credential_ambiguous` from then on. Nothing has
+    // been written at this point, so the refusal still leaves the database as
+    // it found it.
+    //
+    // Two completions for one holder can race — an operator's terminal, and
+    // since ADR api-surfaces/033 two browser tabs of one person finishing two
+    // flows at once. Under READ COMMITTED both would read an empty set and
+    // both insert, so the check and the write are serialized per holder by a
+    // transaction-scoped advisory lock on the row's key: the second waits,
+    // then reads the first one's row and is refused.
     let (holder_tenant, holder_name) = holder.columns();
+    transaction
+        .execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&format!(
+                "donat.connector_credential\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{holder_tenant}\u{1f}{holder_name}",
+                declaration.source, declaration.connector, declaration.instance
+            )],
+        )
+        .await
+        .map_err(|error| AuthorizeError::Store(error.to_string()))?;
     let stored = store::subjects_of(
         &transaction,
         &declaration.source,

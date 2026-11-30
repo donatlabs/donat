@@ -70,6 +70,24 @@ fn respond(mut stream: std::net::TcpStream, status: &str, extra: &str, body: &st
 pub(crate) struct TokenEndpoint {
     pub(crate) url: String,
     pub(crate) grants: Arc<Mutex<Vec<(String, String)>>>,
+    /// For a code named here, what its exchange must prove:
+    /// `(code_challenge, redirect_uri)`. The endpoint refuses it with
+    /// `invalid_grant` unless BASE64URL(SHA-256(code_verifier)) is the
+    /// challenge and the redirect is the one the flow started with — as a
+    /// provider checks PKCE (RFC 7636 §4.6).
+    pub(crate) expected: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
+    /// The codes whose exchange proved both.
+    pub(crate) proven: Arc<Mutex<Vec<String>>>,
+}
+
+impl TokenEndpoint {
+    /// Hold the exchange of `code` to `challenge` and `redirect_uri`.
+    pub(crate) fn expect(&self, code: &str, challenge: &str, redirect_uri: &str) {
+        self.expected.lock().unwrap().insert(
+            code.to_string(),
+            (challenge.to_string(), redirect_uri.to_string()),
+        );
+    }
 }
 
 pub(crate) fn token_endpoint() -> TokenEndpoint {
@@ -77,6 +95,10 @@ pub(crate) fn token_endpoint() -> TokenEndpoint {
     let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
     let grants: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let record = grants.clone();
+    let expected: Arc<Mutex<std::collections::HashMap<String, (String, String)>>> = Arc::default();
+    let expectations = expected.clone();
+    let proven: Arc<Mutex<Vec<String>>> = Arc::default();
+    let proofs = proven.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -94,6 +116,24 @@ pub(crate) fn token_endpoint() -> TokenEndpoint {
             let answer = match grant_type.as_str() {
                 "authorization_code" => {
                     let code = field("code");
+                    if let Some((challenge, redirect)) =
+                        expectations.lock().unwrap().get(&code).cloned()
+                    {
+                        use base64::Engine as _;
+                        use sha2::Digest as _;
+                        let computed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .encode(sha2::Sha256::digest(field("code_verifier").as_bytes()));
+                        if computed != challenge || field("redirect_uri") != redirect {
+                            respond(
+                                stream,
+                                "400 Bad Request",
+                                "",
+                                r#"{"error":"invalid_grant"}"#,
+                            );
+                            continue;
+                        }
+                        proofs.lock().unwrap().push(code.clone());
+                    }
                     record
                         .lock()
                         .unwrap()
@@ -123,6 +163,16 @@ pub(crate) fn token_endpoint() -> TokenEndpoint {
                         "scope": "read",
                     })
                 }
+                // A revocation (RFC 7009) names the token it ends; recorded
+                // as `("revoke", token)`.
+                "" if !field("token").is_empty() => {
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(("revoke".to_string(), field("token")));
+                    respond(stream, "200 OK", "", "");
+                    continue;
+                }
                 _ => {
                     respond(
                         stream,
@@ -136,7 +186,12 @@ pub(crate) fn token_endpoint() -> TokenEndpoint {
             respond(stream, "200 OK", "", &answer.to_string());
         }
     });
-    TokenEndpoint { url, grants }
+    TokenEndpoint {
+        url,
+        grants,
+        expected,
+        proven,
+    }
 }
 
 pub(crate) fn url_form(body: &str) -> Vec<(String, String)> {
@@ -813,7 +868,7 @@ fn a_deployment_held_upstream_without_a_credential_does_not_start() {
 /// Start the engine on `dir` against `db`, with unauthenticated requests
 /// running as `unauthorized_role`, wait for it to give up, and return what
 /// it said.
-fn refused_boot(dir: &Path, db: &str, unauthorized_role: &str, label: &str) -> String {
+pub(crate) fn refused_boot(dir: &Path, db: &str, unauthorized_role: &str, label: &str) -> String {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -946,12 +1001,12 @@ fn a_database_migrated_before_holders_is_refused_by_validate_and_boot() {
         .expect("drop the database");
 }
 
-const TENANTED_TABLES: &str = "
+pub(crate) const TENANTED_TABLES: &str = "
 CREATE TABLE shop (id TEXT PRIMARY KEY, status TEXT NOT NULL);
 INSERT INTO shop VALUES ('alpha', 'active'), ('beta', 'active');
 ";
 
-const TENANCY: &str = "\
+pub(crate) const TENANCY: &str = "\
 source: default
 variable: X-Donat-Tenant-Id
 key: tenant_id

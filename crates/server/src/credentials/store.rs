@@ -399,23 +399,25 @@ pub async fn delete_holder<C: GenericClient>(
         .await
 }
 
-/// The instances among `instances` one holder has a usable credential for —
-/// what `describe_upstreams` says of a person's own accounts, in one statement.
-pub async fn connected_instances<C: GenericClient>(
+/// The instances among `instances` one holder has a usable credential for,
+/// each with the provider account (`subject`) it is — what
+/// `describe_upstreams` says of a person's own accounts, in one statement.
+pub async fn connected_accounts<C: GenericClient>(
     client: &C,
     source: &str,
     connector: &str,
     instances: &[String],
     holder_tenant: &str,
     holder: &str,
-) -> Result<Vec<String>, tokio_postgres::Error> {
+) -> Result<Vec<(String, String)>, tokio_postgres::Error> {
     let rows = client
         .query(
-            "SELECT DISTINCT instance FROM donat.connector_credential
+            "SELECT instance, subject FROM donat.connector_credential
              WHERE source = $1 AND connector = $2 AND instance = ANY($3)
-               AND holder_tenant = $4 AND holder = $5 AND unusable_reason IS NULL",
+               AND holder_tenant = $4 AND holder = $5 AND unusable_reason IS NULL
+             ORDER BY instance, subject",
             &[&source, &connector, &instances, &holder_tenant, &holder],
         )
         .await?;
-    Ok(rows.iter().map(|row| row.get(0)).collect())
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
