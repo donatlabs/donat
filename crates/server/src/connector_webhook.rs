@@ -164,3 +164,128 @@ pub async fn receive(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::{body::Body, http::HeaderMap, http::HeaderValue, http::Request};
+    use hmac::{Hmac, Mac};
+    use tower::ServiceExt;
+
+    use crate::state::{AppState, Engine, SharedState};
+
+    // Named for this test alone: the secret store is the process's.
+    const API_KEY_ENV: &str = "ROTATION_WEBHOOK_TEST_API_KEY";
+    const WEBHOOK_SECRET_ENV: &str = "ROTATION_WEBHOOK_TEST_SECRET";
+    const FIRST: &str = "whsec_rotation_first";
+    const SECOND: &str = "whsec_rotation_second";
+
+    fn state() -> SharedState {
+        // SAFETY: variables no other test reads.
+        unsafe {
+            std::env::set_var(API_KEY_ENV, "sk_test_rotation_key");
+            std::env::set_var(WEBHOOK_SECRET_ENV, FIRST);
+        }
+        let metadata: donat_metadata::Metadata = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "sources": [{ "name": "default", "kind": "postgres", "configuration": {} }],
+            "connectors": [{
+                "name": "payments",
+                "module": "stripe",
+                "config": {
+                    "endpoint_identity": "stripe_rotation_test",
+                    "credential_identity": "stripe_rotation_credential",
+                    "secret_key": { "value_from_env": API_KEY_ENV },
+                    "webhook_secret": { "value_from_env": WEBHOOK_SECRET_ENV },
+                    "api_version": "2026-07-27"
+                },
+                "operations": [{
+                    "name": "checkout.create_session",
+                    "capacity": {
+                        "max_in_flight": 1,
+                        "rate_limit": { "permits": 1, "per": "1s", "burst": 1 }
+                    }
+                }]
+            }]
+        }))
+        .expect("metadata deserializes");
+        let connectors = Arc::new(
+            crate::connectors::ConnectorRegistry::build(&metadata).expect("the instance compiles"),
+        );
+        Arc::new(AppState {
+            rate_limiter: Default::default(),
+            call_journal: Default::default(),
+            engine: tokio::sync::RwLock::new(Arc::new(
+                Engine::bootstrap_checked(metadata).expect("the engine compiles"),
+            )),
+            connectors,
+            default_url: "postgres://unused".to_owned(),
+            unauthorized_role: None,
+            auth: None,
+            stringify_numerics: false,
+            infer_function_permissions: true,
+            jwt: None,
+            auth_hook: None,
+            http: reqwest::Client::new(),
+            allowlist_enabled: false,
+            subscription_permits: Arc::new(tokio::sync::Semaphore::new(1_000)),
+            subscription_poll_permits: Arc::new(tokio::sync::Semaphore::new(16)),
+            storage: Arc::new(donat_storage::StorageRegistry::default()),
+            external_base_url: String::new(),
+        })
+    }
+
+    fn signed(secret: &str, body: &[u8]) -> HeaderMap {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{timestamp}.").as_bytes());
+        mac.update(body);
+        let signature = mac.finalize().into_bytes();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "stripe-signature",
+            HeaderValue::from_str(&format!("t={timestamp},v1={signature:x}")).unwrap(),
+        );
+        headers
+    }
+
+    async fn deliver(state: SharedState, headers: HeaderMap, body: &[u8]) -> u16 {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/connectors/payments/webhooks")
+            .body(Body::from(body.to_vec()))
+            .unwrap();
+        *request.headers_mut() = headers;
+        super::router()
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    /// ADR operations/014: once the signing secret is rotated, the next
+    /// delivery is verified with the new one and refused with the old. A
+    /// verified delivery here is `503`: no Process takes it in yet.
+    #[tokio::test]
+    async fn a_rotated_signing_secret_verifies_the_next_delivery() {
+        let state = state();
+        let body = br#"{"id":"evt_rotation","type":"checkout.session.completed","data":{"object":{"object":"checkout.session","id":"cs_rotation","client_reference_id":"00000000-0000-4000-8000-000000000042","payment_status":"paid"}}}"#;
+        assert_eq!(deliver(state.clone(), signed(FIRST, body), body).await, 503);
+        assert!(crate::secrets::refresh::store().record(
+            WEBHOOK_SECRET_ENV,
+            SECOND.into(),
+            Some(FIRST)
+        ));
+        assert_eq!(
+            deliver(state.clone(), signed(SECOND, body), body).await,
+            503
+        );
+        assert_eq!(deliver(state, signed(FIRST, body), body).await, 400);
+    }
+}

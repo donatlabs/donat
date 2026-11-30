@@ -377,6 +377,9 @@ pub struct Exporter {
     /// refresh loop holds its latest value under: sent with that value when
     /// there is one (ADR operations/014).
     refreshed: Vec<(reqwest::header::HeaderName, String)>,
+    /// Variable → the rotation already warned about as unsendable, so a bad
+    /// value is said once, not on every push.
+    unsendable_warned: std::sync::Mutex<BTreeMap<String, u64>>,
     resource: encode::Resource,
 }
 
@@ -406,6 +409,7 @@ impl Exporter {
             traces_url: format!("{}/v1/traces", config.endpoint),
             headers,
             refreshed,
+            unsendable_warned: Default::default(),
             resource: encode::Resource {
                 service_name: config.service_name.clone(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
@@ -415,12 +419,14 @@ impl Exporter {
 
     /// The headers one push sends: as read at start-up, with each one read
     /// from a secret reference replaced by the value the refresh loop last
-    /// read. A value that cannot be sent as a header keeps the last one that
-    /// could, and says so naming the header.
+    /// read. A value that cannot be sent as a header is not sent: the value
+    /// read at start-up is, and the log says so once per rotation, naming the
+    /// header.
     fn headers_now(&self) -> reqwest::header::HeaderMap {
         let mut headers = self.headers.clone();
+        let store = secrets::refresh::store();
         for (name, variable) in &self.refreshed {
-            let Some(value) = secrets::refresh::store().get(variable) else {
+            let Some(value) = store.get(variable) else {
                 continue;
             };
             match reqwest::header::HeaderValue::from_str(&value) {
@@ -429,7 +435,14 @@ impl Exporter {
                     headers.insert(name.clone(), value);
                 }
                 Err(_) => {
-                    tracing::warn!(target: "donat::otlp", header = %name, "the value read again for this header cannot be sent as one (a line break or other control character); the value read at start-up is sent");
+                    let version = store.version(variable);
+                    let mut warned = self
+                        .unsendable_warned
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if warned.insert(variable.clone(), version) != Some(version) {
+                        tracing::warn!(target: "donat::otlp", header = %name, "the value read again for this header cannot be sent as one (a line break or other control character); the value read at start-up is sent");
+                    }
                 }
             }
         }
@@ -837,5 +850,57 @@ mod tests {
         resolve_headers(&mut config, &env(&[])).await.unwrap();
         assert_eq!(config.headers[0].1, "Bearer abc");
         assert!(Exporter::new(&config).is_ok());
+    }
+
+    /// ADR operations/014: a header read from a secret reference is sent with
+    /// the value the refresh loop last read; a plain header never changes,
+    /// and a value no header can carry is not sent.
+    #[test]
+    fn a_push_sends_the_value_last_read_for_a_header_that_was_a_reference() {
+        // Named for this test alone: the store is the process's.
+        let config = OtlpConfig {
+            endpoint: "http://collector:4318".into(),
+            headers: vec![
+                ("x-rotation-unit-test".into(), "Bearer first".into()),
+                ("x-plain".into(), "fixed".into()),
+            ],
+            header_references: BTreeMap::from([(
+                "x-rotation-unit-test".to_string(),
+                "vault://secret/otlp#key".to_string(),
+            )]),
+            service_name: "donat".into(),
+            interval: Duration::from_secs(30),
+            propagate: true,
+        };
+        let variable = header_variable("x-rotation-unit-test");
+        assert_eq!(
+            config.refreshable_headers(),
+            [(
+                variable.clone(),
+                "vault://secret/otlp#key".to_string(),
+                "Bearer first".to_string()
+            )]
+        );
+        let exporter = Exporter::new(&config).unwrap();
+        let sent = |exporter: &Exporter| {
+            let headers = exporter.headers_now();
+            (
+                headers["x-rotation-unit-test"]
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+                headers["x-plain"].to_str().unwrap().to_string(),
+            )
+        };
+        assert_eq!(sent(&exporter), ("Bearer first".into(), "fixed".into()));
+
+        let store = secrets::refresh::store();
+        store.seed(&variable, "Bearer first".into());
+        assert!(store.record(&variable, "Bearer second".into(), Some("Bearer first")));
+        assert_eq!(sent(&exporter), ("Bearer second".into(), "fixed".into()));
+        assert!(exporter.headers_now()["x-rotation-unit-test"].is_sensitive());
+
+        assert!(store.record(&variable, "bad\nvalue".into(), Some("Bearer second")));
+        assert_eq!(sent(&exporter), ("Bearer first".into(), "fixed".into()));
     }
 }

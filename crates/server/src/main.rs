@@ -1793,6 +1793,7 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
             }
             donat_server::secrets::refresh::spawn(
                 references,
+                read_once.into_iter().collect(),
                 interval,
                 shutdown.stopping.clone(),
                 &workers,

@@ -61,8 +61,9 @@ answer of each reference it holds.
   0, so the first failure is an increase a rule sees. Labels are variable
   names, which the deployment declares: bounded.
 - A Vault token a pass logged in for (AppRole, Kubernetes) is revoked when the
-  pass ends (`auth/token/revoke-self`, best effort). Without it a loop running
-  every few minutes would leave thousands of live tokens per day in Vault until
+  pass ends (`auth/token/revoke-self`, best effort) — except a pass a stop
+  abandons, whose token lives until its TTL. Without it a loop running every
+  few minutes would leave thousands of live tokens per day in Vault until
   their TTL. A `VAULT_TOKEN` given to the engine is not its to revoke; the
   start-up resolution of ADR 012 is unchanged and revokes nothing.
 
@@ -77,7 +78,7 @@ variable that is not a reference, it is exactly the old read. Converted:
 | an event trigger's `webhook_from_env`, a remote schema's `url_from_env` and `{{VAR}}` URL templates | on the next request |
 | an inbound REST endpoint's shared secret or signing secret (`endpoint_auth`) | on the next request |
 | a connector instance's `headers`, `secret_key`, `webhook_secret` and `secrets.*` | on the next request or delivery — see below |
-| OTLP headers that were references | on the next push |
+| an OTLP header whose own value in `DONAT_OTLP_HEADERS` is a reference | on the next push |
 
 **A connector instance is compiled again after a rotation.** The registry
 compiles each instance once, with its secrets inside it — a hundred modules
@@ -86,8 +87,10 @@ unreadable outside its auth plans. Rather than change every module to read
 lazily, the registry keeps the metadata it was compiled from, and
 `ConnectorRegistry::live_instance` gives a request (and a verified inbound
 webhook) the instance compiled with the variables as they are now: the start-up
-one while none it reads has rotated — one atomic load, no lock — and otherwise
-one compiled again, once per rotation, with the same module function. An
+one while none of its credential fields (`headers`, `secret_key`,
+`webhook_secret`, `secrets.*`) has rotated — one atomic load, no lock — and
+otherwise one compiled again, once per rotation (under a write lock, so
+concurrent callers take one compile), with the same module function. An
 instance that cannot be compiled with the rotated value (a header value with a
 line break) keeps the one it had, and the log names the instance and the
 reason. What the registry says about an instance besides its requests —
@@ -98,15 +101,21 @@ process journals cannot move under it.
 
 **What still takes a restart** is what the engine consumes once, before it
 serves: a database URL and its pool (`DONAT_DATABASE_URL`, a source's
-`from_env`), the session signing key (`DONAT_AUTH_SESSION_KEY`),
-`DONAT_CREDENTIAL_KEY`, `DONAT_GRAPHQL_JWT_SECRET`, sign-in client secrets
-(`DONAT_SSO_*`), TLS material, file storage's keys, a connector's `base_url`
-and its OAuth2 client identity, and `DONAT_OTLP_HEADERS` when the whole
-variable is one reference. When the loop is on and any of them is a
-reference, the start-up log names them: "read once, at start-up: a change to
-them takes a restart". The rule: every `DONAT_*` variable is the engine's own
-setting and read at start-up, unless a declaration names it for use;
-plus the metadata's database, storage, `base_url` and OAuth2 client variables.
+`from_env`, a ClickHouse `getEnvironmentVariable("…")` template), the session
+signing key (`DONAT_AUTH_SESSION_KEY`), `DONAT_CREDENTIAL_KEY`,
+`DONAT_GRAPHQL_JWT_SECRET`, sign-in client secrets (`DONAT_SSO_*`), TLS
+material, file storage's keys, a connector's `base_url`, every OAuth2 client
+identity (a connector instance's or an MCP upstream's `oauth2`), and
+`DONAT_OTLP_HEADERS` when the whole variable is one reference (as
+`otlp.headersSecret` usually provides it: put the reference in the header's
+value instead). When the loop is on and any of them is a reference, the
+start-up log names them ("read once, at start-up: a change to them takes a
+restart"), and a pass that finds one of them changed counts the rotation and
+warns that it takes a restart. The rule
+(`secrets::refresh::read_once_at_start_up`): every `DONAT_*` variable is the
+engine's own setting and read at start-up unless a declaration names it for
+use; plus the metadata's database, storage, `base_url`, `oauth2` and template
+variables.
 
 **OAuth2 tokens are unchanged.** They are sealed rows in
 `donat.connector_credential`, refreshed on use under a row lock (declarative-saas
@@ -136,7 +145,14 @@ a restart gives it a new one.
   with no restart. `crates/conformance/tests/it/secret_rotation.rs` proves it
   against a stub Vault with the engine at a 1 s interval: the next MCP call
   carries the new bearer; a failing store keeps it and counts the failure; a
-  stop with an hour-long interval and a two-minute grace exits at once.
+  stop with an hour-long interval and a two-minute grace exits at once. Unit
+  tests prove the same for a connector request sent through
+  `ConnectorRegistry::execute` to a local stub, a Stripe webhook verified with
+  a rotated signing secret, and an OTLP push.
+- A connector registry keeps one copy of the metadata it was compiled from,
+  whether or not the loop is on: a clone per build, which is cheap beside the
+  build itself, and keeps the registry independent of a setting it would
+  otherwise have to read.
 - `std::env::var` at a credential's point of use is now a defect: it would
   keep the start-up value for the life of the process. New per-use readers
   call `secrets::current`.

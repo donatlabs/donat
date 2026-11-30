@@ -71,10 +71,11 @@ secrets:
   # Set this to read every reference again every that many seconds while the
   # engine runs (`DONAT_SECRETS_REFRESH_SECONDS`; 60 or more is recommended):
   # a rotated credential the engine reads where it uses it (an MCP upstream's
-  # or an action's header, a connector's key, an OTLP header) reaches the next
-  # call with no restart. A database URL, the session key,
-  # DONAT_CREDENTIAL_KEY and TLS material are read once and still take a
-  # rollout. Empty (the default) reads references at start-up only.
+  # or an action's header, a connector's key, an OTLP header whose own value
+  # is a reference) reaches the next call with no restart. A database URL, the
+  # session key, DONAT_CREDENTIAL_KEY and TLS material are read once and still
+  # take a rollout. Unset (null, the default) reads references at start-up
+  # only.
   #   refreshSeconds: 300
   refreshSeconds: null
 

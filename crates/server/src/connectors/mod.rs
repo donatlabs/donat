@@ -1202,24 +1202,40 @@ impl ConnectorRegistry {
         else {
             return Some(Arc::clone(compiled));
         };
-        let versions: Vec<u64> = crate::state::connector_environment_variables(&declared.config)
-            .map(|(_, variable)| store.version(variable))
-            .collect();
-        if versions.iter().all(|version| *version == 0) {
+        // Only the credentials a module compiles in. `base_url` keeps its
+        // start-up value and an OAuth2 client identity lives in the credential
+        // runtime, so a rotation of either compiles nothing.
+        let versions = || -> Vec<u64> {
+            crate::state::connector_environment_variables(&declared.config)
+                .filter(|(field, _)| field != "base_url" && !field.starts_with("oauth2."))
+                .map(|(_, variable)| store.version(variable))
+                .collect()
+        };
+        let seen = versions();
+        if seen.iter().all(|version| *version == 0) {
             return Some(Arc::clone(compiled));
         }
-        let previous = {
-            let recompiled = self
-                .recompiled
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match recompiled.get(name) {
-                Some(entry) if entry.versions == versions => {
-                    return Some(Arc::clone(&entry.instance));
-                }
-                Some(entry) => Arc::clone(&entry.instance),
-                None => Arc::clone(compiled),
-            }
+        if let Some(entry) = self
+            .recompiled
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            && entry.versions == seen
+        {
+            return Some(Arc::clone(&entry.instance));
+        }
+        // Compiled under the write lock, which a rotation takes once: callers
+        // that arrive meanwhile wait for this compile and take its result,
+        // rather than compiling and logging the same rotation again.
+        let mut recompiled = self
+            .recompiled
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let versions = versions();
+        let previous = match recompiled.get(name) {
+            Some(entry) if entry.versions == versions => return Some(Arc::clone(&entry.instance)),
+            Some(entry) => Arc::clone(&entry.instance),
+            None => Arc::clone(compiled),
         };
         let instance = match compile_instance(metadata, declared, source_name, &mut BTreeMap::new())
         {
@@ -1232,16 +1248,13 @@ impl ConnectorRegistry {
                 previous
             }
         };
-        self.recompiled
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                name.to_string(),
-                Recompiled {
-                    versions,
-                    instance: Arc::clone(&instance),
-                },
-            );
+        recompiled.insert(
+            name.to_string(),
+            Recompiled {
+                versions,
+                instance: Arc::clone(&instance),
+            },
+        );
         Some(instance)
     }
 
@@ -1602,6 +1615,85 @@ mod tests {
     fn metadata(connectors: serde_json::Value) -> donat_metadata::Metadata {
         serde_json::from_value(json!({ "version": 3, "connectors": connectors }))
             .expect("connector metadata deserializes")
+    }
+
+    /// ADR operations/014, end to end: the request a registry sends carries
+    /// the rotated header from the next call on.
+    #[tokio::test]
+    async fn the_next_request_carries_a_rotated_connector_header() {
+        use std::sync::{Arc, Mutex};
+        const KEY: &str = "ROTATION_UNIT_TEST_EXECUTED_KEY";
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let record = record.clone();
+            async move {
+                record.lock().unwrap().push(
+                    headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                axum::Json(json!({}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // SAFETY: a variable no other test reads.
+        unsafe { std::env::set_var(KEY, "Bearer first") };
+        let metadata: donat_metadata::Metadata = serde_json::from_value(json!({
+            "version": 3,
+            "sources": [{ "name": "default", "kind": "postgres", "configuration": {} }],
+            "connectors": [{
+                "name": "shipping",
+                "module": "http",
+                "config": {
+                    "endpoint_identity": "shipping_test",
+                    "credential_identity": "shipping_test_credential",
+                    "base_url": format!("http://{address}"),
+                    "headers": [{ "name": "Authorization", "value_from_env": KEY }]
+                },
+                "operations": [{
+                    "name": "create_shipment",
+                    "version": "v1",
+                    "method": "POST",
+                    "path": "/v1/shipments/{input.order_id}",
+                    "body": { "order_id": { "input": "order_id" } },
+                    "success_statuses": [200],
+                    "idempotency": { "header": "Idempotency-Key" },
+                    "capacity": {
+                        "max_in_flight": 1,
+                        "rate_limit": { "permits": 10, "per": "1s", "burst": 1 }
+                    }
+                }]
+            }]
+        }))
+        .expect("metadata deserializes");
+        let registry = super::ConnectorRegistry::build(&metadata).expect("the instance compiles");
+        let call = |key: &'static str| {
+            registry.execute(
+                "shipping",
+                "create_shipment",
+                json!({ "order_id": "o-1" }),
+                key,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+        };
+        call("attempt-1")
+            .await
+            .expect("the first request is answered");
+        assert!(crate::secrets::refresh::store().record(
+            KEY,
+            "Bearer second".into(),
+            Some("Bearer first")
+        ));
+        call("attempt-2")
+            .await
+            .expect("the second request is answered");
+        assert_eq!(*seen.lock().unwrap(), ["Bearer first", "Bearer second"]);
     }
 
     /// ADR operations/014: once a secret an instance reads is rotated, the

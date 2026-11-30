@@ -409,6 +409,40 @@ mod tests {
     }
 
     #[test]
+    fn secret_rotations_and_refresh_failures_are_rendered_by_variable_from_zero() {
+        register_secret_variable("ROTATION_RENDER_TEST_KEY");
+        let text = render();
+        assert!(
+            text.contains("# TYPE donat_secret_rotations_total counter"),
+            "{text}"
+        );
+        assert!(
+            text.contains("donat_secret_rotations_total{variable=\"ROTATION_RENDER_TEST_KEY\"} 0"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "donat_secret_refresh_failures_total{variable=\"ROTATION_RENDER_TEST_KEY\"} 0"
+            ),
+            "{text}"
+        );
+        count_secret_rotation("ROTATION_RENDER_TEST_KEY");
+        count_secret_refresh_failure("ROTATION_RENDER_TEST_KEY");
+        count_secret_refresh_failure("ROTATION_RENDER_TEST_KEY");
+        let text = render();
+        assert!(
+            text.contains("donat_secret_rotations_total{variable=\"ROTATION_RENDER_TEST_KEY\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "donat_secret_refresh_failures_total{variable=\"ROTATION_RENDER_TEST_KEY\"} 2"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_histogram_is_cumulative_when_rendered() {
         let mut histogram = Histogram::default();
         histogram.observe(0.004);

@@ -419,6 +419,30 @@ mod tests {
     }
 
     #[test]
+    fn secret_rotations_and_refresh_failures_are_counters_by_variable() {
+        let mut registry = Registry::default();
+        registry.secret_rotations.insert("JIRA_MCP_TOKEN".into(), 2);
+        registry
+            .secret_refresh_failures
+            .insert("JIRA_MCP_TOKEN".into(), 0);
+        let body = metrics_request(&resource(), &registry, 1, 2);
+        for (name, count) in [
+            ("donat_secret_rotations_total", "2"),
+            ("donat_secret_refresh_failures_total", "0"),
+        ] {
+            let family = metric(&body, name);
+            assert_eq!(family["sum"]["isMonotonic"], true, "{name}");
+            let point = &family["sum"]["dataPoints"][0];
+            assert_eq!(point["asInt"], count, "{name}");
+            assert_eq!(point["attributes"][0]["key"], "variable", "{name}");
+            assert_eq!(
+                point["attributes"][0]["value"]["stringValue"], "JIRA_MCP_TOKEN",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn a_family_with_nothing_counted_is_left_out() {
         let body = metrics_request(&resource(), &Registry::default(), 1, 2);
         let names: Vec<&str> = body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]

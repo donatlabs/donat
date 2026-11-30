@@ -114,14 +114,16 @@ uses it takes the new value on the next call, with no restart: an MCP
 upstream's `credential.header`, a `value_from_env` header of an action, cron or
 event trigger, a connector instance's `headers`, `secret_key`,
 `webhook_secret` or `secrets`, an inbound REST endpoint's secret, an OTLP
-header. A store that fails keeps the last value read; alert on
+header whose own value in `DONAT_OTLP_HEADERS` is a reference (not the whole
+variable). A store that fails keeps the last value read; alert on
 `donat_secret_refresh_failures_total{variable}`, and
 `donat_secret_rotations_total{variable}` shows each change. **Still a rolling
 restart:** a database URL (`DONAT_DATABASE_URL`, a source's `from_env`),
 `DONAT_AUTH_SESSION_KEY`, `DONAT_CREDENTIAL_KEY`, `DONAT_GRAPHQL_JWT_SECRET`,
 `DONAT_SSO_*` secrets, TLS material, file storage keys, a connector's
-`base_url` and OAuth2 client id and secret — the start-up log names each such
-reference. Do not tell the person a database password rotates by itself.
+`base_url`, a connector's or MCP upstream's OAuth2 client id and secret — the
+start-up log names each such reference, and a change to one is logged as
+needing a restart. Do not tell the person a database password rotates by itself.
 
 The first person of a deployment that uses the engine's login is created at
 deploy time, beside `migrate`, not over HTTP:

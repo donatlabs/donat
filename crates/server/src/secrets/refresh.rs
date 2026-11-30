@@ -60,7 +60,7 @@ pub fn interval_from_env() -> Result<Option<Duration>, String> {
     interval(ProcessEnvironment.get(REFRESH_VARIABLE).as_deref())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Held {
     value: String,
     /// How many times this variable's value changed since start-up.
@@ -68,8 +68,9 @@ struct Held {
 }
 
 /// The values the loop read, by variable. Written by the loop alone; read by
-/// every use of a credential.
-#[derive(Debug, Default)]
+/// every use of a credential. Its `Debug` names variables and versions, never
+/// a value.
+#[derive(Default)]
 pub struct Store {
     values: RwLock<BTreeMap<String, Held>>,
     /// How many values changed since start-up, all variables together: a
@@ -131,6 +132,22 @@ impl Store {
     }
 }
 
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field(
+                "versions",
+                &self
+                    .read()
+                    .iter()
+                    .map(|(name, held)| (name.clone(), held.version))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .field("generation", &self.generation())
+            .finish()
+    }
+}
+
 /// The process's store.
 pub fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
@@ -168,11 +185,13 @@ pub struct Pass {
 /// Hold what a pass read. A value that differs from the one held (or, where
 /// none is held, from `environment`) is a rotation; a refusal keeps the last
 /// good value. Each is logged and counted, naming the variable and never a
-/// value.
+/// value. A rotation of a variable in `read_once` is logged as one that takes
+/// a restart.
 fn apply(
     store: &Store,
     answers: BTreeMap<String, Result<String, String>>,
     environment: impl Fn(&str) -> Option<String>,
+    read_once: &BTreeSet<String>,
 ) -> Pass {
     let mut pass = Pass::default();
     for (variable, answer) in answers {
@@ -181,7 +200,11 @@ fn apply(
                 let before = current_in(store, &variable, &environment);
                 if store.record(&variable, value, before.as_deref()) {
                     crate::telemetry::count_secret_rotation(&variable);
-                    tracing::info!(target: "donat::secrets", variable = %variable, "a secret reference was read again and its value changed: the next use takes the new value");
+                    if read_once.contains(&variable) {
+                        tracing::warn!(target: "donat::secrets", variable = %variable, "a secret reference was read again and its value changed, but the engine reads it once, at start-up: the change takes a restart");
+                    } else {
+                        tracing::info!(target: "donat::secrets", variable = %variable, "a secret reference was read again and its value changed: the next use takes the new value");
+                    }
                     pass.rotated.push(variable);
                 }
             }
@@ -196,21 +219,26 @@ fn apply(
 }
 
 /// Read `references` (variable → reference) again, once, into `store`.
+/// `read_once` are those the engine consumed at start-up
+/// ([`read_once_at_start_up`]).
 pub async fn refresh_once(
     env: &dyn Environment,
     store: &Store,
     references: &BTreeMap<String, String>,
+    read_once: &BTreeSet<String>,
 ) -> Pass {
     let answers = super::resolve_each(env, references).await;
-    apply(store, answers, |name| std::env::var(name).ok())
+    apply(store, answers, |name| std::env::var(name).ok(), read_once)
 }
 
 /// Start the loop: `references` read again every `interval`, until the
 /// deployment stops. The first pass is one interval after start-up, which has
 /// just read them. A pass in progress when the stop begins is abandoned: what
-/// it had not held yet is read by the next process.
+/// it had not held yet is read by the next process, and a Vault token it had
+/// logged in for lives until its TTL.
 pub fn spawn(
     references: BTreeMap<String, String>,
+    read_once: BTreeSet<String>,
     interval: Duration,
     shutdown: CancellationToken,
     tasks: &TaskTracker,
@@ -229,7 +257,7 @@ pub fn spawn(
         );
         while crate::shutdown::idle(interval, &shutdown).await {
             tokio::select! {
-                _ = refresh_once(&ProcessEnvironment, store(), &references) => {}
+                _ = refresh_once(&ProcessEnvironment, store(), &references, &read_once) => {}
                 () = shutdown.cancelled() => break,
             }
         }
@@ -241,77 +269,100 @@ pub fn spawn(
 /// start-up, so that reading them again changes nothing until a restart: the
 /// engine's own `DONAT_*` settings (database URLs, the session key,
 /// `DONAT_CREDENTIAL_KEY`, TLS material, sign-in secrets), every database
-/// URL's `from_env`, file storage's secrets, and a connector instance's
-/// `base_url` and OAuth2 client identity. A `DONAT_*` variable a declaration
-/// reads where it is used (an action header, a connector's `secret_key`) is
-/// not among them.
+/// URL's `from_env` and `getEnvironmentVariable("…")` template, file
+/// storage's secrets, a connector instance's `base_url`, and every OAuth2
+/// client identity (a connector instance's or an MCP upstream's
+/// `oauth2`). A `DONAT_*` variable a declaration reads where it is used (an
+/// action header, a connector's `secret_key`) is not among them.
 pub fn read_once_at_start_up(
     references: &BTreeMap<String, String>,
     metadata: &donat_metadata::Metadata,
 ) -> Vec<String> {
-    let mut at_start_up = BTreeSet::new();
+    let mut named = Named::default();
     for source in &metadata.sources {
         if let Some(connection_info) = &source.configuration.connection_info
             && let donat_metadata::DatabaseUrl::FromEnv { from_env } = &connection_info.database_url
         {
-            at_start_up.insert(from_env.clone());
+            named.at_start_up.insert(from_env.clone());
         }
-    }
-    if let Ok(storage) = serde_json::to_value(&metadata.storage) {
-        variables_named(&storage, &mut at_start_up);
-    }
-    let mut per_use = BTreeSet::new();
-    let mut declared = serde_json::to_value(metadata).unwrap_or_default();
-    if let Some(object) = declared.as_object_mut() {
-        object.remove("storage");
     }
     for connector in &metadata.connectors {
         if let Some(donat_metadata::ConnectorBaseUrl::FromEnv(reference)) =
             &connector.config.base_url
         {
-            at_start_up.insert(reference.value_from_env.clone());
-        }
-        if let Some(oauth2) = &connector.config.oauth2 {
-            at_start_up.insert(oauth2.client_id.value_from_env.clone());
-            if let Some(secret) = &oauth2.client_secret {
-                at_start_up.insert(secret.value_from_env.clone());
-            }
+            named.at_start_up.insert(reference.value_from_env.clone());
         }
     }
-    variables_named(&declared, &mut per_use);
+    let mut declared = serde_json::to_value(metadata).unwrap_or_default();
+    if let Some(storage) = declared
+        .as_object_mut()
+        .and_then(|object| object.remove("storage"))
+    {
+        named.walk(&storage, true);
+    }
+    named.walk(&declared, false);
     references
         .keys()
         .filter(|variable| {
-            at_start_up.contains(*variable)
-                || (variable.starts_with("DONAT_") && !per_use.contains(*variable))
+            named.at_start_up.contains(*variable)
+                || (variable.starts_with("DONAT_") && !named.per_use.contains(*variable))
         })
         .cloned()
         .collect()
 }
 
-/// Every variable `value` names through a `value_from_env`, `webhook_from_env`
-/// or `url_from_env` key, at any depth.
-fn variables_named(value: &serde_json::Value, into: &mut BTreeSet<String>) {
-    match value {
-        serde_json::Value::Object(object) => {
-            for (key, value) in object {
-                if matches!(
-                    key.as_str(),
-                    "value_from_env" | "webhook_from_env" | "url_from_env"
-                ) && let Some(name) = value.as_str()
-                {
-                    into.insert(name.to_string());
-                } else {
-                    variables_named(value, into);
+/// The variables metadata names, sorted by when the engine reads them.
+#[derive(Default)]
+struct Named {
+    per_use: BTreeSet<String>,
+    at_start_up: BTreeSet<String>,
+}
+
+impl Named {
+    /// Every variable `value` names through a `value_from_env`,
+    /// `webhook_from_env` or `url_from_env` key, at any depth: read once when
+    /// `at_start_up` or under an `oauth2` key (the client identity is resolved
+    /// before serving), where it is used otherwise. A
+    /// `getEnvironmentVariable("…")` template is resolved into a database URL,
+    /// once.
+    fn walk(&mut self, value: &serde_json::Value, at_start_up: bool) {
+        match value {
+            serde_json::Value::Object(object) => {
+                for (key, value) in object {
+                    if matches!(
+                        key.as_str(),
+                        "value_from_env" | "webhook_from_env" | "url_from_env"
+                    ) && let Some(name) = value.as_str()
+                    {
+                        let into = if at_start_up {
+                            &mut self.at_start_up
+                        } else {
+                            &mut self.per_use
+                        };
+                        into.insert(name.to_string());
+                    } else {
+                        self.walk(value, at_start_up || key == "oauth2");
+                    }
                 }
             }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                variables_named(item, into);
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.walk(item, at_start_up);
+                }
             }
+            serde_json::Value::String(text) => {
+                let mut rest = text.as_str();
+                while let Some(start) = rest.find("getEnvironmentVariable(") {
+                    rest = &rest[start + "getEnvironmentVariable(".len()..];
+                    let Some(end) = rest.find(')') else { break };
+                    if let Ok(name) = serde_json::from_str::<String>(rest[..end].trim()) {
+                        self.at_start_up.insert(name);
+                    }
+                    rest = &rest[end..];
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -362,6 +413,7 @@ mod tests {
             &store,
             BTreeMap::from([("KEY".to_string(), Ok("same".to_string()))]),
             environment,
+            &BTreeSet::new(),
         );
         assert_eq!(pass, Pass::default());
         assert_eq!(store.generation(), 0);
@@ -377,6 +429,7 @@ mod tests {
             &store,
             BTreeMap::from([("KEY".to_string(), Ok("v2".to_string()))]),
             environment,
+            &BTreeSet::new(),
         );
         assert_eq!(pass.rotated, ["KEY"]);
         assert_eq!(store.get("KEY").as_deref(), Some("v2"));
@@ -386,6 +439,7 @@ mod tests {
             &store,
             BTreeMap::from([("KEY".to_string(), Ok("v2".to_string()))]),
             environment,
+            &BTreeSet::new(),
         );
         assert!(pass.rotated.is_empty());
         assert_eq!((store.version("KEY"), store.generation()), (1, 1));
@@ -398,6 +452,7 @@ mod tests {
             &store,
             BTreeMap::from([("KEY".to_string(), Ok("good".to_string()))]),
             none,
+            &BTreeSet::new(),
         );
         let pass = apply(
             &store,
@@ -406,6 +461,7 @@ mod tests {
                 ("OTHER".to_string(), Ok("fresh".to_string())),
             ]),
             none,
+            &BTreeSet::new(),
         );
         assert_eq!(
             pass.failed,
@@ -428,6 +484,7 @@ mod tests {
                 Ok("Bearer a".to_string()),
             )]),
             none,
+            &BTreeSet::new(),
         );
         assert!(pass.rotated.is_empty());
         let pass = apply(
@@ -437,6 +494,7 @@ mod tests {
                 Err("refused".to_string()),
             )]),
             none,
+            &BTreeSet::new(),
         );
         assert_eq!(pass.failed.len(), 1);
         assert_eq!(
@@ -467,7 +525,7 @@ mod tests {
             ("A".to_string(), "vault://secret/x#a".to_string()),
             ("B".to_string(), "vault://secret/x#b".to_string()),
         ]);
-        let pass = refresh_once(&Env, &store, &references).await;
+        let pass = refresh_once(&Env, &store, &references, &BTreeSet::new()).await;
         assert!(pass.rotated.is_empty());
         assert_eq!(
             pass.failed,
@@ -501,12 +559,38 @@ mod tests {
             }]
         }))
         .expect("metadata parses");
+        let mut metadata = metadata;
+        metadata.mcp = serde_yaml::from_str(
+            "\
+upstreams:
+  - name: jira
+    url: https://jira.example.test/mcp
+    transport: streamable_http
+    credential:
+      header: { name: Authorization, scheme: Bearer, value_from_env: JIRA_TOKEN }
+  - name: github
+    url: https://github.example.test/mcp
+    transport: streamable_http
+    credential:
+      oauth2:
+        holder: deployment
+        authorization_endpoint: https://github.example.test/authorize
+        token_endpoint: https://github.example.test/token
+        redirect_uri: https://donat.example.test/callback
+        client_id: { value_from_env: GH_CLIENT_ID }
+        client_secret: { value_from_env: DONAT_GH_CLIENT_SECRET }
+",
+        )
+        .expect("mcp.yaml parses");
         let references: BTreeMap<String, String> = [
             "APP_DB_URL",
             "PAY_KEY",
             "DONAT_PAY_KEY",
             "DONAT_AUTH_SESSION_KEY",
             "DONAT_CREDENTIAL_KEY",
+            "JIRA_TOKEN",
+            "GH_CLIENT_ID",
+            "DONAT_GH_CLIENT_SECRET",
         ]
         .into_iter()
         .map(|name| (name.to_string(), "vault://secret/x#k".to_string()))
@@ -516,8 +600,24 @@ mod tests {
             [
                 "APP_DB_URL",
                 "DONAT_AUTH_SESSION_KEY",
-                "DONAT_CREDENTIAL_KEY"
+                "DONAT_CREDENTIAL_KEY",
+                "DONAT_GH_CLIENT_SECRET",
+                "GH_CLIENT_ID",
             ]
         );
+    }
+
+    #[test]
+    fn a_clickhouse_template_variable_is_read_once() {
+        let mut named = Named::default();
+        named.walk(
+            &serde_json::json!({ "template": "{\"url\": {{getEnvironmentVariable(\"CH_URL\")}}, \"password\": {{ getEnvironmentVariable( \"CH_PASSWORD\" ) }}}" }),
+            false,
+        );
+        assert_eq!(
+            named.at_start_up.iter().collect::<Vec<_>>(),
+            ["CH_PASSWORD", "CH_URL"]
+        );
+        assert!(named.per_use.is_empty());
     }
 }

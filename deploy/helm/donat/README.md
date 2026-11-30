@@ -324,13 +324,15 @@ A reference that cannot be read stops the pod — and the migration Job's
 recommended) reads every reference again on that interval while the engine
 runs. A credential the engine reads where it uses it — an MCP upstream's
 header, an action's or a trigger's `value_from_env` header, a connector
-instance's key, an inbound REST endpoint's secret, an OTLP header — reaches the
-next call with no restart. A store that fails keeps the last value read, logs
-the variable and counts in `donat_secret_refresh_failures_total{variable}`; a
-change counts in `donat_secret_rotations_total{variable}`. What the engine
-reads once — a database URL, `DONAT_AUTH_SESSION_KEY`, `DONAT_CREDENTIAL_KEY`,
-`DONAT_GRAPHQL_JWT_SECRET`, TLS material, an OAuth2 client's identity — still
-takes a rolling restart, and the start-up log names each such reference.
+instance's key, an inbound REST endpoint's secret, an OTLP header whose own
+value in `DONAT_OTLP_HEADERS` is a reference — reaches the next call with no
+restart. A store that fails keeps the last value read, logs the variable and
+counts in `donat_secret_refresh_failures_total{variable}`; a change counts in
+`donat_secret_rotations_total{variable}`. What the engine reads once — a
+database URL, `DONAT_AUTH_SESSION_KEY`, `DONAT_CREDENTIAL_KEY`,
+`DONAT_GRAPHQL_JWT_SECRET`, TLS material, an OAuth2 client's identity, a
+whole `DONAT_OTLP_HEADERS` that is one reference — still takes a rolling
+restart, and the start-up log names each such reference.
 
 ## Values
 
