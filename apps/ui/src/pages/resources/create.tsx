@@ -9,11 +9,15 @@ import { ResourceList } from '../../panel/resource-list';
  *
  * It keeps its own address (`/users/create`), so a link, a reload and the
  * Back button all work: the address opens the list with the dialog on top,
- * closing it goes back to the list, and creating goes to the new record.
+ * closing it goes back to the list, and creating goes to the new record —
+ * unless the dialog has just shown the one thing the record was made for
+ * (an invitation's link, settings-8), in which case Done goes back to the
+ * list it was opened over.
  */
 export function ResourceCreateBody({ resource }: { resource: string }): React.ReactElement {
   const navigate = useNavigate();
   const app = useApp();
+  const listHref = hrefFor(app.registry, resource, { action: 'list' });
   return (
     <>
       <ResourceList resource={resource} />
@@ -21,8 +25,10 @@ export function ResourceCreateBody({ resource }: { resource: string }): React.Re
         resource={resource}
         mode="create"
         open
-        onClose={() => navigate(`/${resource}`)}
-        onDone={({ id }) => navigate(hrefFor(app.registry, resource, { action: 'show', id }))}
+        onClose={() => navigate(listHref)}
+        onDone={({ id, shown }) =>
+          navigate(shown ? listHref : hrefFor(app.registry, resource, { action: 'show', id }))
+        }
       />
     </>
   );

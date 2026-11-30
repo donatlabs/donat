@@ -145,7 +145,6 @@ describe('every screen uses the shared primitives', () => {
       'pages/account-connections.tsx': 2,
       'pages/account.tsx': 2,
       'panel/agent-knowledge.tsx': 4,
-      'panel/resource-form.tsx': 1,
     };
     expect(countByFile(/role=["']alert["']/, ['components/auth-card.tsx', 'panel/states.tsx'])).toEqual(
       ALLOWED_UNTIL_PHASE_2,

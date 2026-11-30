@@ -1,30 +1,54 @@
 import type { ReactElement } from 'react';
+import { hrefFor } from '@refinest/core';
+import { useApp } from '@refinest/react';
 import { formatNumber } from './format';
-import { YesNoBadge } from './presentation';
+import { IdValue, SecretValue } from './ids';
+import { PersonCell } from './person';
+import { YesNoBadge, usePresentation } from './presentation';
 import { RelationName } from './relation';
-import { isEmpty, type FieldMeta } from './resource-meta';
+import { isEmpty, optionLabel, type FieldMeta } from './resource-meta';
 import { When } from './when';
 
 /**
  * One field's value, read-only, the same way on every screen: a list cell, a
  * record's description list, a confirmation dialog.
+ *
+ * Every kind goes through its primitive: a moment through `<When>`, a number
+ * through `formatNumber`, yes/no through `YesNoBadge`, an identifier through
+ * `IdValue` and a secret through `SecretValue`; a value of a field with
+ * declared options is said in its words.
  */
 export function FieldValue({
   field,
   value,
   /** Off inside a list row, which is already a link to the record. */
   link = true,
+  /**
+   * A relation to the people sessions name (`presentation.subjects`) is a
+   * person: `PersonCell`'s avatar, name and address. Off where the value is
+   * a record's name — a heading, a name cell — and is said as text.
+   */
+  person = true,
 }: {
   field: FieldMeta;
   value: unknown;
   link?: boolean;
+  person?: boolean;
 }): ReactElement {
+  const app = useApp();
+  const target = usePresentation(field.to ?? '');
   if (field.kind === 'relation' && field.to) {
+    if (person && target.subjects && !isEmpty(value)) {
+      const href = link ? hrefFor(app.registry, field.to, { action: 'show', id: String(value) }) : undefined;
+      return <PersonCell subject={String(value)} href={href} />;
+    }
     return <RelationName to={field.to} id={value} link={link} />;
   }
   if (field.kind === 'boolean') return <YesNoBadge value={Boolean(value)} />;
   if (isEmpty(value)) return <span className="text-muted-foreground">—</span>;
   if (field.kind === 'dateTime') return <When value={value} />;
+  if (field.kind === 'id') return <IdValue value={String(value)} label={field.label.toLowerCase()} />;
+  if (field.kind === 'secret') return <SecretValue value={String(value)} label={field.label.toLowerCase()} />;
   if (field.kind === 'number') {
     return <span className="tabular-nums">{typeof value === 'number' ? formatNumber(value) : String(value)}</span>;
   }
@@ -38,5 +62,5 @@ export function FieldValue({
       </span>
     );
   }
-  return <span className="break-words">{String(value)}</span>;
+  return <span className="break-words">{field.options ? optionLabel(field, value) : String(value)}</span>;
 }

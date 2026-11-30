@@ -20,6 +20,8 @@ import { ApprovalsScreen } from './panel/agent-approvals';
 import { JournalScreen } from './panel/agent-journal';
 import { UnansweredScreen } from './panel/agent-unanswered';
 import { ProvisioningScreen } from './panel/provisioning';
+import { Page } from './panel/page';
+import { NotFound } from './panel/resource-show';
 
 import { ServersScreen } from './panel/agent-servers';
 import { ConnectionsScreen } from './panel/agent-connections';
@@ -58,8 +60,17 @@ function AdminFrame(): ReactElement {
   );
 }
 
+/** An address no screen answers, said the way a record that is not there is (empty-section-1). */
 function NotFoundView(): ReactElement {
-  return <div className="p-6 text-muted-foreground">Not found.</div>;
+  return (
+    <Page>
+      <NotFound
+        title="No such page"
+        description="Nothing in this panel lives at this address. The link may be old, or mistyped."
+        back={{ to: '/', label: 'Go to the start' }}
+      />
+    </Page>
+  );
 }
 
 export function AppRoutes(): ReactElement {

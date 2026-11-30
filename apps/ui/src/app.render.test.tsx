@@ -122,7 +122,7 @@ describe('the panel', () => {
 
     await waitFor(
       () => {
-        expect(screen.getByText('Alice')).toBeDefined();
+        expect(screen.getAllByText('Alice').length).toBeGreaterThan(0);
       },
       { timeout: 5000 },
     );
@@ -174,7 +174,7 @@ describe('the panel', () => {
     vi.stubGlobal('fetch', engineStub());
     const { getAllByText } = render(<App />);
 
-    await waitFor(() => expect(screen.getByText('Alice')).toBeDefined(), { timeout: 5000 });
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0), { timeout: 5000 });
 
     getAllByText(/Back office/i)[0].click();
 
@@ -185,7 +185,7 @@ describe('the panel', () => {
       { timeout: 5000 },
     );
     // The other deployment's people are what the screen shows now.
-    await waitFor(() => expect(screen.getByText('Morgan')).toBeDefined());
+    await waitFor(() => expect(screen.getAllByText('Morgan').length).toBeGreaterThan(0));
 
     // Requests from the stand that was replaced may still be settling, so the
     // claim is about what the new stand asked as, not about which call landed
@@ -355,7 +355,7 @@ describe('the panel', () => {
     it('lists the engine’s own users, keyed by the id a session carries', async () => {
       const fetchStub = mount();
 
-      await waitFor(() => expect(screen.getByText('ada@example.test')).toBeDefined(), {
+      await waitFor(() => expect(screen.getAllByText('ada@example.test').length).toBeGreaterThan(0), {
         timeout: 5000,
       });
       for (const label of ['Users', 'Invitations']) {
@@ -375,9 +375,12 @@ describe('the panel', () => {
       // Whatever a deployment's permission allows, the panel never asks.
       expect(documents.every((document) => !document.includes('password_hash'))).toBe(true);
 
-      // Whether somebody is blocked is a column here, though it is not a
-      // field of the form that makes a new person.
-      expect(screen.getAllByText('Blocked').length).toBeGreaterThan(0);
+      // Whether somebody is blocked is said here, as their status, though it
+      // is not a field of the form that makes a new person — and the list is
+      // filtered by it through the Status facet, not a second "Blocked" one.
+      expect(screen.getAllByText('Active').length).toBeGreaterThan(0);
+      expect(screen.getByRole('button', { name: /^status$/i })).toBeDefined();
+      expect(screen.queryByRole('button', { name: /^blocked$/i })).toBeNull();
 
       // The row leads to the record by `user_id`: the table has no `id`.
       expect(document.querySelector('a[href="/users/u-ada"]')).not.toBeNull();

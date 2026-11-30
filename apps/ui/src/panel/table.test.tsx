@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createPortal } from 'react-dom';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { BreakdownTable, DataTable, ShareBar, type BreakdownColumn, type Column } from './table';
 
@@ -86,6 +87,27 @@ describe('DataTable', () => {
     expect(open).not.toHaveBeenCalled();
     expect(rows[1]!.getAttribute('data-state')).toBe('selected');
     expect(rows[0]!.getAttribute('tabindex')).toBe('0');
+  });
+
+  it('leaves a click in a popup a row opened (a menu, a dialog) to the popup', () => {
+    const open = vi.fn();
+    const portaled: Column<Row>[] = [
+      ...COLUMNS,
+      // What a row menu does: its items live in a portal, outside the row.
+      { key: 'menu', header: 'Menu', cell: (row) => createPortal(<span>{`menu of ${row.id}`}</span>, document.body) },
+    ];
+    render(<DataTable label="Calls" columns={portaled} rows={ROWS} rowKey={(row) => row.id} onRowClick={open} />);
+    fireEvent.click(screen.getAllByText('menu of a')[0]!);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('draws rows picked for a bulk action as selected', () => {
+    render(
+      <DataTable label="Calls" columns={COLUMNS} rows={ROWS} rowKey={(row) => row.id} isRowSelected={(row) => row.id === 'a'} />,
+    );
+    const rows = within(table()).getAllByRole('row').slice(1);
+    expect(rows[0]!.getAttribute('data-state')).toBe('selected');
+    expect(rows[1]!.getAttribute('data-state')).toBeNull();
   });
 });
 

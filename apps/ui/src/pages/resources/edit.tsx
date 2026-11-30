@@ -8,7 +8,8 @@ import { ResourceShow } from '../../panel/resource-show';
  * Editing a record: the edit dialog (dialog-1) over the record's own page.
  *
  * Its address (`/users/<id>/edit`) opens the record with the dialog on top;
- * Cancel goes back to the record, and saving goes back to the list.
+ * Cancel and Save both go back to the record — the person was looking at it,
+ * and after a save they see what changed.
  *
  * Only the fields this role may update are sent (`ResourceForm` decides):
  * donat types `<table>_set_input` from the role's `update_permissions.columns`,
@@ -21,6 +22,7 @@ export function ResourceEditBody({ resource }: { resource: string }): React.Reac
   const app = useApp();
   const query = useOne(resource, { id });
   const record = query.data?.data as Record<string, unknown> | undefined;
+  const recordHref = hrefFor(app.registry, resource, { action: 'show', id });
   return (
     <>
       <ResourceShow resource={resource} />
@@ -30,8 +32,8 @@ export function ResourceEditBody({ resource }: { resource: string }): React.Reac
           mode="edit"
           record={record}
           open
-          onClose={() => navigate(hrefFor(app.registry, resource, { action: 'show', id }))}
-          onDone={() => navigate(`/${resource}`)}
+          onClose={() => navigate(recordHref)}
+          onDone={() => navigate(recordHref)}
         />
       ) : null}
     </>
