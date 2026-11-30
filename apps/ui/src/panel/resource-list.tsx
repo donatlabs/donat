@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactElement } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
-import { useApp, useResourceList, useVisibilityCtx, type RowRecord } from '@refinest/react';
+import { useApp, useRelatedRecord, useResourceList, useVisibilityCtx, type RowRecord } from '@refinest/react';
 import {
   ArrowDownIcon,
   ArrowUpDownIcon,
@@ -51,7 +51,14 @@ import { formatNumber, formatWhen, toDate } from './format';
 import { ButtonLink } from './link';
 import { Page, PageHeader } from './page';
 import { Pager } from './pager';
-import { RecordAvatar, StatusBadge, recordTitles, titleRelation, useRecordLabel, usePresentation } from './presentation';
+import {
+  RecordAvatar,
+  StatusBadge,
+  recordTitles,
+  titleRelation,
+  useRecordLabel,
+  usePresentation,
+} from './presentation';
 import { RelationName } from './relation';
 import {
   canDo,
@@ -1189,6 +1196,18 @@ function ActivityItem({
  * with nobody related (a refused sign-in for an address nobody has), what
  * names the entry instead — the address that was typed.
  */
+/**
+ * Whether `typed` is one of the related person's own values — their address
+ * or name — ignoring case: what the row already shows when it names them.
+ */
+export function sameAddress(typed: string, record: unknown): boolean {
+  const wanted = typed.trim().toLowerCase();
+  if (!record || typeof record !== 'object') return false;
+  return Object.values(record as Record<string, unknown>).some(
+    (value) => typeof value === 'string' && value.trim().toLowerCase() === wanted,
+  );
+}
+
 function ActivityWho({
   record,
   list,
@@ -1204,8 +1223,17 @@ function ActivityWho({
     titleField?.kind === 'relation' && titleField.to && record[titleField.name] != null && record[titleField.name] !== ''
       ? titleField
       : undefined;
+  // The person, read through the same batched lookup the name below uses,
+  // so this asks nothing more. (With no relation it asks nothing at all.)
+  const { record: relatedRecord } = useRelatedRecord(
+    related?.to ?? list.def?.name ?? '',
+    related ? (record[related.name] as string) : null,
+  );
   // A title that is only the record's key names nothing a person reads.
-  const named = related ? subtitle : title && title !== String(record.id) ? title : undefined;
+  const typed = related ? subtitle : title && title !== String(record.id) ? title : undefined;
+  // The address typed is said only when it is not the person's own: "Sign-in
+  // refused · operator@example.com · operator@example.com" says nothing twice.
+  const named = related && typed && sameAddress(typed, relatedRecord) ? undefined : typed;
   if (!related && !named) return null;
   return (
     <span className="text-muted-foreground">

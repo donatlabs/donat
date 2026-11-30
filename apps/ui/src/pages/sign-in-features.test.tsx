@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import type { ReactElement } from 'react';
 
 import { ChangePasswordPage } from './change-password';
@@ -227,8 +227,15 @@ describe('a device signing in with a code', () => {
   });
 
   it('offers to connect another device after turning one away', async () => {
+    function Where() {
+      const at = useLocation();
+      return <output data-testid="device-where">{`${at.pathname}${at.search}`}</output>;
+    }
     mount(
-      <DevicePage />,
+      <>
+        <DevicePage />
+        <Where />
+      </>,
       {
         'GET /oauth/device?user_code=ABCD-2345': json({ client_name: 'CI Agent', user_code: 'ABCD-2345' }),
         'POST /oauth/device': json({ status: 'denied' }),
@@ -242,6 +249,9 @@ describe('a device signing in with a code', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Connect another device' }));
 
     expect(((await screen.findByTestId('device-code')) as HTMLInputElement).value).toBe('');
+    // Regression: the answered code stayed in the address, so "Not you?"
+    // came back to it. It is gone, and signing out returns to the empty form.
+    expect(screen.getByTestId('device-where').textContent).toBe('/device');
   });
 
   it('signs in again when the session ended while the page was open, back to the same code', async () => {
@@ -344,6 +354,8 @@ describe('the account’s connections', () => {
     });
 
     expect(await screen.findByText('Claude Desktop')).toBeDefined();
+    const connected = screen.getByTestId('application').querySelector('time');
+    expect(connected?.getAttribute('datetime')).toBe('2026-11-29T10:00:00.000Z');
     // settings-8's quiet row action: ghost, small, destructive text.
     const end = screen.getByRole('button', { name: 'End Claude Desktop' });
     expect(end.textContent).toBe('End');
@@ -404,6 +416,14 @@ describe('the account’s connections', () => {
 
     expect(row('Live').textContent).toMatch(/Active/);
     expect(row('Live').textContent).toMatch(/created /);
+    // Every date is a <time> with its whole moment, reachable by keyboard.
+    const times = [...row('Live').querySelectorAll('time')];
+    expect(times.length).toBe(2);
+    for (const time of times) {
+      expect(time.getAttribute('datetime')).toMatch(/^\d{4}-\d\d-\d\dT/);
+      expect(time.tabIndex).toBe(0);
+    }
+    expect(row('Revoked').querySelectorAll('time').length).toBe(2);
     expect(await items('Live')).toEqual(['Replace', 'Revoke']);
     expect(row('Soon').textContent).toMatch(/Expires in 5 days/);
     expect(row('Rotating').textContent).toMatch(/Stops/);

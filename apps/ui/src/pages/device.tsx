@@ -46,7 +46,7 @@ const aboutTheCode = (cause: unknown): boolean =>
 export function DevicePage(): ReactElement {
   const auth = useAuth();
   const location = useLocation();
-  const [query] = useSearchParams();
+  const [query, setQuery] = useSearchParams();
   const [stage, setStage] = useState<Stage>({ kind: 'loading' });
   const [code, setCode] = useState(deviceCodeCharacters(query.get('user_code') ?? ''));
   const [busy, setBusy] = useState(false);
@@ -115,6 +115,17 @@ export function DevicePage(): ReactElement {
                   setCode('');
                   setCodeError('');
                   setError('');
+                  // The old code leaves the address too: "Not you?" and a
+                  // reload come back to the empty form, not to a code that
+                  // was already answered.
+                  setQuery(
+                    (current) => {
+                      const next = new URLSearchParams(current);
+                      next.delete('user_code');
+                      return next;
+                    },
+                    { replace: true },
+                  );
                   setStage({ kind: 'enter', session: stage.session });
                 },
               }

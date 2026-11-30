@@ -365,15 +365,21 @@ describe('ApprovalsScreen, as an approver', () => {
   });
 
   it('counts what waits beside its tab for a role that also asks', async () => {
-    stubMcp({
+    const stubbed = stubMcp({
       tools: [...APPROVER, 'list_my_calls'],
       calls: {
         list_pending_calls: () => ok({ calls: [WAITING, { ...WAITING, id: 'two' }], next: null }),
         list_my_calls: () => ok({ calls: [] }),
       },
     });
+    const { sent } = stubbed;
     renderAgent(<ApprovalsScreen />);
     expect(await screen.findByRole('tab', { name: /^Waiting for you\s*2$/ })).toBeTruthy();
+    await screen.findByTestId('approvals-inbox');
+    await waitFor(() => expect(within(screen.getByTestId('approvals-inbox')).getAllByRole('row').length).toBeGreaterThan(1));
+    // Regression: the tab's count and the inbox's first page asked the same
+    // question twice (and the nav's badge a third time): one request now.
+    expect(callsOf(sent, 'list_pending_calls')).toHaveLength(1);
     fireEvent.click(screen.getByRole('tab', { name: /my requests/i }));
     expect(await screen.findByTestId('approvals-mine-empty')).toBeTruthy();
   });

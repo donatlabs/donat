@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { COPIED_FOR_MS, CopyableValue, IdValue, MASK, SecretValue } from './ids';
+import { COPIED_FOR_MS, CopyableValue, IdValue, MASK, SecretValue, Unbroken } from './ids';
+import { notify } from './notify';
 
 /**
  * Ids and secrets are copied whole, never cut in code; the copy button never
@@ -82,6 +83,37 @@ describe('SecretValue', () => {
   });
 });
 
+describe('SecretValue, with no clipboard', () => {
+  /**
+   * Regression: on a page with no clipboard (plain HTTP) the copy fallback
+   * put the whole secret in a toast while it was masked on screen.
+   */
+  it('never prints the secret in the fallback, and says how to copy it instead', async () => {
+    writeText.mockRejectedValue(new Error('not allowed'));
+    const info = vi.spyOn(notify, 'info').mockImplementation(() => undefined as never);
+    render(<SecretValue value="s3cr3t-value" label="invitation link" testId="secret" />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy invitation link' }));
+    });
+    expect(info).toHaveBeenCalledOnce();
+    expect(JSON.stringify(info.mock.calls)).not.toContain('s3cr3t-value');
+    expect(String(info.mock.calls[0]![0])).toMatch(/Show the invitation link, then select it and copy it/);
+    expect(screen.getByTestId('secret').textContent).toBe(MASK);
+    info.mockRestore();
+  });
+
+  it('still offers a plain id to copy by hand', async () => {
+    writeText.mockRejectedValue(new Error('not allowed'));
+    const info = vi.spyOn(notify, 'info').mockImplementation(() => undefined as never);
+    render(<CopyableValue value="https://example.com/scim/v2" label="tenant URL" />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy tenant URL' }));
+    });
+    expect(info).toHaveBeenCalledWith('Copy this', 'https://example.com/scim/v2');
+    info.mockRestore();
+  });
+});
+
 describe('CopyableValue', () => {
   it('shows the value whole in one line with its copy button', async () => {
     render(<CopyableValue value="https://example.com/scim/v2" label="tenant URL" testId="url" />);
@@ -90,5 +122,31 @@ describe('CopyableValue', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Copy tenant URL' }));
     });
     expect(writeText).toHaveBeenCalledWith('https://example.com/scim/v2');
+  });
+});
+
+describe('Unbroken', () => {
+  const pieces = (element: HTMLElement) =>
+    [...element.querySelectorAll(':scope > span')].map((piece) => [piece.textContent, piece.className]);
+
+  /** Regression: "operator@example.com" wrapped as "operator@example.co" / "m" at 1280 px. */
+  it('lets an address wrap only after its "@" and before its dots, each piece on one line', () => {
+    render(<Unbroken value="operator@example.com" testId="address" />);
+    const address = screen.getByTestId('address');
+    expect(address.textContent).toBe('operator@example.com');
+    expect(pieces(address)).toEqual([
+      ['operator@', 'whitespace-nowrap'],
+      ['example', 'whitespace-nowrap'],
+      ['.com', 'whitespace-nowrap'],
+    ]);
+    expect(address.querySelectorAll('wbr')).toHaveLength(2);
+    expect(address.className).not.toMatch(/break-(all|words)/);
+  });
+
+  /** Regression: "…go out as acct-staff" wrapped as "acct" / "-staff". */
+  it('keeps an account name with neither on one line', () => {
+    render(<Unbroken value="acct-staff" testId="account" />);
+    expect(pieces(screen.getByTestId('account'))).toEqual([['acct-staff', 'whitespace-nowrap']]);
+    expect(screen.getByTestId('account').querySelector('wbr')).toBeNull();
   });
 });

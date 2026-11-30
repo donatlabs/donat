@@ -2,7 +2,7 @@ import type { ReactElement } from 'react';
 import { hrefFor } from '@refinest/core';
 import { useApp } from '@refinest/react';
 import { formatNumber } from './format';
-import { IdValue, SecretValue } from './ids';
+import { IdValue, SecretValue, Unbroken } from './ids';
 import { PersonCell } from './person';
 import { YesNoBadge, usePresentation } from './presentation';
 import { RelationName } from './relation';
@@ -15,8 +15,9 @@ import { When } from './when';
  *
  * Every kind goes through its primitive: a moment through `<When>`, a number
  * through `formatNumber`, yes/no through `YesNoBadge`, an identifier through
- * `IdValue` and a secret through `SecretValue`; a value of a field with
- * declared options is said in its words.
+ * `IdValue` (cut with the whole in a tooltip), an address through
+ * `Unbroken` (wrapped only at "@" and "."), a secret through `SecretValue`;
+ * a value of a field with declared options is said in its words.
  */
 export function FieldValue({
   field,
@@ -48,6 +49,8 @@ export function FieldValue({
   if (isEmpty(value)) return <span className="text-muted-foreground">—</span>;
   if (field.kind === 'dateTime') return <When value={value} />;
   if (field.kind === 'id') return <IdValue value={String(value)} label={field.label.toLowerCase()} />;
+  // An address wraps at its "@" and dots, never inside a word.
+  if (field.kind === 'email') return <Unbroken value={String(value)} />;
   if (field.kind === 'secret') return <SecretValue value={String(value)} label={field.label.toLowerCase()} />;
   if (field.kind === 'number') {
     return <span className="tabular-nums">{typeof value === 'number' ? formatNumber(value) : String(value)}</span>;

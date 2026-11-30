@@ -156,7 +156,14 @@ function ResourceNav(): React.ReactElement {
               const active = pathname === href || pathname.startsWith(`${href}/`);
               return (
                 <SidebarMenuItem key={def.name}>
-                  <SidebarMenuButton isActive={active} tooltip={label} render={<Link to={href} />}>
+                  <SidebarMenuButton
+                    isActive={active}
+                    // `isActive` only styles it; the link it renders says
+                    // which screen is this one.
+                    aria-current={active ? 'page' : undefined}
+                    tooltip={label}
+                    render={<Link to={href} />}
+                  >
                     <Icon />
                     <span>{label}</span>
                   </SidebarMenuButton>

@@ -500,6 +500,7 @@ export function SettingsNav(): ReactElement {
               <SidebarMenuItem key={screen.path}>
                 <SidebarMenuButton
                   isActive={pathname === screen.path}
+                  aria-current={pathname === screen.path ? 'page' : undefined}
                   tooltip={screen.label}
                   render={<Link to={screen.path} />}
                 >

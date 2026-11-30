@@ -218,11 +218,14 @@ describe('skills on the Knowledge screen', () => {
     const dialog = await screen.findByTestId('skill-dialog');
     await waitFor(() => expect(dialog.textContent).toContain('Selling a pet'));
     expect(dialog.textContent).not.toContain('donat-roles');
+    // Regression: opening a skill read its own file twice.
+    expect(callsOf(sent, 'read_skill_file').map((call) => call.arguments?.uri)).toEqual(['skill://sell-a-pet/SKILL.md']);
     fireEvent.click(within(dialog).getByRole('button', { name: 'references/what-a-sale-needs.md' }));
     await waitFor(() => expect(screen.getByTestId('skill-dialog').textContent).toContain('What a sale needs'));
-    expect(callsOf(sent, 'read_skill_file').map((call) => call.arguments?.uri)).toContain(
+    expect(callsOf(sent, 'read_skill_file').map((call) => call.arguments?.uri)).toEqual([
+      'skill://sell-a-pet/SKILL.md',
       'skill://sell-a-pet/references/what-a-sale-needs.md',
-    );
+    ]);
   });
 
   it('shows no skills card to a role not listed list_skills', async () => {

@@ -20,7 +20,7 @@ import { cn } from '@/lib/utils';
 import type { ListFilter } from '../stands/types';
 import { ActionButton, CopyIdMenuItem, DeleteMenuItem, DeleteRecordsDialog, itemActions } from './actions';
 import { FieldValue } from './field-value';
-import { IdValue } from './ids';
+import { IdValue, Unbroken } from './ids';
 import { ButtonLink } from './link';
 import { failureMessage } from './notify';
 import { Page, SectionCard } from './page';
@@ -163,7 +163,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm text-muted-foreground">
                 <span>{single}</span>
-                {subtitle ? <span className="break-all">{subtitle}</span> : null}
+                {subtitle ? <Unbroken value={subtitle} /> : null}
                 {titledById && key?.kind !== 'secret' ? (
                   <IdValue value={String(record.id)} label={key?.label.toLowerCase() ?? 'id'} />
                 ) : null}

@@ -9,6 +9,9 @@ import { formatFullWhen, formatWhen, toDate, type WhenStyle } from './format';
  * way the table block (table-1) prints a date in a cell, short, and leaves
  * the rest to a hover.
  *
+ * The moment takes keyboard focus (`tabIndex={0}`), so the tooltip opens for
+ * whoever moves through the page with Tab as it does on hover.
+ *
  * Nothing (`null`, `''`) is drawn as a muted dash; text that is not a moment
  * is drawn as it came.
  */
@@ -36,7 +39,12 @@ export function When({
     <Tooltip>
       <TooltipTrigger
         render={
-          <time dateTime={at.toISOString()} className={cn('tabular-nums', className)} data-testid={testId} />
+          <time
+            dateTime={at.toISOString()}
+            tabIndex={0}
+            className={cn('rounded-sm tabular-nums focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none', className)}
+            data-testid={testId}
+          />
         }
       >
         {formatWhen(at, style)}

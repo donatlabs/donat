@@ -523,8 +523,13 @@ function SkillsCard({ state }: { state: ToolCall<{ skills: SkillEntry[] }> }): R
 function SkillDialog({ skill, onClose }: { skill: SkillEntry | null; onClose: () => void }): ReactElement {
   const [uri, setUri] = useState<string | null>(null);
   const reading = uri ?? skill?.uri ?? null;
-  const file = useToolCall<SkillFileRead>('read_skill_file', reading ? { uri: reading } : null);
+  // The skill's own file is read once: it is both what is shown first and
+  // the list of the skill's other files. Another file is asked only when
+  // one is chosen.
   const main = useToolCall<SkillFileRead>('read_skill_file', skill ? { uri: skill.uri } : null);
+  const other = reading !== null && reading !== skill?.uri ? reading : null;
+  const chosen = useToolCall<SkillFileRead>('read_skill_file', other ? { uri: other } : null);
+  const file = other ? chosen : main;
   const files = main.status === 'ready' ? (main.data.files ?? []) : [];
   const close = () => {
     setUri(null);

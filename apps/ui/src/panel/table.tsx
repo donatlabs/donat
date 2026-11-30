@@ -190,7 +190,9 @@ export function DataTable<T>({
                       key={key}
                       {...handlers}
                       data-state={selected ? 'selected' : undefined}
-                      aria-selected={onRowClick ? selected : undefined}
+                      // `aria-selected` means nothing on a plain table's row (it
+                      // is a grid's); the open row is the current one of the set.
+                      aria-current={onRowClick && selected ? 'true' : undefined}
                     >
                       {columns.map((column, index) => (
                         <TableCell key={column.key} className={cellClass(column, index)}>

@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router';
 import { vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { AuthProvider } from './auth/auth-context';
-import type { AuthTransport } from './auth/session';
+import type { AuthTransport, SessionState } from './auth/session';
 import { forgetAgentTools } from './panel/agent';
 import { StandProvider } from './stands/stand-context';
 import type { Stand } from './stands/types';
@@ -107,11 +107,18 @@ const TRANSPORT: AuthTransport = {
   signOut: () => {},
 };
 
-/** Render an agent screen as a signed-in person would reach it. */
-export function renderAgent(ui: ReactElement, path = '/') {
+/**
+ * Render an agent screen as a signed-in person would reach it; `session`
+ * changes what the engine says about them (a tenant, say).
+ */
+export function renderAgent(ui: ReactElement, path = '/', session: Partial<SessionState> = {}) {
   forgetAgentTools();
+  const transport: AuthTransport = {
+    ...TRANSPORT,
+    session: async () => ({ ...(await TRANSPORT.session()), ...session }),
+  };
   return render(
-    <AuthProvider transport={TRANSPORT}>
+    <AuthProvider transport={transport}>
       <StandProvider stands={[STAND]}>
         <TooltipProvider>
           <MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>

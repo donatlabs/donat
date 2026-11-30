@@ -146,6 +146,41 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('the sign-in journal, naming who', () => {
+  const refused = (id: number, email: string) => ({
+    id,
+    event_id: id,
+    at: NOW.toISOString(),
+    kind: 'sign_in_failed',
+    user_id: 'u-ada',
+    email,
+    address: '10.0.0.9',
+  });
+  const entry = async (id: number) => {
+    const feed = await screen.findByTestId('activity', undefined, { timeout: 5000 });
+    await waitFor(() => expect(within(feed).getAllByText('Sign-in refused').length).toBeGreaterThan(0));
+    const items = [...feed.querySelectorAll('li')];
+    // Wait for the person to be named, then read the row the event is.
+    await waitFor(() => expect(items.some((item) => item.textContent?.includes('ada@example.test'))).toBe(true));
+    return items[items.length - 1 - (id - 1)]!.textContent ?? '';
+  };
+  const count = (text: string, needle: string) => text.toLowerCase().split(needle.toLowerCase()).length - 1;
+
+  /** Regression: "Sign-in refused · operator@example.com · operator@example.com". */
+  it('says the address typed once when it is the person’s own, whatever its case', async () => {
+    mount('/journal', { events: [refused(1, 'ADA@Example.test')] });
+    const text = await entry(1);
+    expect(count(text, 'ada@example.test')).toBe(1);
+  });
+
+  it('says the address typed beside the person when it is another', async () => {
+    mount('/journal', { events: [refused(1, 'typo@example.test')] });
+    const text = await entry(1);
+    expect(count(text, 'ada@example.test')).toBe(1);
+    expect(text).toContain('typo@example.test');
+  });
+});
+
 describe('a list a role only reads (the sign-in journal)', () => {
   it('is laid out as an activity feed by day, with nothing to select', async () => {
     mount('/journal');
@@ -354,10 +389,37 @@ describe('a record', () => {
     await screen.findByRole('button', { name: 'Show invitation' }, { timeout: 5000 });
     expect(screen.queryByText(INVITATION.id)).toBeNull();
     expect(screen.getAllByText(MASK).length).toBeGreaterThan(0);
+    // Nowhere else either: not in text an exact match would miss, and not in
+    // what assistive technology or a hover reads (`aria-label`, `title`).
+    // The screen, without this test's own address probe (`Where`).
+    const page = document.body.cloneNode(true) as HTMLElement;
+    page.querySelector('[data-testid="location"]')?.remove();
+    expect(page.textContent).not.toContain(INVITATION.id);
+    const said = [...page.querySelectorAll('*')].flatMap((element) =>
+      ['aria-label', 'aria-description', 'title', 'alt', 'placeholder']
+        .map((name) => element.getAttribute(name))
+        .filter((value): value is string => value !== null),
+    );
+    expect(said.length).toBeGreaterThan(0);
+    expect(said.filter((value) => value.includes(INVITATION.id))).toEqual([]);
     // Who it is for is a person — avatar, name, address — leading to their record.
     const person = await screen.findAllByRole('link', { name: 'Ada Lovelace' });
     expect(person[0]?.getAttribute('href')).toBe('/users/u-ada');
     expect(screen.getAllByText('AL').length).toBeGreaterThan(0);
+  });
+
+  /** Regression: the Details column wrapped "operator@example.co" / "m". */
+  it('wraps an address only at its "@" and dots, in the details and under the name', async () => {
+    mount('/users/u-ada');
+    await screen.findByRole('button', { name: 'More actions' }, { timeout: 5000 });
+    const shown = [...document.querySelectorAll<HTMLElement>('span.break-normal')].filter(
+      (element) => element.textContent === 'ada@example.test',
+    );
+    expect(shown.length).toBeGreaterThanOrEqual(2);
+    for (const address of shown) {
+      expect(address.className).not.toMatch(/break-(all|words)/);
+      expect([...address.querySelectorAll(':scope > span')].map((piece) => piece.textContent)).toEqual(['ada@', 'example', '.test']);
+    }
   });
 
   it('gives a user’s id to copy, whole', async () => {
@@ -414,12 +476,21 @@ describe('a record', () => {
 });
 
 describe('making and changing a record', () => {
-  it('returns to the record after a save', async () => {
-    mount('/users/u-ada/edit');
+  it('returns to the record after a save, and reads it again', async () => {
+    const sent = mount('/users/u-ada/edit');
     await waitFor(() => expect(screen.getByLabelText(/^role/i)).toBeDefined(), { timeout: 5000 });
     fireEvent.change(screen.getByLabelText(/^role/i), { target: { value: 'auditor' } });
+    const reads = () =>
+      sent.filter((body) => /donat_auth_user_by_pk\(/.test(body.query ?? '') && !/^\s*mutation/.test(body.query ?? '')).length;
     fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() =>
+      expect(sent.some((body) => (body.query ?? '').includes('update_donat_auth_user_by_pk('))).toBe(true),
+    );
+    const before = reads();
     await waitFor(() => expect(location()).toBe('/users/u-ada'));
+    // The record page is drawn from what the engine has now, not from the form.
+    await waitFor(() => expect(reads()).toBeGreaterThan(before), { timeout: 5000 });
+    expect(await screen.findByRole('button', { name: 'More actions' }, { timeout: 5000 })).toBeDefined();
   });
 
   it('shows a new invitation’s link once, to copy, instead of sending the person to the record', async () => {

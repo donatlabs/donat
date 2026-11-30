@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { ServersScreen } from './agent-servers';
 import { notify } from './notify';
 import { callsOf, ok, refuse, renderAgent, stubMcp, type McpCall } from '../test-mcp';
@@ -136,14 +136,20 @@ describe('ServersScreen', () => {
     await screen.findByTestId('server-connect');
     expect(screen.getByTestId('server-connection').textContent).toBe('Not connected');
     expect(within(screen.getByTestId('servers-list')).getByText(/Your account, not connected/)).toBeTruthy();
-    // Starting is a form posted to this origin, never a link another site could open.
-    const start = screen.getByTestId('server-connect-start');
-    expect(start.textContent).toContain('Connect jira');
-    const form = start.closest('form')!;
-    expect(form.getAttribute('method')).toBe('post');
-    expect(form.getAttribute('action')).toBe('/connect/jira');
     expect(screen.queryByTestId('server-account-note')).toBeNull();
     expect(screen.queryByTestId('server-disconnect')).toBeNull();
+    // Starting asks the question that names the person; its form, posted to
+    // this origin, is what starts — never a link another site could open.
+    const start = screen.getByTestId('server-connect-start');
+    expect(start.textContent).toContain('Connect jira');
+    expect(start.closest('form')).toBeNull();
+    fireEvent.click(start);
+    await screen.findByTestId('connect-confirm');
+    const go = screen.getByTestId('connect-confirm-continue');
+    await waitFor(() => expect(go).toBeEnabled());
+    const form = go.closest('form')!;
+    expect(form.getAttribute('method')).toBe('post');
+    expect(form.getAttribute('action')).toBe('/connect/jira');
   });
 
   it('says what the connect route came back with', async () => {
