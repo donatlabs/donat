@@ -39,16 +39,16 @@ export const STARTER_PROMPTS: readonly StarterPrompt[] = [
   {
     id: 'new',
     title: 'A new application',
-    text: `${READ_FIRST} Then help me build an application on donat for this: <say in a sentence what your business needs>. Ask me what you need to know, write the migrations, metadata and tests, and check them with donat validate and donat test before you tell me it works.`,
+    text: `${READ_FIRST} Then help me build an application on donat for this: <say in a sentence what your business needs>. Ask me what you need to know, write the declarations and their tests, and have the engine check them before you tell me it works. Do not change a database I already run: if something is missing from it, show me the SQL and let me decide.`,
   },
   {
     id: 'existing-database',
     title: 'Over a database you already have',
-    text: `${READ_FIRST} I already keep my data in a Postgres database. Help me put donat over it: declare it as a source, run donat introspect, tell me in plain words what is there, and propose who may see what before writing any permission. Do not ask me for the password in this chat.`,
+    text: `${READ_FIRST} I already keep my data in a Postgres database. Help me put donat over it: declare it as a source, run donat introspect, tell me in plain words what is there, and propose who may see what before writing any permission. Do not change the database, and do not ask me for the password in this chat.`,
   },
   {
     id: 'change',
     title: 'A change to this application',
-    text: `${READ_FIRST} My donat application's migrations and metadata are <where they are: a repository, a folder>. I want to change this: <what should be different, and for whom>. Write the change with its tests and check it with donat validate and donat test.`,
+    text: `${READ_FIRST} My donat application's metadata is <where it is: a repository, a folder>. I want to change this: <what should be different, and for whom>. Write the change with its tests and have the engine check it. Do not change a database I already run: if it needs to change, show me the SQL instead.`,
   },
 ];
