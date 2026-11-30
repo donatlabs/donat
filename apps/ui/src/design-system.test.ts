@@ -101,7 +101,6 @@ describe('every screen uses the shared primitives', () => {
       'panel/agent-approvals.tsx': 1,
       'panel/agent-journal.tsx': 3,
       'panel/agent-memory.tsx': 1,
-      'panel/agent-servers.tsx': 1,
       'panel/agent-unanswered.tsx': 2,
     };
     expect(countByFile(/\.slice\(0,\s*(?:8|10)\)/)).toEqual(ALLOWED_UNTIL_PHASE_2);
@@ -121,7 +120,6 @@ describe('every screen uses the shared primitives', () => {
   it('keeps each agent screen to itself: one never imports another', () => {
     // What two screens share lives in `agent.tsx` or a primitive, not in one of them.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-connections.tsx': 1,
       'panel/agent-unanswered.tsx': 1,
     };
     const imports = Object.fromEntries(
@@ -157,8 +155,6 @@ describe('every screen uses the shared primitives', () => {
     // hand-ruled `<h2 border-b>` strip or `CardHeader border-b` is a copy of it.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
       'pages/account.tsx': 1,
-      'panel/agent-connections.tsx': 1,
-      'panel/agent-servers.tsx': 1,
       'panel/provisioning.tsx': 3,
     };
     expect(countByFile(/<h2[^>]*\bborder-b\b|<CardHeader[^>]*\bborder-b\b/, ['panel/page.tsx'])).toEqual(

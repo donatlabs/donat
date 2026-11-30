@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, within } from '@testing-library/react';
 import { ConnectionsScreen } from './agent-connections';
+import { notify } from './notify';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -22,32 +23,88 @@ const MAIL = {
   connected_as: 'ana@acme.example',
   used_by: ['send_invoice', 'chase_payment'],
 };
+const CONNECTED_CRM = { ...CRM, connected: true, connected_as: 'acct-ana' };
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
+function stubDisconnect(status: number): { posted: string[]; credentials: (RequestCredentials | undefined)[] } {
+  const posted: string[] = [];
+  const credentials: (RequestCredentials | undefined)[] = [];
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith('/disconnect')) {
+      posted.push(`${init?.method} ${String(input)}`);
+      credentials.push(init?.credentials);
+      return Promise.resolve(new Response(null, { status }));
+    }
+    return realFetch(input, init);
+  });
+  return { posted, credentials };
+}
+
 describe('ConnectionsScreen', () => {
-  it('lists each connection with whether it is connected and as whom', async () => {
+  it('lists each connection, grouped by whether it is connected, and as whom', async () => {
     const { sent } = stubMcp({
       tools: ['describe_my_connections'],
       calls: { describe_my_connections: () => ok({ connections: [CRM, MAIL] }) },
     });
     renderAgent(<ConnectionsScreen />);
     const list = await screen.findByTestId('connections-list');
-    expect(within(list).getByText('crm')).toBeTruthy();
-    expect(within(list).getByText('Not connected')).toBeTruthy();
-    expect(within(list).getByText('Connected as ana@acme.example')).toBeTruthy();
-    expect(screen.getByTestId('connection-status').textContent).toBe('Not connected');
-    expect(screen.getByTestId('connection-used-by').textContent).toBe('crm_sync');
-    expect(callsOf(sent, 'describe_my_connections')[0]?.arguments).toEqual({});
-
-    fireEvent.click(within(list).getByText('mail'));
+    const connected = within(list).getByRole('region', { name: /^Connected\s*1$/ });
+    const not = within(list).getByRole('region', { name: /^Not connected\s*1$/ });
+    expect(within(connected).getByText('Connected as ana@acme.example')).toBeTruthy();
+    expect(within(not).getByText('crm')).toBeTruthy();
+    expect(within(not).getByText('Not connected · used by 1 process')).toBeTruthy();
+    // The first one listed is the one shown.
     expect(screen.getByTestId('connection-status').textContent).toBe('Connected');
-    expect(screen.getByTestId('connection-as').textContent).toBe('ana@acme.example');
-    expect(screen.getByTestId('connection-used-by').textContent).toBe('send_invoice, chase_payment');
+    expect(screen.getByTestId('connection-connected-as').textContent).toBe('ana@acme.example');
+    expect(within(screen.getByTestId('connection-used-by')).getByText('send_invoice')).toBeTruthy();
+    expect(within(screen.getByTestId('connection-used-by')).getByText('chase_payment')).toBeTruthy();
     // Without a connect address nobody can disconnect it here.
     expect(screen.queryByTestId('connection-disconnect')).toBeNull();
+    expect(callsOf(sent, 'describe_my_connections')[0]?.arguments).toEqual({});
+
+    fireEvent.click(within(list).getByText('crm'));
+    expect(screen.getByTestId('connection-status').textContent).toBe('Not connected');
+    expect(screen.getByTestId('connection-as').textContent).toBe('—');
+    expect(screen.getByTestId('connection-used-by').textContent).toBe('crm_sync');
+  });
+
+  it('draws agent-5: a bare list column and a heading-sm detail with a status badge that has an icon', async () => {
+    stubMcp({
+      tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [CRM, MAIL] }) },
+    });
+    renderAgent(<ConnectionsScreen />);
+    const list = await screen.findByTestId('connections-list');
+    expect(list.className).toContain('lg:w-88');
+    expect(list.className).toContain('lg:border-r');
+    expect(list.closest('[data-slot="card"]')).toBeNull();
+    const title = within(screen.getByTestId('connection-detail')).getByRole('heading', { level: 2, name: 'mail' });
+    expect(title.className).toContain('heading-sm');
+    expect(screen.getByTestId('connection-status').querySelector('svg')).not.toBeNull();
+    expect(screen.getAllByRole('note')).toHaveLength(1);
+  });
+
+  it('on a phone, opens a connection from the list and comes back with Back', async () => {
+    stubMcp({
+      tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [CRM, MAIL] }) },
+    });
+    renderAgent(<ConnectionsScreen />);
+    const list = await screen.findByTestId('connections-list');
+    expect(list.className).not.toContain('max-lg:hidden');
+    fireEvent.click(within(list).getByText('crm'));
+    expect(list.className).toContain('max-lg:hidden');
+    expect(document.activeElement?.textContent).toBe('crm');
+    const back = screen.getByTestId('connections-list-back');
+    expect(back.textContent).toBe('All connections');
+    expect(back.className).toContain('lg:hidden');
+    fireEvent.click(back);
+    expect(list.className).not.toContain('max-lg:hidden');
   });
 
   it('connects with a form posted to the engine, never a link', async () => {
@@ -58,6 +115,7 @@ describe('ConnectionsScreen', () => {
     renderAgent(<ConnectionsScreen />);
     const start = await screen.findByTestId('connection-connect-start');
     expect(start.textContent).toContain('Connect crm');
+    expect(start.closest('a')).toBeNull();
     const form = start.closest('form')!;
     expect(form.getAttribute('method')).toBe('post');
     expect(form.getAttribute('action')).toBe('/connect/crm');
@@ -83,13 +141,25 @@ describe('ConnectionsScreen', () => {
     renderAgent(<ConnectionsScreen />, '/?confirm=crm');
     const confirm = await screen.findByTestId('connect-confirm');
     expect(confirm.textContent).toContain('Connect your account at crm?');
+    expect(confirm.textContent).toContain('the person signed in here');
     expect(confirm.textContent).toContain('only the processes you start use it');
     const form = screen.getByTestId('connect-confirm-continue').closest('form')!;
     expect(form.getAttribute('method')).toBe('post');
     expect(form.getAttribute('action')).toBe('/connect/crm');
-    // The connection asked about is the one shown.
+    // The connection asked about is the one shown, and a phone opens on it.
     expect(screen.getByTestId('connection-detail').textContent).toContain('crm');
     expect(screen.getByTestId('connection-status').textContent).toBe('Not connected');
+    expect(screen.getByTestId('connections-list').className).toContain('max-lg:hidden');
+  });
+
+  it('does not ask about a connection the deployment gives no connect address for', async () => {
+    stubMcp({
+      tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [{ ...CRM, connect_url: null }] }) },
+    });
+    renderAgent(<ConnectionsScreen />, '/?confirm=crm');
+    await screen.findByTestId('connection-detail');
+    expect(screen.queryByTestId('connect-confirm')).toBeNull();
   });
 
   it('says what the connect route came back with', async () => {
@@ -99,6 +169,7 @@ describe('ConnectionsScreen', () => {
     });
     renderAgent(<ConnectionsScreen />, '/?connected=crm');
     expect((await screen.findByTestId('connect-outcome')).textContent).toContain('Your account at crm is connected');
+    expect(screen.getByTestId('connection-detail').textContent).toContain('crm');
     expect(screen.getByTestId('connection-status').textContent).toBe('Connected');
   });
 
@@ -125,29 +196,69 @@ describe('ConnectionsScreen', () => {
     expect(screen.queryByTestId('connect-confirm')).toBeNull();
   });
 
-  it('disconnects only after asking, with a post to the engine', async () => {
-    const posted: string[] = [];
+  it('does not say a connection is connected when the address says so but the engine does not', async () => {
     stubMcp({
       tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [CRM] }) },
+    });
+    renderAgent(<ConnectionsScreen />, '/?connected=crm');
+    await screen.findByTestId('connection-detail');
+    expect(screen.queryByTestId('connect-outcome')).toBeNull();
+  });
+
+  it('disconnects only after asking, with a same-origin post to the engine, and says so', async () => {
+    let disconnected = false;
+    const { sent } = stubMcp({
+      tools: ['describe_my_connections'],
       calls: {
-        describe_my_connections: () =>
-          ok({ connections: [{ ...CRM, connected: true, connected_as: 'acct-ana' }] }),
+        describe_my_connections: () => ok({ connections: [MAIL, disconnected ? CRM : CONNECTED_CRM] }),
       },
     });
-    const realFetch = globalThis.fetch;
-    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith('/disconnect')) {
-        posted.push(`${init?.method} ${String(input)}`);
-        return Promise.resolve(new Response(null, { status: 204 }));
-      }
-      return realFetch(input, init);
-    });
+    const { posted, credentials } = stubDisconnect(204);
+    const success = vi.spyOn(notify, 'success');
     renderAgent(<ConnectionsScreen />);
-    await screen.findByTestId('connection-connected');
+    fireEvent.click(within(await screen.findByTestId('connections-list')).getByText('crm'));
+    expect(screen.getByTestId('connection-detail').textContent).toContain('acct-ana');
+    disconnected = true;
     fireEvent.click(screen.getByTestId('connection-disconnect'));
     expect(posted).toEqual([]);
-    fireEvent.click(await screen.findByTestId('connection-disconnect-confirm'));
+    const dialog = await screen.findByTestId('connection-disconnect-dialog');
+    expect(dialog.textContent).toContain('acct-ana');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Disconnect crm' }));
     await vi.waitFor(() => expect(posted).toEqual(['POST /connect/crm/disconnect']));
+    expect(credentials).toEqual(['same-origin']);
+    await vi.waitFor(() =>
+      expect(success).toHaveBeenCalledWith(
+        'Your account at crm is disconnected',
+        'The processes you start stop at crm until you connect an account again.',
+      ),
+    );
+    await vi.waitFor(() => expect(callsOf(sent, 'describe_my_connections')).toHaveLength(2));
+    // Read again in place: the same connection stays open, now offering to connect.
+    await screen.findByTestId('connection-connect');
+    expect(screen.getByTestId('connection-status').textContent).toBe('Not connected');
+    expect(within(screen.getByTestId('connection-detail')).getByRole('heading', { level: 2 }).textContent).toBe('crm');
+    expect(screen.getByTestId('connections-list').className).toContain('max-lg:hidden');
+  });
+
+  it('keeps the question open and says why when the engine cannot be reached', async () => {
+    stubMcp({
+      tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [CONNECTED_CRM] }) },
+    });
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/disconnect') ? Promise.reject(new TypeError('Failed to fetch')) : realFetch(input, init),
+    );
+    const success = vi.spyOn(notify, 'success');
+    renderAgent(<ConnectionsScreen />);
+    fireEvent.click(await screen.findByTestId('connection-disconnect'));
+    const dialog = await screen.findByTestId('connection-disconnect-dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Disconnect crm' }));
+    expect((await screen.findByTestId('connection-disconnect-dialog-error')).textContent).toBe(
+      'Your account at crm could not be disconnected: the engine could not be reached. Try again.',
+    );
+    expect(success).not.toHaveBeenCalled();
   });
 
   it('says so when no process the role starts uses a person’s account', async () => {
@@ -156,7 +267,9 @@ describe('ConnectionsScreen', () => {
       calls: { describe_my_connections: () => ok({ connections: [] }) },
     });
     renderAgent(<ConnectionsScreen />);
-    expect((await screen.findByTestId('connections-empty')).textContent).toContain('No app uses your own account');
+    const empty = await screen.findByTestId('connections-empty');
+    expect(empty.textContent).toContain('No app uses your own account');
+    expect(empty.className).toContain('border-dashed');
   });
 
   it('is not offered to a role the engine does not list it to', async () => {
