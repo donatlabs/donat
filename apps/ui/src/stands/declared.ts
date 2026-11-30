@@ -47,6 +47,8 @@ export interface DeclaredResourceConfig {
   status?: { field: string; label: string; tones: Record<string, StatusTone> };
   /** Fields shown as tiles at the top of the record page. */
   highlights?: string[];
+  /** The columns of this resource's card on the page of a record it points at. */
+  related?: string[];
   /** `false`: read only on the page of the record it points at, not in the sidebar. */
   nav?: false;
   /** The role may count these rows (`allow_aggregations`): the aggregate root. */
@@ -64,6 +66,39 @@ export interface DeclaredResourceConfig {
    * a stand, at most.
    */
   people?: { subtitle?: string };
+  /**
+   * Commands a record offers on its page: the stand's own GraphQL mutation,
+   * with variables taken from the record's fields, a fresh id, or a fixed
+   * value — said before it runs, and for a destructive one the record's
+   * name typed first. Shown only while `when` holds.
+   */
+  actions?: DeclaredAction[];
+}
+
+export interface DeclaredAction {
+  name: string;
+  label: string;
+  /** `mutation …` — the document as written; values go in as variables only. */
+  mutation: string;
+  variables: Record<string, { field: string } | { literal: unknown } | { fresh: 'uuid' }>;
+  confirm: { title: string; description: string };
+  /** Asks for the record's value of this field to be typed before it runs. */
+  typeField?: string;
+  destructive?: boolean;
+  /** Said once it has run. */
+  done: string;
+  /** Offered only while this field holds one of these values. */
+  when?: { field: string; in: string[] };
+}
+
+/** The variables a declared action sends for one record. */
+export function actionVariables(action: DeclaredAction, record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(action.variables).map(([name, source]) => [
+      name,
+      'field' in source ? record[source.field] : 'literal' in source ? source.literal : crypto.randomUUID(),
+    ]),
+  );
 }
 
 export interface DeclaredField {
@@ -115,12 +150,29 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
   }
   if (!Array.isArray(c.fields) || c.fields.length === 0) return `${c.name}: no fields`;
   const names = new Set(c.fields.map((field) => field?.name));
-  for (const wanted of [c.displayField, ...(c.list ?? []), c.status?.field, ...(c.highlights ?? [])]) {
+  for (const wanted of [c.displayField, ...(c.list ?? []), c.status?.field, ...(c.highlights ?? []), ...(c.related ?? [])]) {
     if (wanted !== undefined && !names.has(wanted)) return `${c.name}: ${wanted} is not one of its fields`;
   }
   for (const field of c.fields) {
     if (field?.to !== undefined && !earlier.includes(field.to)) {
       return `${c.name}: ${field.name} points at ${field.to}, which is not declared before it`;
+    }
+  }
+  for (const action of c.actions ?? []) {
+    if (!action || typeof action.mutation !== 'string' || !/^\s*mutation\b/.test(action.mutation)) {
+      return `${c.name}: action ${action?.name} is not a mutation`;
+    }
+    const read = [
+      action.typeField,
+      action.when?.field,
+      ...Object.values(action.variables ?? {}).map((source) =>
+        source && typeof source === 'object' && 'field' in source ? source.field : undefined,
+      ),
+    ];
+    for (const field of read) {
+      if (field !== undefined && field !== (c.idField ?? 'id') && !names.has(field)) {
+        return `${c.name}: action ${action.name} reads ${field}, which is not one of its fields`;
+      }
     }
   }
   return null;
@@ -158,6 +210,7 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
       ...(config.deleteDescription ? { deleteDescription: config.deleteDescription } : {}),
       ...(config.defaultSort ? { defaultSort: config.defaultSort } : {}),
       ...(config.highlights ? { highlights: config.highlights } : {}),
+      ...(config.related ? { related: { columns: config.related } } : {}),
       ...(config.people
         ? { subjects: true, avatar: true, ...(config.people.subtitle ? { subtitle: config.people.subtitle } : {}) }
         : {}),
@@ -198,6 +251,39 @@ export function declaredDefinitionOptions(config: DeclaredResourceConfig) {
     displayField,
     data: { idField },
     ...(config.operations ? { operations: config.operations } : {}),
+    ...(config.actions?.length
+      ? {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          actions: (r: any) => ({
+            item: (config.actions ?? []).map((action) =>
+              r.action.handler(
+                action.name,
+                ({ record }: { record: Record<string, unknown> }) => ({
+                  modal: {
+                    component: 'run-command',
+                    props: {
+                      title: action.confirm.title,
+                      description: action.confirm.description,
+                      actionLabel: action.label,
+                      mutation: action.mutation,
+                      variables: actionVariables(action, record),
+                      confirmText: action.typeField ? String(record[action.typeField] ?? '') : undefined,
+                      destructive: action.destructive ?? false,
+                      done: action.done,
+                    },
+                  },
+                }),
+                {
+                  label: action.label,
+                  showIn: ['show'],
+                  visible: ({ record }: { record: Record<string, unknown> }) =>
+                    !action.when || action.when.in.includes(String(record[action.when.field] ?? '')),
+                },
+              ),
+            ),
+          }),
+        }
+      : {}),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     fields: (f: any) => {
       const fields: Record<string, unknown> = {};

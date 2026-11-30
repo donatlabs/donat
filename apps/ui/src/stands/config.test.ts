@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { standFromConfig, standsFromEnv } from './config';
-import { declaredDefinitionOptions } from './declared';
+import { actionVariables, declaredDefinitionOptions, type DeclaredAction } from './declared';
 import { invitationLink, looksLikeAnAddress } from './people';
 
 const DEFAULTS = { graphqlUrl: '/v1/graphql', role: 'admin' };
@@ -350,6 +350,7 @@ describe('resources a stand declares', () => {
       DEFAULTS,
     );
     expect(stand.resources[0].presentation).toMatchObject({ subjects: true, avatar: true, subtitle: 'user_email' });
+    expect(stand.resources[0].presentation?.related).toBeUndefined();
     // The key arrives as `id` too, so a relation to a person resolves to the row.
     expect(stand.resources[0].mapping.selectFields.slice(0, 2)).toEqual(['id: user_id', 'user_id']);
   });
@@ -382,6 +383,50 @@ describe('resources a stand declares', () => {
     expect(messages.some((m) => m.includes('is not a column name'))).toBe(true);
     const jobs = stand.resources.at(-1)!;
     expect(jobs.presentation!.status!.of({ path: '__proto__' })).toEqual({ label: '__proto__', tone: 'neutral' });
+    errors.mockRestore();
+  });
+
+  it('runs a declared command with the record as variables, never as text', () => {
+    const remove: DeclaredAction = {
+      name: 'delete',
+      label: 'Delete organization',
+      mutation: 'mutation ($id: uuid!, $slug: String!, $rid: uuid!) { delete_organization(organization_id: $id, confirm_slug: $slug, request_id: $rid) { status } }',
+      variables: { id: { field: 'id' }, slug: { field: 'slug' }, rid: { fresh: 'uuid' }, keep: { literal: true } },
+      confirm: { title: 'Delete?', description: 'It goes.' },
+      typeField: 'slug',
+      destructive: true,
+      done: 'Deletion asked for',
+      when: { field: 'status', in: ['serving'] },
+    };
+    const variables = actionVariables(remove, { id: 'o-1', slug: 'acme"}) { x }', status: 'serving' });
+    expect(variables).toMatchObject({ id: 'o-1', slug: 'acme"}) { x }', keep: true });
+    expect(String(variables.rid)).toMatch(/^[0-9a-f-]{36}$/);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const org = {
+      name: 'organizations',
+      table: 'organization',
+      label: { single: 'Organization', plural: 'Organizations' },
+      fields: [{ name: 'slug', label: 'Address' }, { name: 'status', label: 'Status' }],
+    };
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          people: false,
+          resources: [
+            { ...org, actions: [remove] },
+            { ...org, name: 'bad', actions: [{ ...remove, mutation: 'query { x }' }] },
+            { ...org, name: 'worse', actions: [{ ...remove, typeField: 'nope' }] },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name)).toEqual(['organizations']);
+    const messages = errors.mock.calls.map((call) => String(call[0]));
+    expect(messages.some((m) => m.includes('is not a mutation'))).toBe(true);
+    expect(messages.some((m) => m.includes('reads nope'))).toBe(true);
+    expect(typeof declaredDefinitionOptions({ ...org, actions: [remove] }).actions).toBe('function');
     errors.mockRestore();
   });
 });

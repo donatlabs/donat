@@ -28,6 +28,7 @@ import { Landing, ReadableResource } from './panel/reachable';
 // The people screens' dialogs — inviting, sign-in links, blocking — register
 // themselves by the names `stands/people.ts` asks for.
 import './panel/people';
+import './panel/command-action';
 
 import { ServersScreen } from './panel/agent-servers';
 import { ConnectionsScreen } from './panel/agent-connections';
