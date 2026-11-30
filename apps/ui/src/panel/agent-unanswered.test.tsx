@@ -197,6 +197,19 @@ describe('UnansweredScreen', () => {
     expect(callsOf(sent, 'unanswered_totals')[0]!.arguments!.from).toBe(asked.from);
   });
 
+  it('lists a tool tried twice twice, with no key of the tool’s name', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    stubMcp({
+      tools: TOOLS,
+      calls: { ...answers, list_unanswered: () => ok({ questions: [{ ...SUPPLIER, tried: ['inventory_lookup', 'inventory_lookup'] }], next: null }) },
+    });
+    renderAgent(<UnansweredScreen />);
+    const row = bodyRows(await questionsTable())[0]!;
+    expect(within(row).getAllByText('inventory_lookup')).toHaveLength(2);
+    expect(error.mock.calls.flat().join(' ')).not.toMatch(/same key/);
+    error.mockRestore();
+  });
+
   it('says nothing went unanswered when nothing was reported', async () => {
     stubMcp({ tools: TOOLS, calls: { ...answers, list_unanswered: () => ok({ questions: [], next: null }) } });
     renderAgent(<UnansweredScreen />);

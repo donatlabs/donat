@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen, within } from '@testing-library/react';
-import { NumbersScreen, formatMeasure, formatPeriod, inOrder, queryArguments, addsUp } from './agent-numbers';
+import { fireEvent, waitFor } from '@testing-library/react';
+import { NumbersScreen, chartOf, formatMeasure, formatPeriod, inOrder, queryArguments, addsUp } from './agent-numbers';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -105,6 +106,33 @@ describe('NumbersScreen', () => {
     expect(within(screen.getByTestId('numbers-about')).getByText(/your own rows only/)).toBeTruthy();
   });
 
+  it('never describes a newly chosen cube with the one before it', async () => {
+    const OTHER = { ...CUBE, name: 'pets', base_object: 'pet', measures: ['pet_count'], dimensions: [], time_dimensions: [] };
+    stubMcp({
+      tools: METRICS,
+      calls: {
+        ...answers,
+        list_cubes: () => ok({ cubes: [CUBE, OTHER] }),
+        describe_cube: (args) => (args.name === 'pets' ? 'pending' : ok(DESCRIBED)),
+      },
+    });
+    renderAgent(<NumbersScreen />);
+    await within(await screen.findByTestId('numbers-about')).findByText(DESCRIBED.description);
+    const trigger = screen.getByTestId('numbers-cube');
+    fireEvent.pointerDown(trigger, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(trigger, { button: 0 });
+    fireEvent.click(trigger);
+    const option = await screen.findByRole('option', { name: 'pets' });
+    fireEvent.pointerDown(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(option, { button: 0 });
+    fireEvent.pointerUp(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseUp(option, { button: 0 });
+    fireEvent.click(option);
+    await waitFor(() => expect(screen.getByTestId('numbers-about').textContent).toContain('pet'));
+    expect(screen.getByTestId('numbers-about').textContent).not.toContain(DESCRIBED.description);
+    expect(screen.queryByTestId('numbers-whose')).toBeNull();
+  });
+
   it('says what the engine said when it refuses the question', async () => {
     stubMcp({
       tools: METRICS,
@@ -177,6 +205,23 @@ describe('a cube question', () => {
     expect(formatMeasure(null)).toBe('–');
     expect(formatPeriod('2026-11-09T00:00:00', 'day')).toBe('Nov 9');
     expect(formatPeriod('2026-11-01T00:00:00', 'month')).toBe('Nov 2026');
+  });
+});
+
+describe('the chart’s series', () => {
+  it('keeps a value literally "Other" or "None" apart from the folded rest and from nulls', () => {
+    const values = ['a', 'b', 'c', 'd', 'Other', 'None', null, 'e'];
+    const result = {
+      columns: ['ordered_at__day', 'status', 'revenue'],
+      rows: values.map((status, index) => ({ ordered_at__day: '2026-11-09T00:00:00', status, revenue: 100 - index })),
+      row_count: values.length,
+      truncated: false,
+    };
+    const chart = chartOf(result, CUBE, { cube: 'order_lines', measures: ['revenue'], dimension: 'status', grain: 'day' }, 'revenue')!;
+    expect(chart.series.map((entry) => entry.label)).toEqual(['a', 'b', 'c', 'd', 'Other', 'Other']);
+    expect(new Set(chart.series.map((entry) => entry.id)).size).toBe(6);
+    // The value "Other" keeps its own figure; the folded rest is "None", null and "e".
+    expect(chart.sums).toEqual([100, 99, 98, 97, 96, 95 + 94 + 93]);
   });
 });
 

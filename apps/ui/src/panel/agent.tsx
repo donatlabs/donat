@@ -272,6 +272,12 @@ export type ToolCall<T> = CallState<T> & {
  * One tool call, made when `args` is given and again when it changes;
  * `reload` makes it once more. `null` args make no call. Every call
  * registers with the header's Refresh, which `refresh`es it.
+ *
+ * An answer is shown only for the arguments it answers: while new arguments
+ * are being asked, the call is loading, never the previous answer under the
+ * new question (old rows read with a new grouping, an old cursor sent with a
+ * new window). A refresh of the same arguments keeps what is shown until its
+ * answer comes.
  */
 export function useToolCall<T>(
   name: string,
@@ -279,31 +285,35 @@ export function useToolCall<T>(
 ): ToolCall<T> {
   const client = useMcpClient();
   const [attempt, setAttempt] = useState(0);
-  const [state, setState] = useState<CallState<T>>(args ? { status: 'loading' } : { status: 'idle' });
+  const wanted = args ? JSON.stringify(args) : null;
+  // What was answered, and for which arguments.
+  const [answered, setAnswered] = useState<{ wanted: string | null; state: CallState<T> }>(() => ({
+    wanted,
+    state: args ? { status: 'loading' } : { status: 'idle' },
+  }));
   const [refreshing, setRefreshing] = useState(false);
   const quiet = useRef(false);
-  const wanted = args ? JSON.stringify(args) : null;
 
   useEffect(() => {
     const keep = quiet.current;
     quiet.current = false;
     if (wanted === null) {
       setRefreshing(false);
-      setState({ status: 'idle' });
+      setAnswered({ wanted, state: { status: 'idle' } });
       return;
     }
     let cancelled = false;
     setRefreshing(keep);
-    if (!keep) setState({ status: 'loading' });
+    if (!keep) setAnswered({ wanted, state: { status: 'loading' } });
     client.callTool<T>(name, JSON.parse(wanted) as Record<string, unknown>).then(
       (data) => {
         if (cancelled) return;
-        setState({ status: 'ready', data });
+        setAnswered({ wanted, state: { status: 'ready', data } });
         setRefreshing(false);
       },
       (error: unknown) => {
         if (cancelled) return;
-        setState({ status: 'failed', message: mcpErrorMessage(error) });
+        setAnswered({ wanted, state: { status: 'failed', message: mcpErrorMessage(error) } });
         setRefreshing(false);
       },
     );
@@ -312,13 +322,15 @@ export function useToolCall<T>(
     };
   }, [client, name, wanted, attempt]);
 
+  const state: CallState<T> =
+    wanted === null ? { status: 'idle' } : answered.wanted === wanted ? answered.state : { status: 'loading' };
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
   const refresh = useCallback(() => {
     quiet.current = true;
     setAttempt((n) => n + 1);
   }, []);
   useRefreshable(refresh, state.status === 'loading' || refreshing);
-  return { ...state, reload, refresh, refreshing };
+  return { ...state, reload, refresh, refreshing: refreshing && answered.wanted === wanted };
 }
 
 /* ------------------------------------------------------------------ gate */
@@ -474,8 +486,9 @@ export function TagList({
   if (list.length === 0) return null;
   return (
     <ul className={cn('flex min-w-0 flex-wrap gap-1.5', className)} aria-label="Tags" data-testid="tag-list">
-      {list.map((tag) => (
-        <li key={tag} className="flex">
+      {list.map((tag, index) => (
+        // A tag written twice is drawn twice: the key is its place, not its words.
+        <li key={index} className="flex">
           <Badge variant="outline" className="font-normal">
             {tag}
           </Badge>

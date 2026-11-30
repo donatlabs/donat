@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router';
 import { ApprovalsScreen, dayLabel, returnedOf } from './agent-approvals';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 import { formatWhen } from './format';
+import { RefreshProvider, createRefreshBus } from './refresh';
 import { notify } from './notify';
 
 let at = '';
@@ -39,6 +40,37 @@ afterEach(() => {
 
 /** The inbox's table as it is now (the phone list under it repeats every call). */
 const inboxNow = () => within(screen.getByTestId('approvals-inbox')).getByRole('table');
+
+/**
+ * Hold every `approve_call` until `release` is called: a decision that is
+ * still running when the person does something else.
+ */
+function holdApprovals(): { release: () => void } {
+  const inner = globalThis.fetch;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(init?.body).includes('"approve_call"')) await gate;
+    return inner(input, init);
+  });
+  return { release };
+}
+
+/** A screen wide enough for the inspector to sit beside the list, not over it. */
+function largeScreen(): void {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: true,
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  }));
+}
 
 /** The inbox's table once the engine has answered. */
 async function inboxTable(): Promise<HTMLElement> {
@@ -248,6 +280,62 @@ describe('ApprovalsScreen, as an approver', () => {
     await waitFor(() => expect(at).toBe('/'));
   });
 
+  it('leaves the call the person opened meanwhile open when an earlier approval answers', async () => {
+    stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: () => ok({ calls: [WAITING, { ...WAITING, id: 'second' }], next: null }),
+        approve_call: () => ok({ id: WAITING.id, status: 'executed' }),
+      },
+    });
+    const { release } = holdApprovals();
+    largeScreen();
+    renderAgent(
+      <>
+        <ApprovalsScreen />
+        <Location />
+      </>,
+    );
+    const rows = (await inboxTable()).querySelectorAll('tbody tr');
+    fireEvent.click(rows[0]!);
+    await waitFor(() => expect(at).toBe(`/?request=${WAITING.id}`));
+    fireEvent.click(within(rows[0] as HTMLElement).getByRole('button', { name: /^approve/i }));
+    // While it runs, the person opens the other call.
+    fireEvent.click(rows[1]!);
+    await waitFor(() => expect(at).toBe('/?request=second'));
+    await act(async () => release());
+    await waitFor(() => expect(screen.getByTestId('approvals-inbox')).not.toHaveAttribute('aria-busy'));
+    expect(at).toBe('/?request=second');
+  });
+
+  it('leaves the view the person switched to when an approval answers after they left the inbox', async () => {
+    stubMcp({
+      tools: [...APPROVER, 'list_my_calls'],
+      calls: {
+        list_pending_calls: () => ok({ calls: [WAITING], next: null }),
+        approve_call: () => ok({ id: WAITING.id, status: 'executed' }),
+        list_my_calls: () => ok({ calls: [] }),
+      },
+    });
+    const { release } = holdApprovals();
+    largeScreen();
+    renderAgent(
+      <>
+        <ApprovalsScreen />
+        <Location />
+      </>,
+    );
+    const row = (await inboxTable()).querySelector('tbody tr') as HTMLElement;
+    fireEvent.click(row);
+    await waitFor(() => expect(at).toBe(`/?request=${WAITING.id}`));
+    fireEvent.click(within(row).getByRole('button', { name: /^approve/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /my requests/i }));
+    await waitFor(() => expect(at).toBe('/?view=mine'));
+    await act(async () => release());
+    await screen.findByTestId('approvals-mine-empty');
+    expect(at).toBe('/?view=mine');
+  });
+
   it('says how long a call still waits, and marks one that expires within the hour', async () => {
     const soon = new Date(Date.now() + 20 * 60_000).toISOString();
     const later = new Date(Date.now() + 3 * 86_400_000).toISOString();
@@ -374,6 +462,24 @@ describe('ApprovalsScreen, as the person who asked', () => {
     expect(within(items[0]!).getAllByRole('time')[0]!.textContent).toBe(formatWhen(WAITING.requested_at, 'time'));
     // Who decided, as a person where the engine names them.
     expect(within(items[1]!).getByTestId('approval-decided-by').textContent).toContain('manager');
+  });
+
+  it('shows every request again when a refresh leaves none of the status it was filtered to', async () => {
+    let calls = [mine[1]!, mine[0]!];
+    stubMcp({ tools: REQUESTER, calls: { list_my_calls: () => ok({ calls }) } });
+    const bus = createRefreshBus();
+    renderAgent(
+      <RefreshProvider bus={bus}>
+        <ApprovalsScreen />
+      </RefreshProvider>,
+    );
+    fireEvent.click(await screen.findByRole('tab', { name: /^Rejected/ }));
+    await waitFor(() => expect(screen.getAllByTestId('approvals-mine-item')).toHaveLength(1));
+    calls = [mine[0]!];
+    act(() => bus.refreshAll());
+    await waitFor(() => expect(screen.queryByRole('tab', { name: /^Rejected/ })).toBeNull());
+    expect(screen.getAllByTestId('approvals-mine-item')).toHaveLength(1);
+    expect(screen.getByRole('tab', { name: /^All/ })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('says an approved call that could not be sent with the person’s own account waits again, and why', async () => {
