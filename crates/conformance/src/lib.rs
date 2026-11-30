@@ -934,6 +934,9 @@ pub struct Suite {
     env: Vec<(String, String)>,
     request_headers: Vec<(String, String)>,
     args: Vec<String>,
+    /// Postgres sources the engine's own migrations are not run in: a
+    /// company's database connected only to be read.
+    sources_without_engine_schema: Vec<String>,
     /// False when the suite deliberately configures no way to authenticate a
     /// request; see `no_authentication`.
     authenticate: bool,
@@ -953,6 +956,7 @@ impl Suite {
             request_headers: vec![],
             args: vec![],
             authenticate: true,
+            sources_without_engine_schema: Vec::new(),
             webhook: None,
             cron: None,
             event: None,
@@ -1027,6 +1031,13 @@ impl Suite {
     pub fn with_remote_graphql(mut self, env_var: &str) -> Self {
         let base = remote_graphql::spawn();
         self.env.push((env_var.to_string(), base));
+        self
+    }
+
+    /// Leave the engine's own schema out of a Postgres source, as a company's
+    /// database connected only to be read has none of it.
+    pub fn without_engine_schema(mut self, source: &str) -> Self {
+        self.sources_without_engine_schema.push(source.to_owned());
         self
     }
 
@@ -1120,6 +1131,7 @@ impl Suite {
             // setup unless a test explicitly requests another migration path.
             run_migrations: self.run_migrations || backend == BackendId::Postgres,
             reconcile_metadata: self.run_migrations,
+            sources_without_engine_schema: self.sources_without_engine_schema,
             db_url,
             schema,
             _database: database,
@@ -1186,6 +1198,7 @@ pub struct Running {
     event: Option<cron_webhook::CronWebhook>,
     run_migrations: bool,
     reconcile_metadata: bool,
+    sources_without_engine_schema: Vec<String>,
     db_url: String,
     pub schema: String,
     _database: SuiteDatabase,
@@ -2435,7 +2448,18 @@ impl Running {
             } else {
                 // Source initialization verifies the migration-owned runtime
                 // contract independently for every Postgres database.
+                for name in &self.sources_without_engine_schema {
+                    assert!(
+                        postgres_sources.iter().any(|source| &source.name == name),
+                        "suite {} leaves `{name}` without the engine's schema, but declares no \
+                         Postgres source of that name",
+                        self.name
+                    );
+                }
                 for source in &postgres_sources {
+                    if self.sources_without_engine_schema.contains(&source.name) {
+                        continue;
+                    }
                     migrate_source(Some(source));
                 }
             }
