@@ -42,7 +42,13 @@ manifests kept beside it and no `mcp.json`.
 [[platform/decisions/007-people-are-invited-in-one-step-and-their-state-is-read-with-them|007]]:
 people are invited in one dialog that shows the link, their state and last
 sign-in are read through two relationships, and a reset link is an invitation.
-**Status: draft, August 2026.**
+[[platform/decisions/008-an-organization-is-a-deployment-and-the-engine-does-not-know-it-is-hosted|008]]:
+the hosted service — an organization (above a tenant) is one unchanged
+deployment of the stock engine; nothing in the engine names it; the engine
+owes a host that serves untrusted declarations a short list of refusals
+(env prefix, pool ceiling, loader containment, `lock_timeout`, bundle mode),
+each a test here. The service itself is the private `donatlabs/cloud`.
+**Status: draft, August 2026; 008 proposed November 2026.**
 
 ### [[platform/research-multitenancy-elsewhere|Multitenancy elsewhere]]
 What Hasura, Supabase/PostgREST and Nile do about tenants, written to check the
