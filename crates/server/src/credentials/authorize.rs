@@ -80,6 +80,8 @@ pub enum AuthorizeError {
         instance: String,
         stored: Vec<String>,
         arrived: String,
+        /// The person, when the row is one person's upstream account.
+        holder: Option<String>,
     },
     Exchange(CredentialFailure),
     Key(KeyError),
@@ -124,6 +126,20 @@ impl fmt::Display for AuthorizeError {
                 instance,
                 stored,
                 arrived,
+                holder: Some(holder),
+            } => write!(
+                formatter,
+                "`{instance}` already holds a credential for `{holder}` at provider account \
+                 `{}`, and this authorization came back as `{arrived}`; one person holds one \
+                 account, so approve as the account they hold, or revoke that one first with \
+                 `donat connector credentials revoke --instance {instance} --holder {holder}`",
+                stored.join("`, `"),
+            ),
+            Self::AnotherAccountAuthorized {
+                instance,
+                stored,
+                arrived,
+                holder: None,
             } => write!(
                 formatter,
                 "connector instance `{instance}` already holds a credential for provider account \
@@ -406,6 +422,7 @@ pub async fn complete_for(
             instance: declaration.instance.clone(),
             stored,
             arrived: subject,
+            holder: (!holder_name.is_empty()).then(|| holder_name.to_owned()),
         });
     }
 
@@ -673,6 +690,27 @@ connectors:
         .expect("a matching redirect parses");
         assert_eq!(redirected.code, "the-code");
         assert_eq!(redirected.verifier, request.verifier);
+    }
+
+    /// One account per holder: a person's second account is refused with a
+    /// way out that names the person, not the provider account.
+    #[test]
+    fn a_persons_second_account_is_refused_naming_the_person() {
+        let refused = AuthorizeError::AnotherAccountAuthorized {
+            instance: "jira".to_owned(),
+            stored: vec!["acct-1".to_owned()],
+            arrived: "acct-2".to_owned(),
+            holder: Some("alice".to_owned()),
+        }
+        .to_string();
+        assert!(
+            refused.contains("`jira` already holds a credential for `alice`"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("credentials revoke --instance jira --holder alice"),
+            "{refused}"
+        );
     }
 
     #[test]
