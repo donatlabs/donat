@@ -128,7 +128,7 @@ endpoint as off.
 | OTLP/gRPC or protobuf over HTTP | Needs `tonic`/`prost` and generated code. JSON over HTTP is accepted by every intake named in the context. |
 | Export `tracing` spans through a subscriber layer | Only one `tracing` span exists (the request's log span). A layer would turn every future log span into exported telemetry by default, and the role and status are known after the span opens. An explicit task-local context keeps what is exported a deliberate list. |
 | Retry a failed push, or keep spans until the collector is back | Unbounded memory while a collector is down. A cumulative metric loses nothing by a missed push, and a dropped span is counted. |
-| Propagate `traceparent` to upstreams and action handlers | Useful, but it changes what the engine sends to third parties. It is a later, separate decision. |
+| Propagate `traceparent` to upstreams and action handlers | Useful, but it changes what the engine sends to third parties. It is a later, separate decision. **Taken 2026-11-30, see the amendment below.** |
 | Spans for connector calls in Process workers | A worker step is not a request. It has no parent span and would start a trace per step. The journal and `donat process inspect` already cover it. |
 
 ## Consequences
@@ -145,3 +145,80 @@ endpoint as off.
   not depend on it.
 - Counts and spans are per process, as in ADR 011. The collector separates
   replicas by `service.instance.id`.
+
+## Amended 2026-11-30: `traceparent` goes on to the calls the engine makes
+
+The table above left propagation for a separate decision. Roadmap item 8 had
+nothing else left. A company that traces its own MCP servers and action
+handlers sees each call from donat as the root of a new trace, cut off from
+the request that made it. This amendment links the two.
+
+**What is sent.** An outbound call that has a client span (an MCP upstream
+message, an action handler, a remote schema forward) carries
+`traceparent: 00-<trace id>-<client span id>-01`. The span id is the one the
+collector receives for that call, so the callee's server span sits under the
+engine's client span, which sits under the request's server span. Nothing else
+of the trace context goes on. A caller's `tracestate` is not forwarded,
+because the engine is not the vendor that wrote it and cannot say whether it
+still holds after the engine's span. `baggage` is never sent: it is whatever
+the caller wrote, and the callee is a third party. The forwarding lists
+(`forward_client_headers`) never included these headers, and that does not
+change.
+
+**When.** Only while the push is on (`DONAT_OTLP_ENDPOINT`) and the request is
+recorded. The header is the client span's own id, so a request that records
+nothing has no span to name. With export off, a probe, an unmatched path, or a
+caller whose `traceparent` has the sampled flag clear, nothing is added and
+the call is sent as before. `/mcp` refuses trace context headers from its
+callers, so an MCP request always starts the engine's own trace, and its
+upstream messages continue that trace.
+
+**A deployment may switch it off.** Set `DONAT_OTLP_PROPAGATE=false` (chart:
+`otlp.propagate: false`). The spans are still recorded and pushed; only the
+header stops. The default is `true` when export is on. Only `true` or `false`
+is accepted: `validate` and the boot refuse any other value, and refuse the
+variable without an endpoint, through the same `config_from` as the other
+OTLP variables. The chart's schema refuses a non-boolean, and
+`scripts/check_helm_chart.py` has a case for it.
+
+**A declared `traceparent` wins.** The header is added to the built request
+only if no `traceparent` is already there. An action's `headers` and the
+headers its `request_transform` builds are the deployment's declaration. If
+either names `traceparent`, that value is sent as declared and the engine
+adds nothing (`ChildSpan::send` in `crates/server/src/otlp/trace.rs`).
+An MCP upstream's credential header is declared too, and gets the same check.
+
+**Connector calls in Process workers send nothing.** A worker step has no
+request span, so it has no client span to name. Giving each activity attempt a
+span in a new trace was considered and turned down. It would start an
+unconnected trace per attempt, which is what the "Spans for connector calls"
+row above declined, and it would not link back to the request that started
+the Process either, which may be days old. The journal and
+`donat process inspect` remain the record of a Process. Actions that cron or
+event triggers `invoke`, and gateway calls sent outside a request, are the
+same case: no span, no header.
+
+**No credential, and no undeclared host.** The header carries two random ids
+and a flag. It names no person, role or tenant, and it carries nothing a
+collector does not already receive. It goes only where the call was already
+going: the MCP upstream's `url` and the remote schema's `url` from metadata,
+and the action's handler, or the URL its declared transform builds. Each is a
+destination the deployment declared. The engine adds no request to a host it
+was not already calling. A redirect that the action and remote-schema client
+follows carries it on, as it already carries the declared headers. The MCP
+gateway follows no redirects.
+
+**Alternatives for the amendment**
+
+| Option | Why Not |
+|--------|---------|
+| Forward the caller's `traceparent` unchanged | The callee's parent would be the caller's span and not the engine's call, so the engine's time would vanish from the trace. Its client span id is the right parent. |
+| Forward `tracestate` and `baggage` too | `tracestate` belongs to the vendor that wrote it. `baggage` is free text from an unauthenticated header, sent on to a third party. |
+| Send `traceparent` with the sampled flag clear for an unrecorded request | It would name a span that does not exist. A callee that samples on its own gets a root, as before. |
+| Overwrite a declared `traceparent` | The declaration is the deployment's word about what that handler is sent. A handler that needs a fixed trace (a test double, a vendor's correlation id) keeps it. |
+| A span per connector attempt, in a new trace | A trace per step with no parent, which this ADR already turned down, for one header. |
+
+Consequences: a company's MCP servers, action handlers and GraphQL services see
+donat's calls inside the caller's trace. A deployment that must not tell
+third parties anything about its traces sets `DONAT_OTLP_PROPAGATE=false`.
+With export off, outbound requests are byte-for-byte what they were.

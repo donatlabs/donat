@@ -394,6 +394,12 @@ otlp:
   # How often the counts are pushed (spans go every 5 s); one last push
   # follows the drain on a stop (`DONAT_OTLP_INTERVAL_SECONDS`).
   intervalSeconds: 30
+  # Whether an outbound call made inside a traced request (an MCP upstream,
+  # an action handler, a remote schema) carries its client span's W3C
+  # `traceparent`, so the callee continues the trace. Only that header, never
+  # the caller's `tracestate` or `baggage`, and never over a `traceparent` an
+  # action declares (`DONAT_OTLP_PROPAGATE`).
+  propagate: true
 
 # ---------------------------------------------------------------------------
 # Optional

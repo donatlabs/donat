@@ -175,7 +175,15 @@ SQL statement and outbound call: the counts every `DONAT_OTLP_INTERVAL_SECONDS`
 percent-encoded as in `OTEL_EXPORTER_OTLP_HEADERS` (`authorization=Basic%20…`;
 a value may be a `vault://`-style reference);
 `DONAT_OTLP_SERVICE_NAME` defaults to `donat`. In the chart: `otlp.endpoint`,
-`otlp.headersSecret`. A caller's `traceparent` is continued. Spans never carry
+`otlp.headersSecret`, `otlp.propagate`. A caller's `traceparent` is continued,
+and passed on: an MCP upstream, an action handler or a remote schema called
+inside a traced request receives `traceparent` naming the engine's client span
+for that call, so the company's own tracing shows the call under the request.
+Nothing else of the caller's trace context (`tracestate`, `baggage`) goes on.
+A `traceparent` an action declares in its `headers` is sent as declared.
+`DONAT_OTLP_PROPAGATE=false` (chart: `otlp.propagate: false`) keeps the spans
+and stops the header; any value but `true` or `false` is refused. Process
+connector calls send none. Spans never carry
 a query, a variable, a token or a raw path, so nothing needs redacting. A
 collector that is down fails no request: it shows as
 `donat_otlp_export_failures_total` and a warning in the log. An endpoint with

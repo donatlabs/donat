@@ -168,7 +168,7 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- if and .Values.database.sslRootCert.secretName .Values.database.sslRootCert.configMapName -}}
 {{- fail "database.sslRootCert names both a Secret and a ConfigMap; name one" -}}
 {{- end -}}
-{{- $owned := list "DONAT_PORT" "DONAT_METRICS_PORT" "DONAT_METADATA_DIR" "DONAT_SHUTDOWN_READINESS_DELAY_SECONDS" "DONAT_SHUTDOWN_GRACE_SECONDS" "DONAT_AUTH_PUBLIC_URL" "DONAT_UI_DIR" "DONAT_LOG_FORMAT" "DONAT_PG_SSL_ROOT_CERT" "DONAT_OTLP_ENDPOINT" "DONAT_OTLP_HEADERS" "DONAT_OTLP_SERVICE_NAME" "DONAT_OTLP_INTERVAL_SECONDS" -}}
+{{- $owned := list "DONAT_PORT" "DONAT_METRICS_PORT" "DONAT_METADATA_DIR" "DONAT_SHUTDOWN_READINESS_DELAY_SECONDS" "DONAT_SHUTDOWN_GRACE_SECONDS" "DONAT_AUTH_PUBLIC_URL" "DONAT_UI_DIR" "DONAT_LOG_FORMAT" "DONAT_PG_SSL_ROOT_CERT" "DONAT_OTLP_ENDPOINT" "DONAT_OTLP_HEADERS" "DONAT_OTLP_SERVICE_NAME" "DONAT_OTLP_INTERVAL_SECONDS" "DONAT_OTLP_PROPAGATE" -}}
 {{- include "donat.otlpCheck" . -}}
 {{- range $name, $value := .Values.env -}}
 {{- if has $name $owned -}}
@@ -371,6 +371,9 @@ not finished applying.
   value: {{ .serviceName | default "donat" | quote }}
 - name: DONAT_OTLP_INTERVAL_SECONDS
   value: {{ .intervalSeconds | default 30 | int | quote }}
+{{- /* Not `default true`: that would turn an explicit false back on. */}}
+- name: DONAT_OTLP_PROPAGATE
+  value: {{ ternary "true" (toString .propagate) (kindIs "invalid" .propagate) | quote }}
 {{- if $headersSecret.name }}
 - name: DONAT_OTLP_HEADERS
   valueFrom:

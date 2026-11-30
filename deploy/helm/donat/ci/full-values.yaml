@@ -126,6 +126,7 @@ otlp:
     key: headers
   serviceName: donat-ci
   intervalSeconds: 15
+  propagate: false
 
 extraResources:
   - apiVersion: v1

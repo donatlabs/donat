@@ -9,7 +9,9 @@
 //! `DONAT_OTLP_HEADERS` is `name=value,name=value`, percent-decoded, sent with
 //! every push; a value may be a secret reference (`vault://…`, `awssm://…`, …), read once
 //! at start-up as every other credential is. `DONAT_OTLP_SERVICE_NAME` is the
-//! resource's `service.name`, `donat` by default.
+//! resource's `service.name`, `donat` by default. `DONAT_OTLP_PROPAGATE`
+//! (`true` by default) says whether an outbound call made inside a traced
+//! request carries its client span's `traceparent` to the callee.
 //!
 //! What is pushed is what `/metrics` serves — the same families, names and
 //! labels — plus the request spans of [`trace`]. Nothing here can fail a
@@ -38,6 +40,7 @@ pub const ENDPOINT_VARIABLE: &str = "DONAT_OTLP_ENDPOINT";
 pub const HEADERS_VARIABLE: &str = "DONAT_OTLP_HEADERS";
 pub const SERVICE_NAME_VARIABLE: &str = "DONAT_OTLP_SERVICE_NAME";
 pub const INTERVAL_VARIABLE: &str = "DONAT_OTLP_INTERVAL_SECONDS";
+pub const PROPAGATE_VARIABLE: &str = "DONAT_OTLP_PROPAGATE";
 
 const DEFAULT_SERVICE_NAME: &str = "donat";
 const DEFAULT_INTERVAL_SECONDS: u64 = 30;
@@ -65,6 +68,8 @@ pub struct OtlpConfig {
     pub headers: Vec<(String, String)>,
     pub service_name: String,
     pub interval: Duration,
+    /// Whether an outbound call carries its client span's `traceparent`.
+    pub propagate: bool,
 }
 
 /// Header values may be credentials: they are never printed.
@@ -82,6 +87,7 @@ impl std::fmt::Debug for OtlpConfig {
             )
             .field("service_name", &self.service_name)
             .field("interval", &self.interval)
+            .field("propagate", &self.propagate)
             .finish()
     }
 }
@@ -176,13 +182,20 @@ fn unsendable(headers: &[(String, String)]) -> Vec<String> {
 /// Every problem is returned, each a sentence naming its variable.
 pub fn config_from(env: &dyn Environment) -> Result<Option<OtlpConfig>, Vec<String>> {
     let Some(endpoint) = env.get(ENDPOINT_VARIABLE).filter(|v| !v.trim().is_empty()) else {
-        let stray: Vec<String> = [HEADERS_VARIABLE, SERVICE_NAME_VARIABLE, INTERVAL_VARIABLE]
-            .into_iter()
-            .filter(|name| env.get(name).is_some())
-            .map(|name| {
-                format!("{name} is set but {ENDPOINT_VARIABLE} is not: name the collector, or remove {name}")
-            })
-            .collect();
+        let stray: Vec<String> = [
+            HEADERS_VARIABLE,
+            SERVICE_NAME_VARIABLE,
+            INTERVAL_VARIABLE,
+            PROPAGATE_VARIABLE,
+        ]
+        .into_iter()
+        .filter(|name| env.get(name).is_some())
+        .map(|name| {
+            format!(
+                "{name} is set but {ENDPOINT_VARIABLE} is not: name the collector, or remove {name}"
+            )
+        })
+        .collect();
         return if stray.is_empty() {
             Ok(None)
         } else {
@@ -212,13 +225,27 @@ pub fn config_from(env: &dyn Environment) -> Result<Option<OtlpConfig>, Vec<Stri
             }
         },
     };
-    match (endpoint, headers, interval) {
-        (Some(endpoint), Some(headers), Some(interval)) if problems.is_empty() => {
+    let propagate = match env.get(PROPAGATE_VARIABLE) {
+        None => Some(true),
+        Some(value) => match value.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => {
+                problems.push(format!(
+                    "{PROPAGATE_VARIABLE} must be true or false (the default is true: an outbound call made inside a traced request carries its traceparent)"
+                ));
+                None
+            }
+        },
+    };
+    match (endpoint, headers, interval, propagate) {
+        (Some(endpoint), Some(headers), Some(interval), Some(propagate)) if problems.is_empty() => {
             Ok(Some(OtlpConfig {
                 endpoint,
                 headers,
                 service_name,
                 interval,
+                propagate,
             }))
         }
         _ => Err(problems),
@@ -612,6 +639,33 @@ mod tests {
         assert_eq!(config.service_name, "donat");
         assert_eq!(config.interval, Duration::from_secs(30));
         assert!(config.headers.is_empty());
+        assert!(config.propagate, "propagation is on with the push");
+    }
+
+    #[test]
+    fn propagation_is_switched_off_with_false_and_nothing_else() {
+        let read = |value: &'static str| {
+            config_from(&env(&[
+                (ENDPOINT_VARIABLE, "http://c:4318"),
+                (PROPAGATE_VARIABLE, value),
+            ]))
+        };
+        assert!(!read("false").unwrap().unwrap().propagate);
+        assert!(read(" true ").unwrap().unwrap().propagate);
+        for value in ["", "0", "no", "False", "yes"] {
+            let problems = read(value).unwrap_err();
+            assert_eq!(problems.len(), 1, "{value:?}: {problems:?}");
+            assert!(
+                problems[0].starts_with("DONAT_OTLP_PROPAGATE must be true or false"),
+                "{problems:?}"
+            );
+        }
+        // Without a collector there is nothing to propagate.
+        let problems = config_from(&env(&[(PROPAGATE_VARIABLE, "false")])).unwrap_err();
+        assert!(
+            problems[0].starts_with("DONAT_OTLP_PROPAGATE is set but DONAT_OTLP_ENDPOINT is not"),
+            "{problems:?}"
+        );
     }
 
     #[test]
