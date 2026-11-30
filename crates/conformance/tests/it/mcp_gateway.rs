@@ -517,6 +517,18 @@ fn an_approved_upstream_call_that_cannot_be_sent_waits_again() {
         json!(id),
         "it waits again: {pending}"
     );
+    // The person who asked is told why, beside the request.
+    let mine = tool(&person("user", "alice"), "list_my_calls", json!({}));
+    let call = &mine["structuredContent"]["calls"][0];
+    assert_eq!(call["status"], json!("pending"), "{mine}");
+    assert_eq!(call["not_made"]["code"], json!("not-sent"), "{mine}");
+    assert_eq!(
+        call["not_made"]["message"],
+        json!(
+            "`jira_create` was approved and not sent: `jira` could not be reached. Nothing was sent. It waits for approval again."
+        ),
+        "{mine}"
+    );
 }
 
 /// An MCP server that answers the handshake and, given a `tools/call`, reads

@@ -4000,6 +4000,7 @@ mod tests {
             "mcp_clarify",
             "mcp_context",
             "mcp_gateway",
+            "mcp_gateway_approval_person",
             "mcp_gateway_connect",
             "mcp_gateway_oauth",
             "mcp_journal",

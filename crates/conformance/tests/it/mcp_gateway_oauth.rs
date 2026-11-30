@@ -278,6 +278,15 @@ pub(crate) fn mcp_stub(valid: Arc<Mutex<HashSet<String>>>) -> (String, Seen) {
                         respond(stream, "401 Unauthorized", "", "");
                         continue;
                     }
+                    // Read, and never answered within any upstream's
+                    // timeout: the call may have been made.
+                    Some("slow") => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                            drop(stream);
+                        });
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -374,7 +383,7 @@ fn cli_metadata(label: &str, base: &str, token_url: &str) -> PathBuf {
 
 /// A deploy-time command with what an operator's shell holds: the source's
 /// database, the sealing key and the client id.
-fn donat_command(s: &Running) -> Command {
+pub(crate) fn donat_command(s: &Running) -> Command {
     let mut command = Command::new(engine_binary());
     command
         .env("DONAT_DATABASE_URL", s.db_url())
@@ -409,7 +418,7 @@ fn authorize(s: &Running, dir: &Path, instance: &str, holder: Option<&str>, code
 
 /// Run an `authorize` command as an operator does: read the URL it prints,
 /// approve as `code`, paste the redirect back. Returns what it said.
-fn run_authorize(mut command: Command, code: &str) -> String {
+pub(crate) fn run_authorize(mut command: Command, code: &str) -> String {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

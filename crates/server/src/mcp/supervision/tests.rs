@@ -54,7 +54,7 @@ fn catalog(migrated: bool) -> Catalog {
         tables.extend([table(
             "donat",
             "approval_request",
-            &[("id", "uuid"), ("reason", "text")],
+            &[("id", "uuid"), ("reason", "text"), ("not_made", "jsonb")],
         )]);
     }
     Catalog {
@@ -517,6 +517,26 @@ fn e8_the_table_is_in_the_source_the_calls_are_kept_in() {
             "approval on tool `sell_pet_tool` needs the column reason of donat.approval_request in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations".to_string()
         )]
     );
+    // And one migrated before why an approval made nothing.
+    let mut before_not_made = catalog(true);
+    before_not_made
+        .tables
+        .get_mut("donat.approval_request")
+        .expect("the engine table")
+        .columns
+        .retain(|column| column.name != "not_made");
+    let refusals = compile_with(
+        &deployment(&[]),
+        &HashMap::from([("default".to_string(), before_not_made)]),
+    )
+    .expect_err("the deployment must be refused");
+    assert_eq!(
+        refusals,
+        [(
+            "$.mcp.approval",
+            "approval on tool `sell_pet_tool` needs the column not_made of donat.approval_request in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations".to_string()
+        )]
+    );
     // Without a supervised tool, preview needs no table.
     let unsupervised = mcp_with(
         "    approval:\n      by: [manager]\n      when:\n        rule: sale_needs_a_manager\n        with:\n          price: { arg: price }\n",
@@ -553,7 +573,7 @@ fn ledger_catalog() -> Catalog {
             table(
                 "donat",
                 "approval_request",
-                &[("id", "uuid"), ("reason", "text")],
+                &[("id", "uuid"), ("reason", "text"), ("not_made", "jsonb")],
             ),
         ]),
         functions: BTreeMap::new(),

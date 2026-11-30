@@ -1384,9 +1384,9 @@ pub(crate) fn compile(
             upstream_supervised.get_or_insert(name);
         }
         for approver in approvers {
-            // An upstream call is made with the deployment's credential, never
-            // the approver's: there is nothing the approver must be able to
-            // make themselves.
+            // An upstream call is the requester's, made with the deployment's
+            // account or their own, never the approver's: there is nothing the
+            // approver must be able to make themselves.
             let refusal = if upstream_tool.is_some() {
                 None
             } else if let Some((entry, kind)) = table_operation {
@@ -1494,17 +1494,20 @@ pub(crate) fn compile(
         } else {
             approval_source = Some(source.clone());
             if let Some(catalog) = catalogs.get(source.as_str()) {
-                // The table, and its latest column: a database migrated
-                // before the reason a person gives (spec 017) has the one and
-                // not the other.
+                // The table, and its later columns: a database migrated
+                // before the reason a person gives (spec 017), or before why
+                // an approval made nothing (ADR api-surfaces/034), has the
+                // one and not the other.
                 let missing = match catalog.table(APPROVAL_TABLE_SCHEMA, APPROVAL_TABLE_NAME) {
                     None => Some(format!("{APPROVAL_TABLE_SCHEMA}.{APPROVAL_TABLE_NAME}")),
-                    Some(table) if !table.columns.iter().any(|column| column.name == "reason") => {
-                        Some(format!(
-                            "the column reason of {APPROVAL_TABLE_SCHEMA}.{APPROVAL_TABLE_NAME}"
-                        ))
-                    }
-                    Some(_) => None,
+                    Some(table) => ["reason", "not_made"]
+                        .into_iter()
+                        .find(|name| !table.columns.iter().any(|column| column.name == *name))
+                        .map(|name| {
+                            format!(
+                                "the column {name} of {APPROVAL_TABLE_SCHEMA}.{APPROVAL_TABLE_NAME}"
+                            )
+                        }),
                 };
                 if let Some(missing) = missing {
                     problems.push((
