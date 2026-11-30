@@ -19,9 +19,9 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { cn } from '@/lib/utils';
-import { AgentEmpty, AgentGate, AgentPage, useToolCall } from './agent';
-import { PageHeader } from './page';
-import { ErrorState, LoadingState, RetryButton } from './states';
+import { AgentGate, useToolCall } from './agent';
+import { Page, PageHeader } from './page';
+import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
 
 /**
  * The deployment's declared numbers, asked for the way an agent asks: the
@@ -152,7 +152,7 @@ function Numbers(): ReactElement {
   const cube = list.find((entry) => entry.name === chosen) ?? list[0];
 
   return (
-    <AgentPage testId="agent-numbers">
+    <Page testId="agent-numbers">
       <PageHeader
         title={TITLE}
         description={DESCRIPTION}
@@ -187,7 +187,7 @@ function Numbers(): ReactElement {
       ) : cubes.status !== 'ready' ? (
         <LoadingState />
       ) : !cube ? (
-        <AgentEmpty
+        <EmptyState
           testId="numbers-empty"
           title="No number is declared for your role"
           description="A cube in cubes.yaml beside the metadata names the measures of one table and the roles that may ask for them."
@@ -202,7 +202,7 @@ function Numbers(): ReactElement {
       ) : (
         <Cube key={cube.name} cube={cube} />
       )}
-    </AgentPage>
+    </Page>
   );
 }
 

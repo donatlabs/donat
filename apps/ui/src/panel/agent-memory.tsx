@@ -10,9 +10,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   AGENT_SOURCE,
-  AgentEmpty,
   AgentGate,
-  AgentPage,
   ArgumentChips,
   CallDialog,
   ReadOnlyNote,
@@ -22,8 +20,8 @@ import {
   type ToolCall,
   type WorkedExample,
 } from './agent';
-import { PageHeader } from './page';
-import { ErrorState, RetryButton } from './states';
+import { Page, PageHeader } from './page';
+import { EmptyState, ErrorState, RetryButton } from './states';
 
 /**
  * What the signed-in person's own agent stored, and nothing anybody else's
@@ -84,7 +82,7 @@ function Memory({ facts: offered }: { facts: boolean }): ReactElement {
   );
 
   return (
-    <AgentPage testId="agent-memory">
+    <Page testId="agent-memory">
       <PageHeader title={TITLE} description={DESCRIPTION} />
 
       <ReadOnlyNote title="Forgetting is done from the command line">
@@ -117,7 +115,7 @@ function Memory({ facts: offered }: { facts: boolean }): ReactElement {
               </EmptyHeader>
             </Empty>
           ) : pairs.length === 0 ? (
-            <AgentEmpty
+            <EmptyState
               testId="memory-empty"
               title="Your agent has stored nothing yet"
               description="Once a call has answered a question of yours, your agent may store the two together, so it can answer the same question the same way next time."
@@ -280,7 +278,7 @@ function Memory({ facts: offered }: { facts: boolean }): ReactElement {
       </div>
 
       <CallDialog example={open} onClose={() => setOpen(null)} />
-    </AgentPage>
+    </Page>
   );
 }
 

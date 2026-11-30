@@ -19,9 +19,9 @@ import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { useAuth } from '../auth/auth-context';
-import { AgentEmpty, AgentGate, AgentPage, ReadOnlyNote, ToolName, useToolCall } from './agent';
-import { PageHeader } from './page';
-import { ErrorState, RetryButton } from './states';
+import { AgentGate, ReadOnlyNote, ToolName, useToolCall } from './agent';
+import { Page, PageHeader } from './page';
+import { EmptyState, ErrorState, RetryButton } from './states';
 
 /**
  * The company MCP servers this role reaches through the engine, and the tools
@@ -233,7 +233,7 @@ function Servers(): ReactElement {
   const selected = upstreams.find((upstream) => upstream.name === selectedName) ?? upstreams[0];
 
   return (
-    <AgentPage testId="agent-servers">
+    <Page testId="agent-servers">
       <PageHeader title={TITLE} description={DESCRIPTION} />
       <ConnectOutcome upstreams={upstreams} />
       {(() => {
@@ -260,7 +260,7 @@ function Servers(): ReactElement {
           <Skeleton className="h-12 w-full" />
         </div>
       ) : upstreams.length === 0 || !selected ? (
-        <AgentEmpty
+        <EmptyState
           testId="servers-empty"
           title="No server is published to your role"
           description="Your role is given no tool of a company MCP server."
@@ -311,7 +311,7 @@ function Servers(): ReactElement {
           <Detail upstream={selected} onChanged={described.reload} />
         </div>
       )}
-    </AgentPage>
+    </Page>
   );
 }
 

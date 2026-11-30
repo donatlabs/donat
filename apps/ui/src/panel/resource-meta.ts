@@ -1,4 +1,5 @@
 import { evaluateVisible, humanizeKey, resourceKey, type ResourceDef } from '@refinest/core';
+import { formatWhen } from './format';
 
 /**
  * Reading a resource definition the way the screens need it.
@@ -129,13 +130,13 @@ export function isEmpty(value: unknown): boolean {
   return value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
 }
 
-const dateTimeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-
-/** A timestamp as a person reads it, or the raw text when it does not parse. */
+/**
+ * A timestamp as a person reads it, or the raw text when it does not parse:
+ * the panel's one policy (`format.ts`).
+ */
 export function formatDateTime(value: unknown): string {
   if (isEmpty(value)) return '';
-  const date = new Date(String(value));
-  return Number.isNaN(date.getTime()) ? String(value) : dateTimeFormat.format(date);
+  return formatWhen(value, 'datetime');
 }
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });

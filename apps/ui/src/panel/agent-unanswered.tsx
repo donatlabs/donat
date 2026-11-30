@@ -6,11 +6,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import type { StatusTone } from '../stands/types';
-import { AgentEmpty, AgentGate, AgentPage, ToolName, formatWhen, useToolCall } from './agent';
+import { AgentGate, ToolName, formatWhen, useToolCall } from './agent';
 import { minuteNow, rangeStart } from './agent-journal';
-import { PageHeader } from './page';
+import { Page, PageHeader } from './page';
 import { StatusBadge } from './presentation';
-import { ErrorState, RetryButton } from './states';
+import { EmptyState, ErrorState, RetryButton } from './states';
 
 /**
  * The questions people asked their AI assistant that it could not answer, as
@@ -35,7 +35,7 @@ import { ErrorState, RetryButton } from './states';
  * person's own words and is shown as text, nothing more.
  */
 
-const TITLE = 'Unanswered questions';
+const TITLE = 'Unanswered';
 const DESCRIPTION =
   'Questions people asked their AI assistant that it could not answer from what this deployment gives it. Add the missing knowledge, data or permission, and the next person gets an answer.';
 const PAGE = 25;
@@ -124,7 +124,7 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
   const tally = totals.status === 'ready' ? countsByReason(totals.data.totals) : null;
 
   return (
-    <AgentPage testId="agent-unanswered">
+    <Page testId="agent-unanswered">
       <PageHeader title={TITLE} description={DESCRIPTION} />
 
       {counts ? (
@@ -201,7 +201,7 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
             ))}
           </div>
         ) : page.data.questions.length === 0 && cursors.length === 0 ? (
-          <AgentEmpty
+          <EmptyState
             testId="unanswered-empty"
             title={reason === ALL ? 'Nothing went unanswered in this window' : `No “${REASONS[reason as Reason].label}” questions in this window`}
             description="When an assistant cannot answer a question from what this deployment gives it, it reports the question here, with why and what it tried."
@@ -305,6 +305,6 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
           </>
         )}
       </section>
-    </AgentPage>
+    </Page>
   );
 }

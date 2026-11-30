@@ -17,10 +17,10 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
-import { AgentEmpty, AgentGate, AgentPage, ReadOnlyNote, useToolCall } from './agent';
+import { AgentGate, ReadOnlyNote, useToolCall } from './agent';
 import { ConfirmConnect, ERROR_CODE, connectErrorSentence, pathOf } from './agent-servers';
-import { PageHeader } from './page';
-import { ErrorState, RetryButton } from './states';
+import { Page, PageHeader } from './page';
+import { EmptyState, ErrorState, RetryButton } from './states';
 
 /**
  * The outside apps the processes a person starts use with that person's own
@@ -106,7 +106,7 @@ function Connections(): ReactElement {
   const asked = connections.find((connection) => connection.name === params.get('confirm') && connection.connect_url);
 
   return (
-    <AgentPage testId="agent-connections">
+    <Page testId="agent-connections">
       <PageHeader title={TITLE} description={DESCRIPTION} />
       <ConnectOutcome connections={connections} />
       {asked ? (
@@ -135,7 +135,7 @@ function Connections(): ReactElement {
           <Skeleton className="h-12 w-full" />
         </div>
       ) : connections.length === 0 || !selected ? (
-        <AgentEmpty
+        <EmptyState
           testId="connections-empty"
           title="No app uses your own account"
           description="The processes your role starts call no outside app with the account of the person who started them."
@@ -186,7 +186,7 @@ function Connections(): ReactElement {
           <Detail connection={selected} onChanged={described.reload} />
         </div>
       )}
-    </AgentPage>
+    </Page>
   );
 }
 

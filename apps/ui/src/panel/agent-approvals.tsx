@@ -32,9 +32,7 @@ import { cn } from '@/lib/utils';
 import type { StatusTone } from '../stands/types';
 import { McpRefusal, mcpErrorMessage } from '../data/mcp-client';
 import {
-  AgentEmpty,
   AgentGate,
-  AgentPage,
   ArgumentChips,
   ToolName,
   formatWhen,
@@ -42,9 +40,9 @@ import {
   useToolCall,
 } from './agent';
 import { notify } from './notify';
-import { PageHeader } from './page';
+import { Page, PageHeader } from './page';
 import { StatusBadge } from './presentation';
-import { ErrorState, RetryButton } from './states';
+import { EmptyState, ErrorState, RetryButton } from './states';
 
 /**
  * Calls an agent asked for that wait for a second person.
@@ -129,7 +127,7 @@ function Approvals({ tools }: { tools: ReadonlySet<string> }): ReactElement {
   const asks = tools.has('list_my_calls');
   const [tab, setTab] = useState<'inbox' | 'mine'>(decides ? 'inbox' : 'mine');
   return (
-    <AgentPage testId="agent-approvals">
+    <Page testId="agent-approvals">
       <PageHeader title={TITLE} description={DESCRIPTION} />
       {decides && asks ? (
         <Tabs value={tab} onValueChange={(value) => setTab(value as 'inbox' | 'mine')}>
@@ -147,7 +145,7 @@ function Approvals({ tools }: { tools: ReadonlySet<string> }): ReactElement {
         <Inbox canApprove={tools.has('approve_call')} canReject={tools.has('reject_call')} />
       ) : null}
       {asks && (tab === 'mine' || !decides) ? <MyRequests /> : null}
-    </AgentPage>
+    </Page>
   );
 }
 
@@ -219,7 +217,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
   const { calls, next } = page.data;
   if (calls.length === 0 && cursors.length === 0 && !next) {
     return (
-      <AgentEmpty
+      <EmptyState
         testId="approvals-inbox-empty"
         title="Nothing waits for your approval"
         description="When an agent asks for a call the deployment says needs your role's approval, it waits here until you decide or it expires."
@@ -535,7 +533,7 @@ function MyRequests(): ReactElement {
   const calls = mine.data.calls;
   if (calls.length === 0) {
     return (
-      <AgentEmpty
+      <EmptyState
         testId="approvals-mine-empty"
         title="You have asked for nothing that waits"
         description="When your agent asks for a call the deployment says needs a second person, it is not made at once. It is listed here with what became of it."

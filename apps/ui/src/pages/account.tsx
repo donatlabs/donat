@@ -406,7 +406,7 @@ export function AccountScreen(): ReactElement {
   const method = !user ? 'Another issuer' : user.password ? 'Password' : 'Single sign-on';
 
   return (
-    <Page className="max-w-6xl gap-8 md:gap-10" testId="account">
+    <Page className="gap-8 md:gap-10" testId="account">
       <PageHeader
         title="Your account"
         description="Who you are signed in as, your password, and where you are signed in."

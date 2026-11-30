@@ -55,6 +55,13 @@ export interface Presentation {
   subtitle?: string;
   /** Initials in a round avatar, for records that are people. */
   avatar?: boolean;
+  /**
+   * These records are the people a session names: a token's subject is a
+   * record's id here. The agent screens draw a subject through this resource
+   * (name and address) instead of as a bare id. One resource of a stand, at
+   * most, declares it.
+   */
+  subjects?: boolean;
   /** The record's state as one badge. `tone` picks the badge's look. */
   status?: {
     /** The column's heading. */
@@ -71,7 +78,12 @@ export interface Presentation {
   highlights?: string[];
 }
 
-export type StatusTone = 'positive' | 'neutral' | 'waiting' | 'negative';
+/**
+ * How a state reads: `positive` (a check), `waiting` (a clock), `negative`
+ * (destructive), `neutral` (ended or off, a dash) and `info` (an event worth
+ * naming, no judgement and no icon).
+ */
+export type StatusTone = 'positive' | 'neutral' | 'waiting' | 'negative' | 'info';
 
 export interface StandResource {
   definition: any;

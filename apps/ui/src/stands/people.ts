@@ -55,6 +55,8 @@ function usersResource(): StandResource {
       title: 'user_alias',
       subtitle: 'user_email',
       avatar: true,
+      // The engine's own login issues sessions whose subject is `user_id`.
+      subjects: true,
       status: {
         label: 'Status',
         covers: ['blocked'],

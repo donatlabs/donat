@@ -89,7 +89,7 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
   ).filter((f) => !covered.has(f.name));
 
   return (
-    <Page className="max-w-6xl gap-4">
+    <Page className="gap-4">
       <PageHeader
         title={plural}
         description={presentation.description}

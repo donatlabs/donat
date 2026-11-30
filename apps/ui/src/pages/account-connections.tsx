@@ -41,7 +41,8 @@ import {
 } from '../auth/account-api';
 import { LoginRefusal, explainFailure } from '../auth/login-api';
 import { notify } from '../panel/notify';
-import { SectionCard, StatusBadge } from '../panel/presentation';
+import { SectionCard } from '../panel/page';
+import { StatusBadge } from '../panel/presentation';
 import { formatDateTime } from '../panel/resource-meta';
 
 /**

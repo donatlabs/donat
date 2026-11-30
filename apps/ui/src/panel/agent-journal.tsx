@@ -9,10 +9,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import type { StatusTone } from '../stands/types';
-import { AgentEmpty, AgentGate, AgentPage, ToolName, formatWhen, useToolCall, type ToolCall } from './agent';
-import { PageHeader } from './page';
+import { AgentGate, ToolName, formatWhen, useToolCall, type ToolCall } from './agent';
+import { Page, PageHeader } from './page';
 import { StatusBadge } from './presentation';
-import { ErrorState, RetryButton } from './states';
+import { EmptyState, ErrorState, RetryButton } from './states';
 
 /**
  * Every call made into the deployment, as the journal records it.
@@ -37,7 +37,7 @@ import { ErrorState, RetryButton } from './states';
  * engine's answer, never the panel's choice.
  */
 
-const TITLE = 'Call journal';
+const TITLE = 'Calls';
 const DESCRIPTION =
   'Every call made into this deployment: who made it, what it called, how it ended and how long it took. What a call asked and what it returned are never kept.';
 const PAGE = 25;
@@ -144,7 +144,7 @@ function JournalPage({ tools }: { tools: ReadonlySet<string> }): ReactElement {
   const journal = settings.status === 'ready' ? settings.data : null;
 
   return (
-    <AgentPage testId="agent-journal">
+    <Page testId="agent-journal">
       <PageHeader
         title={TITLE}
         description={DESCRIPTION}
@@ -178,7 +178,7 @@ function JournalPage({ tools }: { tools: ReadonlySet<string> }): ReactElement {
       {view === 'calls' ? <Calls /> : null}
       {view === 'totals' ? <Totals journal={journal} /> : null}
       {view === 'settings' ? <Settings state={settings} /> : null}
-    </AgentPage>
+    </Page>
   );
 }
 
@@ -265,7 +265,7 @@ function Calls(): ReactElement {
           ))}
         </div>
       ) : page.data.calls.length === 0 && cursors.length === 0 ? (
-        <AgentEmpty
+        <EmptyState
           testId="journal-calls-empty"
           title="No calls in this window"
           description="A call appears here a second or two after it is made, through GraphQL, the REST endpoints or an agent's MCP tools."

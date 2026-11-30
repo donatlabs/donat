@@ -6,7 +6,6 @@ import {
   EyeIcon,
   FileTextIcon,
   PenLineIcon,
-  RefreshCcwIcon,
   SearchIcon,
   XIcon,
 } from 'lucide-react';
@@ -36,7 +35,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import {
   AGENT_SOURCE,
   AgentGate,
-  AgentPage,
   CallDialog,
   tagsOf,
   useToolCall,
@@ -44,7 +42,7 @@ import {
   type WorkedExample,
 } from './agent';
 import { Markdown } from './markdown';
-import { PageHeader } from './page';
+import { Page, PageHeader } from './page';
 import { ErrorState, RetryButton } from './states';
 
 /**
@@ -137,13 +135,6 @@ function Knowledge({ tools }: { tools: ReadonlySet<string> }): ReactElement {
   const queries = examples.status === 'ready' ? examples.data.queries : [];
   const written = queries.filter((query) => query.source !== AGENT_SOURCE);
   const remembered = queries.filter((query) => query.source === AGENT_SOURCE);
-  const reload = () => {
-    instructions.reload();
-    schema.reload();
-    examples.reload();
-    skills.reload();
-  };
-
   const stats = [
     { label: 'Rules', value: instructions.status === 'ready' ? rules.length : null },
     { label: 'Examples', value: examples.status === 'ready' ? written.length : null },
@@ -155,17 +146,8 @@ function Knowledge({ tools }: { tools: ReadonlySet<string> }): ReactElement {
   ];
 
   return (
-    <AgentPage testId="agent-knowledge">
-      <PageHeader
-        title={TITLE}
-        description={DESCRIPTION}
-        actions={
-          <Button variant="outline" onClick={reload}>
-            <RefreshCcwIcon data-icon="inline-start" />
-            Reload
-          </Button>
-        }
-      />
+    <Page testId="agent-knowledge">
+      <PageHeader title={TITLE} description={DESCRIPTION} />
 
       <div className="rounded-xl border p-4">
         <dl className="grid grid-cols-2 gap-y-3 sm:flex sm:divide-x">
@@ -188,7 +170,7 @@ function Knowledge({ tools }: { tools: ReadonlySet<string> }): ReactElement {
           <SchemaCard state={schema} items={items} />
         </aside>
       </div>
-    </AgentPage>
+    </Page>
   );
 }
 
