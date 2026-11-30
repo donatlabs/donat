@@ -42,7 +42,6 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '../auth/auth-context';
 import { createMcpClient, mcpErrorMessage, type McpClient } from '../data/mcp-client';
 import { useStand } from '../stands/stand-context';
-import { formatWhen as formatMoment } from './format';
 import { Page, PageHeader } from './page';
 import { useRefreshable } from './refresh';
 import { EmptyState, ErrorState, RetryButton } from './states';
@@ -578,15 +577,6 @@ export function CallDialog({
       </DialogContent>
     </Dialog>
   );
-}
-
-/**
- * A moment, as these screens print one: the panel's one policy
- * (`format.ts`) — the reader's locale and zone, the year when it is not this
- * year's. Prefer `<When>` (`when.tsx`), which adds the full timestamp.
- */
-export function formatWhen(iso: string | null | undefined): string {
-  return formatMoment(iso);
 }
 
 /**

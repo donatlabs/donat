@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState, type ReactElement } from 'react';
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
 import { BoxIcon, PlayIcon } from 'lucide-react';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -16,20 +15,23 @@ import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { cn } from '@/lib/utils';
-import { AgentGate, useToolCall } from './agent';
+import { AgentGate, ScopeBadge, ScreenSkeleton, StatTiles, useToolCall, type ToolCall } from './agent';
+import { formatNumber as formatFigure } from './format';
 import { Page, PageHeader } from './page';
-import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
+import { EmptyState, ErrorState, RetryButton } from './states';
+import { BreakdownTable, ShareBar, type BreakdownColumn } from './table';
 
 /**
  * The deployment's declared numbers, asked for the way an agent asks: the
  * usage dashboard of the workspace blocks (workspace-2) — a header with the
  * cube chosen where the block chooses its period, one tile per measure, the
  * daily bar chart with its measure toggle and its series legend, the plan
- * card (here: what the cube is and whose rows it counts for this role), and
- * the breakdown table with its share column and total row.
+ * card (here: what the cube is), and the breakdown card table with its share
+ * column and total row. Whose rows the cube counts for this role is the
+ * section-header block's badge (section-header-3) beside the title, in the
+ * words Calls and Unanswered use.
  *
  * Every number comes from `query_cube`, planned by the engine into one
  * statement under the caller's row filter. The panel adds nothing up: the
@@ -87,15 +89,21 @@ interface Ask {
   grain: string;
 }
 
-/** A measure's value as a tile or a cell prints it. */
-export function formatNumber(value: unknown): string {
+/** A measure's value as a tile or a cell prints it: the reader's grouping, at most two decimals. */
+export function formatMeasure(value: unknown): string {
   if (value === null || value === undefined || value === '') return '–';
   const number = typeof value === 'number' ? value : Number(value);
   if (Number.isNaN(number)) return String(value);
-  return number.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  return formatFigure(number, { maximumFractionDigits: 2 });
 }
 
-/** A period as the chart's axis and the table's first column say it. */
+/**
+ * A period as the chart's axis and the table's first column say it, in the
+ * reader's words. The engine names a period by its start as a wall-clock time
+ * in the cube's own zone, with no offset; it is read and printed as that wall
+ * clock (through UTC on both sides), never moved into the reader's zone,
+ * where "Nov 9" could become "Nov 8".
+ */
 export function formatPeriod(value: unknown, grain: string): string {
   const at = new Date(`${String(value).replace(/Z?$/, 'Z')}`);
   if (Number.isNaN(at.getTime())) return String(value ?? '');
@@ -105,7 +113,7 @@ export function formatPeriod(value: unknown, grain: string): string {
       : grain === 'month' || grain === 'quarter'
         ? { month: 'short', year: 'numeric', timeZone: 'UTC' }
         : { month: 'short', day: 'numeric', timeZone: 'UTC' };
-  return at.toLocaleDateString('en-US', options);
+  return new Intl.DateTimeFormat(undefined, options).format(at);
 }
 
 /**
@@ -150,12 +158,16 @@ function Numbers(): ReactElement {
   const [chosen, setChosen] = useState<string | null>(null);
   const list = cubes.status === 'ready' ? cubes.data.cubes : [];
   const cube = list.find((entry) => entry.name === chosen) ?? list[0];
+  // Asked here, not in the cube's body: whose rows it counts is the header's badge.
+  const definition = useToolCall<CubeDefinition>('describe_cube', cube ? { name: cube.name } : null);
+  const described = definition.status === 'ready' && definition.data.name === cube?.name ? definition.data : null;
 
   return (
     <Page testId="agent-numbers">
       <PageHeader
         title={TITLE}
         description={DESCRIPTION}
+        badge={described ? <ScopeBadge rows={described.rows} testId="numbers-whose" /> : null}
         actions={
           list.length > 0 && cube ? (
             <Select
@@ -185,7 +197,7 @@ function Numbers(): ReactElement {
           action={<RetryButton onRetry={cubes.reload} />}
         />
       ) : cubes.status !== 'ready' ? (
-        <LoadingState />
+        <ScreenSkeleton rows={4} />
       ) : !cube ? (
         <EmptyState
           testId="numbers-empty"
@@ -200,14 +212,13 @@ function Numbers(): ReactElement {
           ]}
         />
       ) : (
-        <Cube key={cube.name} cube={cube} />
+        <Cube key={cube.name} cube={cube} definition={definition} />
       )}
     </Page>
   );
 }
 
-function Cube({ cube }: { cube: CubeSummary }): ReactElement {
-  const definition = useToolCall<CubeDefinition>('describe_cube', { name: cube.name });
+function Cube({ cube, definition }: { cube: CubeSummary; definition: ToolCall<CubeDefinition> }): ReactElement {
   const initial: Ask = {
     cube: cube.name,
     // As many as the row of tiles holds.
@@ -328,30 +339,19 @@ function Cube({ cube }: { cube: CubeSummary }): ReactElement {
         />
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4" data-testid="numbers-tiles">
-            {asked.measures.slice(0, 4).map((measure) => {
+          <StatTiles
+            testId="numbers-tiles"
+            label="Totals of the measures asked"
+            tiles={asked.measures.slice(0, 4).map((measure) => {
               const member = describe(measure);
-              return (
-                <Card key={measure} className="gap-1.5">
-                  <CardHeader>
-                    <CardDescription className="font-mono">{measure}</CardDescription>
-                  </CardHeader>
-                  <CardContent className="flex flex-col gap-1.5">
-                    <span className="font-heading text-xl font-semibold tracking-tight tabular-nums sm:text-2xl">
-                      {totals.status === 'ready' ? (
-                        formatNumber(totals.data.rows[0]?.[measure])
-                      ) : (
-                        <Skeleton className="h-7 w-20" />
-                      )}
-                    </span>
-                    <span className="line-clamp-2 text-xs wrap-anywhere text-muted-foreground">
-                      {member?.description ?? member?.expression ?? ' '}
-                    </span>
-                  </CardContent>
-                </Card>
-              );
+              return {
+                key: measure,
+                label: measure,
+                value: totals.status === 'ready' ? formatMeasure(totals.data.rows[0]?.[measure]) : null,
+                note: <span className="line-clamp-2 wrap-anywhere">{member?.description ?? member?.expression ?? ' '}</span>,
+              };
             })}
-          </div>
+          />
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <ChartCard asked={asked} cube={cube} result={grouped.status === 'ready' ? grouped.data : null} />
@@ -371,7 +371,6 @@ function Cube({ cube }: { cube: CubeSummary }): ReactElement {
   );
 }
 
-/** The column `query_cube` names a time dimension's period with. */
 /**
  * The rows in time order, oldest first, when the result has a time column —
  * the engine was asked for the newest first. Rows of one period keep the
@@ -388,6 +387,7 @@ export function inOrder(result: CubeResult, cube: CubeSummary): CubeResult {
   return { ...result, rows };
 }
 
+/** The column `query_cube` names a time dimension's period with. */
 function timeColumn(result: CubeResult, cube: CubeSummary): string | undefined {
   const time = cube.time_dimensions[0];
   return time ? result.columns.find((column) => column.startsWith(`${time}__`)) : undefined;
@@ -524,7 +524,7 @@ function ChartCard({
                         style={{ backgroundColor: on ? `var(--chart-${(index % 5) + 1})` : 'transparent' }}
                       />
                       {name}
-                      <span className="text-muted-foreground tabular-nums">{formatNumber(chart.sums[index])}</span>
+                      <span className="text-muted-foreground tabular-nums">{formatMeasure(chart.sums[index])}</span>
                     </button>
                   );
                 })}
@@ -534,7 +534,7 @@ function ChartCard({
               <BarChart data={chart.data} margin={{ top: 4, right: 0, bottom: 0, left: 0 }} barCategoryGap={2}>
                 <CartesianGrid vertical={false} />
                 <XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8} minTickGap={16} />
-                <YAxis tickLine={false} axisLine={false} width={48} tickCount={4} tickFormatter={(value: number) => formatNumber(value)} />
+                <YAxis tickLine={false} axisLine={false} width={48} tickCount={4} tickFormatter={(value: number) => formatMeasure(value)} />
                 <ChartTooltip
                   cursor={{ fill: 'var(--muted)', opacity: 0.6 }}
                   content={<ChartTooltipContent indicator="dot" />}
@@ -582,11 +582,6 @@ function AboutCard({ cube, definition }: { cube: CubeSummary; definition: CubeDe
           <h2>About this cube</h2>
         </CardTitle>
         <CardDescription>{definition?.description ?? 'Declared in cubes.yaml beside the metadata.'}</CardDescription>
-        {definition ? (
-          <CardAction>
-            <Badge variant="outline">{definition.rows === 'own' ? 'Your rows' : 'Shared'}</Badge>
-          </CardAction>
-        ) : null}
       </CardHeader>
       <CardContent className="flex flex-1 flex-col gap-4">
         <dl className="flex flex-col gap-2.5 text-sm">
@@ -629,103 +624,54 @@ function ResultCard({
   const grand = Number(totals?.rows[0]?.[first] ?? 0);
   const share = additive && dimension && !time && grand > 0;
   const heading = (key: string) => (key === time ? asked.grain.replace(/^./, (c) => c.toUpperCase()) : key);
+  const columns: BreakdownColumn<NumberedRow>[] = [
+    ...keys.map((key, index) => ({
+      key: `key:${key}`,
+      header: heading(key),
+      className: index === 0 ? 'font-medium' : undefined,
+      cell: (row: NumberedRow) => (key === time ? formatPeriod(row.values[key], asked.grain) : String(row.values[key] ?? '–')),
+    })),
+    ...asked.measures.map((measure, index) => ({
+      key: `measure:${measure}`,
+      header: <span className="font-mono">{measure}</span>,
+      numeric: true,
+      from: index > 1 ? ('md' as const) : undefined,
+      className: index === 0 ? 'font-medium' : undefined,
+      cell: (row: NumberedRow) => formatMeasure(row.values[measure]),
+      total: totals ? formatMeasure(totals.rows[0]?.[measure]) : <Skeleton className="ml-auto h-4 w-12" />,
+    })),
+    ...(share
+      ? [
+          {
+            key: 'share',
+            header: `Share of ${first}`,
+            className: 'w-32 sm:w-44',
+            cell: (row: NumberedRow) => <ShareBar share={Number(row.values[first] ?? 0) / grand} />,
+          },
+        ]
+      : []),
+  ];
+  const rows = result ? result.rows.map((values, index) => ({ index, values })) : undefined;
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="mb-0 heading-sm">
-          <h2>{keys.length ? `By ${keys.map(heading).join(' and ').toLowerCase()}` : 'Result'}</h2>
-        </CardTitle>
-        <CardDescription>
-          {result ? `${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'}${result.truncated ? ', more exist' : ''}` : 'Asking…'}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="px-0">
-        {!result ? (
-          <div className="px-4">
-            <Skeleton className="h-24 w-full" />
-          </div>
-        ) : (
-          <Table data-testid="numbers-table">
-            <TableHeader>
-              <TableRow className="hover:bg-transparent">
-                {keys.map((key) => (
-                  <TableHead key={key} className="pl-4 text-muted-foreground first:pl-4">
-                    {heading(key)}
-                  </TableHead>
-                ))}
-                {asked.measures.map((measure, index) => (
-                  <TableHead
-                    key={measure}
-                    className={cn('text-right font-mono text-muted-foreground', index > 1 && 'hidden md:table-cell', !share && index === asked.measures.length - 1 && 'pr-4')}
-                  >
-                    {measure}
-                  </TableHead>
-                ))}
-                {share ? <TableHead className="w-32 pr-4 text-muted-foreground sm:w-44">Share of {first}</TableHead> : null}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {result.rows.length === 0 ? (
-                <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={keys.length + asked.measures.length + (share ? 1 : 0)} className="h-24 text-center text-muted-foreground">
-                    No rows to count for your role.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                result.rows.map((row, rowIndex) => {
-                  const part = share ? Math.round((Number(row[first] ?? 0) / grand) * 100) : 0;
-                  return (
-                    <TableRow key={rowIndex}>
-                      {keys.map((key, index) => (
-                        <TableCell key={key} className={cn('pl-4', index === 0 && 'font-medium')}>
-                          {key === time ? formatPeriod(row[key], asked.grain) : String(row[key] ?? '–')}
-                        </TableCell>
-                      ))}
-                      {asked.measures.map((measure, index) => (
-                        <TableCell
-                          key={measure}
-                          className={cn('text-right tabular-nums', index === 0 && 'font-medium', index > 1 && 'hidden md:table-cell', !share && index === asked.measures.length - 1 && 'pr-4')}
-                        >
-                          {formatNumber(row[measure])}
-                        </TableCell>
-                      ))}
-                      {share ? (
-                        <TableCell className="pr-4">
-                          <span className="flex items-center gap-2">
-                            <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                              <span className="block h-full rounded-full bg-primary" style={{ width: `${part}%` }} />
-                            </span>
-                            <span className="w-9 text-right text-xs text-muted-foreground tabular-nums">{part}%</span>
-                          </span>
-                        </TableCell>
-                      ) : null}
-                    </TableRow>
-                  );
-                })
-              )}
-            </TableBody>
-            {totals && result.rows.length > 0 && keys.length > 0 ? (
-              <TableFooter>
-                <TableRow className="hover:bg-transparent">
-                  <TableCell className="pl-4 font-medium" colSpan={keys.length}>
-                    Total
-                  </TableCell>
-                  {asked.measures.map((measure, index) => (
-                    <TableCell
-                      key={measure}
-                      className={cn('text-right font-medium tabular-nums', index > 1 && 'hidden md:table-cell', !share && index === asked.measures.length - 1 && 'pr-4')}
-                    >
-                      {formatNumber(totals.rows[0]?.[measure])}
-                    </TableCell>
-                  ))}
-                  {share ? <TableCell className="pr-4" /> : null}
-                </TableRow>
-              </TableFooter>
-            ) : null}
-          </Table>
-        )}
-      </CardContent>
-    </Card>
+    <BreakdownTable
+      testId="numbers-table"
+      title={keys.length ? `By ${keys.map(heading).join(' and ').toLowerCase()}` : 'Result'}
+      description={
+        result ? `${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'}${result.truncated ? ', more exist' : ''}` : 'Asking…'
+      }
+      columns={columns}
+      rows={rows}
+      rowKey={(row) => String(row.index)}
+      // A total row says something only under groups; a lone row is its own total.
+      showTotal={keys.length > 0}
+      empty="No rows to count for your role."
+    />
   );
+}
+
+/** A result row with its place in the answer, which is its key: groups need not be unique by value. */
+interface NumberedRow {
+  index: number;
+  values: Record<string, unknown>;
 }

@@ -105,9 +105,7 @@ describe('every screen uses the shared primitives', () => {
 
   it('prints dates and numbers in the reader’s locale, never a fixed one', () => {
     // `format.ts` is the one policy: `formatWhen`, `formatNumber`, `<When>`.
-    const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-numbers.tsx': 2,
-    };
+    const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {};
     expect(countByFile(/['"]en-US['"]/)).toEqual(ALLOWED_UNTIL_PHASE_2);
   });
 
