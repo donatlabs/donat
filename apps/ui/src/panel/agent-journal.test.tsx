@@ -479,6 +479,8 @@ describe('the calls, narrowed', () => {
 
   it('never sends an outcome or a surface the engine does not know', () => {
     expect(filterArguments({ status: 'broken', surface: 'smtp', tool: 'x' })).toEqual({ tool: 'x' });
+    // A name every object has is not an outcome.
+    expect(filterArguments({ status: 'toString' })).toEqual({});
     expect(filterArguments({ status: 'refused', role: 'staff' }, { status: false })).toEqual({ role: 'staff' });
   });
 
@@ -499,6 +501,15 @@ describe('the calls, narrowed', () => {
     expect(within(narrowed[1]!).queryByRole('link', { name: 'Only this tool’s calls' })).toBeNull();
     fireEvent.click(within(narrowed[0]!).getByRole('link', { name: 'Only this person’s calls' }));
     await waitFor(() => expect(at).toBe(`/?tool=mark_pet_sold&subject=${PERSON}`));
+  });
+
+  it('offers the same links in the phone list, beside the call and the person', async () => {
+    stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(<JournalScreen />);
+    await callsTable();
+    const items = within(screen.getByTestId('journal-calls')).getAllByRole('listitem');
+    expect(within(items[1]!).getByRole('link', { name: 'Only this tool’s calls' }).getAttribute('href')).toBe('/?tool=mark_pet_sold');
+    expect(within(items[1]!).getByRole('link', { name: 'Only this person’s calls' }).getAttribute('href')).toBe(`/?subject=${PERSON}`);
   });
 
   it('narrows to the open call’s role, tool or person from its inspector, keeping it open', async () => {

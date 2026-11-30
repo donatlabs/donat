@@ -206,7 +206,7 @@ export function reasonsPerDay(totals: { day?: string; reason?: string; questions
   const empty = (day: string): BarPoint => ({ label: utcDayLabel(day), no_knowledge: 0, no_data: 0, not_permitted: 0, unclear: 0 });
   const points = new Map<string, BarPoint>(days.map((day) => [day, empty(day)]));
   for (const total of totals) {
-    if (!total.day || !total.reason || !(total.reason in REASONS)) continue;
+    if (!total.day || !total.reason || !Object.hasOwn(REASONS, total.reason)) continue;
     const point = points.get(total.day) ?? empty(total.day);
     point[total.reason] = Number(point[total.reason] ?? 0) + total.questions;
     points.set(total.day, point);
@@ -261,7 +261,7 @@ function UnansweredPage({ counts, onward }: { counts: boolean; onward: Onward })
   // that arrives between the two would otherwise be counted and not listed.
   const time = useTimeWindow({ defaultRange: '30d' });
   const filters = useUrlFilters(['reason']);
-  const reason = filters.values.reason && filters.values.reason in REASONS ? filters.values.reason : ALL;
+  const reason = filters.values.reason && Object.hasOwn(REASONS, filters.values.reason) ? filters.values.reason : ALL;
   const setReason = (next: string) => filters.set({ reason: next === ALL ? null : next });
   const pages = useCursorPages(`${reason}|${time.range}|${time.to}`);
   const open = useInspectorItem('question');

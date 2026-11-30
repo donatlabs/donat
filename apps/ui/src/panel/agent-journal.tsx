@@ -208,7 +208,7 @@ export function filterArguments(values: Record<string, string>, { status = true 
   for (const key of FILTER_KEYS) {
     const value = values[key];
     if (!value) continue;
-    if (key === 'status' && (!status || !(value in STATUS))) continue;
+    if (key === 'status' && (!status || !Object.hasOwn(STATUS, value))) continue;
     if (key === 'surface' && !SURFACES.includes(value)) continue;
     args[key] = value;
   }
@@ -260,7 +260,7 @@ function useCallFilters(time: TimeWindow, journal: Journal | null) {
       options: (journal?.surfaces ?? SURFACES).map((surface) => ({ value: surface, label: surface.toUpperCase() })),
     },
   ];
-  const status = filters.values.status && filters.values.status in STATUS ? (filters.values.status as Call['status']) : null;
+  const status = filters.values.status && Object.hasOwn(STATUS, filters.values.status) ? (filters.values.status as Call['status']) : null;
   const sheet = (
     <FiltersSheet
       title="Narrow down the calls"
@@ -661,7 +661,7 @@ export function outcomesPerDay(totals: Total[], days: string[]): BarPoint[] {
     if (!day) continue;
     const point = points.get(day) ?? { label: utcDay(day), ok: 0, refused: 0, error: 0 };
     const status = String(group.status ?? '');
-    if (status in STATUS) point[status] = Number(point[status] ?? 0) + group.calls;
+    if (Object.hasOwn(STATUS, status)) point[status] = Number(point[status] ?? 0) + group.calls;
     points.set(day, point);
   }
   return [...points.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, point]) => point);
