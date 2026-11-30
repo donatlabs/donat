@@ -10,7 +10,12 @@
 // stack.sh, for the one state written to the database (approved, not sent).
 // Servers and Connections expect the stand to publish an MCP server `jira`
 // and a connector `salesforce` that each person connects (`connect: person`)
-// at an OAuth provider that answers, so the walk can connect and disconnect. Expects a FRESH `e2e/stack.sh up open agent`
+// at an OAuth provider that answers, so the walk can connect and disconnect.
+// A person's Calls tab and Provisioning's activity expect the journal to be
+// published to `operator` with `rows: shared`; Provisioning's groups expect
+// scim.yaml to declare groups and `provisioner` to write `user_role` (the walk
+// invites scim@example.test as `provisioner` and provisions over /scim/v2
+// with that session). Expects a FRESH `e2e/stack.sh up open agent`
 // stand: it seeds three users and one invitation through the screens
 // themselves. The agent screens
 // are walked as the people stack.sh also creates — staff@example.com (who
@@ -132,6 +137,41 @@ const SCREENS = [
   ['76-mobile-connection', 'Phone: a connection', 'agent-5 at phone width: the detail alone, with Back.', 'agent'],
   ['77-provisioning', 'Settings: Provisioning (operator)', 'The webhooks settings block (settings-11): the SCIM endpoint card, what the provider can do, the Groups card mapping directory groups to roles.', 'shell'],
   ['78-approvals-not-sent', 'My requests: approved, and not sent (staff)', 'The activity block (list-2): a request approved but not sent, said in the destructive box with the engine’s reason.', 'agent'],
+  ['96-users-role-filter', 'Users: the Role facet', 'table-1’s dashed faceted filter over the roles people here already have (read once with distinct_on), one ticked.', 'data'],
+  ['97-invitations-expiry', 'Invitations: the expiry in words', 'table-1’s list, opened on the links still waiting: “Expires in 7 days” in words, the exact moment in its tooltip.', 'data'],
+  ['98-invitation-other-session', 'An invitation link, opened while signed in as someone else', 'The sign-in-1 frame says whose session this browser holds before the link is used.', 'auth'],
+  ['99-key-snippets', 'A new access key: connect an AI client', 'dialog-1 with settings-11’s tabs over a code block: a ready-to-paste snippet per client (here curl), each with its copy button.', 'shell'],
+  ['100-key-inspector', 'Account: one key opened', 'agent-8’s inspector beside the keys card: the key’s lifecycle, when it was last used, Replace and Revoke.', 'shell'],
+  ['101-journal-range', 'Sign-in journal: a period picked', 'The activity block (list-2) with workspace-2’s period select: the last 24 hours, grouped by day.', 'data'],
+  ['102-journal-reason', 'Sign-in journal: why a sign-in was refused', 'A refused sign-in says why in its entry: “Sign-in refused · wrong password”.', 'data'],
+  ['103-journal-inspector', 'Sign-in journal: an entry opened', 'agent-8’s inspector beside the feed (?event=): the refused sign-in whole, its reason in words.', 'data'],
+  ['104-user-keys', 'A person’s access keys', 'The record view block’s (view-4) Access keys tab: the keys that act as them, each with its status.', 'data'],
+  ['105-user-calls', 'A person’s calls', 'The record view block’s Calls tab as workspace-2: period, stat tiles, calls per day, top tools and the newest calls, each a way into Calls filtered to them.', 'data'],
+  ['106-numbers-range', 'Numbers: a period, with the previous one', 'workspace-2’s period select on the last 7 days: each tile compares with the 7 days before.', 'agent'],
+  ['107-numbers-filter-chip', 'Numbers: narrowed by a value', 'A value clicked in the table narrows the numbers; the chip says to what, and its × removes it.', 'agent'],
+  ['108-numbers-add-filter', 'Numbers: Add filter', 'table-1’s faceted filter as a popover: a dimension, then one of its top values by the first measure.', 'agent'],
+  ['109-calls-filters', 'Call journal: the filters sheet (manager)', 'table-header-1’s Filters, as a right-hand sheet: outcome, tool, person, role and surface, only what was called in the window.', 'agent'],
+  ['110-calls-chips', 'Call journal: filters on (manager)', 'The filters applied, as removable chips over the table, with Clear all; the Filters button counts them.', 'agent'],
+  ['111-calls-deep-link', 'Call journal: opened from a link (manager)', '/agent/calls?tool=…&subject=…: one tool’s calls by one person, said by the chips.', 'agent'],
+  ['112-calls-totals-dashboard', 'Call journal: totals per person (manager)', 'The dashboard block (workspace-2): tiles by outcome, calls per day stacked by outcome, then the calls per person.', 'agent'],
+  ['113-unanswered-charts', 'Unanswered: per day and per person (manager)', 'Questions per day stacked by reason, then who is left without answers, each person a way into their questions.', 'agent'],
+  ['114-servers-header', 'Servers: the header (staff)', 'section-header-3’s count badge and the “Declared in mcp.yaml” badge, its tooltip saying how it changes.', 'agent'],
+  ['115-server-tool-arguments', 'Servers: a tool’s arguments (staff)', 'description-list-2 behind a disclosure: each argument’s name, its type, whether it is required.', 'agent'],
+  ['116-server-stats', 'Servers: a server’s week (staff)', 'workspace-2’s stat tiles from the journal: calls, refused, failed and the average time over the last 7 days (none counted on this stand: no server answers at 127.0.0.1:18777).', 'agent'],
+  ['117-account-connected-accounts', 'Account: connected accounts (staff)', 'A section card of the account block (account-1): the person’s accounts at servers and apps, not connected first, each with Manage.', 'shell'],
+  ['118-provisioning-steps', 'Provisioning: the steps (operator)', 'settings-11 with its numbered steps opened: declare it, issue the provider’s key, give it the URL.', 'shell'],
+  ['119-provisioning-activity', 'Provisioning: recent activity (operator)', 'workspace-2’s tiles over the provider’s SCIM calls of the last 30 days, each operation a way into its calls.', 'shell'],
+  ['120-settings-assistants', 'Settings: Assistants, Claude Code (operator)', 'settings-11: the MCP endpoint, then one client per tab, each a numbered setup.', 'shell'],
+  ['121-settings-assistants-desktop', 'Settings: Assistants, Claude Desktop', 'The same card on its Claude Desktop tab.', 'shell'],
+  ['122-settings-assistants-cursor', 'Settings: Assistants, Cursor', 'The same card on its Cursor tab.', 'shell'],
+  ['123-settings-assistants-other', 'Settings: Assistants, other clients', 'The same card on its Other clients tab.', 'shell'],
+  ['124-settings-sign-in', 'Settings: Sign-in (operator)', 'settings-11’s cards: how people sign in, single sign-on and its callback, and how assistants sign in.', 'shell'],
+  ['125-mobile-settings-assistants', 'Phone: Settings, Assistants', 'At phone width the client tabs become a select.', 'shell'],
+  ['126-mobile-settings-sign-in', 'Phone: Settings, Sign-in', 'The cards one under another at phone width.', 'shell'],
+  ['127-mobile-provisioning', 'Phone: Settings, Provisioning', 'The endpoint, the steps and the activity at phone width.', 'shell'],
+  ['128-mobile-calls-filters', 'Phone: the Calls filters sheet', 'The sheet takes the whole width.', 'agent'],
+  ['129-mobile-user-calls', 'Phone: a person’s calls', 'The Calls tab at phone width: tiles two a row, the chart, the tools.', 'data'],
+  ['130-mobile-key-inspector', 'Phone: one key opened', 'The inspector at phone width.', 'shell'],
 ];
 
 const browser = await chromium.launch();
@@ -175,6 +215,9 @@ async function inviteThroughDialog(p, { email, name, role }) {
 }
 
 async function shot(page, name, { fullPage = false } = {}) {
+  // A whole page from its top: scrolled, the fixed sidebar is drawn where the
+  // window was, halfway down the picture.
+  if (fullPage) await page.evaluate(() => window.scrollTo(0, 0));
   await page.waitForTimeout(700);
   await page.screenshot({ path: `${OUT}/${name}.png`, fullPage });
 }
@@ -259,6 +302,48 @@ async function mcpConfirmed(page, name, args, reason) {
   await ip.getByTestId('invitation-submit').click();
   await ip.waitForURL((u) => !u.pathname.startsWith('/invitation'));
   await invitee.close();
+  // An identity provider's account (scim.yaml's `provisioner`), invited and
+  // signed in like anybody, then provisioning over /scim/v2 as a provider
+  // does: a person created and renamed, put in a group, and one call refused
+  // — what Provisioning's recent activity counts.
+  const scimLink = await inviteThroughDialog(p, { email: 'scim@example.test', name: 'Identity provider', role: 'provisioner' });
+  const provider = await context('light');
+  const pp = await provider.newPage();
+  await pp.goto(`${BASE}${scimLink}`);
+  await pp.getByTestId('invitation-password').fill('provider-chose-this-passphrase-2026');
+  await pp.getByTestId('invitation-submit').click();
+  await pp.waitForURL((u) => !u.pathname.startsWith('/invitation'));
+  const scim = async (method, path, data) => {
+    const response = await pp.request.fetch(`${BASE}/scim/v2${path}`, {
+      method,
+      headers: { 'content-type': 'application/scim+json' },
+      ...(data ? { data } : {}),
+    });
+    return { status: response.status(), body: await response.json().catch(() => null) };
+  };
+  const created = await scim('POST', '/Users', {
+    schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+    userName: 'joan@example.test',
+    name: { formatted: 'Joan Clarke' },
+    emails: [{ value: 'joan@example.test', primary: true }],
+    active: true,
+  });
+  if (created.status !== 201) throw new Error(`SCIM create: ${created.status} ${JSON.stringify(created.body)}`);
+  await scim('PATCH', `/Users/${encodeURIComponent(created.body.id)}`, {
+    schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+    Operations: [{ op: 'replace', path: 'displayName', value: 'Joan Murray' }],
+  });
+  const groups = await scim('GET', '/Groups');
+  const support = groups.body?.Resources?.find((group) => group.displayName === 'Support');
+  if (support) {
+    await scim('PATCH', `/Groups/${encodeURIComponent(support.id)}`, {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [{ op: 'add', path: 'members', value: [{ value: created.body.id }] }],
+    });
+  }
+  // Groups are declared, never made by a provider: refused.
+  await scim('POST', '/Groups', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'], displayName: 'Interns' });
+  await provider.close();
   // A second link for Grace through the invitations screen, which is still
   // where an operator makes one for somebody by name.
   await p.goto(`${BASE}/invitations/create`);
@@ -334,7 +419,24 @@ for (const theme of ['light', 'dark']) {
   // asked through a client that asks its user first (spec 017) — staff
   // confirms it and says why, and the manager reads the reason.
   await mcpConfirmed(staff.page, 'mark_pet_sold', { pet_id: 2, price: 420 }, 'The buyer collects on Saturday and pays cash.');
+  // A call through the github server, whose stub is not running on this
+  // stand: it fails (`unavailable`). Sent raw, because a failure is what it
+  // is for. The engine journals it without the tool's name, so the server's
+  // week on Servers does not count it yet; the tiles are shot all the same.
+  await staff.page.request.post(`${BASE}/mcp`, {
+    headers: { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18' },
+    data: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'github_search_code', arguments: { q: 'payment' } } },
+  });
   await staff.ctx.close();
+  // A second person left without an answer, so Unanswered's per-person
+  // breakdown has more than one row.
+  const sam = await as('sam@example.com', 'light');
+  await mcp(sam.page, 'report_unanswered', {
+    question: 'Do we deliver to Potsdam on Sundays?',
+    reason: 'no_data',
+    tried: ['inventory_lookup'],
+  });
+  await sam.ctx.close();
 
   const manager = await as('manager@example.com', 'light');
   const p = manager.page;
@@ -384,6 +486,14 @@ for (const theme of ['light', 'dark']) {
   await p.keyboard.press('Escape');
   await p.getByText('grace@example.test').filter({ visible: true }).first().waitFor();
   await shot(p, `${theme}-85-users-invited`);
+  // The roles people here already have, one ticked: the list narrows under the open menu.
+  await p.goto(`${BASE}/users`);
+  await p.getByText('ada@example.test').filter({ visible: true }).first().waitFor();
+  await p.getByRole('button', { name: /^role/i }).click();
+  await p.getByRole('menuitemcheckbox', { name: 'support', exact: true }).click();
+  await p.getByText('grace@example.test').filter({ visible: true }).first().waitFor();
+  await shot(p, `${theme}-96-users-role-filter`);
+  await p.keyboard.press('Escape');
   await p.goto(`${BASE}/users`);
   await p.getByText('ada@example.test').filter({ visible: true }).first().waitFor();
   await p.getByRole('checkbox', { name: /select ada/i }).click();
@@ -462,6 +572,10 @@ for (const theme of ['light', 'dark']) {
   await p.goto(`${BASE}/invitations`);
   await p.locator('table tbody tr a').first().waitFor();
   await shot(p, `${theme}-12-invitations`);
+  await p.getByTestId('expiry').filter({ visible: true }).first().hover();
+  await p.locator('[data-slot="tooltip-content"]').waitFor();
+  await shot(p, `${theme}-97-invitations-expiry`);
+  await p.mouse.move(0, 0);
   await p.locator('table tbody tr').first().locator('a').first().click();
   await p.waitForURL(/\/invitations\/[^/]+$/);
   const invitationId = p.url().split('/').pop();
@@ -493,6 +607,10 @@ for (const theme of ['light', 'dark']) {
   await gp.goto(`${BASE}/invitation/${invitationId}`);
   await shot(gp, `${theme}-18-invitation-accept`);
   await guest.close();
+  // The same link in the operator's own browser: whose session this is, first.
+  await p.goto(`${BASE}/invitation/${invitationId}`);
+  await p.getByTestId('invitation-other-session').waitFor();
+  await shot(p, `${theme}-98-invitation-other-session`);
 
   // The consent screen, reached the way an MCP client sends the browser there.
   const server = await (await p.request.get(`${BASE}/.well-known/oauth-authorization-server`)).json();
@@ -549,6 +667,10 @@ for (const theme of ['light', 'dark']) {
   await p.getByTestId('key-create').click();
   await p.getByTestId('key-value').waitFor();
   await shot(p, `${theme}-45-key-issued`);
+  // A snippet per AI client; switching tabs is not copying, so the next step still asks.
+  await p.getByTestId('key-client-curl').click();
+  await p.getByTestId('key-client-snippet').getByText(/curl/).first().waitFor();
+  await shot(p, `${theme}-99-key-snippets`);
   // Done before copying asks first: the key is never shown again.
   await p.getByTestId('key-done').click();
   await p.getByTestId('key-close-question').waitFor();
@@ -556,22 +678,58 @@ for (const theme of ['light', 'dark']) {
   await p.getByTestId('key-close-anyway').click();
   await p.getByTestId('key').first().waitFor();
   await shot(p, `${theme}-46-account-connections`, { fullPage: true });
+  await p.getByTestId('key-open').first().click();
+  await p.getByTestId('key-inspector').waitFor();
+  await p.getByTestId('key-inspector').evaluate((element) => element.scrollIntoView({ block: 'center' }));
+  await shot(p, `${theme}-100-key-inspector`);
+  await p.keyboard.press('Escape');
 
   // The sign-in journal: everything above left a row in it.
   await p.goto(`${BASE}/journal`);
-  // An activity feed (list-2), grouped by day; each entry opens its event.
-  await p.getByTestId('activity').locator('li a').first().waitFor();
+  // An activity feed (list-2), grouped by day; each entry opens its event
+  // in the inspector beside it.
+  const entries = p.getByTestId('activity-entry');
+  await entries.first().waitFor();
   await shot(p, `${theme}-47-journal`);
-  await p.getByTestId('activity').locator('li a').first().click();
-  await p.waitForURL(/\/journal\/[^/]+$/);
+  await p.getByTestId('list-range').click();
+  await p.getByRole('option', { name: 'Last 24 hours' }).click();
+  await p.waitForURL(/range=24h/);
+  await entries.first().waitFor();
+  await shot(p, `${theme}-101-journal-range`);
+  // The wrong password typed at the start of this theme.
+  const refused = entries.filter({ hasText: /wrong password/ }).first();
+  await refused.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+  await shot(p, `${theme}-102-journal-reason`);
+  await refused.getByRole('button').first().click();
+  await p.getByTestId('entry-inspector').waitFor();
+  await p.waitForURL(/event=/);
+  await p.evaluate(() => window.scrollTo(0, 0));
+  await shot(p, `${theme}-103-journal-inspector`);
+  // The same event on a page of its own.
+  await p.goto(`${BASE}/journal/${new URL(p.url()).searchParams.get('event')}`);
   await p.getByTestId('pageShow').waitFor();
   await shot(p, `${theme}-48-journal-event`);
   await p.goto(`${BASE}/users`);
+  // Newest first, so the operator, made first, is searched for rather than paged to.
+  await p.getByRole('searchbox').fill('operator@');
   // The row's link, not the same address in the sidebar's user menu.
   await p.locator('table').getByRole('link', { name: /operator/i }).first().click();
   await p.waitForURL(/\/users\/[^/]+$/);
   await p.getByRole('tab', { name: /sign-in journal/i }).click();
   await shot(p, `${theme}-49-user-journal`);
+  await p.getByRole('tab', { name: /access keys/i }).click();
+  await p.getByTestId('related-keys').waitFor();
+  await shot(p, `${theme}-104-user-keys`);
+  // A member of staff's page: their calls, from the journal the operator reads.
+  await p.goto(`${BASE}/users`);
+  await p.getByRole('searchbox').fill('staff@');
+  await p.locator('table').getByRole('link', { name: /staff@example\.com/i }).first().click();
+  await p.waitForURL(/\/users\/[^/]+$/);
+  const staffPage = p.url();
+  await p.getByTestId('tab-calls').click();
+  await p.getByTestId('subject-calls-chart').waitFor();
+  await p.getByTestId('subject-calls-newest').locator('tbody tr').first().waitFor();
+  await shot(p, `${theme}-105-user-calls`, { fullPage: true });
   await ctx.close();
 
   // A password an operator typed (e2e/stack.sh's firstday@example.com): the
@@ -598,6 +756,15 @@ for (const theme of ['light', 'dark']) {
   await mp.goto(`${BASE}/users`);
   await mp.getByText('ada@example.test').filter({ visible: true }).first().waitFor();
   await shot(mp, `${theme}-20-mobile-users`);
+  await mp.goto(staffPage);
+  await mp.getByTestId('tab-calls').click();
+  await mp.getByTestId('subject-calls-chart').waitFor();
+  await shot(mp, `${theme}-129-mobile-user-calls`, { fullPage: true });
+  // The account's keys at phone width, one opened.
+  await mp.goto(`${BASE}/account`);
+  await mp.getByTestId('key-open').first().click();
+  await mp.getByTestId('key-inspector').waitFor();
+  await shot(mp, `${theme}-130-mobile-key-inspector`);
   await phone.close();
 
   // The agent screens, as each person who has them.
@@ -657,6 +824,21 @@ for (const theme of ['light', 'dark']) {
     await sp.goto(`${BASE}/agent/numbers`);
     await sp.getByTestId('numbers-table').waitFor();
     await shot(sp, `${theme}-30-numbers`, { fullPage: true });
+    // A period, compared with the one before it.
+    await sp.getByTestId('numbers-range').click();
+    await sp.getByRole('option', { name: 'Last 7 days' }).click();
+    await sp.getByTestId('numbers-comparison').first().waitFor();
+    await sp.getByTestId('numbers-table').waitFor();
+    await shot(sp, `${theme}-106-numbers-range`, { fullPage: true });
+    // A value in the table narrows the numbers to it, said by a chip.
+    await sp.getByTestId('numbers-narrow').first().click();
+    await sp.getByTestId('numbers-chips').getByTestId('filter-chip').first().waitFor();
+    await sp.getByTestId('numbers-table').waitFor();
+    await shot(sp, `${theme}-107-numbers-filter-chip`);
+    await sp.getByTestId('numbers-add-filter').click();
+    await sp.getByTestId('numbers-add-filter-popover').getByRole('list').getByRole('button').first().waitFor();
+    await shot(sp, `${theme}-108-numbers-add-filter`);
+    await sp.keyboard.press('Escape');
     await sp.goto(`${BASE}/agent/approvals`);
     await sp.getByTestId('approvals-mine').waitFor();
     await shot(sp, `${theme}-33-approvals-mine`);
@@ -720,6 +902,10 @@ for (const theme of ['light', 'dark']) {
     await qp.goto(`${BASE}/agent/calls`);
     await qp.getByTestId('journal-calls').locator('li:visible, tbody tr:visible').first().waitFor();
     await shot(qp, `${theme}-54-mobile-calls`, { fullPage: true });
+    await qp.getByTestId('journal-filters').click();
+    await qp.getByTestId('journal-filters-sheet').getByTestId('filter-tool-search').waitFor();
+    await shot(qp, `${theme}-128-mobile-calls-filters`);
+    await qp.keyboard.press('Escape');
     await qp.goto(`${BASE}/agent/unanswered`);
     await qp.getByTestId('unanswered-table').locator('li:visible, tbody tr:visible').first().waitFor();
     await shot(qp, `${theme}-56-mobile-unanswered`, { fullPage: true });
@@ -735,6 +921,40 @@ for (const theme of ['light', 'dark']) {
     await jp.getByTestId('journal-calls').locator('tbody tr').first().click();
     await jp.getByTestId('journal-inspector').waitFor();
     await shot(jp, `${theme}-61-calls-inspector`);
+    // The filters sheet, offered what was called in the window; one tool picked.
+    await jp.goto(`${BASE}/agent/calls`);
+    await jp.getByTestId('journal-calls').locator('tbody tr').first().waitFor();
+    await jp.getByTestId('journal-filters').click();
+    const sheet = jp.getByTestId('journal-filters-sheet');
+    await sheet.getByTestId('filter-tool-search').waitFor();
+    await sheet.getByTestId('filter-tool-search').click();
+    await jp.getByRole('option', { name: 'mark_pet_sold', exact: true }).click();
+    await sheet.getByTestId('filter-surface-select').waitFor();
+    await shot(jp, `${theme}-109-calls-filters`);
+    await sheet.getByRole('button', { name: 'Apply' }).click();
+    await sheet.waitFor({ state: 'detached' });
+    await jp.getByTestId('journal-chips').waitFor();
+    await jp.getByTestId('journal-calls').locator('tbody tr').first().waitFor();
+    await shot(jp, `${theme}-110-calls-chips`);
+    // One person's calls of that tool, then the same address opened fresh, as a link would.
+    await jp.getByTestId('journal-calls').getByTestId('only-person').first().click();
+    await jp.waitForURL(/subject=/);
+    await jp.goto(jp.url());
+    await jp.getByTestId('journal-chips').getByTestId('filter-chip').nth(1).waitFor();
+    await jp.getByTestId('journal-calls').locator('tbody tr').first().waitFor();
+    await shot(jp, `${theme}-111-calls-deep-link`);
+    // Totals as a dashboard, counted per person.
+    await jp.goto(`${BASE}/agent/calls?view=totals`);
+    await jp.getByTestId('journal-by').click();
+    await jp.getByRole('option', { name: 'Person' }).click();
+    await jp.getByTestId('journal-tiles').waitFor();
+    await jp.getByTestId('journal-daily-chart').waitFor();
+    await jp.getByTestId('journal-groups').locator('tbody tr').first().waitFor();
+    await shot(jp, `${theme}-112-calls-totals-dashboard`, { fullPage: true });
+    await jp.goto(`${BASE}/agent/calls`);
+    await jp.getByTestId('journal-calls').locator('tbody tr').first().waitFor();
+    await jp.getByTestId('journal-calls').locator('tbody tr').first().click();
+    await jp.getByTestId('journal-inspector').waitFor();
     await jp.getByRole('tab', { name: 'Totals' }).click();
     await jp.getByTestId('journal-groups').waitFor();
     await shot(jp, `${theme}-51-calls-totals`, { fullPage: true });
@@ -744,6 +964,10 @@ for (const theme of ['light', 'dark']) {
     await jp.goto(`${BASE}/agent/unanswered`);
     await jp.getByTestId('unanswered-table').locator('tbody tr').first().waitFor();
     await shot(jp, `${theme}-55-unanswered`, { fullPage: true });
+    await jp.getByTestId('unanswered-daily-chart').waitFor();
+    await jp.getByTestId('unanswered-who').locator('tbody tr').nth(1).waitFor();
+    await jp.getByTestId('unanswered-daily').evaluate((element) => element.scrollIntoView({ block: 'start' }));
+    await shot(jp, `${theme}-113-unanswered-charts`);
     await jp.getByTestId('unanswered-table').locator('tbody tr').first().click();
     await jp.getByTestId('unanswered-inspector').waitFor();
     await shot(jp, `${theme}-62-unanswered-inspector`);
@@ -768,9 +992,26 @@ for (const theme of ['light', 'dark']) {
     await cp.goto(`${BASE}/agent/${kind.screen}`);
     await row.waitFor();
     await shot(cp, `${theme}-${kind.keys[0]}`);
+    if (kind.screen === 'servers') {
+      // The count and the declared-in badge, its tooltip saying how it changes.
+      await cp.getByTestId('servers-count').waitFor();
+      await cp.getByTestId('servers-declared').hover();
+      await cp.locator('[data-slot="tooltip-content"]').waitFor();
+      await shot(cp, `${theme}-114-servers-header`);
+      await cp.mouse.move(0, 0);
+      // github's week, from the journal (see the failed call seeded above).
+      await list.getByRole('button', { name: /^github/ }).click();
+      await cp.getByTestId('server-outcomes').waitFor();
+      await shot(cp, `${theme}-116-server-stats`, { fullPage: true });
+    }
     await row.click();
     await cp.getByTestId(`${kind.prefix}-connect`).waitFor();
     await shot(cp, `${theme}-${kind.keys[1]}`, { fullPage: true });
+    if (kind.screen === 'servers') {
+      await cp.getByTestId('server-tool-arguments-toggle').first().click();
+      await cp.getByTestId('server-tool-argument-list').first().waitFor();
+      await shot(cp, `${theme}-115-server-tool-arguments`, { fullPage: true });
+    }
     await cp.goto(`${BASE}/connect/${kind.name}`);
     await cp.getByTestId('connect-confirm').waitFor();
     await cp.getByTestId('connect-confirm-person').waitFor();
@@ -780,6 +1021,16 @@ for (const theme of ['light', 'dark']) {
     await cp.getByTestId('connect-outcome').waitFor();
     await cp.getByTestId(`${kind.prefix}-connected`).waitFor();
     await shot(cp, `${theme}-${kind.keys[3]}`, { fullPage: true });
+    if (kind.screen === 'servers') {
+      // The person's own accounts on their account page: jira connected, salesforce not.
+      await cp.goto(`${BASE}/account`);
+      await cp.getByTestId('connected-accounts-list').waitFor();
+      await cp.getByTestId('connected-accounts').evaluate((element) => element.scrollIntoView({ block: 'start' }));
+      await shot(cp, `${theme}-117-account-connected-accounts`);
+      await cp.goto(`${BASE}/agent/${kind.screen}`);
+      await row.click();
+      await cp.getByTestId(`${kind.prefix}-connected`).waitFor();
+    }
     await cp.getByTestId(`${kind.prefix}-disconnect`).click();
     const dialog = cp.getByTestId(`${kind.prefix}-disconnect-dialog`);
     await dialog.waitFor();
@@ -809,8 +1060,41 @@ for (const theme of ['light', 'dark']) {
     const { ctx: oc2, page: op2 } = await as(EMAIL, theme);
     await op2.goto(`${BASE}/settings/provisioning`);
     await op2.getByTestId('provisioning-groups').waitFor();
+    await op2.getByTestId('provisioning-activity-table').waitFor();
     await shot(op2, `${theme}-77-provisioning`, { fullPage: true });
+    await op2.getByTestId('provisioning-steps-toggle').click();
+    await op2.getByTestId('provisioning-steps').waitFor();
+    await op2.getByTestId('provisioning-setup').evaluate((element) => element.scrollIntoView({ block: 'start' }));
+    await shot(op2, `${theme}-118-provisioning-steps`);
+    await op2.getByTestId('provisioning-activity').evaluate((element) => element.scrollIntoView({ block: 'start' }));
+    await shot(op2, `${theme}-119-provisioning-activity`);
+    await op2.goto(`${BASE}/settings/assistants`);
+    await op2.getByTestId('assistants-steps-claude-code').waitFor();
+    await shot(op2, `${theme}-120-settings-assistants`, { fullPage: true });
+    for (const [client, label, key] of [
+      ['claude-desktop', 'Claude Desktop', '121-settings-assistants-desktop'],
+      ['cursor', 'Cursor', '122-settings-assistants-cursor'],
+      ['other', 'Other clients', '123-settings-assistants-other'],
+    ]) {
+      await op2.getByTestId('assistants-clients').getByRole('tab', { name: label }).click();
+      await op2.getByTestId(`assistants-steps-${client}`).waitFor();
+      await shot(op2, `${theme}-${key}`, { fullPage: true });
+    }
+    await op2.goto(`${BASE}/settings/sign-in`);
+    await op2.getByTestId('sign-in-facts').waitFor();
+    await shot(op2, `${theme}-124-settings-sign-in`, { fullPage: true });
     await oc2.close();
+    const { ctx: oc3, page: op3 } = await as(EMAIL, theme, 390, 844);
+    await op3.goto(`${BASE}/settings/assistants`);
+    await op3.getByTestId('assistants-steps-claude-code').waitFor();
+    await shot(op3, `${theme}-125-mobile-settings-assistants`, { fullPage: true });
+    await op3.goto(`${BASE}/settings/sign-in`);
+    await op3.getByTestId('sign-in-facts').waitFor();
+    await shot(op3, `${theme}-126-mobile-settings-sign-in`, { fullPage: true });
+    await op3.goto(`${BASE}/settings/provisioning`);
+    await op3.getByTestId('provisioning-activity-table').waitFor();
+    await shot(op3, `${theme}-127-mobile-provisioning`, { fullPage: true });
+    await oc3.close();
   }
 }
 
