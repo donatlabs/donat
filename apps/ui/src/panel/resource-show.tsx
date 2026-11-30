@@ -121,6 +121,11 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const copyId = key?.kind === 'id';
   const remove = canDo(def, 'delete');
   const createdAt = byName.get('created_at')?.kind === 'dateTime' ? record.created_at : undefined;
+  // What the status badge in the header already says (a person's Blocked, an
+  // event's kind) is not a row of its own as well: `status.covers` names
+  // those fields for the list and the record alike. They stay in the form.
+  const covered = new Set(status ? (presentation.status?.covers ?? []) : []);
+  const detailFields = fields.filter((field) => !covered.has(field.name));
 
   const details = (
     <div className="flex flex-col gap-6">
@@ -138,16 +143,9 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
         ) : null}
       </div>
       <dl className="grid grid-cols-[6.5rem_1fr] gap-x-4 gap-y-3 text-sm">
-        {fields.map((field) =>
-          // A code the status puts into words (an event's kind); a yes/no
-          // field it covers (Blocked) still reads Yes or No.
-          status && field.kind === 'string' && presentation.status?.covers?.includes(field.name) ? (
-            // The field the status already says, said the same way.
-            <PropertyRow key={field.name} field={field} value={record[field.name]} said={status.label} />
-          ) : (
-            <PropertyRow key={field.name} field={field} value={record[field.name]} />
-          ),
-        )}
+        {detailFields.map((field) => (
+          <PropertyRow key={field.name} field={field} value={record[field.name]} />
+        ))}
       </dl>
     </div>
   );
@@ -375,20 +373,13 @@ export function NotFound({
 }
 
 /** One property in the details column: a muted label, the value beside it. */
-function PropertyRow({
-  field,
-  value,
-  said,
-}: {
-  field: FieldMeta;
-  value: unknown;
-  /** Words to show instead of the raw value (a status the presentation names). */
-  said?: string;
-}): ReactElement {
+function PropertyRow({ field, value }: { field: FieldMeta; value: unknown }): ReactElement {
   return (
     <>
       <dt className="text-muted-foreground">{field.label}</dt>
-      <dd className="min-w-0 break-words">{said ?? <FieldValue field={field} value={value} />}</dd>
+      <dd className="min-w-0 break-words">
+        <FieldValue field={field} value={value} />
+      </dd>
     </>
   );
 }

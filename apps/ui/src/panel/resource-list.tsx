@@ -60,6 +60,7 @@ import {
   useRecordLabel,
   usePresentation,
 } from './presentation';
+import { PersonCell } from './person';
 import { RelationName } from './relation';
 import {
   canDo,
@@ -658,6 +659,14 @@ function NameCell({
   const href = list.routing.rowHref(row);
   const { title, subtitle } = recordTitles(record, list.def, presentation);
   const titleField = presentation.title ? listColumns(list.def).find((f) => f.name === presentation.title) : undefined;
+  const people = usePresentation(titleField?.to ?? '');
+  const value = titleField ? record[titleField.name] : undefined;
+  // Named by a person (an invitation, by whom it is for): the people list's
+  // own name cell — avatar, name, the address under it — with this row's
+  // own line after the address, and the name still leading to this row.
+  if (titleField?.kind === 'relation' && people.subjects && value != null && value !== '') {
+    return <PersonCell subject={String(value)} href={href} detail={subtitle} />;
+  }
   const content =
     titleField?.kind === 'relation' && record[titleField.name] != null && record[titleField.name] !== '' ? (
       <FieldValue field={titleField} value={record[titleField.name]} link={false} person={false} />

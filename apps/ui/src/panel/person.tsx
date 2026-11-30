@@ -1,12 +1,12 @@
 import type { ReactElement } from 'react';
-import { useRelatedRecord } from '@refinest/react';
+import { useApp, useRelatedRecord } from '@refinest/react';
 import { Link } from 'react-router';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useStand } from '../stands/stand-context';
 import type { StandResource } from '../stands/types';
 import { IdValue } from './ids';
 import { useCanRead } from './readable';
-import { RecordAvatar } from './presentation';
+import { RecordAvatar, recordTitles } from './presentation';
 
 /**
  * Who did something, drawn the one way: the table block's (table-1) name cell
@@ -26,11 +26,17 @@ import { RecordAvatar } from './presentation';
 export function PersonCell({
   subject,
   role,
+  detail,
   href,
   testId,
 }: {
   subject: string | null | undefined;
   role?: string | null;
+  /**
+   * A word about the row the person is named in, said after the address on
+   * the second line (an invitation's "First sign-in").
+   */
+  detail?: string;
   /** The person's record, when the name should lead to it (a record's details). */
   href?: string;
   testId?: string;
@@ -44,8 +50,10 @@ export function PersonCell({
       </span>
     );
   }
-  if (!people) return <RoleAndSubject subject={subject} role={role} testId={testId} />;
-  return <ReadablePerson people={people} subject={subject} role={role} href={href} testId={testId} />;
+  if (!people) return <RoleAndSubject subject={subject} role={role} detail={detail} testId={testId} />;
+  return (
+    <ReadablePerson people={people} subject={subject} role={role} detail={detail} href={href} testId={testId} />
+  );
 }
 
 /** The person looked up only when the role may read people at all. */
@@ -53,22 +61,27 @@ function ReadablePerson(props: {
   people: StandResource;
   subject: string;
   role?: string | null;
+  detail?: string;
   href?: string;
   testId?: string;
 }): ReactElement {
   const readable = useCanRead(props.people);
   if (readable === undefined) return <Skeleton className="h-8 w-40" aria-busy="true" />;
-  if (!readable) return <RoleAndSubject subject={props.subject} role={props.role} testId={props.testId} />;
+  if (!readable) {
+    return <RoleAndSubject subject={props.subject} role={props.role} detail={props.detail} testId={props.testId} />;
+  }
   return <ResolvedPerson {...props} />;
 }
 
 function RoleAndSubject({
   subject,
   role,
+  detail,
   testId,
 }: {
   subject: string;
   role?: string | null;
+  detail?: string;
   testId?: string;
 }): ReactElement {
   return (
@@ -76,6 +89,8 @@ function RoleAndSubject({
       {role ? <span className="shrink-0">{role}</span> : null}
       {role ? <span aria-hidden="true">·</span> : null}
       <IdValue value={subject} label="subject" />
+      {detail ? <span aria-hidden="true">·</span> : null}
+      {detail ? <span className="shrink-0">{detail}</span> : null}
     </span>
   );
 }
@@ -85,15 +100,18 @@ function ResolvedPerson({
   people,
   subject,
   role,
+  detail,
   href,
   testId,
 }: {
   people: StandResource;
   subject: string;
   role?: string | null;
+  detail?: string;
   href?: string;
   testId?: string;
 }): ReactElement {
+  const app = useApp();
   const { record, isLoading, error } = useRelatedRecord(people.name, subject);
   if (isLoading) return <Skeleton className="h-8 w-40" aria-busy="true" />;
   const row = !error && record ? (record as Record<string, unknown>) : undefined;
@@ -101,8 +119,15 @@ function ResolvedPerson({
     const value = field && row ? row[field] : undefined;
     return value === undefined || value === null || value === '' ? undefined : String(value);
   };
-  const name = pick(people.presentation?.title) ?? pick(people.definition?.displayField);
-  if (!row || !name) return <RoleAndSubject subject={subject} role={role} testId={testId} />;
+  // Named the way their own page titles them: the presentation's title (a
+  // name), else the display field (an address) — never the bare subject for
+  // somebody who simply has no name.
+  const name = row
+    ? [recordTitles(row, app.registry.get(people.name), people.presentation ?? {}).title].find(
+        (title) => title && title !== subject,
+      )
+    : undefined;
+  if (!row || !name) return <RoleAndSubject subject={subject} role={role} detail={detail} testId={testId} />;
   const address = pick(people.presentation?.subtitle);
   return (
     <span className="flex min-w-0 items-center gap-3" data-testid={testId} title={subject}>
@@ -116,7 +141,7 @@ function ResolvedPerson({
           <span className="truncate font-medium">{name}</span>
         )}
         <span className="truncate text-xs text-muted-foreground">
-          {[address !== name ? address : undefined, role].filter(Boolean).join(' · ')}
+          {[address !== name ? address : undefined, role, detail].filter(Boolean).join(' · ')}
         </span>
       </span>
     </span>

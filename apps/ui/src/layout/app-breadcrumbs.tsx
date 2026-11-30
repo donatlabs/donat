@@ -13,8 +13,9 @@ import {
 import { cn } from '@/lib/utils';
 import { AGENT_SCREENS } from '../panel/agent';
 import { SETTINGS_SCREENS } from '../panel/provisioning';
+import { recordTitles, titleRelation, usePresentation, useRelatedName } from '../panel/presentation';
 import { useCanRead } from '../panel/readable';
-import { pluralLabel, recordName, singularLabel } from '../panel/resource-meta';
+import { pluralLabel, singularLabel } from '../panel/resource-meta';
 import { useStand } from '../stands/stand-context';
 import { useRouteMatch } from './route-match';
 
@@ -63,19 +64,26 @@ export function AppBreadcrumbs(): ReactElement | null {
     enabled: Boolean(match?.id) && readable === true,
   });
 
+  // The record is named as its own page titles it: the presentation's title
+  // first (a person by their name), then the display field — or, for one
+  // titled by a relation (an invitation), the related record's name.
+  const def = match ? app.registry.get(match.resource) : undefined;
+  const presentation = usePresentation(match?.resource ?? '');
+  const shown = match?.id ? (query.data?.data as Record<string, unknown> | undefined) : undefined;
+  const relation = shown ? titleRelation(shown, def, presentation) : undefined;
+  const related = useRelatedName(relation?.to, relation?.id);
+  const named = related ?? (shown ? recordTitles(shown, def, presentation).title : '');
+
   let crumbs: Crumb[];
   if (!match) {
     const screen = screenCrumbs(pathname);
     if (!screen) return null;
     crumbs = screen;
   } else {
-    const def = app.registry.get(match.resource);
     crumbs = [{ label: pluralLabel(def, match.resource), href: `/${match.resource}` }];
     // A stand's own create dialog says its own word ("Invite").
-    const create = stand.resources.find((entry) => entry.name === match.resource)?.presentation?.create;
-    if (match.action === 'create') crumbs.push({ label: create?.label ?? 'New' });
+    if (match.action === 'create') crumbs.push({ label: presentation.create?.label ?? 'New' });
     if (match.id) {
-      const named = recordName(query.data?.data as Record<string, unknown> | undefined, def);
       // A record named only by its id is called what it is, as on its page.
       const title = named && named !== match.id ? named : singularLabel(def, match.resource);
       crumbs.push({

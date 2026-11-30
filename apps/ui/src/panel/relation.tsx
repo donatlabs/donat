@@ -11,6 +11,7 @@ import {
   ComboboxList,
 } from '@/components/ui/combobox';
 import { Skeleton } from '@/components/ui/skeleton';
+import { usePresentation, recordTitles } from './presentation';
 import { recordName } from './resource-meta';
 
 /**
@@ -31,11 +32,17 @@ export function RelationName({
   const app = useApp();
   const def = app.registry.get(to);
   const key = id === undefined || id === null || id === '' ? null : (id as string | number);
+  const presentation = usePresentation(to);
   const { record, isLoading, error } = useRelatedRecord(to, key);
   if (key === null) return <span className="text-muted-foreground">—</span>;
   if (!def) return <span className="text-muted-foreground">{String(key)}</span>;
   if (isLoading) return <Skeleton className="inline-block h-4 w-24 align-middle" aria-busy="true" />;
-  const name = !error && record ? recordName(record as Record<string, unknown>, def) : String(key);
+  // Named the way its own page titles it — the presentation's title first
+  // (a person by their name), then its display field (`recordName`).
+  const name =
+    !error && record
+      ? recordTitles(record as Record<string, unknown>, def, presentation).title || String(key)
+      : String(key);
   if (!link || error || !record) return <span>{name}</span>;
   return (
     <Link

@@ -20,6 +20,8 @@ const related = vi.hoisted(() => ({
   asked: [] as unknown[],
 }));
 vi.mock('@refinest/react', () => ({
+  // The people resource as the app registers it: named by its address.
+  useApp: () => ({ registry: { get: () => ({ name: 'users', displayField: 'user_email' }) } }),
   useRelatedRecord: (_resource: string, id: unknown) => {
     related.asked.push(id);
     return related.answer;
@@ -28,7 +30,9 @@ vi.mock('@refinest/react', () => ({
 
 const PEOPLE: StandResource = {
   name: 'users',
-  definition: { displayField: 'user_email' },
+  // What `defineResource` hands a stand: a handle, not the definition — its
+  // display field is the registry's to answer (`useApp` above).
+  definition: { kind: 'resource', ref: 'users' },
   mapping: { table: 'donat_auth_user' } as StandResource['mapping'],
   presentation: { title: 'user_alias', subtitle: 'user_email', avatar: true, subjects: true },
 };
@@ -108,6 +112,19 @@ describe('PersonCell', () => {
     const cell = screen.getByTestId('person');
     expect(cell.textContent).toContain('alice@example.com');
     expect(cell.textContent).not.toContain(SUBJECT);
+  });
+
+  /** Regression: somebody invited without a name was drawn as a bare id. */
+  it('names somebody with no name by their address, not their id', async () => {
+    schemaWith(['donat_auth_user', 'donat_auth_user_by_pk']);
+    related.answer = {
+      record: { user_id: SUBJECT, user_alias: null, user_email: 'linus@example.com' },
+      isLoading: false,
+      error: null,
+    };
+    renderCell([PEOPLE], SUBJECT);
+    await screen.findByText('linus@example.com');
+    expect(screen.getByTestId('person').textContent).not.toContain(SUBJECT);
   });
 
   it('falls back to the role and id when the record cannot be read', async () => {

@@ -160,23 +160,25 @@ describe('the sign-in journal, naming who', () => {
     const feed = await screen.findByTestId('activity', undefined, { timeout: 5000 });
     await waitFor(() => expect(within(feed).getAllByText('Sign-in refused').length).toBeGreaterThan(0));
     const items = [...feed.querySelectorAll('li')];
-    // Wait for the person to be named, then read the row the event is.
-    await waitFor(() => expect(items.some((item) => item.textContent?.includes('ada@example.test'))).toBe(true));
+    // Wait for the person to be named — by name, as their page titles them —
+    // then read the row the event is.
+    await waitFor(() => expect(items.some((item) => item.textContent?.includes('Ada Lovelace'))).toBe(true));
     return items[items.length - 1 - (id - 1)]!.textContent ?? '';
   };
   const count = (text: string, needle: string) => text.toLowerCase().split(needle.toLowerCase()).length - 1;
 
   /** Regression: "Sign-in refused · operator@example.com · operator@example.com". */
-  it('says the address typed once when it is the person’s own, whatever its case', async () => {
+  it('names the person once, and not again by the address that is their own, whatever its case', async () => {
     mount('/journal', { events: [refused(1, 'ADA@Example.test')] });
     const text = await entry(1);
-    expect(count(text, 'ada@example.test')).toBe(1);
+    expect(count(text, 'Ada Lovelace')).toBe(1);
+    expect(count(text, 'ada@example.test')).toBe(0);
   });
 
   it('says the address typed beside the person when it is another', async () => {
     mount('/journal', { events: [refused(1, 'typo@example.test')] });
     const text = await entry(1);
-    expect(count(text, 'ada@example.test')).toBe(1);
+    expect(count(text, 'Ada Lovelace')).toBe(1);
     expect(text).toContain('typo@example.test');
   });
 });
@@ -316,12 +318,24 @@ describe('a list a role manages (users)', () => {
 });
 
 describe('a list on a phone (invitations)', () => {
+  /** Regression: each invitation's person was named by their address alone. */
+  it('names each invitation by its person — name, then the address — the way the people list does', async () => {
+    mount('/invitations');
+    const frame = await table();
+    const name = await within(frame).findByRole('link', { name: 'Ada Lovelace' }, { timeout: 5000 });
+    // The name still opens the invitation, not the person.
+    expect(name.getAttribute('href')).toBe(`/invitations/${INVITATION.id}`);
+    expect(within(frame).getByText('ada@example.test · Password recovery')).toBeDefined();
+    expect(within(frame).getAllByText('AL').length).toBeGreaterThan(0);
+  });
+
   it('keeps the columns the stand requires as a line under the name', async () => {
     mount('/invitations');
     const facts = await screen.findAllByTestId('row-facts', undefined, { timeout: 5000 });
     expect(facts[0]?.textContent).toContain('Expires');
-    // The purpose is said in words under the person, not as its code.
-    await waitFor(() => expect(screen.getAllByText('Password recovery').length).toBeGreaterThan(0));
+    // The purpose is said in words under the person, after their address
+    // (PersonCell's second line), not as its code.
+    await waitFor(() => expect(screen.getAllByText(/ · Password recovery$/).length).toBeGreaterThan(0));
     expect(screen.queryByText('recovery')).toBeNull();
   });
 
@@ -384,7 +398,8 @@ describe('a list on a phone (invitations)', () => {
     });
     const sent = mount(href);
     const chip = await screen.findByRole('button', { name: /stop showing only those for this for/i }, { timeout: 5000 });
-    await waitFor(() => expect(chip.textContent).toContain('ada@example.test'));
+    // The person as their own page titles them: by name, not address.
+    await waitFor(() => expect(chip.textContent).toContain('Ada Lovelace'));
     await waitFor(() => {
       const asked = sent.filter((body) => (body.query ?? '').includes('donat_auth_invitation(')).at(-1);
       expect(asked?.variables.where).toEqual({ user_id: { _eq: 'u-ada' } });
@@ -395,6 +410,33 @@ describe('a list on a phone (invitations)', () => {
 });
 
 describe('a record', () => {
+  /** Regression: the breadcrumb named Ada by her address while her page said "Ada Lovelace". */
+  it('is named in the breadcrumb as its own page titles it', async () => {
+    mount('/users/u-ada');
+    await screen.findByRole('heading', { level: 1, name: /Ada Lovelace/ }, { timeout: 5000 });
+    const crumbs = screen.getByTestId('header-breadcrumbs');
+    await waitFor(() => expect(crumbs.textContent).toContain('Ada Lovelace'));
+    expect(crumbs.textContent).not.toContain('ada@example.test');
+  });
+
+  /** Regression: "Blocked: No" in the details, under the header's Active badge. */
+  it('does not repeat in its details a field its status badge already says', async () => {
+    mount('/users/u-ada');
+    await screen.findByRole('heading', { level: 1, name: /Ada Lovelace/ }, { timeout: 5000 });
+    const terms = [...document.querySelectorAll('dl dt')].map((term) => term.textContent);
+    expect(terms).toContain('Email');
+    expect(terms).not.toContain('Blocked');
+    expect(screen.getAllByText('Active').length).toBeGreaterThan(0);
+  });
+
+  it('keeps a covered field out of an event’s details too, which its badge says in words', async () => {
+    mount('/journal/2');
+    await screen.findAllByText('Signed in', undefined, { timeout: 5000 });
+    const terms = [...document.querySelectorAll('dl dt')].map((term) => term.textContent);
+    expect(terms).toContain('From');
+    expect(terms).not.toContain('What happened');
+  });
+
   it('keeps unpinned actions, Copy ID and Delete under one More, one Edit label, and the details once', async () => {
     mount('/users/u-ada');
     const more = await screen.findByRole('button', { name: 'More actions' }, { timeout: 5000 });
@@ -432,7 +474,9 @@ describe('a record', () => {
     expect(said.filter((value) => value.includes(INVITATION.id))).toEqual([]);
     // Who it is for is a person — avatar, name, address — leading to their record.
     const person = await screen.findAllByRole('link', { name: 'Ada Lovelace' });
-    expect(person[0]?.getAttribute('href')).toBe('/users/u-ada');
+    // (The breadcrumb's current page names the invitation by its person too,
+    // as a link to nowhere: the person's own link is the anchor.)
+    expect(person.find((link) => link.tagName === 'A')?.getAttribute('href')).toBe('/users/u-ada');
     expect(screen.getAllByText('AL').length).toBeGreaterThan(0);
   });
 

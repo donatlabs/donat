@@ -127,8 +127,9 @@ export interface Presentation {
     label: string;
     /**
      * Fields the status already says (a person's "Blocked" is their status).
-     * Their columns are not drawn, so the list does not say it twice; they
-     * stay filterable.
+     * Neither their list columns nor their rows in a record's details are
+     * drawn, so no screen says it twice beside the badge; they stay
+     * filterable, and editable in the form.
      */
     covers?: string[];
     of: (record: Record<string, unknown>) => { label: string; tone: StatusTone };
