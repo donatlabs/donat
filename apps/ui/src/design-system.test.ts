@@ -98,7 +98,6 @@ describe('every screen uses the shared primitives', () => {
     // An id is an `IdValue` (cut by CSS, copied whole); a moment is a `<When>`
     // (the reader's day, not the UTC date a cut ISO string gives).
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-memory.tsx': 1,
       'panel/agent-servers.tsx': 1,
     };
     expect(countByFile(/\.slice\(0,\s*(?:8|10)\)/)).toEqual(ALLOWED_UNTIL_PHASE_2);
@@ -137,7 +136,6 @@ describe('every screen uses the shared primitives', () => {
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
       'pages/account-connections.tsx': 2,
       'pages/account.tsx': 2,
-      'panel/agent-knowledge.tsx': 4,
       'panel/resource-form.tsx': 1,
     };
     expect(countByFile(/role=["']alert["']/, ['components/auth-card.tsx', 'panel/states.tsx'])).toEqual(

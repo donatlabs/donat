@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { screen, within } from '@testing-library/react';
+import { fireEvent, screen, within } from '@testing-library/react';
 import { MemoryScreen } from './agent-memory';
+import { formatWhen } from './format';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -96,7 +97,8 @@ describe('MemoryScreen', () => {
     expect(within(list).getByText('pays by bank transfer')).toBeTruthy();
     expect(within(list).getByText('customer 42')).toBeTruthy();
     expect(within(list).getByText('payment')).toBeTruthy();
-    expect(list.textContent).toContain('since 2026-11-29');
+    // The reader's day, never an ISO date cut to ten characters.
+    expect(list.textContent).toContain(`since ${formatWhen(fact.since, 'date')}`);
     expect(screen.getByTestId('memory-fact-count').textContent).toBe('1');
     // With facts but no pair, the screen does not say nothing was stored.
     expect(screen.getByTestId('memory-no-pairs')).toBeTruthy();
@@ -110,6 +112,39 @@ describe('MemoryScreen', () => {
     await screen.findByTestId('memory-list');
     expect(callsOf(sent, 'recall_facts')).toEqual([]);
     expect(screen.queryByText('Facts your agent remembers')).toBeNull();
+  });
+
+  it('opens how memory is kept in a sheet, for a screen too narrow for the column', async () => {
+    stubMcp({ tools: STORING, calls: { list_stored_queries: () => ok({ queries: [PAIR] }) } });
+    renderAgent(<MemoryScreen />);
+    await screen.findByTestId('memory-list');
+    // The column itself is hidden below lg, never stacked under the lists.
+    expect(screen.getByTestId('memory-settings').className).toContain('max-lg:hidden');
+    fireEvent.click(screen.getByTestId('memory-settings-open'));
+    const sheet = await screen.findByTestId('memory-settings-sheet');
+    expect(sheet.textContent).toContain('Proven on every read');
+    expect(sheet.textContent).toContain('Stored1');
+  });
+
+  it('shows a pair’s call with the one button every list uses, and its tags as a tag list', async () => {
+    stubMcp({ tools: STORING, calls: { list_stored_queries: () => ok({ queries: [PAIR] }) } });
+    renderAgent(<MemoryScreen />);
+    const list = await screen.findByTestId('memory-list');
+    expect(within(list).getByTestId('tag-list')).toBeTruthy();
+    const show = within(list).getByRole('button', { name: `Show the call for: ${PAIR.nl_query}` });
+    expect(show.querySelector('svg')?.getAttribute('class')).toContain('lucide-code');
+    fireEvent.click(show);
+    expect(await screen.findByTestId('call-dialog')).toBeTruthy();
+  });
+
+  it('says nothing matches a search, and clears it', async () => {
+    stubMcp({ tools: STORING, calls: { list_stored_queries: () => ok({ queries: [PAIR] }) } });
+    renderAgent(<MemoryScreen />);
+    await screen.findByTestId('memory-list');
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search memory' }), { target: { value: 'zebra' } });
+    const empty = await screen.findByTestId('memory-no-match');
+    fireEvent.click(within(empty).getByRole('button', { name: 'Clear filters' }));
+    expect(await screen.findByTestId('memory-list')).toBeTruthy();
   });
 
   it('says what the engine said when it refuses', async () => {
