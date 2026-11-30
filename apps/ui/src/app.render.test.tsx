@@ -306,6 +306,20 @@ describe('the panel', () => {
           );
         }
         const { query } = JSON.parse((init?.body as string) ?? '{}') as { query: string };
+        if (query.includes('query KnownRoles')) {
+          return new Response(
+            JSON.stringify({ data: { people: [{ user_role: 'support' }, { user_role: 'support' }, { user_role: 'auditor' }] } }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (query.includes('mutation Invite(')) {
+          return new Response(
+            JSON.stringify({
+              data: { invitation: { id: 'inv-grace', expires_at: '2026-12-07T12:00:00Z', user_id: 'u-grace' } },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
         const data = query.includes('donat_auth_invitation_by_pk(')
           ? { item: INVITATION }
           : query.includes('donat_auth_invitation(')
@@ -361,6 +375,46 @@ describe('the panel', () => {
       expect(document.querySelector('a[href="/users/u-ada"]')).not.toBeNull();
     });
 
+    it('shows who is still invited and when everybody else last signed in', async () => {
+      const later = new Date(Date.now() + 86_400_000).toISOString();
+      mount('/users', {
+        users: [
+          { ...ADA, events: [{ at: '2026-11-29T09:30:00Z' }], invitations: [] },
+          {
+            ...ADA,
+            id: 'u-grace',
+            user_id: 'u-grace',
+            user_email: 'grace@example.test',
+            user_alias: null,
+            events: [],
+            invitations: [{ id: 'inv-grace', purpose: 'invitation', expires_at: later }],
+          },
+        ],
+      });
+
+      await waitFor(() => expect(screen.getByText('grace@example.test')).toBeDefined(), { timeout: 5000 });
+      expect(screen.getByText('Invited')).toBeDefined();
+      expect(screen.getByText('Last sign-in')).toBeDefined();
+      // A column worked out from related rows is not offered for sorting: the
+      // engine has no column to order the people by it.
+      expect(screen.queryByRole('button', { name: /last sign-in/i })).toBeNull();
+      expect(screen.getByRole('link', { name: /^invite$/i })).toBeDefined();
+    });
+
+    it('blocks a person from their page, after saying what it does', async () => {
+      const fetchStub = mount('/users/u-ada');
+
+      // The link is the header's button; blocking waits behind its "…".
+      await screen.findByRole('button', { name: /^new sign-in link$/i }, { timeout: 5000 });
+      expect(screen.queryByRole('button', { name: /^block$/i })).toBeNull();
+      fireEvent.click(screen.getByTestId('record-more'));
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^block$/i }));
+      expect(await screen.findByText(/every session they hold is refused/)).toBeDefined();
+      fireEvent.click(screen.getByTestId('block-confirm'));
+
+      await waitFor(() => expect(written(fetchStub, 'mutation SetBlocked(')).toEqual({ user: 'u-ada', blocked: true }));
+    });
+
     /** What the engine was asked to write: the variables of the one mutation sent. */
     function written(fetchStub: ReturnType<typeof mount>, root: string): Record<string, unknown> {
       const sent = fetchStub.mock.calls
@@ -378,30 +432,43 @@ describe('the panel', () => {
     }
 
     /**
-     * The engine types an insert from the columns the role may insert, and
-     * refuses a document that names any other. So a create form has to send
-     * what was typed and nothing else — no blank role, no `blocked: false`.
+     * Inviting somebody is one step: the person and their invitation are one
+     * insert, and the link is shown at once. The engine types an insert from
+     * the columns the role may insert, so only what was typed is sent — no
+     * blank name, no `blocked: false`, no key.
      */
-    it('makes a person from an address alone, sending nothing nobody typed', async () => {
+    it('invites a person in one step and shows the link to send', async () => {
       const fetchStub = mount('/users/create');
 
-      await waitFor(() => expect(screen.getByLabelText(/^email/i)).toBeDefined(), {
-        timeout: 5000,
-      });
-      // Nobody is invited already blocked, and the engine names the row.
+      await waitFor(() => expect(screen.getByTestId('invite-dialog')).toBeDefined(), { timeout: 5000 });
       expect(screen.queryByLabelText(/^blocked/i)).toBeNull();
       expect(screen.queryByLabelText(/^user id/i)).toBeNull();
 
-      fireEvent.change(screen.getByLabelText(/^email/i), {
-        target: { value: 'grace@example.test' },
-      });
-      fireEvent.click(screen.getByRole('button', { name: /^create$/i }));
+      fireEvent.change(screen.getByTestId('invite-email'), { target: { value: 'grace@example.test' } });
+      // No role yet: refused before anything is sent.
+      fireEvent.click(screen.getByTestId('invite-submit'));
+      await waitFor(() => expect(screen.getByText('Choose the role they will act as.')).toBeDefined());
+
+      // The roles offered are the ones people here have, most common first.
+      fireEvent.click(screen.getByTestId('invite-role'));
+      const options = await screen.findAllByRole('option');
+      expect(options.map((option) => option.textContent)).toEqual(['support', 'auditor', 'Another role…']);
+      fireEvent.click(options[0]);
+      await waitFor(() => expect(screen.getByText(/2 people have this role/)).toBeDefined());
+      fireEvent.click(screen.getByTestId('invite-submit'));
 
       await waitFor(() =>
-        expect(written(fetchStub, 'insert_donat_auth_user_one(')).toEqual({
-          object: { user_email: 'grace@example.test' },
+        expect(written(fetchStub, 'mutation Invite(')).toEqual({
+          person: { user_id: expect.stringMatching(/^[0-9a-f-]{36}$/), user_email: 'grace@example.test', user_role: 'support' },
+          user: expect.stringMatching(/^[0-9a-f-]{36}$/),
         }),
       );
+      const sent = written(fetchStub, 'mutation Invite(') as { person: { user_id: string }; user: string };
+      // The invitation is for the person made in the same document.
+      expect(sent.user).toBe(sent.person.user_id);
+      const link = await screen.findByTestId('sign-in-link');
+      expect((link as HTMLInputElement).value).toMatch(/\/invitation\/inv-grace$/);
+      expect(screen.getByText(/Works until/)).toBeDefined();
     });
 
     /**

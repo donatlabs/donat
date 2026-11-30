@@ -1,5 +1,5 @@
 import { defineResource } from '@refinest/field-types';
-import type { StandResource } from './types';
+import type { StandResource, StatusTone } from './types';
 
 /**
  * The people of a deployment whose engine signs them in itself.
@@ -26,30 +26,67 @@ import type { StandResource } from './types';
 export const USERS_TABLE = 'donat_auth_user';
 const INVITATIONS_TABLE = 'donat_auth_invitation';
 
+export { invitationLink, looksLikeAnAddress } from '@/lib/people-links';
+import { invitationLink, looksLikeAnAddress } from '@/lib/people-links';
+
 /**
- * The link somebody is sent to accept an invitation.
- *
- * A route of this panel (`pages/invitation.tsx`), on the origin the panel is
- * being used from — which is the origin the engine's session cookie belongs
- * to, so the person who follows it ends up signed in to the same place.
+ * The journal kinds that count as somebody getting in: a sign-in, and
+ * accepting an invitation, which signs them in without a second trip.
  */
-export function invitationLink(id: string, origin: string = window.location.origin): string {
-  return `${origin}/invitation/${encodeURIComponent(id)}`;
+const SIGN_INS = ['sign_in', 'sign_in_sso', 'invitation_accepted'];
+
+/**
+ * What the people list knows about a person beyond their row, read in the
+ * same request through the two relationships `donat_auth_user.yaml` declares:
+ * their newest invitation that is still open, and their newest sign-in.
+ */
+export function personFacts(row: Record<string, unknown>): Record<string, unknown> {
+  const invitation = (Array.isArray(row.invitations) ? row.invitations[0] : undefined) as
+    | { id?: string; expires_at?: string; purpose?: string }
+    | undefined;
+  const signIn = (Array.isArray(row.events) ? row.events[0] : undefined) as { at?: string } | undefined;
+  const expires = invitation?.expires_at ? new Date(invitation.expires_at).getTime() : NaN;
+  return {
+    last_sign_in: signIn?.at ?? null,
+    open_invitation: invitation?.id ?? null,
+    open_invitation_expires: invitation?.expires_at ?? null,
+    open_invitation_expired: invitation ? !(expires > Date.now()) : false,
+  };
 }
 
 /**
- * The shape the engine holds an address to: something, an `@`, something with
- * a dot in it, and no spaces. Not a test that mail arrives there.
+ * A person's state, as the list and their page say it. Invited means a link
+ * is out and they have not got in yet; somebody who has signed in is Active
+ * even with a fresh link out, because the link is then a password reset.
  */
-export function looksLikeAnAddress(value: string): boolean {
-  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value.trim());
+export function personStatus(record: Record<string, unknown>): { label: string; tone: StatusTone } {
+  if (record.blocked) return { label: 'Blocked', tone: 'negative' };
+  if (record.open_invitation && !record.last_sign_in) {
+    return record.open_invitation_expired
+      ? { label: 'Invitation expired', tone: 'neutral' }
+      : { label: 'Invited', tone: 'waiting' };
+  }
+  return { label: 'Active', tone: 'positive' };
+}
+
+/** A person's row with what `personFacts` added, which the field types do not name. */
+function person(record: unknown): Record<string, unknown> {
+  return record as Record<string, unknown>;
+}
+
+/** Holding a first link that still works, and never signed in. */
+function waitingOnFirstLink(record: Record<string, unknown>): boolean {
+  return (
+    !record.blocked && Boolean(record.open_invitation) && !record.open_invitation_expired && !record.last_sign_in
+  );
 }
 
 function usersResource(): StandResource {
   return {
     name: 'users',
+    nav: 'Access',
     presentation: {
-      description: 'Everyone who can sign in to this deployment, and the role each one acts as.',
+      description: 'Everyone who can sign in to this deployment, the role each one acts as, and when they last got in.',
       createDescription:
         'An address is enough. They can sign in once they have a password: send them an invitation next.',
       title: 'user_alias',
@@ -58,10 +95,12 @@ function usersResource(): StandResource {
       status: {
         label: 'Status',
         covers: ['blocked'],
-        of: (record) =>
-          record.blocked ? { label: 'Blocked', tone: 'negative' } : { label: 'Active', tone: 'positive' },
+        of: personStatus,
       },
-      highlights: ['user_role', 'tenant_id', 'created_at'],
+      highlights: ['user_role', 'last_sign_in', 'created_at'],
+      unsortable: ['last_sign_in'],
+      // `panel/people.tsx` registers it.
+      create: { label: 'Invite', dialog: 'invite-person' },
     },
     mapping: {
       table: USERS_TABLE,
@@ -78,7 +117,12 @@ function usersResource(): StandResource {
         'tenant_id',
         'blocked',
         'created_at',
+        // Through the relationships: the newest open invitation, the newest
+        // sign-in. One request for the whole page of people.
+        `invitations(where: { accepted_at: { _is_null: true } }, order_by: { created_at: desc }, limit: 1) { id purpose expires_at }`,
+        `events(where: { kind: { _in: [${SIGN_INS.join(', ')}] } }, order_by: { at: desc }, limit: 1) { at }`,
       ],
+      derive: personFacts,
       // What a role that manages people is granted to change. The address is
       // not among them: it is what a password login finds the row by, so it
       // is chosen when the row is made and left alone afterwards.
@@ -133,15 +177,92 @@ function usersResource(): StandResource {
           description: 'Cannot sign in, and every session they hold is refused.',
         }),
         created_at: f.dateTime({ system: true, label: 'Created' }),
+        last_sign_in: f.dateTime({ system: true, label: 'Last sign-in' }),
       }),
       views: {
         list: {
-          columns: ['user_email', 'user_alias', 'user_role', 'tenant_id', 'blocked', 'created_at'],
+          columns: ['user_email', 'user_alias', 'user_role', 'blocked', 'last_sign_in', 'created_at'],
           requiredColumns: ['user_email'],
           searchField: 'user_email',
           sortTiebreaker: 'user_id',
         },
       },
+      // Each opens a dialog of `panel/people.tsx` that says what it does
+      // before it does it, and shows the link once there is one.
+      actions: (r) => ({
+        item: [
+          r.action.handler(
+            'invitation-link',
+            ({ record }) => ({
+              modal: {
+                component: 'sign-in-link',
+                props: {
+                  email: String(record.user_email),
+                  invitationId: String(person(record).open_invitation),
+                  expiresAt: person(record).open_invitation_expires ?? undefined,
+                },
+              },
+            }),
+            {
+              label: 'Invitation link',
+              icon: 'Link',
+              pinned: true,
+              showIn: ['row', 'show'],
+              visible: ({ record }) => waitingOnFirstLink(person(record)),
+            },
+          ),
+          r.action.handler(
+            'new-sign-in-link',
+            ({ record }) => ({
+              modal: {
+                component: 'new-sign-in-link',
+                props: { userId: String(record.user_id), email: String(record.user_email) },
+              },
+            }),
+            {
+              label: 'New sign-in link',
+              icon: 'RefreshCw',
+              pinned: true,
+              showIn: ['row', 'show'],
+              // Somebody still holding a working first link is sent that one.
+              visible: ({ record }) => !record.blocked && !waitingOnFirstLink(person(record)),
+            },
+          ),
+          r.action.handler(
+            'block',
+            ({ record }) => ({
+              modal: {
+                component: 'block-person',
+                props: { userId: String(record.user_id), email: String(record.user_email), block: true },
+              },
+            }),
+            // Not pinned: a record's header keeps it behind "…", so the one
+            // thing done most — sending a link — is the button.
+            { label: 'Block', icon: 'Ban', showIn: ['row', 'show'], visible: ({ record }) => !record.blocked },
+          ),
+          r.action.handler(
+            'unblock',
+            ({ record }) => ({
+              modal: {
+                component: 'block-person',
+                props: { userId: String(record.user_id), email: String(record.user_email), block: false },
+              },
+            }),
+            {
+              label: 'Unblock',
+              icon: 'ShieldCheck',
+              pinned: true,
+              showIn: ['row', 'show'],
+              visible: ({ record }) => Boolean(record.blocked),
+            },
+          ),
+          r.action.handler('copy-id', ({ record }) => ({ setClipboard: String(record.user_id) }), {
+            label: 'Copy user ID',
+            icon: 'Copy',
+            showIn: ['row'],
+          }),
+        ],
+      }),
     }),
   };
 }
@@ -149,6 +270,7 @@ function usersResource(): StandResource {
 function invitationsResource(): StandResource {
   return {
     name: 'invitations',
+    nav: 'Access',
     presentation: {
       description: 'Links that let a person choose a password and sign in for the first time.',
       createDescription: 'A link for one person to choose a password. Copy it from the invitation and send it to them.',
@@ -281,6 +403,7 @@ const EVENTS: Record<string, { label: string; tone: 'positive' | 'neutral' | 'wa
 function journalResource(): StandResource {
   return {
     name: 'journal',
+    nav: 'Access',
     presentation: {
       description:
         'Every sign-in and refused sign-in, password change, connected application, device and access key, newest first. The engine writes it; nobody can change it.',

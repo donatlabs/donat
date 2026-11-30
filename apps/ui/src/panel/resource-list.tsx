@@ -95,9 +95,9 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
         description={presentation.description}
         actions={
           canDo(def, 'create') ? (
-            <ButtonLink to={list.routing.createHref} className="self-start sm:self-auto">
+            <ButtonLink to={list.routing.createHref} className="self-start sm:self-auto" data-testid="list-create">
               <PlusIcon data-icon="inline-start" />
-              New {single.toLowerCase()}
+              {createLabel(presentation, single)}
             </ButtonLink>
           ) : null
         }
@@ -406,6 +406,11 @@ function BulkBar({
   );
 }
 
+/** What the list's create button says: the stand's own word, or "New <thing>". */
+function createLabel(presentation: Presentation, single: string): string {
+  return presentation.create?.label ?? `New ${single.toLowerCase()}`;
+}
+
 /* -------------------------------------------------------------------- table */
 
 function ariaSort(list: ListController, field: string): 'ascending' | 'descending' | undefined {
@@ -480,7 +485,7 @@ function ListBody({
           canDo(list.def, 'create') ? (
             <ButtonLink to={list.routing.createHref}>
               <PlusIcon data-icon="inline-start" />
-              New {single.toLowerCase()}
+              {createLabel(presentation, single)}
             </ButtonLink>
           ) : null
         }
@@ -528,7 +533,11 @@ function ListBody({
                 className={responsive(named ? index + 1 : index)}
                 aria-sort={ariaSort(list, field.name)}
               >
-                <SortHeader field={field.name} label={field.label} list={list} />
+                {presentation.unsortable?.includes(field.name) ? (
+                  field.label
+                ) : (
+                  <SortHeader field={field.name} label={field.label} list={list} />
+                )}
               </TableHead>
             ))}
             <TableHead className="w-12 pr-3">
@@ -635,7 +644,9 @@ function ListRow({
         />
       </TableCell>
       {named ? (
-        <TableCell>
+        // Bounded on a phone, so a long address truncates instead of pushing
+        // the row menu off the screen.
+        <TableCell className="max-w-44 sm:max-w-none">
           <div className="flex items-center gap-3">
             {presentation.avatar ? <RecordAvatar name={title} /> : null}
             <div className="flex min-w-0 flex-col">

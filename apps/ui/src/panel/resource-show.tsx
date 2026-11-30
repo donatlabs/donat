@@ -2,7 +2,7 @@ import { useState, type ReactElement } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
 import { useApp, useDeleteOne, useList, useOne, useVisibilityCtx } from '@refinest/react';
-import { DatabaseIcon, PencilIcon, PlusIcon, Trash2Icon } from 'lucide-react';
+import { DatabaseIcon, EllipsisIcon, PencilIcon, PlusIcon, Trash2Icon } from 'lucide-react';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -22,11 +22,12 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
-import { ActionButton, itemActions } from './actions';
+import { ActionButton, ActionMenuItem, itemActions } from './actions';
 import { FieldValue } from './field-value';
 import { ButtonLink } from './link';
 import { failureMessage, notify } from './notify';
@@ -170,9 +171,29 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
             </div>
           </div>
           <div className="flex flex-wrap gap-2 sm:shrink-0 sm:flex-nowrap">
-            {actions.map((action) => (
-              <ActionButton key={action.name} resource={resource} action={action} record={record} />
-            ))}
+            {actions
+              .filter((action) => action.pinned)
+              .map((action) => (
+                <ActionButton key={action.name} resource={resource} action={action} record={record} />
+              ))}
+            {actions.some((action) => !action.pinned) ? (
+              // What a record offers but does not put first (blocking a
+              // person) waits behind the header's "…", as on a list row.
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={<Button variant="outline" size="icon" aria-label={`More for ${heading}`} data-testid="record-more" />}
+                >
+                  <EllipsisIcon />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-48">
+                  {actions
+                    .filter((action) => !action.pinned)
+                    .map((action) => (
+                      <ActionMenuItem key={action.name} resource={resource} action={action} record={record} />
+                    ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
             {canDo(def, 'delete') ? (
               <DeleteButton resource={resource} id={id} name={heading} single={single} listHref={listHref} />
             ) : null}

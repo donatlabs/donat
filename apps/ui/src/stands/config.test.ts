@@ -78,7 +78,7 @@ describe('stands from configuration', () => {
     expect(users.fields).toBeUndefined();
     expect(users.pkField).toBe('user_id');
     expect(users.pkType).toBe('String');
-    expect(users.selectFields).toEqual([
+    expect(users.selectFields.slice(0, 8)).toEqual([
       // The key twice: once as the column, once under the name a list links
       // a row by.
       'id: user_id',
@@ -89,6 +89,12 @@ describe('stands from configuration', () => {
       'tenant_id',
       'blocked',
       'created_at',
+    ]);
+    // And, through the relationships the deployment declares, the newest open
+    // invitation and the newest sign-in — no other column of either table.
+    expect(users.selectFields.slice(8)).toEqual([
+      expect.stringMatching(/^invitations\(where: \{ accepted_at: \{ _is_null: true \} \}.*limit: 1\) \{ id purpose expires_at \}$/),
+      expect.stringMatching(/^events\(where: \{ kind: \{ _in: \[sign_in, sign_in_sso, invitation_accepted\] \} \}.*limit: 1\) \{ at \}$/),
     ]);
     // The address is chosen when the row is made and not changed after: it
     // is what a password login finds the row by.

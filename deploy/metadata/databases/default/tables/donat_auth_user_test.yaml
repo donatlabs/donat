@@ -136,3 +136,48 @@ tests:
           data: { delete_donat_auth_user: { affected_rows: 0 } }
       - sql: SELECT user_email, blocked FROM donat.auth_user WHERE user_id = 'user-op'
         expect: [{ user_email: op@example.test, blocked: false }]
+
+  # What the people list shows beside each person: whether an invitation is
+  # still open, and when they last signed in.
+  - name: the operator reads a person's open invitation and last sign-in with them
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'operator')
+      - sql: INSERT INTO donat.auth_invitation (user_id) VALUES ('user-ada')
+      - sql: >-
+          INSERT INTO donat.auth_event (kind, user_id, email, at) VALUES
+          ('sign_in', 'user-ada', 'ada@example.test', '2026-11-01T09:00:00Z'),
+          ('sign_in', 'user-ada', 'ada@example.test', '2026-11-02T09:00:00Z'),
+          ('sign_in_failed', 'user-ada', 'ada@example.test', '2026-11-03T09:00:00Z')
+      - as: { role: operator, user: user-operator }
+      - graphql: >-
+          { donat_auth_user {
+              user_email
+              invitations(where: {accepted_at: {_is_null: true}}) { purpose accepted_at }
+              events(where: {kind: {_in: [sign_in, sign_in_sso]}}, order_by: {at: desc}, limit: 1) { at }
+          } }
+        expect:
+          data:
+            donat_auth_user:
+              - user_email: ada@example.test
+                invitations: [{ purpose: invitation, accepted_at: null }]
+                events: [{ at: "2026-11-02T09:00:00+00:00" }]
+
+  - name: the provisioner reaches neither invitations nor the journal through a person
+    steps:
+      - as: { role: provisioner, user: user-provisioner }
+      - graphql: '{ donat_auth_user { invitations { id } } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_user.selectionSet.invitations
+                code: validation-failed
+              message: "field 'invitations' not found in type: 'donat_auth_user'"
+      - graphql: '{ donat_auth_user { events { at } } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_user.selectionSet.events
+                code: validation-failed
+              message: "field 'events' not found in type: 'donat_auth_user'"

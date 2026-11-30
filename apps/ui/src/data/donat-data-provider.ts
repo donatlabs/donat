@@ -138,6 +138,12 @@ export interface ResourceMapping {
    */
   listFields?: string[];
   /**
+   * Values worked out from what a row was read with, merged into it — the
+   * last time a person signed in, read from their newest journal event
+   * through a relationship. Applied to every row a read returns.
+   */
+  derive?: (row: Record<string, unknown>) => Record<string, unknown>;
+  /**
    * Columns to select. These must be columns the panel's role holds a
    * `select_permission` for; asking for one it does not 400s the whole
    * document at schema validation, before permissions are even consulted.
@@ -493,7 +499,7 @@ export function createDonatDataProvider(config: DonatDataProviderConfig): DataPr
         items: ${m.table}(where: $where, limit: 1) { ${fields} }
       }`;
       const data = await gql<{ items: unknown[] }>(query, { where }, signal);
-      return data.items?.[0] ?? null;
+      return derived(m, data.items?.[0] ?? null);
     }
     const query = `query One_${m.table}($id: ${pkType}!) {
       item: ${root}(${pkField}: $id) { ${fields} }
@@ -512,8 +518,17 @@ export function createDonatDataProvider(config: DonatDataProviderConfig): DataPr
    * different set of rows than the one the operator is looking at.
    */
   /** `["a","b"]` → `"a, b"`, for a form to edit as one line. */
+  /** A row with what `derive` works out from it merged in. */
+  function derived(m: ResourceMapping, row: unknown): unknown {
+    if (!m.derive || row === null || typeof row !== 'object') return row;
+    const record = row as Record<string, unknown>;
+    return { ...record, ...m.derive(record) };
+  }
+
   function foldLists(m: ResourceMapping, row: unknown): unknown {
-    if (!m.listFields?.length || row === null || typeof row !== 'object') return row;
+    row = derived(m, row);
+    if (row === null || typeof row !== 'object') return row;
+    if (!m.listFields?.length) return row;
     const out: Record<string, unknown> = { ...(row as Record<string, unknown>) };
     for (const field of m.listFields) {
       const value = out[field];
@@ -730,7 +745,7 @@ export function createDonatDataProvider(config: DonatDataProviderConfig): DataPr
             console.warn(`[donat] count failed for ${m.table}; rendering unknown-total`, err);
           }
         }
-        return { data: data.items, total };
+        return { data: m.derive ? data.items.map((row) => derived(m, row)) : data.items, total };
       },
 
       /**
@@ -794,7 +809,7 @@ export function createDonatDataProvider(config: DonatDataProviderConfig): DataPr
           items: ${m.table}(where: { ${pkField}: { _in: $ids } }) { ${m.selectFields.join(' ')} }
         }`;
         const data = await gql<{ items: unknown[] }>(query, { ids: descriptor.ids }, context.signal);
-        return { data: data.items };
+        return { data: m.derive ? data.items.map((row) => derived(m, row)) : data.items };
       },
     },
     mutations: {

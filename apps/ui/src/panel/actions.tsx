@@ -1,4 +1,13 @@
-import { createContext, useContext, useMemo, type ReactElement, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  type ComponentType,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import { useNavigate } from 'react-router';
 import {
   createDispatcher,
@@ -11,12 +20,14 @@ import {
 } from '@refinest/core';
 import { useAction, useDataRuntime } from '@refinest/react';
 import {
+  BanIcon,
   CopyIcon,
   DownloadIcon,
   LinkIcon,
   MailIcon,
   RefreshCwIcon,
   SendIcon,
+  ShieldCheckIcon,
   type LucideIcon,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -31,6 +42,52 @@ import { notify } from './notify';
  */
 
 const DispatcherContext = createContext<Dispatcher | null>(null);
+
+/** What a dialog an action opens is given: its props, and the way to close it. */
+export type ActionModalProps<P = Record<string, unknown>> = P & { onClose: () => void };
+
+/**
+ * The dialogs an action may open by name — `{ modal: { component, props } }`
+ * from its handler. A stand registers its own (`people.ts` registers the
+ * sign-in link and the block confirmation), so the dispatcher never names a
+ * resource's dialog itself.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const MODALS = new Map<string, ComponentType<ActionModalProps<any>>>();
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function registerModal(name: string, component: ComponentType<ActionModalProps<any>>): void {
+  MODALS.set(name, component);
+}
+
+/** What a stand's own create dialog is given by the screen that opens it. */
+export interface CreateDialogProps {
+  open: boolean;
+  /** Closed without making anything, or finished: back to the list. */
+  onClose: () => void;
+  /** Go to the record just made. */
+  onDone: (saved: { id: string }) => void;
+}
+
+const CREATE_DIALOGS = new Map<string, ComponentType<CreateDialogProps>>();
+
+/** A create dialog a stand names in `presentation.create.dialog`. */
+export function registerCreateDialog(name: string, component: ComponentType<CreateDialogProps>): void {
+  CREATE_DIALOGS.set(name, component);
+}
+
+export function createDialog(name: string | undefined): ComponentType<CreateDialogProps> | undefined {
+  return name ? CREATE_DIALOGS.get(name) : undefined;
+}
+
+/** Every list and record read again: after a dialog changed something an action could not say. */
+export function useRefetchData(): () => Promise<void> {
+  const runtime = useDataRuntime();
+  return useCallback(
+    () => runtime.queryClient.invalidateQueries({ predicate: (q) => isDataQuery(q.queryKey) }),
+    [runtime.queryClient],
+  );
+}
 
 /** Resolve an action's `redirect` descriptor to a URL path. */
 function resolveRedirect(to: RouteDescriptor): string {
@@ -59,6 +116,7 @@ function isDataQuery(key: readonly unknown[]): boolean {
 export function DispatcherProvider({ children }: { children: ReactNode }): ReactElement {
   const navigate = useNavigate();
   const runtime = useDataRuntime();
+  const [modal, setModal] = useState<{ component: string; props?: Record<string, unknown> } | null>(null);
   const dispatcher = useMemo(
     () =>
       createDispatcher({
@@ -105,13 +163,23 @@ export function DispatcherProvider({ children }: { children: ReactNode }): React
           anchor.click();
           if (objectUrl) setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
         },
-        modal: () => {
-          notify.error('This action opens a dialog this panel does not have.');
+        modal: (requested) => {
+          if (!MODALS.has(requested.component)) {
+            notify.error('This action opens a dialog this panel does not have.');
+            return;
+          }
+          setModal(requested);
         },
       }),
     [navigate, runtime.queryClient],
   );
-  return <DispatcherContext.Provider value={dispatcher}>{children}</DispatcherContext.Provider>;
+  const Modal = modal ? MODALS.get(modal.component) : undefined;
+  return (
+    <DispatcherContext.Provider value={dispatcher}>
+      {children}
+      {Modal ? <Modal {...modal?.props} onClose={() => setModal(null)} /> : null}
+    </DispatcherContext.Provider>
+  );
 }
 
 function useDispatcher(): Dispatcher {
@@ -128,12 +196,16 @@ const ACTION_ICONS: Record<string, LucideIcon> = {
   Send: SendIcon,
   Download: DownloadIcon,
   RefreshCw: RefreshCwIcon,
+  Ban: BanIcon,
+  ShieldCheck: ShieldCheckIcon,
 };
 
 type Surface = 'row' | 'show';
 
 type ItemAction = Omit<ActionHandler, 'visible'> & {
   label?: string;
+  /** A button of its own in a record's header; otherwise behind its "…". */
+  pinned?: boolean;
   icon?: string;
   showIn?: readonly string[];
   visible?: boolean | ((di: { record: Record<string, unknown>; ctx: unknown }) => boolean);

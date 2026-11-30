@@ -6,6 +6,7 @@ import {
   createPerson,
   gql,
   invite,
+  inviteThroughDialog,
   personWhoCanSignIn,
   removePersonByEmail,
   scratchEmail,
@@ -31,18 +32,9 @@ test('somebody made and invited from the panel chooses a password at the link an
   const email = scratchEmail('invited');
 
   try {
-    // The person, through the form an operator would use.
-    await page.goto('/users/create');
-    await page.getByLabel(/^email/i).first().fill(email);
-    await page.getByLabel(/^role/i).first().fill(OPERATOR_ROLE);
-    await page.getByRole('button', { name: /^create$/i }).first().click();
-    // The page the form goes to once the person exists — not the form itself,
-    // whose address has the same shape.
-    await page.waitForURL(/\/users\/(?!create$)[^/]+$/, { timeout: 30_000 });
-    const userId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop()!);
-
-    // The invitation, and the link the panel says to send.
-    const invitation = await invite(page, userId);
+    // The person and their link, through the dialog an operator would use:
+    // one step, and the link it shows is the one that is sent.
+    const invitation = await inviteThroughDialog(page, { email, role: OPERATOR_ROLE });
 
     const other = await browser.newContext();
     const theirs = await other.newPage();
@@ -364,10 +356,11 @@ test('the form refuses an address that is not one, before the engine has to', as
   await signIn(page);
 
   await page.goto('/users/create');
-  await page.getByLabel(/^email/i).first().fill('dawdaw');
-  await page.getByRole('button', { name: /^create$/i }).first().click();
+  await page.getByTestId('invite-email').fill('dawdaw');
+  await page.getByTestId('invite-submit').click();
 
   // Nothing was sent, so nothing was made and the form is still the page.
+  await expect(page.getByText('That is not an email address.')).toBeVisible();
   await expect(page).toHaveURL(/\/users\/create/);
   await expect(page.getByText(/something went wrong/i)).toHaveCount(0);
 });
