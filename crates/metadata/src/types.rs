@@ -2133,6 +2133,11 @@ pub struct McpContext {
     /// store anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_query: Option<McpStoreQuery>,
+    /// Publishes `report_unanswered` to the roles whose agents report a
+    /// question they could not answer, and the two tools that read the
+    /// reports to the roles it names as readers (ADR api-surfaces/035).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<crate::unanswered::McpUnanswered>,
 }
 
 /// `context.store_query` in `mcp.yaml`: which roles may store a question with
