@@ -89,6 +89,7 @@ jobs:
             --baseline examples/petshop/untested-tables.txt
           python3 scripts/check_app_tests.py examples/petshop-mcp/metadata \
             --baseline examples/petshop-mcp/untested-tables.txt
+          python3 scripts/check_app_tests.py examples/support-notes/metadata
       # A test file that `tests/it/main.rs` does not declare compiles into
       # nothing and passes by never running; a new file directly under
       # `tests/` is one more executable to link. Both are refused here.

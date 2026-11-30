@@ -148,11 +148,21 @@ impl ProviderStub {
         self.resumed.notify_all();
     }
 
-    /// Block until a request for this path has arrived and is being held.
-    pub fn await_held(&self, path: &str, timeout: std::time::Duration) -> bool {
+    /// Block until `count` requests for this path have arrived and are being
+    /// held at once.
+    pub fn await_held(&self, path: &str, count: usize, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if self.state.lock().unwrap().holding.contains_key(path) {
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .holding
+                .get(path)
+                .copied()
+                .unwrap_or(0)
+                >= count.max(1)
+            {
                 return true;
             }
             if std::time::Instant::now() >= deadline {

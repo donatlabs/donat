@@ -1,0 +1,2 @@
+- "!include connectors/presidio-analyzer.yaml"
+- "!include connectors/presidio-anonymizer.yaml"

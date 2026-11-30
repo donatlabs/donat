@@ -25,3 +25,4 @@ mod file_attachments;
 mod pethub;
 mod petshop_mcp_yaml;
 mod petshop_yaml;
+mod support_notes_yaml;

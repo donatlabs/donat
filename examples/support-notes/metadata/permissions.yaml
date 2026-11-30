@@ -1,0 +1,2 @@
+# Every permission that admits rows it does not bound to the caller says why.
+unbounded_permissions: declared

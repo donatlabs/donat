@@ -244,7 +244,10 @@ constraint, or, rarely, a Rust test in `crates/server/tests` that says why it
 could not be data.
 
 `await` polls the journal, never the clock; a failure prints the durable
-process state and names the engine log. One wire detail: a connector
+process state and names the engine log. `terminal` waits until no instance of
+the process is running — a record changed twice starts two — and `expect`
+matches one of them; `held` takes a `count` when more than one request must be
+parked before the test goes on. One wire detail: a connector
 percent-encodes every non-alphanumeric byte of a path slot, so a uuid's
 hyphens travel as `%2D` — a `calls` path built from a captured id needs
 `SELECT replace('${id}', '-', '%2D')` first. A whole-string `${name}` keeps the

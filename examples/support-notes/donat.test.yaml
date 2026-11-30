@@ -1,0 +1,7 @@
+# What `donat test` boots for every `*_test.yaml` under `metadata/`.
+metadata: metadata
+migrations: migrations
+engine_env:
+  # Both Presidio services are played by the runner's provider stub.
+  PRESIDIO_ANALYZER_URL: ${providers}
+  PRESIDIO_ANONYMIZER_URL: ${providers}

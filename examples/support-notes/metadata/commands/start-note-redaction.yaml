@@ -1,0 +1,31 @@
+# Starts the redaction of one version of a ticket's note. The event trigger on
+# support_ticket runs it whenever a note is written or changed; the revision
+# makes a repeated delivery of the same event start nothing new.
+name: start_note_redaction
+source: default
+permissions:
+  - role: redaction_worker
+arguments:
+  - name: ticket_id
+    type: uuid!
+  - name: note_revision
+    type: uuid!
+  - name: note
+    type: string!
+steps: []
+result:
+  ticket_id: { arg: ticket_id }
+  note_revision: { arg: note_revision }
+idempotency:
+  key: { argument: note_revision }
+  scope:
+    - { argument: ticket_id }
+  retention: 30d
+effects:
+  - start_process:
+      process: note_redaction
+      input:
+        ticket_id: { arg: ticket_id }
+        note_revision: { arg: note_revision }
+        note: { arg: note }
+      idempotency_key: { argument: note_revision }
