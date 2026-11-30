@@ -6,7 +6,8 @@ import { AppRoutes } from '../app';
 import { Providers } from '../components/providers';
 import { standsFromEnv } from '../stands';
 import { forgetAgentTools } from './agent';
-import { facetSelection, nextSort, periodHolds, periodStart, withFacet } from './resource-list';
+import type { Presentation } from '../stands/types';
+import { facetSelection, nextSort, periodFilters, periodHolds, periodStart, withFacet } from './resource-list';
 import { expiryLabel, expiresWithinADay } from './field-value';
 import { perDay } from './subject-calls';
 import { usersWithRole } from './provisioning';
@@ -96,7 +97,13 @@ function mount(
   {
     rows = 'shared' as 'shared' | 'own' | 'none',
     roots = ['donat_auth_user', 'donat_auth_invitation', 'donat_auth_event', 'donat_auth_key'],
-  }: { rows?: 'shared' | 'own' | 'none'; roots?: string[] } = {},
+    presentation = {},
+  }: {
+    rows?: 'shared' | 'own' | 'none';
+    roots?: string[];
+    /** Settings laid over a resource's presentation, for a stand that declares more than the default deployment's. */
+    presentation?: Record<string, Partial<Presentation>>;
+  } = {},
 ) {
   const sent: Sent[] = [];
   const asked: Asked[] = [];
@@ -202,6 +209,12 @@ function mount(
     }),
   );
   const platform = standsFromEnv(undefined, { graphqlUrl: '/v1/graphql', role: 'support' });
+  for (const stand of platform) {
+    for (const entry of stand.resources) {
+      const extra = presentation[entry.name];
+      if (extra) entry.presentation = { ...entry.presentation, ...extra };
+    }
+  }
   render(
     <MemoryRouter initialEntries={[path]}>
       <Providers stands={platform}>
@@ -411,6 +424,24 @@ describe('the invitations list', () => {
     );
   });
 
+  it('keeps every link when "All time" is picked over them, rather than going back to the waiting ones', async () => {
+    // A list that opens on a default view and is narrowed by a period: an
+    // address left with no filters at all would be filled with the default
+    // view again, undoing the person's "Show all".
+    const { sent } = mount(`/invitations?invitations.filters=${encoded([{ and: [] }])}`, {
+      presentation: { invitations: { timeRange: 'created_at' } },
+    });
+    await waitFor(() => expect(lastList(sent, 'donat_auth_invitation')?.variables.where).toBeUndefined(), { timeout: 5000 });
+    await choose('list-range', 'Last 7 days');
+    await waitFor(() => expect(urlState('invitations').filters).toEqual([{ field: 'created_at', op: 'gte', value: expect.any(String) }]));
+    await choose('list-range', 'All time');
+    await waitFor(() => expect(urlState('invitations').filters).toEqual([{ and: [] }]));
+    await waitFor(() => expect(lastList(sent, 'donat_auth_invitation')?.variables.where).toBeUndefined());
+    // And it stays so: the default view is not written back after a moment.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(urlState('invitations').filters).toEqual([{ and: [] }]);
+  });
+
   it('clears a search that matched nothing to every link, not back to the waiting ones', async () => {
     const { sent } = mount('/invitations?invitations.q=nobody');
     const clear = await screen.findAllByRole('button', { name: 'Clear filters' }, { timeout: 5000 });
@@ -522,6 +553,18 @@ describe('the pieces, alone', () => {
     expect(both).toEqual([{ or: [{ field: 'user_role', op: 'in', value: ['support'] }, { field: 'user_role', op: 'isNull' }] }]);
     expect(facetSelection(both, 'user_role')?.picked).toEqual(['support', '__none__']);
     expect(withFacet(both, 'user_role', [])).toEqual([]);
+  });
+
+  it('says "every row" when a period is dropped from a list that opens filtered, and nothing more where it does not', () => {
+    const now = new Date('2026-11-30T12:00:00.000Z');
+    const week = { field: 'at', op: 'gte', value: '2026-11-23T12:00:00.000Z' };
+    expect(periodFilters([{ and: [] }], 'at', 'all', { opensFiltered: true, now })).toEqual([{ and: [] }]);
+    expect(periodFilters([week], 'at', 'all', { opensFiltered: true, now })).toEqual([{ and: [] }]);
+    expect(periodFilters([week], 'at', 'all', { now })).toEqual([]);
+    // Another condition stays, and is enough on its own.
+    const other = { field: 'kind', op: 'eq', value: 'sign_in' };
+    expect(periodFilters([other, week], 'at', 'all', { opensFiltered: true, now })).toEqual([other]);
+    expect(periodFilters([{ and: [] }], 'at', '7d', { opensFiltered: true, now })).toEqual([week]);
   });
 
   it('starts a period at the reader’s midnight for today, else so many hours back', () => {

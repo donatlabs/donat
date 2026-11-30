@@ -510,7 +510,7 @@ function Toolbar({
         ) : null;
       })}
       {presentation.timeRange ? (
-        <TimeRange resource={resource} field={presentation.timeRange} filters={filters} />
+        <TimeRange resource={resource} field={presentation.timeRange} filters={filters} opensFiltered={Boolean(presentation.defaultView)} />
       ) : null}
       {booleans.map((field) => {
         const current = filters.find((node): node is Leaf => isLeaf(node) && node.field === field.name && node.op === 'eq');
@@ -796,14 +796,35 @@ export function periodHolds(period: string, start: unknown, now: Date = new Date
  * same rows tomorrow — and says "Since <then>" once that is no longer the
  * last seven days.
  */
+/**
+ * The list's filters once `period` is picked: every other condition kept, the
+ * period's own replaced (or, for all time, removed). Where the list opens on
+ * a default view, nothing left is "every row" said as such: an address with no
+ * filters at all is one the list fills with its default view again.
+ */
+export function periodFilters(
+  filters: readonly unknown[],
+  field: string,
+  period: string,
+  { opensFiltered = false, now = new Date() }: { opensFiltered?: boolean; now?: Date } = {},
+): ListFilter[] {
+  const start = periodStart(period, now);
+  const others = filters.filter((node) => !(isLeaf(node) && node.field === field && node.op === 'gte') && !isAllRows(node)) as ListFilter[];
+  const next = start ? [...others, { field, op: 'gte', value: start }] : others;
+  return next.length || !opensFiltered ? next : [ALL_ROWS];
+}
+
 function TimeRange({
   resource,
   field,
   filters,
+  opensFiltered,
 }: {
   resource: string;
   field: string;
   filters: readonly unknown[];
+  /** The list declares a default view: "all time" over every row must stay every row. */
+  opensFiltered: boolean;
 }): ReactElement {
   const navigate = useNavigate();
   const location = useLocation();
@@ -817,9 +838,8 @@ function TimeRange({
   ];
   const pick = (period: string) => {
     if (period === 'since') return;
+    const next = periodFilters(filters, field, period, { opensFiltered });
     const start = periodStart(period);
-    const others = filters.filter((node) => node !== leaf && !isAllRows(node)) as ListFilter[];
-    const next = start ? [...others, { field, op: 'gte', value: start }] : others;
     // One navigation for both — the list's filters, from page one, and the
     // period's name. Two would race, and the second would undo the first.
     const search = new URLSearchParams(location.search);
