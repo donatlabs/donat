@@ -95,7 +95,13 @@ The ones that shape behaviour rather than merely point at things:
 | `DONAT_LOG_FORMAT` | structured logging |
 
 Secrets referenced from metadata (`value_from_env:`) are read from the same
-environment. Never put a credential in a metadata file.
+environment. Never put a credential in a metadata file. Where the company
+keeps secrets in a store, the variable's **value** is a reference and the
+declaration does not change: `vault://<mount>/<path>#<key>` (HashiCorp Vault)
+or `awssm://<secret-name-or-ARN>#<key>` (AWS Secrets Manager, signed with the
+AWS credentials the environment provides — IRSA on EKS). The engine reads
+them once at start-up; one it cannot read stops the start, naming the
+variable.
 
 The first person of a deployment that uses the engine's login is created at
 deploy time, beside `migrate`, not over HTTP:
