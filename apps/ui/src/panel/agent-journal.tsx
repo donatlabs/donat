@@ -112,8 +112,9 @@ function CallStatus({ status }: { status: Call['status'] }): ReactElement {
 /** A duration as a person reads one. */
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return '–';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+  if (ms < 1000) return `${formatNumber(Math.round(ms))} ms`;
+  const digits = ms < 10_000 ? 2 : 1;
+  return `${formatNumber(ms / 1000, { minimumFractionDigits: digits, maximumFractionDigits: digits })} s`;
 }
 
 /** Overall counts from totals grouped by status: the tiles' numbers. */

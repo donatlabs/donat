@@ -393,6 +393,70 @@ function timeColumn(result: CubeResult, cube: CubeSummary): string | undefined {
   return time ? result.columns.find((column) => column.startsWith(`${time}__`)) : undefined;
 }
 
+/** The id a chart gives a value: a null is never the text "None", and no value is the folded rest. */
+const NULL_ID = '\u0000null';
+const OTHER_ID = '\u0000other';
+function valueId(value: unknown): string {
+  return value === null || value === undefined ? NULL_ID : `v:${String(value)}`;
+}
+function valueLabel(value: unknown): string {
+  return value === null || value === undefined ? 'None' : String(value);
+}
+
+/** One series of the chart: its identity, what the legend says, and its data key. */
+export interface ChartSeries {
+  id: string;
+  label: string;
+  key: string;
+}
+
+/**
+ * The chart's points and series for what was asked. Series and points are
+ * told apart by identity, never by their words: a dimension value that is
+ * literally "Other" or "None" is its own series, not the folded rest or the
+ * nulls, and its figures are not merged into theirs.
+ */
+export function chartOf(result: CubeResult, cube: CubeSummary, asked: Ask, charted: string) {
+  const time = timeColumn(result, cube);
+  const dimension = asked.dimension !== NONE ? asked.dimension : undefined;
+  const xKey = time ?? dimension;
+  if (!xKey) return null;
+  const stacked = Boolean(time && dimension);
+  // Series: the dimension's values over time, or the measure itself.
+  const totalsBy = new Map<string, { label: string; total: number }>();
+  if (stacked) {
+    for (const row of result.rows) {
+      const id = valueId(row[dimension!]);
+      const entry = totalsBy.get(id) ?? { label: valueLabel(row[dimension!]), total: 0 };
+      entry.total += Number(row[charted] ?? 0);
+      totalsBy.set(id, entry);
+    }
+  }
+  const ranked = [...totalsBy.entries()].sort((a, b) => b[1].total - a[1].total);
+  const kept = ranked.slice(0, MAX_SERIES);
+  const keptIds = new Set(kept.map(([id]) => id));
+  const folded = ranked.length > MAX_SERIES;
+  const named = stacked
+    ? [...kept.map(([id, entry]) => ({ id, label: entry.label })), ...(folded ? [{ id: OTHER_ID, label: 'Other' }] : [])]
+    : [{ id: `measure:${charted}`, label: charted }];
+  const series: ChartSeries[] = named.map((entry, index) => ({ ...entry, key: `s${index}` }));
+  const keyOf = new Map(series.map((entry) => [entry.id, entry.key]));
+  const points = new Map<string, Record<string, string | number>>();
+  for (const row of result.rows) {
+    const x = valueId(row[xKey]);
+    const point = points.get(x) ?? { x, label: time ? formatPeriod(row[xKey], asked.grain) : valueLabel(row[xKey]) };
+    const id = stacked ? (keptIds.has(valueId(row[dimension!])) ? valueId(row[dimension!]) : OTHER_ID) : `measure:${charted}`;
+    const key = keyOf.get(id)!;
+    point[key] = Number(point[key] ?? 0) + Number(row[charted] ?? 0);
+    points.set(x, point);
+  }
+  const config = Object.fromEntries(
+    series.map((entry, index) => [entry.key, { label: entry.label, color: `var(--chart-${(index % 5) + 1})` }]),
+  ) satisfies ChartConfig;
+  const sums = series.map((entry) => [...points.values()].reduce((sum, point) => sum + Number(point[entry.key] ?? 0), 0));
+  return { data: [...points.values()], series, config, sums, overTime: Boolean(time) };
+}
+
 function ChartCard({
   asked,
   cube,
@@ -409,47 +473,12 @@ function ChartCard({
     setHidden([]);
   }, [asked]);
 
-  const chart = useMemo(() => {
-    if (!result) return null;
-    const time = timeColumn(result, cube);
-    const dimension = asked.dimension !== NONE ? asked.dimension : undefined;
-    const xKey = time ?? dimension;
-    if (!xKey) return null;
-    // Series: the dimension's values over time, or the measure itself.
-    const totalsBy = new Map<string, number>();
-    if (time && dimension) {
-      for (const row of result.rows) {
-        const name = String(row[dimension] ?? 'None');
-        totalsBy.set(name, (totalsBy.get(name) ?? 0) + Number(row[charted] ?? 0));
-      }
-    }
-    const ranked = [...totalsBy.entries()].sort((a, b) => b[1] - a[1]).map(([name]) => name);
-    const kept = ranked.slice(0, MAX_SERIES);
-    const folded = ranked.length > MAX_SERIES;
-    const seriesNames = time && dimension ? [...kept, ...(folded ? ['Other'] : [])] : [charted];
-    const keyOf = (name: string) => `s${seriesNames.indexOf(name)}`;
-    const points = new Map<string, Record<string, string | number>>();
-    for (const row of result.rows) {
-      const x = String(row[xKey] ?? 'None');
-      const point = points.get(x) ?? { x, label: time ? formatPeriod(row[xKey], asked.grain) : x };
-      const series = time && dimension ? (kept.includes(String(row[dimension] ?? 'None')) ? String(row[dimension] ?? 'None') : 'Other') : charted;
-      const key = keyOf(series);
-      point[key] = Number(point[key] ?? 0) + Number(row[charted] ?? 0);
-      points.set(x, point);
-    }
-    const config = Object.fromEntries(
-      seriesNames.map((name, index) => [`s${index}`, { label: name, color: `var(--chart-${(index % 5) + 1})` }]),
-    ) satisfies ChartConfig;
-    const sums = seriesNames.map((name) =>
-      [...points.values()].reduce((sum, point) => sum + Number(point[keyOf(name)] ?? 0), 0),
-    );
-    return { data: [...points.values()], seriesNames, config, sums, overTime: Boolean(time) };
-  }, [result, cube, asked, charted]);
+  const chart = useMemo(() => (result ? chartOf(result, cube, asked, charted) : null), [result, cube, asked, charted]);
 
-  const shown = chart ? chart.seriesNames.filter((name) => !hidden.includes(name)) : [];
-  const toggle = (name: string) =>
+  const shown = chart ? chart.series.filter((entry) => !hidden.includes(entry.id)) : [];
+  const toggle = (id: string) =>
     setHidden((list) =>
-      list.includes(name) ? list.filter((entry) => entry !== name) : chart && list.length < chart.seriesNames.length - 1 ? [...list, name] : list,
+      list.includes(id) ? list.filter((entry) => entry !== id) : chart && list.length < chart.series.length - 1 ? [...list, id] : list,
     );
   const measureToggle = (spacing: number) => (
     <ToggleGroup
@@ -503,16 +532,16 @@ function ChartCard({
           </p>
         ) : (
           <>
-            {chart.seriesNames.length > 1 ? (
+            {chart.series.length > 1 ? (
               <div role="group" aria-label="Show series" className="flex flex-wrap gap-x-1 gap-y-1">
-                {chart.seriesNames.map((name, index) => {
-                  const on = !hidden.includes(name);
+                {chart.series.map((entry, index) => {
+                  const on = !hidden.includes(entry.id);
                   return (
                     <button
-                      key={name}
+                      key={entry.id}
                       type="button"
                       aria-pressed={on}
-                      onClick={() => toggle(name)}
+                      onClick={() => toggle(entry.id)}
                       className={cn(
                         'flex items-center gap-2 rounded-md px-2 py-1 text-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring',
                         !on && 'text-muted-foreground line-through',
@@ -523,7 +552,7 @@ function ChartCard({
                         className="size-2.5 rounded-[3px] ring-1 ring-foreground/10"
                         style={{ backgroundColor: on ? `var(--chart-${(index % 5) + 1})` : 'transparent' }}
                       />
-                      {name}
+                      {entry.label}
                       <span className="text-muted-foreground tabular-nums">{formatMeasure(chart.sums[index])}</span>
                     </button>
                   );
@@ -539,8 +568,8 @@ function ChartCard({
                   cursor={{ fill: 'var(--muted)', opacity: 0.6 }}
                   content={<ChartTooltipContent indicator="dot" />}
                 />
-                {shown.map((name, index) => {
-                  const key = `s${chart.seriesNames.indexOf(name)}`;
+                {shown.map((entry, index) => {
+                  const key = entry.key;
                   return (
                     <Bar
                       key={key}

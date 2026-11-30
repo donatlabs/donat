@@ -17,6 +17,7 @@ import {
   offers,
   pendingLabel,
   useAgentTools,
+  useToolCall,
 } from './agent';
 import { callsOf, ok, renderAgent, stubMcp } from '../test-mcp';
 
@@ -94,6 +95,32 @@ describe('offers', () => {
     expect(offers(memory, new Set(['list_stored_queries']))).toBe(false);
     expect(offers(memory, new Set(['store_query']))).toBe(false);
     expect(offers(memory, new Set(['store_query', 'list_stored_queries']))).toBe(true);
+  });
+});
+
+describe('useToolCall', () => {
+  it('never answers new arguments with the answer to the old ones', async () => {
+    stubMcp({
+      tools: [],
+      calls: { call_totals: (args) => (args.by === 'role' ? 'pending' : ok({ by: args.by })) },
+    });
+    // Every render: what was asked, and what the hook said it has.
+    const seen: { asked: string; data?: unknown }[] = [];
+    function Probe() {
+      const [by, setBy] = useState('tool');
+      const call = useToolCall<{ by: string }>('call_totals', { by });
+      seen.push({ asked: by, data: call.status === 'ready' ? call.data.by : undefined });
+      return (
+        <button type="button" data-testid="probe" onClick={() => setBy('role')}>
+          {call.status}
+        </button>
+      );
+    }
+    renderAgent(<Probe />);
+    await waitFor(() => expect(screen.getByTestId('probe').textContent).toBe('ready'));
+    fireEvent.click(screen.getByTestId('probe'));
+    await waitFor(() => expect(screen.getByTestId('probe').textContent).toBe('loading'));
+    expect(seen.filter((render) => render.data !== undefined && render.data !== render.asked)).toEqual([]);
   });
 });
 
@@ -188,6 +215,14 @@ describe('the screens’ furniture', () => {
     container.remove();
     render(<TagList tags="" />);
     expect(screen.queryByTestId('tag-list')).toBeNull();
+  });
+
+  it('draws a tag written twice twice, with no key of its words', () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    render(<TagList tags="sales,sales" />);
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual(['sales', 'sales']);
+    expect(error.mock.calls.flat().join(' ')).not.toMatch(/same key/);
+    error.mockRestore();
   });
 
   it('offers its views as line tabs and, for a phone, as a select', () => {

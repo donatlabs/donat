@@ -105,8 +105,9 @@ function Tried({ tools }: { tools: string[] }): ReactElement | null {
   return (
     <span className="flex flex-wrap items-center gap-1.5" data-testid="unanswered-tried">
       <span className="text-xs text-muted-foreground">Tried</span>
-      {tools.map((tool) => (
-        <ToolName key={tool} name={tool} />
+      {tools.map((tool, index) => (
+        // A tool tried twice is listed twice: the key is its place, not its name.
+        <ToolName key={index} name={tool} />
       ))}
     </span>
   );

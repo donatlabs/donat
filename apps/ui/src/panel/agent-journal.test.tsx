@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router';
 import { JournalScreen, STATUS, formatDuration, overall, utcDay } from './agent-journal';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
+import { RefreshProvider, createRefreshBus } from './refresh';
 
 /**
  * The Calls screen: `list_calls` as a paged table whose rows open an
@@ -73,6 +74,7 @@ const answers = {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 /** The calls table once the engine has answered; the phone list repeats every row. */
@@ -236,6 +238,53 @@ describe('JournalScreen', () => {
     expect(byArgs).toEqual(expect.arrayContaining(['status', 'tool']));
   });
 
+  it('never draws the old grouping’s rows under a new one', async () => {
+    stubMcp({
+      tools: JOURNAL_TOOLS,
+      calls: {
+        ...answers,
+        call_totals: (args) => ((args.by as string[])[0] === 'role' ? 'pending' : answers.call_totals(args)),
+      },
+    });
+    renderAgent(<JournalScreen />, '/?view=totals');
+    const card = await screen.findByTestId('journal-groups');
+    await waitFor(() => expect(bodyRows(card)).toHaveLength(2));
+    await choose('journal-by', 'Role');
+    // The role totals have not come: skeleton rows, never tool rows read as roles ("none").
+    await waitFor(() => expect(card.textContent).not.toContain('inventory_lookup'));
+    expect(card.textContent).not.toContain('none');
+  });
+
+  it('sends no cursor of the old window with the new one when Refresh moves the window', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-30T12:00:30Z'));
+    const { sent } = stubMcp({
+      tools: JOURNAL_TOOLS,
+      calls: {
+        ...answers,
+        list_calls: (args) => (args.to === '2026-11-30T12:00:00.000Z' ? ok({ calls: [CALL], next: 'cursor-1' }) : 'pending'),
+      },
+    });
+    const bus = createRefreshBus();
+    renderAgent(
+      <RefreshProvider bus={bus}>
+        <JournalScreen />
+      </RefreshProvider>,
+    );
+    await callsTable();
+    expect(screen.getByRole('button', { name: 'Next page' })).toBeEnabled();
+    vi.setSystemTime(new Date('2026-11-30T12:05:30Z'));
+    act(() => bus.refreshAll());
+    await waitFor(() => expect(callsOf(sent, 'list_calls').some((call) => call.arguments?.to === '2026-11-30T12:05:00.000Z')).toBe(true));
+    // The new window has not answered: nothing of the old one can be paged from.
+    const next = screen.queryByRole('button', { name: 'Next page' });
+    if (next) {
+      expect(next).toBeDisabled();
+    }
+    expect(screen.getByTestId('journal-calls')).toHaveAttribute('aria-busy', 'true');
+    expect(callsOf(sent, 'list_calls').filter((call) => call.arguments?.after)).toEqual([]);
+  });
+
   it('counts the tiles and the groups up to the same closed instant', async () => {
     const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
     renderAgent(<JournalScreen />, '/?view=totals');
@@ -307,6 +356,8 @@ describe('the journal, in words', () => {
   it('reads a duration the way a person does', () => {
     expect(formatDuration(42)).toBe('42 ms');
     expect(formatDuration(1520)).toBe('1.52 s');
+    expect(formatDuration(1200)).toBe('1.20 s');
+    expect(formatDuration(12_345)).toBe('12.3 s');
     expect(formatDuration(null)).toBe('–');
   });
 

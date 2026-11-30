@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
 import {
   CheckIcon,
   CircleAlertIcon,
@@ -229,8 +229,22 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
   // A page past the first that a decision emptied is a dead end: step back.
   useStepBackWhenEmpty(pages, page.status === 'ready' ? { rows: page.data.calls.length, next: page.data.next } : undefined);
 
+  // A decision answers after a wait, and the person may have opened another
+  // call or left the inbox meanwhile: what is open is read when the answer
+  // comes, not when the button was pressed, and nothing is closed once the
+  // inbox is gone (its URL is no longer the inbox's to change).
+  const latest = useRef(open);
+  latest.current = open;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   const decided = (call: PendingCall) => {
-    if (open.item === call.id) open.close();
+    if (mounted.current && latest.current.item === call.id) latest.current.close();
     page.reload();
     announcePendingChange();
   };
@@ -646,7 +660,9 @@ function MyRequests(): ReactElement {
   const statuses = (Object.keys(STATUS) as MyCall['status'][]).filter((status) =>
     calls.some((call) => call.status === status),
   );
-  const visible = calls.filter((call) => filter === 'all' || call.status === filter);
+  // A filter whose status no request has any more (after a refresh) shows them all, never an empty list with no tab chosen.
+  const shown = filter === 'all' || statuses.includes(filter) ? filter : 'all';
+  const visible = calls.filter((call) => shown === 'all' || call.status === shown);
   const groups: { label: string; items: MyCall[] }[] = [];
   for (const call of visible) {
     const label = dayLabel(call.requested_at);
@@ -666,7 +682,7 @@ function MyRequests(): ReactElement {
           : 'Newest first. Only your own requests are listed.'
       }
       actions={
-        <Tabs value={filter} onValueChange={(value) => setFilter(value as 'all' | MyCall['status'])}>
+        <Tabs value={shown} onValueChange={(value) => setFilter(value as 'all' | MyCall['status'])}>
           <TabsList aria-label="Filter requests" className="scrollbar-none max-w-full scroll-fade-x justify-start overflow-x-auto">
             <TabsTrigger value="all" className="flex-none gap-1.5 px-2.5">
               All
