@@ -165,9 +165,10 @@ function DataNav(): React.ReactElement | null {
   const { stand } = useStand();
   const { pathname } = useLocation();
   const readable = useReadableResources();
-  const groupOf = (name: string) => stand.resources.find((entry) => entry.name === name)?.nav ?? 'Data';
+  const navOf = (name: string) => stand.resources.find((entry) => entry.name === name)?.nav;
+  const groupOf = (name: string) => navOf(name) || 'Data';
   if (readable === undefined) {
-    const first = app.registry.list()[0];
+    const first = app.registry.list().find((def) => navOf(def.name) !== false);
     return (
       <SidebarGroup aria-busy="true" data-testid="data-nav-loading">
         <SidebarGroupLabel>{first ? groupOf(first.name) : 'Data'}</SidebarGroupLabel>
@@ -185,7 +186,8 @@ function DataNav(): React.ReactElement | null {
   }
   const groups = new Map<string, ReturnType<typeof app.registry.list>>();
   for (const def of app.registry.list()) {
-    if (!readable.includes(def.name)) continue;
+    // A resource read only from the records it points at has no entry of its own.
+    if (!readable.includes(def.name) || navOf(def.name) === false) continue;
     const label = groupOf(def.name);
     groups.set(label, [...(groups.get(label) ?? []), def]);
   }

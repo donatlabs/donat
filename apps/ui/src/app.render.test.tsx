@@ -486,6 +486,19 @@ describe('the panel', () => {
       expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Users', 'Invitations', 'Sign-in journal']);
     });
 
+    it('lists no access keys in the sidebar, where a person’s keys are read on their page (`nav: false`)', async () => {
+      mount('/', { roots: [...PEOPLE_ROOTS, 'donat_auth_key', 'donat_auth_key_by_pk'] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/users'), { timeout: 5000 });
+      const nav = await screen.findByTestId('nav-access');
+      expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Users', 'Invitations', 'Sign-in journal']);
+    });
+
+    it('never lands on a resource the sidebar does not list, even the only one the role reads', async () => {
+      mount('/', { roots: ['donat_auth_key', 'donat_auth_key_by_pk'], tools: [] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/account'), { timeout: 5000 });
+      expect(screen.queryByTestId('nav-access')).toBeNull();
+    });
+
     it('lists in the sidebar only the tables the role may read', async () => {
       mount('/invitations', { roots: ['donat_auth_invitation', 'donat_auth_invitation_by_pk'] });
       const nav = await screen.findByTestId('nav-access', undefined, { timeout: 5000 });

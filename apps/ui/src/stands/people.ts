@@ -683,7 +683,10 @@ export function keyState(record: Record<string, unknown>, now: number = Date.now
 function keysResource(): StandResource {
   return {
     name: 'keys',
-    nav: 'Access',
+    // Not a screen of its own in the sidebar: a person's keys are read on
+    // their page (the Access keys tab and card), and that card's "View all"
+    // opens this list filtered to them.
+    nav: false,
     presentation: {
       description:
         'The access keys people issued for programs that act as them: until when each works, and when it was last used. A key itself is never stored.',
@@ -737,9 +740,10 @@ function keysResource(): StandResource {
 }
 
 /**
- * The four screens, in the order somebody uses them: the person first, then
- * the invitation that lets them choose a password, then what happened since,
- * then the keys that act as them. Users comes first for a second reason — an
+ * The people resources, in the order somebody uses them: the person first,
+ * then the invitation that lets them choose a password, then what happened
+ * since — the three Access screens — then the keys that act as them, read on
+ * a person's page rather than from the sidebar. Users comes first for a second reason — an
  * invitation's, an event's and a key's `user_id` is a relation to it, and a
  * relation resolves against a resource that is already registered.
  */

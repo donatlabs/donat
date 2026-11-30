@@ -211,8 +211,12 @@ export interface StandResource {
   /**
    * The sidebar group the resource is listed under. Absent is `Data`, where
    * an application's own tables go; the engine's people go under `Access`.
+   * `false` lists it in no group and never lands on it: its records are read
+   * where they belong — a tab and a card on the record they point at (a
+   * person's access keys on their page) — and its list is still reached from
+   * that card's "View all", filtered to that record.
    */
-  nav?: string;
+  nav?: string | false;
   mapping: ResourceMapping;
   presentation?: Presentation;
 }
