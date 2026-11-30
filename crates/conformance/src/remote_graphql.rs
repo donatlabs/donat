@@ -9,11 +9,14 @@
 //! role's SDL itself, so only the *data* resolution lives here.
 //!
 //! Raw HTTP/1.1 (one request per connection), matching `action_webhook`.
+//! [`spawn_recording`] also keeps the headers of every request it was sent,
+//! for a case about what the engine forwards.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use graphql_parser::query::{
     Definition, Field, FragmentDefinition, OperationDefinition, Selection, SelectionSet,
@@ -54,23 +57,37 @@ fn all_messages() -> Vec<Json> {
     ]
 }
 
+/// The headers of every request the stub was sent, in arrival order, each
+/// as `(name, value)` with the name lower-cased.
+pub type SeenHeaders = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
 /// Spawn the upstream on an ephemeral localhost port; returns its base URL.
 pub fn spawn() -> String {
+    spawn_recording().0
+}
+
+/// Spawn the upstream, keeping the headers of every request: its base URL,
+/// and what it has seen so far. A request is recorded before it is answered.
+pub fn spawn_recording() -> (String, SeenHeaders) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind remote graphql stub");
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
+    let seen: SeenHeaders = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let record = record.clone();
             std::thread::spawn(move || {
-                if let Some(body) = read_request(&mut stream) {
+                if let Some((headers, body)) = read_request(&mut stream) {
+                    record.lock().unwrap().push(headers);
                     let resp = execute(&body);
                     write_response(&mut stream, &resp);
                 }
             });
         }
     });
-    base
+    (base, seen)
 }
 
 /// Execute a `{query, variables}` GraphQL request against the canned schema.
@@ -338,7 +355,7 @@ fn gql_error(message: &str) -> Json {
 
 // ------------------------------------------------------------- raw HTTP I/O
 
-fn read_request(stream: &mut TcpStream) -> Option<Json> {
+fn read_request(stream: &mut TcpStream) -> Option<(Vec<(String, String)>, Json)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -352,6 +369,14 @@ fn read_request(stream: &mut TcpStream) -> Option<Json> {
         buf.extend_from_slice(&tmp[..n]);
     };
     let head = String::from_utf8_lossy(&buf[..header_end]);
+    let headers: Vec<(String, String)> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        })
+        .collect();
     let content_len = head
         .lines()
         .find_map(|l| {
@@ -367,7 +392,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Json> {
         }
         body.extend_from_slice(&tmp[..n]);
     }
-    Some(serde_json::from_slice(&body).unwrap_or(Json::Null))
+    Some((headers, serde_json::from_slice(&body).unwrap_or(Json::Null)))
 }
 
 fn write_response(stream: &mut TcpStream, payload: &Json) {

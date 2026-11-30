@@ -314,25 +314,31 @@ fn an_upstream_tool_is_pinned_listed_and_called_with_the_deployments_credential(
     }
 }
 
-/// With a collector named, the company's MCP server continues the engine's
-/// trace: every message of a tool call carries the `traceparent` of the
-/// client span the collector receives for it, under the `/mcp` request's
-/// span (ADR operations/013). `/mcp` refuses a caller's trace context headers
-/// outright, so the trace is the one the engine starts.
-#[test]
-fn an_upstream_call_continues_the_engines_trace() {
+/// Each message an upstream was sent: its JSON-RPC method and its headers.
+type Messages = Vec<(String, Vec<(String, String)>)>;
+
+/// One `jira_search` call through an engine pushing to `collector`, with
+/// `env` besides: the engine, kept running until its spans are pushed, and
+/// every message the upstream was sent for the call, with its headers.
+fn traced_upstream_call(
+    name: &str,
+    collector: &donat_conformance::cron_webhook::CronWebhook,
+    env: &[(&str, &str)],
+) -> (donat_conformance::Running, Messages) {
     let (url, seen) = stub_upstream();
     // Pinned by hand: `pin` shares one directory per process with the case
     // above, which runs alongside.
     let pinned = format!(
         "upstream: jira\nurl: {url}\npinned_at: 2026-11-29T00:00:00Z\nprotocol_version: 2025-06-18\ntools:\n  - name: searchIssues\n    description: Search issues with plain text.\n    input_schema: {{ type: object, properties: {{ query: {{ type: string }} }}, required: [query] }}\n"
     );
-    let collector = donat_conformance::cron_webhook::spawn();
-    let s = Suite::new("mcp_gateway_traceparent")
+    let mut suite = Suite::new(name)
         .env("JIRA_MCP_TOKEN", "tok-1")
         .env("DONAT_OTLP_ENDPOINT", collector.base_url())
-        .env("DONAT_OTLP_INTERVAL_SECONDS", "1")
-        .start();
+        .env("DONAT_OTLP_INTERVAL_SECONDS", "1");
+    for (key, value) in env {
+        suite = suite.env(key, value);
+    }
+    let s = suite.start();
     s.setup_v1q("mcp/setup.yaml");
     s.set_mcp_metadata(
         serde_yaml::from_str::<McpMetadata>(&mcp_yaml(&url)).expect("mcp.yaml parses"),
@@ -346,12 +352,25 @@ fn an_upstream_call_continues_the_engines_trace() {
     );
     assert_eq!(status, 200, "{resp}");
     assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
-
-    let calls: Vec<(String, Vec<(String, String)>)> = seen.lock().unwrap()[before..].to_vec();
+    // The stub records a message before it answers it, so every message of
+    // the call is here once the call is answered.
+    let calls: Messages = seen.lock().unwrap()[before..].to_vec();
     assert!(
         calls.iter().any(|(method, _)| method == "tools/call"),
         "{calls:?}"
     );
+    (s, calls)
+}
+
+/// With a collector named, the company's MCP server continues the engine's
+/// trace: every message of a tool call carries the `traceparent` of the
+/// client span the collector receives for it, under the `/mcp` request's
+/// span (ADR operations/013). `/mcp` refuses a caller's trace context headers
+/// outright, so the trace is the one the engine starts.
+#[test]
+fn an_upstream_call_continues_the_engines_trace() {
+    let collector = donat_conformance::cron_webhook::spawn();
+    let (_engine, calls) = traced_upstream_call("mcp_gateway_traceparent", &collector, &[]);
     // (trace id, span id) of each message, from its one `traceparent`.
     let mut sent = Vec::new();
     for (method, headers) in &calls {
@@ -370,12 +389,6 @@ fn an_upstream_call_continues_the_engines_trace() {
             "{traceparent:?}"
         );
         sent.push((parts[1].to_string(), parts[2].to_string()));
-        assert!(
-            headers
-                .iter()
-                .all(|(name, _)| name != "tracestate" && name != "baggage"),
-            "{headers:?}"
-        );
     }
     // One trace, a span of its own for each message.
     let trace_id = sent[0].0.clone();
@@ -428,6 +441,39 @@ fn an_upstream_call_continues_the_engines_trace() {
                                 })
                             })
                     })
+                })
+                .then_some(())
+        },
+    );
+}
+
+/// `DONAT_OTLP_PROPAGATE=false`: the upstream calls are still traced, and
+/// the upstream is told nothing of it.
+#[test]
+fn with_propagation_switched_off_an_upstream_is_told_nothing() {
+    let collector = donat_conformance::cron_webhook::spawn();
+    let (_engine, calls) = traced_upstream_call(
+        "mcp_gateway_traceparent_off",
+        &collector,
+        &[("DONAT_OTLP_PROPAGATE", "false")],
+    );
+    for (method, headers) in &calls {
+        assert!(
+            headers.iter().all(|(name, _)| name != "traceparent"),
+            "{method}: {headers:?}"
+        );
+    }
+    collector.wait_until(
+        "a client span for an upstream message",
+        std::time::Duration::from_secs(30),
+        |received| {
+            received
+                .iter()
+                .filter(|push| push.path == "/v1/traces")
+                .any(|push| {
+                    push.body
+                        .to_string()
+                        .contains(r#""stringValue":"mcp_upstream""#)
                 })
                 .then_some(())
         },

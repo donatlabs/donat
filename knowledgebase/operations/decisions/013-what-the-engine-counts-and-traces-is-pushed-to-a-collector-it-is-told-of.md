@@ -186,6 +186,10 @@ only if no `traceparent` is already there. An action's `headers` and the
 headers its `request_transform` builds are the deployment's declaration. If
 either names `traceparent`, that value is sent as declared and the engine
 adds nothing (`ChildSpan::send` in `crates/server/src/otlp/trace.rs`).
+Header names are matched in any case, so `TraceParent` counts as declared.
+An action header declared with `value_from_env` whose variable is unset is
+dropped, as every such header is (`cron::resolve_headers`). In that case
+nothing is declared any more, and the engine adds its own `traceparent`.
 An MCP upstream's credential header is declared too, and gets the same check.
 
 **Connector calls in Process workers send nothing.** A worker step has no
@@ -204,9 +208,10 @@ collector does not already receive. It goes only where the call was already
 going: the MCP upstream's `url` and the remote schema's `url` from metadata,
 and the action's handler, or the URL its declared transform builds. Each is a
 destination the deployment declared. The engine adds no request to a host it
-was not already calling. A redirect that the action and remote-schema client
-follows carries it on, as it already carries the declared headers. The MCP
-gateway follows no redirects.
+was not already calling. Actions and remote schemas share a client that
+follows redirects (reqwest's default, up to ten). So the header can reach a
+redirect target the handler names, as the declared credential headers already
+can. The MCP gateway follows no redirects.
 
 **Alternatives for the amendment**
 

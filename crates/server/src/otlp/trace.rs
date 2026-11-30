@@ -63,6 +63,12 @@ fn propagating() -> bool {
     PROPAGATE.load(Ordering::Relaxed)
 }
 
+/// Set the switch either way, for a test holding the tests' switch lock.
+#[cfg(test)]
+fn set_propagation(on: bool) {
+    PROPAGATE.store(on, Ordering::Relaxed);
+}
+
 /// The W3C `traceparent` an outbound call sends: version 00, the trace, the
 /// client span that records the call as the callee's parent, and the
 /// `sampled` flag, because only a recorded call sends one at all.
@@ -392,11 +398,7 @@ impl ChildSpan {
     /// propagation is, and the span is recording (a request whose caller is
     /// not sampling records nothing and sends nothing).
     pub fn traceparent(&self) -> Option<String> {
-        self.traceparent_if(propagating())
-    }
-
-    fn traceparent_if(&self, propagate: bool) -> Option<String> {
-        let open = self.0.as_ref().filter(|_| propagate)?;
+        let open = self.0.as_ref().filter(|_| propagating())?;
         Some(format_traceparent(&open.trace_id, &open.span_id))
     }
 
@@ -618,6 +620,10 @@ mod tests {
     /// take another's spans.
     static QUEUE_READERS: Mutex<()> = Mutex::new(());
 
+    /// Held by every test that sets the propagation switch, taken before
+    /// [`QUEUE_READERS`] when both are.
+    static PROPAGATION: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_valid_traceparent_is_continued() {
         let parent =
@@ -765,13 +771,23 @@ mod tests {
         insert_traceparent(&mut headers, "00-aa-bb-01");
         assert_eq!(headers.get("traceparent").unwrap(), "declared");
         assert_eq!(headers.len(), 1);
+        // A declaration may spell the name in any case: it is the same header.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::HeaderName::from_bytes(b"TraceParent").unwrap(),
+            "declared".parse().unwrap(),
+        );
+        insert_traceparent(&mut headers, "00-aa-bb-01");
+        assert_eq!(headers.get("traceparent").unwrap(), "declared");
+        assert_eq!(headers.len(), 1);
         let mut headers = reqwest::header::HeaderMap::new();
         insert_traceparent(&mut headers, "00-aa-bb-01");
         assert_eq!(headers.get("traceparent").unwrap(), "00-aa-bb-01");
     }
 
     #[test]
-    fn nothing_is_propagated_outside_a_request_or_without_the_switch() {
+    fn nothing_is_propagated_outside_a_request() {
+        let _switch = PROPAGATION.lock().unwrap_or_else(|p| p.into_inner());
         // Outside a request, whatever the switches say.
         enable();
         enable_propagation();
@@ -789,6 +805,7 @@ mod tests {
 
     #[test]
     fn a_recording_span_sends_its_own_id_once_propagation_is_on() {
+        let _switch = PROPAGATION.lock().unwrap_or_else(|p| p.into_inner());
         let _turn = QUEUE_READERS.lock().unwrap_or_else(|p| p.into_inner());
         enable();
         enable_propagation();
@@ -812,10 +829,92 @@ mod tests {
                 expected.as_str()
             );
             assert_eq!(request.headers().len(), 1);
-            // `DONAT_OTLP_PROPAGATE=false`: the span records, and sends nothing.
-            assert!(span.is_recording());
-            assert_eq!(span.traceparent_if(false), None);
         });
+        let _ = take(QUEUE_CAPACITY);
+    }
+
+    /// A listener answering 200 to each request, keeping each request's
+    /// header lines, lower-cased.
+    fn header_recorder() -> (String, Arc<Mutex<Vec<Vec<String>>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let lines = String::from_utf8_lossy(&head)
+                    .lines()
+                    .skip(1)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .collect();
+                record.lock().unwrap().push(lines);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    /// What [`ChildSpan::send`] puts on the wire, inside a recorded request:
+    /// the span's `traceparent` with the switch on, nothing with it off
+    /// (`DONAT_OTLP_PROPAGATE=false`), and a declared one, in any case, as
+    /// declared.
+    #[test]
+    fn send_adds_the_traceparent_only_with_the_switch_and_never_over_a_declared_one() {
+        let _switch = PROPAGATION.lock().unwrap_or_else(|p| p.into_inner());
+        let _turn = QUEUE_READERS.lock().unwrap_or_else(|p| p.into_inner());
+        enable();
+        let (url, seen) = header_recorder();
+        let client = reqwest::Client::new();
+        let sent = |on: bool, declared: Option<&'static str>| {
+            set_propagation(on);
+            let current = Current {
+                trace_id: [7; 16],
+                span_id: [9; 8],
+                call: Arc::new(Mutex::new(Call::default())),
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let span_id = runtime.block_on(CURRENT.scope(current, async {
+                let span = ChildSpan::outbound("action", "POST", &url);
+                let mut request = client.post(&url);
+                if let Some(value) = declared {
+                    request = request.header("TraceParent", value);
+                }
+                let response = span.send(request).await.expect("the recorder answers");
+                assert_eq!(response.status(), 200);
+                hex(&span.0.as_ref().expect("recording").span_id)
+            }));
+            let lines = seen.lock().unwrap().pop().expect("a request arrived");
+            let traceparents: Vec<String> = lines
+                .into_iter()
+                .filter_map(|line| line.strip_prefix("traceparent: ").map(str::to_string))
+                .collect();
+            (span_id, traceparents)
+        };
+
+        let (span_id, on) = sent(true, None);
+        assert_eq!(
+            on,
+            vec![format!("00-07070707070707070707070707070707-{span_id}-01")]
+        );
+        let (_, off) = sent(false, None);
+        assert!(off.is_empty(), "{off:?}");
+        let declared = "00-11111111111111111111111111111111-2222222222222222-01";
+        let (_, kept) = sent(true, Some(declared));
+        assert_eq!(kept, vec![declared.to_string()]);
+        set_propagation(true);
         let _ = take(QUEUE_CAPACITY);
     }
 

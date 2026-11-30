@@ -936,3 +936,91 @@ fn without_a_collector_the_handler_is_told_nothing() {
         assert!(named(&received, name).is_empty(), "{name}: {received:?}");
     }
 }
+
+/// A remote schema forward made inside a traced request carries the
+/// `traceparent` of its client span, beside the client headers it forwards
+/// (`forward_client_headers`), and none of the caller's `tracestate` or
+/// `baggage`. A caller that is not sampling has nothing sent.
+#[test]
+fn a_remote_schema_continues_the_trace_under_the_forwards_client_span() {
+    let (remote, seen) = donat_conformance::remote_graphql::spawn_recording();
+    let collector = cron_webhook::spawn();
+    let s = Suite::new("otlp_export_remote_schema")
+        .request_header("X-Donat-Role", "user")
+        .env("GRAPHQL_SERVICE_1", &remote)
+        .env("DONAT_OTLP_ENDPOINT", collector.base_url())
+        .env("DONAT_OTLP_INTERVAL_SECONDS", "1")
+        .start();
+    s.post(
+        "/v1/metadata",
+        &json!({
+            "type": "add_remote_schema",
+            "args": {
+                "name": "remote",
+                "definition": { "url": "{{GRAPHQL_SERVICE_1}}", "forward_client_headers": true }
+            }
+        }),
+        &[],
+    );
+    s.post(
+        "/v1/metadata",
+        &json!({
+            "type": "add_remote_schema_permissions",
+            "args": {
+                "remote_schema": "remote",
+                "role": "user",
+                "definition": { "schema": "type Query { hello: String }\nschema { query: Query }\n" }
+            }
+        }),
+        &[],
+    );
+    let forward = |headers: Vec<(&'static str, String)>| {
+        let before = seen.lock().unwrap().len();
+        let headers: Vec<(String, String)> = headers
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect();
+        let (status, body) = s.post("/v1/graphql", &json!({ "query": "{ hello }" }), &headers);
+        assert_eq!(status, 200, "{body}");
+        assert!(body["data"]["hello"].is_string(), "{body}");
+        let forwarded = seen.lock().unwrap()[before..].to_vec();
+        assert_eq!(forwarded.len(), 1, "one forward: {forwarded:?}");
+        forwarded.into_iter().next().unwrap()
+    };
+
+    let mut context = callers_context();
+    context.push(("x-donat-marker", "forwarded".to_string()));
+    let received = forward(context);
+    let sent = named(&received, "traceparent");
+    assert_eq!(sent.len(), 1, "{received:?}");
+    let parts: Vec<&str> = sent[0].split('-').collect();
+    assert_eq!(parts.len(), 4, "{sent:?}");
+    assert_eq!((parts[0], parts[1], parts[3]), ("00", TRACE_ID, "01"));
+    assert_ne!(parts[2], CALLER_SPAN, "the remote's parent is the forward");
+    assert_eq!(parts[2].len(), 16);
+    for name in ["tracestate", "baggage"] {
+        assert!(named(&received, name).is_empty(), "{name}: {received:?}");
+    }
+    // What `forward_client_headers` forwards still goes.
+    assert_eq!(
+        named(&received, "x-donat-marker"),
+        vec!["forwarded"],
+        "{received:?}"
+    );
+    // The span id sent is the forward's client span.
+    collector.wait_until("the forward's client span", WITHIN, |pushed| {
+        spans(pushed).into_iter().find(|span| {
+            span["traceId"] == TRACE_ID
+                && span["spanId"] == parts[2]
+                && attribute(span, "donat.outbound")
+                    == Some(&json!({ "stringValue": "remote_schema" }))
+        })
+    });
+
+    // A caller that is not sampling: nothing recorded, nothing sent.
+    let received = forward(vec![(
+        "traceparent",
+        format!("00-{UNSAMPLED_TRACE}-b7ad6b7169203331-00"),
+    )]);
+    assert!(named(&received, "traceparent").is_empty(), "{received:?}");
+}
