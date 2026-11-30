@@ -835,16 +835,31 @@ impl<'a> Planner<'a> {
                             .collect::<Result<BTreeMap<_, _>, PlanError>>()?;
                         // The person a request of the Process is made for
                         // (ADR declarative-saas/102): kept when the session
-                        // that starts it names one; never from a trigger's
-                        // `invoke` session, whose variables are a row's and
-                        // name nobody who acted, nor from a process's own
-                        // command state.
+                        // that starts it names one. A trigger's `invoke`
+                        // session (its variables are a row's, a signed
+                        // endpoint's are metadata's) and a process's own
+                        // command state name nobody who acted: the kept
+                        // session then says so, because the person variable
+                        // may be in it anyway, for a command or an owner.
+                        let nobody = match starter {
+                            Starter::Process => Some("process"),
+                            Starter::Request => {
+                                session.var(donat_metadata::INVOKED_SESSION_VARIABLE)
+                            }
+                        };
                         if caller_role.is_some()
-                            && starter == Starter::Request
-                            && session
-                                .var(donat_metadata::INVOKED_SESSION_VARIABLE)
-                                .is_none()
+                            && !effect.person_session_variables.is_empty()
+                            && let Some(nobody) = nobody
                         {
+                            caller_session_variables.insert(
+                                donat_metadata::INVOKED_SESSION_VARIABLE.to_owned(),
+                                CommandExecutionValue::Scalar {
+                                    value: Scalar::Json(Json::String(nobody.to_owned())),
+                                    pg_type: "text".to_owned(),
+                                },
+                            );
+                        }
+                        if caller_role.is_some() && nobody.is_none() {
                             for name in &effect.person_session_variables {
                                 if caller_session_variables.contains_key(name) {
                                     continue;

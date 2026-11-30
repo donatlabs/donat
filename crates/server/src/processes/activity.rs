@@ -379,7 +379,14 @@ impl ProcessRuntime {
         let Some(variable) = self.connector_registry.person_variable(&claimed.connector) else {
             return Ok(None);
         };
-        let session = claimed.caller_session.as_ref().and_then(Json::as_object);
+        // A process a trigger, a signed endpoint or another process started
+        // keeps a mark saying nobody acted, whatever person variable its
+        // session carried for a command or an owner.
+        let session = claimed
+            .caller_session
+            .as_ref()
+            .and_then(Json::as_object)
+            .filter(|session| !session.contains_key(donat_metadata::INVOKED_SESSION_VARIABLE));
         let var = |name: &str| {
             session?
                 .get(&name.to_ascii_lowercase())

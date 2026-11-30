@@ -120,6 +120,13 @@ fn connectors_yaml(token_url: &str) -> String {
 
 /// A process with one request state calling `connector`.
 fn process(name: &str, connector: &str, operation: &str) -> String {
+    process_scoped(name, connector, operation, "")
+}
+
+/// [`process`], its idempotency scoped by `scope`: `crm_owned_sync` scopes
+/// it by the starter's user id, which puts the person variable in the
+/// process's required caller session whoever starts it.
+fn process_scoped(name: &str, connector: &str, operation: &str, scope: &str) -> String {
     format!(
         "- name: {name}
   kind: process
@@ -128,7 +135,7 @@ fn process(name: &str, connector: &str, operation: &str) -> String {
   permissions: [{{ role: user }}]
   input: [{{ name: request_id, type: uuid! }}]
   output: [{{ name: status, type: string! }}]
-  idempotency: {{ key: {{ input: request_id }} }}
+  idempotency: {{ key: {{ input: request_id }}{scope} }}
   start_at: call
   states:
     - id: call
@@ -193,7 +200,7 @@ fn databases_yaml(tenanted: bool) -> String {
           definition: { enable_manual: false, insert: { columns: '*' } }
           retry_conf: { num_retries: 0 }
           invoke:
-            command: start_crm_sync
+            command: start_crm_owned_sync
             session:
               role: user
               vars: { x-donat-user-id: { column: owner } }
@@ -230,16 +237,23 @@ fn deployment(label: &str, token_url: &str, tenanted: bool) -> PathBuf {
         (
             "flows.yaml",
             format!(
-                "{}{}",
+                "{}{}{}",
                 process("crm_sync", "crm", "push_contact"),
+                process_scoped(
+                    "crm_owned_sync",
+                    "crm",
+                    "push_contact",
+                    ", scope: [{ session_variable: X-Donat-User-Id }]",
+                ),
                 process("ledger_post", "ledger", "post_entry")
             ),
         ),
         (
             "commands.yaml",
             format!(
-                "{}{}",
+                "{}{}{}",
                 command("start_crm_sync", "crm_sync"),
+                command("start_crm_owned_sync", "crm_owned_sync"),
                 command("start_ledger_post", "ledger_post")
             ),
         ),
@@ -610,7 +624,8 @@ fn a_process_calls_with_the_account_of_the_person_who_started_it() {
         ("no_account".to_string(), Some(NOBODY.to_string()))
     );
     // Nor does a trigger's: the row names alice, whose account is connected,
-    // and still nobody acted.
+    // and still nobody acted — even though `crm_owned_sync` keeps her id in
+    // its caller session, because its idempotency is scoped by it.
     let _ = s.base_url();
     database(&s)
         .execute(
@@ -670,7 +685,7 @@ fn a_process_calls_with_the_account_of_the_person_who_started_it() {
             "connected": true,
             "connected_as": "acct-alice",
             "connect_url": format!("{PUBLIC}/connect/crm"),
-            "used_by": ["crm_sync"],
+            "used_by": ["crm_sync", "crm_owned_sync"],
         }] })
     );
     assert_eq!(
@@ -679,7 +694,7 @@ fn a_process_calls_with_the_account_of_the_person_who_started_it() {
             "name": "crm",
             "connected": false,
             "connect_url": format!("{PUBLIC}/connect/crm"),
-            "used_by": ["crm_sync"],
+            "used_by": ["crm_sync", "crm_owned_sync"],
         }] })
     );
     // A role that starts no such process is not offered it.
@@ -881,7 +896,7 @@ fn validate_refuses_a_trigger_that_could_never_have_a_person() {
     let (ok, said) = validate(&dir, true);
     assert!(!ok, "{said}");
     assert!(
-        said.contains("event trigger 'on_ticket': command 'start_crm_sync' starts process 'crm_sync', whose state 'call' calls connector instance 'crm' with the account of the person who started it; a trigger is nobody, so it would never be called"),
+        said.contains("event trigger 'on_ticket': command 'start_crm_owned_sync' starts process 'crm_owned_sync', whose state 'call' calls connector instance 'crm' with the account of the person who started it; a trigger is nobody, so it would never be called"),
         "{said}"
     );
     // Without the engine's own login, nobody can connect themselves.

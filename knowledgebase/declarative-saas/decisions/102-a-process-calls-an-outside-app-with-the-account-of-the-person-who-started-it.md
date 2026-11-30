@@ -64,13 +64,19 @@ the request is made with.
 **Nobody started it.** A process has no person when:
 
 - a trigger's `invoke` started it. Its session is built from a row and names
-  nobody who acted, so the engine marks it (`x-donat-invoked-by`) and the planner
-  keeps no person from a marked session — even when a binding put a user id in
-  it;
+  nobody who acted, so the engine marks it (`x-donat-invoked-by`);
+- a signed REST endpoint started it. Its session variables are fixed in
+  metadata; it is marked the same way;
 - a process's own command state started it. The planner knows it is planning a
-  process command and keeps no person;
+  process command;
 - the starting session named none, or the starting role was not one of the
   process's caller roles.
+
+In the first three cases the person variable may still be in the kept session
+— a `run_as: caller` command, an owner or an idempotency scope needs it, and a
+binding put a row's value there — so the kept session also keeps the mark, and
+the activity worker reads no person from a session that carries it. Keeping the
+person variable out instead would break the command that needs it.
 
 The request then fails before the send is authorized, class `authentication`,
 code `credential_no_person`, and the journaled error says:

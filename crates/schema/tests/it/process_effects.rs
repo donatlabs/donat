@@ -493,12 +493,13 @@ fn process_start_effect_keeps_the_person_only_from_a_session_that_names_one() {
     };
     assert_eq!(kept(&[("x-donat-user-id", "alice")]), ["x-donat-user-id"]);
     assert!(kept(&[]).is_empty());
-    assert!(
+    // A trigger's session keeps no person, and says nobody acted.
+    assert_eq!(
         kept(&[
             ("x-donat-user-id", "alice"),
             (donat_metadata::INVOKED_SESSION_VARIABLE, "invoke"),
-        ])
-        .is_empty()
+        ]),
+        [donat_metadata::INVOKED_SESSION_VARIABLE]
     );
 }
 

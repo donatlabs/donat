@@ -2966,6 +2966,8 @@ fn process_command_session(
                 || !actual.iter().all(|name| {
                     complete_required.contains(name)
                         || definition.person_session_variables.contains(name)
+                        || (!definition.person_session_variables.is_empty()
+                            && name == donat_metadata::INVOKED_SESSION_VARIABLE)
                 })
             {
                 bail!(
