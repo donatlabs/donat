@@ -1,0 +1,104 @@
+import { useState } from 'react';
+import { useToolCall } from './agent';
+import { formatNumber } from './format';
+
+/**
+ * How calls actually went, read from the journal: what the Servers and
+ * Provisioning screens show beside a thing so a person sees whether it works
+ * without anything being called to find out. Only a role the deployment's
+ * `journal:` names is offered `call_totals` and `list_calls`; for every other
+ * role nothing here asks the engine anything, and the screens draw nothing.
+ */
+
+/** One group of `call_totals`, as the engine counts it. */
+export interface CallTotal {
+  calls: number;
+  ok: number;
+  refused: number;
+  error: number;
+  average_ms: number | null;
+  [key: string]: unknown;
+}
+
+/** One call of `list_calls`, as much of it as these screens read. */
+export interface JournalledCall {
+  id: string;
+  started_at: string;
+  operation: string | null;
+  status: 'ok' | 'refused' | 'error';
+  error_code: string | null;
+}
+
+/** The days a "recent" count looks back. */
+export const WEEK_DAYS = 7;
+export const MONTH_DAYS = 30;
+
+/**
+ * The start of a window of `days` ending now, pinned when the screen opens:
+ * a call's arguments that changed on every render would be a new question
+ * every time, and the header's Refresh asks the same window again.
+ */
+export function useWindowStart(days: number): string {
+  const [from] = useState(() => new Date(Date.now() - days * 86_400_000).toISOString());
+  return from;
+}
+
+/**
+ * Calls per tool (the journal's `operation`) on one surface since `from`, or
+ * `null` while it is read, when it failed, or when the role is not offered
+ * `call_totals` (`enabled` false: nothing is asked).
+ */
+export function useTotalsByTool(
+  enabled: boolean,
+  { surface, from }: { surface: 'mcp' | 'rest' | 'graphql'; from: string },
+): ReadonlyMap<string, CallTotal> | null {
+  const totals = useToolCall<{ totals: CallTotal[] }>(
+    'call_totals',
+    enabled ? { by: ['tool'], surface, from, limit: 1000 } : null,
+  );
+  if (totals.status !== 'ready') return null;
+  const byTool = new Map<string, CallTotal>();
+  for (const row of totals.data.totals ?? []) {
+    if (typeof row.tool === 'string') byTool.set(row.tool, row);
+  }
+  return byTool;
+}
+
+/** The totals of several tools added up; average time weighted by calls. */
+export function sumTotals(rows: readonly (CallTotal | undefined)[]): CallTotal {
+  const present = rows.filter((row): row is CallTotal => row !== undefined);
+  const sum = (key: 'calls' | 'ok' | 'refused' | 'error') => present.reduce((acc, row) => acc + (row[key] ?? 0), 0);
+  const calls = sum('calls');
+  const weighted = present.reduce((acc, row) => acc + (row.average_ms ?? 0) * row.calls, 0);
+  return { calls, ok: sum('ok'), refused: sum('refused'), error: sum('error'), average_ms: calls ? weighted / calls : null };
+}
+
+/** An average time as a person reads one: "240 ms", "1.25 s". */
+export function averageTime(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return '–';
+  if (ms < 1000) return `${formatNumber(Math.round(ms))} ms`;
+  const digits = ms < 10_000 ? 2 : 1;
+  return `${formatNumber(ms / 1000, { minimumFractionDigits: digits, maximumFractionDigits: digits })} s`;
+}
+
+/** What a gateway failure's journal code means, for the person reading it. */
+const OUTCOME_WORDS: Record<string, string> = {
+  unavailable: 'The server could not be reached',
+  'upstream-not-connected': 'Your account was not connected',
+  'upstream-refused': 'The server refused',
+  'upstream-interrupted': 'No answer came',
+};
+
+/** A failure's journal code in words; an unknown code is shown as it is. */
+export function outcomeWords(code: string | null | undefined): string {
+  if (!code) return 'Failed without a code';
+  return OUTCOME_WORDS[code] ?? code;
+}
+
+/**
+ * The Calls screen, filtered to one tool as the journal names it — a
+ * published MCP tool, or a REST operation such as `scim POST /Users`.
+ */
+export function callsHref(tool: string): string {
+  return `/agent/calls?${new URLSearchParams({ tool }).toString()}`;
+}
