@@ -1,0 +1,59 @@
+# Microsoft Presidio's anonymizer: given a text and what the analyzer found in
+# it, it answers the text with each finding replaced by its kind — "<PERSON>",
+# "<PHONE_NUMBER>". It stores nothing and changes nothing, so asking twice is
+# safe.
+# Behaviour reference: github.com/microsoft/presidio (MIT), the HTTP API only.
+name: presidio_anonymizer
+module: http
+config:
+  endpoint_identity: support_notes_presidio_anonymizer_v1
+  credential_identity: support_notes_presidio_anonymizer_none
+  base_url: { value_from_env: PRESIDIO_ANONYMIZER_URL }
+operations:
+  - name: anonymize
+    version: v1
+    method: POST
+    path: /anonymize
+    input_contract:
+      text: string!
+      analyzer_results: "[PresidioFinding!]!"
+    body:
+      text: { input: text }
+      analyzer_results: { input: analyzer_results }
+      # Presidio's default operator replaces a finding with "<ENTITY_TYPE>".
+      anonymizers:
+        DEFAULT: { type: replace }
+    success_statuses: [200]
+    response:
+      text: { json_pointer: /text, type: string!, max_bytes: 16384 }
+    effect: read_only
+    bounds:
+      deadline_ms: 5000
+      maximum_calls: 1
+      maximum_pages: 1
+      maximum_items: 256
+      maximum_aggregate_request_bytes: 65536
+      maximum_aggregate_response_bytes: 65536
+      maximum_output_canonical_bytes: 32768
+      maximum_redirects: 0
+      maximum_json_depth: 6
+      maximum_json_nodes: 4096
+    error_map:
+      rules:
+        - { statuses: [408], class: timeout, code: presidio_anonymizer_timeout }
+        - { statuses: [429], class: http_429, code: presidio_anonymizer_rate_limited }
+        - { statuses: [500, 502, 503, 504], class: http_5xx, code: presidio_anonymizer_unavailable }
+        - { statuses: [400, 404, 422], class: validation, code: presidio_anonymizer_rejected }
+      fallback: { class: permanent, code: presidio_anonymizer_error }
+    timeout: 5s
+    retry:
+      maximum_attempts: 3
+      backoff: 200ms
+      retry_on: [transport, timeout, http_429, http_5xx]
+    capacity:
+      max_in_flight: 8
+      rate_limit: { permits: 20, per: 1s, burst: 8 }
+    # The request carries the note itself. The HTTP connector logs no request
+    # or response body, so the note reaches no log. It is kept in the process
+    # journal (the donat.* tables, which no role reads), and nothing removes
+    # it there.

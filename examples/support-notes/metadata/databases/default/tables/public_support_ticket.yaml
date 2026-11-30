@@ -1,0 +1,75 @@
+# A support ticket. Staff write the note; an AI agent reads only the copy
+# with the personal data taken out, never the note itself.
+table:
+  name: support_ticket
+  schema: public
+
+# When a note is written or changed, the redaction process starts for that
+# version of the note. The trigger runs a command inside the engine as the
+# redaction worker; nothing receives a webhook.
+event_triggers:
+  - name: redact_ticket_note
+    definition:
+      enable_manual: false
+      insert: { columns: "*" }
+      update: { columns: [note] }
+    retry_conf: { num_retries: 3, interval_sec: 5, timeout_sec: 60 }
+    invoke:
+      command: start_note_redaction
+      session:
+        role: redaction_worker
+      arguments:
+        ticket_id: { column: id }
+        note_revision: { column: note_revision }
+        note: { column: note }
+
+select_permissions:
+  # Staff are the support desk: they read every ticket, note included.
+  - role: staff
+    permission:
+      columns: [id, subject, note, note_redacted, created_by, created_at]
+      filter: {}
+      unbounded: operator
+  # The agent reads the redacted copy and nothing else of the note. The raw
+  # `note` is not in its columns, so it is not in its schema at all.
+  - role: agent
+    permission:
+      columns: [id, subject, note_redacted, created_at]
+      filter: {}
+      unbounded: operator
+
+insert_permissions:
+  - role: staff
+    permission:
+      check: {}
+      columns: [subject, note]
+      set:
+        created_by: X-Donat-User-Id
+      unbounded: operator
+
+update_permissions:
+  # Staff may correct the subject and the note. The redacted copy is written
+  # only by the redaction process.
+  - role: staff
+    permission:
+      columns: [subject, note]
+      filter: {}
+      check: {}
+      unbounded: operator
+
+# The redaction worker writes the redacted copy through its command and
+# touches nothing else. It finds the ticket by id and note version; it never
+# reads the note through a command.
+command_select_permissions:
+  - role: redaction_worker
+    permission:
+      columns: [id, note_revision]
+      filter: {}
+      unbounded: worker
+command_update_permissions:
+  - role: redaction_worker
+    permission:
+      columns: [note_redacted]
+      filter: {}
+      check: {}
+      unbounded: worker

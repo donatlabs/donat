@@ -176,9 +176,11 @@ redaction:
   400 is how a rate limit becomes an outage.
 - **`serialize_by`** puts operations on the same domain key in a queue of one.
   This is what keeps a capture from overtaking its own authorization.
-- **`redaction`** applies to logs and stored evidence. Every credential header
-  belongs here, and so does any response field carrying a provider reference
-  you would not want in a log aggregator.
+- **`redaction`** is recorded with the declaration, and the HTTP module does
+  not apply it yet: it keeps request and response bodies out of logs whatever
+  `redaction` says, and the process journal keeps an operation's input as it
+  was. List credential headers and provider references there all the same,
+  but do not promise anyone that a field is erased because it is listed.
 
 ## Conventions
 

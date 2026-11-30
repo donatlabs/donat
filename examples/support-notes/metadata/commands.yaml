@@ -1,0 +1,2 @@
+- "!include commands/start-note-redaction.yaml"
+- "!include commands/record-redacted-note.yaml"

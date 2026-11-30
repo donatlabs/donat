@@ -1,0 +1,143 @@
+# A note staff write is redacted by Presidio and the redacted copy is stored;
+# when Presidio fails, the redacted copy stays empty and never holds the note.
+vars:
+  note: "Call Jane Doe on 212-555-0199 about the refund."
+  redacted: "Call <PERSON> on <PHONE_NUMBER> about the refund."
+tests:
+  - name: a note is redacted by Presidio and the redacted copy is stored
+    steps:
+      - providers:
+          # What Presidio's analyzer answers: each finding also names the
+          # recognizer that found it.
+          /analyze:
+            - entity_type: PERSON
+              start: 5
+              end: 13
+              score: 0.85
+              analysis_explanation: null
+              recognition_metadata: { recognizer_name: SpacyRecognizer, recognizer_identifier: SpacyRecognizer_140 }
+            - entity_type: PHONE_NUMBER
+              start: 17
+              end: 29
+              score: 0.75
+              analysis_explanation: null
+              recognition_metadata: { recognizer_name: PhoneRecognizer, recognizer_identifier: PhoneRecognizer_141 }
+          /anonymize:
+            text: ${redacted}
+            items:
+              - { start: 5, end: 13, entity_type: PERSON, text: "<PERSON>", operator: replace }
+              - { start: 17, end: 29, entity_type: PHONE_NUMBER, text: "<PHONE_NUMBER>", operator: replace }
+      - as: { role: staff, user: alice }
+      - graphql: |
+          mutation {
+            insert_support_ticket_one(object: { subject: "Refund", note: "${note}" }) { id }
+          }
+        capture: { ticket_id: /data/insert_support_ticket_one/id }
+      - await: { terminal: note_redaction, expect: { ticket_id: "${ticket_id}" } }
+      # The analyzer was asked about the note, in English.
+      - calls: { path: /analyze, count: 1, body: { text: "${note}", language: en } }
+      # The anonymizer got the note and exactly what the analyzer found.
+      - calls:
+          path: /anonymize
+          count: 1
+          body:
+            text: ${note}
+            analyzer_results:
+              - { entity_type: PERSON, start: 5, end: 13 }
+              - { entity_type: PHONE_NUMBER, start: 17, end: 29 }
+            anonymizers: { DEFAULT: { type: replace } }
+      - sql: SELECT note_redacted FROM support_ticket WHERE id = '${ticket_id}'
+        expect: [{ note_redacted: "${redacted}" }]
+      # The agent reads the redacted copy.
+      - as: { role: agent, user: assistant-1 }
+      - graphql: '{ support_ticket { subject note_redacted } }'
+        expect:
+          data:
+            support_ticket: [{ subject: Refund, note_redacted: "${redacted}" }]
+
+  - name: a changed note is redacted again and the old copy is dropped
+    steps:
+      - providers:
+          /analyze: [{ body: [] }]
+          /anonymize: { text: "Printer on floor 3 is jammed.", items: [] }
+      - as: { role: staff, user: alice }
+      - graphql: |
+          mutation {
+            insert_support_ticket_one(object: { subject: "Printer", note: "Printer on floor 3 is jammed." }) { id }
+          }
+        capture: { ticket_id: /data/insert_support_ticket_one/id }
+      - await: { terminal: note_redaction }
+      - sql: SELECT note_redacted FROM support_ticket WHERE id = '${ticket_id}'
+        expect: [{ note_redacted: "Printer on floor 3 is jammed." }]
+      # Staff change the note to one that names a person. Presidio is kept
+      # mid-answer, so the ticket is seen between the edit and its redaction.
+      - hold: /analyze
+      - graphql: |
+          mutation {
+            update_support_ticket_by_pk(pk_columns: { id: "${ticket_id}" }, _set: { note: "${note}" }) { id }
+          }
+      # The new note is on its way to Presidio. The copy of the old note is
+      # gone, and nothing of the new note is copied while Presidio has not
+      # answered.
+      - await: { held: /analyze }
+      - sql: SELECT note_redacted FROM support_ticket WHERE id = '${ticket_id}'
+        expect: [{ note_redacted: null }]
+      # Staff change the note once more before Presidio answers, so the
+      # redaction already on its way is of a note the ticket no longer holds.
+      - graphql: |
+          mutation {
+            update_support_ticket_by_pk(pk_columns: { id: "${ticket_id}" }, _set: { note: "Call Jane Doe tomorrow." }) { id }
+          }
+      - sql: SELECT note_revision::text FROM support_ticket WHERE id = '${ticket_id}'
+        capture: { latest: note_revision }
+      - providers:
+          /analyze: [{ body: [] }, { body: [] }]
+          /anonymize: { text: "Call <PERSON> tomorrow.", items: [] }
+      - release: /analyze
+      # Both redactions finish: the stale one stores nothing and is not an
+      # error, and the ticket ends up with the copy of its latest note.
+      - await: { terminal: note_redaction, expect: { note_revision: "${latest}" } }
+      - sql: |
+          SELECT count(*)::int AS finished FROM donat.process_instances
+          WHERE process_name = 'note_redaction' AND status = 'terminal'
+        expect: [{ finished: 3 }]
+      - sql: SELECT note_redacted FROM support_ticket WHERE id = '${ticket_id}'
+        expect: [{ note_redacted: "Call <PERSON> tomorrow." }]
+
+  - name: when Presidio fails the redacted note stays empty
+    steps:
+      - providers:
+          # Five tries of the process, three requests each.
+          /analyze: [{ status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }]
+      - as: { role: staff, user: alice }
+      - graphql: |
+          mutation {
+            insert_support_ticket_one(object: { subject: "Refund", note: "${note}" }) { id }
+          }
+        capture: { ticket_id: /data/insert_support_ticket_one/id }
+      - await: { failed: note_redaction, expect: { code: presidio_unavailable } }
+      - calls: { path: /anonymize, count: 0 }
+      - sql: SELECT note_redacted FROM support_ticket WHERE id = '${ticket_id}'
+        expect: [{ note_redacted: null }]
+      # The agent sees the ticket, and nothing of its note.
+      - as: { role: agent, user: assistant-1 }
+      - graphql: '{ support_ticket { subject note_redacted } }'
+        expect:
+          data:
+            support_ticket: [{ subject: Refund, note_redacted: null }]
+
+  - name: when the anonymizer refuses the redacted note stays empty
+    steps:
+      - providers:
+          /analyze:
+            - { entity_type: PERSON, start: 5, end: 13, score: 0.85, analysis_explanation: null, recognition_metadata: { recognizer_name: SpacyRecognizer } }
+          /anonymize: [{ status: 422 }]
+      - as: { role: staff, user: alice }
+      - graphql: |
+          mutation {
+            insert_support_ticket_one(object: { subject: "Refund", note: "${note}" }) { id }
+          }
+        capture: { ticket_id: /data/insert_support_ticket_one/id }
+      - await: { failed: note_redaction, expect: { code: presidio_unavailable } }
+      - sql: SELECT note_redacted FROM support_ticket WHERE id = '${ticket_id}'
+        expect: [{ note_redacted: null }]
