@@ -2545,7 +2545,11 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         }
     }
     // Then the tools of a company's MCP servers, as they were pinned.
-    tools.extend(gateway::tool_defs(metadata, &session.role));
+    for mut definition in gateway::tool_defs(metadata, &session.role) {
+        let name = definition["name"].as_str().unwrap_or_default().to_string();
+        supervised_description(&engine, &name, &mut definition);
+        tools.push(definition);
+    }
     tools.extend(gateway::describe_def(metadata, &session.role));
     Json::Array(tools)
 }
@@ -2982,7 +2986,7 @@ async fn call_configured_tool(
         return result;
     }
     // A tool of a company's MCP server, called by the engine as a client.
-    if let Some(result) = gateway::call(state, session, name, params).await {
+    if let Some(result) = gateway::call(state, session, headers, name, params).await {
         return result;
     }
     // What an agent stores is kept in the database. The context tool that

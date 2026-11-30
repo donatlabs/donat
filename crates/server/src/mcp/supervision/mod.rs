@@ -70,6 +70,9 @@ pub(crate) enum Effect {
     /// it: one that does not parse, holds several operations, or names roots
     /// of no source or of several. Planning it says what is wrong.
     Unplannable,
+    /// A tool of a company's MCP server (the gateway): a call is sent over
+    /// HTTP, which no rollback undoes.
+    Upstream,
 }
 
 /// One parameter of an approval condition, bound to an argument of the call.
@@ -1308,8 +1311,21 @@ pub(crate) fn compile(
         }
     }
 
+    for upstream in &metadata.mcp.upstreams {
+        for tool in &upstream.tools {
+            tools.insert(
+                tool.name.clone(),
+                ToolSupervision {
+                    effect: Effect::Upstream,
+                    approval: None,
+                },
+            );
+        }
+    }
+
     // Every supervised tool: its condition, the source it writes, and
     // whether each of its approvers could make the call.
+    let mut upstream_supervised: Option<&str> = None;
     let mut written: Vec<(&str, String)> = Vec::new();
     let planner = MultiSourcePlanner::from_compiled(metadata, catalogs, compiled).ok();
     for (name, _, approval) in supervised_tools(&metadata.mcp) {
@@ -1358,8 +1374,22 @@ pub(crate) fn compile(
                 .find(|operation| operation.name == name)
                 .map(|operation| (entry, operation.operation))
         });
+        let upstream_tool = metadata
+            .mcp
+            .upstreams
+            .iter()
+            .flat_map(|upstream| &upstream.tools)
+            .find(|tool| tool.name == name);
+        if upstream_tool.is_some() {
+            upstream_supervised.get_or_insert(name);
+        }
         for approver in approvers {
-            let refusal = if let Some((entry, kind)) = table_operation {
+            // An upstream call is made with the deployment's credential, never
+            // the approver's: there is nothing the approver must be able to
+            // make themselves.
+            let refusal = if upstream_tool.is_some() {
+                None
+            } else if let Some((entry, kind)) = table_operation {
                 let table = metadata
                     .sources
                     .iter()
@@ -1415,7 +1445,29 @@ pub(crate) fn compile(
     }
 
     // One source keeps every waiting call: the tenanted one, in a tenanted
-    // deployment.
+    // deployment. An upstream tool writes no source of its own, so where it
+    // is the only kind supervised, its calls are kept in the tenanted source,
+    // or in the deployment's only Postgres source.
+    if written.is_empty()
+        && let Some(name) = upstream_supervised
+    {
+        let postgres: Vec<&str> = metadata
+            .sources
+            .iter()
+            .filter(|source| source.kind == donat_metadata::SourceKind::Postgres)
+            .map(|source| source.name.as_str())
+            .collect();
+        match (&metadata.tenancy, postgres.as_slice()) {
+            (Some(tenancy), _) => written.push((name, tenancy.source.clone())),
+            (None, [only]) => written.push((name, (*only).to_string())),
+            (None, _) => problems.push((
+                APPROVAL_PATH,
+                format!(
+                    "upstream tool `{name}` waits for approval, and this deployment has no single Postgres source to keep the request in"
+                ),
+            )),
+        }
+    }
     let mut approval_source = None;
     if let Some((first, source)) = written.first() {
         if let Some((other, other_source)) =

@@ -166,8 +166,31 @@ pub(crate) async fn hold(
     // A snapshot, not the lock: nothing below holds the engine while the
     // database is waited on.
     let engine = state.engine_snapshot().await;
-    let approval = engine.mcp_supervision.tool(tool)?.approval.clone()?;
+    let supervised = engine.mcp_supervision.tool(tool)?;
+    let approval = supervised.approval.clone()?;
     let arguments = arguments_of(params);
+    let issued = crate::auth::issued_session(state, headers, &session.role);
+    // A company MCP server's tool: no GraphQL to build or plan, and no
+    // condition — every call waits (spec 021 §6).
+    if supervised.effect == super::Effect::Upstream {
+        return Some(
+            match keep(
+                state,
+                &engine,
+                session,
+                issued.as_ref(),
+                tool,
+                &approval,
+                &arguments,
+                None,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(refusal) => refusal,
+            },
+        );
+    }
     let call = match build_call(
         &engine,
         &session.role,
@@ -193,7 +216,6 @@ pub(crate) async fn hold(
     }
     // The session this engine issued, when it did: its row is read again
     // when the call is approved.
-    let issued = crate::auth::issued_session(state, headers, &session.role);
     Some(
         match keep(
             state,
@@ -203,7 +225,7 @@ pub(crate) async fn hold(
             tool,
             &approval,
             &arguments,
-            &call,
+            Some(&call),
         )
         .await
         {
@@ -223,7 +245,7 @@ async fn keep(
     tool: &str,
     approval: &Approval,
     arguments: &JsonMap<String, Json>,
-    call: &super::Call,
+    call: Option<&super::Call>,
 ) -> Result<Json, Json> {
     let refuse = |message: String| tool_err(message, None);
     let Some(store) = engine.mcp_supervision.store() else {
@@ -242,15 +264,17 @@ async fn keep(
 
     // Planned, never run: the approver is not asked about a call that could
     // not run, and a call the planner refuses is refused as it always was.
-    match plan_write(state, session, call).await {
-        Ok(planned) if planned.source == store.source => {}
-        Ok(_) | Err(Unplanned::NotAWrite) => {
-            return Err(refuse(format!(
-                "tool `{tool}` cannot wait for approval: a call of it is not one write of source `{}`. Nothing was done.",
-                store.source
-            )));
+    if let Some(call) = call {
+        match plan_write(state, session, call).await {
+            Ok(planned) if planned.source == store.source => {}
+            Ok(_) | Err(Unplanned::NotAWrite) => {
+                return Err(refuse(format!(
+                    "tool `{tool}` cannot wait for approval: a call of it is not one write of source `{}`. Nothing was done.",
+                    store.source
+                )));
+            }
+            Err(Unplanned::Refused(body)) => return Err(call.refused(body)),
         }
-        Err(Unplanned::Refused(body)) => return Err(call.refused(body)),
     }
 
     keepable_arguments(arguments).map_err(refuse)?;

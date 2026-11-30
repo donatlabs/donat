@@ -998,6 +998,13 @@ Then run `donat mcp pin --metadata-dir metadata --upstream jira`. It writes
 it and commit it. The engine serves exactly that, and refuses to start
 without it. `credential: none` is for a server that needs nothing.
 
+An upstream tool that changes something in the company's system can wait for
+a second person, like any other: `approval: { by: [manager] }` on its line
+(never `when:` — it has no typed arguments a rule could read). The call is
+sent once, when approved, with the deployment's credential; a call the
+server never received waits again, and one sent with no answer is never sent
+twice.
+
 A role given any upstream tool is also listed `describe_upstreams`, which
 says which servers it reaches and what each was pinned as, without calling
 any of them. The panel's Servers screen is built on it. Nothing to declare.

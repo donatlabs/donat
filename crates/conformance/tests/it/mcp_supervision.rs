@@ -571,8 +571,8 @@ fn migrations_before_approval_requests() -> &'static Path {
             std::fs::copy(&path, dir.join(name)).expect("copy a migration");
         }
         assert_eq!(
-            left_out, 4,
-            "one migration creates donat.approval_request and three extend it"
+            left_out, 5,
+            "one migration creates donat.approval_request and four extend it"
         );
         dir
     })
@@ -2167,7 +2167,7 @@ fn list_my_calls_refusals_say_why() {
     assert_eq!(message("clerk", json!({ "id": 7 })), "id must be a UUID");
     assert_eq!(
         message("clerk", json!({ "status": "done" })),
-        "status must be one of pending, executed, rejected, failed, expired"
+        "status must be one of pending, dispatched, executed, rejected, failed, expired"
     );
     for limit in [json!(0), json!(201), json!(1.5), json!("10")] {
         assert_eq!(
