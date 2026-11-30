@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { CLIENTS, SERVER_NAME } from './client-snippets';
 import { AssistantsSettingsScreen } from './settings-assistants';
-import { GUIDE_URL, STARTER_PROMPTS } from './starter-prompts';
+import { GUIDE_URL, OPEN_IN, STARTER_PROMPTS } from './starter-prompts';
 import { json, stubEngine, type Answer } from '../test-engine';
 
 /**
@@ -99,6 +99,12 @@ describe('AssistantsSettingsScreen', () => {
         expect(block.textContent).toBe(prompt.text);
         expect(prompt.text.startsWith(`Read ${GUIDE_URL} and follow it.`)).toBe(true);
         expect(within(card).getByTestId(`assistants-prompt-copy-${prompt.id}`)).toBeTruthy();
+        for (const assistant of OPEN_IN) {
+          const link = within(card).getByTestId(`assistants-prompt-open-${assistant.id}-${prompt.id}`) as HTMLAnchorElement;
+          const opened = new globalThis.URL(link.href);
+          expect(opened.searchParams.get('q')).toBe(prompt.text);
+          expect(link.target).toBe('_blank');
+        }
       }
       document.body.innerHTML = '';
     }

@@ -19,6 +19,16 @@ export interface StarterPrompt {
   text: string;
 }
 
+/**
+ * Where a prompt opens already typed, in the two assistants that take one in
+ * their address (`?q=`), as documentation sites offer "Open in Claude" and
+ * "Open in ChatGPT" beside "Copy". Any other assistant gets it by copying.
+ */
+export const OPEN_IN = [
+  { id: 'claude', label: 'Open in Claude', href: (text: string) => `https://claude.ai/new?q=${encodeURIComponent(text)}` },
+  { id: 'chatgpt', label: 'Open in ChatGPT', href: (text: string) => `https://chatgpt.com/?q=${encodeURIComponent(text)}` },
+] as const;
+
 const READ_FIRST = `Read ${GUIDE_URL} and follow it.`;
 
 export const STARTER_PROMPTS: readonly StarterPrompt[] = [

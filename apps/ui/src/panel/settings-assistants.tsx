@@ -1,5 +1,7 @@
 import type { ReactElement } from 'react';
-import { LinkIcon } from 'lucide-react';
+import { ExternalLinkIcon, LinkIcon } from 'lucide-react';
+import { buttonVariants } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
 import { MCP_PATH } from '../data/mcp-client';
 import { ScreenTabs, useScreenView } from './agent';
@@ -9,7 +11,7 @@ import { CopyField, CopyableValue } from './ids';
 import { ButtonLink } from './link';
 import { Page, PageHeader, SectionCard } from './page';
 import { StatusBadge } from './presentation';
-import { GUIDE_URL, STARTER_PROMPTS } from './starter-prompts';
+import { GUIDE_URL, OPEN_IN, STARTER_PROMPTS } from './starter-prompts';
 import { Steps, usePublicDocument, type SetupStep } from './settings-parts';
 import { ErrorState, RetryButton } from './states';
 
@@ -32,7 +34,8 @@ import { ErrorState, RetryButton } from './states';
  * Below the setup, "Start with a prompt": the sentences to paste into any
  * assistant, connected or not, that send it to the guide first
  * (`starter-prompts.ts`), each in the same settings-11 code block as a
- * client's snippet.
+ * client's snippet, with "Open in Claude" and "Open in ChatGPT" beside its
+ * copy button, as documentation sites offer them.
  */
 
 const TITLE = 'Assistants';
@@ -113,21 +116,37 @@ function StartWithAPrompt(): ReactElement {
       title="Start with a prompt"
       description={
         <>
-          Paste one into ChatGPT, Claude or any assistant. It reads the guide first ({GUIDE_URL}), where the sources and
-          the documentation are and how a change is checked. Fill in the part in angle brackets.
+          Open one in Claude or ChatGPT, or copy it into any assistant. It reads the guide first ({GUIDE_URL}): where
+          the sources and the documentation are and how a change is checked. Fill in the part in angle brackets.
         </>
       }
       testId="assistants-prompts"
     >
       <div className="flex flex-col gap-4">
         {STARTER_PROMPTS.map((prompt) => (
-          <ClientSnippetBlock
-            key={prompt.id}
-            snippet={prompt}
-            wrap
-            copyTestId={`assistants-prompt-copy-${prompt.id}`}
-            testId={`assistants-prompt-${prompt.id}`}
-          />
+          <div key={prompt.id} className="flex flex-col gap-2">
+            <ClientSnippetBlock
+              snippet={prompt}
+              wrap
+              copyTestId={`assistants-prompt-copy-${prompt.id}`}
+              testId={`assistants-prompt-${prompt.id}`}
+            />
+            <div className="flex flex-wrap gap-2">
+              {OPEN_IN.map((assistant) => (
+                <a
+                  key={assistant.id}
+                  href={assistant.href(prompt.text)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={cn(buttonVariants({ variant: 'outline', size: 'sm' }))}
+                  data-testid={`assistants-prompt-open-${assistant.id}-${prompt.id}`}
+                >
+                  {assistant.label}
+                  <ExternalLinkIcon aria-hidden />
+                </a>
+              ))}
+            </div>
+          </div>
         ))}
       </div>
     </SectionCard>
