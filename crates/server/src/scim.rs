@@ -11,15 +11,26 @@
 //! variable, never as text in the operation.
 //!
 //! What is served: Users (list with `userName eq` / `id eq`, get, create,
-//! replace, patch, delete) and the three discovery documents. Not served:
-//! groups, bulk, sorting, ETags, passwords — `ServiceProviderConfig` says so.
+//! replace, patch, delete), the Groups `scim.yaml` declares (list with
+//! `displayName eq` / `id eq` / `members eq`, get, membership by PATCH and
+//! PUT, each change kept whole or not at all; ADR
+//! api-surfaces/035) and the three discovery documents. Not served: creating
+//! or deleting a group, bulk, sorting, ETags, passwords —
+//! `ServiceProviderConfig` says so.
+//!
+//! A group is a declared role, and a member is a person whose `user_role` is
+//! that role. Joining sets it, leaving sets `default_role`: one GraphQL
+//! update under the provider's session, so its permissions decide whom a
+//! group change may reach and which role it may give.
+
+use std::collections::BTreeSet;
 
 use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use donat_metadata::TableEntry;
-use donat_metadata::scim::{USERS_SCHEMA, USERS_TABLE, users_table};
+use donat_metadata::scim::{ScimGroup, ScimMetadata, USERS_SCHEMA, USERS_TABLE, users_table};
 use donat_schema::{Session, column_graphql_name, crud_roots, root_names, table_base_name};
 use serde_json::{Map as JsonMap, Value as Json, json};
 
@@ -31,10 +42,17 @@ const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 const LIST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
 const ERROR_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
 const PATCH_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+const GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
+/// What `ServiceProviderConfig` says about groups, which RFC 7643 has no
+/// attribute for: that they are declared, never created or deleted here.
+const GROUPS_EXTENSION: &str = "urn:donat:params:scim:schemas:extension:2.0:ServiceProviderConfig";
 /// How many people one page holds when the provider names no `count`, and
 /// the most it may name.
 const DEFAULT_COUNT: i64 = 100;
 const MAX_COUNT: i64 = 200;
+/// The most members one Group answer (or one page of them) lists. Past it
+/// the provider is told to read without members, never given a short list.
+const MAX_MEMBERS: usize = 10_000;
 
 /// A SCIM error: the status, an optional `scimType`, and a sentence.
 #[derive(Debug, PartialEq)]
@@ -128,15 +146,36 @@ async fn answer(
     // nothing about anybody.
     match (method.as_str(), path.as_str()) {
         ("GET", "/ServiceProviderConfig") => {
-            return Ok(scim_json(StatusCode::OK, &service_provider_config()));
+            return Ok(scim_json(StatusCode::OK, &service_provider_config(&scim)));
         }
-        ("GET", "/ResourceTypes") => return Ok(scim_json(StatusCode::OK, &resource_types())),
-        ("GET", "/ResourceTypes/User") => {
-            return Ok(scim_json(StatusCode::OK, &resource_types()["Resources"][0]));
+        ("GET", "/ResourceTypes") => {
+            return Ok(scim_json(StatusCode::OK, &resource_types(&scim)));
         }
-        ("GET", "/Schemas") => return Ok(scim_json(StatusCode::OK, &schemas())),
-        ("GET", _) if path == format!("/Schemas/{USER_SCHEMA}") => {
-            return Ok(scim_json(StatusCode::OK, &schemas()["Resources"][0]));
+        ("GET", "/Schemas") => return Ok(scim_json(StatusCode::OK, &schemas(&scim))),
+        ("GET", _) => {
+            let found = |list: Json, key: &str, wanted: &str| {
+                list["Resources"]
+                    .as_array()
+                    .and_then(|resources| resources.iter().find(|r| r[key] == json!(wanted)))
+                    .cloned()
+            };
+            let document = if let Some(name) = path.strip_prefix("/ResourceTypes/") {
+                Some(found(resource_types(&scim), "id", name))
+            } else {
+                path.strip_prefix("/Schemas/")
+                    .map(|urn| found(schemas(&scim), "id", urn))
+            };
+            match document {
+                Some(Some(document)) => return Ok(scim_json(StatusCode::OK, &document)),
+                Some(None) => {
+                    return Err(ScimError::new(
+                        StatusCode::NOT_FOUND,
+                        None,
+                        "no such SCIM endpoint",
+                    ));
+                }
+                None => {}
+            }
         }
         _ => {}
     }
@@ -183,7 +222,7 @@ async fn answer(
             format!("{USERS_SCHEMA}.{USERS_TABLE} is not tracked"),
         ));
     };
-    let users = Users::of(entry);
+    let users = Users::of(entry, &scim);
     let call = Call {
         state,
         session: &session,
@@ -191,22 +230,62 @@ async fn answer(
     };
     // An id is a path segment, percent-encoded by the provider: a single
     // sign-on id such as `google-oauth2|123` arrives as `google-oauth2%7C123`.
-    let id = path.strip_prefix("/Users/").map(|segment| {
+    let decoded = |segment: &str| {
         percent_encoding::percent_decode_str(segment)
             .decode_utf8_lossy()
             .into_owned()
-    });
+    };
+    let id = path.strip_prefix("/Users/").map(decoded);
+    // Groups are served only where `scim.yaml` declares some.
+    let group_id = path
+        .strip_prefix("/Groups/")
+        .filter(|_| !scim.groups.is_empty())
+        .map(decoded);
+    let groups_path = path == "/Groups" && !scim.groups.is_empty();
     let started = crate::journal::CallStart::now();
     let operation = format!(
         "scim {} {}",
         method.as_str(),
         if id.is_some() {
             "/Users/{id}"
+        } else if group_id.is_some() {
+            "/Groups/{id}"
         } else {
             path.as_str()
         }
     );
     let result = match (method.as_str(), path.as_str(), id) {
+        _ if groups_path || group_id.is_some() => {
+            let groups = Groups {
+                users: &users,
+                scim: &scim,
+            };
+            match (method.as_str(), group_id) {
+                ("GET", None) => groups.list(&call, query).await,
+                ("GET", Some(id)) => groups
+                    .get(&call, &id, &Params::parse(query.unwrap_or(""))?)
+                    .await
+                    .map(|group| scim_json(StatusCode::OK, &group)),
+                ("PATCH", Some(id)) => {
+                    let patch = parse_body(body)?;
+                    groups.patch(&call, &id, &patch, query).await
+                }
+                ("PUT", Some(id)) => {
+                    let group = parse_body(body)?;
+                    groups.replace(&call, &id, &group, query).await
+                }
+                ("POST", None) | ("DELETE", Some(_)) => Err(ScimError::new(
+                    StatusCode::FORBIDDEN,
+                    None,
+                    "groups are declared in scim.yaml: a provider changes who is in one, never which groups there are",
+                )),
+                _ => Err(ScimError::new(
+                    StatusCode::NOT_FOUND,
+                    None,
+                    "no such SCIM endpoint",
+                )),
+            }
+        }
         ("GET", "/Users", _) => users.list(&call, query).await,
         ("POST", "/Users", _) => {
             let user = parse_body(body)?;
@@ -344,6 +423,103 @@ impl Call<'_> {
         }
         Ok(response.get("data").cloned().unwrap_or(Json::Null))
     }
+
+    /// Run the mutation `query` as the caller inside a transaction held
+    /// here, and keep what it wrote only if `keep` accepts the `data` it
+    /// returned: a change the permissions let through for some people and
+    /// not for others is rolled back whole. Planned and run exactly as a
+    /// request is (the same planner, permissions and SQL), only committed
+    /// by this caller.
+    async fn run_kept(
+        &self,
+        query: &str,
+        variables: Json,
+        keep: impl FnOnce(&Json) -> Result<(), ScimError>,
+    ) -> Result<Json, ScimError> {
+        use crate::gql::{PlannedOperation, PostgresMutation};
+        let unexpected =
+            |detail: &str| ScimError::new(StatusCode::INTERNAL_SERVER_ERROR, None, detail);
+        let refused = |body: &Json| match body
+            .get("errors")
+            .and_then(Json::as_array)
+            .and_then(|errors| errors.first())
+        {
+            Some(error) => graphql_error(error),
+            None => unexpected("the change was refused"),
+        };
+        let document = graphql_parser::parse_query::<String>(query)
+            .map_err(|_| unexpected("the change could not be planned"))?
+            .into_static();
+        let variables = match variables {
+            Json::Object(variables) => variables,
+            _ => JsonMap::new(),
+        };
+        let (engine, plan) = match crate::gql::plan_operation(
+            self.state,
+            self.session,
+            false,
+            &document,
+            &variables,
+            None,
+        )
+        .await
+        {
+            PlannedOperation::Planned { engine, plan } => (engine, plan),
+            PlannedOperation::Answered(body) => return Err(refused(&body)),
+            _ => return Err(unexpected("the change is not a write to the users table")),
+        };
+        let donat_schema::MultiSourcePlan::Mutation {
+            source: Some(source),
+            roots,
+            response,
+        } = plan
+        else {
+            return Err(unexpected("the change is not a write to the users table"));
+        };
+        let Some(crate::state::SourceRuntime::Postgres { pool, .. }) =
+            engine.runtimes.get(&source).cloned()
+        else {
+            return Err(unexpected("the users table is not in a Postgres source"));
+        };
+        let mutation = PostgresMutation::render(&roots, self.state.stringify_numerics);
+        drop(engine);
+        let mut client = pool
+            .get()
+            .await
+            .map_err(|error| unexpected(&format!("connection pool error: {error}")))?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| refused(&mutation.transaction_error_json(&error)))?;
+        let data = match crate::gql::run_postgres_mutation(&tx, &mutation).await {
+            Ok(data) => crate::gql::assemble_multi_source_response(&response, [Json::Object(data)]),
+            Err(body) => {
+                let _ = tx.rollback().await;
+                return Err(refused(&body));
+            }
+        };
+        if let Err(error) = keep(&data) {
+            if let Err(rollback) = tx.rollback().await {
+                tracing::warn!(target: "donat::scim", %rollback, "rolling back a refused change");
+            }
+            return Err(error);
+        }
+        tx.commit()
+            .await
+            .map_err(|error| refused(&mutation.transaction_error_json(&error)))?;
+        Ok(data)
+    }
+
+    /// This replica just changed these people's rows: what it remembered
+    /// about them goes, so a role change or a block bites on their next
+    /// request rather than after the few seconds a standing is reused for.
+    fn changed(&self, ids: &[String]) {
+        if let Some(auth) = &self.state.auth {
+            for id in ids {
+                auth.row_changed(id);
+            }
+        }
+    }
 }
 
 /// What a GraphQL refusal is to a SCIM client.
@@ -392,10 +568,12 @@ struct Users {
     blocked: String,
     created: String,
     updated: String,
+    /// The declared groups, for a User's read-only `groups`.
+    groups: Vec<ScimGroup>,
 }
 
 impl Users {
-    fn of(entry: &TableEntry) -> Self {
+    fn of(entry: &TableEntry, scim: &ScimMetadata) -> Self {
         let roots = root_names(entry);
         let crud = crud_roots(entry);
         let base = table_base_name(entry);
@@ -417,6 +595,7 @@ impl Users {
             blocked: column("blocked"),
             created: column("created_at"),
             updated: column("updated_at"),
+            groups: scim.groups.clone(),
         }
     }
 
@@ -453,6 +632,15 @@ impl Users {
             user["name"] = json!({ "formatted": alias });
         }
         if let Some(role) = text(&self.role) {
+            // The one declared group the role is, if it is one.
+            if let Some(group) = self.groups.iter().find(|group| group.role == role) {
+                user["groups"] = json!([{
+                    "value": group.role,
+                    "display": group.name,
+                    "$ref": format!("{PREFIX}/Groups/{}", encoded(&group.role)),
+                    "type": "direct",
+                }]);
+            }
             user["roles"] = json!([{ "value": role, "primary": true }]);
         }
         user
@@ -503,7 +691,7 @@ impl Users {
 
     /// `userName eq "…"` or `id eq "…"`, as a GraphQL `where`.
     fn filter(&self, filter: &str) -> Result<Json, ScimError> {
-        let (attribute, value) = parse_filter(filter)?;
+        let (attribute, value) = parse_filter(filter, USER_FILTERS)?;
         Ok(match attribute.as_str() {
             "username" => json!({ &self.email: { "_ilike": like_literal(&value) } }),
             "id" => json!({ &self.id: { "_eq": value } }),
@@ -683,7 +871,10 @@ impl Users {
             .run(&operation, json!({ "id": id, "set": set }))
             .await?;
         match data.pointer("/changed/returning/0") {
-            Some(row) => Ok(scim_json(StatusCode::OK, &self.user(row))),
+            Some(row) => {
+                call.changed(&[id.to_string()]);
+                Ok(scim_json(StatusCode::OK, &self.user(row)))
+            }
             None => Err(ScimError::not_found(id)),
         }
     }
@@ -703,6 +894,549 @@ impl Users {
             _ => Err(ScimError::not_found(id)),
         }
     }
+}
+
+/// The groups `scim.yaml` declares, read and changed through the users
+/// table: a group is a role, a member is a person who has it.
+struct Groups<'a> {
+    users: &'a Users,
+    scim: &'a ScimMetadata,
+}
+
+/// One thing a PATCH or PUT does to a group's members, applied in order.
+#[derive(Debug, PartialEq)]
+enum Change {
+    Add(Vec<String>),
+    Remove(Vec<String>),
+    RemoveAll,
+    Replace(Vec<String>),
+}
+
+impl Groups<'_> {
+    fn declared(&self, id: &str) -> Result<&ScimGroup, ScimError> {
+        self.scim
+            .groups
+            .iter()
+            .find(|group| group.role == id)
+            .ok_or_else(|| {
+                ScimError::new(
+                    StatusCode::NOT_FOUND,
+                    None,
+                    format!("no group with id {id}"),
+                )
+            })
+    }
+
+    /// A declared group as a SCIM Group, with the members among `rows` when
+    /// they were asked for.
+    fn group(&self, group: &ScimGroup, rows: Option<&[Json]>) -> Json {
+        let users = self.users;
+        let mut body = json!({
+            "schemas": [GROUP_SCHEMA],
+            "id": group.role,
+            "displayName": group.name,
+            "meta": {
+                "resourceType": "Group",
+                "location": format!("{PREFIX}/Groups/{}", encoded(&group.role)),
+            },
+        });
+        if let Some(rows) = rows {
+            let members: Vec<Json> = rows
+                .iter()
+                .filter(|row| row.get(&users.role).and_then(Json::as_str) == Some(&group.role))
+                .map(|row| {
+                    let id = row
+                        .get(&users.id)
+                        .and_then(Json::as_str)
+                        .unwrap_or_default();
+                    json!({
+                        "value": id,
+                        "display": row.get(&users.email),
+                        "$ref": format!("{PREFIX}/Users/{}", encoded(id)),
+                        "type": "User",
+                    })
+                })
+                .collect();
+            body["members"] = json!(members);
+        }
+        body
+    }
+
+    /// The people whose role is one of `roles`, as the provider may see
+    /// them: id, address and role.
+    async fn members(&self, call: &Call<'_>, roles: &[&str]) -> Result<Vec<Json>, ScimError> {
+        let users = self.users;
+        let operation = format!(
+            "query ScimMembers($where: {bool_exp}!, $limit: Int!) {{ \
+               users: {select}(where: $where, limit: $limit, order_by: [{{{created}: asc}}, {{{id}: asc}}]) {{ {id} {email} {role} }} }}",
+            bool_exp = users.bool_exp,
+            select = users.select,
+            created = users.created,
+            id = users.id,
+            email = users.email,
+            role = users.role,
+        );
+        let data = call
+            .run(
+                &operation,
+                json!({ "where": { &users.role: { "_in": roles } }, "limit": MAX_MEMBERS + 1 }),
+            )
+            .await?;
+        let rows = data["users"].as_array().cloned().unwrap_or_default();
+        // Never a list cut short in silence: a replacement computed from it
+        // would leave whoever is past the cut in the group.
+        if rows.len() > MAX_MEMBERS {
+            return Err(ScimError::bad(
+                "tooMany",
+                format!(
+                    "more than {MAX_MEMBERS} members; read the group with excludedAttributes=members, and change it by add and remove"
+                ),
+            ));
+        }
+        Ok(rows)
+    }
+
+    /// The role of the person `id`, as the provider may see them: what a
+    /// `members eq` filter asks about.
+    async fn role_of(&self, call: &Call<'_>, id: &str) -> Result<Option<String>, ScimError> {
+        let users = self.users;
+        let operation = format!(
+            "query ScimMemberRole($where: {bool_exp}!) {{ users: {select}(where: $where, limit: 1) {{ {role} }} }}",
+            bool_exp = users.bool_exp,
+            select = users.select,
+            role = users.role,
+        );
+        let data = call
+            .run(&operation, json!({ "where": { &users.id: { "_eq": id } } }))
+            .await?;
+        Ok(data
+            .pointer("/users/0")
+            .and_then(|row| row.get(&users.role))
+            .and_then(Json::as_str)
+            .map(str::to_string))
+    }
+
+    async fn list(&self, call: &Call<'_>, query: Option<&str>) -> Result<Response, ScimError> {
+        let params = Params::parse(query.unwrap_or(""))?;
+        let mut matching: Vec<&ScimGroup> = self.scim.groups.iter().collect();
+        // Equalities joined by `and`: Entra ID asks whether somebody is in a
+        // group with `id eq "…" and members eq "…"`.
+        for (attribute, value) in params
+            .filter
+            .as_deref()
+            .map(|filter| parse_conjunction(filter, GROUP_FILTERS))
+            .transpose()?
+            .unwrap_or_default()
+        {
+            match attribute.as_str() {
+                // A display name is not case-exact (RFC 7643).
+                "displayname" => {
+                    matching.retain(|group| group.name.trim().eq_ignore_ascii_case(value.trim()))
+                }
+                "id" => matching.retain(|group| group.role == value),
+                "members" | "members.value" => {
+                    let role = self.role_of(call, &value).await?;
+                    matching.retain(|group| role.as_deref() == Some(group.role.as_str()));
+                }
+                _ => return Err(ScimError::bad("invalidFilter", GROUP_FILTERS)),
+            }
+        }
+        let total = matching.len();
+        let page: Vec<&ScimGroup> = matching
+            .into_iter()
+            .skip(usize::try_from(params.start_index - 1).unwrap_or(0))
+            .take(usize::try_from(params.count).unwrap_or(0))
+            .collect();
+        let rows = if params.members && !page.is_empty() {
+            let roles: Vec<&str> = page.iter().map(|group| group.role.as_str()).collect();
+            Some(self.members(call, &roles).await?)
+        } else {
+            None
+        };
+        let resources: Vec<Json> = page
+            .iter()
+            .map(|group| self.group(group, rows.as_deref()))
+            .collect();
+        Ok(scim_json(
+            StatusCode::OK,
+            &json!({
+                "schemas": [LIST_SCHEMA],
+                "totalResults": total,
+                "startIndex": params.start_index,
+                "itemsPerPage": resources.len(),
+                "Resources": resources,
+            }),
+        ))
+    }
+
+    async fn get(&self, call: &Call<'_>, id: &str, params: &Params) -> Result<Json, ScimError> {
+        let group = self.declared(id)?;
+        let rows = if params.members {
+            Some(self.members(call, &[&group.role]).await?)
+        } else {
+            None
+        };
+        Ok(self.group(group, rows.as_deref()))
+    }
+
+    async fn patch(
+        &self,
+        call: &Call<'_>,
+        id: &str,
+        body: &Json,
+        query: Option<&str>,
+    ) -> Result<Response, ScimError> {
+        let group = self.declared(id)?;
+        let changes = membership_changes(body, group)?;
+        self.apply(call, group, &changes, query).await
+    }
+
+    /// A whole Group, as PUT sends it. Left out, `members` is left as it
+    /// is: a replacement that forgets them must not demote everybody.
+    async fn replace(
+        &self,
+        call: &Call<'_>,
+        id: &str,
+        body: &Json,
+        query: Option<&str>,
+    ) -> Result<Response, ScimError> {
+        let group = self.declared(id)?;
+        same_name(group, body.get("displayName"))?;
+        let changes = match body.get("members") {
+            None => Vec::new(),
+            Some(members) => vec![Change::Replace(member_ids(members)?)],
+        };
+        self.apply(call, group, &changes, query).await
+    }
+
+    /// Who is in `group` after `changes`, written as one GraphQL mutation:
+    /// those who join are given its role, those who leave the default role.
+    async fn apply(
+        &self,
+        call: &Call<'_>,
+        group: &ScimGroup,
+        changes: &[Change],
+        query: Option<&str>,
+    ) -> Result<Response, ScimError> {
+        let params = Params::parse(query.unwrap_or(""))?;
+        let users = self.users;
+        let current: BTreeSet<String> = self
+            .members(call, &[&group.role])
+            .await?
+            .iter()
+            .filter_map(|row| row.get(&users.id).and_then(Json::as_str))
+            .map(str::to_string)
+            .collect();
+        let mut wanted = current.clone();
+        for change in changes {
+            match change {
+                Change::Add(ids) => wanted.extend(ids.iter().cloned()),
+                Change::Remove(ids) => {
+                    for id in ids {
+                        wanted.remove(id);
+                    }
+                }
+                Change::RemoveAll => wanted.clear(),
+                Change::Replace(ids) => wanted = ids.iter().cloned().collect(),
+            }
+        }
+        let joining: Vec<String> = wanted.difference(&current).cloned().collect();
+        let leaving: Vec<String> = current.difference(&wanted).cloned().collect();
+        if !joining.is_empty() {
+            // Only somebody this role may see can join, and nothing is
+            // written when one of them cannot.
+            let operation = format!(
+                "query ScimVisible($where: {bool_exp}!) {{ users: {select}(where: $where) {{ {id} }} }}",
+                bool_exp = users.bool_exp,
+                select = users.select,
+                id = users.id,
+            );
+            let data = call
+                .run(
+                    &operation,
+                    json!({ "where": { &users.id: { "_in": joining } } }),
+                )
+                .await?;
+            let visible: BTreeSet<&str> = data["users"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row.get(&users.id).and_then(Json::as_str))
+                .collect();
+            if let Some(missing) = joining.iter().find(|id| !visible.contains(id.as_str())) {
+                return Err(ScimError::bad(
+                    "invalidValue",
+                    format!("no person with id {missing} that this role may change"),
+                ));
+            }
+        }
+        if !joining.is_empty() || !leaving.is_empty() {
+            let changed = self.write(call, group, &joining, &leaving).await?;
+            call.changed(&changed);
+        }
+        let rows = if params.members {
+            Some(self.members(call, &[&group.role]).await?)
+        } else {
+            None
+        };
+        Ok(scim_json(
+            StatusCode::OK,
+            &self.group(group, rows.as_deref()),
+        ))
+    }
+
+    /// One mutation, one transaction: the update that gives `joining` the
+    /// group's role, and the one that gives `leaving` the default role (or
+    /// none). Kept only if each update returns every person it was meant
+    /// for: one the update permission's filter or check leaves out (a
+    /// tenant, a session variable) refuses the whole change, so a provider
+    /// is never told a removal happened that did not. The ids it changed.
+    async fn write(
+        &self,
+        call: &Call<'_>,
+        group: &ScimGroup,
+        joining: &[String],
+        leaving: &[String],
+    ) -> Result<Vec<String>, ScimError> {
+        let users = self.users;
+        let mut parameters = Vec::new();
+        let mut fields = Vec::new();
+        let mut variables = JsonMap::new();
+        let mut update = |name: &str, filter: Json, set: Json| {
+            parameters.push(format!(
+                "${name}Where: {}!, ${name}Set: {}!",
+                users.bool_exp, users.set_input
+            ));
+            fields.push(format!(
+                "{name}: {update}(where: ${name}Where, _set: ${name}Set) {{ returning {{ {id} }} }}",
+                update = users.update,
+                id = users.id,
+            ));
+            variables.insert(format!("{name}Where"), filter);
+            variables.insert(format!("{name}Set"), set);
+        };
+        if !joining.is_empty() {
+            update(
+                "joined",
+                json!({ &users.id: { "_in": joining } }),
+                json!({ &users.role: group.role }),
+            );
+        }
+        if !leaving.is_empty() {
+            // Only somebody still in the group leaves it: a person moved
+            // meanwhile keeps the role they were moved to.
+            update(
+                "left",
+                json!({ "_and": [
+                    { &users.id: { "_in": leaving } },
+                    { &users.role: { "_eq": group.role } }
+                ] }),
+                json!({ &users.role: self.scim.default_role }),
+            );
+        }
+        let operation = format!(
+            "mutation ScimMembership({}) {{ {} }}",
+            parameters.join(", "),
+            fields.join(" ")
+        );
+        let returned = |data: &Json, name: &str| -> BTreeSet<String> {
+            data.get(name)
+                .and_then(|field| field.get("returning"))
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row.get(&users.id).and_then(Json::as_str))
+                .map(str::to_string)
+                .collect()
+        };
+        let data = call
+            .run_kept(&operation, Json::Object(variables), |data| {
+                let joined = returned(data, "joined");
+                if let Some(id) = joining.iter().find(|id| !joined.contains(*id)) {
+                    return Err(ScimError::new(
+                        StatusCode::FORBIDDEN,
+                        None,
+                        format!(
+                            "this role may not put the person with id {id} in the group; nothing was changed"
+                        ),
+                    ));
+                }
+                let left = returned(data, "left");
+                if let Some(id) = leaving.iter().find(|id| !left.contains(*id)) {
+                    return Err(ScimError::new(
+                        StatusCode::FORBIDDEN,
+                        None,
+                        format!(
+                            "this role may not take the person with id {id} out of the group; nothing was changed"
+                        ),
+                    ));
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(returned(&data, "joined")
+            .into_iter()
+            .chain(returned(&data, "left"))
+            .collect())
+    }
+}
+
+/// What a path in a Group PatchOp names.
+#[derive(Debug, PartialEq)]
+enum GroupPath {
+    Members,
+    /// `members[value eq "<id>"]`: one member, as Entra ID removes one.
+    Member(String),
+    DisplayName,
+    /// An attribute this server does not keep.
+    Other,
+}
+
+fn group_path(path: &str) -> Result<GroupPath, ScimError> {
+    let path = path.trim();
+    let prefix = format!("{GROUP_SCHEMA}:");
+    let path = match path.get(..prefix.len()) {
+        Some(head) if head.eq_ignore_ascii_case(&prefix) => &path[prefix.len()..],
+        _ => path,
+    };
+    let lower = path.to_ascii_lowercase();
+    if lower == "members" {
+        return Ok(GroupPath::Members);
+    }
+    if lower == "displayname" {
+        return Ok(GroupPath::DisplayName);
+    }
+    if lower.starts_with("members[") {
+        let invalid = || {
+            ScimError::bad(
+                "invalidPath",
+                "a member is named by `members[value eq \"…\"]`",
+            )
+        };
+        let inner = path["members[".len()..]
+            .strip_suffix(']')
+            .ok_or_else(invalid)?;
+        let (attribute, id) = parse_filter(inner, "").map_err(|_| invalid())?;
+        if attribute != "value" {
+            return Err(invalid());
+        }
+        return Ok(GroupPath::Member(id));
+    }
+    Ok(GroupPath::Other)
+}
+
+/// The ids a `members` value names: `[{ "value": "<id>" }, …]`, as every
+/// provider sends them; a bare id or a single object is read as one.
+fn member_ids(value: &Json) -> Result<Vec<String>, ScimError> {
+    let one = |item: &Json| -> Result<String, ScimError> {
+        item.get("value")
+            .unwrap_or(item)
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ScimError::bad("invalidValue", "a member is `{ \"value\": \"<user id>\" }`")
+            })
+    };
+    match value {
+        Json::Array(items) => items.iter().map(one).collect(),
+        Json::Null => Ok(Vec::new()),
+        item => Ok(vec![one(item)?]),
+    }
+}
+
+/// A group's name is the one `scim.yaml` gives it: a provider may repeat
+/// it, whatever its case, and may not change it.
+fn same_name(group: &ScimGroup, value: Option<&Json>) -> Result<(), ScimError> {
+    match value {
+        None | Some(Json::Null) => Ok(()),
+        Some(Json::String(name)) if name.trim().eq_ignore_ascii_case(group.name.trim()) => Ok(()),
+        Some(_) => Err(ScimError::bad(
+            "mutability",
+            format!(
+                "the group `{}` is named in scim.yaml; its name is not changed over SCIM",
+                group.name
+            ),
+        )),
+    }
+}
+
+/// A Group PatchOp as membership changes: `add`, `remove` and `replace` of
+/// `members`, with or without a path, as Entra ID, Okta and Google send
+/// them. `displayName` may be repeated, never changed; anything else the
+/// provider says about a group is not kept and is ignored.
+fn membership_changes(body: &Json, group: &ScimGroup) -> Result<Vec<Change>, ScimError> {
+    let operations = body
+        .get("Operations")
+        .and_then(Json::as_array)
+        .ok_or_else(|| {
+            ScimError::bad(
+                "invalidSyntax",
+                format!("a PATCH is a {PATCH_SCHEMA} with Operations"),
+            )
+        })?;
+    let mut changes = Vec::new();
+    for operation in operations {
+        let op = operation
+            .get("op")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let path = operation
+            .get("path")
+            .and_then(Json::as_str)
+            .map(group_path)
+            .transpose()?;
+        let value = operation.get("value");
+        match (op.as_str(), path) {
+            ("add" | "replace", None) => {
+                let Some(values) = value.and_then(Json::as_object) else {
+                    return Err(ScimError::bad(
+                        "invalidValue",
+                        "an operation without a path takes an object",
+                    ));
+                };
+                for (key, value) in values {
+                    match group_path(key)? {
+                        GroupPath::Members if op == "add" => {
+                            changes.push(Change::Add(member_ids(value)?))
+                        }
+                        GroupPath::Members => changes.push(Change::Replace(member_ids(value)?)),
+                        GroupPath::DisplayName => same_name(group, Some(value))?,
+                        _ => {}
+                    }
+                }
+            }
+            ("add", Some(GroupPath::Members)) => {
+                changes.push(Change::Add(member_ids(value.unwrap_or(&Json::Null))?))
+            }
+            ("replace", Some(GroupPath::Members)) => {
+                changes.push(Change::Replace(member_ids(value.unwrap_or(&Json::Null))?))
+            }
+            ("remove", Some(GroupPath::Members)) => changes.push(match value {
+                None | Some(Json::Null) => Change::RemoveAll,
+                Some(value) => Change::Remove(member_ids(value)?),
+            }),
+            ("remove", Some(GroupPath::Member(id))) => changes.push(Change::Remove(vec![id])),
+            ("add" | "replace", Some(GroupPath::Member(_))) => {
+                return Err(ScimError::bad(
+                    "invalidPath",
+                    "a member is added by its value under `members`, not by a filtered path",
+                ));
+            }
+            ("add" | "replace", Some(GroupPath::DisplayName)) => same_name(group, value)?,
+            ("remove", Some(GroupPath::DisplayName)) => same_name(group, Some(&json!("")))?,
+            ("add" | "replace" | "remove", Some(GroupPath::Other)) => {}
+            _ => {
+                return Err(ScimError::bad(
+                    "invalidSyntax",
+                    format!("operation `{op}` is not one of add, replace, remove"),
+                ));
+            }
+        }
+    }
+    Ok(changes)
 }
 
 /// What a request says about a person, in this server's terms. `None` is
@@ -852,6 +1586,16 @@ fn unprefixed(path: &str) -> String {
         .unwrap_or(lower)
 }
 
+/// A path without the core Group schema's prefix, lower-cased.
+fn unprefixed_group(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let prefix = format!("{}:", GROUP_SCHEMA.to_ascii_lowercase());
+    lower
+        .strip_prefix(&prefix)
+        .map(str::to_string)
+        .unwrap_or(lower)
+}
+
 fn is_alias_path(path: &str) -> bool {
     matches!(
         path.to_ascii_lowercase().as_str(),
@@ -932,6 +1676,10 @@ struct Params {
     filter: Option<String>,
     start_index: i64,
     count: i64,
+    /// Whether a Group is answered with its members: not when the provider
+    /// excludes them (`excludedAttributes=members`, as Entra ID asks), or
+    /// names the attributes it wants and they are not among them.
+    members: bool,
 }
 
 impl Params {
@@ -940,10 +1688,20 @@ impl Params {
             filter: None,
             start_index: 1,
             count: DEFAULT_COUNT,
+            members: true,
+        };
+        // `members`, or one of its sub-attributes (`members.value`).
+        let names_members = |list: &str| {
+            list.split(',').any(|name| {
+                let name = unprefixed_group(name.trim());
+                name == "members" || name.starts_with("members.")
+            })
         };
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
                 "filter" => params.filter = Some(value.into_owned()),
+                "excludedAttributes" if names_members(&value) => params.members = false,
+                "attributes" if !names_members(&value) => params.members = false,
                 "startIndex" => {
                     params.start_index = value
                         .parse::<i64>()
@@ -964,14 +1722,53 @@ impl Params {
     }
 }
 
+/// The filters a list of Users is served with, and of Groups.
+const USER_FILTERS: &str = "only `userName eq \"…\"` and `id eq \"…\"` are served";
+const GROUP_FILTERS: &str = "only `displayName eq \"…\"`, `id eq \"…\"` and `members eq \"…\"`, alone or joined by `and`, are served";
+
+/// Equalities joined by `and`, each as [`parse_filter`] reads one. An `and`
+/// inside a quoted value is part of the value.
+fn parse_conjunction(filter: &str, served: &str) -> Result<Vec<(String, String)>, ScimError> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    let bytes = filter.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if quoted {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quoted = false,
+                _ => {}
+            }
+        } else if byte == b'"' {
+            quoted = true;
+        } else if byte.is_ascii_whitespace()
+            && filter
+                .get(at + 1..at + 5)
+                .is_some_and(|word| word.eq_ignore_ascii_case("and "))
+        {
+            parts.push(&filter[start..at]);
+            at += 5;
+            start = at;
+            continue;
+        }
+        at += 1;
+    }
+    parts.push(&filter[start..]);
+    parts
+        .into_iter()
+        .map(|part| parse_filter(part, served))
+        .collect()
+}
+
 /// `<attribute> eq "<value>"`: the attribute lower-cased and the value.
-fn parse_filter(filter: &str) -> Result<(String, String), ScimError> {
-    let invalid = || {
-        ScimError::bad(
-            "invalidFilter",
-            "only `userName eq \"…\"` and `id eq \"…\"` are served",
-        )
-    };
+/// Anything else is refused with `served`, the filters that are.
+fn parse_filter(filter: &str, served: &str) -> Result<(String, String), ScimError> {
+    let invalid = || ScimError::bad("invalidFilter", served);
     let filter = filter.trim();
     let (attribute, rest) = filter.split_once(char::is_whitespace).ok_or_else(invalid)?;
     let rest = rest.trim_start();
@@ -983,9 +1780,28 @@ fn parse_filter(filter: &str) -> Result<(String, String), ScimError> {
     Ok((attribute.to_ascii_lowercase(), value))
 }
 
-fn service_provider_config() -> Json {
+fn service_provider_config(scim: &ScimMetadata) -> Json {
+    // Groups' names and the roles they give are the deployment's
+    // declaration, like everything else here: nothing about anybody.
+    let declared: Vec<Json> = scim
+        .groups
+        .iter()
+        .map(|group| json!({ "id": group.role, "displayName": group.name, "role": group.role }))
+        .collect();
     json!({
-        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
+        "schemas": [
+            "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig",
+            GROUPS_EXTENSION
+        ],
+        GROUPS_EXTENSION: {
+            "groups": {
+                "supported": !scim.groups.is_empty(),
+                "create": false,
+                "delete": false,
+                "description": "Groups are declared in scim.yaml, each a role. A provider changes who is in one (PATCH, PUT); it never creates or deletes one. A person is in at most one: joining a group gives its role, leaving it gives the default role.",
+                "declared": declared,
+            }
+        },
         "documentationUri": "https://donatlabs.github.io/donat/",
         "patch": { "supported": true },
         "bulk": { "supported": false, "maxOperations": 0, "maxPayloadSize": 0 },
@@ -1003,47 +1819,82 @@ fn service_provider_config() -> Json {
     })
 }
 
-fn resource_types() -> Json {
+fn resource_types(scim: &ScimMetadata) -> Json {
+    let resource_type = |name: &str, endpoint: &str, schema: &str| {
+        json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
+            "id": name,
+            "name": name,
+            "endpoint": endpoint,
+            "schema": schema,
+            "meta": { "resourceType": "ResourceType", "location": format!("{PREFIX}/ResourceTypes/{name}") }
+        })
+    };
+    let mut resources = vec![resource_type("User", "/Users", USER_SCHEMA)];
+    if !scim.groups.is_empty() {
+        resources.push(resource_type("Group", "/Groups", GROUP_SCHEMA));
+    }
     json!({
         "schemas": [LIST_SCHEMA],
-        "totalResults": 1,
-        "Resources": [{
-            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
-            "id": "User",
-            "name": "User",
-            "endpoint": "/Users",
-            "schema": USER_SCHEMA,
-            "meta": { "resourceType": "ResourceType", "location": format!("{PREFIX}/ResourceTypes/User") }
-        }]
+        "totalResults": resources.len(),
+        "Resources": resources,
     })
 }
 
-fn schemas() -> Json {
+fn schemas(scim: &ScimMetadata) -> Json {
     let attribute = |name: &str, kind: &str, required: bool, mutability: &str| {
         json!({ "name": name, "type": kind, "multiValued": false, "required": required,
                 "caseExact": false, "mutability": mutability, "returned": "default", "uniqueness": if name == "userName" { "server" } else { "none" } })
     };
+    // A reference to a member or a group: what `members` and a User's
+    // `groups` are made of.
+    let reference = |name: &str, mutability: &str, description: &str| {
+        json!({ "name": name, "type": "complex", "multiValued": true, "required": false,
+                "mutability": mutability, "returned": "default", "description": description,
+                "subAttributes": [
+                    attribute("value", "string", false, mutability),
+                    attribute("display", "string", false, "readOnly"),
+                    { "name": "$ref", "type": "reference", "multiValued": false, "required": false,
+                      "caseExact": false, "mutability": mutability, "returned": "default", "uniqueness": "none" },
+                    attribute("type", "string", false, "readOnly")
+                ] })
+    };
+    let mut resources = vec![json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Schema"],
+        "id": USER_SCHEMA,
+        "name": "User",
+        "description": "A person this deployment lets in.",
+        "attributes": [
+            attribute("userName", "string", true, "readWrite"),
+            attribute("displayName", "string", false, "readWrite"),
+            attribute("active", "boolean", false, "readWrite"),
+            { "name": "name", "type": "complex", "multiValued": false, "required": false, "mutability": "readWrite", "returned": "default",
+              "subAttributes": [attribute("formatted", "string", false, "readWrite")] },
+            { "name": "emails", "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite", "returned": "default",
+              "subAttributes": [attribute("value", "string", false, "readWrite"), attribute("primary", "boolean", false, "readWrite")] },
+            { "name": "roles", "type": "complex", "multiValued": true, "required": false, "mutability": "readOnly", "returned": "default",
+              "subAttributes": [attribute("value", "string", false, "readOnly")] },
+            reference("groups", "readOnly", "The declared group the person's role is, if it is one. Changed through the Group.")
+        ],
+        "meta": { "resourceType": "Schema", "location": format!("{PREFIX}/Schemas/{USER_SCHEMA}") }
+    })];
+    if !scim.groups.is_empty() {
+        resources.push(json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Schema"],
+            "id": GROUP_SCHEMA,
+            "name": "Group",
+            "description": "A group declared in scim.yaml: a role, whose members are the people who have it.",
+            "attributes": [
+                attribute("displayName", "string", true, "readOnly"),
+                reference("members", "readWrite", "The people whose role is the group's. A person is in at most one group.")
+            ],
+            "meta": { "resourceType": "Schema", "location": format!("{PREFIX}/Schemas/{GROUP_SCHEMA}") }
+        }));
+    }
     json!({
         "schemas": [LIST_SCHEMA],
-        "totalResults": 1,
-        "Resources": [{
-            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Schema"],
-            "id": USER_SCHEMA,
-            "name": "User",
-            "description": "A person this deployment lets in.",
-            "attributes": [
-                attribute("userName", "string", true, "readWrite"),
-                attribute("displayName", "string", false, "readWrite"),
-                attribute("active", "boolean", false, "readWrite"),
-                { "name": "name", "type": "complex", "multiValued": false, "required": false, "mutability": "readWrite", "returned": "default",
-                  "subAttributes": [attribute("formatted", "string", false, "readWrite")] },
-                { "name": "emails", "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite", "returned": "default",
-                  "subAttributes": [attribute("value", "string", false, "readWrite"), attribute("primary", "boolean", false, "readWrite")] },
-                { "name": "roles", "type": "complex", "multiValued": true, "required": false, "mutability": "readOnly", "returned": "default",
-                  "subAttributes": [attribute("value", "string", false, "readOnly")] }
-            ],
-            "meta": { "resourceType": "Schema", "location": format!("{PREFIX}/Schemas/{USER_SCHEMA}") }
-        }]
+        "totalResults": resources.len(),
+        "Resources": resources,
     })
 }
 
@@ -1054,11 +1905,11 @@ mod tests {
     #[test]
     fn a_filter_is_an_equality_on_one_attribute() {
         assert_eq!(
-            parse_filter("userName eq \"Ada@Example.com\"").unwrap(),
+            parse_filter("userName eq \"Ada@Example.com\"", USER_FILTERS).unwrap(),
             ("username".to_string(), "Ada@Example.com".to_string())
         );
         assert_eq!(
-            parse_filter("id EQ \"42\"").unwrap(),
+            parse_filter("id EQ \"42\"", USER_FILTERS).unwrap(),
             ("id".to_string(), "42".to_string())
         );
         for refused in [
@@ -1068,7 +1919,7 @@ mod tests {
             "active eq true and id eq \"1\"",
         ] {
             assert_eq!(
-                parse_filter(refused).map_err(|error| error.scim_type),
+                parse_filter(refused, USER_FILTERS).map_err(|error| error.scim_type),
                 Err(Some("invalidFilter")),
                 "{refused}"
             );
@@ -1189,6 +2040,171 @@ mod tests {
         for bad in ["a@b@c.d", "a@b.", "a@.b", "@b.c", "a b@c.d", "a@bc"] {
             assert!(address(&json!(bad)).is_err(), "{bad}");
         }
+    }
+
+    fn engineering() -> ScimGroup {
+        ScimGroup {
+            name: "Engineering".to_string(),
+            role: "engineer".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_group_patch_is_read_as_each_provider_sends_it() {
+        let group = engineering();
+        // Entra ID: add by value, remove by a filtered path.
+        let entra = membership_changes(
+            &json!({ "schemas": [PATCH_SCHEMA], "Operations": [
+                { "op": "Add", "path": "members", "value": [{ "value": "u1" }, { "value": "u2" }] },
+                { "op": "Remove", "path": "members[value eq \"u1\"]" }
+            ] }),
+            &group,
+        )
+        .unwrap();
+        assert_eq!(
+            entra,
+            vec![
+                Change::Add(vec!["u1".to_string(), "u2".to_string()]),
+                Change::Remove(vec!["u1".to_string()])
+            ]
+        );
+        // Okta: replace without a path, the name repeated in another case.
+        let okta = membership_changes(
+            &json!({ "Operations": [
+                { "op": "replace", "value": { "id": "engineer", "displayName": "engineering", "members": [{ "value": "u3", "display": "c@d.org" }] } }
+            ] }),
+            &group,
+        )
+        .unwrap();
+        assert_eq!(okta, vec![Change::Replace(vec!["u3".to_string()])]);
+        // Google and others: remove by value, or everybody.
+        let removed = membership_changes(
+            &json!({ "Operations": [
+                { "op": "remove", "path": "urn:ietf:params:scim:schemas:core:2.0:Group:members", "value": [{ "value": "u4" }] },
+                { "op": "remove", "path": "members" },
+                { "op": "replace", "path": "externalId", "value": "ignored" }
+            ] }),
+            &group,
+        )
+        .unwrap();
+        assert_eq!(
+            removed,
+            vec![Change::Remove(vec!["u4".to_string()]), Change::RemoveAll]
+        );
+        // A name is declared, never changed; a member is added by value.
+        for (refused, scim_type) in [
+            (
+                json!({ "op": "replace", "path": "displayName", "value": "Platform" }),
+                "mutability",
+            ),
+            (
+                json!({ "op": "add", "path": "members[value eq \"u1\"]", "value": "x" }),
+                "invalidPath",
+            ),
+            (
+                json!({ "op": "remove", "path": "members[display eq \"u1\"]" }),
+                "invalidPath",
+            ),
+            (
+                json!({ "op": "add", "path": "members", "value": [{ "display": "no id" }] }),
+                "invalidValue",
+            ),
+            (json!({ "op": "move", "path": "members" }), "invalidSyntax"),
+        ] {
+            assert_eq!(
+                membership_changes(&json!({ "Operations": [refused.clone()] }), &group)
+                    .map_err(|error| error.scim_type),
+                Err(Some(scim_type)),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_group_filter_joins_equalities_with_and() {
+        assert_eq!(
+            parse_conjunction("id eq \"engineer\" and members eq \"u 1\"", GROUP_FILTERS).unwrap(),
+            vec![
+                ("id".to_string(), "engineer".to_string()),
+                ("members".to_string(), "u 1".to_string())
+            ]
+        );
+        // An `and` inside a value is the value's.
+        assert_eq!(
+            parse_conjunction("displayName eq \"R and D\" AND id eq \"x\"", GROUP_FILTERS).unwrap(),
+            vec![
+                ("displayname".to_string(), "R and D".to_string()),
+                ("id".to_string(), "x".to_string())
+            ]
+        );
+        for refused in [
+            "id eq \"a\" or id eq \"b\"",
+            "id eq \"a\" and",
+            "and id eq \"a\"",
+        ] {
+            assert!(
+                parse_conjunction(refused, GROUP_FILTERS).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn members_are_left_out_when_the_provider_says_so() {
+        assert!(Params::parse("").unwrap().members);
+        assert!(!Params::parse("excludedAttributes=members").unwrap().members);
+        assert!(
+            !Params::parse(
+                "excludedAttributes=urn:ietf:params:scim:schemas:core:2.0:Group:members"
+            )
+            .unwrap()
+            .members
+        );
+        assert!(!Params::parse("attributes=displayName").unwrap().members);
+        assert!(Params::parse("attributes=members.value").unwrap().members);
+        assert!(
+            !Params::parse("excludedAttributes=members.display")
+                .unwrap()
+                .members
+        );
+        assert!(
+            Params::parse("attributes=displayName,members")
+                .unwrap()
+                .members
+        );
+    }
+
+    #[test]
+    fn discovery_lists_groups_only_where_they_are_declared() {
+        let mut scim = ScimMetadata {
+            role: "provisioner".to_string(),
+            default_role: None,
+            groups: Vec::new(),
+        };
+        assert_eq!(resource_types(&scim)["totalResults"], json!(1));
+        assert_eq!(schemas(&scim)["totalResults"], json!(1));
+        let config = service_provider_config(&scim);
+        assert_eq!(
+            config[GROUPS_EXTENSION]["groups"]["supported"],
+            json!(false)
+        );
+        scim.groups.push(engineering());
+        let types = resource_types(&scim);
+        assert_eq!(types["Resources"][1]["endpoint"], json!("/Groups"));
+        assert_eq!(schemas(&scim)["Resources"][1]["id"], json!(GROUP_SCHEMA));
+        let groups = &service_provider_config(&scim)[GROUPS_EXTENSION]["groups"];
+        assert_eq!(
+            (
+                groups["supported"].clone(),
+                groups["create"].clone(),
+                groups["delete"].clone()
+            ),
+            (json!(true), json!(false), json!(false))
+        );
+        assert_eq!(
+            groups["declared"],
+            json!([{ "id": "engineer", "displayName": "Engineering", "role": "engineer" }])
+        );
     }
 
     #[test]

@@ -1,0 +1,66 @@
+# The SCIM Groups deployment (groups_setup.yaml) with one difference: the
+# provider's update filter is narrower than its select filter. It sees a
+# person whose alias is `frozen` but may not change them, the way a tenant or
+# a session variable can narrow an update where a static reading of the
+# permission cannot tell. A group change that reaches them is refused whole,
+# never half kept (ADR api-surfaces/035).
+type: bulk
+args:
+
+- type: track_table
+  args:
+    schema: donat
+    name: auth_user
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_id, user_email, user_alias, user_role, blocked, created_at, updated_at]
+      filter: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+      allow_aggregations: true
+
+- type: create_insert_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_email, user_alias, user_role, blocked]
+      check: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+
+- type: create_update_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_email, user_alias, user_role, blocked]
+      filter:
+        _and:
+          - { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+          - { _or: [ { user_alias: { _is_null: true } }, { user_alias: { _neq: frozen } } ] }
+      check: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: employee
+    permission:
+      columns: [user_id, user_alias]
+      filter: { user_id: { _eq: X-Donat-User-Id } }
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: engineer
+    permission:
+      columns: [user_id, user_alias]
+      filter: { user_id: { _eq: X-Donat-User-Id } }
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: designer
+    permission:
+      columns: [user_id, user_alias]
+      filter: { user_id: { _eq: X-Donat-User-Id } }

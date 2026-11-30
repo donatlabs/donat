@@ -78,6 +78,7 @@ mod rest_endpoints;
 mod roles_inheritance;
 mod rules;
 mod scim;
+mod scim_groups;
 mod secret_store;
 mod security;
 mod sso_login;

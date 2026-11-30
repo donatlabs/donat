@@ -92,6 +92,13 @@ impl Auth {
             )
             .is_ok()
     }
+
+    /// This replica just changed `user_id`'s row through another surface (a
+    /// SCIM provider's GraphQL update): what it remembered about the row goes,
+    /// so a changed role or a block is seen on the person's next request.
+    pub(crate) fn row_changed(&self, user_id: &str) {
+        self.standings.forget(user_id);
+    }
 }
 
 pub(crate) fn now_seconds() -> u64 {

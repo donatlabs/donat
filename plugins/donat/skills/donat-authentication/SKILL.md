@@ -262,13 +262,37 @@ those permissions to the people the provider manages** — for example
 [operator, provisioner] } } ] }` — never `filter: {}`: a provider that can
 re-address an operator's row can recover its password at the new address
 and become an operator. Write the `_test.yaml` that proves it cannot reach
-an operator's row, write `user_role`, or read `password_hash`. The provider is given `https://<host>/scim/v2` and a key
+an operator's row, write `user_role` (unless it maps groups, below), or read `password_hash`. The provider is given `https://<host>/scim/v2` and a key
 from `donat auth user --email scim@… --role provisioner` then `donat auth key
 --email scim@… --name <provider>`.
 
+**Map the directory's groups to roles in `scim.yaml`** when "people in
+Engineering get engineer access" is the requirement — never a sync job, and
+never a group table:
+
+```yaml
+default_role: employee   # what a person who leaves their group goes back to
+groups:
+  - { name: Engineering, role: engineer }   # name: what the provider shows
+  - { name: Support, role: support }        # role: a role you declared
+```
+
+A person has one role, so they are in at most one declared group: joining
+one sets `user_role` to its role (moving them out of any other), leaving it
+sets `default_role`, and the group they joined last wins. Declare groups
+that do not overlap. For this, `provisioner`'s update permission must
+include `user_role`, and its `check` must admit each group's role and the
+`default_role` while still refusing `operator` and `provisioner` — the
+bounded filter above, used as the `check`, does both. Give its select
+permission no `limit`: a group's members are everybody with its role. Write the `_test.yaml`
+that proves `provisioner` cannot set `user_role` to `operator`. `validate`
+refuses a group whose role is undeclared, repeated, the provider's own, the
+default one, or one the update permission could not set.
+
 What the engine does, none of which you declare: `active: false` blocks the
-row and ends the person's sessions at once; passwords are never set over
-SCIM; groups and bulk are not served; only `provisioner` is answered, even if
+row and ends the person's sessions at once, and so does a group change that
+gives them another role; passwords are never set over SCIM; a provider never
+creates, renames or deletes a group, and bulk is not served; only `provisioner` is answered, even if
 another role can write the same table; no sign-up or single sign-on ever
 gives `provisioner`; every SCIM call is journalled. `validate` refuses a role that cannot
 read a User or count them, and a `default_role` it cannot give.

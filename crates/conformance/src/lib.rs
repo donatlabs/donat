@@ -4060,6 +4060,7 @@ mod tests {
             "roles_inheritance",
             "rules",
             "scim",
+            "scim_groups",
             "secret_store",
             "security",
             "sso_login",
