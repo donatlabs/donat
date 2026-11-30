@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactElement } from 'react';
-import { useSearchParams } from 'react-router';
+import { useNavigate, useSearchParams } from 'react-router';
 import { AlertCircleIcon, CheckIcon, PencilIcon, PlugIcon, ServerIcon } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
@@ -20,7 +20,6 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { useAuth } from '../auth/auth-context';
 import { AgentEmpty, AgentGate, AgentPage, ReadOnlyNote, ToolName, useToolCall } from './agent';
-import { ButtonLink } from './link';
 import { PageHeader } from './page';
 import { ErrorState, RetryButton } from './states';
 
@@ -186,6 +185,7 @@ function useSignedInEmail(): string | null {
  */
 function ConfirmConnect({ upstream }: { upstream: Upstream }): ReactElement {
   const email = useSignedInEmail();
+  const navigate = useNavigate();
   return (
     <Alert data-testid="connect-confirm">
       <PlugIcon />
@@ -203,9 +203,10 @@ function ConfirmConnect({ upstream }: { upstream: Upstream }): ReactElement {
               Continue to {upstream.name}
             </Button>
           </form>
-          <ButtonLink to="/agent/servers" variant="outline" data-testid="connect-confirm-cancel">
+          {/* A button, not a link: the alert underlines the links in its text. */}
+          <Button variant="outline" data-testid="connect-confirm-cancel" onClick={() => void navigate('/agent/servers')}>
             Cancel
-          </ButtonLink>
+          </Button>
         </span>
       </AlertDescription>
     </Alert>
