@@ -47,6 +47,7 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/spinner';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { FormError } from '../components/auth-card';
 import { MCP_PATH } from '../data/mcp-client';
@@ -67,14 +68,17 @@ import {
 } from '../auth/account-api';
 import { expiresInLabel, keyCounts, keyEnded, keyStatus, type KeyStatus } from '../auth/key-status';
 import { LoginRefusal, explainFailure } from '../auth/login-api';
+import { ClientSnippetBlock, clientSnippets } from '../panel/client-snippets';
 import { ConfirmDialog } from '../panel/confirm';
-import { formatWhen } from '../panel/format';
+import { formatRelative, formatWhen, toDate } from '../panel/format';
+import { IdValue } from '../panel/ids';
+import { FactList, Inspector, InspectorLayout, useInspectorItem } from '../panel/inspector';
 import { notify } from '../panel/notify';
 import { SectionCard } from '../panel/page';
 import { StatusBadge } from '../panel/presentation';
 import { When } from '../panel/when';
 
-// Design reference (CLAUDE.md, "The Design System Is the Reference"): account-1's section cards and list rows; settings-9's "…" row menu (DropdownMenu, a destructive item after a separator); settings-8's access keys — counts in the card description, "Expires in N days" / "Expired" badges, ended rows muted, the new key in a bordered copy field with a check; dialog-1's destructive panel (ConfirmDialog) for ending and revoking.
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): account-1's section cards and list rows; settings-9's "…" row menu (DropdownMenu, a destructive item after a separator); settings-8's access keys — counts in the card description, "Expires in N days" / "Expired" badges, ended rows muted, the new key in a bordered copy field with a check; settings-11's tabs over a code block with its copy button, for the snippets that connect an AI client; agent-8's inspector for one key, with list-2's vertical timeline for its lifecycle; dialog-1's destructive panel (ConfirmDialog) for ending and revoking.
 
 /**
  * The account's connections beyond this browser, as two section cards of the
@@ -406,6 +410,50 @@ function addresses(): { graphql: string; mcp: string } {
 }
 
 /**
+ * settings-11's tabs over a code block: one ready-to-paste block per client,
+ * each with its copy button. Each holds the key, so copying one counts as
+ * keeping it.
+ */
+function ConnectClient({
+  issued,
+  where,
+  onCopied,
+}: {
+  issued: IssuedKey;
+  where: { graphql: string; mcp: string };
+  onCopied: () => void;
+}): ReactElement {
+  const snippets = clientSnippets({ mode: 'key', ...where, key: issued.key, keyName: issued.name });
+  const [shown, setShown] = useState(snippets[0]!.id);
+  const snippet = snippets.find((entry) => entry.id === shown) ?? snippets[0]!;
+  return (
+    <div className="flex min-w-0 flex-col gap-3" data-testid="key-clients">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm font-medium text-foreground">Connect an AI client</p>
+        <Tabs value={shown} onValueChange={(value) => setShown(value as typeof shown)}>
+          <TabsList aria-label="Client">
+            {snippets.map((entry) => (
+              <TabsTrigger key={entry.id} value={entry.id} className="px-2.5" data-testid={`key-client-${entry.id}`}>
+                {entry.label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+      </div>
+      <ClientSnippetBlock
+        snippet={snippet}
+        size="sm"
+        wrap
+        className="bg-background"
+        onCopied={onCopied}
+        copyTestId="key-client-copy"
+        testId="key-client-snippet"
+      />
+    </div>
+  );
+}
+
+/**
  * The value of a key just issued, said once, with what a program does with
  * it: the header it sends, and the two addresses it sends it to.
  *
@@ -454,6 +502,7 @@ function IssuedValue({
         <CopyField label="GraphQL address" value={graphql} testId="key-graphql" />
         <CopyField label="MCP address" value={mcp} testId="key-mcp" />
       </FieldGroup>
+      <ConnectClient issued={issued} where={{ graphql, mcp }} onCopied={onCopied} />
       {asking ? (
         <div
           role="group"
@@ -865,6 +914,145 @@ function KeyBadge({ status, expiresAt }: { status: KeyStatus; expiresAt: string 
   }
 }
 
+/** Under this many days to go, the lifecycle flags a key's expiry as soon. */
+const SOON_DAYS = 7;
+
+interface LifecycleStep {
+  key: string;
+  label: string;
+  at: string | null;
+  /** Said instead of a moment ("Never used yet"). */
+  none?: string;
+  flag?: { label: string; tone: 'waiting' | 'negative' };
+}
+
+/**
+ * A key's life in the order it happens, from the fields the engine keeps:
+ * made, last used, revoked or — a replaced key — stops, and expires. A
+ * moment still to come is the future, drawn hollow; an expiry less than a
+ * week away is flagged "soon", one gone "expired".
+ */
+export function keyLifecycle(key: AccessKey, now: number = Date.now()): LifecycleStep[] {
+  const time = (value: string | null) => (value ? new Date(value).getTime() : Number.NaN);
+  const steps: LifecycleStep[] = [{ key: 'created', label: 'Created', at: key.createdAt }];
+  if (key.lastUsedAt) steps.push({ key: 'used', label: 'Last used', at: key.lastUsedAt });
+  if (key.revokeAt) {
+    steps.push({ key: 'revoked', label: time(key.revokeAt) > now ? 'Stops (replaced)' : 'Revoked', at: key.revokeAt });
+  }
+  const expires = time(key.expiresAt);
+  steps.push({
+    key: 'expires',
+    label: expires > now ? 'Expires' : 'Expired',
+    at: key.expiresAt,
+    ...(expires <= now
+      ? { flag: { label: 'expired', tone: 'negative' as const } }
+      : expires - now < SOON_DAYS * 86_400_000
+        ? { flag: { label: 'soon', tone: 'waiting' as const } }
+        : {}),
+  });
+  // In time order; a key never used says so right after it was made.
+  const ordered = steps.sort((a, b) => (time(a.at) || 0) - (time(b.at) || 0));
+  if (!key.lastUsedAt) {
+    const made = ordered.findIndex((step) => step.key === 'created');
+    ordered.splice(made + 1, 0, { key: 'used', label: 'Last used', at: null, none: 'Never used yet' });
+  }
+  return ordered;
+}
+
+/** list-2's vertical timeline, small: a dot a step, a line between, the moment and how long ago. */
+function Lifecycle({ steps, now }: { steps: LifecycleStep[]; now: number }): ReactElement {
+  return (
+    <ol className="flex flex-col" aria-label="Lifecycle" data-testid="key-lifecycle">
+      {steps.map((step, index) => {
+        const at = toDate(step.at);
+        const future = at ? at.getTime() > now : false;
+        const last = index === steps.length - 1;
+        return (
+          <li key={step.key} className="relative flex gap-3 pb-4 last:pb-0" data-testid={`key-step-${step.key}`}>
+            {!last ? <span aria-hidden="true" className="absolute top-4 bottom-0 left-1 w-px bg-border" /> : null}
+            <span
+              aria-hidden="true"
+              className={cn(
+                'relative mt-1.5 size-2 shrink-0 rounded-full border border-foreground/60',
+                at && !future ? 'bg-foreground/60' : 'bg-background',
+              )}
+            />
+            <div className="flex min-w-0 flex-col gap-0.5 text-sm">
+              <span className="flex flex-wrap items-center gap-1.5 font-medium">
+                {step.label}
+                {step.flag ? <StatusBadge label={step.flag.label} tone={step.flag.tone} icon={null} /> : null}
+              </span>
+              {at ? (
+                <span className="text-xs text-muted-foreground">
+                  <When value={step.at} /> · {formatRelative(at, new Date(now))}
+                </span>
+              ) : (
+                <span className="text-xs text-muted-foreground">{step.none ?? '—'}</span>
+              )}
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/**
+ * One key, whole, beside the list: agent-8's inspector — its name and state,
+ * its id to copy, its lifecycle, and Replace and Revoke while it works.
+ */
+function KeyInspector({
+  target,
+  onClose,
+  onReplace,
+  onRevoke,
+}: {
+  target: AccessKey | null;
+  onClose: () => void;
+  onReplace: (key: AccessKey) => void;
+  onRevoke: (key: AccessKey) => void;
+}): ReactElement {
+  if (!target) {
+    return (
+      <Inspector open onClose={onClose} title="Access key" icon={KeyRoundIcon} testId="key-inspector">
+        <p className="text-sm text-pretty text-muted-foreground">
+          This key is not among yours: it may have ended more than 30 days ago. Close this.
+        </p>
+      </Inspector>
+    );
+  }
+  const now = Date.now();
+  const status = keyStatus(target, now);
+  const ended = keyEnded(status);
+  return (
+    <Inspector open onClose={onClose} title={target.name} description="Access key" icon={KeyRoundIcon} testId="key-inspector">
+      <FactList
+        facts={[
+          { label: 'Status', value: <KeyBadge status={status} expiresAt={target.expiresAt} /> },
+          { label: 'Key ID', value: <IdValue value={target.id} label="key id" max={36} /> },
+        ]}
+      />
+      <div className="flex flex-col gap-3 border-t pt-4">
+        <h3 className="mb-0 text-xs text-muted-foreground">Lifecycle</h3>
+        <Lifecycle steps={keyLifecycle(target, now)} now={now} />
+      </div>
+      {ended ? null : (
+        <div className="flex gap-2 border-t pt-4">
+          {status.kind === 'ending' ? null : (
+            <Button variant="outline" size="sm" onClick={() => onReplace(target)} data-testid="key-inspector-replace">
+              <RefreshCwIcon data-icon="inline-start" />
+              Replace
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={() => onRevoke(target)} data-testid="key-inspector-revoke">
+            Revoke
+          </Button>
+        </div>
+      )}
+    </Inspector>
+  );
+}
+
 export function AccessKeysCard({
   onLoaded,
 }: {
@@ -876,6 +1064,8 @@ export function AccessKeysCard({
   const [creating, setCreating] = useState(false);
   const [rotating, setRotating] = useState<AccessKey | null>(null);
   const [revoking, setRevoking] = useState<AccessKey | null>(null);
+  // The key open beside the list (`?key=<id>`): Back closes it, a link opens it.
+  const inspected = useInspectorItem('key');
   const loaded = useRef(onLoaded);
   loaded.current = onLoaded;
 
@@ -934,48 +1124,73 @@ export function AccessKeysCard({
       ) : rows.length === 0 ? (
         <Empty>No keys yet. Issue one for a script or a scheduled job that has to act as you.</Empty>
       ) : (
-        <ul className="divide-y" data-testid="keys">
-          {rows.map((key) => {
-            const status = keyStatus(key, now);
-            const ended = keyEnded(status);
-            const items = [
-              ...(status.kind === 'ending' ? [] : [{ label: 'Replace', onSelect: () => setRotating(key), testId: 'key-menu-replace' }]),
-              { label: 'Revoke', onSelect: () => setRevoking(key), destructive: true, testId: 'key-menu-revoke' },
-            ];
-            return (
-              <ListRow
-                key={key.id}
-                testId="key"
-                icon={KeyRoundIcon}
-                title={key.name}
-                ended={ended}
-                badge={<KeyBadge status={status} expiresAt={key.expiresAt} />}
-                meta={metaLine([
-                  key.createdAt ? (
-                    <>
-                      created <When value={key.createdAt} style="date" />
-                    </>
-                  ) : null,
-                  status.kind === 'revoked' && key.revokeAt ? (
-                    <>
-                      revoked <When value={key.revokeAt} style="date" />
-                    </>
-                  ) : status.kind === 'expired' && key.expiresAt ? (
-                    <>
-                      expired <When value={key.expiresAt} style="date" />
-                    </>
-                  ) : status.kind !== 'ending' && key.expiresAt ? (
-                    <>
-                      works until <When value={key.expiresAt} style="date" />
-                    </>
-                  ) : null,
-                  lastUsed(key.lastUsedAt),
-                ])}
-                actions={ended ? null : <RowActions label={`Actions for ${key.name}`} items={items} testId="key-actions" />}
-              />
-            );
-          })}
-        </ul>
+        <div className={cn(inspected.item && 'lg:p-4')}>
+          <InspectorLayout
+            inspector={
+              inspected.item ? (
+                <KeyInspector
+                  target={rows.find((key) => key.id === inspected.item) ?? null}
+                  onClose={inspected.close}
+                  onReplace={setRotating}
+                  onRevoke={setRevoking}
+                />
+              ) : null
+            }
+          >
+            <ul className="divide-y" data-testid="keys">
+              {rows.map((key) => {
+                const status = keyStatus(key, now);
+                const ended = keyEnded(status);
+                const items = [
+                  ...(status.kind === 'ending' ? [] : [{ label: 'Replace', onSelect: () => setRotating(key), testId: 'key-menu-replace' }]),
+                  { label: 'Revoke', onSelect: () => setRevoking(key), destructive: true, testId: 'key-menu-revoke' },
+                ];
+                return (
+                  <ListRow
+                    key={key.id}
+                    testId="key"
+                    icon={KeyRoundIcon}
+                    title={
+                      <button
+                        type="button"
+                        onClick={() => inspected.open(key.id)}
+                        aria-current={inspected.item === key.id ? 'true' : undefined}
+                        className="rounded-sm text-left outline-none hover:underline hover:underline-offset-4 focus-visible:ring-2 focus-visible:ring-ring/50"
+                        data-testid="key-open"
+                      >
+                        {key.name}
+                      </button>
+                    }
+                    ended={ended}
+                    badge={<KeyBadge status={status} expiresAt={key.expiresAt} />}
+                    meta={metaLine([
+                      key.createdAt ? (
+                        <>
+                          created <When value={key.createdAt} style="date" />
+                        </>
+                      ) : null,
+                      status.kind === 'revoked' && key.revokeAt ? (
+                        <>
+                          revoked <When value={key.revokeAt} style="date" />
+                        </>
+                      ) : status.kind === 'expired' && key.expiresAt ? (
+                        <>
+                          expired <When value={key.expiresAt} style="date" />
+                        </>
+                      ) : status.kind !== 'ending' && key.expiresAt ? (
+                        <>
+                          works until <When value={key.expiresAt} style="date" />
+                        </>
+                      ) : null,
+                      lastUsed(key.lastUsedAt),
+                    ])}
+                    actions={ended ? null : <RowActions label={`Actions for ${key.name}`} items={items} testId="key-actions" />}
+                  />
+                );
+              })}
+            </ul>
+          </InspectorLayout>
+        </div>
       )}
       <NewKeyDialog open={creating} onClose={() => setCreating(false)} onIssued={() => void load()} />
       <RotateKeyDialog target={rotating} onClose={() => setRotating(null)} onRotated={() => void load()} />

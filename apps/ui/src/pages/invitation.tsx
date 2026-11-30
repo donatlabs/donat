@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import { useParams } from 'react-router';
-import { MailXIcon, ShieldAlertIcon } from 'lucide-react';
+import { MailXIcon, ShieldAlertIcon, UserRoundXIcon } from 'lucide-react';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -9,14 +10,16 @@ import { AuthCard, AuthOutcome, FormError } from '../components/auth-card';
 import {
   LoginRefusal,
   acceptInvitation,
+  endThisSession,
   explainFailure,
   loadInvitation,
   passwordHint,
   type Invitation,
 } from '../auth/login-api';
 import { PasswordInput, UsernameField } from '../auth/password-input';
+import { createTransport } from '../auth/session';
 
-// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-up block (sign-up-1), through AuthCard (sign-in-1's form column); sign-in-11's outcome for a link that can no longer be used.
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-up block (sign-up-1), through AuthCard (sign-in-1's form column); sign-in-11's outcome for a link that can no longer be used, and its "Not you?" line, said here before the form as an alert when this browser is signed in as somebody else.
 
 /**
  * Accepting an invitation: `/invitation/<id>`.
@@ -74,6 +77,16 @@ const ends = (cause: unknown): boolean => cause instanceof LoginRefusal && ENDS_
 
 const TITLE = 'Accept your invitation';
 
+/**
+ * The address this browser is signed in as, when it is not the one the link
+ * is for — an operator who opened a link they made, to test it. `null` when
+ * nobody is signed in here, or the same person is.
+ */
+export function signedInAsSomebodyElse(signedIn: string | null | undefined, invited: string | null | undefined): string | null {
+  if (!signedIn || !invited) return null;
+  return signedIn.trim().toLowerCase() === invited.trim().toLowerCase() ? null : signedIn;
+}
+
 export default function InvitationPage(): ReactElement {
   const { id = '' } = useParams();
   const [stage, setStage] = useState<Stage>({ kind: 'loading' });
@@ -82,6 +95,21 @@ export default function InvitationPage(): ReactElement {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
+  // Who this browser is signed in as already, if anybody: the shell's own question.
+  const [current, setCurrent] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    createTransport()
+      .session()
+      .then((session) => {
+        if (!cancelled) setCurrent(session.authenticated ? (session.user?.email ?? null) : null);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -140,12 +168,20 @@ export default function InvitationPage(): ReactElement {
 
   const { invitation } = stage;
   const hint = passwordHint(invitation.passwordMinLength);
+  const other = signedInAsSomebodyElse(current, invitation.email);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setError('');
     setBusy(true);
     try {
+      // Signed in as somebody else: their session here ends first, so
+      // nothing they had open goes on as them after the link is used.
+      if (other) {
+        await endThisSession().catch(() => undefined);
+        // Signed out here now, whatever the engine says to the password.
+        setCurrent(null);
+      }
       await acceptInvitation(id, {
         password,
         ...(!invitation.recovery && name.trim() ? { name: name.trim() } : {}),
@@ -173,6 +209,15 @@ export default function InvitationPage(): ReactElement {
       testId="invitation"
     >
       <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+        {other ? (
+          <Alert data-testid="invitation-other-session">
+            <UserRoundXIcon />
+            <AlertTitle>You are signed in as {other}</AlertTitle>
+            <AlertDescription>
+              This link is for {invitation.email}. Continuing signs you out here.
+            </AlertDescription>
+          </Alert>
+        ) : null}
         <FieldGroup className="gap-4">
           {invitation.email ? <UsernameField id="invitation-email" value={invitation.email} className="h-10" /> : null}
           {/* Somebody replacing a password already has a name here. */}

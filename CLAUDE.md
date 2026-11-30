@@ -45,7 +45,7 @@ conformance harness (`crates/conformance`).
 | `examples/pethub` | Petshop composed unchanged (`extends:`) plus a platform layer: tenancy, in-tenant grants, plan ceilings |
 | `knowledgebase/` | Design notes and ADRs (Obsidian-style, see `_index.md`) |
 | `PLAN.md` | Architecture, milestones, decision log |
-| [`donatlabs/cloud`](https://github.com/donatlabs/cloud) (private, separate) | The hosted service: control plane, provisioner, cells. Not in this repository. An **organization** there is one stock deployment of this engine; nothing in `crates/*` names one. What the engine owes a host that serves declarations it did not write is `knowledgebase/platform/decisions/008-*` — each item a test here, never a fork there |
+| [`donatlabs/cloud`](https://github.com/donatlabs/cloud) (private, separate) | The hosted service: control plane, provisioner, cells. Not in this repository. An **organization** there is one stock deployment of this engine; nothing in `crates/*` names one. What the engine owes a host that serves declarations it did not write is `knowledgebase/platform/decisions/009-*` — each item a test here, never a fork there |
 
 ## Commands
 

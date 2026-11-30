@@ -165,9 +165,10 @@ function DataNav(): React.ReactElement | null {
   const { stand } = useStand();
   const { pathname } = useLocation();
   const readable = useReadableResources();
-  const groupOf = (name: string) => stand.resources.find((entry) => entry.name === name)?.nav ?? 'Data';
+  const navOf = (name: string) => stand.resources.find((entry) => entry.name === name)?.nav;
+  const groupOf = (name: string) => navOf(name) || 'Data';
   if (readable === undefined) {
-    const first = app.registry.list()[0];
+    const first = app.registry.list().find((def) => navOf(def.name) !== false);
     return (
       <SidebarGroup aria-busy="true" data-testid="data-nav-loading">
         <SidebarGroupLabel>{first ? groupOf(first.name) : 'Data'}</SidebarGroupLabel>
@@ -185,7 +186,8 @@ function DataNav(): React.ReactElement | null {
   }
   const groups = new Map<string, ReturnType<typeof app.registry.list>>();
   for (const def of app.registry.list()) {
-    if (!readable.includes(def.name)) continue;
+    // A resource read only from the records it points at has no entry of its own.
+    if (!readable.includes(def.name) || navOf(def.name) === false) continue;
     const label = groupOf(def.name);
     groups.set(label, [...(groups.get(label) ?? []), def]);
   }
@@ -494,7 +496,7 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
           </SidebarFooter>
           <SidebarRail />
         </Sidebar>
-        <SidebarInset>
+        <SidebarInset className="min-w-0">
           <header
             className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-4"
             data-testid="app-header"
@@ -507,7 +509,10 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
             <Badge variant="outline">role: {role || '—'}</Badge>
             <RefreshButton />
           </header>
-          <main id="content" className="flex-1">
+          {/* `min-w-0`: a screen never widens the window past its slot — a word
+              too long to wrap (an address in a title) is cut or scrolls
+              inside the screen, not beside the sidebar. */}
+          <main id="content" className="min-w-0 flex-1" data-testid="app-main">
             {children}
           </main>
         </SidebarInset>

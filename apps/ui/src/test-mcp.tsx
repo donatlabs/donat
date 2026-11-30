@@ -44,8 +44,8 @@ export function stubMcp({
   calls = {},
   listFailures = 0,
 }: {
-  /** The tool names `tools/list` answers, or 'pending' to never answer. */
-  tools: string[] | 'pending';
+  /** The tools `tools/list` answers — a name, or a whole definition (an `inputSchema`) — or 'pending' to never answer. */
+  tools: (string | { name: string; [key: string]: unknown })[] | 'pending';
   /** How many `tools/list` requests fail (503) before it answers. */
   listFailures?: number;
   calls?: Record<string, (args: Record<string, unknown>) => ToolAnswer>;
@@ -73,7 +73,7 @@ export function stubMcp({
           listFailures -= 1;
           return new Response(null, { status: 503 });
         }
-        return rpc(body.id, { tools: tools.map((name) => ({ name })) });
+        return rpc(body.id, { tools: tools.map((tool) => (typeof tool === 'string' ? { name: tool } : tool)) });
       }
       const name = body.params?.name ?? '';
       const answer = calls[name]?.(body.params?.arguments ?? {}) ?? refuse(`unknown tool: ${name}`);

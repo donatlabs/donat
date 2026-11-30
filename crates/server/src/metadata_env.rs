@@ -16,7 +16,7 @@
 //! gave this engine that database on purpose.
 //!
 //! Without the variable nothing changes; a self-hosted deployment keeps
-//! reading what it likes. See `knowledgebase/platform/decisions/008-*`.
+//! reading what it likes. See `knowledgebase/platform/decisions/009-*`.
 
 use donat_metadata::Metadata;
 use serde_json::Value;

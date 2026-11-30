@@ -455,6 +455,22 @@ describe('the panel', () => {
       expect(peopleAsked(fetchStub)).toEqual([]);
     });
 
+    it('lands a role that reads no table on the agent overview, when it has a tool behind one of its cards', async () => {
+      mount('/', { roots: ['pet', 'pet_by_pk'], tools: ['list_calls', 'call_totals', 'list_pending_calls', 'approve_call'] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/agent'), { timeout: 5000 });
+      await screen.findByRole('heading', { level: 1, name: 'Overview' });
+      // The first entry of the Agent group, and the one marked current.
+      const nav = await screen.findByTestId('agent-nav');
+      const links = [...nav.querySelectorAll('a')];
+      expect(links[0]?.textContent).toBe('Overview');
+      expect(links.filter((link) => link.getAttribute('aria-current') === 'page').map((link) => link.textContent)).toEqual(['Overview']);
+    });
+
+    it('still lands a role that reads people on Users when it also has the overview’s tools', async () => {
+      mount('/', { tools: ['call_totals', 'list_calls'] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/users'), { timeout: 5000 });
+    });
+
     it('lands a role offered nothing at all on its own account', async () => {
       mount('/', { roots: [], tools: [] });
       await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/account'), { timeout: 5000 });
@@ -468,6 +484,19 @@ describe('the panel', () => {
       // The engine's people are the stand's only tables: no empty Data group.
       expect(screen.queryByTestId('nav-data')).toBeNull();
       expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Users', 'Invitations', 'Sign-in journal']);
+    });
+
+    it('lists no access keys in the sidebar, where a person’s keys are read on their page (`nav: false`)', async () => {
+      mount('/', { roots: [...PEOPLE_ROOTS, 'donat_auth_key', 'donat_auth_key_by_pk'] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/users'), { timeout: 5000 });
+      const nav = await screen.findByTestId('nav-access');
+      expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Users', 'Invitations', 'Sign-in journal']);
+    });
+
+    it('never lands on a resource the sidebar does not list, even the only one the role reads', async () => {
+      mount('/', { roots: ['donat_auth_key', 'donat_auth_key_by_pk'], tools: [] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/account'), { timeout: 5000 });
+      expect(screen.queryByTestId('nav-access')).toBeNull();
     });
 
     it('lists in the sidebar only the tables the role may read', async () => {
@@ -510,7 +539,7 @@ describe('the panel', () => {
       const documents = fetchStub.mock.calls
         .filter((call) => String(call[0]) === '/v1/graphql')
         .map((call) => (JSON.parse(call[1]?.body as string) as { query: string }).query);
-      const list = documents.find((document) => document.includes('donat_auth_user('));
+      const list = documents.find((document) => document.includes('List_donat_auth_user'));
       expect(list).toContain(
         'id: user_id user_id user_email user_alias user_role tenant_id blocked created_at',
       );

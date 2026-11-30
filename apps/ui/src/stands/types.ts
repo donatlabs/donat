@@ -155,6 +155,46 @@ export interface Presentation {
    * address the generic one does.
    */
   create?: { label: string; dialog: string };
+  /**
+   * Facets whose options are the values the rows already hold — table-1's
+   * faceted filter over a column with no fixed set (a person's role). The
+   * options are read once, `distinct_on` the column; `none` names the rows
+   * with no value ("No role") and is offered only when there are some.
+   */
+  facets?: Array<{ field: string; options: 'distinct'; none?: string }>;
+  /**
+   * The order the list opens in when its address names none — the newest
+   * person first. Shown on its column's header like a sort somebody picked.
+   */
+  defaultSort?: { field: string; direction: 'asc' | 'desc' };
+  /**
+   * The filters the list opens with when its address names none, search
+   * included: the question the screen is mostly asked ("which links are
+   * still out?"). Reset comes back here; "Show all" leaves it. `empty` is
+   * said when nothing matches them.
+   */
+  defaultView?: { filters: (now: Date) => ListFilter[]; empty: string };
+  /** The search box's own words, when it searches more than one field. */
+  searchLabel?: string;
+  /**
+   * A field holding a moment the list can be narrowed to — today, the last
+   * 24 hours, 7 or 30 days — from the toolbar (workspace-2's period select).
+   */
+  timeRange?: string;
+  /**
+   * Open a record in agent-8's inspector beside the list, under this URL
+   * parameter, instead of on its own page: for records read in passing,
+   * one after another (an event in a journal).
+   */
+  inspect?: string;
+  /**
+   * What a record page's card of these records shows, when they are listed
+   * on the page of the record they point at: which columns (by default the
+   * first three), and one sentence it says once.
+   */
+  related?: { columns?: string[]; note?: string };
+  /** A record that has ended (a revoked key): drawn muted wherever it is listed. */
+  ended?: (record: Record<string, unknown>) => boolean;
 }
 
 /**
@@ -171,8 +211,12 @@ export interface StandResource {
   /**
    * The sidebar group the resource is listed under. Absent is `Data`, where
    * an application's own tables go; the engine's people go under `Access`.
+   * `false` lists it in no group and never lands on it: its records are read
+   * where they belong — a tab and a card on the record they point at (a
+   * person's access keys on their page) — and its list is still reached from
+   * that card's "View all", filtered to that record.
    */
-  nav?: string;
+  nav?: string | false;
   mapping: ResourceMapping;
   presentation?: Presentation;
 }

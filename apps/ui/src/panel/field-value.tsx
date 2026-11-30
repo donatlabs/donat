@@ -1,10 +1,12 @@
 import type { ReactElement } from 'react';
 import { hrefFor } from '@refinest/core';
 import { useApp } from '@refinest/react';
-import { formatNumber } from './format';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { expiresInLabel } from '../auth/key-status';
+import { formatFullWhen, formatNumber, toDate } from './format';
 import { IdValue, SecretValue, Unbroken } from './ids';
 import { PersonCell } from './person';
-import { YesNoBadge, usePresentation } from './presentation';
+import { StatusBadge, YesNoBadge, usePresentation } from './presentation';
 import { RelationName } from './relation';
 import { isEmpty, optionLabel, type FieldMeta } from './resource-meta';
 import { When } from './when';
@@ -47,7 +49,7 @@ export function FieldValue({
   }
   if (field.kind === 'boolean') return <YesNoBadge value={Boolean(value)} />;
   if (isEmpty(value)) return <span className="text-muted-foreground">—</span>;
-  if (field.kind === 'dateTime') return <When value={value} />;
+  if (field.kind === 'dateTime') return field.expiry ? <ExpiryValue value={value} /> : <When value={value} />;
   if (field.kind === 'id') return <IdValue value={String(value)} label={field.label.toLowerCase()} />;
   // An address wraps at its "@" and dots, never inside a word.
   if (field.kind === 'email') return <Unbroken value={String(value)} />;
@@ -66,4 +68,60 @@ export function FieldValue({
     );
   }
   return <span className="break-words">{field.options ? optionLabel(field, value) : String(value)}</span>;
+}
+
+const DAY = 86_400_000;
+
+/**
+ * When something stops working, in words: "Expires in 3 days", "Expires
+ * today", "Expired yesterday", "Expired 4 days ago" — the access keys'
+ * wording (`expiresInLabel`) for what is still to come.
+ */
+export function expiryLabel(at: Date, now: Date = new Date()): string {
+  const left = at.getTime() - now.getTime();
+  if (left > 0) return expiresInLabel(Math.floor(left / DAY));
+  const ago = Math.floor(-left / DAY);
+  if (ago === 0) return 'Expired today';
+  if (ago === 1) return 'Expired yesterday';
+  return `Expired ${ago} days ago`;
+}
+
+/** Whether a moment still to come is less than a day away: worth the waiting tone. */
+export function expiresWithinADay(at: Date, now: Date = new Date()): boolean {
+  const left = at.getTime() - now.getTime();
+  return left > 0 && left < DAY;
+}
+
+/**
+ * An expiry as table-1 says a state: in words, the exact moment in the
+ * tooltip; less than a day to go, a waiting badge (a clock); gone, muted.
+ */
+export function ExpiryValue({ value }: { value: unknown }): ReactElement {
+  const at = toDate(value);
+  if (!at) return <When value={value} />;
+  const now = new Date();
+  const label = expiryLabel(at, now);
+  const soon = expiresWithinADay(at, now);
+  const past = at.getTime() <= now.getTime();
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <time
+            dateTime={at.toISOString()}
+            tabIndex={0}
+            className="rounded-sm focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+            data-testid="expiry"
+          />
+        }
+      >
+        {soon ? (
+          <StatusBadge label={label} tone="waiting" />
+        ) : (
+          <span className={past ? 'text-muted-foreground' : undefined}>{label}</span>
+        )}
+      </TooltipTrigger>
+      <TooltipContent>{formatFullWhen(at)}</TooltipContent>
+    </Tooltip>
+  );
 }

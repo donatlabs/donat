@@ -2,11 +2,12 @@ import { useState, type ReactElement } from 'react';
 import { Link2Icon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
-import { AgentGate, ReadOnlyNote, useToolCall } from './agent';
+import { AgentGate, useToolCall } from './agent';
 import {
   CONNECTION,
   ConfirmConnect,
   ConnectOutcome,
+  ConnectRowButton,
   ConnectionBadge,
   ConnectorDetail,
   ConnectorFacts,
@@ -17,6 +18,8 @@ import {
   useAddressedName,
   type DetailHead,
 } from './connectors-view';
+import { DeclaredIn } from './declared';
+import { formatNumber } from './format';
 import { IdValue } from './ids';
 import { Page, PageHeader } from './page';
 import { EmptyState, ErrorState, RetryButton } from './states';
@@ -31,19 +34,24 @@ import { EmptyState, ErrorState, RetryButton } from './states';
  *
  * A connector instance declared `holder: person` is called with the account
  * of whoever started the process making the request (ADR
- * declarative-saas/102). Where the deployment lets each person connect their
+ * declarative-saas/102). The ones not connected are listed first: that is
+ * where the person has something to do, and where a process they start would
+ * stop. Where the deployment lets each person connect their
  * own (`connect_url`), connecting is a form posted to the engine's
  * `/connect/<name>`, from this page, after a question that names the person,
  * and the person signs in at the app, never here. Disconnecting asks first
  * (dialog-1). The list, the detail and the connect flow are
  * `connectors-view.tsx`, shared with Servers. Which apps exist, and which
  * processes call them, is `connectors.yaml` and the processes' declarations;
- * nothing about them is edited here.
+ * the header says so once, as a badge, and nothing about them is edited here.
  */
 
 const TITLE = 'Connections';
 const DESCRIPTION =
-  'The outside apps your processes use with your own account. A process you start makes its requests there as you, and stops before sending anything when your account is not connected.';
+  'The outside apps your processes use with your own account. A process you start makes its requests there as you, and stops before sending anything when your account is not connected. Here you connect or disconnect your own account, and nobody else’s.';
+
+const DECLARED_HOW =
+  'Apps, and whose account each is called with (holder: person), are declared in connectors.yaml. They change with a deploy, never here.';
 
 export interface Connection {
   name: string;
@@ -55,8 +63,6 @@ export interface Connection {
   /** The processes the person may start that use it. */
   used_by?: string[];
 }
-
-const CODE = 'rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground';
 
 export function ConnectionsScreen(): ReactElement {
   return (
@@ -73,18 +79,17 @@ function Connections(): ReactElement {
   const names = connections.map((connection) => connection.name);
   const confirming = useAddressedName(names, 'confirm');
   const justConnected = useAddressedName(names, 'connected');
+  const linked = useAddressedName(names, 'open');
   const asked = connections.find((connection) => connection.name === confirming && connection.connect_url);
 
   return (
     <Page testId="agent-connections">
-      <PageHeader title={TITLE} description={DESCRIPTION} className={cn(view === 'detail' && 'max-lg:sr-only')} />
-      <div className={cn(view === 'detail' && 'max-lg:hidden')}>
-        <ReadOnlyNote title="Apps are added at deploy time">
-          An app and whose account it is called with are declared in <code className={CODE}>connectors.yaml</code> (
-          <code className={CODE}>holder: person</code>). Here you connect or disconnect your own account, and nobody
-          else’s.
-        </ReadOnlyNote>
-      </div>
+      <PageHeader
+        title={TITLE}
+        description={DESCRIPTION}
+        className={cn(view === 'detail' && 'max-lg:sr-only')}
+        badge={<DeclaredIn file="connectors.yaml" how={DECLARED_HOW} testId="connections-declared" />}
+      />
       <ConnectOutcome
         items={connections}
         connectedDescription={(name) => `The processes you start now reach ${name} as you.`}
@@ -116,10 +121,10 @@ function Connections(): ReactElement {
           testId="connections-list"
           items={connections}
           groups={[
+            { label: notConnectedLabel(connections), has: (connection) => !connection.connected },
             { label: 'Connected', has: (connection) => connection.connected },
-            { label: 'Not connected', has: (connection) => !connection.connected },
           ]}
-          opened={asked?.name ?? justConnected}
+          opened={asked?.name ?? justConnected ?? linked}
           backLabel="All connections"
           onViewChange={setView}
           row={(connection) => ({
@@ -131,6 +136,10 @@ function Connections(): ReactElement {
                 ? `Connected as ${connection.connected_as}`
                 : 'Connected'
               : usedByLine(connection),
+            action:
+              !connection.connected && connection.connect_url ? (
+                <ConnectRowButton name={connection.name} testId="connection-row-connect" />
+              ) : undefined,
           })}
           detail={(connection, head) => <Detail connection={connection} head={head} onChanged={described.refresh} />}
         />
@@ -139,10 +148,21 @@ function Connections(): ReactElement {
   );
 }
 
+/**
+ * What the not-connected group is called: "Needs your account" when a process
+ * the person starts uses one of them — it would stop there — and plainly
+ * "Not connected" when none does.
+ */
+export function notConnectedLabel(connections: readonly Connection[]): string {
+  return connections.some((connection) => !connection.connected && (connection.used_by?.length ?? 0) > 0)
+    ? 'Needs your account'
+    : 'Not connected';
+}
+
 function usedByLine(connection: Connection): string {
   const used = connection.used_by?.length ?? 0;
   if (used === 0) return 'Not connected';
-  return `Not connected · used by ${used} ${used === 1 ? 'process' : 'processes'}`;
+  return `Not connected · used by ${formatNumber(used)} ${used === 1 ? 'process' : 'processes'}`;
 }
 
 function Detail({
@@ -164,6 +184,25 @@ function Detail({
       badge={<ConnectionBadge connected={connection.connected} testId="connection-status" />}
       description={`Requests to ${connection.name} go out as your own account there, so it sees and changes only what that account may.`}
     >
+      {/* The person's one action, directly under the name. */}
+      {connection.connected ? (
+        <YourAccountConnected
+          testId="connection"
+          name={connection.name}
+          connectedAs={connection.connected_as}
+          connectUrl={connection.connect_url}
+          line={`Your account is connected: the processes you start reach ${connection.name} as`}
+          consequence={`The processes you start stop at ${connection.name} until you connect an account again.`}
+          onChanged={onChanged}
+        />
+      ) : (
+        <YourAccountConnect
+          testId="connection"
+          name={connection.name}
+          connectUrl={connection.connect_url}
+          reason={`Yours is not connected, so a process you start stops at ${connection.name} and nothing is sent.`}
+        />
+      )}
       <ConnectorFacts
         facts={[
           {
@@ -196,24 +235,6 @@ function Detail({
           },
         ]}
       />
-      {connection.connected ? (
-        <YourAccountConnected
-          testId="connection"
-          name={connection.name}
-          connectedAs={connection.connected_as}
-          connectUrl={connection.connect_url}
-          line={`Your account is connected: the processes you start reach ${connection.name} as`}
-          consequence={`The processes you start stop at ${connection.name} until you connect an account again.`}
-          onChanged={onChanged}
-        />
-      ) : (
-        <YourAccountConnect
-          testId="connection"
-          name={connection.name}
-          connectUrl={connection.connect_url}
-          reason={`Yours is not connected, so a process you start stops at ${connection.name} and nothing is sent.`}
-        />
-      )}
     </ConnectorDetail>
   );
 }

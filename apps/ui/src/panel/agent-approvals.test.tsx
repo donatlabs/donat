@@ -72,6 +72,17 @@ function largeScreen(): void {
   }));
 }
 
+/**
+ * Approve a call from its row: the row asks first, and the person confirms
+ * in the dialog that names the call.
+ */
+async function approveFromRow(scope: HTMLElement, name: RegExp = /^approve/i): Promise<HTMLElement> {
+  fireEvent.click(within(scope).getByRole('button', { name }));
+  const dialog = await screen.findByTestId('approve-dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+  return dialog;
+}
+
 /** The inbox's table once the engine has answered. */
 async function inboxTable(): Promise<HTMLElement> {
   const inbox = await screen.findByTestId('approvals-inbox');
@@ -123,7 +134,7 @@ describe('ApprovalsScreen, as an approver', () => {
     renderAgent(<ApprovalsScreen />);
     const inbox = await inboxTable();
 
-    fireEvent.click(within(inbox).getByRole('button', { name: /^approve mark_pet_sold/i }));
+    await approveFromRow(inbox, /^approve mark_pet_sold/i);
 
     await screen.findByTestId('approvals-inbox-empty');
     expect(callsOf(sent, 'approve_call').map((call) => call.arguments)).toEqual([{ id: WAITING.id }]);
@@ -212,7 +223,7 @@ describe('ApprovalsScreen, as an approver', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
     await waitFor(() => expect(within(inboxNow()).getByText('900')).toBeTruthy());
 
-    fireEvent.click(within(inboxNow()).getByRole('button', { name: /^approve mark_pet_sold/i }));
+    await approveFromRow(inboxNow(), /^approve mark_pet_sold/i);
 
     await waitFor(() => expect(within(inboxNow()).getByText('420')).toBeTruthy());
     expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled();
@@ -244,7 +255,7 @@ describe('ApprovalsScreen, as an approver', () => {
       },
     });
     renderAgent(<ApprovalsScreen />);
-    fireEvent.click(within(await inboxTable()).getByRole('button', { name: /^approve/i }));
+    await approveFromRow(await inboxTable());
     await waitFor(() =>
       expect(error).toHaveBeenCalledWith('Approved, and the call failed', 'the pet is no longer available'),
     );
@@ -401,6 +412,156 @@ describe('ApprovalsScreen, as an approver', () => {
     expect(await screen.findByTestId('approvals-mine-empty')).toBeTruthy();
   });
 
+  it('asks before an Approve pressed on a row, naming the call and who it runs as', async () => {
+    const { sent } = stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: () => ok({ calls: [WAITING], next: null }),
+        approve_call: () => ok({ id: WAITING.id, status: 'executed' }),
+      },
+    });
+    renderAgent(<ApprovalsScreen />);
+    fireEvent.click(within(await inboxTable()).getByRole('button', { name: /^approve mark_pet_sold/i }));
+    const dialog = await screen.findByTestId('approve-dialog');
+    // Nothing is made until the person confirms.
+    expect(callsOf(sent, 'approve_call')).toEqual([]);
+    expect(dialog.textContent).toContain('Approve and make this call?');
+    expect(dialog.textContent).toMatch(/as the person who asked/);
+    const call = within(dialog).getByTestId('decision-call');
+    expect(call.textContent).toContain('mark_pet_sold');
+    expect(call.textContent).toContain('420');
+    expect(call.textContent).toContain(WAITING.requested_by.subject);
+
+    // Cancel makes nothing.
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByTestId('approve-dialog')).toBeNull());
+    expect(callsOf(sent, 'approve_call')).toEqual([]);
+
+    await approveFromRow(await inboxTable(), /^approve mark_pet_sold/i);
+    await waitFor(() => expect(callsOf(sent, 'approve_call').map((one) => one.arguments)).toEqual([{ id: WAITING.id }]));
+  });
+
+  it('approves in one click from the inspector, where the call is shown whole', async () => {
+    const { sent } = stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: () => ok({ calls: [WAITING], next: null }),
+        approve_call: () => ok({ id: WAITING.id, status: 'executed' }),
+      },
+    });
+    largeScreen();
+    renderAgent(<ApprovalsScreen />);
+    fireEvent.click((await inboxTable()).querySelector('tbody tr')!);
+    const inspector = await screen.findByTestId('approvals-inspector');
+    fireEvent.click(within(inspector).getByRole('button', { name: /^approve/i }));
+    await waitFor(() => expect(callsOf(sent, 'approve_call')).toHaveLength(1));
+    expect(screen.queryByTestId('approve-dialog')).toBeNull();
+  });
+
+  it('reads a call in the inspector summary first: who, when, why, then the reason and the arguments', async () => {
+    stubMcp({
+      tools: [...APPROVER, 'list_calls', 'describe_journal'],
+      calls: {
+        list_pending_calls: () => ok({ calls: [{ ...WAITING, reason: 'The buyer pays cash today' }], next: null }),
+        describe_journal: () => ok({ your_rows: 'shared' }),
+      },
+    });
+    largeScreen();
+    renderAgent(<ApprovalsScreen />, `/?request=${WAITING.id}`);
+    const inspector = await screen.findByTestId('approvals-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('"price": 420'));
+    const text = inspector.textContent ?? '';
+    const order = ['Asked by', 'Waits until', 'Why it waits', 'Reason: The buyer pays cash today', '"price": 420', 'Request id'].map(
+      (part) => text.indexOf(part),
+    );
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    // The requester's recent calls are a link away, for a role that reads them.
+    // Once the journal said the role reads everybody's calls.
+    expect((await within(inspector).findByTestId('approvals-requester-calls')).getAttribute('href')).toBe(
+      `/agent/calls?subject=${WAITING.requested_by.subject}&range=24h`,
+    );
+  });
+
+  it('offers no link to the requester’s calls to a role that reads only its own calls', async () => {
+    const { sent } = stubMcp({
+      tools: [...APPROVER, 'list_calls', 'describe_journal'],
+      calls: {
+        list_pending_calls: () => ok({ calls: [WAITING], next: null }),
+        describe_journal: () => ok({ your_rows: 'own' }),
+      },
+    });
+    largeScreen();
+    renderAgent(<ApprovalsScreen />, `/?request=${WAITING.id}`);
+    const inspector = await screen.findByTestId('approvals-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('"price": 420'));
+    await waitFor(() => expect(callsOf(sent, 'describe_journal')).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(within(inspector).queryByTestId('approvals-requester-calls')).toBeNull();
+  });
+
+  it('offers no link to the requester’s calls to a role that does not read the journal', async () => {
+    stubMcp({ tools: APPROVER, calls: { list_pending_calls: () => ok({ calls: [WAITING], next: null }) } });
+    largeScreen();
+    renderAgent(<ApprovalsScreen />, `/?request=${WAITING.id}`);
+    const inspector = await screen.findByTestId('approvals-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('"price": 420'));
+    expect(within(inspector).queryByTestId('approvals-requester-calls')).toBeNull();
+  });
+
+  it('counts what waits above the inbox, and narrows it to what expires within the hour', async () => {
+    const soon = new Date(Date.now() + 20 * 60_000).toISOString();
+    stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: () =>
+          ok({
+            calls: [
+              { ...WAITING, id: 'first', requested_at: '2026-11-20T10:00:00Z' },
+              { ...WAITING, id: 'soon', arguments: { pet_id: 7, price: 777 }, expires_at: soon },
+            ],
+            next: null,
+          }),
+      },
+    });
+    renderAgent(
+      <>
+        <ApprovalsScreen />
+        <Location />
+      </>,
+    );
+    await inboxTable();
+    const tiles = () => within(screen.getByTestId('approvals-tiles')).getAllByTestId('approvals-tile');
+    await waitFor(() => expect(tiles()[0]!.textContent).toMatch(/^Waiting for you2/));
+    expect(tiles()[1]!.textContent).toBe('Expire within an hour1On this page');
+    expect(tiles()[2]!.textContent).toMatch(/^Waiting longest/);
+    // The soon tile is a warning.
+    expect(tiles()[1]!.querySelector('.text-destructive')).toBeTruthy();
+
+    fireEvent.click(tiles()[1]!);
+    await waitFor(() => expect(at).toBe('/?waits=soon'));
+    await waitFor(() => expect(within(inboxNow()).queryByText('420')).toBeNull());
+    expect(within(inboxNow()).getByText('777')).toBeTruthy();
+    expect(tiles()[1]).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.click(tiles()[0]!);
+    await waitFor(() => expect(at).toBe('/'));
+    expect(within(inboxNow()).getByText('420')).toBeTruthy();
+
+    // The longest-waiting tile opens that call.
+    fireEvent.click(tiles()[2]!);
+    await waitFor(() => expect(at).toBe('/?request=first'));
+  });
+
+  it('says when no call on the page expires within the hour, and shows them all again', async () => {
+    stubMcp({ tools: APPROVER, calls: { list_pending_calls: () => ok({ calls: [WAITING], next: null }) } });
+    renderAgent(<ApprovalsScreen />, '/?waits=soon');
+    const table = await inboxTable();
+    expect(within(table).getByText('No call on this page expires within an hour')).toBeTruthy();
+    fireEvent.click(within(table).getByRole('button', { name: 'Show every call' }));
+    await waitFor(() => expect(within(inboxNow()).getByText('420')).toBeTruthy());
+  });
+
   it('says nothing waits when nothing does', async () => {
     stubMcp({ tools: APPROVER, calls: { list_pending_calls: () => ok({ calls: [], next: null }) } });
     renderAgent(<ApprovalsScreen />);
@@ -414,6 +575,70 @@ describe('ApprovalsScreen, as an approver', () => {
     });
     renderAgent(<ApprovalsScreen />);
     expect((await screen.findByRole('alert')).textContent).toContain('could not read the calls waiting for you');
+  });
+});
+
+describe('ApprovalsScreen, stepping through the inbox', () => {
+  const three = ['first', 'second', 'third'].map((id, index) => ({ ...WAITING, id, arguments: { pet_id: index, price: 100 * (index + 1) } }));
+
+  function Where() {
+    const location = useLocation();
+    return <output data-testid="where">{location.search}</output>;
+  }
+  const where = () => screen.getByTestId('where').textContent;
+
+  it('opens the next call with j and the previous one with k, and stops at either end', async () => {
+    stubMcp({ tools: APPROVER, calls: { list_pending_calls: () => ok({ calls: three, next: null }) } });
+    largeScreen();
+    renderAgent(
+      <>
+        <ApprovalsScreen />
+        <Where />
+      </>,
+      '/?request=first',
+    );
+    await screen.findByTestId('approvals-inspector');
+    await waitFor(() => expect(screen.getByTestId('approvals-inspector').textContent).toContain('"price": 100'));
+    fireEvent.keyDown(window, { key: 'k' });
+    expect(where()).toBe('?request=first');
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => expect(where()).toBe('?request=second'));
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => expect(where()).toBe('?request=third'));
+    fireEvent.keyDown(window, { key: 'j' });
+    expect(where()).toBe('?request=third');
+    fireEvent.keyDown(window, { key: 'k' });
+    await waitFor(() => expect(where()).toBe('?request=second'));
+    // Not while a modifier is held: that is the browser's.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(where()).toBe('?request=second');
+  });
+
+  it('skips a call that was just decided, even while the page still lists it', async () => {
+    // The engine is slow to forget: the page read again still lists `second`.
+    stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: () => ok({ calls: three, next: null }),
+        approve_call: (args) => ok({ id: args.id, status: 'executed' }),
+      },
+    });
+    largeScreen();
+    renderAgent(
+      <>
+        <ApprovalsScreen />
+        <Where />
+      </>,
+    );
+    const table = await inboxTable();
+    await approveFromRow(within(table).getByText('200').closest('tr')!, /^approve/i);
+    await waitFor(() => expect(screen.queryByTestId('approve-dialog')).toBeNull());
+    // The inbox is read again after the decision: wait for the row to be back
+    // on screen, not for the read to have happened by the next line.
+    fireEvent.click(await waitFor(() => within(inboxNow()).getByText('100')));
+    await waitFor(() => expect(where()).toBe('?request=first'));
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => expect(where()).toBe('?request=third'));
   });
 });
 

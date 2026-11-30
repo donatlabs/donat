@@ -51,6 +51,45 @@ tests:
       - sql: SELECT count(*)::int AS events FROM donat.auth_event
         expect: [{ events: 0 }]
 
+  # The panel's journal search: an address somebody typed (a refused sign-in
+  # carries only that), or the person an event is about, by address or name.
+  - name: the operator finds events by the person they are about, or by the address typed
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_alias, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'Ada Lovelace', 'operator')
+      - sql: >-
+          INSERT INTO donat.auth_event (kind, user_id, email, at) VALUES
+          ('sign_in', 'user-ada', NULL, '2026-11-02T09:00:00Z'),
+          ('sign_in_failed', NULL, 'ada@example.test', '2026-11-03T09:00:00Z'),
+          ('sign_in', 'user-gone', NULL, '2026-11-04T09:00:00Z')
+      - as: { role: operator, user: user-operator }
+      - graphql: >-
+          { donat_auth_event(
+              where: { _or: [ { email: { _ilike: "%lovelace%" } }, { user: { _or: [ { user_email: { _ilike: "%lovelace%" } }, { user_alias: { _ilike: "%lovelace%" } } ] } } ] },
+              order_by: { at: asc }
+            ) { kind user_id user { user_email } } }
+        expect:
+          data:
+            donat_auth_event:
+              - { kind: sign_in, user_id: user-ada, user: { user_email: ada@example.test } }
+      - graphql: >-
+          { donat_auth_event(
+              where: { _or: [ { email: { _ilike: "%ada@%" } }, { user: { user_email: { _ilike: "%ada@%" } } } ] },
+              order_by: { at: asc }
+            ) { kind email user { user_email } } }
+        expect:
+          data:
+            donat_auth_event:
+              - { kind: sign_in, email: null, user: { user_email: ada@example.test } }
+              - { kind: sign_in_failed, email: ada@example.test, user: null }
+      # An event outlives its person: their row is gone, the event stays.
+      - graphql: '{ donat_auth_event(where: {user_id: {_eq: "user-gone"}}) { kind user { user_email } } }'
+        expect:
+          data:
+            donat_auth_event:
+              - { kind: sign_in, user: null }
+
   - name: nobody else sees the journal at all
     steps:
       - sql: >-

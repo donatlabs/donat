@@ -1,7 +1,7 @@
 //! `DONAT_METADATA_ENV_PREFIX`: what a declaration may name in the
 //! environment, when the deployment serves metadata it did not write.
 //!
-//! Donat-owned cases (ADR platform/008). Without the variable nothing
+//! Donat-owned cases (ADR platform/009). Without the variable nothing
 //! changes. With it, `validate` and `serve` refuse — in the same words,
 //! naming the path — a declaration that reads a variable outside the prefix,
 //! or spells a connection string out; the deployment's own database stays
