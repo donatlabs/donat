@@ -34,7 +34,29 @@ export interface Stand {
   resources: StandResource[];
 }
 
-/** One registry resource together with how it reaches the engine. */
+/**
+ * A condition on a list, in the framework's filter shape: a field compared
+ * with a value, or several of them joined. What a status option or a link to
+ * a filtered list asks the engine for.
+ */
+export type ListFilter =
+  | { field: string; op: string; value?: unknown }
+  | { and: ListFilter[] }
+  | { or: ListFilter[] }
+  | { not: ListFilter };
+
+/** One state a person can filter a list by: its badge, and the condition that finds it. */
+export interface StatusOption {
+  label: string;
+  tone: StatusTone;
+  /**
+   * The rows in this state. `now` is the moment the option was picked, for a
+   * state that depends on the clock ("Expired": not accepted, and its
+   * `expires_at` before now).
+   */
+  where: (now: Date) => ListFilter;
+}
+
 /**
  * How a record of a resource is presented: what names it, what sits under
  * the name, its state at a glance, and the few facts worth a tile. Read by the
@@ -49,6 +71,43 @@ export interface Presentation {
   description?: string;
   /** One sentence in the create dialog: what making one does. */
   createDescription?: string;
+  /**
+   * One sentence in the list's empty state: where these records come from
+   * ("The engine writes an entry at every sign-in"). Said for a resource
+   * nobody here creates as much as for one they do.
+   */
+  emptyDescription?: string;
+  /**
+   * What deleting one does, in a sentence or two, said in the confirmation
+   * before it ("They can no longer sign in, and every session they hold
+   * ends."). The screens add that it cannot be undone.
+   */
+  deleteDescription?: string;
+  /**
+   * Deleting one asks the person to type its name first: for records whose
+   * loss somebody feels — a person's account.
+   */
+  typeToDelete?: boolean;
+  /**
+   * How the list is laid out: `table` (table-1, the default), or `activity`
+   * (list-2) — a feed grouped by day, for records that are events in time
+   * and are read rather than worked on. `activity` needs `at`.
+   */
+  layout?: 'table' | 'activity';
+  /** With `layout: 'activity'`: the field holding when each record happened. */
+  at?: string;
+  /**
+   * Something made once and shown once, right after the record is created —
+   * settings-8's "Copy your new key now": the record's page is not where the
+   * person needs to be next, the value is (an invitation's link).
+   */
+  created?: {
+    title: string;
+    description: string;
+    /** What the value is, for the copy button: "invitation link". */
+    label: string;
+    value: (record: Record<string, unknown>) => string;
+  };
   /** The field that names a record; falls back to the display field. */
   title?: string;
   /** A second line under the name (an email under a person's name). */
@@ -73,6 +132,11 @@ export interface Presentation {
      */
     covers?: string[];
     of: (record: Record<string, unknown>) => { label: string; tone: StatusTone };
+    /**
+     * The states a person can filter the list by: table-1's Status facet.
+     * Omitted, the status is shown and not filtered by.
+     */
+    options?: StatusOption[];
   };
   /** Fields shown as summary tiles at the top of the record page. */
   highlights?: string[];
@@ -85,6 +149,7 @@ export interface Presentation {
  */
 export type StatusTone = 'positive' | 'neutral' | 'waiting' | 'negative' | 'info';
 
+/** One registry resource together with how it reaches the engine. */
 export interface StandResource {
   definition: any;
   name: string;
@@ -149,6 +214,7 @@ export function usersResource(users: StandUsers): StandResource {
       title: nameField,
       ...(emailField ? { subtitle: emailField } : {}),
       avatar: true,
+      typeToDelete: true,
     },
     definition: defineResource('users', {
       basePath: '/users',
@@ -156,7 +222,7 @@ export function usersResource(users: StandUsers): StandResource {
       displayField: nameField,
       fields: (f) => {
         const fields: Record<string, unknown> = {
-          id: f.string({ system: true, label: 'ID' }),
+          id: f.string({ system: true, label: 'ID', meta: { kind: 'id' } }),
           [nameField]: f.string({ label: 'Name' }),
         };
         // An email, declared as one: the form then refuses `dawdaw` here

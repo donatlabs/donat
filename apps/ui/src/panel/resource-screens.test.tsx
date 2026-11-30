@@ -1,0 +1,423 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter, useLocation } from 'react-router';
+import { deserializeResourceState } from '@refinest/react';
+import { AppRoutes } from '../app';
+import { Providers } from '../components/providers';
+import { standsFromEnv } from '../stands';
+import { EVENTS as JOURNAL_EVENTS } from '../stands/people';
+import type { StatusOption } from '../stands/types';
+import { MASK } from './ids';
+import { dayLabel, sameCondition, statusSelection, withStatus } from './resource-list';
+import { fieldMeta } from './resource-meta';
+
+/**
+ * The data screens — a resource's list, its record, the create and edit
+ * dialogs — over the engine's own people (`stands/people.ts`), against a
+ * stubbed engine that remembers what it was asked.
+ */
+
+const NOW = new Date();
+const YESTERDAY = new Date(NOW.getTime() - 24 * 60 * 60 * 1000);
+
+const ADA = {
+  id: 'u-ada',
+  user_id: 'u-ada',
+  user_email: 'ada@example.test',
+  user_alias: 'Ada Lovelace',
+  user_role: 'support',
+  tenant_id: null,
+  blocked: false,
+  created_at: '2026-11-28T10:00:00Z',
+};
+const GRACE = { ...ADA, id: 'u-grace', user_id: 'u-grace', user_email: 'grace@example.test', user_alias: 'Grace Hopper' };
+
+const INVITATION = {
+  id: '3f0c9a52-0d0e-4a57-9d6e-6f3b1f2a7c11',
+  user_id: 'u-ada',
+  purpose: 'recovery',
+  expires_at: '2099-12-05T10:00:00Z',
+  accepted_at: null,
+  created_at: '2026-11-28T10:00:00Z',
+};
+
+const EVENTS = [
+  { id: 2, event_id: 2, at: NOW.toISOString(), kind: 'sign_in', user_id: 'u-ada', email: 'ada@example.test', address: '10.0.0.1' },
+  { id: 1, event_id: 1, at: YESTERDAY.toISOString(), kind: 'key_revoked', user_id: 'u-ada', email: null, address: null },
+  { id: 3, event_id: 3, at: YESTERDAY.toISOString(), kind: 'sign_in_failed', user_id: null, email: 'nobody@example.test', address: '10.0.0.9' },
+];
+
+interface Sent {
+  query: string;
+  variables: Record<string, unknown>;
+}
+
+function Where(): React.ReactElement {
+  const location = useLocation();
+  return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
+}
+
+function mount(
+  path: string,
+  {
+    users = [ADA, GRACE] as Record<string, unknown>[],
+    events = EVENTS as Record<string, unknown>[],
+    found = true,
+  }: { users?: Record<string, unknown>[]; events?: Record<string, unknown>[]; found?: boolean } = {},
+) {
+  const sent: Sent[] = [];
+  const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (url.includes('/auth/session')) {
+      return json({
+        authenticated: true,
+        role: 'support',
+        roles: ['support'],
+        user: { id: 'u-olive', email: 'olive@example.test', name: 'Olive Operator', password: true },
+      });
+    }
+    if (url.includes('/auth/providers')) return json({ password: true, signup: false, password_min_length: 12, sso: [] });
+    const body = JSON.parse((init?.body as string) ?? '{}') as Sent;
+    sent.push(body);
+    const { query = '', variables = {} } = body;
+    if (query.includes('_aggregate')) return json({ data: { meta: { aggregate: { count: events.length } } } });
+    const byId = (rows: Record<string, unknown>[]) => (found ? (rows.find((row) => row.id === variables.id) ?? null) : null);
+    const data = query.includes('delete_donat_auth_user_by_pk(')
+      ? { item: byId(users) }
+      : query.includes('insert_donat_auth_invitation_one(')
+        ? { item: { ...INVITATION, id: 'new-invitation-id', purpose: 'invitation' } }
+        : query.includes('update_donat_auth_user_by_pk(')
+          ? { item: ADA }
+          : query.includes('donat_auth_user_by_pk(')
+            ? { item: byId(users) }
+            : query.includes('donat_auth_invitation_by_pk(')
+              ? { item: found ? INVITATION : null }
+              : query.includes('donat_auth_event_by_pk(')
+                ? { item: found ? EVENTS[0] : null }
+                : query.includes('donat_auth_invitation(')
+                  ? { items: [INVITATION] }
+                  : query.includes('donat_auth_event(')
+                    ? { items: events }
+                    : query.includes('donat_auth_user(')
+                      ? { items: query.includes('_in') && Array.isArray(variables.ids) ? users.filter((u) => (variables.ids as unknown[]).includes(u.id)) : users }
+                      : { items: [] };
+    return json({ data });
+  });
+  vi.stubGlobal('fetch', fetchStub);
+  const platform = standsFromEnv(undefined, { graphqlUrl: '/v1/graphql', role: 'support' });
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <Providers stands={platform}>
+        <AppRoutes />
+        <Where />
+      </Providers>
+    </MemoryRouter>,
+  );
+  return sent;
+}
+
+const location = () => screen.getByTestId('location').textContent ?? '';
+
+/** Base UI opens a menu on a pointer press, not on a synthetic click alone. */
+function openMenu(trigger: HTMLElement): void {
+  fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' });
+  fireEvent.mouseDown(trigger, { button: 0 });
+  fireEvent.click(trigger);
+}
+
+/** The desktop table (the phone list holds the same rows, hidden by CSS). */
+async function table(): Promise<HTMLElement> {
+  const frame = await screen.findByTestId('resource-table', undefined, { timeout: 5000 });
+  return frame.querySelector('table') as HTMLElement;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('a list a role only reads (the sign-in journal)', () => {
+  it('is laid out as an activity feed by day, with nothing to select', async () => {
+    mount('/journal');
+    const feed = await screen.findByTestId('activity', undefined, { timeout: 5000 });
+    await waitFor(() => expect(within(feed).getByText('Signed in')).toBeDefined());
+    expect(within(feed).getByRole('region', { name: 'Today' })).toBeDefined();
+    expect(within(feed).getByRole('region', { name: 'Yesterday' })).toBeDefined();
+    expect(within(feed).getByText('Access key revoked')).toBeDefined();
+    // A refusal for an address nobody has names the address that was typed.
+    expect(within(feed).getByText('Sign-in refused').closest('li')?.textContent).toContain('nobody@example.test');
+    // No delete, so no selection and no bulk bar; no row menu that only opens.
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /actions for/i })).toBeNull();
+  });
+
+  it('filters by what happened, through the kinds the stand declares', async () => {
+    const sent = mount('/journal');
+    const facet = await screen.findByRole('button', { name: /^what happened$/i }, { timeout: 5000 });
+    openMenu(facet);
+    fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: 'Sign-in refused' }));
+    await waitFor(() => {
+      const asked = sent.filter((body) => (body.query ?? '').includes('donat_auth_event(')).at(-1);
+      expect(asked?.variables.where).toEqual({ kind: { _in: ['sign_in_failed'] } });
+    });
+  });
+
+  it('says where its entries come from when there are none', async () => {
+    mount('/journal', { events: [] });
+    await waitFor(() => expect(screen.getByText('No sign-in journal yet')).toBeDefined(), { timeout: 5000 });
+    expect(screen.getByText(/The engine writes an entry at every sign-in/)).toBeDefined();
+  });
+});
+
+describe('a list a role manages (users)', () => {
+  it('selects rows only where there is a bulk action, with table-1’s minus for some of a page', async () => {
+    mount('/users');
+    const frame = await table();
+    await waitFor(() => expect(within(frame).getByText('Ada Lovelace')).toBeDefined(), { timeout: 5000 });
+    fireEvent.click(within(frame).getByRole('checkbox', { name: 'Select Ada Lovelace' }));
+    await waitFor(() => expect(screen.getByRole('region', { name: 'Bulk actions' })).toBeDefined());
+    expect(screen.getByTestId('select-page-some')).toBeDefined();
+    expect(screen.getByTestId('list-pager').textContent).toContain('1 of 2 on this page selected');
+  });
+
+  it('drops the selection when the page changes', async () => {
+    mount('/users?users.size=2');
+    const frame = await table();
+    await waitFor(() => expect(within(frame).getByText('Ada Lovelace')).toBeDefined(), { timeout: 5000 });
+    fireEvent.click(within(frame).getByRole('checkbox', { name: 'Select Ada Lovelace' }));
+    await waitFor(() => expect(screen.getByRole('region', { name: 'Bulk actions' })).toBeDefined());
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Bulk actions' })).toBeNull());
+  });
+
+  it('offers Open, Edit, Copy ID and — last, after a separator — Delete in the row menu', async () => {
+    mount('/users');
+    const frame = await table();
+    const trigger = await within(frame).findByRole('button', { name: 'Actions for Ada Lovelace' }, { timeout: 5000 });
+    openMenu(trigger);
+    const items = await screen.findAllByRole('menuitem');
+    expect(items.map((item) => item.textContent)).toEqual(['Open', 'Edit', 'Copy ID', 'Delete user']);
+  });
+
+  it('asks for the name typed before deleting a person, and says what deleting does', async () => {
+    const sent = mount('/users');
+    const frame = await table();
+    openMenu(await within(frame).findByRole('button', { name: 'Actions for Ada Lovelace' }, { timeout: 5000 }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete user' }));
+    const dialog = await screen.findByTestId('delete-dialog');
+    expect(dialog.textContent).toContain('they can no longer sign in');
+    expect(dialog.textContent).toContain('This cannot be undone.');
+    const action = within(dialog).getByRole('button', { name: 'Delete user' });
+    expect(action).toBeDisabled();
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'Ada Lovelace' } });
+    expect(action).not.toBeDisabled();
+    fireEvent.click(action);
+    await waitFor(() =>
+      expect(sent.some((body) => (body.query ?? '').includes('delete_donat_auth_user_by_pk(') && body.variables.id === 'u-ada')).toBe(true),
+    );
+  });
+
+  it('lists what a bulk delete removes', async () => {
+    mount('/users');
+    const frame = await table();
+    await waitFor(() => expect(within(frame).getByText('Grace Hopper')).toBeDefined(), { timeout: 5000 });
+    fireEvent.click(within(frame).getByRole('checkbox', { name: 'Select every row on this page' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByTestId('delete-dialog');
+    const doomed = within(dialog).getByRole('list', { name: 'The users to delete' });
+    expect(within(doomed).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Ada Lovelace', 'Grace Hopper']);
+    expect(within(dialog).getByRole('button', { name: 'Delete 2 users' })).toBeDisabled();
+    expect(dialog.textContent).toContain('2 users');
+  });
+});
+
+describe('a list on a phone (invitations)', () => {
+  it('keeps the columns the stand requires as a line under the name', async () => {
+    mount('/invitations');
+    const facts = await screen.findAllByTestId('row-facts', undefined, { timeout: 5000 });
+    expect(facts[0]?.textContent).toContain('Expires');
+    // The purpose is said in words under the person, not as its code.
+    await waitFor(() => expect(screen.getAllByText('Password recovery').length).toBeGreaterThan(0));
+    expect(screen.queryByText('recovery')).toBeNull();
+  });
+
+  it('filters by a declared status, as the condition that state is', async () => {
+    const sent = mount('/invitations');
+    openMenu(await screen.findByRole('button', { name: /^status$/i }, { timeout: 5000 }));
+    fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: 'Accepted' }));
+    await waitFor(() => {
+      const asked = sent.filter((body) => (body.query ?? '').includes('donat_auth_invitation(')).at(-1);
+      expect(asked?.variables.where).toEqual({ accepted_at: { _is_null: false } });
+    });
+  });
+
+  it('names the record a list is filtered to, and lets the filter go', async () => {
+    const href = (await import('./resource-show')).filteredListHref('/invitations', 'invitations', {
+      field: 'user_id',
+      op: 'eq',
+      value: 'u-ada',
+    });
+    const sent = mount(href);
+    const chip = await screen.findByRole('button', { name: /stop showing only those for this for/i }, { timeout: 5000 });
+    await waitFor(() => expect(chip.textContent).toContain('ada@example.test'));
+    await waitFor(() => {
+      const asked = sent.filter((body) => (body.query ?? '').includes('donat_auth_invitation(')).at(-1);
+      expect(asked?.variables.where).toEqual({ user_id: { _eq: 'u-ada' } });
+    });
+    fireEvent.click(chip);
+    await waitFor(() => expect(location()).toBe('/invitations'));
+  });
+});
+
+describe('a record', () => {
+  it('keeps Delete and Copy ID under More, one Edit label, and the details once', async () => {
+    mount('/users/u-ada');
+    const more = await screen.findByRole('button', { name: 'More actions' }, { timeout: 5000 });
+    expect(screen.queryByRole('button', { name: /^delete/i })).toBeNull();
+    expect(screen.queryByText('Change')).toBeNull();
+    // The header's Edit and the details' pencil are both called Edit.
+    expect(screen.getAllByRole('link', { name: 'Edit' }).length).toBe(2);
+    // On a phone the details are a tab, not a second card in the overview.
+    expect(screen.getAllByRole('heading', { name: 'Details' })).toHaveLength(1);
+    openMenu(more);
+    const items = await screen.findAllByRole('menuitem');
+    expect(items.map((item) => item.textContent)).toEqual(['Copy ID', 'Delete user']);
+  });
+
+  it('masks an invitation’s id, which is its secret', async () => {
+    mount(`/invitations/${INVITATION.id}`);
+    await screen.findByRole('button', { name: 'Show invitation' }, { timeout: 5000 });
+    expect(screen.queryByText(INVITATION.id)).toBeNull();
+    expect(screen.getAllByText(MASK).length).toBeGreaterThan(0);
+    // Who it is for is a person — avatar, name, address — leading to their record.
+    const person = await screen.findAllByRole('link', { name: 'Ada Lovelace' });
+    expect(person[0]?.getAttribute('href')).toBe('/users/u-ada');
+    expect(screen.getAllByText('AL').length).toBeGreaterThan(0);
+  });
+
+  it('gives a user’s id to copy, whole', async () => {
+    mount('/users/u-ada');
+    await screen.findByRole('button', { name: 'More actions' }, { timeout: 5000 });
+    expect(screen.getAllByRole('button', { name: 'Copy user id' }).length).toBeGreaterThan(0);
+  });
+
+  it('links its related card to the list filtered by it, and opens a related row on click', async () => {
+    mount('/users/u-ada');
+    const card = await screen.findByTestId('related-invitations', undefined, { timeout: 5000 });
+    const viewAll = await within(card).findByRole('link', { name: 'View all' });
+    const url = new URL(viewAll.getAttribute('href') ?? '', 'http://panel.test');
+    expect(url.pathname).toBe('/invitations');
+    const state = deserializeResourceState(url.searchParams, {
+      resource: 'invitations',
+      defaults: { filters: [], sort: [], page: 1, pageSize: 10, search: '', visibleColumns: null },
+    });
+    expect(state.filters).toEqual([{ field: 'user_id', op: 'eq', value: 'u-ada' }]);
+    const row = within(card).getByText('Password recovery').closest('tr') as HTMLElement;
+    fireEvent.click(row);
+    await waitFor(() => expect(location()).toBe(`/invitations/${INVITATION.id}`));
+  });
+
+  it('says a record that is not there is not there, with a way back', async () => {
+    mount('/users/u-nobody', { found: false });
+    const missing = await screen.findByTestId('not-found', undefined, { timeout: 5000 });
+    expect(missing.textContent).toContain('No such user');
+    expect(within(missing).getByRole('link', { name: 'Back to users' }).getAttribute('href')).toBe('/users');
+  });
+
+  it('shows a skeleton of itself while it loads', async () => {
+    mount('/users/u-ada');
+    expect(await screen.findByTestId('record-loading')).toBeDefined();
+  });
+});
+
+describe('making and changing a record', () => {
+  it('returns to the record after a save', async () => {
+    mount('/users/u-ada/edit');
+    await waitFor(() => expect(screen.getByLabelText(/^role/i)).toBeDefined(), { timeout: 5000 });
+    fireEvent.change(screen.getByLabelText(/^role/i), { target: { value: 'auditor' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => expect(location()).toBe('/users/u-ada'));
+  });
+
+  it('shows a new invitation’s link once, to copy, instead of sending the person to the record', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    mount('/users/u-ada');
+    fireEvent.click(await screen.findByRole('button', { name: /new invitation/i }, { timeout: 5000 }));
+    fireEvent.click(await screen.findByRole('button', { name: /^create$/i }));
+    const shown = await screen.findByTestId('created-value');
+    expect(shown.textContent).toContain(`${window.location.origin}/invitation/new-invitation-id`);
+    fireEvent.click(within(shown).getByRole('button', { name: 'Copy the invitation link' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/invitation/new-invitation-id`));
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await waitFor(() => expect(screen.queryByTestId('created-value')).toBeNull());
+    expect(location()).toBe('/users/u-ada');
+  });
+});
+
+describe('an address nothing answers', () => {
+  it('is a page that says so, with a way back', async () => {
+    mount('/nowhere');
+    const missing = await screen.findByTestId('not-found', undefined, { timeout: 5000 });
+    expect(missing.textContent).toContain('No such page');
+  });
+});
+
+describe('the declarations the screens read', () => {
+  const OPTIONS: StatusOption[] = [
+    {
+      label: 'Waiting',
+      tone: 'waiting',
+      where: (now) => ({ and: [{ field: 'accepted_at', op: 'isNull' }, { field: 'expires_at', op: 'gte', value: now.toISOString() }] }),
+    },
+    { label: 'Accepted', tone: 'positive', where: () => ({ field: 'accepted_at', op: 'isNotNull' }) },
+    {
+      label: 'Expired',
+      tone: 'neutral',
+      where: (now) => ({ and: [{ field: 'accepted_at', op: 'isNull' }, { field: 'expires_at', op: 'lt', value: now.toISOString() }] }),
+    },
+  ];
+
+  it('knows a status picked yesterday as the same status today', () => {
+    const picked = withStatus([], OPTIONS, [2, 0], new Date('2026-11-29T08:00:00Z'));
+    expect(statusSelection(picked, OPTIONS)).toEqual({ at: 0, picked: [0, 2] });
+    // Waiting and Expired differ only by the comparison, which is not a moment.
+    expect(sameCondition(OPTIONS[0]!.where(new Date()), OPTIONS[2]!.where(new Date()))).toBe(false);
+    expect(withStatus(picked, OPTIONS, [])).toEqual([]);
+  });
+
+  it('keeps the other filters when the status changes', () => {
+    const other = { field: 'user_id', op: 'eq', value: 'u-ada' };
+    const next = withStatus([other], OPTIONS, [1]);
+    expect(next).toEqual([other, { or: [{ field: 'accepted_at', op: 'isNotNull' }] }]);
+  });
+
+  it('reads declared id, secret and option fields', () => {
+    expect(fieldMeta('id', { kind: 'string', meta: { kind: 'secret' } }).kind).toBe('secret');
+    expect(fieldMeta('user_id', { kind: 'string', meta: { kind: 'id' } }).kind).toBe('id');
+    // Only a string can be declared one: a relation stays a relation.
+    expect(fieldMeta('user_id', { kind: 'relation', meta: { kind: 'id', to: 'users' } }).kind).toBe('relation');
+    expect(fieldMeta('purpose', { kind: 'string', meta: { options: { recovery: 'Password recovery', n: 1 } } }).options).toEqual({
+      recovery: 'Password recovery',
+    });
+  });
+
+  it('reads a routine journal event as information, never as a failure', () => {
+    for (const routine of ['sign_out_everywhere', 'application_ended', 'key_rotated', 'key_revoked', 'upstream_disconnected']) {
+      expect(JOURNAL_EVENTS[routine]?.tone).toBe('info');
+    }
+    expect(JOURNAL_EVENTS.sign_in_failed?.tone).toBe('negative');
+  });
+
+  it('heads a day of activity Today, Yesterday, or with its date', () => {
+    const now = new Date(2026, 10, 30, 12);
+    expect(dayLabel(new Date(2026, 10, 30, 1), now)).toBe('Today');
+    expect(dayLabel(new Date(2026, 10, 29, 23), now)).toBe('Yesterday');
+    expect(dayLabel(new Date(2026, 10, 20, 9), now)).not.toMatch(/Today|Yesterday/);
+  });
+});
+
+

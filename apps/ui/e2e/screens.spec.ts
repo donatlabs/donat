@@ -68,9 +68,14 @@ test('a person can be made, opened and removed again', async ({ page }) => {
     await expect(page.getByText(email).first()).toBeVisible({ timeout: 30_000 });
 
     await page.getByText(email).first().click();
-    await page.getByRole('button', { name: /^delete$/i }).first().click();
-    const confirm = page.getByRole('button', { name: /^(delete|confirm|yes)$/i }).last();
-    if (await confirm.count()) await confirm.click();
+    // Delete is under the record's More menu (view-4), and a person's
+    // account asks for their name typed before it goes.
+    await page.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Delete user' }).click();
+    const dialog = page.getByTestId('delete-dialog');
+    await dialog.getByRole('textbox').fill('E2E Lifecycle');
+    await dialog.getByRole('button', { name: 'Delete user' }).click();
+    await page.waitForURL(/\/users$/, { timeout: 30_000 });
 
     await page.goto('/users');
     await expect(page.getByText(email)).toHaveCount(0, { timeout: 30_000 });

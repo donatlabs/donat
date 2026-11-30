@@ -153,10 +153,12 @@ test('the journal shows a refused sign-in, with the address that was typed, to t
   await signIn(page);
   await page.goto('/journal');
   await expect(page.getByRole('heading', { name: /sign-in journal/i })).toBeVisible();
-  const row = page.getByRole('row').filter({ hasText: guessed });
-  await expect(row).toContainText(/sign-in refused/i, { timeout: 30_000 });
+  // The journal is an activity feed (list-2): an entry per event, by day.
+  const feed = page.getByTestId('activity');
+  const entry = feed.getByRole('listitem').filter({ hasText: guessed });
+  await expect(entry).toContainText(/sign-in refused/i, { timeout: 30_000 });
   // The operator's own sign-in is there too.
-  await expect(page.getByRole('row').filter({ hasText: /signed in/i }).first()).toBeVisible();
+  await expect(feed.getByRole('listitem').filter({ hasText: /signed in/i }).first()).toBeVisible();
   // Read-only: the engine writes it, nobody changes it.
   await expect(page.getByRole('link', { name: /new event/i })).toHaveCount(0);
 });

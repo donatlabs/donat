@@ -1,5 +1,6 @@
 import type { ReactElement } from 'react';
 import { useRelatedRecord } from '@refinest/react';
+import { Link } from 'react-router';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useStand } from '../stands/stand-context';
 import type { StandResource } from '../stands/types';
@@ -18,10 +19,13 @@ import { RecordAvatar } from './presentation';
 export function PersonCell({
   subject,
   role,
+  href,
   testId,
 }: {
   subject: string | null | undefined;
   role?: string | null;
+  /** The person's record, when the name should lead to it (a record's details). */
+  href?: string;
   testId?: string;
 }): ReactElement {
   const { stand } = useStand();
@@ -34,7 +38,7 @@ export function PersonCell({
     );
   }
   if (!people) return <RoleAndSubject subject={subject} role={role} testId={testId} />;
-  return <ResolvedPerson people={people} subject={subject} role={role} testId={testId} />;
+  return <ResolvedPerson people={people} subject={subject} role={role} href={href} testId={testId} />;
 }
 
 function RoleAndSubject({
@@ -60,11 +64,13 @@ function ResolvedPerson({
   people,
   subject,
   role,
+  href,
   testId,
 }: {
   people: StandResource;
   subject: string;
   role?: string | null;
+  href?: string;
   testId?: string;
 }): ReactElement {
   const { record, isLoading, error } = useRelatedRecord(people.name, subject);
@@ -81,7 +87,13 @@ function ResolvedPerson({
     <span className="flex min-w-0 items-center gap-3" data-testid={testId} title={subject}>
       <RecordAvatar name={name} />
       <span className="flex min-w-0 flex-col">
-        <span className="truncate font-medium">{name}</span>
+        {href ? (
+          <Link to={href} className="truncate font-medium hover:underline hover:underline-offset-4">
+            {name}
+          </Link>
+        ) : (
+          <span className="truncate font-medium">{name}</span>
+        )}
         <span className="truncate text-xs text-muted-foreground">
           {[address !== name ? address : undefined, role].filter(Boolean).join(' · ')}
         </span>

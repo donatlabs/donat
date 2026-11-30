@@ -63,6 +63,10 @@ export interface TableEmpty {
 function fromInside(event: MouseEvent | KeyboardEvent): boolean {
   const target = event.target as HTMLElement | null;
   const row = event.currentTarget as HTMLElement;
+  // React carries an event out of a portal to the component that opened it:
+  // a click in a row menu's popup, or in a dialog it opened, reaches the row
+  // without ever being inside it. It is that menu's, never the row's.
+  if (target && !row.contains(target)) return true;
   const control = target?.closest('a, button, input, select, textarea, label, [role="menuitem"], [role="checkbox"]');
   return Boolean(control && control !== row && row.contains(control));
 }
@@ -111,6 +115,7 @@ export function DataTable<T>({
   empty,
   onRowClick,
   selectedKey,
+  isRowSelected,
   phoneRow,
   label,
   testId,
@@ -125,6 +130,8 @@ export function DataTable<T>({
   onRowClick?: (row: T) => void;
   /** The row whose detail is open. */
   selectedKey?: string | null;
+  /** Rows picked for a bulk action (table-1's checkboxes): drawn selected, like the open one. */
+  isRowSelected?: (row: T) => boolean;
   /** The phone list's row, when the column slots do not say it. */
   phoneRow?: (row: T) => ReactNode;
   /** The table's accessible name. */
@@ -177,7 +184,7 @@ export function DataTable<T>({
               ? list.map((row) => {
                   const key = rowKey(row);
                   const handlers = rowHandlers(row, onRowClick);
-                  const selected = selectedKey !== undefined && selectedKey === key;
+                  const selected = (selectedKey !== undefined && selectedKey === key) || Boolean(isRowSelected?.(row));
                   return (
                     <TableRow
                       key={key}
@@ -216,7 +223,7 @@ export function DataTable<T>({
           ? list.map((row) => {
               const key = rowKey(row);
               const handlers = rowHandlers(row, onRowClick);
-              const selected = selectedKey !== undefined && selectedKey === key;
+              const selected = (selectedKey !== undefined && selectedKey === key) || Boolean(isRowSelected?.(row));
               return (
                 <li
                   key={key}

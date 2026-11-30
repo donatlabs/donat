@@ -9,7 +9,7 @@ import {
   type ResourceDef,
   type RouteDescriptor,
 } from '@refinest/core';
-import { useAction, useDataRuntime } from '@refinest/react';
+import { useAction, useApp, useDataRuntime, useDeleteOne } from '@refinest/react';
 import {
   CopyIcon,
   DownloadIcon,
@@ -17,11 +17,15 @@ import {
   MailIcon,
   RefreshCwIcon,
   SendIcon,
+  Trash2Icon,
   type LucideIcon,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
-import { notify } from './notify';
+import { ConfirmDialog } from './confirm';
+import { failureMessage, notify } from './notify';
+import { usePresentation } from './presentation';
+import { pluralLabel, singularLabel } from './resource-meta';
 
 /**
  * Registry actions — the buttons a stand declares on a record (`actions.item`
@@ -184,15 +188,17 @@ export function ActionButton({
   resource,
   action,
   record,
+  className,
 }: {
   resource: string;
   action: ItemAction;
   record: Record<string, unknown>;
+  className?: string;
 }): ReactElement {
   const { run, isRunning } = useRun(resource, action, record);
   const Icon = action.icon ? ACTION_ICONS[action.icon] : undefined;
   return (
-    <Button variant="outline" disabled={isRunning} onClick={() => void run()}>
+    <Button variant="outline" className={className} disabled={isRunning} onClick={() => void run()}>
       {Icon ? <Icon data-icon="inline-start" /> : null}
       {action.label ?? action.name}
     </Button>
@@ -216,5 +222,124 @@ export function ActionMenuItem({
       {Icon ? <Icon /> : null}
       {action.label ?? action.name}
     </DropdownMenuItem>
+  );
+}
+
+/**
+ * "Copy ID" in a row's or a record's menu: table-1's row-menu "Copy". The
+ * key whole, to the clipboard; a page with no clipboard shows it to copy by
+ * hand.
+ */
+export function CopyIdMenuItem({ value, label = 'ID' }: { value: string; label?: string }): ReactElement {
+  return (
+    <DropdownMenuItem
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(value);
+          notify.success(`${label} copied`);
+        } catch {
+          notify.info('Copy this', value);
+        }
+      }}
+    >
+      <CopyIcon />
+      Copy {label}
+    </DropdownMenuItem>
+  );
+}
+
+/** "Delete user" as the last item of a menu, after a separator the caller draws: table-1's destructive row item. */
+export function DeleteMenuItem({ single, onSelect }: { single: string; onSelect: () => void }): ReactElement {
+  return (
+    <DropdownMenuItem variant="destructive" onClick={onSelect}>
+      <Trash2Icon />
+      Delete {single.toLowerCase()}
+    </DropdownMenuItem>
+  );
+}
+
+/** One record a delete is about: its key and the name a person knows it by. */
+export interface Doomed {
+  id: string;
+  name: string;
+}
+
+/**
+ * Asking before records are deleted — dialog-1's destructive panel through
+ * `ConfirmDialog`: the action labelled with what goes ("Delete user",
+ * "Delete 3 users"), the stand's declared `deleteDescription` saying what
+ * that does, and for several the list of what is deleted. A resource that
+ * declares `typeToDelete` (a person's account) asks for the name typed — or,
+ * for several, how many.
+ *
+ * One delete at a time: the engine answers each under the role's own
+ * permission, and a refusal stops there with the rest untouched, said inside
+ * the dialog with how many went before it.
+ */
+export function DeleteRecordsDialog({
+  resource,
+  records,
+  open,
+  onOpenChange,
+  onDeleted,
+}: {
+  resource: string;
+  records: Doomed[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** After the records are deleted — or some of them, before a refusal: `count`. */
+  onDeleted: (count: number) => void;
+}): ReactElement {
+  const app = useApp();
+  const def = app.registry.get(resource);
+  const presentation = usePresentation(resource);
+  const { mutateAsync: deleteOne } = useDeleteOne(resource);
+  const single = singularLabel(def, resource).toLowerCase();
+  const plural = pluralLabel(def, resource).toLowerCase();
+  const count = records.length;
+  const several = count > 1;
+  const what = several ? `${count} ${plural}` : single;
+  const description = [presentation.deleteDescription, 'This cannot be undone.'].filter(Boolean).join(' ');
+  const confirmText = presentation.typeToDelete ? (several ? `${count} ${plural}` : records[0]?.name) : undefined;
+
+  async function remove(): Promise<void> {
+    let done = 0;
+    try {
+      for (const record of records) {
+        await deleteOne({ id: record.id });
+        done += 1;
+      }
+    } catch (error) {
+      const reason = failureMessage(error, 'The engine refused the delete.');
+      if (done > 0) onDeleted(done);
+      throw new Error(done ? `${reason} ${done} of ${count} were deleted before it.` : reason);
+    }
+    notify.success(several ? `${count} ${plural} deleted` : `${singularLabel(def, resource)} deleted`);
+    onDeleted(count);
+  }
+
+  return (
+    <ConfirmDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={several ? `Delete ${count} ${plural}?` : `Delete this ${single}?`}
+      description={description}
+      actionLabel={`Delete ${what}`}
+      pendingLabel="Deleting…"
+      confirmText={confirmText}
+      onConfirm={remove}
+      testId="delete-dialog"
+    >
+      <ul
+        className="flex max-h-40 flex-col gap-1 overflow-y-auto rounded-lg border bg-muted/40 p-2 text-sm"
+        aria-label={several ? `The ${plural} to delete` : `The ${single} to delete`}
+      >
+        {records.map((record) => (
+          <li key={record.id} className="min-w-0 truncate font-medium">
+            {record.name}
+          </li>
+        ))}
+      </ul>
+    </ConfirmDialog>
   );
 }

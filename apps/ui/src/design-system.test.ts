@@ -143,7 +143,6 @@ describe('every screen uses the shared primitives', () => {
       'pages/account-connections.tsx': 2,
       'pages/account.tsx': 2,
       'panel/agent-knowledge.tsx': 4,
-      'panel/resource-form.tsx': 1,
     };
     expect(countByFile(/role=["']alert["']/, ['components/auth-card.tsx', 'panel/states.tsx'])).toEqual(
       ALLOWED_UNTIL_PHASE_2,
@@ -155,7 +154,6 @@ describe('every screen uses the shared primitives', () => {
     // hand-ruled `<h2 border-b>` strip or `CardHeader border-b` is a copy of it.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
       'pages/account.tsx': 1,
-      'panel/provisioning.tsx': 3,
     };
     expect(countByFile(/<h2[^>]*\bborder-b\b|<CardHeader[^>]*\bborder-b\b/, ['panel/page.tsx'])).toEqual(
       ALLOWED_UNTIL_PHASE_2,

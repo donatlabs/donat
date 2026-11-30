@@ -7,7 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/
 import { cn } from '@/lib/utils';
 import type { Presentation, StatusTone } from '../stands/types';
 import { useStand } from '../stands/stand-context';
-import { fieldsOf, recordName } from './resource-meta';
+import { fieldsOf, optionLabel, recordName } from './resource-meta';
 
 /**
  * The pieces every record is drawn with, on the "Donat" blocks they come
@@ -28,21 +28,29 @@ export function recordTitles(
   def: ResourceDef | undefined,
   presentation: Presentation,
 ): { title: string; subtitle?: string } {
+  const fields = fieldsOf(def);
   const pick = (field?: string) => {
     const value = field ? record[field] : undefined;
-    return value === undefined || value === null || value === '' ? undefined : String(value);
+    if (value === undefined || value === null || value === '') return undefined;
+    // A field with declared options (an invitation's purpose) is said in its words.
+    return optionLabel(fields.find((meta) => meta.name === field) ?? {}, value);
   };
   // A relation names the record through the related row (shown by the
   // caller); as text — labels, a missing relation — it is the line under it
   // or the display field, never the related row's raw id.
   const byRelation =
     presentation.title !== undefined &&
-    fieldsOf(def).find((field) => field.name === presentation.title)?.kind === 'relation';
+    fields.find((field) => field.name === presentation.title)?.kind === 'relation';
   const title = byRelation
     ? (pick(presentation.subtitle) ?? recordName(record, def))
     : (pick(presentation.title) ?? recordName(record, def));
   const subtitle = pick(presentation.subtitle);
-  return { title, subtitle: subtitle && subtitle !== title ? subtitle : undefined };
+  // Named by a related row, the record's title on screen is that row's name,
+  // so the line under it is still worth saying even when it is also the
+  // textual fallback (an invitation's purpose under the person it is for).
+  const relationNames =
+    byRelation && record[presentation.title!] !== undefined && record[presentation.title!] !== null && record[presentation.title!] !== '';
+  return { title, subtitle: subtitle && (relationNames || subtitle !== title) ? subtitle : undefined };
 }
 
 export function initials(name: string): string {
