@@ -38,11 +38,22 @@ fn form_kind(scalar: &str) -> Option<&'static str> {
         "Int" | "smallint" | "integer" | "bigint" | "int2" | "int4" | "int8" => Some("integer"),
         "Float" | "numeric" | "float4" | "float8" | "real" | "double precision" => Some("number"),
         "Boolean" | "boolean" | "bool" => Some("boolean"),
-        // Every other scalar is text to a form: String, ID, uuid, date,
-        // timestamptz, citext, an enum's name.
-        _ => Some("string"),
+        // Scalars a person types as text. Anything else — an input object, a
+        // filter, json or jsonb, a name this list does not know — is never
+        // asked for: as text it would fail, or be kept as a string.
+        "String" | "ID" | "uuid" | "date" | "time" | "timetz" | "timestamp" | "timestamptz"
+        | "citext" | "bpchar" | "varchar" | "text" | "interval" | "inet" | "money" => {
+            Some("string")
+        }
+        _ => None,
     }
 }
+
+/// The most characters one text answer may take.
+const MAX_TEXT_CHARS: usize = 1024;
+
+/// The GraphQL `Int` is 32 bits.
+const INT_RANGE: std::ops::RangeInclusive<i64> = -2_147_483_648..=2_147_483_647;
 
 /// The variables of `query` that must be given: non-null, with no default.
 /// `None` beside a name says a form could not hold it.
@@ -50,6 +61,15 @@ fn required(query: &str) -> Vec<(String, Option<&'static str>)> {
     let Ok(document) = graphql_parser::parse_query::<String>(query) else {
         return Vec::new();
     };
+    // A document of several operations is not one call's contract.
+    let operations = document
+        .definitions
+        .iter()
+        .filter(|definition| matches!(definition, Definition::Operation(_)))
+        .count();
+    if operations != 1 {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     for definition in document.definitions {
         let Definition::Operation(operation) = definition else {
@@ -66,6 +86,7 @@ fn required(query: &str) -> Vec<(String, Option<&'static str>)> {
             }
             if let Type::NonNullType(inner) = variable.var_type {
                 let kind = match *inner {
+                    Type::NamedType(name) if name == "Int" => Some("int32"),
                     Type::NamedType(name) => form_kind(&name),
                     _ => None,
                 };
@@ -115,6 +136,7 @@ pub(crate) fn clarify(
         })
         .collect();
     match protocol::answer(&elicitation.responses, ARGUMENTS_INPUT) {
+        // Not an error — the person chose — as a declined approval is not.
         Answer::Declined => Clarification::Declined(json!({
             "content": [{
                 "type": "text",
@@ -123,7 +145,13 @@ pub(crate) fn clarify(
                     names(&missing)
                 )
             }],
-            "isError": true,
+            "structuredContent": {
+                "arguments": {
+                    "status": "not_given",
+                    "missing": missing.iter().map(|required| required.name.clone()).collect::<Vec<_>>(),
+                }
+            },
+            "isError": false,
         })),
         Answer::Accepted(content) => match fill(arguments, &missing, &content) {
             Ok(filled) => Clarification::Proceed(filled),
@@ -161,8 +189,17 @@ fn fill(
             (_, None | Some(Json::Null)) => {
                 return Err(format!("`{}` is needed.", required.name));
             }
-            ("string", Some(Json::String(text))) if !text.trim().is_empty() => {
+            ("string", Some(Json::String(text)))
+                if !text.trim().is_empty() && text.trim().chars().count() <= MAX_TEXT_CHARS =>
+            {
                 Json::String(text.trim().to_string())
+            }
+            ("int32", Some(Json::Number(number)))
+                if number
+                    .as_f64()
+                    .is_some_and(|n| n.fract() == 0.0 && INT_RANGE.contains(&(n as i64))) =>
+            {
+                json!(number.as_f64().expect("a number") as i64)
             }
             ("integer", Some(Json::Number(number))) if number.as_i64().is_some() => {
                 Json::Number(number.clone())
@@ -177,15 +214,14 @@ fn fill(
             ("number", Some(Json::Number(number))) => Json::Number(number.clone()),
             ("boolean", Some(Json::Bool(flag))) => Json::Bool(*flag),
             _ => {
-                let article = if required.kind == "integer" {
-                    "an"
-                } else {
-                    "a"
+                let kind = match required.kind {
+                    "int32" => "an integer from -2147483648 to 2147483647",
+                    "integer" => "an integer",
+                    "number" => "a number",
+                    "boolean" => "true or false",
+                    _ => "text, at most 1024 characters",
                 };
-                return Err(format!(
-                    "`{}` must be {article} {}.",
-                    required.name, required.kind
-                ));
+                return Err(format!("`{}` must be {kind}.", required.name));
             }
         };
         object.insert(required.name.clone(), value);
@@ -203,7 +239,14 @@ fn question(
 ) -> Json {
     let mut properties = JsonMap::new();
     for required in missing {
-        let mut property = json!({ "type": required.kind, "title": required.name });
+        let mut property = match required.kind {
+            "int32" => {
+                json!({ "type": "integer", "minimum": INT_RANGE.start(), "maximum": INT_RANGE.end() })
+            }
+            "string" => json!({ "type": "string", "maxLength": MAX_TEXT_CHARS }),
+            kind => json!({ "type": kind }),
+        };
+        property["title"] = json!(required.name);
         if let Some(description) = descriptions.get(&required.name) {
             property["description"] = json!(description);
         }
@@ -245,6 +288,17 @@ mod tests {
             ]
         );
         assert!(required("not graphql").is_empty());
+        // An input object or json is never text to a form; Int is 32 bits.
+        assert_eq!(
+            required("query Q($w: pets_bool_exp!, $p: jsonb!, $n: Int!) { pet { id } }"),
+            vec![
+                ("w".to_string(), None),
+                ("p".to_string(), None),
+                ("n".to_string(), Some("int32"))
+            ]
+        );
+        // Several operations: not one call's contract.
+        assert!(required("query A($a: String!) { a } query B($b: String!) { b }").is_empty());
     }
 
     #[test]
@@ -278,7 +332,7 @@ mod tests {
         let content = json!({ "category": " " });
         assert_eq!(
             fill(json!({}), &missing, content.as_object().unwrap()).unwrap_err(),
-            "`category` must be a string."
+            "`category` must be text, at most 1024 characters."
         );
     }
 

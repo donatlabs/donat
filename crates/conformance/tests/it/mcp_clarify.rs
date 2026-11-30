@@ -71,7 +71,7 @@ fn a_missing_argument_is_asked_of_the_person_when_their_client_can_ask() {
         request["params"]["requestedSchema"],
         json!({
             "type": "object",
-            "properties": { "category": { "type": "string", "title": "category", "description": "The category's name." } },
+            "properties": { "category": { "type": "string", "maxLength": 1024, "title": "category", "description": "The category's name." } },
             "required": ["category"]
         })
     );
@@ -106,7 +106,11 @@ fn a_missing_argument_is_asked_of_the_person_when_their_client_can_ask() {
         form.clone(),
         Some(json!({ "arguments": { "action": "decline" } })),
     );
-    assert_eq!(declined["isError"], json!(true));
+    assert_eq!(declined["isError"], json!(false), "{declined}");
+    assert_eq!(
+        declined["structuredContent"],
+        json!({ "arguments": { "status": "not_given", "missing": ["category"] } })
+    );
     assert!(
         declined["content"][0]["text"]
             .as_str()
@@ -126,4 +130,17 @@ fn a_client_that_cannot_ask_is_refused_as_before() {
     let refused = call(&s, json!({}), json!({}), None);
     assert_eq!(refused["resultType"], json!("complete"), "{refused}");
     assert_eq!(refused["isError"], json!(true), "{refused}");
+    // A legacy client: refused as before, nothing asked.
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": { "name": "pets_by_category", "arguments": {} } }),
+        &[("X-Donat-Role".to_string(), "user".to_string())],
+    );
+    assert_eq!(status, 200);
+    assert!(
+        response["result"].get("inputRequests").is_none(),
+        "{response}"
+    );
+    assert_eq!(response["result"]["isError"], json!(true), "{response}");
 }

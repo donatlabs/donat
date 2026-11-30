@@ -3051,6 +3051,18 @@ async fn call_configured_tool(
             let args = match query {
                 Some(query) if !supervised => {
                     match clarify::clarify(&tool.name, &query, &tool.arguments, args) {
+                        // The person's answers are held to the bound the
+                        // agent's arguments are.
+                        clarify::Clarification::Proceed(args)
+                            if json_encoded_len(&args) > MCP_MAX_ARGUMENT_BYTES =>
+                        {
+                            return tool_err(
+                                format!(
+                                    "'arguments' JSON must be at most {MCP_MAX_ARGUMENT_BYTES} bytes"
+                                ),
+                                None,
+                            );
+                        }
                         clarify::Clarification::Proceed(args) => args,
                         clarify::Clarification::Ask(result)
                         | clarify::Clarification::Declined(result) => return result,
