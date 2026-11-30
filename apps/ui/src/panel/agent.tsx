@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type ReactElement, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import {
-  ArrowRightIcon,
   BookOpenIcon,
   BrainIcon,
   ChartColumnIcon,
@@ -23,15 +22,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import {
-  Item,
-  ItemActions,
-  ItemContent,
-  ItemDescription,
-  ItemGroup,
-  ItemMedia,
-  ItemTitle,
-} from '@/components/ui/item';
-import {
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
@@ -43,8 +33,9 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '../auth/auth-context';
 import { createMcpClient, mcpErrorMessage, type McpClient } from '../data/mcp-client';
 import { useStand } from '../stands/stand-context';
-import { ButtonLink } from './link';
+import { formatWhen as formatMoment } from './format';
 import { Page, PageHeader } from './page';
+import { useRefreshable } from './refresh';
 import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
 
 /**
@@ -167,10 +158,32 @@ const listed = new Map<string, Promise<ReadonlySet<string>>>();
 // Every hook asking it: a retry on one screen asks again for all of them, so
 // the sidebar's Agent group comes back with the screen that retried.
 const askers = new Set<() => void>();
+// A refresh in flight, per stand: the nav and the screen both refresh, and
+// one `tools/list` answers both.
+const relisting = new Map<string, Promise<ReadonlySet<string>>>();
 
 /** Forget what `tools/list` answered — for a test, or after a session ends. */
 export function forgetAgentTools(): void {
   listed.clear();
+  relisting.clear();
+}
+
+function relist(key: string, client: McpClient): Promise<ReadonlySet<string>> {
+  let pending = relisting.get(key);
+  if (!pending) {
+    pending = client.listTools().then((tools) => new Set(tools.map((tool) => tool.name)));
+    relisting.set(key, pending);
+    listed.set(key, pending);
+    const settled = pending;
+    settled.then(
+      () => relisting.delete(key),
+      () => {
+        relisting.delete(key);
+        if (listed.get(key) === settled) listed.delete(key);
+      },
+    );
+  }
+  return pending;
 }
 
 export function useAgentTools(): ToolsState & { retry: () => void } {
@@ -179,6 +192,7 @@ export function useAgentTools(): ToolsState & { retry: () => void } {
   const key = `${stand.id}:${stand.role}`;
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<ToolsState>({ status: 'loading' });
+  const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
     const askAgain = () => setAttempt((n) => n + 1);
@@ -211,6 +225,20 @@ export function useAgentTools(): ToolsState & { retry: () => void } {
     setState({ status: 'loading' });
     for (const askAgain of askers) askAgain();
   }, [key]);
+
+  // The header's Refresh asks `tools/list` again without emptying the screen:
+  // what is shown stays until the answer comes, and a failed refresh keeps it.
+  const refresh = useCallback(() => {
+    setRefreshing(true);
+    relist(key, client)
+      .then(
+        (tools) => setState({ status: 'ready', tools }),
+        () => {},
+      )
+      .finally(() => setRefreshing(false));
+  }, [client, key]);
+  useRefreshable(refresh, state.status === 'loading' || refreshing);
+
   return { ...state, retry };
 }
 
@@ -222,11 +250,19 @@ export type CallState<T> =
   | { status: 'ready'; data: T }
   | { status: 'failed'; message: string };
 
-export type ToolCall<T> = CallState<T> & { reload: () => void };
+export type ToolCall<T> = CallState<T> & {
+  /** Ask again from the loading state: Try again. */
+  reload: () => void;
+  /** Ask again keeping what is shown until the answer comes: the header's Refresh. */
+  refresh: () => void;
+  /** A refresh is in flight. */
+  refreshing: boolean;
+};
 
 /**
  * One tool call, made when `args` is given and again when it changes;
- * `reload` makes it once more. `null` args make no call.
+ * `reload` makes it once more. `null` args make no call. Every call
+ * registers with the header's Refresh, which `refresh`es it.
  */
 export function useToolCall<T>(
   name: string,
@@ -235,18 +271,32 @@ export function useToolCall<T>(
   const client = useMcpClient();
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<CallState<T>>(args ? { status: 'loading' } : { status: 'idle' });
+  const [refreshing, setRefreshing] = useState(false);
+  const quiet = useRef(false);
   const wanted = args ? JSON.stringify(args) : null;
 
   useEffect(() => {
+    const keep = quiet.current;
+    quiet.current = false;
     if (wanted === null) {
+      setRefreshing(false);
       setState({ status: 'idle' });
       return;
     }
     let cancelled = false;
-    setState({ status: 'loading' });
+    setRefreshing(keep);
+    if (!keep) setState({ status: 'loading' });
     client.callTool<T>(name, JSON.parse(wanted) as Record<string, unknown>).then(
-      (data) => !cancelled && setState({ status: 'ready', data }),
-      (error: unknown) => !cancelled && setState({ status: 'failed', message: mcpErrorMessage(error) }),
+      (data) => {
+        if (cancelled) return;
+        setState({ status: 'ready', data });
+        setRefreshing(false);
+      },
+      (error: unknown) => {
+        if (cancelled) return;
+        setState({ status: 'failed', message: mcpErrorMessage(error) });
+        setRefreshing(false);
+      },
     );
     return () => {
       cancelled = true;
@@ -254,7 +304,12 @@ export function useToolCall<T>(
   }, [client, name, wanted, attempt]);
 
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
-  return { ...state, reload };
+  const refresh = useCallback(() => {
+    quiet.current = true;
+    setAttempt((n) => n + 1);
+  }, []);
+  useRefreshable(refresh, state.status === 'loading' || refreshing);
+  return { ...state, reload, refresh, refreshing };
 }
 
 /* ------------------------------------------------------------------ gate */
@@ -280,7 +335,7 @@ export function AgentGate({
   const declared = AGENT_SCREENS.find((entry) => entry.key === screen)!;
   if (tools.status === 'ready' && offers(declared, tools.tools)) return <>{children(tools.tools)}</>;
   return (
-    <AgentPage testId={testId}>
+    <Page testId={testId}>
       <PageHeader title={title} description={description} />
       {tools.status === 'loading' ? (
         <LoadingState />
@@ -296,15 +351,6 @@ export function AgentGate({
           description={`The deployment publishes no ${title.toLowerCase()} tools to the role you are signed in as. Its mcp.yaml decides which roles they are published to.`}
         />
       )}
-    </AgentPage>
-  );
-}
-
-/** The column a workspace block's content sits in (workspace-1…4: max-w-6xl). */
-export function AgentPage({ children, testId }: { children: ReactNode; testId?: string }): ReactElement {
-  return (
-    <Page className="mx-auto w-full max-w-6xl" testId={testId}>
-      {children}
     </Page>
   );
 }
@@ -342,65 +388,6 @@ export function AgentNav(): ReactElement | null {
         </SidebarMenu>
       </SidebarGroupContent>
     </SidebarGroup>
-  );
-}
-
-/* ----------------------------------------------------------- empty section */
-
-export interface EmptyItem {
-  icon: LucideIcon;
-  title: string;
-  description: string;
-  /** A screen of this panel that says more; omitted when there is none. */
-  to?: string;
-}
-
-/**
- * Nothing here yet, said the way the empty-section block (empty-section-2)
- * says it: a heading, a line, and outlined items for what will appear — each
- * with a way to a screen that says more, when there is one.
- */
-export function AgentEmpty({
-  title,
-  description,
-  items,
-  testId,
-}: {
-  title: string;
-  description: string;
-  items: EmptyItem[];
-  testId?: string;
-}): ReactElement {
-  return (
-    <section className="flex flex-col gap-4" data-testid={testId}>
-      <div className="space-y-1">
-        <h2 className="mb-0 text-card-foreground heading-sm">{title}</h2>
-        <p className="text-sm text-pretty text-muted-foreground">{description}</p>
-      </div>
-      <ItemGroup className={cn('grid', items.length > 1 && 'md:grid-cols-2')}>
-        {items.map((item) => {
-          const Icon = item.icon;
-          return (
-            <Item key={item.title} variant="outline" className="items-start">
-              <ItemMedia variant="icon">
-                <Icon className="text-primary" />
-              </ItemMedia>
-              <ItemContent>
-                <ItemTitle>{item.title}</ItemTitle>
-                <ItemDescription>{item.description}</ItemDescription>
-              </ItemContent>
-              {item.to ? (
-                <ItemActions>
-                  <ButtonLink to={item.to} variant="ghost" size="icon" aria-label={`Open ${item.title}`}>
-                    <ArrowRightIcon />
-                  </ButtonLink>
-                </ItemActions>
-              ) : null}
-            </Item>
-          );
-        })}
-      </ItemGroup>
-    </section>
   );
 }
 
@@ -512,12 +499,13 @@ export function CallDialog({
   );
 }
 
-/** A moment, as these screens print one: the day and the time, in the reader's zone. */
+/**
+ * A moment, as these screens print one: the panel's one policy
+ * (`format.ts`) — the reader's locale and zone, the year when it is not this
+ * year's. Prefer `<When>` (`when.tsx`), which adds the full timestamp.
+ */
 export function formatWhen(iso: string | null | undefined): string {
-  if (!iso) return '';
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return iso;
-  return at.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return formatMoment(iso);
 }
 
 /** Read-only, said once, in the muted note the workspace blocks use for a state. */

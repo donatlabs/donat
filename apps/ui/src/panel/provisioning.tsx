@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { Link, useLocation } from 'react-router';
-import { UsersRoundIcon } from 'lucide-react';
+import { UsersRoundIcon, type LucideIcon } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   CodeBlock,
@@ -24,7 +24,8 @@ import { useAuth } from '@/auth/auth-context';
 import { GRAPHQL_URL } from '@/env';
 import { USERS_TABLE } from '@/stands/people';
 import { Page, PageHeader } from './page';
-import { StatusBadge } from './presentation';
+import { StatusBadge, YesNoBadge } from './presentation';
+import { useRefreshable } from './refresh';
 import { ErrorState, RetryButton } from './states';
 
 /**
@@ -142,11 +143,17 @@ type Counts =
 function useGroupCounts(groups: DeclaredGroup[]): Counts {
   const auth = useAuth();
   const [counts, setCounts] = useState<Counts>({ status: 'loading' });
+  const [attempt, setAttempt] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const quiet = useRef(false);
   const key = groups.map((group) => group.role).join('\n');
   useEffect(() => {
+    const keep = quiet.current;
+    quiet.current = false;
     if (groups.length === 0) return;
     let live = true;
-    setCounts({ status: 'loading' });
+    setRefreshing(keep);
+    if (!keep) setCounts({ status: 'loading' });
     const request = auth.authorize();
     fetch(GRAPHQL_URL, {
       method: 'POST',
@@ -157,20 +164,28 @@ function useGroupCounts(groups: DeclaredGroup[]): Counts {
       .then(async (response) => {
         const body = (await response.json()) as { data?: Record<string, unknown[]>; errors?: unknown[] };
         if (!live) return;
+        setRefreshing(false);
         if (!response.ok || body.errors?.length || !body.data) {
           return setCounts({ status: 'unreadable', reason: unreadableReason(body.errors) });
         }
         setCounts({ status: 'counted', counts: countsOf(body.data, groups.length) });
       })
       .catch(() => {
-        if (live) setCounts({ status: 'unreadable', reason: 'other' });
+        if (!live) return;
+        setRefreshing(false);
+        setCounts({ status: 'unreadable', reason: 'other' });
       });
     return () => {
       live = false;
     };
     // `key` stands for the groups: a new array of the same groups is no change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth, key]);
+  }, [auth, key, attempt]);
+  const refresh = useCallback(() => {
+    quiet.current = true;
+    setAttempt((n) => n + 1);
+  }, []);
+  useRefreshable(refresh, (groups.length > 0 && counts.status === 'loading') || refreshing);
   return counts;
 }
 
@@ -189,27 +204,44 @@ role: provisioner        # the role the provider's access key is issued for
 export const KEY_COMMAND =
   'donat auth user --email scim@example.com --role provisioner\ndonat auth key --email scim@example.com --name identity-provider';
 
+async function readConfig(): Promise<Config> {
+  try {
+    const response = await fetch('/scim/v2/ServiceProviderConfig', { headers: { accept: 'application/scim+json' } });
+    if (response.status === 404) return { status: 'off' };
+    if (!response.ok) return { status: 'failed', message: `The engine answered ${response.status}.` };
+    return { status: 'on', config: (await response.json()) as ServiceProviderConfig };
+  } catch (error: unknown) {
+    return { status: 'failed', message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 function useServiceProviderConfig(): Config & { reload: () => void } {
   const [state, setState] = useState<Config>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const quiet = useRef(false);
   useEffect(() => {
     let live = true;
-    setState({ status: 'loading' });
-    fetch('/scim/v2/ServiceProviderConfig', { headers: { accept: 'application/scim+json' } })
-      .then(async (response) => {
-        if (!live) return;
-        if (response.status === 404) return setState({ status: 'off' });
-        if (!response.ok) return setState({ status: 'failed', message: `The engine answered ${response.status}.` });
-        setState({ status: 'on', config: (await response.json()) as ServiceProviderConfig });
-      })
-      .catch((error: unknown) => {
-        if (live) setState({ status: 'failed', message: error instanceof Error ? error.message : String(error) });
-      });
+    const keep = quiet.current;
+    quiet.current = false;
+    setRefreshing(keep);
+    if (!keep) setState({ status: 'loading' });
+    void readConfig().then((next) => {
+      if (!live) return;
+      setState(next);
+      setRefreshing(false);
+    });
     return () => {
       live = false;
     };
   }, [attempt]);
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  // The header's Refresh reads it again, keeping the screen until it has.
+  const refresh = useCallback(() => {
+    quiet.current = true;
+    setAttempt((n) => n + 1);
+  }, []);
+  useRefreshable(refresh, state.status === 'loading' || refreshing);
   return { ...state, reload };
 }
 
@@ -217,7 +249,7 @@ export function ProvisioningScreen(): ReactElement {
   const config = useServiceProviderConfig();
   const endpoint = `${window.location.origin}/scim/v2`;
   return (
-    <Page className="mx-auto w-full max-w-6xl" testId="provisioning">
+    <Page testId="provisioning">
       <PageHeader title={TITLE} description={DESCRIPTION} />
       {config.status === 'failed' ? (
         <ErrorState
@@ -348,7 +380,7 @@ function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
               <TableCell className="pl-4 font-medium whitespace-normal">{row.what}</TableCell>
               <TableCell className="hidden whitespace-normal text-muted-foreground sm:table-cell">{row.detail}</TableCell>
               <TableCell className="pr-4 text-right">
-                <StatusBadge label={row.served ? 'Yes' : 'No'} tone={row.served ? 'positive' : 'neutral'} />
+                <YesNoBadge value={row.served} />
               </TableCell>
             </TableRow>
           ))}
@@ -420,6 +452,11 @@ function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
   );
 }
 
+/** The settings screens, as the sidebar and the breadcrumbs name them. */
+export const SETTINGS_SCREENS: { path: string; label: string; icon: LucideIcon }[] = [
+  { path: '/settings/provisioning', label: TITLE, icon: UsersRoundIcon },
+];
+
 /** The sidebar's Settings group: the deployment-wide screens anyone signed in may read. */
 export function SettingsNav(): ReactElement {
   const { pathname } = useLocation();
@@ -428,16 +465,21 @@ export function SettingsNav(): ReactElement {
       <SidebarGroupLabel>Settings</SidebarGroupLabel>
       <SidebarGroupContent>
         <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              isActive={pathname === '/settings/provisioning'}
-              tooltip={TITLE}
-              render={<Link to="/settings/provisioning" />}
-            >
-              <UsersRoundIcon />
-              <span>{TITLE}</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
+          {SETTINGS_SCREENS.map((screen) => {
+            const Icon = screen.icon;
+            return (
+              <SidebarMenuItem key={screen.path}>
+                <SidebarMenuButton
+                  isActive={pathname === screen.path}
+                  tooltip={screen.label}
+                  render={<Link to={screen.path} />}
+                >
+                  <Icon />
+                  <span>{screen.label}</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            );
+          })}
         </SidebarMenu>
       </SidebarGroupContent>
     </SidebarGroup>

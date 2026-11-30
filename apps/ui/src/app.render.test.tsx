@@ -148,6 +148,28 @@ describe('the panel', () => {
     expect(dataCalls[0]?.[1]?.credentials).toBe('include');
   });
 
+  it('says where a settings screen is, and its Refresh reads the screen again', async () => {
+    window.history.pushState({}, '', '/settings/provisioning');
+    vi.stubGlobal('fetch', engineStub());
+    render(<App />);
+
+    const crumbs = await screen.findByTestId('header-breadcrumbs', undefined, { timeout: 5000 });
+    // app-shell-4: the group, then the screen; the group is hidden on a phone.
+    expect(crumbs.textContent).toBe('SettingsProvisioning');
+    expect(screen.getByText('Settings', { selector: '[data-testid="header-breadcrumbs"] span' }).closest('li')?.className).toContain(
+      'hidden md:inline-flex',
+    );
+    expect(screen.getByRole('heading', { level: 1, name: 'Provisioning' })).toBeDefined();
+
+    const reads = () =>
+      (globalThis.fetch as ReturnType<typeof engineStub>).mock.calls.filter((call) =>
+        String(call[0]).includes('/scim/v2/ServiceProviderConfig'),
+      ).length;
+    await waitFor(() => expect(reads()).toBe(1));
+    fireEvent.click(screen.getByTestId('refresh'));
+    await waitFor(() => expect(reads()).toBe(2));
+  });
+
   it('switches stands, and the role switches with it', async () => {
     vi.stubGlobal('fetch', engineStub());
     const { getAllByText } = render(<App />);

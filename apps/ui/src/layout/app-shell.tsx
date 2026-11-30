@@ -54,6 +54,7 @@ import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
 import { SettingsNav } from '../panel/provisioning';
 import { pluralLabel } from '../panel/resource-meta';
+import { RefreshProvider, useRefreshBus } from '../panel/refresh';
 import { LoadingState } from '../panel/states';
 import { useStand } from '../stands/stand-context';
 import { AppBreadcrumbs } from './app-breadcrumbs';
@@ -251,9 +252,14 @@ function UserMenu({
   );
 }
 
-/** Invalidates every live data-runtime query so the current view refetches. */
+/**
+ * Refreshes what the screen shows: every live data-runtime query (the record
+ * lists) and every loader registered with the refresh bus (the agent and
+ * settings screens). It spins while any of them is fetching.
+ */
 function RefreshButton(): React.ReactElement {
   const runtime = useDataRuntime();
+  const bus = useRefreshBus();
   const [refreshing, setRefreshing] = useState(false);
   return (
     <Button
@@ -262,10 +268,12 @@ function RefreshButton(): React.ReactElement {
       variant="ghost"
       aria-label="Refresh"
       data-testid="refresh"
+      aria-busy={refreshing || bus.busy || undefined}
       disabled={refreshing}
       onClick={async () => {
         setRefreshing(true);
         try {
+          bus.refreshAll();
           await runtime.queryClient.invalidateQueries({
             predicate: (q) => q.queryKey[0] === 'refinest-data' && q.queryKey[1] === 1,
           });
@@ -274,7 +282,7 @@ function RefreshButton(): React.ReactElement {
         }
       }}
     >
-      <RefreshCwIcon className={refreshing ? 'animate-spin' : undefined} />
+      <RefreshCwIcon className={refreshing || bus.busy ? 'animate-spin' : undefined} />
     </Button>
   );
 }
@@ -329,10 +337,9 @@ function WrongRole({
 }
 
 /**
- * The shell: the "Donat" Sidebar component (the free app shell, app-shell-1, is
- * a top bar; the sidebar shells are Pro) — stand, resources, the signed-in
- * person — a header with breadcrumbs, the active role and refresh, and the
- * auth guard.
+ * The shell: app-shell-4 — the "Donat" Sidebar (stand, resources, the
+ * agent and settings screens, the signed-in person) and a header with
+ * breadcrumbs, the active role and Refresh — and the auth guard.
  *
  * The header shows the active role because it is the only thing that decides
  * what this panel can do. There is no admin role in this engine — the panel is
@@ -413,38 +420,40 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
     : 'engine session';
 
   return (
-    <SidebarProvider>
-      <Sidebar collapsible="icon" variant="inset">
-        <SidebarHeader>
-          <Brand />
-        </SidebarHeader>
-        <SidebarContent>
-          <StandSwitcher />
-          <ResourceNav />
-        </SidebarContent>
-        <SidebarFooter>
-          <UserMenu name={name} detail={detail} onSignOut={() => void auth.signOut()} />
-        </SidebarFooter>
-        <SidebarRail />
-      </Sidebar>
-      <SidebarInset>
-        <header
-          className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-4"
-          data-testid="app-header"
-        >
-          <SidebarTrigger className="-ml-1" data-testid="sidebar-trigger" />
-          <Separator orientation="vertical" className="mr-1 data-vertical:h-4 data-vertical:self-center" />
-          <div className="min-w-0 flex-1">
-            <AppBreadcrumbs />
-          </div>
-          <Badge variant="outline">role: {role || '—'}</Badge>
-          <RefreshButton />
-        </header>
-        <main id="content" className="flex-1">
-          {children}
-        </main>
-      </SidebarInset>
-    </SidebarProvider>
+    <RefreshProvider>
+      <SidebarProvider>
+        <Sidebar collapsible="icon" variant="inset">
+          <SidebarHeader>
+            <Brand />
+          </SidebarHeader>
+          <SidebarContent>
+            <StandSwitcher />
+            <ResourceNav />
+          </SidebarContent>
+          <SidebarFooter>
+            <UserMenu name={name} detail={detail} onSignOut={() => void auth.signOut()} />
+          </SidebarFooter>
+          <SidebarRail />
+        </Sidebar>
+        <SidebarInset>
+          <header
+            className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-4"
+            data-testid="app-header"
+          >
+            <SidebarTrigger className="-ml-1" data-testid="sidebar-trigger" />
+            <Separator orientation="vertical" className="mr-1 data-vertical:h-4 data-vertical:self-center" />
+            <div className="min-w-0 flex-1">
+              <AppBreadcrumbs />
+            </div>
+            <Badge variant="outline">role: {role || '—'}</Badge>
+            <RefreshButton />
+          </header>
+          <main id="content" className="flex-1">
+            {children}
+          </main>
+        </SidebarInset>
+      </SidebarProvider>
+    </RefreshProvider>
   );
 }
 

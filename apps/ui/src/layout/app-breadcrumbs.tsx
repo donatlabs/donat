@@ -10,17 +10,43 @@ import {
   BreadcrumbPage,
   BreadcrumbSeparator,
 } from '@/components/ui/breadcrumb';
+import { cn } from '@/lib/utils';
+import { AGENT_SCREENS } from '../panel/agent';
+import { SETTINGS_SCREENS } from '../panel/provisioning';
 import { pluralLabel, recordName, singularLabel } from '../panel/resource-meta';
 import { useRouteMatch } from './route-match';
 
-interface Crumb {
+export interface Crumb {
   label: string;
+  /** A way back; a nav group has none. */
   href?: string;
 }
 
+/** The sidebar's groups that are not resources, each with the screens under it. */
+const NAV_GROUPS: { label: string; screens: { path: string; label: string }[] }[] = [
+  { label: 'Agent', screens: AGENT_SCREENS },
+  { label: 'Settings', screens: SETTINGS_SCREENS },
+];
+
 /**
- * Where this screen is: the resource's list, the record, and the action on
- * it. Every crumb but the last is a link back.
+ * Where a screen that is not a resource is, by the sidebar's own words: its
+ * group, then its name ("Agent › Approvals", "Settings › Provisioning"), or
+ * "Your account". `undefined` for a path the sidebar does not list.
+ */
+export function screenCrumbs(pathname: string): Crumb[] | undefined {
+  if (pathname === '/account') return [{ label: 'Your account', href: '/account' }];
+  for (const group of NAV_GROUPS) {
+    const screen = group.screens.find((entry) => pathname === entry.path || pathname.startsWith(`${entry.path}/`));
+    if (screen) return [{ label: group.label }, { label: screen.label, href: screen.path }];
+  }
+  return undefined;
+}
+
+/**
+ * Where this screen is — app-shell-4's breadcrumbs: for a resource, its list,
+ * the record and the action on it; for any other screen, its sidebar group
+ * and its name. Every crumb but the last that has a page is a link back, and
+ * below `md` only the last is shown.
  */
 export function AppBreadcrumbs(): ReactElement | null {
   const app = useApp();
@@ -30,31 +56,26 @@ export function AppBreadcrumbs(): ReactElement | null {
     id: match?.id ?? '',
     enabled: Boolean(match?.id),
   });
-  if (!match) {
-    if (pathname !== '/account') return null;
-    return (
-      <Breadcrumb data-testid="header-breadcrumbs">
-        <BreadcrumbList>
-          <BreadcrumbItem>
-            <BreadcrumbPage>Your account</BreadcrumbPage>
-          </BreadcrumbItem>
-        </BreadcrumbList>
-      </Breadcrumb>
-    );
-  }
 
-  const def = app.registry.get(match.resource);
-  const crumbs: Crumb[] = [{ label: pluralLabel(def, match.resource), href: `/${match.resource}` }];
-  if (match.action === 'create') crumbs.push({ label: 'New' });
-  if (match.id) {
-    const named = recordName(query.data?.data as Record<string, unknown> | undefined, def);
-    // A record named only by its id is called what it is, as on its page.
-    const title = named && named !== match.id ? named : singularLabel(def, match.resource);
-    crumbs.push({
-      label: title,
-      href: hrefFor(app.registry, match.resource, { action: 'show', id: match.id }),
-    });
-    if (match.action === 'edit') crumbs.push({ label: 'Edit' });
+  let crumbs: Crumb[];
+  if (!match) {
+    const screen = screenCrumbs(pathname);
+    if (!screen) return null;
+    crumbs = screen;
+  } else {
+    const def = app.registry.get(match.resource);
+    crumbs = [{ label: pluralLabel(def, match.resource), href: `/${match.resource}` }];
+    if (match.action === 'create') crumbs.push({ label: 'New' });
+    if (match.id) {
+      const named = recordName(query.data?.data as Record<string, unknown> | undefined, def);
+      // A record named only by its id is called what it is, as on its page.
+      const title = named && named !== match.id ? named : singularLabel(def, match.resource);
+      crumbs.push({
+        label: title,
+        href: hrefFor(app.registry, match.resource, { action: 'show', id: match.id }),
+      });
+      if (match.action === 'edit') crumbs.push({ label: 'Edit' });
+    }
   }
 
   return (
@@ -64,14 +85,16 @@ export function AppBreadcrumbs(): ReactElement | null {
           const last = index === crumbs.length - 1;
           return (
             <Fragment key={`${index}-${crumb.label}`}>
-              {index > 0 ? <BreadcrumbSeparator /> : null}
-              <BreadcrumbItem className="min-w-0">
-                {last || !crumb.href ? (
+              {index > 0 ? <BreadcrumbSeparator className="hidden md:block" /> : null}
+              <BreadcrumbItem className={cn('min-w-0', !last && 'hidden md:inline-flex')}>
+                {last ? (
                   <BreadcrumbPage className="truncate">{crumb.label}</BreadcrumbPage>
-                ) : (
+                ) : crumb.href ? (
                   <BreadcrumbLink render={<Link to={crumb.href} />} className="truncate">
                     {crumb.label}
                   </BreadcrumbLink>
+                ) : (
+                  <span className="truncate">{crumb.label}</span>
                 )}
               </BreadcrumbItem>
             </Fragment>
