@@ -496,20 +496,21 @@ fn a_source_written_to_without_the_engines_schema_is_refused_with_what_to_do() {
         .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .expect("run donat");
-    let started = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for donat") {
-            break status;
-        }
-        if started.elapsed() > std::time::Duration::from_secs(120) {
-            let _ = child.kill();
-            panic!(
-                "the engine is serving a source it writes to without its schema:\n{}",
-                std::fs::read_to_string(&log).unwrap_or_default()
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    // The exit is what is waited on; the bound only stops an engine that
+    // wrongly started from serving forever.
+    let pid = child.id().to_string();
+    let (exited, exit) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = exited.send(child.wait());
+    });
+    let Ok(status) = exit.recv_timeout(std::time::Duration::from_secs(120)) else {
+        let _ = Command::new("kill").arg(&pid).status();
+        panic!(
+            "the engine is serving a source it writes to without its schema:\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
     };
+    let status = status.expect("wait for donat");
     let said = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(!status.success(), "{said}");
     assert!(
