@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState, type ReactElement } from 'react';
 import { useSearchParams } from 'react-router';
 import { CalendarIcon } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { formatWhen } from './format';
 import { useRefreshable } from './refresh';
 
 /**
@@ -16,6 +17,13 @@ import { useRefreshable } from './refresh';
  */
 
 export const ALL_KEPT = 'all';
+
+/**
+ * The range of a window a link names exactly (`?from=<iso>&to=<iso>`): "this
+ * person's calls around then", from another screen. Not a preset; choosing
+ * one drops it.
+ */
+export const EXACT = 'exact';
 
 export interface RangeOption {
   value: string;
@@ -67,24 +75,48 @@ export interface TimeWindow {
   /** `{ from?, to }`, to spread into a tool's arguments. */
   args: { from?: string; to: string };
   label: string;
+  /** The window a link named exactly, when the screen honours one (`exact`) and the URL names one. */
+  exact?: { from: string; to: string };
+}
+
+/** An instant a link names, as the ISO string the engine takes; `undefined` for anything else. */
+function instant(value: string | null): string | undefined {
+  if (!value) return undefined;
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? undefined : at.toISOString();
+}
+
+/** The window `?from=&to=` names, when both are instants and the first is before the second. */
+export function exactWindow(search: URLSearchParams): { from: string; to: string } | undefined {
+  const from = instant(search.get('from'));
+  const to = instant(search.get('to'));
+  return from && to && from < to ? { from, to } : undefined;
 }
 
 /**
  * The window a screen asks about. `param` names it in the URL; a value there
  * that is not one of `ranges` falls back to `defaultRange`.
+ *
+ * With `exact`, a window a link names whole (`?from=&to=`, two instants) is
+ * asked as it is, and `range` is {@link EXACT}; choosing a range drops it.
  */
 export function useTimeWindow({
   defaultRange = '7d',
   param = 'range',
   ranges = RANGES,
+  exact: honourExact = false,
 }: {
   defaultRange?: string;
   param?: string;
   ranges?: readonly RangeOption[];
+  exact?: boolean;
 } = {}): TimeWindow {
   const [search, setSearch] = useSearchParams();
   const asked = search.get(param);
-  const range = asked && ranges.some((option) => option.value === asked) ? asked : defaultRange;
+  const exact = honourExact ? exactWindow(search) : undefined;
+  const exactFrom = exact?.from;
+  const exactTo = exact?.to;
+  const range = exact ? EXACT : asked && ranges.some((option) => option.value === asked) ? asked : defaultRange;
   const [to, setTo] = useState(() => windowEnd());
 
   const setRange = useCallback(
@@ -95,12 +127,16 @@ export function useTimeWindow({
           const updated = new URLSearchParams(current);
           if (next === defaultRange) updated.delete(param);
           else updated.set(param, next);
+          if (honourExact) {
+            updated.delete('from');
+            updated.delete('to');
+          }
           return updated;
         },
         { replace: true },
       );
     },
-    [defaultRange, param, setSearch],
+    [defaultRange, param, setSearch, honourExact],
   );
 
   // The header's Refresh asks about the window up to now.
@@ -110,6 +146,17 @@ export function useTimeWindow({
   );
 
   return useMemo(() => {
+    if (exactFrom && exactTo) {
+      return {
+        range,
+        setRange,
+        from: exactFrom,
+        to: exactTo,
+        args: { from: exactFrom, to: exactTo },
+        label: `${formatWhen(exactFrom)} – ${formatWhen(exactTo)}`,
+        exact: { from: exactFrom, to: exactTo },
+      };
+    }
     const from = windowStart(range, to, ranges);
     return {
       range,
@@ -119,7 +166,7 @@ export function useTimeWindow({
       args: from ? { from, to } : { to },
       label: ranges.find((option) => option.value === range)?.label ?? range,
     };
-  }, [range, setRange, to, ranges]);
+  }, [range, setRange, to, ranges, exactFrom, exactTo]);
 }
 
 /** workspace-2's period select: a calendar icon and the preset ranges. */

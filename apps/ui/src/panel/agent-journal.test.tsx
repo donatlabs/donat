@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router';
-import { JournalScreen, STATUS, formatDuration, overall, utcDay } from './agent-journal';
+import { JournalScreen, STATUS, filterArguments, formatDuration, groupFilter, outcomesPerDay, overall, utcDay } from './agent-journal';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 import { RefreshProvider, createRefreshBus } from './refresh';
 
@@ -442,5 +442,285 @@ describe('the journal, in words', () => {
     );
     expect(utcDay(`${new Date().getUTCFullYear()}-03-01`)).toBe(expected);
     expect(utcDay('not a day')).toBe('not a day');
+  });
+});
+
+describe('the calls, narrowed', () => {
+  const PERSON = CALL.subject;
+
+  it('asks for what the URL names, and says each filter as a chip that removes it', async () => {
+    const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+      `/?tool=mark_pet_sold&subject=${PERSON}&role=staff&surface=mcp&status=refused`,
+    );
+    await callsTable();
+    const asked = callsOf(sent, 'list_calls')[0]!.arguments!;
+    expect(asked).toMatchObject({ tool: 'mark_pet_sold', subject: PERSON, role: 'staff', surface: 'mcp', status: 'refused' });
+    const chips = screen.getByTestId('journal-chips');
+    // The outcome has its own select beside the list: no chip says it twice.
+    expect(within(chips).getAllByTestId('filter-chip').map((chip) => chip.textContent)).toEqual([
+      'Tool or operation:mark_pet_sold',
+      `Person:${PERSON}`,
+      'Role:staff',
+      'Surface:MCP',
+    ]);
+    fireEvent.click(within(chips).getByRole('button', { name: 'Remove the filter Tool or operation' }));
+    await waitFor(() => expect(callsOf(sent, 'list_calls').at(-1)?.arguments?.tool).toBeUndefined());
+    expect(at).not.toContain('tool=');
+    expect(at).toContain('role=staff');
+    fireEvent.click(within(screen.getByTestId('journal-chips')).getByRole('button', { name: 'Clear all' }));
+    await waitFor(() => expect(screen.queryByTestId('journal-chips')).toBeNull());
+    expect(at).toBe('/');
+  });
+
+  it('never sends an outcome or a surface the engine does not know', () => {
+    expect(filterArguments({ status: 'broken', surface: 'smtp', tool: 'x' })).toEqual({ tool: 'x' });
+    expect(filterArguments({ status: 'refused', role: 'staff' }, { status: false })).toEqual({ role: 'staff' });
+  });
+
+  it('narrows to a tool or a person from the row, without opening the call', async () => {
+    const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+    );
+    const rows = bodyRows(await callsTable());
+    fireEvent.click(within(rows[1]!).getByRole('link', { name: 'Only this tool’s calls' }));
+    await waitFor(() => expect(at).toBe('/?tool=mark_pet_sold'));
+    await waitFor(() => expect(callsOf(sent, 'list_calls').at(-1)?.arguments?.tool).toBe('mark_pet_sold'));
+    // Narrowed to it, the row no longer offers it.
+    const narrowed = bodyRows(await callsTable());
+    expect(within(narrowed[1]!).queryByRole('link', { name: 'Only this tool’s calls' })).toBeNull();
+    fireEvent.click(within(narrowed[0]!).getByRole('link', { name: 'Only this person’s calls' }));
+    await waitFor(() => expect(at).toBe(`/?tool=mark_pet_sold&subject=${PERSON}`));
+  });
+
+  it('narrows to the open call’s role, tool or person from its inspector, keeping it open', async () => {
+    stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+      '/?call=c2',
+    );
+    const inspector = await screen.findByTestId('journal-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('permission-error'));
+    fireEvent.click(within(inspector).getByRole('link', { name: 'Only this role’s calls' }));
+    await waitFor(() => expect(at).toBe('/?call=c2&role=staff'));
+    expect(within(screen.getByTestId('journal-inspector')).getByRole('link', { name: 'Only this tool’s calls' })).toBeTruthy();
+    expect(within(screen.getByTestId('journal-inspector')).getByRole('link', { name: 'Only this person’s calls' })).toBeTruthy();
+  });
+
+  it('drafts filters in the sheet from what was called in the window, and applies them together', async () => {
+    const { sent } = stubMcp({
+      tools: JOURNAL_TOOLS,
+      calls: {
+        ...answers,
+        call_totals: (args) => {
+          const by = (args.by as string[]).join(',');
+          if (by === 'role') return ok({ totals: [{ role: 'staff', calls: 3 }, { role: 'manager', calls: 1 }], next: null });
+          if (by === 'person') return ok({ totals: [{ person: PERSON, calls: 3 }, { person: null, calls: 1 }], next: null });
+          return answers.call_totals(args);
+        },
+      },
+    });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+    );
+    await callsTable();
+    // Nothing is asked for the sheet until it opens.
+    expect(callsOf(sent, 'call_totals')).toEqual([]);
+    fireEvent.click(screen.getByTestId('journal-filters'));
+    const sheet = await screen.findByTestId('journal-filters-sheet');
+    await waitFor(() =>
+      expect(callsOf(sent, 'call_totals').map((call) => (call.arguments!.by as string[])[0]).sort()).toEqual(['person', 'role', 'tool']),
+    );
+    const window = callsOf(sent, 'call_totals')[0]!.arguments!;
+    expect(window.to).toBe(callsOf(sent, 'list_calls')[0]!.arguments!.to);
+    await waitFor(() => expect(within(sheet).getByTestId('filter-role-search')).toBeTruthy());
+    await choose('filter-surface-select', 'MCP');
+    await choose('filter-status-select', 'Refused');
+    const role = within(sheet).getByTestId('filter-role-search');
+    // A person opens the list with the arrow key, then types to narrow it.
+    fireEvent.keyDown(role, { key: 'ArrowDown' });
+    fireEvent.input(role, { target: { value: 'man' } });
+    expect(screen.queryByRole('option', { name: 'staff' })).toBeNull();
+    fireEvent.click(await screen.findByRole('option', { name: 'manager' }));
+    // Drafted, not applied.
+    expect(at).toBe('/');
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(at).toBe('/?status=refused&role=manager&surface=mcp'));
+    await waitFor(() =>
+      expect(callsOf(sent, 'list_calls').at(-1)?.arguments).toMatchObject({ role: 'manager', status: 'refused', surface: 'mcp' }),
+    );
+    expect(screen.getByTestId('journal-filters').textContent).toContain('3');
+  });
+
+  it('asks about the window a link names, says it, and drops it for a preset', async () => {
+    const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+      `/?subject=${PERSON}&from=2026-11-29T12:50:00.000Z&to=2026-11-29T13:01:00.000Z`,
+    );
+    await callsTable();
+    expect(callsOf(sent, 'list_calls')[0]!.arguments).toMatchObject({
+      subject: PERSON,
+      from: '2026-11-29T12:50:00.000Z',
+      to: '2026-11-29T13:01:00.000Z',
+    });
+    const chips = screen.getByTestId('journal-chips');
+    expect(within(chips).getAllByTestId('filter-chip')[0]!.textContent).toMatch(/^Between:/);
+    fireEvent.click(within(chips).getByRole('button', { name: 'Remove the filter Between' }));
+    await waitFor(() => expect(at).toBe(`/?subject=${PERSON}`));
+    await waitFor(() => {
+      const asked = callsOf(sent, 'list_calls').at(-1)!.arguments!;
+      expect((new Date(String(asked.to)).getTime() - new Date(String(asked.from)).getTime()) / 86_400_000).toBe(7);
+    });
+  });
+
+  it('clears every filter and the window in one step from the empty list', async () => {
+    const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: { ...answers, list_calls: () => ok({ calls: [], next: null }) } });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+      '/?tool=nothing&status=error&range=30d',
+    );
+    const empty = await screen.findByTestId('journal-calls-empty');
+    expect(empty.textContent).toContain('for these filters');
+    fireEvent.click(within(empty).getByRole('button', { name: 'Show everything kept' }));
+    await waitFor(() => expect(at).toBe('/?range=all'));
+    expect(callsOf(sent, 'list_calls').at(-1)?.arguments).not.toHaveProperty('tool');
+  });
+});
+
+describe('the totals, as a dashboard', () => {
+  it('draws the calls per day by outcome, over every day of the window', async () => {
+    const { sent } = stubMcp({
+      tools: JOURNAL_TOOLS,
+      calls: {
+        ...answers,
+        call_totals: (args) =>
+          (args.by as string[]).join(',') === 'day,status'
+            ? ok({ totals: [{ day: '2026-11-29', status: 'refused', calls: 2, ok: 0, refused: 2, error: 0, average_ms: 5 }], next: null })
+            : answers.call_totals(args),
+      },
+    });
+    renderAgent(<JournalScreen />, '/?view=totals');
+    const card = await screen.findByTestId('journal-daily');
+    await waitFor(() => expect(within(card).getByRole('group', { name: 'Show series' })).toBeTruthy());
+    expect(within(card).getByRole('button', { name: /Refused/ }).textContent).toContain('2');
+    const daily = callsOf(sent, 'call_totals').find((call) => (call.arguments!.by as string[]).join(',') === 'day,status')!;
+    expect(daily.arguments!.limit).toBe(1000);
+  });
+
+  it('says so when the window has no calls to draw', async () => {
+    stubMcp({ tools: JOURNAL_TOOLS, calls: { ...answers, call_totals: () => ok({ totals: [], next: null }) } });
+    renderAgent(<JournalScreen />, '/?view=totals');
+    const card = await screen.findByTestId('journal-daily');
+    await waitFor(() => expect(card.textContent).toContain('No calls in this window.'));
+  });
+
+  it('filters the breakdown by outcome from a tile, and keeps the tiles and the chart whole', async () => {
+    const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+      '/?view=totals',
+    );
+    const tiles = await screen.findByTestId('journal-tiles');
+    await waitFor(() => expect(tiles.textContent).toContain('80% of calls'));
+    const refused = within(tiles).getAllByTestId('journal-tile').find((tile) => tile.textContent?.includes('Refused'))!;
+    fireEvent.click(refused);
+    await waitFor(() => expect(at).toBe('/?view=totals&status=refused'));
+    expect(refused).toHaveAttribute('aria-pressed', 'true');
+    await waitFor(() => {
+      const groups = callsOf(sent, 'call_totals').filter((call) => (call.arguments!.by as string[]).join(',') === 'tool');
+      expect(groups.at(-1)?.arguments?.status).toBe('refused');
+    });
+    // The outcome tiles and the daily chart still count every outcome.
+    for (const call of callsOf(sent, 'call_totals').filter((entry) => (entry.arguments!.by as string[])[0] !== 'tool')) {
+      expect(call.arguments).not.toHaveProperty('status');
+    }
+    expect(screen.getByTestId('journal-groups').textContent).toContain('Share of refused');
+    // Clicking it again shows every outcome.
+    fireEvent.click(refused);
+    await waitFor(() => expect(at).toBe('/?view=totals'));
+  });
+
+  it('opens a group’s calls, and every call the totals count, in the list', async () => {
+    stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+      '/?view=totals&status=refused&range=30d',
+    );
+    const card = await screen.findByTestId('journal-groups');
+    await waitFor(() => expect(bodyRows(card)).toHaveLength(2));
+    const link = within(bodyRows(card)[1]!).getByTestId('group-link');
+    expect(link.getAttribute('href')).toBe('/?status=refused&range=30d&tool=mark_pet_sold');
+    expect(screen.getByTestId('journal-view-calls').getAttribute('href')).toBe('/?status=refused&range=30d');
+    fireEvent.click(link);
+    await waitFor(() => expect(at).toBe('/?status=refused&range=30d&tool=mark_pet_sold'));
+    expect(await screen.findByTestId('journal-calls')).toBeTruthy();
+  });
+
+  it('keeps the grouping in the URL', async () => {
+    const { sent } = stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+      '/?view=totals&by=role',
+    );
+    await screen.findByTestId('journal-groups');
+    await waitFor(() => expect(callsOf(sent, 'call_totals').some((call) => (call.arguments!.by as string[])[0] === 'role')).toBe(true));
+    await choose('journal-by', 'Surface');
+    await waitFor(() => expect(at).toBe('/?view=totals&by=surface'));
+  });
+
+  it('knows which filter of the list a group is, and a day is that UTC day', () => {
+    expect(groupFilter('tool', 'query_cube')).toEqual({ tool: 'query_cube' });
+    expect(groupFilter('person', 'u1')).toEqual({ subject: 'u1' });
+    expect(groupFilter('day', '2026-11-29')).toEqual({
+      from: '2026-11-29T00:00:00.000Z',
+      to: '2026-11-30T00:00:00.000Z',
+      range: null,
+    });
+    expect(groupFilter('x-donat-team-id', 'floor')).toBeNull();
+    expect(groupFilter('tool', null)).toBeNull();
+  });
+
+  it('counts each day of the window, an empty one as nothing', () => {
+    const points = outcomesPerDay(
+      [
+        { day: '2026-11-29', status: 'ok', calls: 3, ok: 3, refused: 0, error: 0, average_ms: 1 },
+        { day: '2026-11-29', status: 'error', calls: 1, ok: 0, refused: 0, error: 1, average_ms: 1 },
+      ],
+      ['2026-11-28', '2026-11-29'],
+    );
+    expect(points.map((point) => [point.ok, point.refused, point.error])).toEqual([
+      [0, 0, 0],
+      [3, 0, 1],
+    ]);
   });
 });
