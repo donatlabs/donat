@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { standFromConfig, standsFromEnv } from './config';
 import { actionVariables, declaredDefinitionOptions, type DeclaredAction } from './declared';
 import { invitationLink, looksLikeAnAddress } from './people';
+import { fieldMeta } from '../panel/resource-meta';
 
 const DEFAULTS = { graphqlUrl: '/v1/graphql', role: 'admin' };
 
@@ -321,6 +322,20 @@ describe('resources a stand declares', () => {
     });
     const built = audit.fields({ string: (options: unknown) => options }) as Record<string, { meta?: unknown }>;
     expect(built.action.meta).toEqual({ options: { release_published: 'Published a release' } });
+    // An address outside the panel is a string marked as a link, and read
+    // back as one.
+    const changes = declaredDefinitionOptions({
+      name: 'plan_changes',
+      table: 'plan_change',
+      label: { single: 'Plan change', plural: 'Plan changes' },
+      fields: [{ name: 'checkout_url', label: 'Pay at', kind: 'link', readonly: true }],
+    });
+    const drawn = changes.fields({ string: (options: unknown) => ({ kind: 'string', ...(options as object) }) }) as Record<
+      string,
+      { meta?: unknown }
+    >;
+    expect(drawn.checkout_url.meta).toEqual({ kind: 'link' });
+    expect(fieldMeta('checkout_url', drawn.checkout_url as never).kind).toBe('link');
     errors.mockRestore();
   });
 

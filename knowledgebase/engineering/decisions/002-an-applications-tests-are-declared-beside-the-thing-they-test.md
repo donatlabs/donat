@@ -80,6 +80,13 @@ Sugar that no test needed — `seed: {table: rows}`, subject-derived
 `select`/`insert`, `run: {command}` — was left out, to be added when a test
 asks for it and with its own test.
 
+`deliver` was the first such addition (2026-11-30): the hosted control
+plane's plan payment waits on Stripe's signed `checkout.session.completed`,
+and no other step could send one. It posts a body to a connector instance's
+webhook route signed as the provider signs it (`signed: stripe`), with the
+secret named from `engine_env` — the same secret the engine verifies with,
+so a test can also sign with the wrong one and see the refusal.
+
 A `url` step gained `capture` when a test asked for it (spec 014, the MCP
 petshop's sale that waits for a manager): the request id and expiry are the
 engine's to choose, and a later step has to name them. It is the same

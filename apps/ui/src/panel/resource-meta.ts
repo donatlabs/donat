@@ -17,9 +17,20 @@ import { formatWhen } from './format';
  * string field as `meta: { kind: 'id' }` / `meta: { kind: 'secret' }`: an id
  * is drawn as an `IdValue` (monospace, cut by CSS, copied whole), a secret as
  * a `SecretValue` (masked until revealed). An invitation's id is a secret —
- * whoever holds it may set the account's password.
+ * whoever holds it may set the account's password. A `link` is an address
+ * outside the panel, `meta: { kind: 'link' }`, drawn as an `ExternalLink`.
  */
-export type FieldKind = 'string' | 'text' | 'email' | 'number' | 'boolean' | 'dateTime' | 'relation' | 'id' | 'secret';
+export type FieldKind =
+  | 'string'
+  | 'text'
+  | 'email'
+  | 'link'
+  | 'number'
+  | 'boolean'
+  | 'dateTime'
+  | 'relation'
+  | 'id'
+  | 'secret';
 
 /** Who may write a field: from a create form, an edit form, both, or neither. */
 export type WriteMode = 'both' | 'create' | 'update' | 'never';
@@ -73,6 +84,8 @@ const KINDS: readonly FieldKind[] = ['string', 'email', 'number', 'boolean', 'da
 function kindOf(raw: RawField): FieldKind {
   // A string declared to be an identifier or a secret.
   if (raw.kind === 'string' && (raw.meta?.kind === 'id' || raw.meta?.kind === 'secret')) return raw.meta.kind;
+  // A string declared to be an address outside the panel, opened from it.
+  if (raw.kind === 'string' && raw.meta?.kind === 'link') return 'link';
   // A textarea's value has lines worth keeping: drawn as a block, typed in one.
   if (raw.kind === 'textarea') return 'text';
   return (KINDS as readonly string[]).includes(raw.kind ?? '') ? (raw.kind as FieldKind) : 'string';

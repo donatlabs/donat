@@ -104,8 +104,11 @@ export function actionVariables(action: DeclaredAction, record: Record<string, u
 export interface DeclaredField {
   name: string;
   label: string;
-  /** `text` is a long one — a file, what a check printed — kept with its lines. */
-  kind?: 'string' | 'text' | 'number' | 'boolean' | 'dateTime' | 'email';
+  /**
+   * `text` is a long one — a file, what a check printed — kept with its
+   * lines; `link` an `https:` address outside the panel, opened in a new tab.
+   */
+  kind?: 'string' | 'text' | 'link' | 'number' | 'boolean' | 'dateTime' | 'email';
   /** Shown, never offered for typing: the deployment decides it. */
   readonly?: boolean;
   /** The engine refuses a write without it, so the form does too. */
@@ -314,7 +317,9 @@ export function declaredDefinitionOptions(config: DeclaredResourceConfig) {
                   ? f.email(common)
                   : field.kind === 'text'
                     ? f.textarea(common)
-                    : f.string(common);
+                    : field.kind === 'link'
+                      ? f.string({ ...common, meta: { ...(field.options ? { options: field.options } : {}), kind: 'link' } })
+                      : f.string(common);
       }
       return fields as never;
     },
