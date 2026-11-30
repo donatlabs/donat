@@ -303,6 +303,7 @@ describe('UnansweredScreen', () => {
     );
     await screen.findByTestId('agent-nav');
     expect(screen.getAllByRole('link').map((link) => [link.textContent, link.getAttribute('href')])).toEqual([
+      ['Overview', '/agent'],
       ['Calls', '/agent/calls'],
       ['Unanswered', '/agent/unanswered'],
     ]);

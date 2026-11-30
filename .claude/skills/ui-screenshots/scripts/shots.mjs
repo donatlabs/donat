@@ -66,21 +66,31 @@ const SCREENS = [
   ['83-block', 'Blocking a person', 'Said before it is done: what stops working and that it can be undone.', 'data'],
   ['85-users-invited', 'People still invited', 'table-1’s Status facet on a state worked out from related rows: Invited, Invitation expired, Active, Blocked, each a condition the engine answers.', 'data'],
   ['84-invite-existing', 'Inviting an address that is here', 'Asked before anything is made: the person already here, and the way to their page.', 'data'],
-  ['25-knowledge', 'Knowledge (staff)', 'The knowledge-sources block (workspace-1): counts, filter tabs, worked examples with their source; the rules and the data in the project page’s side cards (workspace-4).', 'agent'],
-  ['26-knowledge-call', 'The call behind an example', 'The question, the tool, its arguments as code, and the author’s notes (dialog-1).', 'agent'],
-  ['27-knowledge-rules', 'Every rule, whole', 'get_instructions as an agent of the role is handed it, drawn from its Markdown.', 'agent'],
-  ['55-knowledge-skill', 'A skill, opened', 'The skills card’s playbook in the dialog block (dialog-1): SKILL.md without its front matter, and its files.', 'agent'],
+  ['86-overview', 'Agent overview (manager)', 'The usage dashboard block (workspace-2): what waits as workspace-1’s attention bar, tiles that link to their screens, calls per day by outcome, the most used tools, the latest unanswered questions.', 'agent'],
+  ['87-overview-staff', 'Agent overview (staff)', 'The same page for a role with knowledge and memory: its own requests, its own calls, what its agent is given and kept, and a question to try.', 'agent'],
+  ['25-knowledge', 'Knowledge (staff)', 'The knowledge-sources block (workspace-1): a line tab per kind of knowledge, each with its count; the worked examples with their source and how often their tool was called.', 'agent'],
+  ['26-knowledge-call', 'The call behind an example', 'The question, the tool, its arguments as code, the author’s notes, its file to copy, a link to copy and the calls of its tool (dialog-1).', 'agent'],
+  ['27-knowledge-rules', 'Every rule, as rows', 'The Rules tab: the description-list block (description-list-1), each rule’s id beside it, one shown whole.', 'agent'],
+  ['88-knowledge-skills', 'Skills, as a table', 'The Skills tab: the table block (table-1) with each skill’s files and size.', 'agent'],
+  ['55-knowledge-skill', 'A skill, opened', 'The dialog block (dialog-1): its size, its URI to copy, SKILL.md without its front matter, its files as line tabs.', 'agent'],
   ['56-knowledge-skill-file', 'A skill’s supporting file', 'The same dialog on references/what-a-sale-needs.md.', 'agent'],
-  ['28-memory', 'Memory (staff)', 'The memory block (workspace-3): what staff’s agent stored over /mcp and the facts it remembered (the newer payment fact replaced the older), read-only, with the command that forgets in a muted note.', 'agent'],
+  ['89-knowledge-data', 'The data, as a table', 'The Data tab: the table block (table-1) of the tables and cubes the role’s tools reach.', 'agent'],
+  ['90-knowledge-try', 'Try a question (staff)', 'agent-3’s composer and its result attachments: the examples an agent of the role would recall, with their scores, the data it would be handed, and the questions tried in this visit.', 'agent'],
+  ['28-memory', 'Memory (staff)', 'The memory block (workspace-3): the questions staff’s agent stored over /mcp, a tab each for questions and facts under one search, read-only, with the command that forgets in a muted note.', 'agent'],
+  ['91-memory-facts', 'Memory: facts by subject (staff)', 'The Facts tab: a chip per subject over the facts grouped by what they are about (the newer payment fact replaced the older).', 'agent'],
+  ['92-memory-inspector', 'Memory: a stored question opened (staff)', 'agent-8’s inspector beside the list: the words, the tool, the arguments to copy, its id, and the ways on — Knowledge’s Try and the calls of its tool.', 'agent'],
   ['29-memory-empty', 'Memory, nothing stored (another member of staff)', 'Another person of the same role is shown none of it: the empty-section block (empty-section-2).', 'agent'],
   ['30-numbers', 'Numbers (staff)', 'The usage block (workspace-2): one tile per measure, the daily chart stacked by status, the cube card, the table with the engine’s total.', 'agent'],
-  ['31-approvals-inbox', 'Approvals inbox (manager)', 'The table block (table-1): the sale that still waits, who asked and the reason they gave when their client asked them, why, until when, Approve and Reject.', 'agent'],
+  ['31-approvals-inbox', 'Approvals inbox (manager)', 'Stat tiles (workspace-2) over the table block (table-1): the sale that still waits, who asked and the reason they gave when their client asked them, why, until when, Approve and Reject.', 'agent'],
+  ['93-approvals-confirm', 'Approving from a row', 'dialog-1’s panel (ConfirmDialog): the call in a box, and that it runs once, now, as the person who asked.', 'agent'],
+  ['94-approvals-inspector', 'Approvals: one call opened (manager)', 'agent-8’s inspector: who asked, when, until when and why first, then their reason and the arguments, the decision kept in its footer.', 'agent'],
   ['32-approvals-reject', 'Rejecting, with a reason', 'The dialog block (dialog-1): the call in a box, the reason the person who asked will read.', 'agent'],
   ['33-approvals-mine', 'My requests (staff)', 'The activity block (list-2): waiting, approved with what it returned, rejected with the manager’s reason.', 'agent'],
   ['34-approvals-mine-empty', 'My requests, none (another member of staff)', 'Nothing asked yet: the empty-section block.', 'agent'],
   ['35-approvals-inbox-empty', 'Approvals inbox, nothing waits (manager)', 'Before any sale is asked for: the empty-section block.', 'agent'],
   ['36-agent-not-offered', 'A screen the role is not given', 'A manager sent to Knowledge: tools/list publishes it no context tool, so nothing is asked.', 'agent'],
-  ['37-mobile-knowledge', 'Phone: Knowledge', 'The examples become a list; the side cards go under them.', 'agent'],
+  ['37-mobile-knowledge', 'Phone: Knowledge', 'The tabs become a select; the examples become a list.', 'agent'],
+  ['95-mobile-overview', 'Phone: Agent overview (manager)', 'Two tiles a row, the chart, then the cards one under another.', 'agent'],
   ['38-mobile-approvals', 'Phone: Approvals inbox', 'Each waiting call as a list row with its two decisions.', 'agent'],
   ['39-mobile-numbers', 'Phone: Numbers', 'Two tiles a row, the chart and the table at phone width.', 'agent'],
   ['40-password-change', 'Choosing your own password', 'A password an operator typed is changed before anything else (sign-in-1 frame).', 'auth'],
@@ -93,7 +103,7 @@ const SCREENS = [
   ['47-journal', 'Sign-in journal', 'The table block (table-1), read-only: who, what happened, the address typed, from where, when.', 'data'],
   ['48-journal-event', 'A journal event', 'The record view block (view-4): one event with its details; nothing to edit or delete.', 'data'],
   ['49-user-journal', 'A person’s own journal', 'The person’s page gains a tab for their events, through the journal’s relation to people.', 'data'],
-  ['50-calls', 'Call journal: calls (manager)', 'The table-header block (table-header-2) over the table block (table-1): every call in the deployment, who made it, how it ended, how long it took.', 'agent'],
+  ['50-calls', 'Call journal: calls (manager)', 'The table-header block (table-header-2) over the table block (table-1): every call in the deployment, who made it, how it ended, how long it took; the attention bar says what waits for the manager.', 'agent'],
   ['51-calls-totals', 'Call journal: totals per tool (manager)', 'The usage block (workspace-2): tiles from the totals by outcome, then each tool’s calls and share.', 'agent'],
   ['52-calls-settings', 'Call journal: settings (manager)', 'The description-list block (description-list-1): what mcp.yaml declares about the journal, read-only.', 'agent'],
   ['53-calls-own', 'Call journal: own calls only (staff)', 'A role that reads `rows: own`: only the person’s own calls, and the badge says so.', 'agent'],
@@ -332,6 +342,8 @@ for (const theme of ['light', 'dark']) {
   const row = (price) => p.locator('[data-testid="approvals-inbox"] tbody tr', { hasText: new RegExp(`price\\s*${price}`) });
   await row(480).waitFor();
   await row(480).getByRole('button', { name: /^approve/i }).click();
+  // A row's Approve asks first: it makes a write as the person who asked.
+  await p.getByTestId('approve-dialog').getByRole('button', { name: 'Approve' }).click();
   await row(480).waitFor({ state: 'detached' });
   await row(650).getByRole('button', { name: /^reject/i }).click();
   await p.getByTestId('reject-reason').fill('Max is promised to a breeder; keep him listed.');
@@ -591,29 +603,57 @@ for (const theme of ['light', 'dark']) {
   // The agent screens, as each person who has them.
   {
     const { ctx: sc, page: sp } = await as('staff@example.com', theme);
+    await sp.goto(`${BASE}/agent`);
+    await sp.getByTestId('overview-knowledge').waitFor();
+    await sp.getByTestId('overview-chart').waitFor();
+    await shot(sp, `${theme}-87-overview-staff`, { fullPage: true });
     await sp.goto(`${BASE}/agent/knowledge`);
-    await sp.getByTestId('knowledge-examples').waitFor();
-    await sp.getByTestId('knowledge-schema').waitFor();
+    await sp.getByTestId('knowledge-examples').locator('tbody tr').first().waitFor();
     await shot(sp, `${theme}-25-knowledge`, { fullPage: true });
     await sp.getByTestId('knowledge-examples').locator('tbody tr', { hasText: /which pets have we sold/i }).first().click();
     await sp.getByTestId('call-dialog').waitFor();
     await shot(sp, `${theme}-26-knowledge-call`);
     await sp.keyboard.press('Escape');
-    await sp.getByRole('button', { name: /^read all$/i }).first().click();
-    await sp.getByTestId('instructions-dialog').waitFor();
-    await shot(sp, `${theme}-27-knowledge-rules`);
-    await sp.keyboard.press('Escape');
-    await sp.getByTestId('knowledge-skill').first().click();
+    await sp.getByTestId('call-dialog').waitFor({ state: 'detached' });
+    await sp.getByRole('tab', { name: /^Rules/ }).click();
+    await sp.getByTestId('knowledge-rule').first().waitFor();
+    // The first rule shown whole, when it is longer than its first paragraph.
+    const whole = sp.getByTestId('knowledge-rule').first().getByRole('button', { name: 'Show all' });
+    if (await whole.count()) await whole.click();
+    await shot(sp, `${theme}-27-knowledge-rules`, { fullPage: true });
+    await sp.getByRole('tab', { name: /^Skills/ }).click();
+    await sp.getByTestId('knowledge-skills').locator('tbody tr').first().waitFor();
+    await shot(sp, `${theme}-88-knowledge-skills`);
+    await sp.getByTestId('knowledge-skills').locator('tbody tr', { hasText: /sell-a-pet/ }).first().click();
     await sp.getByTestId('skill-dialog').getByText('Selling a pet').waitFor();
     await shot(sp, `${theme}-55-knowledge-skill`);
-    await sp.getByTestId('skill-files').getByRole('button', { name: 'references/what-a-sale-needs.md' }).click();
+    await sp.getByTestId('skill-files').getByRole('tab', { name: 'references/what-a-sale-needs.md' }).click();
     await sp.getByTestId('skill-dialog').getByText('What a sale needs').waitFor();
     await shot(sp, `${theme}-56-knowledge-skill-file`);
     await sp.keyboard.press('Escape');
+    await sp.getByTestId('skill-dialog').waitFor({ state: 'detached' });
+    await sp.getByRole('tab', { name: /^Data/ }).click();
+    await sp.getByTestId('knowledge-schema').locator('tbody tr').first().waitFor();
+    await shot(sp, `${theme}-89-knowledge-data`, { fullPage: true });
+    // Try a question, as a link from another screen would open it; then a
+    // second question asked on the screen, so the visit's list has two.
+    await sp.goto(`${BASE}/agent/knowledge?try=${encodeURIComponent('Which pets cost more than 100 dollars?')}`);
+    await sp.getByTestId('knowledge-try-examples').waitFor();
+    await sp.getByTestId('knowledge-try-input').fill('Which pets have we sold?');
+    await sp.getByRole('button', { name: 'Try', exact: true }).click();
+    await sp.getByTestId('knowledge-try-history').getByRole('listitem').nth(1).waitFor();
+    await sp.getByTestId('knowledge-try-examples').waitFor();
+    await shot(sp, `${theme}-90-knowledge-try`, { fullPage: true });
     await sp.goto(`${BASE}/agent/memory`);
     await sp.getByTestId('memory-list').waitFor();
-    await sp.getByTestId('memory-facts').waitFor();
     await shot(sp, `${theme}-28-memory`, { fullPage: true });
+    await sp.getByRole('tab', { name: /^Facts/ }).click();
+    await sp.getByTestId('memory-facts').waitFor();
+    await shot(sp, `${theme}-91-memory-facts`, { fullPage: true });
+    await sp.getByRole('tab', { name: /^Questions/ }).click();
+    await sp.getByTestId('memory-list').getByRole('button', { name: /^Which pets cost more/ }).click();
+    await sp.getByTestId('memory-inspector').getByTestId('memory-question').waitFor();
+    await shot(sp, `${theme}-92-memory-inspector`);
     await sp.goto(`${BASE}/agent/numbers`);
     await sp.getByTestId('numbers-table').waitFor();
     await shot(sp, `${theme}-30-numbers`, { fullPage: true });
@@ -634,9 +674,23 @@ for (const theme of ['light', 'dark']) {
   }
   {
     const { ctx: mc, page: mg } = await as('manager@example.com', theme);
+    await mg.goto(`${BASE}/agent`);
+    await mg.getByTestId('pending-banner').waitFor();
+    await mg.getByTestId('overview-unanswered-list').waitFor();
+    await mg.getByTestId('overview-tools').locator('tbody tr').first().waitFor();
+    await shot(mg, `${theme}-86-overview`, { fullPage: true });
     await mg.goto(`${BASE}/agent/approvals`);
     await mg.getByTestId('approvals-inbox').locator('tbody tr').first().waitFor();
     await shot(mg, `${theme}-31-approvals-inbox`);
+    await mg.getByTestId('approvals-inbox').getByRole('button', { name: /^approve/i }).first().click();
+    await mg.getByTestId('approve-dialog').waitFor();
+    await shot(mg, `${theme}-93-approvals-confirm`);
+    await mg.getByTestId('approve-dialog').getByRole('button', { name: 'Cancel' }).click();
+    await mg.getByTestId('approve-dialog').waitFor({ state: 'detached' });
+    await mg.getByTestId('approvals-inbox').locator('tbody tr').first().click();
+    await mg.getByTestId('approvals-inspector').waitFor();
+    await shot(mg, `${theme}-94-approvals-inspector`);
+    await mg.keyboard.press('Escape');
     await mg.getByTestId('approvals-inbox').getByRole('button', { name: /^reject/i }).first().click();
     await mg.getByTestId('reject-reason').fill('Bella is reserved for Saturday’s show.');
     await shot(mg, `${theme}-32-approvals-reject`);
@@ -657,6 +711,9 @@ for (const theme of ['light', 'dark']) {
     await shot(pp, `${theme}-39-mobile-numbers`, { fullPage: true });
     await pc.close();
     const { ctx: qc, page: qp } = await as('manager@example.com', theme, 390, 844);
+    await qp.goto(`${BASE}/agent`);
+    await qp.getByTestId('overview-unanswered-list').waitFor();
+    await shot(qp, `${theme}-95-mobile-overview`, { fullPage: true });
     await qp.goto(`${BASE}/agent/approvals`);
     await qp.getByTestId('approvals-inbox').locator('li:visible, tbody tr:visible').first().waitFor();
     await shot(qp, `${theme}-38-mobile-approvals`, { fullPage: true });

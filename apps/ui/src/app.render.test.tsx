@@ -455,6 +455,22 @@ describe('the panel', () => {
       expect(peopleAsked(fetchStub)).toEqual([]);
     });
 
+    it('lands a role that reads no table on the agent overview, when it has a tool behind one of its cards', async () => {
+      mount('/', { roots: ['pet', 'pet_by_pk'], tools: ['list_calls', 'call_totals', 'list_pending_calls', 'approve_call'] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/agent'), { timeout: 5000 });
+      await screen.findByRole('heading', { level: 1, name: 'Overview' });
+      // The first entry of the Agent group, and the one marked current.
+      const nav = await screen.findByTestId('agent-nav');
+      const links = [...nav.querySelectorAll('a')];
+      expect(links[0]?.textContent).toBe('Overview');
+      expect(links.filter((link) => link.getAttribute('aria-current') === 'page').map((link) => link.textContent)).toEqual(['Overview']);
+    });
+
+    it('still lands a role that reads people on Users when it also has the overview’s tools', async () => {
+      mount('/', { tools: ['call_totals', 'list_calls'] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/users'), { timeout: 5000 });
+    });
+
     it('lands a role offered nothing at all on its own account', async () => {
       mount('/', { roots: [], tools: [] });
       await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/account'), { timeout: 5000 });

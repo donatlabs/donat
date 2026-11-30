@@ -105,7 +105,11 @@ export function InspectorLayout({ children, inspector }: { children: ReactNode; 
   );
 }
 
-/** One item's detail: a side panel on a large screen, a bottom sheet on a small one. */
+/**
+ * One item's detail: a side panel on a large screen, a bottom sheet on a
+ * small one. `footer` is what is done with the item — a decision — kept in
+ * view under the scrolling body, as agent-8's inspector keeps its actions.
+ */
 export function Inspector({
   open,
   onClose,
@@ -113,6 +117,7 @@ export function Inspector({
   description,
   icon: Icon,
   children,
+  footer,
   testId,
 }: {
   open: boolean;
@@ -122,6 +127,8 @@ export function Inspector({
   description?: ReactNode;
   icon?: LucideIcon;
   children: ReactNode;
+  /** Under the body, never scrolled away: what is done with the item. */
+  footer?: ReactNode;
   testId?: string;
 }): ReactElement | null {
   const large = useLargeScreen();
@@ -135,12 +142,13 @@ export function Inspector({
             {description ? <SheetDescription>{description}</SheetDescription> : null}
           </SheetHeader>
           <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4">{children}</div>
+          {footer ? <div className="border-t p-4">{footer}</div> : null}
         </SheetContent>
       </Sheet>
     );
   }
   return (
-    <SidePanel title={title} description={description} icon={Icon} onClose={onClose} testId={testId}>
+    <SidePanel title={title} description={description} icon={Icon} onClose={onClose} footer={footer} testId={testId}>
       {children}
     </SidePanel>
   );
@@ -157,6 +165,7 @@ function SidePanel({
   description,
   icon: Icon,
   onClose,
+  footer,
   testId,
   children,
 }: {
@@ -164,6 +173,7 @@ function SidePanel({
   description?: ReactNode;
   icon?: LucideIcon;
   onClose: () => void;
+  footer?: ReactNode;
   testId?: string;
   children: ReactNode;
 }): ReactElement {
@@ -222,6 +232,7 @@ function SidePanel({
         </Button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4">{children}</div>
+      {footer ? <div className="border-t px-4 py-3">{footer}</div> : null}
     </aside>
   );
 }

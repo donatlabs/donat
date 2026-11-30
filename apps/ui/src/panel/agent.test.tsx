@@ -16,10 +16,12 @@ import {
   announcePendingChange,
   offers,
   pendingLabel,
+  screenAt,
   useAgentTools,
   useToolCall,
 } from './agent';
 import { callsOf, ok, renderAgent, stubMcp } from '../test-mcp';
+import { Page, PageHeader } from './page';
 
 /**
  * Which agent screens a role has is what `tools/list` publishes it, and
@@ -56,6 +58,7 @@ describe('AgentNav', () => {
     nav();
     await screen.findByTestId('agent-nav');
     expect(screen.getAllByRole('link').map((link) => [link.textContent, link.getAttribute('href')])).toEqual([
+      ['Overview', '/agent'],
       ['Knowledge', '/agent/knowledge'],
       ['Memory', '/agent/memory'],
       ['Numbers', '/agent/numbers'],
@@ -67,7 +70,7 @@ describe('AgentNav', () => {
     stubMcp({ tools: ['list_pending_calls', 'approve_call', 'reject_call'] });
     nav();
     await screen.findByTestId('agent-nav');
-    expect(screen.getAllByRole('link').map((link) => link.textContent)).toEqual(['Approvals']);
+    expect(screen.getAllByRole('link').map((link) => link.textContent)).toEqual(['Overview', 'Approvals']);
   });
 
   it('draws no Agent group at all for a role given none of the tools', async () => {
@@ -84,10 +87,115 @@ describe('AgentNav', () => {
     nav();
     fireEvent.click(await screen.findByText('failed'));
     await screen.findByTestId('agent-nav');
-    expect(screen.getAllByRole('link').map((link) => link.textContent)).toEqual(['Approvals']);
+    expect(screen.getAllByRole('link').map((link) => link.textContent)).toEqual(['Overview', 'Approvals']);
   });
 });
 
+
+describe('the overview in the nav', () => {
+  it('is offered only for the tools behind its cards', () => {
+    const overview = AGENT_SCREENS[0]!;
+    expect(overview.key).toBe('overview');
+    expect(offers(overview, new Set(['query_cube', 'list_cubes', 'describe_cube']))).toBe(false);
+    expect(offers(overview, new Set(['describe_upstreams']))).toBe(false);
+    expect(offers(overview, new Set(['list_calls']))).toBe(false);
+    expect(offers(overview, new Set(['call_totals']))).toBe(true);
+    expect(offers(overview, new Set(['list_pending_calls']))).toBe(true);
+    expect(offers(overview, new Set(['list_stored_queries']))).toBe(true);
+  });
+
+  it('finds the screen a path is on by its most specific path', () => {
+    expect(screenAt(AGENT_SCREENS, '/agent')?.key).toBe('overview');
+    expect(screenAt(AGENT_SCREENS, '/agent/approvals')?.key).toBe('approvals');
+    expect(screenAt(AGENT_SCREENS, '/agent/calls/x')?.key).toBe('journal');
+    expect(screenAt(AGENT_SCREENS, '/agents')).toBeUndefined();
+    expect(screenAt(AGENT_SCREENS, '/users')).toBeUndefined();
+  });
+
+  it('marks only the screen being looked at, never the overview above it', async () => {
+    stubMcp({ tools: ['list_pending_calls', 'approve_call', 'list_my_calls'], calls: { list_pending_calls: () => ok({ calls: [], next: null }) } });
+    renderAgent(
+      <SidebarProvider>
+        <AgentNav />
+      </SidebarProvider>,
+      '/agent/approvals',
+    );
+    await screen.findByTestId('agent-nav');
+    const current = screen.getAllByRole('link').filter((link) => link.getAttribute('aria-current') === 'page');
+    expect(current.map((link) => link.textContent)).toEqual(['Approvals']);
+  });
+});
+
+describe('what waits, said on the other agent screens', () => {
+  const WAITING = { id: 'w', tool: 'mark_pet_sold', arguments: {} };
+
+  function gateBesideNav(screenKey: 'knowledge' | 'approvals') {
+    return renderAgent(
+      <SidebarProvider>
+        <AgentNav />
+        <AgentGate screen={screenKey} title="Screen" description="A screen." testId="gate">
+          {() => (
+            <Page>
+              <PageHeader title="Screen" />
+              <p>the screen</p>
+            </Page>
+          )}
+        </AgentGate>
+      </SidebarProvider>,
+    );
+  }
+
+  it('says under the header how many calls wait, with a way to them, asking nothing more than the nav', async () => {
+    const { sent } = stubMcp({
+      tools: ['list_pending_calls', 'approve_call', 'get_instructions'],
+      calls: { list_pending_calls: () => ok({ calls: [WAITING, { ...WAITING, id: 'x' }], next: null }) },
+    });
+    gateBesideNav('knowledge');
+    const banner = await screen.findByTestId('pending-banner');
+    expect(banner.textContent).toContain('2 calls wait for your approval.');
+    expect(within(banner).getByRole('link', { name: 'Review' }).getAttribute('href')).toBe('/agent/approvals');
+    // Right under the header.
+    expect(banner.previousElementSibling?.tagName).toBe('HEADER');
+    expect(callsOf(sent, 'list_pending_calls')).toHaveLength(1);
+  });
+
+  it('says one call in the singular, and more than a page with a plus', async () => {
+    let calls = [WAITING];
+    let next: string | null = null;
+    stubMcp({
+      tools: ['list_pending_calls', 'approve_call', 'get_instructions'],
+      calls: { list_pending_calls: () => ok({ calls, next }) },
+    });
+    gateBesideNav('knowledge');
+    expect((await screen.findByTestId('pending-banner')).textContent).toContain('1 call waits for your approval.');
+    calls = [WAITING, { ...WAITING, id: 'x' }];
+    next = 'more';
+    act(() => announcePendingChange());
+    await waitFor(() => expect(screen.getByTestId('pending-banner').textContent).toContain('2+ calls wait'));
+    calls = [];
+    next = null;
+    act(() => announcePendingChange());
+    await waitFor(() => expect(screen.queryByTestId('pending-banner')).toBeNull());
+  });
+
+  it('is not said on Approvals itself, nor to a role that decides nothing', async () => {
+    stubMcp({
+      tools: ['list_pending_calls', 'approve_call', 'list_my_calls'],
+      calls: { list_pending_calls: () => ok({ calls: [WAITING], next: null }) },
+    });
+    gateBesideNav('approvals');
+    await screen.findByTestId('agent-nav-pending');
+    expect(screen.queryByTestId('pending-banner')).toBeNull();
+  });
+
+  it('draws nothing on a screen of a role that is not an approver', async () => {
+    const { sent } = stubMcp({ tools: ['get_instructions'], calls: {} });
+    gateBesideNav('knowledge');
+    await screen.findByText('the screen');
+    expect(screen.queryByTestId('pending-banner')).toBeNull();
+    expect(callsOf(sent, 'list_pending_calls')).toEqual([]);
+  });
+});
 describe('offers', () => {
   const memory = AGENT_SCREENS.find((screen) => screen.key === 'memory')!;
 
@@ -255,5 +363,39 @@ describe('the screens’ furniture', () => {
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Copy the arguments' }));
     expect(writeText).toHaveBeenCalledWith(JSON.stringify({ a: 1 }, null, 2));
+  });
+
+  it('says where an example came from, whole, with its file to copy and the ways on from it', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    render(
+      <TooltipProvider>
+        <CallDialog
+          example={{
+            nl_query: 'Sold?',
+            tool: 'inventory_lookup',
+            arguments: { a: 1 },
+            tags: 'x',
+            notes: 'Only sold pets.',
+            source: 'analyst',
+            path: 'knowledge/examples/sold.md',
+          }}
+          onClose={() => {}}
+          actions={<a href="/agent/calls?tool=inventory_lookup">Calls of this tool</a>}
+          link="/agent/knowledge?example=knowledge%2Fexamples%2Fsold.md"
+        />
+      </TooltipProvider>,
+    );
+    const dialog = await screen.findByTestId('call-dialog');
+    expect(within(dialog).getByTestId('call-dialog-source').textContent).toBe('analyst');
+    expect(within(dialog).getByTestId('call-dialog-path').textContent).toBe('knowledge/examples/sold.md');
+    expect(dialog.textContent).toContain('Only sold pets.');
+    expect(within(dialog).getByRole('link', { name: 'Calls of this tool' })).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Copy file path' }));
+    expect(writeText).toHaveBeenCalledWith('knowledge/examples/sold.md');
+    fireEvent.click(within(dialog).getByTestId('copy-link'));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenLastCalledWith(`${window.location.origin}/agent/knowledge?example=knowledge%2Fexamples%2Fsold.md`),
+    );
   });
 });

@@ -32,6 +32,7 @@ import { ConnectionsScreen } from './panel/agent-connections';
 import { KnowledgeScreen } from './panel/agent-knowledge';
 import { MemoryScreen } from './panel/agent-memory';
 import { NumbersScreen } from './panel/agent-numbers';
+import { OverviewScreen } from './panel/agent-overview';
 
 /**
  * Routing. The hand-written routes are the ones about a session — signing in,
@@ -129,7 +130,10 @@ export function AppRoutes(): ReactElement {
           The agent screens: what the engine's MCP tools answer the signed-in
           person, asked over /mcp with their own session. Each screen checks
           `tools/list` itself, so a role sent to one it is not given is told so.
+          The overview comes first: it is where a role that reads no table
+          lands, when it has any of the tools behind its cards.
         */}
+        <Route path="/agent" element={<OverviewScreen />} />
         <Route path="/agent/knowledge" element={<KnowledgeScreen />} />
         <Route path="/agent/memory" element={<MemoryScreen />} />
         <Route path="/agent/numbers" element={<NumbersScreen />} />
