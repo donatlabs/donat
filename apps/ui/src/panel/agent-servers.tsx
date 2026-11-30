@@ -1,6 +1,9 @@
 import { useState, type ReactElement } from 'react';
-import { CheckIcon, PencilIcon, ServerIcon } from 'lucide-react';
+import { useSearchParams } from 'react-router';
+import { AlertCircleIcon, CheckIcon, PencilIcon, PlugIcon, ServerIcon } from 'lucide-react';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -18,7 +21,11 @@ import { ErrorState, RetryButton } from './states';
  * server.
  *
  * Each server says whose account a call goes out as (`account`): the
- * person's own, the deployment's, or none.
+ * person's own, the deployment's, or none. For the person's own, it says
+ * whether theirs is connected; where the deployment lets each person connect
+ * their own (`connect_url`), the block's connect and disconnect buttons are
+ * drawn, and lead to the engine's `/connect/<server>` routes — the person
+ * signs in at the server, never here.
  *
  * Read-only. Which servers are published, which of their tools, to which
  * roles, and with which credential is `mcp.yaml` and `donat mcp pin`: there
@@ -44,6 +51,10 @@ export type UpstreamAccount = 'yours' | 'deployment' | 'none';
 export interface Upstream {
   name: string;
   account?: UpstreamAccount | null;
+  /** For `account: yours`: whether the caller's own account is connected. */
+  connected?: boolean | null;
+  /** Where the caller connects their own account, when the deployment lets them. */
+  connect_url?: string | null;
   host?: string | null;
   server?: { name: string; version?: string | null } | null;
   pinned_at?: string | null;
@@ -71,15 +82,45 @@ export function ServersScreen(): ReactElement {
   );
 }
 
+/** What the engine's connect routes came back with, read off the address. */
+function ConnectOutcome(): ReactElement | null {
+  const [params] = useSearchParams();
+  const connected = params.get('connected');
+  const failed = params.get('connect_error');
+  if (connected) {
+    return (
+      <Alert data-testid="connect-outcome">
+        <CheckIcon />
+        <AlertTitle>Your account at {connected} is connected</AlertTitle>
+        <AlertDescription>Your agent’s calls to {connected} now go out as you.</AlertDescription>
+      </Alert>
+    );
+  }
+  if (failed) {
+    return (
+      <Alert variant="destructive" data-testid="connect-outcome">
+        <AlertCircleIcon />
+        <AlertTitle>Your account was not connected</AlertTitle>
+        <AlertDescription>
+          The server answered <span className="font-mono">{failed}</span>. Nothing was stored; you can try again.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  return null;
+}
+
 function Servers(): ReactElement {
   const described = useToolCall<{ upstreams: Upstream[] }>('describe_upstreams', {});
-  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [params] = useSearchParams();
+  const [selectedName, setSelectedName] = useState<string | null>(params.get('connected'));
   const upstreams = described.status === 'ready' ? described.data.upstreams : [];
   const selected = upstreams.find((upstream) => upstream.name === selectedName) ?? upstreams[0];
 
   return (
     <AgentPage testId="agent-servers">
       <PageHeader title={TITLE} description={DESCRIPTION} />
+      <ConnectOutcome />
       <ReadOnlyNote title="Servers are added at deploy time">
         A server and its tools are declared in{' '}
         <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">mcp.yaml</code> and reviewed
@@ -131,7 +172,7 @@ function Servers(): ReactElement {
                           <CheckIcon className="size-3.5 shrink-0" />
                           <span className="truncate">
                             {upstream.tools.length} {upstream.tools.length === 1 ? 'tool' : 'tools'}
-                            {upstream.account ? ` · ${ACCOUNT_LINE[upstream.account]}` : ''}
+                            {upstream.account ? ` · ${accountLine(upstream)}` : ''}
                             {upstream.host ? ` · ${upstream.host}` : ''}
                           </span>
                         </span>
@@ -142,14 +183,80 @@ function Servers(): ReactElement {
               })}
             </ul>
           </Card>
-          <Detail upstream={selected} />
+          <Detail upstream={selected} onChanged={described.reload} />
         </div>
       )}
     </AgentPage>
   );
 }
 
-function Detail({ upstream }: { upstream: Upstream }): ReactElement {
+function accountLine(upstream: Upstream): string {
+  if (upstream.account === 'yours' && upstream.connected != null) {
+    return upstream.connected ? 'Your account, connected' : 'Your account, not connected';
+  }
+  return upstream.account ? ACCOUNT_LINE[upstream.account] : '';
+}
+
+/**
+ * The block's connect panel and disconnect button, for a server called with
+ * each person's own account.
+ */
+function YourAccount({ upstream, onChanged }: { upstream: Upstream; onChanged: () => void }): ReactElement | null {
+  const [state, setState] = useState<'idle' | 'busy' | 'failed'>('idle');
+  if (upstream.account !== 'yours') return null;
+  if (!upstream.connected) {
+    return (
+      <div className="flex flex-col items-start gap-4 border-t px-4 py-4" data-testid="server-connect">
+        <p className="text-sm text-muted-foreground">
+          Each person’s calls go out as their own account at {upstream.name}, so it sees and changes only what that
+          account may. Yours is not connected, so a call is refused and nothing is sent.
+          {upstream.connect_url
+            ? ` Connect it: you sign in at ${upstream.name}, and only a token for your account is kept.`
+            : ' Whoever operates this deployment connects it.'}
+        </p>
+        {upstream.connect_url ? (
+          <a href={upstream.connect_url} className={cn(buttonVariants())} data-testid="server-connect-link">
+            <PlugIcon data-icon="inline-start" />
+            Connect {upstream.name}
+          </a>
+        ) : null}
+      </div>
+    );
+  }
+  return (
+    <div
+      className="flex flex-col items-start gap-3 border-t px-4 py-4 sm:flex-row sm:items-center sm:justify-between"
+      data-testid="server-connected"
+    >
+      <p className="text-sm text-muted-foreground">
+        Your account is connected: your agent’s calls to {upstream.name} go out as you.
+        {state === 'failed' ? ' It could not be disconnected; try again.' : ''}
+      </p>
+      {upstream.connect_url ? (
+        <Button
+          variant="outline"
+          className="text-destructive hover:text-destructive"
+          disabled={state === 'busy'}
+          data-testid="server-disconnect"
+          onClick={() => {
+            setState('busy');
+            fetch(`${upstream.connect_url}/disconnect`, { method: 'POST', credentials: 'same-origin' })
+              .then((response) => {
+                if (!response.ok) throw new Error(String(response.status));
+                setState('idle');
+                onChanged();
+              })
+              .catch(() => setState('failed'));
+          }}
+        >
+          Disconnect
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function Detail({ upstream, onChanged }: { upstream: Upstream; onChanged: () => void }): ReactElement {
   const groups: { label: string; tools: UpstreamTool[] }[] = [
     { label: 'Read', tools: upstream.tools.filter((tool) => tool.reads_only) },
     { label: 'Write', tools: upstream.tools.filter((tool) => !tool.reads_only) },
@@ -157,7 +264,14 @@ function Detail({ upstream }: { upstream: Upstream }): ReactElement {
   return (
     <Card className="gap-0 py-0" data-testid="server-detail">
       <div className="flex flex-col gap-1 border-b px-4 py-4">
-        <h2 className="mb-0 heading-xs">{upstream.name}</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="mb-0 heading-xs">{upstream.name}</h2>
+          {upstream.account === 'yours' && upstream.connected != null ? (
+            <Badge variant="outline" data-testid="server-connection">
+              {upstream.connected ? 'Connected' : 'Not connected'}
+            </Badge>
+          ) : null}
+        </div>
         <p className="text-sm text-muted-foreground">
           {upstream.server
             ? `It says it is ${upstream.server.name}${upstream.server.version ? ` ${upstream.server.version}` : ''}`
@@ -175,13 +289,14 @@ function Detail({ upstream }: { upstream: Upstream }): ReactElement {
           {upstream.account ? CALLED_WITH[upstream.account] : 'The deployment’s credential, never your session'}
         </dd>
       </dl>
-      {upstream.account === 'yours' ? (
+      {upstream.account === 'yours' && upstream.connected == null ? (
         <p className="border-t px-4 py-3 text-sm text-muted-foreground" data-testid="server-account-note">
           Each person’s calls go out as their own account at {upstream.name}, so it sees and changes only what that
           account may. If yours is not connected, a call is refused and nothing is sent; whoever operates this
           deployment connects it.
         </p>
       ) : null}
+      <YourAccount upstream={upstream} onChanged={onChanged} />
       <Separator />
       <div className="flex flex-col gap-4 px-4 py-4">
         <h3 className="mb-0 text-sm font-medium">Tools your role is given</h3>

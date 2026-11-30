@@ -53,6 +53,79 @@ describe('ServersScreen', () => {
     expect(screen.queryByTestId('server-account-note')).toBeNull();
   });
 
+  it('offers to connect your own account where the deployment lets you', async () => {
+    stubMcp({
+      tools: ['describe_upstreams'],
+      calls: {
+        describe_upstreams: () =>
+          ok({ upstreams: [{ ...JIRA, connected: false, connect_url: 'http://localhost:8080/connect/jira' }] }),
+      },
+    });
+    renderAgent(<ServersScreen />);
+    await screen.findByTestId('server-connect');
+    expect(screen.getByTestId('server-connection').textContent).toBe('Not connected');
+    expect(within(screen.getByTestId('servers-list')).getByText(/Your account, not connected/)).toBeTruthy();
+    const link = screen.getByTestId('server-connect-link');
+    expect(link.getAttribute('href')).toBe('http://localhost:8080/connect/jira');
+    expect(link.textContent).toContain('Connect jira');
+    expect(screen.queryByTestId('server-account-note')).toBeNull();
+    expect(screen.queryByTestId('server-disconnect')).toBeNull();
+  });
+
+  it('says what the connect route came back with', async () => {
+    stubMcp({
+      tools: ['describe_upstreams'],
+      calls: { describe_upstreams: () => ok({ upstreams: [GITHUB, { ...JIRA, connected: true }] }) },
+    });
+    renderAgent(<ServersScreen />, '/?connected=jira');
+    expect((await screen.findByTestId('connect-outcome')).textContent).toContain('Your account at jira is connected');
+    // The server just connected is the one shown.
+    expect((await screen.findByTestId('server-detail')).textContent).toContain('It says it is Atlassian MCP');
+  });
+
+  it('says when the connect route came back refused', async () => {
+    stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [JIRA] }) } });
+    renderAgent(<ServersScreen />, '/?connect_error=provider_access_denied');
+    const outcome = await screen.findByTestId('connect-outcome');
+    expect(outcome.textContent).toContain('Your account was not connected');
+    expect(outcome.textContent).toContain('provider_access_denied');
+  });
+
+  it('shows a connected account with a disconnect button that posts to the engine', async () => {
+    const posted: string[] = [];
+    stubMcp({
+      tools: ['describe_upstreams'],
+      calls: {
+        describe_upstreams: () =>
+          ok({ upstreams: [{ ...JIRA, connected: true, connect_url: 'http://localhost:8080/connect/jira' }] }),
+      },
+    });
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/disconnect')) {
+        posted.push(`${init?.method} ${String(input)}`);
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return realFetch(input, init);
+    });
+    renderAgent(<ServersScreen />);
+    await screen.findByTestId('server-connected');
+    expect(screen.getByTestId('server-connection').textContent).toBe('Connected');
+    fireEvent.click(screen.getByTestId('server-disconnect'));
+    await vi.waitFor(() => expect(posted).toEqual(['POST http://localhost:8080/connect/jira/disconnect']));
+  });
+
+  it('without a connect address, says an operator connects it', async () => {
+    stubMcp({
+      tools: ['describe_upstreams'],
+      calls: { describe_upstreams: () => ok({ upstreams: [{ ...JIRA, connected: false }] }) },
+    });
+    renderAgent(<ServersScreen />);
+    const panel = await screen.findByTestId('server-connect');
+    expect(panel.textContent).toContain('Whoever operates this deployment connects it.');
+    expect(screen.queryByTestId('server-connect-link')).toBeNull();
+  });
+
   it('is not offered to a role the engine lists no server tool to', async () => {
     const { sent } = stubMcp({ tools: ['get_instructions'] });
     renderAgent(<ServersScreen />);
