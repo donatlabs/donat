@@ -20,8 +20,12 @@ people by the roles they already have, narrow the sign-in journal to a period
 and read an entry beside the feed, list a person's access keys on their page.
 
 Two rules bound the answer. A screen never finds out what a resource is from
-its name (ADR platform/005): `users`, `keys` and `journal` are never spelt in
-`src/panel/`. And the agent and settings screens, built at the same time,
+its name (ADR platform/005): the generic list and record (`resource-list.tsx`,
+`resource-show.tsx`) never spell `users`, `keys` or `journal`, and the shell
+names them only to pick a sidebar icon. A screen about one thing may name where it links — the
+Provisioning screen's group count names the Users list and its `user_role`
+column — because that link is the screen's own subject, not a guess at what a
+resource is. And the agent and settings screens, built at the same time,
 link into these lists and into one another, so a list's address is a
 contract other screens write.
 

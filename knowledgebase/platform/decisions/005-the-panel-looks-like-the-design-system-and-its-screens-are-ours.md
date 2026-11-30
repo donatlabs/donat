@@ -129,17 +129,21 @@ them:
 | Read-only, said where the thing is drawn | `DeclaredIn` (`declared.tsx`): a lock and the file or environment that declares it, how it changes in the tooltip | section-header-3, settings-11 |
 | Filters a list takes, in the URL | `useUrlFilters`, `FiltersSheet`, `FilterChips`, `FilterLink`, `filteredHref` (`filters.tsx`): one URL parameter per engine argument, so a link from another screen lands filtered | table-header-1, table-1 |
 | Figures over time | `StackedBars` (legend toggles, a click drills down), `Sparkline`, `utcDays` (`stacked-bars.tsx`): Calls' Totals, Unanswered, Numbers, the overview and a person's calls draw the one chart | workspace-2, card-10 |
-| A person's calls on their page | `SubjectCalls`, `SubjectCallsTile`, `useSharedJournal` (`subject-calls.tsx`): drawn only where the role reads every call | workspace-2, table-1, view-4 |
+| A person's calls on their page | `SubjectCalls`, `SubjectCallsTile` (`subject-calls.tsx`): drawn only where the role reads every call (`useSharedJournal`) | workspace-2, table-1, view-4 |
 | A value made once, to copy | `CopyField` (`ids.tsx`): the invitation and sign-in link dialogs. The account page's new-key dialog keeps a field of its own that reports the copy back, because its Done asks first while nothing was copied | dialog-1, settings-8 |
 | Reading one item after another | `useStepThrough` (`inspector.tsx`): `j` / `k` beside an open inspector — the sign-in journal and the approvals inbox, which steps over a call just decided | agent-8 |
 
-Words two screens say alike live in a module that is not a screen, since an
-agent screen never imports another: how a call ended (`CALL_STATUS`,
-`OUTCOME_SERIES` in `call-outcomes.ts`), why a question went unanswered
-(`REASONS`, `REASON_SERIES` in `unanswered-reasons.ts`), and the one address
-of the Calls screen narrowed to a tool, a person or a window (`callsLink` in
-`agent.tsx`), which the overview, Servers, Provisioning, Knowledge, Memory,
-Approvals and a person's page all link through.
+Words two screens say alike live in a module that is not a screen, since no
+module but the routes imports an agent screen (`src/design-system.test.ts`):
+how a call ended, how long it took and on which UTC day (`CALL_STATUS`,
+`OUTCOME_SERIES`, `averageTime`, `utcDay` in `call-outcomes.ts`), whether the
+role reads everybody's calls, so that a link to one person's calls is drawn
+only where it lands on them (`useSharedJournal`, the same file), why a
+question went unanswered (`REASONS`, `REASON_SERIES` in
+`unanswered-reasons.ts`), and the one address of the Calls screen narrowed to
+a tool, a person or a window (`callsLink` in `agent.tsx`), which the overview,
+Unanswered, Servers, Provisioning, Knowledge, Memory, Approvals and a person's
+page all link through.
 
 Whose records a session's subject names is declared, like the rest of a
 record's presentation (`presentation.subjects` on the people resource),
