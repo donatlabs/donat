@@ -41,7 +41,6 @@ the address.
 
 | Feature | What the README says | What is true today | Effort |
 |---|---|---|---|
-| Secret rotation without a restart | Credentials from a secret manager, with rotation. | Vault, AWS Secrets Manager, Azure Key Vault and Google Secret Manager references are read at start-up (ADR operations/012); rotating a value is a rolling restart, by that decision. | S |
 | Multi-region | Self-hosted, multi-region or air-gapped. | Air-gapped holds (no telemetry, no outbound calls the deployment did not declare). Nothing specific to multi-region; rate limits are per replica (ADR operations/007). | M |
 
 ## Business

@@ -52,6 +52,11 @@ REFUSALS: list[tuple[list[str], str]] = [
     (["--set", "otlp.endpoint=http://otel-collector:4318/v1/traces"], "without a path"),
     (["--set", "otlp.headersSecret.name=otlp"], "otlp.headersSecret is set but otlp.endpoint is empty"),
     (["--set", "otlp.endpoint=http://c:4318", "--set", "otlp.intervalSeconds=0"], "intervalSeconds"),
+    # Secret references read again: an interval of seconds, 1 or more, as the
+    # engine refuses anything else (ADR operations/014); set by its own value.
+    (["--set", "secrets.refreshSeconds=0"], "refreshSeconds"),
+    (["--set-string", "secrets.refreshSeconds=5m"], "refreshSeconds"),
+    (["--set", "env.DONAT_SECRETS_REFRESH_SECONDS=60"], "is set by the chart"),
     # A blank endpoint is off, so headers beside it are read by nobody.
     (["--set-string", "otlp.endpoint=  ", "--set", "otlp.headersSecret.name=otlp"],
      "otlp.headersSecret is set but otlp.endpoint is empty"),
@@ -171,6 +176,11 @@ RENDERS: list[tuple[list[str], str]] = [
     # Headers removed with null are no headers, not a template error.
     (["--set", "otlp.endpoint=http://otel-collector:4318", "--set", "otlp.headersSecret=null",
       "--show-only", "templates/deployment.yaml"], "name: DONAT_OTLP_ENDPOINT"),
+    # Secret references read again, in the engine and in the validate step.
+    (["--set", "secrets.refreshSeconds=300", "--show-only", "templates/deployment.yaml"],
+     'name: DONAT_SECRETS_REFRESH_SECONDS\n              value: "300"'),
+    (["--set", "secrets.refreshSeconds=300", "--show-only", "templates/migrations-job.yaml"],
+     "name: DONAT_SECRETS_REFRESH_SECONDS"),
     # The drain finishes before SIGKILL: delay + grace + 10, which with the
     # engine's own defaults (5 + 15) is Kubernetes' default 30.
     ([], "terminationGracePeriodSeconds: 30"),
@@ -217,6 +227,8 @@ ABSENT: list[tuple[list[str], str]] = [
     ([], "DONAT_METRICS_PORT"),
     # And no push.
     ([], "DONAT_OTLP_"),
+    # References are read at start-up only unless asked otherwise.
+    ([], "DONAT_SECRETS_REFRESH_SECONDS"),
     # A blank endpoint is off: none of the OTLP variables, so the engine does
     # not refuse to boot on a service name without a collector.
     (["--set-string", "otlp.endpoint=  "], "DONAT_OTLP_"),

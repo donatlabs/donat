@@ -234,7 +234,7 @@ pub fn match_remote_with(
                     .definition
                     .url_from_env
                     .as_ref()
-                    .and_then(|v| std::env::var(v).ok())
+                    .and_then(|v| crate::secrets::current(v))
             })
             .unwrap_or_default();
         let url = resolve_url_template(&raw_url);
@@ -264,7 +264,7 @@ pub fn resolve_url_template(raw_url: &str) -> String {
         match after.find("}}") {
             Some(end) => {
                 let var = after[..end].trim();
-                out.push_str(&std::env::var(var).unwrap_or_default());
+                out.push_str(&crate::secrets::current(var).unwrap_or_default());
                 rest = &after[end + 2..];
             }
             None => {

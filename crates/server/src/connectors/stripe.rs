@@ -412,7 +412,8 @@ impl StripeConnector {
             .as_ref()
             .ok_or_else(|| StripeConfigError::new("stripe secret_key is required"))
             .and_then(|reference| {
-                std::env::var(&reference.value_from_env).map_err(|_| {
+                // As of now (ADR operations/014): see `resolve_environment`.
+                crate::secrets::current(&reference.value_from_env).ok_or_else(|| {
                     StripeConfigError::new("stripe secret_key environment value is unavailable")
                 })
             })?;
@@ -421,7 +422,7 @@ impl StripeConnector {
             .as_ref()
             .ok_or_else(|| StripeConfigError::new("stripe webhook_secret is required"))
             .and_then(|reference| {
-                std::env::var(&reference.value_from_env).map_err(|_| {
+                crate::secrets::current(&reference.value_from_env).ok_or_else(|| {
                     StripeConfigError::new("stripe webhook_secret environment value is unavailable")
                 })
             })?;

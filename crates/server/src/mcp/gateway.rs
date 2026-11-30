@@ -1053,7 +1053,9 @@ async fn make(
     let permit = semaphore(upstream)
         .try_acquire_owned()
         .map_err(|_| before(Fault::Busy(upstream.max_concurrent)))?;
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    // Read per call, so a rotated credential reaches the next one (ADR
+    // operations/014).
+    let env = |name: &str| crate::secrets::current(name).filter(|value| !value.is_empty());
     let auth = header_auth(upstream, &env).map_err(before)?;
     let result = session_call(
         upstream,
@@ -1267,7 +1269,7 @@ pub async fn list_tools(
     upstream: &McpUpstream,
     authorization: Option<&str>,
 ) -> Result<(Json, Vec<Json>), String> {
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let env = |name: &str| crate::secrets::current(name).filter(|value| !value.is_empty());
     let describe = |fault: Fault| answer(upstream, "tools/list", fault).0;
     let auth = match (upstream.credential.oauth2(), authorization) {
         (Some(_), Some(value)) => Some(("authorization".to_string(), value.to_string())),

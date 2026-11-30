@@ -80,6 +80,7 @@ mod roles_inheritance;
 mod rules;
 mod scim;
 mod scim_groups;
+mod secret_rotation;
 mod secret_store;
 mod security;
 mod sso_login;

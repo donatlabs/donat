@@ -236,6 +236,26 @@ pub(crate) fn metrics_request(
         &start,
         &now,
     ));
+    metrics.extend(counter(
+        "donat_secret_rotations_total",
+        "Secret references read again whose value had changed, by variable.",
+        registry
+            .secret_rotations
+            .iter()
+            .map(|(variable, count)| (vec![("variable", variable.as_str())], *count)),
+        &start,
+        &now,
+    ));
+    metrics.extend(counter(
+        "donat_secret_refresh_failures_total",
+        "Secret references that could not be read again, their last value kept, by variable.",
+        registry
+            .secret_refresh_failures
+            .iter()
+            .map(|(variable, count)| (vec![("variable", variable.as_str())], *count)),
+        &start,
+        &now,
+    ));
     json!({
         "resourceMetrics": [{
             "resource": resource.to_json(),
@@ -396,6 +416,30 @@ mod tests {
             .map(|count| count.as_str().unwrap().parse::<u64>().unwrap())
             .sum();
         assert_eq!(total, 4);
+    }
+
+    #[test]
+    fn secret_rotations_and_refresh_failures_are_counters_by_variable() {
+        let mut registry = Registry::default();
+        registry.secret_rotations.insert("JIRA_MCP_TOKEN".into(), 2);
+        registry
+            .secret_refresh_failures
+            .insert("JIRA_MCP_TOKEN".into(), 0);
+        let body = metrics_request(&resource(), &registry, 1, 2);
+        for (name, count) in [
+            ("donat_secret_rotations_total", "2"),
+            ("donat_secret_refresh_failures_total", "0"),
+        ] {
+            let family = metric(&body, name);
+            assert_eq!(family["sum"]["isMonotonic"], true, "{name}");
+            let point = &family["sum"]["dataPoints"][0];
+            assert_eq!(point["asInt"], count, "{name}");
+            assert_eq!(point["attributes"][0]["key"], "variable", "{name}");
+            assert_eq!(
+                point["attributes"][0]["value"]["stringValue"], "JIRA_MCP_TOKEN",
+                "{name}"
+            );
+        }
     }
 
     #[test]

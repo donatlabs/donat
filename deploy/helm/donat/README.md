@@ -318,8 +318,21 @@ engine reads it once at start-up, before anything else.
   `GOOGLE_APPLICATION_CREDENTIALS` names.
 
 A reference that cannot be read stops the pod — and the migration Job's
-`donat validate` — naming the variable and never a value. Rotation is a
-rolling restart.
+`donat validate` — naming the variable and never a value.
+
+`secrets.refreshSeconds` (`DONAT_SECRETS_REFRESH_SECONDS`; 60 or more is
+recommended) reads every reference again on that interval while the engine
+runs. A credential the engine reads where it uses it — an MCP upstream's
+header, an action's or a trigger's `value_from_env` header, a connector
+instance's key, an inbound REST endpoint's secret, an OTLP header whose own
+value in `DONAT_OTLP_HEADERS` is a reference — reaches the next call with no
+restart. A store that fails keeps the last value read, logs the variable and
+counts in `donat_secret_refresh_failures_total{variable}`; a change counts in
+`donat_secret_rotations_total{variable}`. What the engine reads once — a
+database URL, `DONAT_AUTH_SESSION_KEY`, `DONAT_CREDENTIAL_KEY`,
+`DONAT_GRAPHQL_JWT_SECRET`, TLS material, an OAuth2 client's identity, a
+whole `DONAT_OTLP_HEADERS` that is one reference — still takes a rolling
+restart, and the start-up log names each such reference.
 
 ## Values
 
@@ -330,6 +343,7 @@ rolling restart.
 | `secrets.existingSecret` | `donat` | Secret whose every key becomes an environment variable. Needs `DONAT_DATABASE_URL`. |
 | `secrets.extraSecrets` | `[]` | More Secrets wired the same way. |
 | `secrets.env` | `{}` | `NAME: {secretName, key}` for single variables from other Secrets. |
+| `secrets.refreshSeconds` | `null` | `DONAT_SECRETS_REFRESH_SECONDS`: read secret references again every that many seconds (1 or more; 60 or more recommended). Unset: at start-up only. |
 | `env` | `{}` | Plain, non-secret `DONAT_*` settings. Names ending like a credential (…SECRET, …PASSWORD, …TOKEN, …_KEY, …DATABASE_URL) and chart-owned names are refused; `DONAT_AUTH_PASSWORD` is allowed. |
 | `envConfigMaps` | `[]` | ConfigMaps of non-secret settings, as environment. |
 | `logFormat` | `json` | `DONAT_LOG_FORMAT`: `json` or `text`. |

@@ -36,9 +36,11 @@ pub const VAULT_SCHEME: &str = "vault://";
 mod aws;
 mod azure;
 mod gcp;
+pub mod refresh;
 pub use aws::{AWS_SCHEME, AwsReference, parse_aws};
 pub use azure::{AZURE_SCHEME, AzureReference, parse_azure};
 pub use gcp::{GCP_SCHEME, GcpReference, parse_gcp};
+pub use refresh::current;
 
 /// Whether `value` is a secret reference of any store.
 pub fn is_reference(value: &str) -> bool {
@@ -128,8 +130,8 @@ pub fn vault_url(addr: &str, reference: &VaultReference) -> String {
 }
 
 /// What the engine reads its configuration from: the process environment, or
-/// a stand-in in a test.
-pub trait Environment {
+/// a stand-in in a test. Shared with the refresh loop's task, so it is `Sync`.
+pub trait Environment: Send + Sync {
     fn get(&self, name: &str) -> Option<String>;
     fn file(&self, path: &str) -> Option<String>;
 }
@@ -161,6 +163,9 @@ struct Vault {
     addr: String,
     namespace: Option<String>,
     token: String,
+    /// Whether `token` is one the engine logged in for, and so its own to
+    /// revoke; a `VAULT_TOKEN` given to it is not.
+    logged_in: bool,
 }
 
 impl Vault {
@@ -178,8 +183,10 @@ impl Vault {
             addr: addr.trim_end_matches('/').to_string(),
             namespace,
             token: String::new(),
+            logged_in: true,
         };
         vault.token = if let Some(token) = env.get(VAULT_TOKEN) {
+            vault.logged_in = false;
             token
         } else if let (Some(role_id), Some(secret_id)) =
             (env.get(APPROLE_ROLE_ID), env.get(APPROLE_SECRET_ID))
@@ -251,6 +258,21 @@ impl Vault {
             .ok_or_else(|| format!("Vault's {method} sign-in answer carries no client token"))
     }
 
+    /// Revoke the token this client logged in for, if it did. Best effort: a
+    /// batch token cannot be revoked and simply expires, and a store that
+    /// cannot be reached now lets the token expire on its own.
+    async fn sign_out(&self) {
+        if !self.logged_in {
+            return;
+        }
+        let url = format!("{}/v1/auth/token/revoke-self", self.addr);
+        let _ = self
+            .request(reqwest::Method::POST, &url)
+            .header("X-Vault-Token", &self.token)
+            .send()
+            .await;
+    }
+
     /// Read `reference`'s key.
     async fn read(&self, reference: &VaultReference) -> Result<String, String> {
         let url = vault_url(&self.addr, reference);
@@ -281,6 +303,120 @@ impl Vault {
     }
 }
 
+/// One reference, parsed by its scheme.
+enum Parsed {
+    Vault(VaultReference),
+    Aws(AwsReference),
+    Azure(AzureReference),
+    Gcp(GcpReference),
+}
+
+fn parse(reference: &str) -> Result<Parsed, String> {
+    if reference.starts_with(AWS_SCHEME) {
+        parse_aws(reference).map(Parsed::Aws)
+    } else if reference.starts_with(AZURE_SCHEME) {
+        parse_azure(reference).map(Parsed::Azure)
+    } else if reference.starts_with(GCP_SCHEME) {
+        parse_gcp(reference).map(Parsed::Gcp)
+    } else {
+        parse_vault(reference).map(Parsed::Vault)
+    }
+}
+
+/// The stores one pass signed in to, each only when a reference needs it,
+/// with why one could not be signed in to.
+#[derive(Default)]
+struct Stores {
+    vault: Option<Result<Vault, String>>,
+    aws: Option<Result<aws::SecretsManager, String>>,
+    azure: Option<Result<azure::KeyVault, String>>,
+    gcp: Option<Result<gcp::SecretManager, String>>,
+}
+
+impl Stores {
+    /// Sign in to every store `parsed` names. With `stop_at_refusal`, the
+    /// first store that refuses ends the sign-ins, as start-up wants.
+    async fn sign_in(env: &dyn Environment, parsed: &[&Parsed], stop_at_refusal: bool) -> Self {
+        let needs = |kind: fn(&Parsed) -> bool| parsed.iter().any(|parsed| kind(parsed));
+        let mut stores = Self::default();
+        if needs(|parsed| matches!(parsed, Parsed::Vault(_))) {
+            stores.vault = Some(Vault::sign_in(env).await);
+        }
+        if stop_at_refusal && stores.refusal().is_some() {
+            return stores;
+        }
+        if needs(|parsed| matches!(parsed, Parsed::Aws(_))) {
+            stores.aws = Some(aws::SecretsManager::sign_in(env).await);
+        }
+        if stop_at_refusal && stores.refusal().is_some() {
+            return stores;
+        }
+        if needs(|parsed| matches!(parsed, Parsed::Azure(_))) {
+            stores.azure = Some(azure::KeyVault::sign_in(env).await);
+        }
+        if stop_at_refusal && stores.refusal().is_some() {
+            return stores;
+        }
+        if needs(|parsed| matches!(parsed, Parsed::Gcp(_))) {
+            stores.gcp = Some(gcp::SecretManager::sign_in(env).await);
+        }
+        stores
+    }
+
+    /// Why the first store that refused did, in the order they are signed in
+    /// to.
+    fn refusal(&self) -> Option<String> {
+        fn reason<T>(store: &Option<Result<T, String>>) -> Option<String> {
+            match store {
+                Some(Err(reason)) => Some(reason.clone()),
+                _ => None,
+            }
+        }
+        reason(&self.vault)
+            .or_else(|| reason(&self.aws))
+            .or_else(|| reason(&self.azure))
+            .or_else(|| reason(&self.gcp))
+    }
+
+    /// Read one reference from the store it names.
+    async fn read(&self, parsed: &Parsed) -> Result<String, String> {
+        fn signed_in<T>(store: &Option<Result<T, String>>) -> Result<&T, String> {
+            match store {
+                Some(Ok(store)) => Ok(store),
+                Some(Err(reason)) => Err(reason.clone()),
+                None => Err("no store was signed in to".to_string()),
+            }
+        }
+        let read = match parsed {
+            Parsed::Vault(reference) => signed_in(&self.vault)?.read(reference).await,
+            Parsed::Aws(reference) => signed_in(&self.aws)?.read(reference).await,
+            Parsed::Azure(reference) => signed_in(&self.azure)?.read(reference).await,
+            Parsed::Gcp(reference) => signed_in(&self.gcp)?.read(reference).await,
+        };
+        // An environment variable cannot hold a NUL, and writing one would
+        // print the value: refuse it here, naming only the variable.
+        read.and_then(|value| {
+            if value.contains('\0') {
+                Err(
+                    "the secret holds a NUL character, which an environment variable cannot"
+                        .to_string(),
+                )
+            } else {
+                Ok(value)
+            }
+        })
+    }
+
+    /// Give back what signing in took where the store keeps it: a Vault token
+    /// the engine logged in for. A pass that runs every few minutes would
+    /// otherwise leave a live token behind each time.
+    async fn sign_out(&self) {
+        if let Some(Ok(vault)) = &self.vault {
+            vault.sign_out().await;
+        }
+    }
+}
+
 /// Read every reference in `references` (variable → reference) and return
 /// the secrets by variable, or every variable that could not be read, each
 /// with its reason. Nothing is read when there is no reference.
@@ -291,27 +427,10 @@ pub async fn resolve(
     if references.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // Each reference parsed by its scheme; a store is signed in to only
-    // when a reference needs it.
-    enum Parsed {
-        Vault(VaultReference),
-        Aws(AwsReference),
-        Azure(AzureReference),
-        Gcp(GcpReference),
-    }
     let mut problems = Vec::new();
     let mut parsed = Vec::new();
     for (variable, reference) in references {
-        let read = if reference.starts_with(AWS_SCHEME) {
-            parse_aws(reference).map(Parsed::Aws)
-        } else if reference.starts_with(AZURE_SCHEME) {
-            parse_azure(reference).map(Parsed::Azure)
-        } else if reference.starts_with(GCP_SCHEME) {
-            parse_gcp(reference).map(Parsed::Gcp)
-        } else {
-            parse_vault(reference).map(Parsed::Vault)
-        };
-        match read {
+        match parse(reference) {
             Ok(parsed_ref) => parsed.push((variable, reference, parsed_ref)),
             Err(reason) => problems.push(format!("{variable} ({reference}): {reason}")),
         }
@@ -334,74 +453,16 @@ pub async fn resolve(
     if !problems.is_empty() {
         return Err(problems);
     }
-    let needs = |kind: fn(&Parsed) -> bool| parsed.iter().any(|(_, _, parsed)| kind(parsed));
-    let vault = if needs(|parsed| matches!(parsed, Parsed::Vault(_))) {
-        Some(Vault::sign_in(env).await.map_err(|reason| vec![reason])?)
-    } else {
-        None
-    };
-    let aws = if needs(|parsed| matches!(parsed, Parsed::Aws(_))) {
-        Some(
-            aws::SecretsManager::sign_in(env)
-                .await
-                .map_err(|reason| vec![reason])?,
-        )
-    } else {
-        None
-    };
-    let azure = if needs(|parsed| matches!(parsed, Parsed::Azure(_))) {
-        Some(
-            azure::KeyVault::sign_in(env)
-                .await
-                .map_err(|reason| vec![reason])?,
-        )
-    } else {
-        None
-    };
-    let gcp = if needs(|parsed| matches!(parsed, Parsed::Gcp(_))) {
-        Some(
-            gcp::SecretManager::sign_in(env)
-                .await
-                .map_err(|reason| vec![reason])?,
-        )
-    } else {
-        None
-    };
+    let needed: Vec<&Parsed> = parsed.iter().map(|(_, _, parsed)| parsed).collect();
+    let stores = Stores::sign_in(env, &needed, true).await;
+    if let Some(reason) = stores.refusal() {
+        return Err(vec![reason]);
+    }
     let mut resolved = BTreeMap::new();
-    for (variable, reference, parsed_ref) in parsed {
-        let read = match &parsed_ref {
-            Parsed::Vault(reference) => match &vault {
-                Some(vault) => vault.read(reference).await,
-                None => Err("no store was signed in to".to_string()),
-            },
-            Parsed::Aws(reference) => match &aws {
-                Some(aws) => aws.read(reference).await,
-                None => Err("no store was signed in to".to_string()),
-            },
-            Parsed::Azure(reference) => match &azure {
-                Some(azure) => azure.read(reference).await,
-                None => Err("no store was signed in to".to_string()),
-            },
-            Parsed::Gcp(reference) => match &gcp {
-                Some(gcp) => gcp.read(reference).await,
-                None => Err("no store was signed in to".to_string()),
-            },
-        };
-        // An environment variable cannot hold a NUL, and writing one would
-        // print the value: refuse it here, naming only the variable.
-        let read = read.and_then(|value| {
-            if value.contains('\0') {
-                Err(
-                    "the secret holds a NUL character, which an environment variable cannot"
-                        .to_string(),
-                )
-            } else {
-                Ok(value)
-            }
-        });
-        match read {
+    for (variable, reference, parsed_ref) in &parsed {
+        match stores.read(parsed_ref).await {
             Ok(value) => {
-                resolved.insert(variable.clone(), value);
+                resolved.insert((*variable).clone(), value);
             }
             Err(reason) => problems.push(format!("{variable} ({reference}): {reason}")),
         }
@@ -411,6 +472,39 @@ pub async fn resolve(
     } else {
         Err(problems)
     }
+}
+
+/// Read every reference in `references` again, each on its own: what one
+/// variable could not be read is that variable's answer, and the others are
+/// still read. A store that refuses the sign-in is the answer of every
+/// reference it holds. [`refresh`] keeps the last good value of a variable
+/// whose answer is a refusal; a refusal names no value.
+///
+/// A Vault token the pass logged in for is revoked when the pass ends.
+pub async fn resolve_each(
+    env: &dyn Environment,
+    references: &BTreeMap<String, String>,
+) -> BTreeMap<String, Result<String, String>> {
+    let mut answers = BTreeMap::new();
+    let mut parsed = Vec::new();
+    for (variable, reference) in references {
+        match parse(reference) {
+            Ok(parsed_ref) => parsed.push((variable, parsed_ref)),
+            Err(reason) => {
+                answers.insert(variable.clone(), Err(reason));
+            }
+        }
+    }
+    if parsed.is_empty() {
+        return answers;
+    }
+    let needed: Vec<&Parsed> = parsed.iter().map(|(_, parsed)| parsed).collect();
+    let stores = Stores::sign_in(env, &needed, false).await;
+    for (variable, parsed_ref) in &parsed {
+        answers.insert((*variable).clone(), stores.read(parsed_ref).await);
+    }
+    stores.sign_out().await;
+    answers
 }
 
 #[cfg(test)]

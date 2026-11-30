@@ -93,6 +93,7 @@ The ones that shape behaviour rather than merely point at things:
 | `DONAT_PROCESS_WORKERS_DISABLED`, `DONAT_PROCESS_POLL_MILLISECONDS`, `DONAT_PROCESS_TRANSITION_CONCURRENCY` | process worker runtime |
 | `DONAT_GRAPHQL_MAX_ACTIVE_SUBSCRIPTIONS`, `DONAT_GRAPHQL_MAX_CONCURRENT_SUBSCRIPTION_POLLS` | live-query bounds |
 | `DONAT_LOG_FORMAT` | structured logging |
+| `DONAT_SECRETS_REFRESH_SECONDS` | read secret-store references again on this interval, so a rotated credential needs no restart (see below) |
 
 Secrets referenced from metadata (`value_from_env:`) are read from the same
 environment. Never put a credential in a metadata file. Where the company
@@ -103,8 +104,26 @@ Vault), `awssm://<secret-name-or-ARN>#<key>` (AWS Secrets Manager),
 `gcpsm://projects/<p>/secrets/<s>#<key>` (Google Secret Manager), each signed
 in with the credentials the cloud's own environment provides (IRSA or Pod
 Identity, AKS workload identity, GKE workload identity). The engine reads
-them once at start-up; one it cannot read stops the start, naming the
-variable.
+them at start-up; one it cannot read stops the start, naming the variable.
+
+When the company rotates a secret in the store, set
+`DONAT_SECRETS_REFRESH_SECONDS` (chart: `secrets.refreshSeconds`; 300 is a
+good start, 60 or more recommended, 1 or more accepted) and the engine reads
+every reference again on that interval. A credential the engine reads where it
+uses it takes the new value on the next call, with no restart: an MCP
+upstream's `credential.header`, a `value_from_env` header of an action, cron or
+event trigger, a connector instance's `headers`, `secret_key`,
+`webhook_secret` or `secrets`, an inbound REST endpoint's secret, an OTLP
+header whose own value in `DONAT_OTLP_HEADERS` is a reference (not the whole
+variable). A store that fails keeps the last value read; alert on
+`donat_secret_refresh_failures_total{variable}`, and
+`donat_secret_rotations_total{variable}` shows each change. **Still a rolling
+restart:** a database URL (`DONAT_DATABASE_URL`, a source's `from_env`),
+`DONAT_AUTH_SESSION_KEY`, `DONAT_CREDENTIAL_KEY`, `DONAT_GRAPHQL_JWT_SECRET`,
+`DONAT_SSO_*` secrets, TLS material, file storage keys, a connector's
+`base_url`, a connector's or MCP upstream's OAuth2 client id and secret — the
+start-up log names each such reference, and a change to one is logged as
+needing a restart. Do not tell the person a database password rotates by itself.
 
 The first person of a deployment that uses the engine's login is created at
 deploy time, beside `migrate`, not over HTTP:

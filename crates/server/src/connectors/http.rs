@@ -1132,7 +1132,11 @@ impl HttpConnector {
             .headers
             .iter()
             .map(|header| {
-                let value = std::env::var(&header.value_from_env).map_err(|_| {
+                // As of now: an instance compiled again after a rotation reads
+                // the rotated value (ADR operations/014). The base URL above is
+                // not a credential and keeps the value it started with, so the
+                // endpoint fingerprint does not move.
+                let value = crate::secrets::current(&header.value_from_env).ok_or_else(|| {
                     HttpConfigError::new("configured header environment value is unavailable")
                 })?;
                 ConfiguredHeader::new(&header.name, &value)
@@ -1144,6 +1148,13 @@ impl HttpConnector {
             Arc::new(SystemResolver),
             Arc::new(ReqwestTransport::new()),
         ))
+    }
+
+    /// The configured header `name` as this instance sends it, for a test
+    /// that proves which value an instance was compiled with.
+    #[cfg(test)]
+    pub(crate) fn configured_header(&self, name: &str) -> Option<&str> {
+        self.config.headers.get(name)?.to_str().ok()
     }
 
     /// A non-reversible identity for the resolved endpoint. The raw resolved

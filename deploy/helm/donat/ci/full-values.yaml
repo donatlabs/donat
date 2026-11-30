@@ -15,6 +15,7 @@ secrets:
     DONAT_DATABASE_URL:
       secretName: pg-app
       key: uri
+  refreshSeconds: 300
 
 env:
   DONAT_GRAPHQL_ENABLED_APIS: graphql,rest,mcp
