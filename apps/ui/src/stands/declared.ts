@@ -168,7 +168,10 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
     ...(c.related ?? []),
     c.defaultSort?.field,
   ]) {
-    if (wanted !== undefined && !names.has(wanted)) return `${c.name}: ${wanted} is not one of its fields`;
+    // The key is read whether or not it is declared as a field.
+    if (wanted !== undefined && wanted !== (c.idField ?? 'id') && !names.has(wanted)) {
+      return `${c.name}: ${wanted} is not one of its fields`;
+    }
     // No role reads such a column back; a list or a title that asked for it
     // would be refused by the engine on every page.
     if (wanted !== undefined && writeOnly.has(wanted)) {

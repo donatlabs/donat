@@ -415,6 +415,19 @@ describe('resources a stand declares', () => {
       ],
     };
     expect(declaredResourceProblem(base)).toBeNull();
+    // Sorting by the key, which is not one of the declared fields, is fine:
+    // a key is always read.
+    expect(
+      declaredResourceProblem({
+        name: 'plans',
+        table: 'plan',
+        label: { single: 'Plan', plural: 'Plans' },
+        idField: 'code',
+        idType: 'String',
+        defaultSort: { field: 'code', direction: 'asc' },
+        fields: [{ name: 'label', label: 'Plan' }],
+      }),
+    ).toBeNull();
     expect(declaredResourceProblem({ ...base, list: ['name', 'url'] })).toContain('url is written and never read');
     expect(declaredResourceProblem({ ...base, displayField: 'url' })).toContain('url is written and never read');
     expect(
