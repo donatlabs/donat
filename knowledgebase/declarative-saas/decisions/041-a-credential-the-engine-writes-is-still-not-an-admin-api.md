@@ -166,3 +166,11 @@ company MCP server published through `mcp.yaml` (`holder: person`, see
 the holder chooses the upstream account a call is made as and never enters
 a permission decision, and its row is bound into the seal. Connector
 instances still hold one account each.
+
+**Amended by** [[../../api-surfaces/decisions/033-a-person-connects-their-own-account-at-a-company-mcp-server-and-nobody-elses]]
+(2026-11-30): for an upstream declaring `credential.oauth2.connect: person`
+only, a person signed in to the engine may obtain their own first token
+through `/connect/<upstream>` — one row, whose holder is that person, at the
+provider, client and scopes the deployment declared. Every other credential,
+and every deployment without that declaration, keeps this decision's refusal
+of a route that accepts a code.

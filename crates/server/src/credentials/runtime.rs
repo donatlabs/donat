@@ -244,6 +244,29 @@ impl CredentialRuntime {
         &self.pool
     }
 
+    /// The source the credentials are kept in.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The resolved declaration of `instance`, for the routes a person
+    /// connects their own account through (ADR api-surfaces/033): the same
+    /// endpoints, client and scopes the operator's command uses.
+    pub(crate) fn declaration(&self, instance: &str) -> Option<&OauthDeclaration> {
+        self.declarations.get(instance)
+    }
+
+    /// The sealing key, for a value kept beside a credential — a pending
+    /// connection's PKCE verifier.
+    pub(crate) fn key(&self) -> &SealingKey {
+        &self.key
+    }
+
+    /// The token endpoint client.
+    pub(crate) fn exchange(&self) -> &dyn TokenExchange {
+        self.exchange.as_ref()
+    }
+
     /// Replace the token endpoint client. Tests use this so no test in this
     /// workspace ever reaches a real provider.
     pub fn with_exchange(mut self, exchange: Arc<dyn TokenExchange>) -> Self {

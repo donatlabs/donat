@@ -782,6 +782,7 @@ pub async fn dispatch(
                 // when the call is a retry (spec 017).
                 elicitation = Some(protocol::Elicitation {
                     form: capabilities.elicitation_form,
+                    url: capabilities.elicitation_url,
                     responses,
                 });
             }

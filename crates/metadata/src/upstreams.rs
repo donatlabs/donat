@@ -157,6 +157,35 @@ pub struct UpstreamOauth2 {
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_skew_seconds: Option<u64>,
+    /// Who obtains a person's first token: an operator with `donat connector
+    /// authorize --holder` (the default), or the person, signed in to the
+    /// engine, at `/connect/<upstream>` (ADR api-surfaces/033).
+    #[serde(default, skip_serializing_if = "ConnectBy::is_operator")]
+    pub connect: ConnectBy,
+}
+
+/// Who connects a person's account at an upstream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectBy {
+    /// An operator, at deploy time, one person at a time.
+    #[default]
+    Operator,
+    /// The person themselves, signed in to the engine in their browser.
+    Person,
+}
+
+impl ConnectBy {
+    pub fn is_operator(&self) -> bool {
+        *self == ConnectBy::Operator
+    }
+}
+
+/// The path, under the engine's public URL, a person connects their own
+/// account at `upstream` from; the provider redirects back to it plus
+/// `/callback`.
+pub fn connect_path(upstream: &str) -> String {
+    format!("/connect/{upstream}")
 }
 
 impl UpstreamOauth2 {
@@ -181,6 +210,11 @@ impl UpstreamOauth2 {
     }
 
     /// Whether each person's own account is used.
+    /// Whether a person connects their own account, signed in to the engine.
+    pub fn connected_by_person(&self) -> bool {
+        self.connect == ConnectBy::Person
+    }
+
     pub fn per_person(&self) -> bool {
         self.holder == CredentialHolder::Person
     }
@@ -507,6 +541,24 @@ fn check_oauth2(at: &str, oauth2: &UpstreamOauth2) -> Result<(), String> {
             "{field}.scopes must not be empty; a credential with no declared scopes cannot be verified against what was granted"
         ));
     }
+    if oauth2.connected_by_person() {
+        // The route reads the person from the engine's own session, which
+        // names them by `X-Donat-User-Id`, and writes a person's row only.
+        if oauth2.holder != CredentialHolder::Person {
+            return Err(format!(
+                "{field}.connect: person lets each person connect their own account, so it needs `holder: person`"
+            ));
+        }
+        if !crate::knowledge::same_session_variable(
+            oauth2.person_variable(),
+            DEFAULT_PERSON_VARIABLE,
+        ) {
+            return Err(format!(
+                "{field}.connect: person reads the person from the engine's own sign-in, which names them by `{DEFAULT_PERSON_VARIABLE}`; remove `person: {}`",
+                oauth2.person_variable()
+            ));
+        }
+    }
     match (oauth2.holder, &oauth2.person) {
         (CredentialHolder::Deployment, Some(_)) => Err(format!(
             "{field}.person names a person, but `holder: deployment` uses one account for everyone; say `holder: person` or remove `person`"
@@ -720,6 +772,44 @@ mod load_tests {
         assert_eq!(
             deployment(
                 &oauth2("        holder: person\n        person: X-Donat-Employee-Id\n"),
+                Some(PIN)
+            ),
+            "loaded"
+        );
+    }
+
+    #[test]
+    fn a_person_connects_only_their_own_account_named_by_the_engines_sign_in() {
+        assert_eq!(
+            deployment(
+                &oauth2("        holder: person\n        connect: person\n"),
+                Some(PIN)
+            ),
+            "loaded"
+        );
+        for (lines, message) in [
+            (
+                "        holder: deployment\n        connect: person\n",
+                "upstreams[jira].credential.oauth2.connect: person lets each person connect their own account, so it needs `holder: person`",
+            ),
+            (
+                "        holder: person\n        person: X-Donat-Employee-Id\n        connect: person\n",
+                "upstreams[jira].credential.oauth2.connect: person reads the person from the engine's own sign-in, which names them by `X-Donat-User-Id`; remove `person: X-Donat-Employee-Id`",
+            ),
+            (
+                "        holder: person\n        connect: everyone\n",
+                "unknown variant `everyone`, expected `operator` or `person`",
+            ),
+        ] {
+            let said = deployment(&oauth2(lines), Some(PIN));
+            assert!(said.contains(message), "{lines}\n{said}");
+        }
+        // Spelled another way, the default person is still the default.
+        assert_eq!(
+            deployment(
+                &oauth2(
+                    "        holder: person\n        person: x-hasura-user-id\n        connect: person\n"
+                ),
                 Some(PIN)
             ),
             "loaded"

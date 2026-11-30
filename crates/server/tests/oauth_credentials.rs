@@ -1355,6 +1355,12 @@ async fn oauth_engine_accepts_no_credential_over_http() {
         "/api/rest/oauth/callback",
         "/v1/query",
         "/v1/metadata",
+        // A person connecting their own upstream account (ADR
+        // api-surfaces/033) exists only where `connect: person` is declared;
+        // this deployment declares none.
+        "/connect/acme-main",
+        "/connect/acme-main/callback?code=abc&state=xyz",
+        "/connect/acme-main/disconnect",
     ] {
         for method in ["GET", "POST"] {
             let request = match method {
@@ -2507,5 +2513,108 @@ async fn concurrent_refusals_of_one_token_refresh_it_once() {
     assert!(again.refreshed);
     assert_eq!(stub.exchanges(), 2);
 
+    database.drop_database().await;
+}
+
+// ---------------------------------------------------------------------------
+// concurrent_completions_for_one_holder_store_one_account
+// ---------------------------------------------------------------------------
+
+/// A token endpoint that answers two exchanges only once both have arrived,
+/// each as the provider account of its code — so two completions reach the
+/// "one account per holder" check at the same moment.
+struct TogetherExchange {
+    barrier: tokio::sync::Barrier,
+    origin: String,
+}
+
+impl TokenExchange for TogetherExchange {
+    fn exchange<'a>(
+        &'a self,
+        request: TokenRequest<'a>,
+    ) -> BoxFuture<'a, Result<TokenGrant, CredentialFailure>> {
+        Box::pin(async move {
+            let code = match request.grant {
+                donat_server::credentials::oauth::GrantRequest::AuthorizationCode {
+                    code, ..
+                } => code.to_owned(),
+                _ => String::new(),
+            };
+            self.barrier.wait().await;
+            Ok(TokenGrant {
+                access_token: donat_server::credentials::SecretBytes::new(
+                    format!("access-{code}").into_bytes(),
+                ),
+                refresh_token: None,
+                expires_in: Some(Duration::from_secs(3600)),
+                granted_scopes: None,
+                subject: Some(format!("acct-{code}")),
+                issued_by: self.origin.clone(),
+            })
+        })
+    }
+}
+
+/// Two flows of one person finishing at once, as two different provider
+/// accounts (ADR api-surfaces/033: two tabs, two callbacks). The check that a
+/// holder holds one account and the write are serialized per holder, so one
+/// completes and the other is refused — never two rows.
+#[tokio::test]
+async fn concurrent_completions_for_one_holder_store_one_account() {
+    let database = TestDatabase::create("oauth_concurrent_holder").await;
+    let key = key();
+    let declaration = declaration_for("https://provider.example/oauth/token", "read, write");
+    let exchange = TogetherExchange {
+        barrier: tokio::sync::Barrier::new(2),
+        origin: "https://provider.example/oauth/token".to_owned(),
+    };
+    let holder = donat_server::credentials::declaration::Holder::Person {
+        tenant: String::new(),
+        person: "alice".to_owned(),
+    };
+    let complete = async |code: &str| {
+        let mut client = database.client().await;
+        let request = authorize::begin(&declaration);
+        let redirected = authorize::parse_redirect(
+            &declaration,
+            &request,
+            &format!(
+                "https://deploy.example/callback?code={code}&state={}",
+                request.state
+            ),
+        )
+        .expect("a matching redirect parses");
+        authorize::complete_for(
+            &mut client,
+            &key,
+            &declaration,
+            &exchange,
+            &redirected,
+            None,
+            &holder,
+            Duration::from_secs(10),
+        )
+        .await
+    };
+    let (first, second) = tokio::join!(complete("one"), complete("two"));
+    let outcomes = [first.is_ok(), second.is_ok()];
+    assert_eq!(
+        outcomes.iter().filter(|ok| **ok).count(),
+        1,
+        "exactly one completion is stored: {first:?} {second:?}"
+    );
+    let refused = if first.is_err() { first } else { second };
+    assert!(matches!(
+        refused,
+        Err(AuthorizeError::AnotherAccountAuthorized { .. })
+    ));
+    let client = database.client().await;
+    assert_eq!(
+        store::subjects_of(&client, "default", "acme", "acme-main", "", "alice")
+            .await
+            .expect("the subjects read")
+            .len(),
+        1
+    );
     database.drop_database().await;
 }

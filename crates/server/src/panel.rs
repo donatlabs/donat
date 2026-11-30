@@ -81,6 +81,10 @@ pub fn is_engine_path(path: &str) -> bool {
     ENGINE_ROOTS
         .iter()
         .any(|root| path == *root || path.starts_with(&format!("{root}/")))
+        // Connecting an upstream account (ADR api-surfaces/033) is the
+        // engine's under `/connect/`; `/connect` itself is the panel's page an
+        // MCP client's sign-in lands on.
+        || path.starts_with("/connect/")
 }
 
 /// Serve `dir` for everything the engine's own routes did not claim.
@@ -198,6 +202,9 @@ mod tests {
             "/.well-known/oauth-protected-resource/mcp",
             "/healthz",
             "/readyz",
+            "/connect/jira",
+            "/connect/jira/callback",
+            "/connect/jira/disconnect",
         ] {
             assert!(is_engine_path(path), "{path} belongs to the engine");
         }

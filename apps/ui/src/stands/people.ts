@@ -259,6 +259,10 @@ const EVENTS: Record<string, { label: string; tone: 'positive' | 'neutral' | 'wa
   device_approved: { label: 'Device approved', tone: 'positive' },
   device_denied: { label: 'Device turned away', tone: 'neutral' },
   key_issued: { label: 'Access key issued', tone: 'positive' },
+  upstream_connect_started: { label: 'Started connecting a server account', tone: 'waiting' },
+  upstream_connected: { label: 'Server account connected', tone: 'positive' },
+  upstream_connect_refused: { label: 'Server account not connected', tone: 'negative' },
+  upstream_disconnected: { label: 'Server account disconnected', tone: 'neutral' },
   key_rotated: { label: 'Access key replaced', tone: 'neutral' },
   key_revoked: { label: 'Access key revoked', tone: 'neutral' },
 };

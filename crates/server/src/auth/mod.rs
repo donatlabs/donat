@@ -76,6 +76,24 @@ impl Auth {
     }
 }
 
+impl Auth {
+    /// Whether a refusal on `route` that no signed-in person caused may be
+    /// journaled now: a bounded number per client network and window, as a
+    /// refused sign-in for the credentials is. Anybody can cause such a
+    /// refusal as often as they like, and the journal must not grow with them.
+    pub(crate) fn may_journal_anonymous(&self, route: &str, network: &str) -> bool {
+        self.throttle
+            .attempt(
+                &[(
+                    &format!("{route}-journal:{network}"),
+                    throttle::JOURNAL_LIMIT,
+                )],
+                now_seconds(),
+            )
+            .is_ok()
+    }
+}
+
 pub(crate) fn now_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -493,7 +511,7 @@ pub(crate) async fn person(
 /// Whether a session is one the person signed in for themselves: neither
 /// handed to an application nor an access key, each of which says so in a
 /// claim this engine signed.
-fn signed_in_for_themselves(own: &OwnSession) -> bool {
+pub(crate) fn signed_in_for_themselves(own: &OwnSession) -> bool {
     own.client.is_none() && own.key.is_none()
 }
 

@@ -1533,6 +1533,15 @@ async fn run() -> anyhow::Result<()> {
         unauthorized_role,
     } = sessions;
 
+    // A person connecting their own upstream account signs in to the engine
+    // first, and comes back to the engine's own callback (ADR
+    // api-surfaces/033).
+    if let Some(problem) =
+        donat_server::connect::boot_problem(&metadata, auth.as_ref().map(|auth| &auth.config))
+    {
+        anyhow::bail!("{problem}");
+    }
+
     ensure_default_source(&mut metadata);
 
     // Connector configuration is fully validated before this process opens a
@@ -1771,6 +1780,28 @@ async fn run() -> anyhow::Result<()> {
                     small(get(auth::device::describe).post(auth::device::decide)),
                 );
         }
+    }
+    // A person connecting their own account at a company MCP server (ADR
+    // api-surfaces/033). Only where an upstream declares `connect: person`,
+    // which the boot has already held to the engine's own login: elsewhere
+    // these paths are a plain 404, and no route accepts a code.
+    if state.auth.is_some()
+        && donat_server::connect::declared(&state.engine_snapshot().await.metadata)
+    {
+        use donat_server::connect;
+        app = app
+            .route(
+                "/connect/{upstream}",
+                bounded(get(connect::ask)).merge(small(post(connect::start))),
+            )
+            .route(
+                "/connect/{upstream}/callback",
+                bounded(get(connect::callback)),
+            )
+            .route(
+                "/connect/{upstream}/disconnect",
+                small(post(connect::disconnect)),
+            );
     }
     // Data APIs are mounted only when enabled (deploy-time flag); a disabled
     // surface's routes are simply absent => plain 404.
@@ -2258,12 +2289,25 @@ fn serve_session_problems(metadata_dir: &Path) -> Vec<String> {
     let prefix = "serve would refuse to start";
     match donat_server::session_resolution::SessionResolution::from_env() {
         Err(error) => vec![format!("{prefix}: {error}")],
-        Ok(sessions) => donat_metadata::load_metadata_dir(metadata_dir)
-            .ok()
-            .and_then(|metadata| sessions.refusal_for(&metadata))
-            .map(|problem| format!("{prefix}: {problem}"))
-            .into_iter()
-            .collect(),
+        Ok(sessions) => {
+            let Ok(metadata) = donat_metadata::load_metadata_dir(metadata_dir) else {
+                return Vec::new();
+            };
+            sessions
+                .refusal_for(&metadata)
+                // A person connecting their own upstream account needs the
+                // engine's own login and its own callback (ADR
+                // api-surfaces/033); `serve` refuses without them.
+                .or_else(|| {
+                    donat_server::connect::boot_problem(
+                        &metadata,
+                        sessions.auth.as_ref().map(|auth| &auth.config),
+                    )
+                })
+                .map(|problem| format!("{prefix}: {problem}"))
+                .into_iter()
+                .collect()
+        }
     }
 }
 

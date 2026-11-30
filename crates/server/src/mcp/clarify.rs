@@ -349,6 +349,7 @@ mod tests {
         );
         let form = protocol::Elicitation {
             form: true,
+            url: false,
             responses: JsonMap::new(),
         };
         let asked = protocol::eliciting(Some(form), async {
