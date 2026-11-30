@@ -65,9 +65,13 @@ written again, because that is not safe once other threads exist.
   because it runs before any of that exists, and both are pinned to AWS's
   published vectors plus, here, the exact GetSecretValue request against an
   independent implementation. Regions of China, the isolated partitions and
-  the European Sovereign Cloud are reached at their own domains. EKS Pod
-  Identity, ECS task roles, instance profiles and `AWS_PROFILE` are not read
-  yet; a deployment that uses them is told it needs credentials. A store's
-  own credentials are never themselves references. Azure and Google remain.
+  the European Sovereign Cloud are reached at their own domains. Instance profiles and `AWS_PROFILE` are not read yet; a deployment that
+  uses them is told it needs credentials. A store's
+  own credentials are never themselves references. **Azure Key Vault,
+  Google Secret Manager and AWS container credentials (EKS Pod Identity, ECS)
+  were added 2026-11-30** the same way: `azkv://` signs in to Entra ID with a
+  client secret or the AKS federated token; `gcpsm://` takes the metadata
+  server's token or signs the key file's RS256 assertion. Each reads only the
+  variables the cloud's own SDKs read. Instance profiles remain.
 - A secret is in the process environment for the life of the process, as one
   given directly would be.

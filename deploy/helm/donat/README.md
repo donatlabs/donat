@@ -278,7 +278,7 @@ outcome, their duration, MCP tool calls — on a port of its own
 it. Datadog and an OpenTelemetry Collector scrape the same endpoint. Logs are
 structured (`logFormat: json`) with the caller's `x-request-id` as a field.
 
-## Credentials from Vault or AWS Secrets Manager
+## Credentials from a secret store
 
 Any credential's variable may hold a reference instead of the value. The
 engine reads it once at start-up, before anything else.
@@ -293,7 +293,16 @@ engine reads it once at start-up, before anything else.
   {eks.amazonaws.com/role-arn: …}`) and IRSA provides `AWS_ROLE_ARN` and
   `AWS_WEB_IDENTITY_TOKEN_FILE`; elsewhere `AWS_ACCESS_KEY_ID` and
   `AWS_SECRET_ACCESS_KEY`. The region is the ARN's or `AWS_REGION`. EKS Pod
-  Identity and instance profiles are not read yet.
+  Identity and ECS task roles work through the container credentials they
+  inject; instance profiles are not read yet.
+- `azkv://<vault>/<secret>[#<key>]`: an Azure Key Vault secret, signed in as
+  the application `AZURE_TENANT_ID` / `AZURE_CLIENT_ID` with
+  `AZURE_CLIENT_SECRET`, or on AKS with workload identity
+  (`AZURE_FEDERATED_TOKEN_FILE`, which the webhook injects).
+- `gcpsm://projects/<p>/secrets/<s>[/versions/<v>][#<key>]`: a Google Secret
+  Manager secret, as the service account of the metadata server (GKE workload
+  identity, Compute Engine) or of the key file
+  `GOOGLE_APPLICATION_CREDENTIALS` names.
 
 A reference that cannot be read stops the pod — and the migration Job's
 `donat validate` — naming the variable and never a value. Rotation is a

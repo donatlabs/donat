@@ -36,12 +36,21 @@ const DEFAULT_REGION: &str = "AWS_DEFAULT_REGION";
 const ROLE_ARN: &str = "AWS_ROLE_ARN";
 const WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
 const SECRETS_ENDPOINT: &str = "DONAT_AWS_SECRETS_ENDPOINT";
+const CONTAINER_FULL_URI: &str = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
+const CONTAINER_RELATIVE_URI: &str = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
+const CONTAINER_AUTH_TOKEN_FILE: &str = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
+const CONTAINER_AUTH_TOKEN: &str = "AWS_CONTAINER_AUTHORIZATION_TOKEN";
 const STS_ENDPOINT: &str = "DONAT_AWS_STS_ENDPOINT";
 const SERVICE: &str = "secretsmanager";
 
 /// The variables a sign-in to AWS reads: never references themselves.
-pub(super) const SIGN_IN_VARIABLES: [&str; 4] =
-    [ACCESS_KEY_ID, SECRET_ACCESS_KEY, SESSION_TOKEN, ROLE_ARN];
+pub(super) const SIGN_IN_VARIABLES: [&str; 5] = [
+    ACCESS_KEY_ID,
+    SECRET_ACCESS_KEY,
+    SESSION_TOKEN,
+    ROLE_ARN,
+    CONTAINER_AUTH_TOKEN,
+];
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A parsed `awssm://` reference.
@@ -263,11 +272,16 @@ impl SecretsManager {
                         })?;
                     assume_role_with_web_identity(&http, &endpoint, &role, &token).await?
                 }
-                _ => {
-                    return Err(format!(
-                        "an awssm:// reference needs AWS credentials: {ACCESS_KEY_ID} and {SECRET_ACCESS_KEY}, or {ROLE_ARN} and {WEB_IDENTITY_TOKEN_FILE}"
-                    ));
-                }
+                _ => match container_endpoint(env)? {
+                    Some((uri, authorization)) => {
+                        container_credentials(&http, &uri, authorization.as_deref()).await?
+                    }
+                    None => {
+                        return Err(format!(
+                            "an awssm:// reference needs AWS credentials: {ACCESS_KEY_ID} and {SECRET_ACCESS_KEY}, {ROLE_ARN} and {WEB_IDENTITY_TOKEN_FILE}, or the container credentials EKS Pod Identity and ECS provide ({CONTAINER_FULL_URI}, {CONTAINER_RELATIVE_URI})"
+                        ));
+                    }
+                },
             },
         };
         Ok(Self {
@@ -374,6 +388,69 @@ impl SecretsManager {
                 }
             }
         }
+    }
+}
+
+/// Where a container's credentials are served, and the authorization to
+/// send: EKS Pod Identity gives a full URI and a token file, ECS a path on
+/// its link-local agent.
+fn container_endpoint(env: &dyn Environment) -> Result<Option<(String, Option<String>)>, String> {
+    let authorization = match (
+        env.get(CONTAINER_AUTH_TOKEN_FILE),
+        env.get(CONTAINER_AUTH_TOKEN),
+    ) {
+        (Some(file), _) => Some(
+            env.file(&file)
+                .map(|token| token.trim().to_string())
+                .ok_or_else(|| {
+                    format!("an awssm:// reference could not read {CONTAINER_AUTH_TOKEN_FILE}")
+                })?,
+        ),
+        (None, token) => token,
+    };
+    if let Some(uri) = env.get(CONTAINER_FULL_URI) {
+        return Ok(Some((uri, authorization)));
+    }
+    Ok(env
+        .get(CONTAINER_RELATIVE_URI)
+        .map(|path| (format!("http://169.254.170.2{path}"), authorization)))
+}
+
+/// Temporary credentials from the container's credential endpoint.
+async fn container_credentials(
+    http: &reqwest::Client,
+    uri: &str,
+    authorization: Option<&str>,
+) -> Result<Credentials, String> {
+    let mut request = http.get(uri);
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    let response = request.send().await.map_err(|error| {
+        format!(
+            "the container credential endpoint could not be reached: {}",
+            error.without_url()
+        )
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "the container credential endpoint answered {}",
+            status.as_u16()
+        ));
+    }
+    let answer: Json = response
+        .json()
+        .await
+        .map_err(|_| "the container credential endpoint answered no JSON".to_string())?;
+    let field = |name: &str| answer.get(name).and_then(Json::as_str).map(str::to_string);
+    match (field("AccessKeyId"), field("SecretAccessKey")) {
+        (Some(access_key_id), Some(secret_access_key)) => Ok(Credentials {
+            access_key_id,
+            secret_access_key,
+            session_token: field("Token"),
+        }),
+        _ => Err("the container credential endpoint answered without credentials".to_string()),
     }
 }
 
