@@ -97,9 +97,12 @@ The ones that shape behaviour rather than merely point at things:
 Secrets referenced from metadata (`value_from_env:`) are read from the same
 environment. Never put a credential in a metadata file. Where the company
 keeps secrets in a store, the variable's **value** is a reference and the
-declaration does not change: `vault://<mount>/<path>#<key>` (HashiCorp Vault)
-or `awssm://<secret-name-or-ARN>#<key>` (AWS Secrets Manager, signed with the
-AWS credentials the environment provides — IRSA on EKS). The engine reads
+declaration does not change: `vault://<mount>/<path>#<key>` (HashiCorp
+Vault), `awssm://<secret-name-or-ARN>#<key>` (AWS Secrets Manager),
+`azkv://<vault>/<secret>#<key>` (Azure Key Vault) or
+`gcpsm://projects/<p>/secrets/<s>#<key>` (Google Secret Manager), each signed
+in with the credentials the cloud's own environment provides (IRSA or Pod
+Identity, AKS workload identity, GKE workload identity). The engine reads
 them once at start-up; one it cannot read stops the start, naming the
 variable.
 

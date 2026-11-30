@@ -62,8 +62,23 @@ ceiling and tenancy, because the call is an ordinary `tools/call`.
 
 **Not yet in this slice** (spec 021 §3, §6, §8):
 - per-person OAuth credentials (`holder: person`);
-- `approval:` on an upstream tool, which needs the two-transaction "at most
-  once" dispatch;
+- ~~`approval:` on an upstream tool~~ — added 2026-11-30: `approval: { by }`
+  (no `when`; an upstream tool has no typed arguments a rule could read). A
+  call is kept, not sent. Approval is two transactions, because no rollback
+  undoes an HTTP call: the request is proven again (still published to the
+  role that asked), marked `dispatched` and committed; then it is sent once
+  with the deployment's credential and recorded `executed` or `failed`. A
+  fault that provably sent nothing — before the call (no permit, no credential,
+  the handshake failed) or no connection for it — puts it back to waiting; a
+  refusal by the server (an error result, 401/403, 429) marks it failed; any
+  other fault after the call was sent (a timeout, a broken-off exchange, a
+  5xx, an answer that is not MCP), or a crash between the two transactions,
+  leaves it `dispatched`, never sent again. An answer too large to keep is
+  recorded executed, its result omitted. Sending and recording run on a task
+  of their own, so a request dropped mid-call still records the outcome. **Exactly once becomes at most once** for these tools.
+  The approver need not be published the tool: the call is the deployment's,
+  never the approver's. Where only upstream tools are supervised, requests
+  are kept in the tenanted source or the only Postgres source;
 - ~~the engine tool `describe_upstreams`, and a panel screen built on it~~ —
   added 2026-11-29: listed to a role given an upstream tool, answered from the
   pinned catalogue with no call to any server, and shown on the panel's

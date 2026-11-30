@@ -746,6 +746,12 @@ have written it. Older clients are answered as above. There is
 nothing to declare: do not add a "confirm" argument or a reason column of your
 own.
 
+The same client is also asked for a **required argument its agent left out**
+of a published saved query without `approval:` — a non-null variable with no
+default — instead of the call failing. So declare the arguments a person
+must choose as non-null variables with a one-line description under
+`arguments:`: the description is the form's label.
+
 Three rules decide whether the declaration supervises anything:
 
 - **The condition is only as good as the argument.** `when` reads the call's
@@ -991,6 +997,13 @@ Then run `donat mcp pin --metadata-dir metadata --upstream jira`. It writes
 `metadata/mcp_upstreams/jira.yaml` with what each published tool says; review
 it and commit it. The engine serves exactly that, and refuses to start
 without it. `credential: none` is for a server that needs nothing.
+
+An upstream tool that changes something in the company's system can wait for
+a second person, like any other: `approval: { by: [manager] }` on its line
+(never `when:` — it has no typed arguments a rule could read). The call is
+sent once, when approved, with the deployment's credential; a call the
+server never received waits again, and one sent with no answer is never sent
+twice.
 
 A role given any upstream tool is also listed `describe_upstreams`, which
 says which servers it reaches and what each was pinned as, without calling

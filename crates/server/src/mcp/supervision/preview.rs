@@ -102,6 +102,9 @@ fn effect_refusal(tool: &str, effect: &Effect) -> Option<String> {
         Effect::Remote => Some(format!(
             "tool `{tool}` is answered by a remote schema; it cannot be previewed"
         )),
+        Effect::Upstream => Some(format!(
+            "tool `{tool}` calls a company's MCP server, which no rollback undoes; it cannot be previewed"
+        )),
         Effect::NotPostgres { source } => Some(format!(
             "tool `{tool}` writes source `{source}`, which is not Postgres; only a Postgres write can be undone"
         )),
