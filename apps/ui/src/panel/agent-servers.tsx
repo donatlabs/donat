@@ -17,6 +17,9 @@ import { ErrorState, RetryButton } from './states';
  * `describe_upstreams`, which answers from the pinned catalogue and calls no
  * server.
  *
+ * Each server says whose account a call goes out as (`account`): the
+ * person's own, the deployment's, or none.
+ *
  * Read-only. Which servers are published, which of their tools, to which
  * roles, and with which credential is `mcp.yaml` and `donat mcp pin`: there
  * is nothing to connect or disconnect from a screen, so the block's connect
@@ -35,14 +38,30 @@ export interface UpstreamTool {
   reads_only: boolean;
 }
 
+/** Whose account at the server a call is made as. */
+export type UpstreamAccount = 'yours' | 'deployment' | 'none';
+
 export interface Upstream {
   name: string;
+  account?: UpstreamAccount | null;
   host?: string | null;
   server?: { name: string; version?: string | null } | null;
   pinned_at?: string | null;
   protocol_version?: string | null;
   tools: UpstreamTool[];
 }
+
+const CALLED_WITH: Record<UpstreamAccount, string> = {
+  yours: 'Your own account there, never your session',
+  deployment: 'The deployment’s account, never your session',
+  none: 'No credential: the server asks for none',
+};
+
+const ACCOUNT_LINE: Record<UpstreamAccount, string> = {
+  yours: 'Your account',
+  deployment: 'Deployment’s account',
+  none: 'No credential',
+};
 
 export function ServersScreen(): ReactElement {
   return (
@@ -112,6 +131,7 @@ function Servers(): ReactElement {
                           <CheckIcon className="size-3.5 shrink-0" />
                           <span className="truncate">
                             {upstream.tools.length} {upstream.tools.length === 1 ? 'tool' : 'tools'}
+                            {upstream.account ? ` · ${ACCOUNT_LINE[upstream.account]}` : ''}
                             {upstream.host ? ` · ${upstream.host}` : ''}
                           </span>
                         </span>
@@ -151,8 +171,17 @@ function Detail({ upstream }: { upstream: Upstream }): ReactElement {
         <dt className="text-muted-foreground">Protocol</dt>
         <dd className="font-mono text-xs leading-5">{upstream.protocol_version ?? '–'}</dd>
         <dt className="text-muted-foreground">Called with</dt>
-        <dd>The deployment’s credential, never your session</dd>
+        <dd data-testid="server-account">
+          {upstream.account ? CALLED_WITH[upstream.account] : 'The deployment’s credential, never your session'}
+        </dd>
       </dl>
+      {upstream.account === 'yours' ? (
+        <p className="border-t px-4 py-3 text-sm text-muted-foreground" data-testid="server-account-note">
+          Each person’s calls go out as their own account at {upstream.name}, so it sees and changes only what that
+          account may. If yours is not connected, a call is refused and nothing is sent; whoever operates this
+          deployment connects it.
+        </p>
+      ) : null}
       <Separator />
       <div className="flex flex-col gap-4 px-4 py-4">
         <h3 className="mb-0 text-sm font-medium">Tools your role is given</h3>
