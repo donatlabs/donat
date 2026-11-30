@@ -1,4 +1,4 @@
-import type { ReactElement, ReactNode } from 'react';
+import { createContext, useContext, type ReactElement, type ReactNode } from 'react';
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 
@@ -7,6 +7,14 @@ import { cn } from '@/lib/utils';
  * follows (table-1, workspace-1…4, settings-8…11): one centred `max-w-6xl`
  * column with the blocks' padding, a header, and titled sections under it.
  */
+
+/**
+ * A notice every screen under a provider says directly under its header —
+ * the agent screens' "calls wait for your approval" — so a group of screens
+ * says it once, where the screens are mounted, rather than each screen
+ * drawing its own. Nothing outside a provider.
+ */
+export const PageNotice = createContext<ReactNode>(null);
 
 /**
  * The header a screen opens with: section-header-3 at page level — a
@@ -31,17 +39,21 @@ export function PageHeader({
   actions?: ReactNode;
   className?: string;
 }): ReactElement {
+  const notice = useContext(PageNotice);
   return (
-    <header className={cn('flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between', className)}>
-      <div className="flex min-w-0 flex-col gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <h1 className="mb-0 heading-md break-words">{title}</h1>
-          {badge ? <span className="flex shrink-0 items-center gap-1.5">{badge}</span> : null}
+    <>
+      <header className={cn('flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between', className)}>
+        <div className="flex min-w-0 flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="mb-0 heading-md break-words">{title}</h1>
+            {badge ? <span className="flex shrink-0 items-center gap-1.5">{badge}</span> : null}
+          </div>
+          {description ? <p className="max-w-2xl text-sm text-pretty text-muted-foreground">{description}</p> : null}
         </div>
-        {description ? <p className="max-w-2xl text-sm text-pretty text-muted-foreground">{description}</p> : null}
-      </div>
-      {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
-    </header>
+        {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
+      </header>
+      {notice}
+    </>
   );
 }
 

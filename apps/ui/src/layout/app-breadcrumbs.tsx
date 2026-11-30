@@ -11,7 +11,7 @@ import {
   BreadcrumbSeparator,
 } from '@/components/ui/breadcrumb';
 import { cn } from '@/lib/utils';
-import { AGENT_SCREENS } from '../panel/agent';
+import { AGENT_SCREENS, screenAt } from '../panel/agent';
 import { SETTINGS_SCREENS } from '../panel/provisioning';
 import { recordTitles, titleRelation, usePresentation, useRelatedName } from '../panel/presentation';
 import { useCanRead } from '../panel/readable';
@@ -39,7 +39,8 @@ const NAV_GROUPS: { label: string; screens: { path: string; label: string }[] }[
 export function screenCrumbs(pathname: string): Crumb[] | undefined {
   if (pathname === '/account') return [{ label: 'Your account', href: '/account' }];
   for (const group of NAV_GROUPS) {
-    const screen = group.screens.find((entry) => pathname === entry.path || pathname.startsWith(`${entry.path}/`));
+    // The most specific path: the overview's `/agent` is above every agent screen's.
+    const screen = screenAt(group.screens, pathname);
     if (screen) return [{ label: group.label }, { label: screen.label, href: screen.path }];
   }
   return undefined;

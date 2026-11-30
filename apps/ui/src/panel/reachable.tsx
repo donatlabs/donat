@@ -31,7 +31,8 @@ function Working({ testId }: { testId: string }): ReactElement {
 
 /**
  * The panel's first screen for this role: the first resource it may read,
- * else the first agent screen it is offered, else the person's own account.
+ * else the first agent screen it is offered — the agent overview, when the
+ * role has any of the tools behind its cards — else the person's own account.
  */
 export function Landing(): ReactElement {
   const app = useApp();
