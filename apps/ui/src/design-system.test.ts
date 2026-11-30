@@ -129,13 +129,25 @@ describe('the design system is the only source of the look', () => {
    */
   it('names, on every screen, the design-system block it follows', () => {
     const screens = files.filter(({ path }) =>
-      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-[a-z]+\.tsx|components\/auth-card\.tsx|layout\/app-(shell|breadcrumbs)\.tsx|panel\/(page|states|presentation|table|pager|time-window|confirm|inspector|ids|when|person|refresh|provisioning|connectors-view|record-dialog|people|declared|settings-parts|settings-sign-in|settings-assistants)\.tsx)$/.test(path),
+      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-[a-z]+\.tsx|components\/auth-card\.tsx|layout\/app-(shell|breadcrumbs)\.tsx|panel\/(page|states|presentation|table|pager|time-window|confirm|inspector|ids|when|person|refresh|provisioning|connectors-view|record-dialog|people|declared|settings-parts|settings-sign-in|settings-assistants|filters|stacked-bars|subject-calls)\.tsx)$/.test(path),
     );
     expect(screens.length).toBeGreaterThan(12);
     // The screens a review found it did not cover, by name, so a rename that
     // drops one out of the pattern is noticed.
     const covered = screens.map(({ path }) => path);
-    for (const path of ['panel/provisioning.tsx', 'panel/settings-sign-in.tsx', 'panel/settings-assistants.tsx', 'panel/declared.tsx', 'panel/connectors-view.tsx', 'panel/record-dialog.tsx', 'panel/people.tsx', 'pages/account-connections.tsx']) {
+    for (const path of [
+      'panel/provisioning.tsx',
+      'panel/settings-sign-in.tsx',
+      'panel/settings-assistants.tsx',
+      'panel/declared.tsx',
+      'panel/connectors-view.tsx',
+      'panel/record-dialog.tsx',
+      'panel/people.tsx',
+      'panel/filters.tsx',
+      'panel/stacked-bars.tsx',
+      'panel/subject-calls.tsx',
+      'pages/account-connections.tsx',
+    ]) {
       expect(covered).toContain(path);
     }
     // A block name as DS Manager lists it (`list_blocks`): category, dash, number.
