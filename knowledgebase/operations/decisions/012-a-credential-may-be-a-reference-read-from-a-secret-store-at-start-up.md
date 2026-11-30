@@ -56,6 +56,10 @@ written again, because that is not safe once other threads exist.
 
 - AWS Secrets Manager, Azure Key Vault and Google Secret Manager are further
   schemes of the same reference. Each adds a sign-in and a read, never a
-  change to a declaration.
+  change to a declaration. **AWS was added 2026-11-30**: `awssm://`, signed
+  by the engine (SigV4, tested against AWS's published vectors), with static
+  credentials or the web identity IRSA provides, exchanged with STS. No SDK
+  and no code from elsewhere: the AWS documentation is the reference.
+  Azure and Google remain.
 - A secret is in the process environment for the life of the process, as one
   given directly would be.

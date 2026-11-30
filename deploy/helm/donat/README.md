@@ -278,15 +278,25 @@ outcome, their duration, MCP tool calls — on a port of its own
 it. Datadog and an OpenTelemetry Collector scrape the same endpoint. Logs are
 structured (`logFormat: json`) with the caller's `x-request-id` as a field.
 
-## Credentials from Vault
+## Credentials from Vault or AWS Secrets Manager
 
-Any credential's variable may hold a reference instead of the value:
-`vault://<mount>/<path>#<key>` (KV v2). The engine reads it once at start-up,
-before anything else, signing in with `VAULT_TOKEN`, AppRole
-(`DONAT_VAULT_APPROLE_ROLE_ID`, `DONAT_VAULT_APPROLE_SECRET_ID`) or its
-Kubernetes service account (`DONAT_VAULT_KUBERNETES_ROLE`), at `VAULT_ADDR`.
+Any credential's variable may hold a reference instead of the value. The
+engine reads it once at start-up, before anything else.
+
+- `vault://<mount>/<path>#<key>` (KV v2): signing in with `VAULT_TOKEN`,
+  AppRole (`DONAT_VAULT_APPROLE_ROLE_ID`, `DONAT_VAULT_APPROLE_SECRET_ID`) or
+  its Kubernetes service account (`DONAT_VAULT_KUBERNETES_ROLE`), at
+  `VAULT_ADDR`.
+- `awssm://<name-or-ARN>[#<key>]`: a Secrets Manager secret, whole or one key
+  of its JSON. The engine signs as the AWS environment says: on EKS, annotate
+  the service account (`serviceAccount.annotations:
+  {eks.amazonaws.com/role-arn: …}`) and IRSA provides `AWS_ROLE_ARN` and
+  `AWS_WEB_IDENTITY_TOKEN_FILE`; elsewhere `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY`. The region is the ARN's or `AWS_REGION`.
+
 A reference that cannot be read stops the pod — and the migration Job's
-`donat validate` — naming the variable. Rotation is a rolling restart.
+`donat validate` — naming the variable and never a value. Rotation is a
+rolling restart.
 
 ## Values
 
