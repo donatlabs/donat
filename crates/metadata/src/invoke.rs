@@ -19,6 +19,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{ActionEntry, Command, CronTrigger, EventTrigger, Metadata, QualifiedTable};
 
+/// The session variable the engine sets on every session an `invoke`
+/// builds, naming the trigger kind. Its variables are a row's, bound by a
+/// declaration, and name nobody who acted: a process such a session starts
+/// keeps no person, so a request of it is never made with a person's own
+/// account (ADR declarative-saas/102). A token that carried it would only
+/// make its bearer nobody's account — never somebody's.
+pub const INVOKED_SESSION_VARIABLE: &str = "x-donat-invoked-by";
+
 /// What a trigger runs in place of a webhook. Exactly one of `action` /
 /// `command` names the target.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -175,6 +183,56 @@ pub fn validate_invoke_targets(metadata: &Metadata) -> Vec<String> {
     }
     for site in sites {
         validate_site(metadata, &site, &mut errors);
+    }
+    errors
+}
+
+/// Every `invoke` whose command — directly, or as an action's `then` —
+/// starts a process with a request to a connector instance held per person
+/// (ADR declarative-saas/102). A trigger's session is a row's and names
+/// nobody who acted, so a process it starts keeps no person and that request
+/// is refused at every run, before anything is sent. `donat validate` says so
+/// where it is certain; the engine still starts, and each run's `on_error`
+/// routes the refusal.
+pub fn invoke_targets_without_a_person(metadata: &Metadata) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut check = |what: String, invoke: &InvokeTarget, source: Option<&str>| {
+        let preferred = source.unwrap_or("default");
+        let named = invoke
+            .command
+            .iter()
+            .chain(invoke.then.iter().map(|then| &then.command));
+        for name in named {
+            let Some(command) = metadata
+                .commands
+                .iter()
+                .find(|c| &c.name == name && c.source == preferred)
+                .or_else(|| metadata.commands.iter().find(|c| &c.name == name))
+            else {
+                continue;
+            };
+            check_no_person_account(metadata, command, &mut |message| {
+                errors.push(format!("{what}: {message}"))
+            });
+        }
+    };
+    for trigger in &metadata.cron_triggers {
+        if let Ok(Some(invoke)) = cron_target(trigger) {
+            let source = invoke
+                .foreach
+                .as_ref()
+                .map(|foreach| foreach.source.as_str());
+            check(format!("cron trigger '{}'", trigger.name), invoke, source);
+        }
+    }
+    for source in &metadata.sources {
+        for table in &source.tables {
+            for trigger in &table.event_triggers {
+                if let Ok(Some(invoke)) = event_target(trigger) {
+                    check(format!("event trigger '{}'", trigger.name), invoke, None);
+                }
+            }
+        }
     }
     errors
 }
@@ -339,6 +397,45 @@ fn validate_site(metadata: &Metadata, site: &Site<'_>, errors: &mut Vec<String>)
         check_command_role(command, role, &mut fail);
         check_command_arguments(command, &then.arguments, "then.arguments", &mut fail);
         check_tenant_var(metadata, command, &invoke.session, &mut fail);
+    }
+}
+
+fn check_no_person_account(metadata: &Metadata, command: &Command, fail: &mut dyn FnMut(String)) {
+    // A trigger's session is a row's, and names nobody who acted.
+    use crate::types::{CommandEffect, ProcessForEachState, ProcessStateOperation};
+    for effect in &command.effects {
+        let CommandEffect::StartProcess { start_process } = effect else {
+            continue;
+        };
+        let Some(process) = metadata.processes.iter().find(|process| {
+            process.name == start_process.process && process.source == command.source
+        }) else {
+            continue;
+        };
+        for state in &process.states {
+            let connector = match &state.operation {
+                ProcessStateOperation::Request { request } => &request.connector,
+                ProcessStateOperation::ForEach { for_each } => match for_each.as_ref() {
+                    ProcessForEachState::Request { request, .. } => &request.connector,
+                    ProcessForEachState::Command { .. } => continue,
+                },
+                _ => continue,
+            };
+            let held_per_person = metadata.connectors.iter().any(|instance| {
+                &instance.name == connector
+                    && instance
+                        .config
+                        .oauth2
+                        .as_ref()
+                        .is_some_and(|oauth2| oauth2.per_person())
+            });
+            if held_per_person {
+                fail(format!(
+                    "command '{}' starts process '{}', whose state '{}' calls connector instance '{connector}' with the account of the person who started it; a trigger is nobody, so it would never be called. Start the process from a person's own call, or hold '{connector}' by the deployment",
+                    command.name, process.name, state.id
+                ));
+            }
+        }
     }
 }
 

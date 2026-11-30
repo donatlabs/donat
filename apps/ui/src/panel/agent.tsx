@@ -6,6 +6,7 @@ import {
   BrainIcon,
   ChartColumnIcon,
   ClipboardCheckIcon,
+  Link2Icon,
   LockIcon,
   MessageCircleQuestionIcon,
   ScrollTextIcon,
@@ -61,7 +62,7 @@ import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
 
 /** One agent screen: where it lives, and the tools that make it. */
 export interface AgentScreen {
-  key: 'knowledge' | 'memory' | 'numbers' | 'approvals' | 'journal' | 'unanswered' | 'servers';
+  key: 'knowledge' | 'memory' | 'numbers' | 'approvals' | 'journal' | 'unanswered' | 'servers' | 'connections';
   path: string;
   label: string;
   icon: LucideIcon;
@@ -131,6 +132,14 @@ export const AGENT_SCREENS: AgentScreen[] = [
     icon: ServerIcon,
     all: [],
     any: ['describe_upstreams'],
+  },
+  {
+    key: 'connections',
+    path: '/agent/connections',
+    label: 'Connections',
+    icon: Link2Icon,
+    all: [],
+    any: ['describe_my_connections'],
   },
 ];
 

@@ -21,6 +21,8 @@ use crate::connectors::{
     ConnectorErrorClass, ConnectorFailure, ConnectorRegistry, ConnectorSuccess,
     canonical_json_sha256,
 };
+use crate::credentials::declaration::Holder;
+use crate::credentials::person::{NoAccount, TenantSpelling};
 
 use super::start::typed_value;
 use super::{
@@ -43,6 +45,36 @@ const AT_MOST_ONCE_SEND_SCOPE: &str = "donat.at_most_once.send";
 /// class, it is the absence of any knowledge about the outcome (ADR 063).
 pub(super) const PROVIDER_SEND_AMBIGUOUS: &str = "provider_send_ambiguous";
 
+/// The credential failures that mean a person's own account is not there to
+/// use: never connected, removed, or refused for good. Nothing was sent.
+const NOT_CONNECTED_CODES: [&str; 4] = [
+    "credential_missing",
+    "credential_unusable",
+    "credential_not_refreshable",
+    crate::credentials::oauth::INVALID_GRANT,
+];
+
+/// How long finding a person's tenant in the registry may take.
+const PERSON_LOOKUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why a request of a connector instance held per person is not made.
+enum PersonRefusal {
+    /// Nobody's account, for good: the failure, and the sentence saying so.
+    Terminal(ConnectorFailure, String),
+    /// The person could not be found just now.
+    Transient(ConnectorFailure),
+}
+
+/// What a deployment says about the people whose own accounts its connector
+/// instances are used with (ADR declarative-saas/102): where each instance a
+/// person connects themselves is connected, and how a tenant claim is
+/// spelled as the tenant registry spells its key.
+#[derive(Debug, Default)]
+pub struct PersonAccounts {
+    pub(crate) connect_urls: std::collections::BTreeMap<String, String>,
+    pub(crate) tenant: Option<TenantSpelling>,
+}
+
 /// The narrow side-effect boundary available to the Process activity worker.
 ///
 /// Implementations receive only a deployment-selected connector operation,
@@ -57,6 +89,23 @@ pub trait ProcessActivityExecutor: Send + Sync {
         idempotency_key: &'a str,
         deadline: tokio::time::Instant,
     ) -> BoxFuture<'a, Result<ConnectorSuccess, ConnectorFailure>>;
+
+    /// [`ProcessActivityExecutor::execute`] with the account of `holder`:
+    /// the person who started the process, for a connector instance held per
+    /// person (ADR declarative-saas/102). An executor with no such instance
+    /// ignores it.
+    fn execute_as<'a>(
+        &'a self,
+        instance: &'a str,
+        operation: &'a str,
+        input: Json,
+        idempotency_key: &'a str,
+        deadline: tokio::time::Instant,
+        holder: Option<&'a Holder>,
+    ) -> BoxFuture<'a, Result<ConnectorSuccess, ConnectorFailure>> {
+        let _ = holder;
+        self.execute(instance, operation, input, idempotency_key, deadline)
+    }
 }
 
 impl ProcessActivityExecutor for ConnectorRegistry {
@@ -68,9 +117,37 @@ impl ProcessActivityExecutor for ConnectorRegistry {
         idempotency_key: &'a str,
         deadline: tokio::time::Instant,
     ) -> BoxFuture<'a, Result<ConnectorSuccess, ConnectorFailure>> {
+        ProcessActivityExecutor::execute_as(
+            self,
+            instance,
+            operation,
+            input,
+            idempotency_key,
+            deadline,
+            None,
+        )
+    }
+
+    fn execute_as<'a>(
+        &'a self,
+        instance: &'a str,
+        operation: &'a str,
+        input: Json,
+        idempotency_key: &'a str,
+        deadline: tokio::time::Instant,
+        holder: Option<&'a Holder>,
+    ) -> BoxFuture<'a, Result<ConnectorSuccess, ConnectorFailure>> {
         Box::pin(async move {
-            ConnectorRegistry::execute(self, instance, operation, input, idempotency_key, deadline)
-                .await
+            ConnectorRegistry::execute_as(
+                self,
+                instance,
+                operation,
+                input,
+                idempotency_key,
+                deadline,
+                holder,
+            )
+            .await
         })
     }
 }
@@ -151,6 +228,10 @@ struct ClaimedActivity {
     state: CompiledProcessRequestState,
     spec: Arc<OperationSpec>,
     maximum_send_horizon_ms: Option<u64>,
+    /// The closed caller session the instance kept when it started, if a
+    /// declared caller role started it: where the person a request of a
+    /// connector instance held per person is made for is read from.
+    caller_session: Option<Json>,
 }
 
 impl ProcessRuntime {
@@ -175,6 +256,26 @@ impl ProcessRuntime {
             ActivityClaim::Claimed(claimed) => claimed,
         };
 
+        // Whose account a connector instance held per person is used as: the
+        // person who started this process, never a later actor and never a
+        // command state's role (ADR declarative-saas/102). Decided before the
+        // send is authorized, so a refusal sends nothing.
+        let holder = match self.person_holder(&claimed).await {
+            Ok(holder) => holder,
+            Err(PersonRefusal::Terminal(failure, sentence)) => {
+                return self
+                    .complete_activity_failure_saying(
+                        &claimed,
+                        failure,
+                        SendOutcome::NotAttempted,
+                        Some(sentence),
+                    )
+                    .await;
+            }
+            Err(PersonRefusal::Transient(failure)) => {
+                return self.complete_activity_failure(&claimed, failure).await;
+            }
+        };
         let authorization = self.authorize_provider_send(&claimed).await?;
         let (idempotency_key, deadline_ms) = match authorization {
             ProviderAuthorization::Authorized {
@@ -192,12 +293,13 @@ impl ProcessRuntime {
             .ok_or_else(|| anyhow!("Process connector deadline overflow"))?;
         let outcome = self
             .activity_executor
-            .execute(
+            .execute_as(
                 &claimed.connector,
                 &claimed.operation,
                 claimed.input.clone(),
                 &idempotency_key,
                 deadline,
+                holder.as_ref(),
             )
             .await;
 
@@ -246,8 +348,100 @@ impl ProcessRuntime {
                     })
                 }
             }
-            Err(failure) => self.complete_activity_failure(&claimed, failure).await,
+            Err(failure) => {
+                // A person's account that is not there to use says whose and
+                // where: nothing was sent, and the sentence is the one thing
+                // the person or an operator can act on.
+                let sentence = holder
+                    .as_ref()
+                    .filter(|_| NOT_CONNECTED_CODES.contains(&failure.code()))
+                    .and_then(|holder| self.not_connected_sentence(&claimed.connector, holder));
+                self.complete_activity_failure_saying(
+                    &claimed,
+                    failure,
+                    SendOutcome::Attempted,
+                    sentence,
+                )
+                .await
+            }
         }
+    }
+
+    /// The person a request of `claimed`'s connector instance is made for,
+    /// when it is held per person: read from the caller session the instance
+    /// kept, the tenant spelled as the registry spells its key — exactly as a
+    /// call to an upstream held per person finds its holder. `None` for an
+    /// instance the deployment holds.
+    async fn person_holder(
+        &self,
+        claimed: &ClaimedActivity,
+    ) -> Result<Option<Holder>, PersonRefusal> {
+        let Some(variable) = self.connector_registry.person_variable(&claimed.connector) else {
+            return Ok(None);
+        };
+        // A process a trigger, a signed endpoint or another process started
+        // keeps a mark saying nobody acted, whatever person variable its
+        // session carried for a command or an owner.
+        let session = claimed
+            .caller_session
+            .as_ref()
+            .and_then(Json::as_object)
+            .filter(|session| !session.contains_key(donat_metadata::INVOKED_SESSION_VARIABLE));
+        let var = |name: &str| {
+            session?
+                .get(&name.to_ascii_lowercase())
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+        };
+        match crate::credentials::person::person_holder(
+            variable,
+            self.person_accounts.tenant.as_ref(),
+            &self.pool,
+            &var,
+            PERSON_LOOKUP_BUDGET,
+        )
+        .await
+        {
+            Ok(holder) => Ok(Some(holder)),
+            Err(NoAccount::NoPerson | NoAccount::NoTenant) => Err(PersonRefusal::Terminal(
+                crate::connectors::credential_no_person(),
+                format!(
+                    "no person started this process, so there is no account at `{}`",
+                    claimed.connector
+                ),
+            )),
+            Err(NoAccount::TenantUnreadable) => {
+                Err(PersonRefusal::Transient(ConnectorFailure::new(
+                    ConnectorErrorClass::Transport,
+                    "tenant_registry_unavailable",
+                    "the tenant registry could not be read to find the person's account",
+                )))
+            }
+        }
+    }
+
+    /// What a person's account that is not connected is said as: whose, at
+    /// which instance, and how it is connected.
+    fn not_connected_sentence(&self, instance: &str, holder: &Holder) -> Option<String> {
+        let Holder::Person { tenant, person } = holder else {
+            return None;
+        };
+        let mend = match self.person_accounts.connect_urls.get(instance) {
+            Some(url) => format!("connect it at {url}"),
+            None => {
+                let tenant = if tenant.is_empty() {
+                    String::new()
+                } else {
+                    format!(" --tenant {tenant}")
+                };
+                format!(
+                    "an operator connects it with `donat connector authorize --instance {instance} --holder {person}{tenant}`"
+                )
+            }
+        };
+        Some(format!(
+            "`{person}`'s account at `{instance}` is not connected; {mend}"
+        ))
     }
 
     async fn claim_one_activity(&self) -> anyhow::Result<ActivityClaim> {
@@ -281,6 +475,7 @@ impl ProcessRuntime {
                     instance.process_name,
                     instance.revision,
                     instance.current_state,
+                    instance.caller_session_json,
                     statement_timestamp() AS db_now
                 FROM donat.process_activity_jobs job
                 JOIN donat.process_instances instance
@@ -334,6 +529,7 @@ impl ProcessRuntime {
         let process_name: String = row.get("process_name");
         let revision: String = row.get("revision");
         let current_state: String = row.get("current_state");
+        let caller_session: Option<Json> = row.get("caller_session_json");
         let db_now: DateTime<Utc> = row.get("db_now");
 
         let definition = self
@@ -835,6 +1031,7 @@ impl ProcessRuntime {
             }
         };
         Ok(ActivityClaim::Claimed(Box::new(ClaimedActivity {
+            caller_session,
             instance_id,
             activity_job_id,
             process_name,
@@ -1243,6 +1440,31 @@ impl ProcessRuntime {
         failure: ConnectorFailure,
         send: SendOutcome,
     ) -> anyhow::Result<ActivityConsumption> {
+        self.complete_activity_failure_saying(claimed, failure, send, None)
+            .await
+    }
+
+    /// [`Self::complete_activity_failure_with_retry`], with `sentence` as
+    /// the journaled error's `safe_message` while the failure stays the one
+    /// it describes. The sentence is the engine's own, built from metadata
+    /// names and the person the instance's caller session named — never from
+    /// anything a provider said.
+    async fn complete_activity_failure_saying(
+        &self,
+        claimed: &ClaimedActivity,
+        failure: ConnectorFailure,
+        send: SendOutcome,
+        sentence: Option<String>,
+    ) -> anyhow::Result<ActivityConsumption> {
+        let described_code = failure.code();
+        let said = |error: &mut Json, failure: &ConnectorFailure| {
+            if let Some(sentence) = &sentence
+                && failure.code() == described_code
+                && let Some(object) = error.as_object_mut()
+            {
+                object.insert("safe_message".to_owned(), Json::String(sentence.clone()));
+            }
+        };
         let mut client = self
             .pool
             .get()
@@ -1324,7 +1546,8 @@ impl ProcessRuntime {
                 .unwrap_or(0);
             if retry_after_ms <= retry_upper_ms {
                 let delay_ms = jitter_ms.max(retry_after_ms);
-                let error = connector_failure_json(&failure);
+                let mut error = connector_failure_json(&failure);
+                said(&mut error, &failure);
                 reschedule_activity_retry(
                     &transaction,
                     &self.source_name,
@@ -1368,6 +1591,7 @@ impl ProcessRuntime {
             .with_retry_after(failure.retry_after());
         }
         let mut error = connector_failure_json(&failure);
+        said(&mut error, &failure);
         if let Some(cause) = ambiguous_cause
             && let Some(object) = error.as_object_mut()
         {

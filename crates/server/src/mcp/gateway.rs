@@ -32,6 +32,7 @@ use serde_json::{Map as JsonMap, Value as Json, json};
 use super::{json_encoded_len, mcp_role_allowed, sanitize_tool_message, tool_err};
 use crate::credentials::CredentialFailure;
 use crate::credentials::declaration::Holder;
+use crate::credentials::person::{self, NoAccount, TenantSpelling};
 use crate::credentials::refresh::Attempt;
 use crate::credentials::runtime::CredentialRuntime;
 use crate::state::SharedState;
@@ -44,8 +45,6 @@ const ACCEPTED_VERSIONS: [&str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"];
 const MAX_RELAYED_BYTES: usize = 512;
 /// At most this many events are read from one SSE answer.
 const MAX_SSE_EVENTS: usize = 1000;
-/// The text a JSON `null` claim is carried as in a session.
-const NULL_CLAIM: &str = "null";
 
 /// What a published upstream tool is listed as, for `role`.
 pub(crate) fn tool_defs(metadata: &donat_metadata::Metadata, role: &str) -> Vec<Json> {
@@ -1119,42 +1118,24 @@ pub(crate) async fn person_holder(
     var: &(dyn Fn(&str) -> Option<String> + Sync),
     budget: Duration,
 ) -> Result<Holder, Fault> {
+    const UNREADABLE: Fault = Fault::CredentialUnavailable("the tenant registry could not be read");
     let Some(variable) = runtime.person_variable(upstream) else {
         return Err(Fault::NotConnected);
     };
-    let claim = |name: &str| var(name).filter(|value| !value.is_empty() && value != NULL_CLAIM);
-    let person = claim(variable).ok_or(Fault::NotConnected)?;
     let engine = state.engine.read().await.clone();
     let tenant = match &engine.metadata.tenancy {
-        None => String::new(),
-        // A tenanted deployment keeps a person's account with their tenant:
-        // a session that names none is nobody's account, not the untenanted one.
-        Some(tenancy) => match claim(&tenancy.variable) {
-            None => return Err(Fault::NotConnected),
-            Some(tenant) => {
-                const UNREADABLE: Fault =
-                    Fault::CredentialUnavailable("the tenant registry could not be read");
-                let catalog = engine.catalogs.get(&tenancy.source).ok_or(UNREADABLE)?;
-                let gate = super::tenant_gate::ServingGate::resolve(tenancy, catalog)
-                    .map_err(|_| UNREADABLE)?;
-                // A checkout is bounded by the call's own budget: the pool's
-                // wait has no timeout of its own.
-                let client = tokio::time::timeout(budget, runtime.pool().get())
-                    .await
-                    .map_err(|_| UNREADABLE)?
-                    .map_err(|_| UNREADABLE)?;
-                client
-                    .query_one(
-                        &format!("SELECT {}", gate.registry_spelling("$1::text")),
-                        &[&tenant],
-                    )
-                    .await
-                    .map_err(|_| UNREADABLE)?
-                    .get(0)
-            }
-        },
+        None => None,
+        Some(tenancy) => {
+            let catalog = engine.catalogs.get(&tenancy.source).ok_or(UNREADABLE)?;
+            Some(TenantSpelling::resolve(tenancy, catalog).map_err(|_| UNREADABLE)?)
+        }
     };
-    Ok(Holder::Person { tenant, person })
+    person::person_holder(variable, tenant.as_ref(), runtime.pool(), var, budget)
+        .await
+        .map_err(|missing| match missing {
+            NoAccount::NoPerson | NoAccount::NoTenant => Fault::NotConnected,
+            NoAccount::TenantUnreadable => UNREADABLE,
+        })
 }
 
 /// A call to an OAuth2 upstream: the holder's access token, refreshed on use

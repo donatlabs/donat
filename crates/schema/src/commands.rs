@@ -1045,6 +1045,7 @@ fn finalize_one_command_effects(
                         input: start_process.input.clone(),
                         semantic_idempotency_key,
                         caller_session_variables: target.caller_session_variables.clone(),
+                        person_session_variables: target.person_session_variables.clone(),
                         effect_position,
                     }))
                 }

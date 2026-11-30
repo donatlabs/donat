@@ -981,6 +981,12 @@ impl WebhookInstance<'_> {
 type OperationSpecHandles =
     BTreeMap<String, BTreeMap<String, BTreeMap<OperationId, Arc<OperationSpec>>>>;
 
+/// The failure a request of a connector instance held per person gets when
+/// no person started the process that makes it (ADR declarative-saas/102).
+pub(crate) fn credential_no_person() -> ConnectorFailure {
+    credential::NO_PERSON
+}
+
 /// Immutable lookup table of deployment-selected connector instances.
 pub struct ConnectorRegistry {
     instances: BTreeMap<String, Arc<dyn RegisteredConnector>>,
@@ -997,6 +1003,12 @@ pub struct ConnectorRegistry {
     /// ([[034-a-declaration-the-runtime-ignores-is-a-defect]]); a registry that
     /// forgets the declaration cannot even notice.
     oauth2_instances: BTreeSet<String>,
+    /// Instances whose `config.oauth2` says `holder: person` (ADR
+    /// declarative-saas/102), each with the session variable that names the
+    /// person. Recorded from metadata for the same reason as
+    /// `oauth2_instances`: a request for nobody is refused even where no
+    /// credential runtime resolved.
+    person_instances: BTreeMap<String, String>,
     credentials: Option<Arc<CredentialRuntime>>,
     /// The OAuth2 credentials of `mcp.yaml` upstreams (spec 021 §3), keyed by
     /// upstream name. Each runtime is that of the source the upstream's
@@ -1098,6 +1110,16 @@ impl ConnectorRegistry {
                 .filter(|instance| instance.config.oauth2.is_some())
                 .map(|instance| instance.name.clone())
                 .collect(),
+            person_instances: metadata
+                .connectors
+                .iter()
+                .filter_map(|instance| {
+                    let oauth2 = instance.config.oauth2.as_ref()?;
+                    oauth2
+                        .per_person()
+                        .then(|| (instance.name.clone(), oauth2.person_variable().to_owned()))
+                })
+                .collect(),
             credentials: None,
             upstream_credentials: BTreeMap::new(),
         })
@@ -1111,9 +1133,31 @@ impl ConnectorRegistry {
             operation_specs: BTreeMap::new(),
             source_name: None,
             oauth2_instances: BTreeSet::new(),
+            person_instances: BTreeMap::new(),
             credentials: None,
             upstream_credentials: BTreeMap::new(),
         }
+    }
+
+    /// The session variable naming the person whose account a request of
+    /// `instance` is made as, when the instance is held per person (ADR
+    /// declarative-saas/102).
+    pub fn person_variable(&self, instance: &str) -> Option<&str> {
+        self.person_instances.get(instance).map(String::as_str)
+    }
+
+    /// The connector instances held per person, each with its person
+    /// variable, in name order.
+    pub fn person_instances(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.person_instances
+            .iter()
+            .map(|(instance, variable)| (instance.as_str(), variable.as_str()))
+    }
+
+    /// The credential runtime connector instances' OAuth2 tokens are read
+    /// through, when any instance declares one.
+    pub fn credentials(&self) -> Option<&Arc<CredentialRuntime>> {
+        self.credentials.as_ref()
     }
 
     /// Resolve the OAuth2 credential half of this deployment, and prove it is
@@ -1325,6 +1369,25 @@ impl ConnectorRegistry {
         idempotency_key: &str,
         deadline: tokio::time::Instant,
     ) -> Result<ConnectorSuccess, ConnectorFailure> {
+        self.execute_as(instance, operation, input, idempotency_key, deadline, None)
+            .await
+    }
+
+    /// [`ConnectorRegistry::execute`] with the account of `holder`, for an
+    /// instance held per person (ADR declarative-saas/102): the person who
+    /// started the process that makes the request, in their tenant. An
+    /// instance the deployment holds ignores it and uses the deployment's
+    /// account; one held per person, asked for nobody, sends nothing.
+    pub async fn execute_as(
+        &self,
+        instance: &str,
+        operation: &str,
+        input: JsonValue,
+        idempotency_key: &str,
+        deadline: tokio::time::Instant,
+        holder: Option<&crate::credentials::declaration::Holder>,
+    ) -> Result<ConnectorSuccess, ConnectorFailure> {
+        use crate::credentials::declaration::Holder;
         let Some(registered) = self.instances.get(instance) else {
             return Err(ConnectorFailure::new(
                 ConnectorErrorClass::Invariant,
@@ -1338,12 +1401,21 @@ impl ConnectorRegistry {
         // ignores is a defect, and a request that quietly leaves without the
         // header is the shape that defect takes.
         if self.oauth2_instances.contains(instance) {
+            let holder = if self.person_instances.contains_key(instance) {
+                match holder {
+                    Some(person @ Holder::Person { .. }) => person.clone(),
+                    _ => return Err(credential::NO_PERSON),
+                }
+            } else {
+                Holder::Deployment
+            };
             let Some(credentials) = &self.credentials else {
                 return Err(credential::NO_CREDENTIAL_RUNTIME);
             };
             return credential::execute_with_credential(
                 credentials,
                 Arc::clone(registered),
+                &holder,
                 instance,
                 operation,
                 input,

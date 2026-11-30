@@ -22,6 +22,7 @@ import { UnansweredScreen } from './panel/agent-unanswered';
 import { ProvisioningScreen } from './panel/provisioning';
 
 import { ServersScreen } from './panel/agent-servers';
+import { ConnectionsScreen } from './panel/agent-connections';
 import { KnowledgeScreen } from './panel/agent-knowledge';
 import { MemoryScreen } from './panel/agent-memory';
 import { NumbersScreen } from './panel/agent-numbers';
@@ -132,6 +133,7 @@ export function AppRoutes(): ReactElement {
         <Route path="/settings/provisioning" element={<ProvisioningScreen />} />
 
         <Route path="/agent/servers" element={<ServersScreen />} />
+        <Route path="/agent/connections" element={<ConnectionsScreen />} />
         {resourceRoutes.map((descriptor) => (
           <Route
             key={`${descriptor.resource}:${descriptor.action}`}

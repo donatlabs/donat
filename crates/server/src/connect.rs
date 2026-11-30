@@ -1,5 +1,12 @@
 //! A person connects their own account at a company MCP server
-//! (ADR api-surfaces/033).
+//! (ADR api-surfaces/033), or at a connector instance's provider (ADR
+//! declarative-saas/102).
+//!
+//! A connector instance whose `config.oauth2` says `holder: person` and
+//! `connect: person` is connected through exactly these routes, under its
+//! own name — upstream and connector instance names never coincide — and the
+//! browser lands on the panel's Connections screen instead of its Servers
+//! screen. Everything below holds for it as written for an upstream.
 //!
 //! An upstream whose `credential.oauth2` says `connect: person` is connected
 //! by each person, signed in to the engine in their browser, instead of by an
@@ -46,6 +53,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use donat_metadata::Metadata;
 use donat_metadata::upstreams::{CREDENTIAL_CONNECTOR, McpUpstream, connect_path};
+use donat_metadata::{ConnectorInstance, ConnectorOauth2};
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::json;
@@ -69,17 +77,35 @@ const BUDGET: Duration = Duration::from_secs(30);
 /// courtesy, and the row goes either way.
 const REVOCATION_BUDGET: Duration = Duration::from_secs(10);
 
-/// The panel screen a finished or refused connection lands on.
+/// The panel screen a finished or refused connection to an upstream lands on.
 const SERVERS_SCREEN: &str = "/agent/servers";
+
+/// The panel screen a finished or refused connection to a connector
+/// instance lands on.
+const CONNECTIONS_SCREEN: &str = "/agent/connections";
 
 /// The name a refusal no signed-in person caused is counted under, per
 /// client network, before it is journaled.
 const JOURNAL_ROUTE: &str = "connect";
 
-/// Whether any upstream lets a person connect their own account — and so
-/// whether the routes are mounted at all.
+/// Whether any upstream or connector instance lets a person connect their
+/// own account — and so whether the routes are mounted at all.
 pub fn declared(metadata: &Metadata) -> bool {
     metadata.mcp.upstreams.iter().any(connected_by_person)
+        || metadata
+            .connectors
+            .iter()
+            .any(|instance| connector_connected_by_person(instance).is_some())
+}
+
+/// The `config.oauth2` of a connector instance a person connects their own
+/// account at.
+fn connector_connected_by_person(instance: &ConnectorInstance) -> Option<&ConnectorOauth2> {
+    instance
+        .config
+        .oauth2
+        .as_ref()
+        .filter(|oauth2| oauth2.per_person() && oauth2.connected_by_person())
 }
 
 fn connected_by_person(upstream: &McpUpstream) -> bool {
@@ -120,20 +146,73 @@ pub fn boot_problem(metadata: &Metadata, auth: Option<&crate::auth::AuthConfig>)
             ));
         }
     }
+    for instance in &metadata.connectors {
+        let Some(oauth2) = connector_connected_by_person(instance) else {
+            continue;
+        };
+        let Some(auth) = auth else {
+            return Some(format!(
+                "connectors[{}] lets each person connect their own account (connect: person), which needs the engine's own sign-in: set DONAT_AUTH_PUBLIC_URL and DONAT_AUTH_SESSION_KEY",
+                instance.name
+            ));
+        };
+        let expected = format!(
+            "{}{}/callback",
+            auth.public_url,
+            connect_path(&instance.name)
+        );
+        if oauth2.redirect_uri != expected {
+            return Some(format!(
+                "connectors[{}].config.oauth2.redirect_uri must be `{expected}` with connect: person: the provider sends the person back to the engine's own callback",
+                instance.name
+            ));
+        }
+    }
     None
 }
 
-/// The upstream `name`, when a person may connect their own account at it,
-/// and the runtime its credential is read through.
-async fn target(state: &SharedState, name: &str) -> Option<Arc<CredentialRuntime>> {
+/// What a person connects their own account at: an upstream, or a
+/// connector instance.
+struct Target {
+    /// The runtime its credential is read through.
+    runtime: Arc<CredentialRuntime>,
+    /// The connector its rows are kept under: `mcp` for an upstream, the
+    /// module for a connector instance.
+    connector: String,
+    /// The panel screen the browser lands on.
+    screen: &'static str,
+    /// The key its name is journaled under.
+    noun: &'static str,
+}
+
+/// The upstream or connector instance `name`, when a person may connect
+/// their own account at it.
+async fn target(state: &SharedState, name: &str) -> Option<Target> {
     let engine = state.engine_snapshot().await;
-    engine
+    if engine
         .metadata
         .mcp
         .upstreams
         .iter()
-        .find(|upstream| upstream.name == name && connected_by_person(upstream))?;
-    state.connectors.upstream_credentials(name).cloned()
+        .any(|upstream| upstream.name == name && connected_by_person(upstream))
+    {
+        return Some(Target {
+            runtime: state.connectors.upstream_credentials(name).cloned()?,
+            connector: CREDENTIAL_CONNECTOR.to_owned(),
+            screen: SERVERS_SCREEN,
+            noun: "upstream",
+        });
+    }
+    let instance = engine.metadata.connectors.iter().find(|instance| {
+        instance.name == name && connector_connected_by_person(instance).is_some()
+    })?;
+    let runtime = state.connectors.credentials().cloned()?;
+    runtime.per_person(name).then(|| Target {
+        runtime,
+        connector: instance.module.clone(),
+        screen: CONNECTIONS_SCREEN,
+        noun: "connector_instance",
+    })
 }
 
 /// The person signed in to the engine in this browser, when somebody is: a
@@ -190,10 +269,10 @@ fn see_other(location: &str) -> Response {
         .into_response()
 }
 
-/// The panel's Servers screen, with one `key=value` of what happened.
-fn to_servers(key: &str, value: &str) -> Response {
+/// The panel screen `screen`, with one `key=value` of what happened.
+fn to_screen(screen: &str, key: &str, value: &str) -> Response {
     let value: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
-    see_other(&format!("{SERVERS_SCREEN}?{key}={value}"))
+    see_other(&format!("{screen}?{key}={value}"))
 }
 
 /// Sign in, then come back to the start of connecting `upstream`.
@@ -264,20 +343,21 @@ impl Caller {
         journal::record(state, event);
     }
 
-    fn refused(&self, state: &SharedState, upstream: &str, step: &str, reason: &str) {
+    fn refused(&self, state: &SharedState, noun: &str, name: &str, step: &str, reason: &str) {
         self.record(
             state,
             Kind::UpstreamConnectRefused,
-            json!({ "upstream": upstream, "step": step, "reason": reason }),
+            json!({ noun: name, "step": step, "reason": reason }),
         );
     }
 }
 
-/// What a pending connection's verifier is sealed under: the upstream, the
-/// state's hash and the holder, so a sealed verifier lifted into another row
-/// does not open.
+/// What a pending connection's verifier is sealed under: the connector, the
+/// upstream or instance, the state's hash and the holder, so a sealed
+/// verifier lifted into another row does not open.
 fn pending_identity(
     source: &str,
+    connector: &str,
     upstream: &str,
     state_hash: &[u8],
     holder: &Holder,
@@ -285,7 +365,7 @@ fn pending_identity(
     let (holder_tenant, person) = holder.columns();
     CredentialIdentity {
         source: source.to_owned(),
-        connector: CREDENTIAL_CONNECTOR.to_owned(),
+        connector: connector.to_owned(),
         instance: upstream.to_owned(),
         subject: "upstream_connect".to_owned(),
         token_origin: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(state_hash),
@@ -313,15 +393,15 @@ pub async fn ask(
     headers: HeaderMap,
     Path(upstream): Path<String>,
 ) -> Response {
-    if target(&state, &upstream).await.is_none() {
+    let Some(target) = target(&state, &upstream).await else {
         return not_found();
-    }
+    };
     let caller = Caller::of(&state, &headers, peer).await;
     if caller.own.is_none() {
-        caller.refused(&state, &upstream, "ask", "signed_out");
+        caller.refused(&state, target.noun, &upstream, "ask", "signed_out");
         return to_sign_in(&upstream);
     }
-    to_servers("confirm", &upstream)
+    to_screen(target.screen, "confirm", &upstream)
 }
 
 /// `POST /connect/{upstream}`: start connecting, for the person signed in,
@@ -332,12 +412,13 @@ pub async fn start(
     headers: HeaderMap,
     Path(upstream): Path<String>,
 ) -> Response {
-    let Some(runtime) = target(&state, &upstream).await else {
+    let Some(target) = target(&state, &upstream).await else {
         return not_found();
     };
+    let runtime = &target.runtime;
     let caller = Caller::of(&state, &headers, peer).await;
     if !from_this_origin(&state, &headers) {
-        caller.refused(&state, &upstream, "start", "cross_origin");
+        caller.refused(&state, target.noun, &upstream, "start", "cross_origin");
         return refusal(
             StatusCode::FORBIDDEN,
             "cross_origin",
@@ -345,26 +426,32 @@ pub async fn start(
         );
     }
     let Some(own) = caller.own.as_ref() else {
-        caller.refused(&state, &upstream, "start", "signed_out");
+        caller.refused(&state, target.noun, &upstream, "start", "signed_out");
         return to_sign_in(&upstream);
     };
     let refused = |reason: &str| {
-        caller.refused(&state, &upstream, "start", reason);
-        to_servers("connect_error", reason)
+        caller.refused(&state, target.noun, &upstream, "start", reason);
+        to_screen(target.screen, "connect_error", reason)
     };
-    let Some(holder) = holder(&state, &runtime, &upstream, own).await else {
+    let Some(holder) = holder(&state, runtime, &upstream, own).await else {
         return refused("not_a_person");
     };
     let Some(declaration) = runtime.declaration(&upstream) else {
         return not_found();
     };
-    let Some(mut client) = checkout(&runtime).await else {
+    let Some(mut client) = checkout(runtime).await else {
         return refused("unavailable");
     };
     let request = authorize::begin(declaration);
     let hash = state_hash(&request.state);
     let sealed = runtime.key().seal(
-        &pending_identity(runtime.source(), &upstream, &hash, &holder),
+        &pending_identity(
+            runtime.source(),
+            &target.connector,
+            &upstream,
+            &hash,
+            &holder,
+        ),
         request.verifier().as_bytes(),
     );
     let (holder_tenant, person) = holder.columns();
@@ -405,7 +492,7 @@ pub async fn start(
     caller.record(
         &state,
         Kind::UpstreamConnectStarted,
-        json!({ "upstream": upstream }),
+        json!({ target.noun: upstream }),
     );
     see_other(&request.url)
 }
@@ -426,24 +513,25 @@ pub async fn callback(
     Path(upstream): Path<String>,
     Query(returned): Query<Returned>,
 ) -> Response {
-    let Some(runtime) = target(&state, &upstream).await else {
+    let Some(target) = target(&state, &upstream).await else {
         return not_found();
     };
+    let runtime = &target.runtime;
     let caller = Caller::of(&state, &headers, peer).await;
     let refused = |reason: &str| {
-        caller.refused(&state, &upstream, "callback", reason);
-        to_servers("connect_error", reason)
+        caller.refused(&state, target.noun, &upstream, "callback", reason);
+        to_screen(target.screen, "connect_error", reason)
     };
     let Some(signed) = caller.own.as_ref() else {
         return refused("signed_out");
     };
-    let Some(holder) = holder(&state, &runtime, &upstream, signed).await else {
+    let Some(holder) = holder(&state, runtime, &upstream, signed).await else {
         return refused("not_a_person");
     };
     let Some(declaration) = runtime.declaration(&upstream) else {
         return not_found();
     };
-    let Some(mut client) = checkout(&runtime).await else {
+    let Some(mut client) = checkout(runtime).await else {
         return refused("unavailable");
     };
     let Some(state_value) = returned.state.as_deref().filter(|value| !value.is_empty()) else {
@@ -491,7 +579,13 @@ pub async fn callback(
     let verifier = match runtime
         .key()
         .open(
-            &pending_identity(runtime.source(), &upstream, &hash, &holder),
+            &pending_identity(
+                runtime.source(),
+                &target.connector,
+                &upstream,
+                &hash,
+                &holder,
+            ),
             &sealed,
         )
         .ok()
@@ -516,9 +610,9 @@ pub async fn callback(
             caller.record(
                 &state,
                 Kind::UpstreamConnected,
-                json!({ "upstream": upstream }),
+                json!({ target.noun: upstream }),
             );
-            to_servers("connected", &upstream)
+            to_screen(target.screen, "connected", &upstream)
         }
         Err(error) => refused(match &error {
             AuthorizeError::ScopeShortfall { .. } => "scope_shortfall",
@@ -538,14 +632,15 @@ pub async fn disconnect(
     headers: HeaderMap,
     Path(upstream): Path<String>,
 ) -> Response {
-    let Some(runtime) = target(&state, &upstream).await else {
+    let Some(target) = target(&state, &upstream).await else {
         return not_found();
     };
+    let runtime = &target.runtime;
     let caller = Caller::of(&state, &headers, peer).await;
     // A page on this origin, and saying so: a request that names no origin,
     // or another, is not the person's own screen.
     if !from_this_origin(&state, &headers) {
-        caller.refused(&state, &upstream, "disconnect", "cross_origin");
+        caller.refused(&state, target.noun, &upstream, "disconnect", "cross_origin");
         return refusal(
             StatusCode::FORBIDDEN,
             "cross_origin",
@@ -553,34 +648,34 @@ pub async fn disconnect(
         );
     }
     let Some(own) = caller.own.as_ref() else {
-        caller.refused(&state, &upstream, "disconnect", "signed_out");
+        caller.refused(&state, target.noun, &upstream, "disconnect", "signed_out");
         return refusal(
             StatusCode::UNAUTHORIZED,
             "not_signed_in",
             "sign in to disconnect your account",
         );
     };
-    let Some(holder) = holder(&state, &runtime, &upstream, own).await else {
-        caller.refused(&state, &upstream, "disconnect", "not_a_person");
+    let Some(holder) = holder(&state, runtime, &upstream, own).await else {
+        caller.refused(&state, target.noun, &upstream, "disconnect", "not_a_person");
         return refusal(
             StatusCode::FORBIDDEN,
             "not_a_person",
             "this session names no person who could hold an account",
         );
     };
-    let Some(client) = checkout(&runtime).await else {
+    let Some(client) = checkout(runtime).await else {
         return refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             "the credential store could not be reached",
         );
     };
-    revoke_at_provider(&runtime, &client, &upstream, &holder).await;
+    revoke_at_provider(runtime, &client, &target.connector, &upstream, &holder).await;
     let (holder_tenant, person) = holder.columns();
     match store::delete_holder(
         &**client,
         runtime.source(),
-        CREDENTIAL_CONNECTOR,
+        &target.connector,
         &upstream,
         holder_tenant,
         person,
@@ -591,7 +686,7 @@ pub async fn disconnect(
             caller.record(
                 &state,
                 Kind::UpstreamDisconnected,
-                json!({ "upstream": upstream, "removed": removed }),
+                json!({ target.noun: upstream, "removed": removed }),
             );
             StatusCode::NO_CONTENT.into_response()
         }
@@ -611,6 +706,7 @@ pub async fn disconnect(
 async fn revoke_at_provider(
     runtime: &CredentialRuntime,
     client: &tokio_postgres::Client,
+    connector: &str,
     upstream: &str,
     holder: &Holder,
 ) {
@@ -624,7 +720,7 @@ async fn revoke_at_provider(
     let Ok(subjects) = store::subjects_of(
         client,
         runtime.source(),
-        CREDENTIAL_CONNECTOR,
+        connector,
         upstream,
         holder_tenant,
         person,
@@ -648,6 +744,26 @@ async fn revoke_at_provider(
             let _ = authorize::revoke_at_provider(declaration, token, REVOCATION_BUDGET).await;
         }
     }
+}
+
+/// Where a person connects their own account at the connector instance
+/// `instance`, when they may: the engine's public URL plus [`connect_path`].
+pub fn connector_connect_url(
+    state: &crate::state::AppState,
+    metadata: &Metadata,
+    instance: &str,
+) -> Option<String> {
+    metadata
+        .connectors
+        .iter()
+        .find(|candidate| candidate.name == instance)
+        .and_then(connector_connected_by_person)?;
+    let auth = state.auth.as_ref()?;
+    Some(format!(
+        "{}{}",
+        auth.config.public_url,
+        connect_path(instance)
+    ))
 }
 
 /// Where a person connects their own account at `upstream`, when they may:
@@ -719,6 +835,48 @@ mod tests {
         assert_eq!(boot_problem(&operator, None), None);
     }
 
+    fn connector_metadata(oauth2_extra: &str, redirect: &str) -> Metadata {
+        serde_yaml::from_str(&format!(
+            "version: 3\nconnectors:\n  - name: crm\n    module: http\n    config:\n      oauth2:\n{oauth2_extra}        authorization_endpoint: https://a.example/authorize\n        token_endpoint: https://a.example/token\n        redirect_uri: {redirect}\n        client_id: {{ value_from_env: X }}\n        scopes: [read]\n"
+        ))
+        .unwrap()
+    }
+
+    /// A connector instance a person connects themselves needs what an
+    /// upstream does (ADR declarative-saas/102), and says so in its own name.
+    #[test]
+    fn a_connector_instance_connected_by_person_needs_the_login_and_its_own_callback() {
+        let good = connector_metadata(
+            "        holder: person\n        connect: person\n",
+            "https://ops.example.com/connect/crm/callback",
+        );
+        assert!(declared(&good));
+        assert_eq!(boot_problem(&good, Some(&auth())), None);
+        assert_eq!(
+            boot_problem(&good, None).as_deref(),
+            Some(
+                "connectors[crm] lets each person connect their own account (connect: person), which needs the engine's own sign-in: set DONAT_AUTH_PUBLIC_URL and DONAT_AUTH_SESSION_KEY"
+            )
+        );
+        let elsewhere = connector_metadata(
+            "        holder: person\n        connect: person\n",
+            "https://ops.example.com/oauth/crm",
+        );
+        assert_eq!(
+            boot_problem(&elsewhere, Some(&auth())).as_deref(),
+            Some(
+                "connectors[crm].config.oauth2.redirect_uri must be `https://ops.example.com/connect/crm/callback` with connect: person: the provider sends the person back to the engine's own callback"
+            )
+        );
+        // Held per person and connected by an operator, or held by the
+        // deployment: no route, and nothing asked of the login.
+        for extra in ["        holder: person\n", ""] {
+            let operator = connector_metadata(extra, "https://ops.example.com/oauth/crm");
+            assert!(!declared(&operator), "{extra}");
+            assert_eq!(boot_problem(&operator, None), None, "{extra}");
+        }
+    }
+
     #[test]
     fn a_pending_verifier_is_bound_to_its_state_and_its_holder() {
         let key = crate::credentials::keys::SealingKey::from_base64(
@@ -735,17 +893,21 @@ mod tests {
         };
         let hash = state_hash("state-1");
         let sealed = key.seal(
-            &pending_identity("default", "jira", &hash, &alice),
+            &pending_identity("default", "mcp", "jira", &hash, &alice),
             b"verifier",
         );
         assert!(
-            key.open(&pending_identity("default", "jira", &hash, &alice), &sealed)
-                .is_ok()
+            key.open(
+                &pending_identity("default", "mcp", "jira", &hash, &alice),
+                &sealed
+            )
+            .is_ok()
         );
         for foreign in [
-            pending_identity("default", "jira", &hash, &bob),
-            pending_identity("default", "wiki", &hash, &alice),
-            pending_identity("default", "jira", &state_hash("state-2"), &alice),
+            pending_identity("default", "mcp", "jira", &hash, &bob),
+            pending_identity("default", "mcp", "wiki", &hash, &alice),
+            pending_identity("default", "http", "jira", &hash, &alice),
+            pending_identity("default", "mcp", "jira", &state_hash("state-2"), &alice),
         ] {
             assert!(key.open(&foreign, &sealed).is_err());
         }

@@ -573,6 +573,7 @@ impl<'a> Planner<'a> {
                 arguments,
                 selection,
                 session,
+                Starter::Request,
                 path,
             )
         })())
@@ -655,10 +656,14 @@ impl<'a> Planner<'a> {
             coerced,
             selection,
             session,
+            // A process's command state acts for the process, not a person:
+            // a process it starts keeps no person (ADR declarative-saas/102).
+            Starter::Process,
             path,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_command_execution(
         &self,
         command: &CompiledCommand,
@@ -666,6 +671,7 @@ impl<'a> Planner<'a> {
         arguments: BTreeMap<String, Scalar>,
         selection: Vec<CommandResultSelection>,
         session: &Session,
+        starter: Starter,
         path: &str,
     ) -> Result<CommandMutation, PlanError> {
         let definition = command.definition();
@@ -743,6 +749,7 @@ impl<'a> Planner<'a> {
             &arguments,
             &resolved_steps,
             session,
+            starter,
             path,
         )?;
 
@@ -765,6 +772,7 @@ impl<'a> Planner<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_finalized_command_effects(
         &self,
         command: &CompiledCommand,
@@ -772,6 +780,7 @@ impl<'a> Planner<'a> {
         arguments: &BTreeMap<String, Scalar>,
         resolved_steps: &BTreeMap<String, ResolvedCommandStep>,
         session: &Session,
+        starter: Starter,
         path: &str,
     ) -> Result<Vec<ResolvedCommandEffect>, PlanError> {
         if effects.len() != command.definition().effects.len() {
@@ -799,7 +808,7 @@ impl<'a> Planner<'a> {
                             .caller_session_variables
                             .contains_key(&session.role)
                             .then(|| session.role.clone());
-                        let caller_session_variables = effect
+                        let mut caller_session_variables = effect
                             .caller_session_variables
                             .get(&session.role)
                             .into_iter()
@@ -824,6 +833,48 @@ impl<'a> Planner<'a> {
                                 ))
                             })
                             .collect::<Result<BTreeMap<_, _>, PlanError>>()?;
+                        // The person a request of the Process is made for
+                        // (ADR declarative-saas/102): kept when the session
+                        // that starts it names one. A trigger's `invoke`
+                        // session (its variables are a row's, a signed
+                        // endpoint's are metadata's) and a process's own
+                        // command state name nobody who acted: the kept
+                        // session then says so, because the person variable
+                        // may be in it anyway, for a command or an owner.
+                        let nobody = match starter {
+                            Starter::Process => Some("process"),
+                            Starter::Request => {
+                                session.var(donat_metadata::INVOKED_SESSION_VARIABLE)
+                            }
+                        };
+                        if caller_role.is_some()
+                            && !effect.person_session_variables.is_empty()
+                            && let Some(nobody) = nobody
+                        {
+                            caller_session_variables.insert(
+                                donat_metadata::INVOKED_SESSION_VARIABLE.to_owned(),
+                                CommandExecutionValue::Scalar {
+                                    value: Scalar::Json(Json::String(nobody.to_owned())),
+                                    pg_type: "text".to_owned(),
+                                },
+                            );
+                        }
+                        if caller_role.is_some() && nobody.is_none() {
+                            for name in &effect.person_session_variables {
+                                if caller_session_variables.contains_key(name) {
+                                    continue;
+                                }
+                                if let Some(value) = session.var(name) {
+                                    caller_session_variables.insert(
+                                        name.clone(),
+                                        CommandExecutionValue::Scalar {
+                                            value: Scalar::Json(Json::String(value.to_owned())),
+                                            pg_type: "text".to_owned(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
                         Ok(ResolvedCommandEffect::StartProcess(
                             ResolvedStartProcessEffect {
                                 source: effect.source.clone(),
@@ -5174,6 +5225,15 @@ impl<'a> Planner<'a> {
         }
         Ok(MutationOutput::Response(out))
     }
+}
+
+/// Who runs a command whose effects may start a process: a request — a
+/// person's call, or a trigger's `invoke`, told apart by its session — or a
+/// process's own command state, which is never a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Starter {
+    Request,
+    Process,
 }
 
 fn validate_closed_process_session(

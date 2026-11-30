@@ -26,8 +26,8 @@ use crate::mcp_gateway_oauth::{
 
 /// The engine's public URL as these suites configure it. It is only ever
 /// compared and printed, never dialled.
-const PUBLIC: &str = "http://127.0.0.1:0";
-const SESSION_KEY: &str = "conformance-session-signing-key-0123456789abcdef";
+pub(crate) const PUBLIC: &str = "http://127.0.0.1:0";
+pub(crate) const SESSION_KEY: &str = "conformance-session-signing-key-0123456789abcdef";
 const PASSWORD: &str = "correct horse battery staple";
 
 fn oauth2(upstream: &str, token_url: &str, connect: &str) -> String {
@@ -109,7 +109,7 @@ fn stand(name: &str, mcp: impl Fn(&str, &str) -> String, upstreams: &[&str]) -> 
 
 /// Invite `user_id` as `role` (in `tenant`, where given) and accept the
 /// invitation: the engine's own session cookie, as a browser holds it.
-fn signed_in(s: &Running, user_id: &str, role: &str, tenant: Option<&str>) -> String {
+pub(crate) fn signed_in(s: &Running, user_id: &str, role: &str, tenant: Option<&str>) -> String {
     let mut invite = Command::new(engine_binary());
     invite
         .args([
@@ -155,7 +155,7 @@ fn signed_in(s: &Running, user_id: &str, role: &str, tenant: Option<&str>) -> St
 
 /// `GET path` as the browser of `cookie` (or of nobody), redirects not
 /// followed: the status and where it points.
-fn browse(s: &Running, path: &str, cookie: Option<&str>) -> (u16, Option<String>) {
+pub(crate) fn browse(s: &Running, path: &str, cookie: Option<&str>) -> (u16, Option<String>) {
     let mut request = client().get(format!("{}{path}", s.base_url()));
     if let Some(cookie) = cookie {
         request = request.header("cookie", cookie);
@@ -168,7 +168,7 @@ fn browse(s: &Running, path: &str, cookie: Option<&str>) -> (u16, Option<String>
 
 /// `POST path` as the browser of `cookie`, from a page at `origin`: the status
 /// and where it points.
-fn post_from(
+pub(crate) fn post_from(
     s: &Running,
     path: &str,
     cookie: Option<&str>,
@@ -204,7 +204,7 @@ fn pending(s: &Running) -> i64 {
 /// Start connecting `upstream` as `cookie`, as the panel's confirmation form
 /// does, to be approved as `code`: the `state` the provider will carry back.
 /// The token endpoint is told what the exchange of `code` must prove.
-fn started(
+pub(crate) fn started(
     s: &Running,
     tokens: &TokenEndpoint,
     upstream: &str,
@@ -233,7 +233,7 @@ fn started(
 }
 
 /// The provider sending `cookie`'s browser back to `upstream`'s callback.
-fn returned(s: &Running, upstream: &str, cookie: Option<&str>, query: &str) -> String {
+pub(crate) fn returned(s: &Running, upstream: &str, cookie: Option<&str>, query: &str) -> String {
     let (status, to) = browse(s, &format!("/connect/{upstream}/callback?{query}"), cookie);
     assert_eq!(status, 303, "{upstream} {query}");
     to.expect("a location")

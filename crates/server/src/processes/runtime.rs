@@ -80,6 +80,9 @@ pub struct ProcessRuntime {
     /// what keeps two workers of the same deployment from preparing the same
     /// transition and having one of them throw the work away.
     pub(crate) in_flight: Arc<Mutex<HashSet<Uuid>>>,
+    /// Where a person connects their own account at a connector instance,
+    /// and how a tenant is spelled (ADR declarative-saas/102).
+    pub(crate) person_accounts: Arc<super::activity::PersonAccounts>,
 }
 
 /// Releases the instance when the worker is done with it, however it ends.
@@ -184,6 +187,7 @@ pub fn build_process_runtime_with_activity_executor(
         connector_registry,
         activity_executor,
         in_flight: Arc::new(Mutex::new(HashSet::new())),
+        person_accounts: Arc::default(),
     })
 }
 
@@ -263,6 +267,35 @@ pub async fn spawn(
                 state.connectors.clone(),
             )),
         )?);
+    }
+
+    // Who a connector instance held per person is used for is read from each
+    // instance's caller session; how a tenant claim is spelled, and where a
+    // person connects their own account, are the deployment's.
+    let person_accounts = Arc::new(super::activity::PersonAccounts {
+        connect_urls: state
+            .connectors
+            .person_instances()
+            .filter_map(|(instance, _)| {
+                crate::connect::connector_connect_url(&state, &engine.metadata, instance)
+                    .map(|url| (instance.to_owned(), url))
+            })
+            .collect(),
+        tenant: match &engine.metadata.tenancy {
+            Some(tenancy) if state.connectors.person_instances().next().is_some() => {
+                let catalog = engine.catalogs.get(&tenancy.source).with_context(|| {
+                    format!("the tenanted source `{}` has no catalog", tenancy.source)
+                })?;
+                Some(
+                    crate::credentials::person::TenantSpelling::resolve(tenancy, catalog)
+                        .map_err(anyhow::Error::msg)?,
+                )
+            }
+            _ => None,
+        },
+    });
+    for runtime in &mut runtimes {
+        runtime.person_accounts = Arc::clone(&person_accounts);
     }
 
     let poll_interval = process_poll_interval();

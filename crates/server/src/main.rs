@@ -649,9 +649,10 @@ struct ConnectorAuthorizeArgs {
     /// carry one.
     #[arg(long)]
     subject: Option<String>,
-    /// For an `mcp.yaml` upstream held per person: the person this account
-    /// is used for — the value of the upstream's `person` session variable
-    /// in their session. The person signs in at the printed URL themselves.
+    /// For an `mcp.yaml` upstream or a connector instance held per person:
+    /// the person this account is used for — the value of its `person`
+    /// session variable in their session. The person signs in at the printed
+    /// URL themselves.
     #[arg(long)]
     holder: Option<String>,
     /// With `--holder`, in a tenanted deployment: the person's tenant.
@@ -685,7 +686,8 @@ struct CredentialsRevokeArgs {
     /// person holds one account.
     #[arg(long, required_unless_present = "holder")]
     subject: Option<String>,
-    /// For an `mcp.yaml` upstream held per person: whose credential.
+    /// For an `mcp.yaml` upstream or a connector instance held per person:
+    /// whose credential.
     #[arg(long)]
     holder: Option<String>,
     /// With `--holder`, in a tenanted deployment: the person's tenant.
@@ -1344,6 +1346,13 @@ async fn run() -> anyhow::Result<()> {
             // Advisories, not inconsistencies: printed, and the exit code is
             // the problems' alone.
             if let Ok(metadata) = donat_metadata::load_metadata_dir(&selected.metadata_dir) {
+                // A trigger that starts a process whose request is made with
+                // the account of the person who started it: no trigger is a
+                // person, so every run would be refused (ADR
+                // declarative-saas/102). `validate` says so; the engine and
+                // `migrate` still accept it, and each run's `on_error` routes
+                // the refusal.
+                problems.extend(donat_metadata::invoke_targets_without_a_person(&metadata));
                 let apis = parse_enabled_apis(args.enabled_apis.as_deref());
                 for warning in
                     donat_server::mcp::supervised_write_routes(&metadata, apis.graphql, apis.rest)

@@ -39,6 +39,11 @@ fn default_concurrency() -> u32 {
 /// through the gateway, listed to a role given at least one of their tools.
 pub const DESCRIBE_UPSTREAMS: &str = "describe_upstreams";
 
+/// The engine's tool that lists, for the caller, the connector instances
+/// held per person the processes they start use, and whether their own
+/// account at each is connected (ADR declarative-saas/102).
+pub const DESCRIBE_MY_CONNECTIONS: &str = "describe_my_connections";
+
 /// One MCP server a deployment publishes tools of.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -115,11 +120,13 @@ pub struct Oauth2Credential {
     pub oauth2: UpstreamOauth2,
 }
 
-/// Whose account at the upstream a call is made as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+/// Whose account at the upstream (or a connector instance's provider) a call
+/// is made as.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialHolder {
     /// One account the deployment holds, authorized once by an operator.
+    #[default]
     Deployment,
     /// The account of the person the verified session names, in their tenant.
     Person,
@@ -181,6 +188,12 @@ impl ConnectBy {
     }
 }
 
+impl CredentialHolder {
+    pub fn is_deployment(&self) -> bool {
+        *self == CredentialHolder::Deployment
+    }
+}
+
 /// The path, under the engine's public URL, a person connects their own
 /// account at `upstream` from; the provider redirects back to it plus
 /// `/callback`.
@@ -201,6 +214,9 @@ impl UpstreamOauth2 {
             client_secret: self.client_secret.clone(),
             scopes: self.scopes.clone(),
             refresh_skew_seconds: self.refresh_skew_seconds,
+            holder: self.holder,
+            person: self.person.clone(),
+            connect: self.connect,
         }
     }
 
@@ -209,12 +225,12 @@ impl UpstreamOauth2 {
         self.person.as_deref().unwrap_or(DEFAULT_PERSON_VARIABLE)
     }
 
-    /// Whether each person's own account is used.
     /// Whether a person connects their own account, signed in to the engine.
     pub fn connected_by_person(&self) -> bool {
         self.connect == ConnectBy::Person
     }
 
+    /// Whether each person's own account is used.
     pub fn per_person(&self) -> bool {
         self.holder == CredentialHolder::Person
     }
@@ -541,44 +557,103 @@ fn check_oauth2(at: &str, oauth2: &UpstreamOauth2) -> Result<(), String> {
             "{field}.scopes must not be empty; a credential with no declared scopes cannot be verified against what was granted"
         ));
     }
-    if oauth2.connected_by_person() {
+    check_holder(
+        &field,
+        oauth2.holder,
+        oauth2.person.as_deref(),
+        oauth2.connect,
+    )
+}
+
+/// Whose account an OAuth2 credential is — an upstream's `credential.oauth2`
+/// or a connector instance's `config.oauth2`, written at `field` — checked by
+/// itself: `connect: person` only for a person's account named by the
+/// engine's own sign-in, and a person never named by a variable that names a
+/// role. One function for both, so the two say the same thing.
+pub(crate) fn check_holder(
+    field: &str,
+    holder: CredentialHolder,
+    person: Option<&str>,
+    connect: ConnectBy,
+) -> Result<(), String> {
+    let person_variable = person.unwrap_or(DEFAULT_PERSON_VARIABLE);
+    if connect == ConnectBy::Person {
         // The route reads the person from the engine's own session, which
         // names them by `X-Donat-User-Id`, and writes a person's row only.
-        if oauth2.holder != CredentialHolder::Person {
+        if holder != CredentialHolder::Person {
             return Err(format!(
                 "{field}.connect: person lets each person connect their own account, so it needs `holder: person`"
             ));
         }
-        if !crate::knowledge::same_session_variable(
-            oauth2.person_variable(),
-            DEFAULT_PERSON_VARIABLE,
-        ) {
+        if !crate::knowledge::same_session_variable(person_variable, DEFAULT_PERSON_VARIABLE) {
             return Err(format!(
-                "{field}.connect: person reads the person from the engine's own sign-in, which names them by `{DEFAULT_PERSON_VARIABLE}`; remove `person: {}`",
-                oauth2.person_variable()
+                "{field}.connect: person reads the person from the engine's own sign-in, which names them by `{DEFAULT_PERSON_VARIABLE}`; remove `person: {person_variable}`"
             ));
         }
     }
-    match (oauth2.holder, &oauth2.person) {
+    match (holder, person) {
         (CredentialHolder::Deployment, Some(_)) => Err(format!(
             "{field}.person names a person, but `holder: deployment` uses one account for everyone; say `holder: person` or remove `person`"
         )),
         (CredentialHolder::Deployment, None) => Ok(()),
         (CredentialHolder::Person, _) => {
-            let person = oauth2.person_variable();
-            if !crate::knowledge::is_session_variable(person) {
+            if !crate::knowledge::is_session_variable(person_variable) {
                 return Err(format!(
-                    "{field}.person `{person}` must be a session variable (X-Donat-…)"
+                    "{field}.person `{person_variable}` must be a session variable (X-Donat-…)"
                 ));
             }
-            if crate::knowledge::names_a_role(person) {
+            if crate::knowledge::names_a_role(person_variable) {
                 return Err(format!(
-                    "{field}.person `{person}` names a role, not a person: everyone acting in the role would share one account"
+                    "{field}.person `{person_variable}` names a role, not a person: everyone acting in the role would share one account"
                 ));
             }
             Ok(())
         }
     }
+}
+
+/// A person's account is never keyed by the tenant: `field.person` naming
+/// `tenancy.yaml`'s variable would give everyone in a tenant one account.
+fn check_person_is_not_the_tenant(
+    metadata: &crate::Metadata,
+    field: &str,
+    per_person: bool,
+    person_variable: &str,
+) -> Result<(), String> {
+    if let Some(tenancy) = &metadata.tenancy
+        && per_person
+        && crate::knowledge::same_session_variable(&tenancy.variable, person_variable)
+    {
+        return Err(format!(
+            "{field}.person `{person_variable}` is the tenant of tenancy.yaml, not a person: everyone in the tenant would share one account"
+        ));
+    }
+    Ok(())
+}
+
+/// What a connector instance's `config.oauth2` says about whose account it
+/// is (ADR declarative-saas/102): the same refusals as an upstream's, checked
+/// against the composition that serves it.
+pub(crate) fn validate_connector_credentials(metadata: &crate::Metadata) -> Result<(), String> {
+    for instance in &metadata.connectors {
+        let Some(oauth2) = &instance.config.oauth2 else {
+            continue;
+        };
+        let field = format!("connectors[{}].config.oauth2", instance.name);
+        check_holder(
+            &field,
+            oauth2.holder,
+            oauth2.person.as_deref(),
+            oauth2.connect,
+        )?;
+        check_person_is_not_the_tenant(
+            metadata,
+            &field,
+            oauth2.per_person(),
+            oauth2.person_variable(),
+        )?;
+    }
+    Ok(())
 }
 
 /// What `upstreams:` names, checked against the composition that serves it:
@@ -601,15 +676,12 @@ pub(crate) fn validate_upstream_references(metadata: &crate::Metadata) -> Result
             continue;
         };
         let field = format!("upstreams[{}].credential.oauth2", upstream.name);
-        if let Some(tenancy) = &metadata.tenancy
-            && oauth2.per_person()
-            && crate::knowledge::same_session_variable(&tenancy.variable, oauth2.person_variable())
-        {
-            return Err(format!(
-                "{field}.person `{}` is the tenant of tenancy.yaml, not a person: everyone in the tenant would share one account",
-                oauth2.person_variable()
-            ));
-        }
+        check_person_is_not_the_tenant(
+            metadata,
+            &field,
+            oauth2.per_person(),
+            oauth2.person_variable(),
+        )?;
         let name = credential_source(metadata, oauth2);
         // A deployment that declares no source is served from `default`,
         // which the engine adds at boot.
@@ -878,6 +950,72 @@ mod load_tests {
         );
         assert!(
             said.contains("upstream `jira` has the name of a connector instance"),
+            "{said}"
+        );
+    }
+
+    /// A connector instance's `config.oauth2` says whose account it is with
+    /// the same fields, and is refused with the same sentences, as an
+    /// upstream's (ADR declarative-saas/102).
+    #[test]
+    fn a_connector_instance_held_per_person_is_refused_as_an_upstream_is() {
+        let connector = |holder_lines: &str| {
+            format!(
+                "- name: crm\n  module: http\n  config:\n    oauth2:\n{holder_lines}      authorization_endpoint: https://auth.example.com/authorize\n      token_endpoint: https://auth.example.com/token\n      redirect_uri: https://ops.example.com/connect/crm/callback\n      client_id: {{ value_from_env: CRM_CLIENT_ID }}\n      scopes: [read]\n"
+            )
+        };
+        let load = |holder_lines: &str, extra: &[(&str, &str)]| {
+            let text = connector(holder_lines);
+            let mut files = vec![("connectors.yaml", text.as_str())];
+            files.extend_from_slice(extra);
+            deployment_with(MCP, Some(PIN), &files)
+        };
+        for holder in [
+            "",
+            "      holder: deployment\n",
+            "      holder: person\n",
+            "      holder: person\n      person: X-Donat-Employee-Id\n",
+            "      holder: person\n      connect: person\n",
+            "      holder: person\n      person: x-hasura-user-id\n      connect: person\n",
+        ] {
+            assert_eq!(load(holder, &[]), "loaded", "{holder}");
+        }
+        for (holder, message) in [
+            (
+                "      holder: deployment\n      connect: person\n",
+                "connectors[crm].config.oauth2.connect: person lets each person connect their own account, so it needs `holder: person`",
+            ),
+            (
+                "      holder: person\n      person: X-Donat-Employee-Id\n      connect: person\n",
+                "connectors[crm].config.oauth2.connect: person reads the person from the engine's own sign-in, which names them by `X-Donat-User-Id`; remove `person: X-Donat-Employee-Id`",
+            ),
+            (
+                "      holder: person\n      person: X-Donat-Role\n",
+                "connectors[crm].config.oauth2.person `X-Donat-Role` names a role, not a person: everyone acting in the role would share one account",
+            ),
+            (
+                "      holder: person\n      person: employee\n",
+                "connectors[crm].config.oauth2.person `employee` must be a session variable (X-Donat-…)",
+            ),
+            (
+                "      person: X-Donat-User-Id\n",
+                "connectors[crm].config.oauth2.person names a person, but `holder: deployment` uses one account for everyone; say `holder: person` or remove `person`",
+            ),
+            (
+                "      holder: somebody\n",
+                "unknown variant `somebody`, expected `deployment` or `person`",
+            ),
+        ] {
+            let said = load(holder, &[]);
+            assert!(said.contains(message), "{holder}\n{said}");
+        }
+        let tenancy = "source: default\nvariable: X-Donat-Tenant-Id\nkey: tenant_id\nregistry:\n  table: { schema: public, name: pet }\n  key: id\n  status: { column: status, serving: [active] }\n";
+        let said = load(
+            "      holder: person\n      person: X-Hasura-Tenant-Id\n",
+            &[("tenancy.yaml", tenancy)],
+        );
+        assert!(
+            said.contains("connectors[crm].config.oauth2.person `X-Hasura-Tenant-Id` is the tenant of tenancy.yaml, not a person: everyone in the tenant would share one account"),
             "{said}"
         );
     }

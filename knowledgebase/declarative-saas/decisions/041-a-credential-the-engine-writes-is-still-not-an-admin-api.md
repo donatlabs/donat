@@ -174,3 +174,11 @@ through `/connect/<upstream>` — one row, whose holder is that person, at the
 provider, client and scopes the deployment declared. Every other credential,
 and every deployment without that declaration, keeps this decision's refusal
 of a route that accepts a code.
+
+**Amended by** [[102-a-process-calls-an-outside-app-with-the-account-of-the-person-who-started-it]]
+(2026-11-30): a connector instance's `config.oauth2` may say `holder: person`
+(and `connect: person`), with an upstream's fields and refusals. A process
+`request` state then uses the account of the person who started the process,
+read from the caller session the instance kept; a process nobody started has
+no account, and its request is refused before anything is sent. A
+deployment-held instance keeps this decision unchanged.

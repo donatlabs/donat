@@ -217,6 +217,12 @@ pub async fn dispatch(
                 vars.insert(name.to_ascii_lowercase(), value.clone());
             }
             vars.insert("x-donat-role".to_string(), auth.run_as.clone());
+            // Fixed by metadata, not a person who acted: a process this
+            // starts keeps no person (ADR declarative-saas/102).
+            vars.insert(
+                donat_metadata::INVOKED_SESSION_VARIABLE.to_string(),
+                "endpoint".to_string(),
+            );
             donat_schema::Session {
                 role: auth.run_as.clone(),
                 vars,

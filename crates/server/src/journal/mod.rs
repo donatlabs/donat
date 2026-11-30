@@ -483,6 +483,7 @@ fn engine_tools() -> impl Iterator<Item = &'static str> {
         .chain(journal::JOURNAL_TOOL_NAMES.iter())
         .chain(unanswered::UNANSWERED_TOOL_NAMES.iter())
         .chain([donat_metadata::upstreams::DESCRIBE_UPSTREAMS].iter())
+        .chain([donat_metadata::upstreams::DESCRIBE_MY_CONNECTIONS].iter())
         .copied()
 }
 
@@ -941,6 +942,7 @@ mod tests {
             "read_skill_file",
             "list_my_calls",
             "describe_upstreams",
+            "describe_my_connections",
         ] {
             assert!(known.contains(name), "{name} is not journalled by name");
         }

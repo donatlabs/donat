@@ -155,3 +155,8 @@ verifier, holder, expiry), swept as they expire. The acceptance test that no
 route accepts a credential keeps holding for every deployment that does not
 declare `connect: person`, and a new one proves the two routes write only the
 signed-in person's row.
+
+**Extended by** [[../../declarative-saas/decisions/102-a-process-calls-an-outside-app-with-the-account-of-the-person-who-started-it]]
+(2026-11-30): the same routes serve a connector instance declared
+`holder: person, connect: person`, under its own name, landing on the panel's
+Connections screen (`/agent/connections`) instead of Servers.

@@ -30,6 +30,44 @@ Credentials are `value_from_env`, never literals in metadata. The metadata
 directory is reviewed, committed and often shipped; a token in it is a leaked
 token.
 
+## Whose account: `holder: person`
+
+A provider that signs people in with OAuth2 (`config.oauth2`) is called with
+one account the deployment holds, unless you say otherwise. When the
+requirement says the work is done **as each person** — "each salesperson's
+deals go into the CRM as themselves", "the email goes out from the employee's
+own mailbox" — write `holder: person`:
+
+```yaml
+config:
+  oauth2:
+    holder: person          # the account of the person who started the process
+    connect: person         # they connect it themselves on the panel
+    authorization_endpoint: https://crm.example.com/oauth/authorize
+    token_endpoint: https://crm.example.com/oauth/token
+    redirect_uri: https://ops.example.com/connect/crm/callback   # <DONAT_AUTH_PUBLIC_URL>/connect/<instance>/callback
+    client_id: { value_from_env: CRM_CLIENT_ID }
+    scopes: [contacts.write]
+```
+
+- The account is the one of **the person who started the process**: the
+  role that ran the starting command must be in the process's
+  `permissions:`. A later approver, a command state's `run_as`, and a trigger
+  are never that person.
+- A process started by a cron or event trigger's `invoke`, or by a call that
+  names nobody, has no account: its request fails with class
+  `authentication` before anything is sent, saying "no person started this
+  process". `donat validate` refuses a trigger that starts such a process. If
+  the work must run on a schedule, keep `holder: deployment`.
+- A person who has not connected fails the same way, naming them and where to
+  connect. Route `authentication` in the request's `on_error` to a state that
+  says so; do not add `authentication` to `retry_on`.
+- `connect: person` needs the engine's own login (`DONAT_AUTH_PUBLIC_URL`)
+  and that exact `redirect_uri`; without it, an operator connects each person
+  with `donat connector authorize --instance crm --holder <person>`.
+- Never `person: X-Donat-Role` or the tenant variable: everyone in the role or
+  tenant would share one account, and the load refuses it.
+
 ## An operation
 
 ```yaml

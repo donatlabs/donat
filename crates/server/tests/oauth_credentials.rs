@@ -1846,6 +1846,99 @@ async fn a_declared_oauth2_connector_never_sends_an_unauthenticated_request() {
     database.drop_database().await;
 }
 
+/// ADR declarative-saas/102: a connector instance held per person is used
+/// with the account of the person a request is made for, and never for
+/// nobody. A request for nobody, and one for a person who has not
+/// connected, are refused before a socket opens; the person who has, reaches
+/// the provider with their own row's token.
+#[tokio::test]
+async fn a_connector_instance_held_per_person_uses_only_that_persons_account() {
+    use donat_connectors::sdk::testing::{Expectation, ProviderStub};
+    use donat_server::credentials::declaration::Holder;
+
+    let key_material = deploy_time_environment().to_owned();
+    let key = SealingKey::from_base64(&key_material).expect("the shared key is well formed");
+    let database = TestDatabase::create("oauth_per_person").await;
+    let token_stub = TokenStub::start(StubOptions::default(), SENTINEL_REFRESH).await;
+    // Exactly one request may arrive: alice's, with her own token.
+    let provider = ProviderStub::start([Expectation::new("GET", "/v1/things/42")
+        .header("authorization", &format!("Bearer {SENTINEL_ACCESS}-0"))
+        .respond_json(200, serde_json::json!({ "id": "thing_1" }))])
+    .await;
+
+    let mut document = serde_json::to_value(oauth_http_metadata(
+        provider.base_url(),
+        &token_stub.token_endpoint(),
+    ))
+    .expect("the metadata serializes");
+    document["connectors"][0]["config"]["oauth2"]["holder"] = serde_json::json!("person");
+    let metadata: Metadata = serde_json::from_value(document).expect("the metadata parses");
+    let alice = Holder::Person {
+        tenant: String::new(),
+        person: "alice".to_owned(),
+    };
+    let bob = Holder::Person {
+        tenant: String::new(),
+        person: "bob".to_owned(),
+    };
+    let observer = database.client().await;
+    seed(
+        &observer,
+        &key,
+        &CredentialIdentity {
+            holder: "alice".to_owned(),
+            ..http_identity(&token_stub.token_endpoint())
+        },
+        SENTINEL_REFRESH,
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
+
+    let mut registry = donat_server::connectors::ConnectorRegistry::build(&metadata)
+        .expect("the OAuth2 http instance compiles");
+    assert_eq!(
+        registry.person_variable("acme-main"),
+        Some("X-Donat-User-Id")
+    );
+    registry.with_credential_runtime(Arc::new(credential_runtime(
+        &metadata,
+        &database.url,
+        &key_material,
+    )));
+    let call = async |holder: Option<&Holder>| {
+        registry
+            .execute_as(
+                "acme-main",
+                "thing.get",
+                serde_json::json!({ "thing_id": "42" }),
+                "activity-1",
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                holder,
+            )
+            .await
+    };
+
+    // Nobody: nothing is sent, and the deployment's account is never the
+    // fallback.
+    for nobody in [None, Some(&Holder::Deployment)] {
+        let failure = call(nobody).await.expect_err("nobody has no account");
+        assert_eq!(
+            failure.class(),
+            donat_server::connectors::ConnectorErrorClass::Authentication
+        );
+        assert_eq!(failure.code(), "credential_no_person");
+    }
+    // Bob has not connected: refused before anything is sent.
+    let failure = call(Some(&bob)).await.expect_err("bob has no row");
+    assert_eq!(failure.code(), "credential_missing");
+    // Alice has: her row's token is on the wire.
+    let success = call(Some(&alice)).await.expect("alice's account is used");
+    assert_eq!(success.output, serde_json::json!({ "id": "thing_1" }));
+    provider.assert_satisfied();
+
+    database.drop_database().await;
+}
+
 /// Spec 011 §7: a configured instance with no credential is a startup failure,
 /// not something an activity discovers.
 #[tokio::test]

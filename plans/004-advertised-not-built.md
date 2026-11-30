@@ -33,7 +33,7 @@ the address.
 
 | Feature | What the README says | What is true today | Effort |
 |---|---|---|---|
-| Personal app connections | People connect their own Google, Microsoft or Slack account and the assistant acts with exactly their access. | A company MCP server may be called with each person's own OAuth2 account, which the person connects themselves (ADR api-surfaces/033). A connector instance still has one credential, authorised by an operator (ADR declarative-saas/041). | M |
+| Personal app connections, beyond processes | People connect their own Google, Microsoft or Slack account and the assistant acts with exactly their access. | A company MCP server (ADR api-surfaces/033) and a connector instance a process calls (ADR declarative-saas/102) may each be used with the account of the person who asked or started the process, connected by that person on the panel's Servers or Connections screen. What is left is the next row: an agent reaches a connector only through a process, so "the assistant acts" means a command that starts one. | S |
 | App operations as direct tools | Implied by "65+ apps" next to published tools. | An agent reaches a connector only through a published command that starts a process whose `request` state calls it. No connector operation is an MCP tool on its own. | M |
 | Approvals from Slack, Teams or email | Approvers decide from Slack, Teams or email. | Decisions are made with `approve_call` / `reject_call` over MCP, or on the panel's Approvals screen (ADR api-surfaces/019). Nobody is notified. | M |
 

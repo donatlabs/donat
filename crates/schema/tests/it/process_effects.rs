@@ -119,6 +119,7 @@ fn effect_contracts() -> ProcessEffectContractCatalog {
                         start_input: contract([]),
                         process_key: None,
                         caller_session_variables: BTreeMap::new(),
+                        person_session_variables: Default::default(),
                         signals: BTreeMap::from([(
                             "approval_decision".to_owned(),
                             ProcessSignalEffectContract {
@@ -148,6 +149,7 @@ fn effect_contracts() -> ProcessEffectContractCatalog {
                             },
                         }),
                         caller_session_variables: BTreeMap::new(),
+                        person_session_variables: Default::default(),
                         signals: BTreeMap::new(),
                     },
                 ),
@@ -418,6 +420,89 @@ fn request_planner_lowers_finalized_effects_to_closed_source_local_ir() {
     ));
 }
 
+/// ADR declarative-saas/102: the person a request of the Process is made for
+/// is kept beside the caller session when the starting session names one,
+/// left out when it does not — the start still plans — and never kept from a
+/// trigger's `invoke` session, whatever its row bound.
+#[test]
+fn process_start_effect_keeps_the_person_only_from_a_session_that_names_one() {
+    let metadata = command_metadata();
+    let catalogs = HashMap::from([("default".to_owned(), Catalog::default())]);
+    let rules = compile_catalog(&[], &[]).expect("empty Rules catalog compiles");
+    let mut contracts = effect_contracts();
+    let checkout = contracts
+        .sources
+        .get_mut("default")
+        .unwrap()
+        .get_mut("checkout")
+        .unwrap();
+    checkout.caller_session_variables = BTreeMap::from([("customer".to_owned(), BTreeSet::new())]);
+    checkout.person_session_variables = BTreeSet::from(["x-donat-user-id".to_owned()]);
+    let commands = compile_command_catalog(&metadata, &catalogs, &rules, true)
+        .expect("pre-process Commands compile");
+    let finalized =
+        finalize_command_effects(commands, &contracts).expect("process effects finalize");
+    let schema = CompiledMultiSourceSchema::compile_with_command_catalog_and_process_effects(
+        &metadata, &catalogs, &rules, &finalized, &contracts, true,
+    )
+    .expect("serving schema retains caller Process contracts");
+    let planner = MultiSourcePlanner::from_compiled(&metadata, &catalogs, &schema)
+        .expect("request planner binds the immutable serving snapshot");
+    let document = graphql_parser::parse_query::<String>(
+        r#"
+        mutation {
+          kickoff(
+            request_id: "550e8400-e29b-41d4-a716-446655440001"
+            order_id: "550e8400-e29b-41d4-a716-446655440002"
+            decision: "approved"
+          ) {
+            order_id
+          }
+        }
+        "#,
+    )
+    .expect("effect-bearing command query parses")
+    .into_static();
+    let kept = |vars: &[(&str, &str)]| {
+        let session = Session {
+            role: "customer".to_owned(),
+            vars: vars
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            backend_request: false,
+        };
+        let plan = planner
+            .plan(&document, None, &serde_json::Map::new(), &session)
+            .expect("the start plans with or without a person");
+        let MultiSourcePlan::Mutation { roots, .. } = plan else {
+            panic!("expected a mutation plan");
+        };
+        let donat_ir::MutationRoot::Command { command, .. } = &roots[0] else {
+            panic!("expected a command root");
+        };
+        let ResolvedCommandEffect::StartProcess(start) = &command.effects[0] else {
+            panic!("first effect must be a resolved start");
+        };
+        assert_eq!(start.caller_role.as_deref(), Some("customer"));
+        start
+            .caller_session_variables
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kept(&[("x-donat-user-id", "alice")]), ["x-donat-user-id"]);
+    assert!(kept(&[]).is_empty());
+    // A trigger's session keeps no person, and says nobody acted.
+    assert_eq!(
+        kept(&[
+            ("x-donat-user-id", "alice"),
+            (donat_metadata::INVOKED_SESSION_VARIABLE, "invoke"),
+        ]),
+        [donat_metadata::INVOKED_SESSION_VARIABLE]
+    );
+}
+
 #[test]
 fn process_start_effect_persists_only_the_compiled_caller_session_subset() {
     let metadata = command_metadata();
@@ -614,6 +699,7 @@ fn process_effect_accepts_a_named_input_object_against_its_inlined_contract() {
                     },
                     process_key: None,
                     caller_session_variables: BTreeMap::new(),
+                    person_session_variables: Default::default(),
                     signals: BTreeMap::new(),
                 },
             )]),

@@ -30,6 +30,11 @@ pub struct ProcessEffectContract {
     /// of its declared caller roles. Values are resolved by the command
     /// planner; metadata cannot add an ambient header to this set.
     pub caller_session_variables: BTreeMap<String, BTreeSet<String>>,
+    /// Session names naming the person whose own account a request of the
+    /// Process is made with (ADR declarative-saas/102). Retained beside the
+    /// caller session when the starting session carries them, never
+    /// required, and never retained from a trigger's `invoke` session.
+    pub person_session_variables: BTreeSet<String>,
     pub signals: BTreeMap<String, ProcessSignalEffectContract>,
 }
 
@@ -83,6 +88,7 @@ pub struct FinalizedStartProcessEffect {
     pub input: BTreeMap<String, CommandValue>,
     pub semantic_idempotency_key: CommandIdempotencyKey,
     pub caller_session_variables: BTreeMap<String, BTreeSet<String>>,
+    pub person_session_variables: BTreeSet<String>,
     pub effect_position: u32,
 }
 
