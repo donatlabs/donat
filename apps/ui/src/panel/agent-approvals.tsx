@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
+import { useSearchParams } from 'react-router';
 import {
   CheckIcon,
   CircleAlertIcon,
@@ -7,6 +8,7 @@ import {
   ClockIcon,
   HourglassIcon,
   InboxIcon,
+  ScrollTextIcon,
   SendIcon,
   ShieldCheckIcon,
   TimerOffIcon,
@@ -14,7 +16,6 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { CodeBlock, CodeBlockActions, CodeBlockContent, CodeBlockCopyButton } from '@/components/ui/code-block';
 import {
   Dialog,
   DialogContent,
@@ -34,17 +35,26 @@ import { McpRefusal, mcpErrorMessage } from '../data/mcp-client';
 import {
   AgentGate,
   ArgumentChips,
+  ArgumentsCode,
   ScreenTabs,
+  StatTiles,
   ToolName,
   announcePendingChange,
+  callsLink,
+  pendingLabel,
   useMcpClient,
   usePendingCount,
   useScreenView,
   useToolCall,
+  type PendingCount,
+  type StatTile,
 } from './agent';
-import { formatRelative, formatWhen, toDate } from './format';
+import { ConfirmDialog } from './confirm';
+import { TextLink } from './link';
+import { formatNumber, formatRelative, formatWhen, toDate } from './format';
 import { IdValue } from './ids';
-import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen } from './inspector';
+import { useSharedJournal } from './call-outcomes';
+import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen, useStepThrough } from './inspector';
 import { notify } from './notify';
 import { Page, PageHeader, Section } from './page';
 import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './pager';
@@ -162,9 +172,13 @@ type View = 'inbox' | 'mine';
 function Approvals({ tools }: { tools: ReadonlySet<string> }): ReactElement {
   const decides = tools.has('list_pending_calls');
   const asks = tools.has('list_my_calls');
-  // The tab's count is asked only when there are tabs: an approver alone
-  // reads the count off the inbox itself.
-  const pending = usePendingCount(decides && asks);
+  // One count for the tab and the inbox's tiles: the same first page the
+  // sidebar's badge asks for, so asking it here costs nothing while that is
+  // in flight.
+  const pending = usePendingCount(decides);
+  // A requester's calls are a link away only where the role reads everybody's:
+  // reading its own only, the link would land on a list that says they made none.
+  const journal = useSharedJournal(decides);
   const views: { value: View; label: string; count?: string }[] = [
     ...(decides
       ? [
@@ -187,7 +201,14 @@ function Approvals({ tools }: { tools: ReadonlySet<string> }): ReactElement {
       {views.length > 1 ? (
         <ScreenTabs label="Approvals" tabs={views} value={view} onChange={setView} testId="approvals-views" />
       ) : null}
-      {view === 'inbox' ? <Inbox canApprove={tools.has('approve_call')} canReject={tools.has('reject_call')} /> : null}
+      {view === 'inbox' ? (
+        <Inbox
+          canApprove={tools.has('approve_call')}
+          canReject={tools.has('reject_call')}
+          readsCalls={journal.calls}
+          pending={pending}
+        />
+      ) : null}
       {view === 'mine' ? <MyRequests /> : null}
     </Page>
   );
@@ -215,31 +236,44 @@ function WaitsUntil({ at }: { at: string }): ReactElement {
   );
 }
 
-/** The arguments of a call as JSON, with a copy button: the inspector's and the dialog's code. */
-function ArgumentsCode({ args }: { args: Record<string, unknown> }): ReactElement {
-  const json = JSON.stringify(args, null, 2);
-  return (
-    <CodeBlock size="sm">
-      <CodeBlockActions>
-        <CodeBlockCopyButton value={json} aria-label="Copy the arguments" />
-      </CodeBlockActions>
-      <CodeBlockContent wrap>{json}</CodeBlockContent>
-    </CodeBlock>
-  );
+/** Whether a call stops waiting within the hour. */
+function expiresSoon(call: PendingCall, now: number = Date.now()): boolean {
+  const when = toDate(call.expires_at);
+  return when !== undefined && when.getTime() - now < SOON_MS;
 }
 
-function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: boolean }): ReactElement {
+/** The filter the inbox's tiles set, kept in the URL (`?waits=soon`). */
+const WAITS_PARAM = 'waits';
+
+function Inbox({
+  canApprove,
+  canReject,
+  readsCalls,
+  pending,
+}: {
+  canApprove: boolean;
+  canReject: boolean;
+  /** The role reads the call journal: a requester's recent calls are a link away. */
+  readsCalls: boolean;
+  /** How many wait, as the tab and the sidebar count them. */
+  pending: PendingCount | null;
+}): ReactElement {
   const client = useMcpClient();
   const pages = useCursorPages();
   const open = useInspectorItem('request');
   const large = useLargeScreen();
+  const [search, setSearch] = useSearchParams();
   const page = useToolCall<{ calls: PendingCall[]; next: string | null }>('list_pending_calls', {
     limit: PAGE,
     ...(pages.after ? { after: pages.after } : {}),
   });
   const [busy, setBusy] = useState<string | null>(null);
   const [rejecting, setRejecting] = useState<PendingCall | null>(null);
-  const rows = page.status === 'ready' ? page.data.calls : undefined;
+  const [approving, setApproving] = useState<PendingCall | null>(null);
+  const loaded = page.status === 'ready' ? page.data.calls : undefined;
+  const onlySoon = search.get(WAITS_PARAM) === 'soon';
+  const soon = loaded ? loaded.filter((call) => expiresSoon(call)) : [];
+  const rows = loaded && onlySoon ? soon : loaded;
   // A page past the first that a decision emptied is a dead end: step back.
   useStepBackWhenEmpty(pages, page.status === 'ready' ? { rows: page.data.calls.length, next: page.data.next } : undefined);
 
@@ -257,7 +291,17 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
     };
   }, []);
 
+  // Calls decided here, until the page read again no longer lists them: j and
+  // k step over them rather than open a call that waits no more.
+  const [done, setDone] = useState<ReadonlySet<string>>(() => new Set());
+  useStepThrough(
+    (rows ?? []).map((call) => call.id).filter((id) => !done.has(id)),
+    open.item,
+    open.open,
+  );
+
   const decided = (call: PendingCall) => {
+    if (mounted.current) setDone((current) => new Set(current).add(call.id));
     if (mounted.current && latest.current.item === call.id) latest.current.close();
     page.reload();
     announcePendingChange();
@@ -281,7 +325,23 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
     }
   };
 
-  const actions = (call: PendingCall) => (
+  const setOnlySoon = (on: boolean) =>
+    setSearch(
+      (current) => {
+        const next = new URLSearchParams(current);
+        if (on) next.set(WAITS_PARAM, 'soon');
+        else next.delete(WAITS_PARAM);
+        return next;
+      },
+      { replace: true },
+    );
+
+  /**
+   * The two decisions. On a row, where the call is a line among others,
+   * Approve asks first — it makes a write as somebody else; in the
+   * inspector, where the call is shown whole, it is one click.
+   */
+  const actions = (call: PendingCall, { confirm }: { confirm: boolean }) => (
     <div className="flex justify-end gap-2">
       {canReject ? (
         <Button
@@ -298,7 +358,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
         <Button
           size="sm"
           disabled={busy !== null}
-          onClick={() => void approve(call)}
+          onClick={() => (confirm ? setApproving(call) : void approve(call))}
           aria-label={`Approve ${call.tool} asked at ${formatWhen(call.requested_at)}`}
         >
           {busy === call.id ? <Spinner data-icon="inline-start" /> : null}
@@ -317,7 +377,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
       />
     );
   }
-  if (rows && rows.length === 0 && !pages.hasPrevious && !(page.status === 'ready' && page.data.next)) {
+  if (loaded && loaded.length === 0 && !pages.hasPrevious && !(page.status === 'ready' && page.data.next)) {
     return (
       <EmptyState
         testId="approvals-inbox-empty"
@@ -338,6 +398,34 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
       />
     );
   }
+
+  // The inbox is oldest first: the first call of the first page is the one
+  // that has waited longest of all.
+  const oldest = loaded?.[0];
+  const tiles: StatTile[] = [
+    {
+      key: 'all',
+      label: 'Waiting for you',
+      value: pending ? (pendingLabel(pending) ?? '0') : null,
+      note: pending?.more ? `The first ${pending.count} are counted` : 'Oldest first',
+      icon: InboxIcon,
+    },
+    {
+      key: 'soon',
+      label: 'Expire within an hour',
+      value: loaded ? formatNumber(soon.length) : null,
+      note: 'On this page',
+      alert: soon.length > 0,
+      icon: TimerOffIcon,
+    },
+    {
+      key: 'oldest',
+      label: pages.hasPrevious ? 'Oldest on this page' : 'Waiting longest',
+      value: loaded ? oldest ? <When value={oldest.requested_at} style="relative" /> : '–' : null,
+      note: oldest ? oldest.tool : 'Nothing waits on this page',
+      icon: HourglassIcon,
+    },
+  ];
 
   const columns: Column<PendingCall>[] = [
     {
@@ -377,9 +465,15 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
       from: 'lg',
     },
     { key: 'until', header: 'Waits until', cell: (call) => <WaitsUntil at={call.expires_at} />, className: 'w-32', phone: 'trailing' },
-    { key: 'decide', header: <span className="sr-only">Decide</span>, cell: actions, className: 'w-44', phone: 'line' },
+    {
+      key: 'decide',
+      header: <span className="sr-only">Decide</span>,
+      cell: (call) => actions(call, { confirm: true }),
+      className: 'w-44',
+      phone: 'line',
+    },
   ];
-  const selected = open.item && rows ? (rows.find((call) => call.id === open.item) ?? null) : null;
+  const selected = open.item && loaded ? (loaded.find((call) => call.id === open.item) ?? null) : null;
   // While a call is open beside the list on a large screen, the table keeps
   // what tells the calls apart — the call, and how long it waits — and the
   // inspector says the rest: who asked, why it waits, and the decision.
@@ -388,10 +482,28 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
 
   return (
     <div className="flex flex-col gap-4">
+      <StatTiles
+        tiles={tiles}
+        label="Calls waiting for you"
+        testId="approvals-tiles"
+        tileTestId="approvals-tile"
+        selected={onlySoon ? 'soon' : 'all'}
+        onSelect={(key) => {
+          if (key === 'soon') setOnlySoon(!onlySoon);
+          else if (key === 'all') setOnlySoon(false);
+          else if (oldest) open.open(oldest.id);
+        }}
+      />
       <InspectorLayout
         inspector={
           open.item ? (
-            <RequestInspector call={selected} loading={!rows} onClose={open.close} actions={selected ? actions(selected) : null} />
+            <RequestInspector
+              call={selected}
+              loading={!loaded}
+              onClose={open.close}
+              readsCalls={readsCalls}
+              actions={selected ? actions(selected, { confirm: false }) : null}
+            />
           ) : null
         }
       >
@@ -404,11 +516,24 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
           skeletonRows={3}
           onRowClick={(call) => open.open(call.id)}
           selectedKey={open.item}
-          empty={{ title: 'Nothing left on this page', description: 'Every call here was decided or expired.' }}
+          empty={
+            onlySoon
+              ? {
+                  title: 'No call on this page expires within an hour',
+                  description: 'Every call here waits longer than that.',
+                  action: (
+                    <Button variant="outline" size="sm" onClick={() => setOnlySoon(false)}>
+                      <XIcon data-icon="inline-start" />
+                      Show every call
+                    </Button>
+                  ),
+                }
+              : { title: 'Nothing left on this page', description: 'Every call here was decided or expired.' }
+          }
         />
-        {rows ? (
+        {loaded ? (
           <Pager
-            label={`${rows.length} waiting on page ${pages.page}`}
+            label={`${loaded.length} waiting on page ${pages.page}`}
             {...cursorPager(pages, page.status === 'ready' ? page.data.next : null)}
           />
         ) : null}
@@ -422,20 +547,60 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
           decided(call);
         }}
       />
+      <ConfirmDialog
+        open={approving !== null}
+        onOpenChange={(next) => !next && setApproving(null)}
+        destructive={false}
+        icon={CheckIcon}
+        title="Approve and make this call?"
+        description={
+          approving ? (
+            <>It runs once, now, as the person who asked — with their role and their account, not yours.</>
+          ) : null
+        }
+        actionLabel="Approve"
+        pendingLabel="Approving…"
+        onConfirm={async () => {
+          if (approving) await approve(approving);
+        }}
+        testId="approve-dialog"
+      >
+        {approving ? <CallBox call={approving} /> : null}
+      </ConfirmDialog>
     </div>
   );
 }
 
-/** One waiting call, whole: agent-8's inspector, with the two decisions under it. */
+/** The call a decision is about, in dialog-1's bordered box: the tool, its arguments, who asked. */
+function CallBox({ call }: { call: PendingCall }): ReactElement {
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border bg-background px-3 py-2.5" data-testid="decision-call">
+      <ToolName name={call.tool} />
+      <ArgumentChips args={call.arguments} />
+      <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+        Asked by <PersonCell subject={call.requested_by.subject} role={call.requested_by.role} />
+      </span>
+    </div>
+  );
+}
+
+/**
+ * One waiting call, whole: agent-8's inspector, in the order a review reads
+ * it — who asked, when and until when, and why it waits; then the person's
+ * own reason; then the arguments as code — with the two decisions kept under
+ * it in the inspector's footer.
+ */
 function RequestInspector({
   call,
   loading,
   onClose,
+  readsCalls,
   actions,
 }: {
   call: PendingCall | null;
   loading: boolean;
   onClose: () => void;
+  readsCalls: boolean;
   actions: ReactNode;
 }): ReactElement {
   if (!call) {
@@ -459,14 +624,29 @@ function RequestInspector({
       title={call.tool}
       description={asked ? `Asked ${formatRelative(asked)}` : undefined}
       icon={ClipboardCheckIcon}
+      footer={actions}
       testId="approvals-inspector"
     >
-      <ArgumentsCode args={call.arguments} />
-      <Reason reason={call.reason} />
       <FactList
         facts={[
-          { label: 'Why it waits', value: call.condition ?? 'The deployment supervises this tool.' },
-          { label: 'Asked by', value: <PersonCell subject={call.requested_by.subject} role={call.requested_by.role} /> },
+          {
+            label: 'Asked by',
+            value: (
+              <span className="flex flex-col items-start gap-1">
+                <PersonCell subject={call.requested_by.subject} role={call.requested_by.role} />
+                {readsCalls ? (
+                  <TextLink
+                    to={callsLink({ subject: call.requested_by.subject, range: '24h' })}
+                    className="inline-flex items-center gap-1 text-xs"
+                    data-testid="approvals-requester-calls"
+                  >
+                    <ScrollTextIcon className="size-3.5" aria-hidden="true" />
+                    See their recent calls
+                  </TextLink>
+                ) : null}
+              </span>
+            ),
+          },
           { label: 'Asked', value: <When value={call.requested_at} /> },
           {
             label: 'Waits until',
@@ -477,10 +657,12 @@ function RequestInspector({
               </span>
             ),
           },
-          { label: 'Request id', value: <IdValue value={call.id} label="request id" max={32} /> },
+          { label: 'Why it waits', value: call.condition ?? 'The deployment supervises this tool.' },
         ]}
       />
-      {actions ? <div className="border-t pt-4">{actions}</div> : null}
+      <Reason reason={call.reason} />
+      <ArgumentsCode args={call.arguments} />
+      <FactList facts={[{ label: 'Request id', value: <IdValue value={call.id} label="request id" max={32} /> }]} />
     </Inspector>
   );
 }
@@ -548,15 +730,7 @@ function RejectDialog({
               It is not made, and your reason is shown to the person who asked.
             </DialogDescription>
           </DialogHeader>
-          {call ? (
-            <div className="flex flex-col gap-2 rounded-lg border bg-background px-3 py-2.5">
-              <ToolName name={call.tool} />
-              <ArgumentChips args={call.arguments} />
-              <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                Asked by <PersonCell subject={call.requested_by.subject} role={call.requested_by.role} />
-              </span>
-            </div>
-          ) : null}
+          {call ? <CallBox call={call} /> : null}
           <Field data-invalid={error ? true : undefined}>
             <FieldLabel htmlFor="reject-reason">Reason</FieldLabel>
             <Input

@@ -1,0 +1,274 @@
+import { useState, type ReactElement } from 'react';
+import { ChevronRightIcon } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Skeleton } from '@/components/ui/skeleton';
+import { CalledName, StatTiles, callsLink, useToolCall, type StatTile } from './agent';
+import {
+  CALL_STATUS as STATUS,
+  OUTCOME_SERIES,
+  outcomesPerDay,
+  averageTime as formatDuration,
+  shareOfCalls as share,
+  sumTotals as overall,
+} from './call-outcomes';
+import { formatNumber } from './format';
+import { ButtonLink } from './link';
+import { StatusBadge } from './presentation';
+import { StackedBars, utcDays } from './stacked-bars';
+import { ErrorState, RetryButton } from './states';
+import { BreakdownTable, DataTable, ShareBar, type BreakdownColumn, type Column } from './table';
+import { RangeSelect, useTimeWindow, windowEnd, windowStart } from './time-window';
+import { When } from './when';
+
+/**
+ * A person's calls, on their record page: the dashboard workspace block
+ * (workspace-2) — the period select, a row of stat tiles, calls per day as a
+ * bar chart, a breakdown card of their top tools, and their newest calls in
+ * the table block (table-1), each way out leading to the Calls screen
+ * filtered to them (`/agent/calls?subject=<id>`).
+ *
+ * Everything is the engine's `call_totals` and `list_calls`, filtered by
+ * `subject`. It is drawn only for a role the deployment lets read every call
+ * (`describe_journal` answers `your_rows: shared`): a role reading its own
+ * calls only would see its own calls under somebody else's name.
+ */
+
+interface Call {
+  id: string;
+  started_at: string;
+  duration_ms: number;
+  surface: string;
+  operation: string | null;
+  status: 'ok' | 'refused' | 'error';
+  error_code: string | null;
+}
+
+interface Total {
+  calls: number;
+  ok: number;
+  refused: number;
+  error: number;
+  average_ms: number | null;
+  [key: string]: unknown;
+}
+
+
+
+/** The tab: a person's calls over the chosen window. */
+export function SubjectCalls({ subject }: { subject: string }): ReactElement {
+  const time = useTimeWindow({ defaultRange: '7d' });
+  const scope = { subject, ...time.args };
+  const status = useToolCall<{ totals: Total[] }>('call_totals', { by: ['status'], ...scope });
+  // Every day of the window by outcome: the engine's ceiling, not its default of the 100 busiest.
+  const days = useToolCall<{ totals: Total[] }>('call_totals', { by: ['day', 'status'], limit: 1000, ...scope });
+  const tools = useToolCall<{ totals: Total[] }>('call_totals', { by: ['tool'], limit: 10, ...scope });
+  const newest = useToolCall<{ calls: Call[] }>('list_calls', { limit: 5, ...scope });
+  const all = status.status === 'ready' ? overall(status.data.totals) : null;
+  const failed = [status, days, tools, newest].find((call) => call.status === 'failed');
+
+  const tiles: StatTile[] = [
+    { key: 'calls', label: 'Calls', value: all ? formatNumber(all.calls) : null, note: time.label.toLowerCase() },
+    { key: 'refused', label: 'Refused', value: all ? formatNumber(all.refused) : null, note: all ? share(all.refused, all.calls) : undefined },
+    {
+      key: 'error',
+      label: 'Failed',
+      value: all ? formatNumber(all.error) : null,
+      note: all ? share(all.error, all.calls) : undefined,
+      alert: Boolean(all && all.error > 0),
+    },
+    { key: 'average', label: 'Average time', value: all ? formatDuration(all.average_ms) : null, note: 'per call' },
+  ];
+
+  const toolColumns: BreakdownColumn<Total>[] = [
+    {
+      key: 'tool',
+      header: 'Tool',
+      className: 'font-medium',
+      cell: (row) =>
+        row.tool ? (
+          <ButtonLink
+            variant="ghost"
+            size="sm"
+            className="-ml-2 max-w-full justify-start"
+            to={callsLink({ subject, tool: String(row.tool), range: time.range })}
+            aria-label={`Calls of ${String(row.tool)}`}
+          >
+            <span className="min-w-0 truncate font-mono">{String(row.tool)}</span>
+          </ButtonLink>
+        ) : (
+          <span className="text-muted-foreground">none</span>
+        ),
+    },
+    { key: 'calls', header: 'Calls', numeric: true, cell: (row) => formatNumber(row.calls), total: all ? formatNumber(all.calls) : undefined },
+    {
+      key: 'refused',
+      header: 'Refused',
+      numeric: true,
+      from: 'sm',
+      cell: (row) => formatNumber(row.refused),
+      total: all ? formatNumber(all.refused) : undefined,
+    },
+    {
+      key: 'share',
+      header: 'Share of calls',
+      className: 'w-32 sm:w-44',
+      cell: (row) => <ShareBar share={all && all.calls ? row.calls / all.calls : 0} />,
+    },
+  ];
+
+  const callColumns: Column<Call>[] = [
+    { key: 'when', header: 'When', cell: (call) => <When value={call.started_at} />, className: 'w-36 text-muted-foreground', phone: 'meta' },
+    {
+      key: 'call',
+      header: 'Call',
+      phone: 'title',
+      cell: (call) => (
+        <span className="flex min-w-0 items-center gap-1.5">
+          <CalledName surface={call.surface} operation={call.operation} />
+          <Badge variant="secondary" className="font-normal uppercase">
+            {call.surface}
+          </Badge>
+        </span>
+      ),
+    },
+    {
+      key: 'outcome',
+      header: 'Outcome',
+      phone: 'trailing',
+      className: 'w-32',
+      cell: (call) => {
+        const entry = STATUS[call.status] ?? STATUS.error;
+        return <StatusBadge label={entry.label} tone={entry.tone} icon={entry.icon} />;
+      },
+    },
+    {
+      key: 'took',
+      header: 'Took',
+      align: 'end',
+      from: 'sm',
+      className: 'w-24 tabular-nums',
+      cell: (call) => formatDuration(call.duration_ms),
+    },
+  ];
+
+  const chart = days.status === 'ready' ? outcomesPerDay(days.data.totals, utcDays(time.from, time.to)) : null;
+
+  return (
+    <div className="flex min-w-0 flex-col gap-4" data-testid="subject-calls">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-sm text-pretty text-muted-foreground">
+          Every call this person made, through GraphQL, the REST endpoints or an agent’s tools. Days are UTC days.
+        </p>
+        <div className="flex shrink-0 gap-2">
+          <RangeSelect value={time.range} onChange={time.setRange} testId="subject-calls-range" />
+          <ButtonLink variant="outline" to={callsLink({ subject, range: time.range })} data-testid="subject-calls-all">
+            View all
+            <ChevronRightIcon data-icon="inline-end" />
+          </ButtonLink>
+        </div>
+      </div>
+      {failed && failed.status === 'failed' ? (
+        <ErrorState
+          title="Their calls could not be read"
+          description={failed.message}
+          action={
+            <RetryButton
+              onRetry={() => {
+                for (const call of [status, days, tools, newest]) call.reload();
+              }}
+            />
+          }
+        />
+      ) : (
+        <>
+          <StatTiles tiles={tiles} label="Their calls in this window" testId="subject-calls-tiles" />
+          <Card>
+            <CardHeader>
+              <CardTitle className="mb-0 heading-sm">
+                <h2 className="mb-0">Calls per day</h2>
+              </CardTitle>
+              <CardDescription>{time.label}, by UTC day: answered, refused and failed.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              {chart === null ? (
+                <Skeleton className="h-56 w-full" />
+              ) : chart.length === 0 || chart.every((day) => !day.ok && !day.refused && !day.error) ? (
+                <p className="py-10 text-center text-sm text-muted-foreground" data-testid="subject-calls-chart-empty">
+                  No calls in this window.
+                </p>
+              ) : (
+                <StackedBars points={chart} series={OUTCOME_SERIES} testId="subject-calls-chart" />
+              )}
+            </CardContent>
+          </Card>
+          <BreakdownTable
+            testId="subject-calls-tools"
+            title="Top tools"
+            description="What they called most. A row opens those calls."
+            columns={toolColumns}
+            rows={tools.status === 'ready' ? tools.data.totals : undefined}
+            rowKey={(row) => String(row.tool)}
+            empty="No calls in this window."
+          />
+          <section className="flex min-w-0 flex-col gap-3" aria-labelledby="subject-calls-newest">
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <h2 id="subject-calls-newest" className="mb-0 heading-sm">
+                Newest calls
+              </h2>
+              <ButtonLink variant="ghost" size="sm" to={callsLink({ subject, range: time.range })}>
+                View all
+              </ButtonLink>
+            </div>
+            <DataTable
+              testId="subject-calls-newest"
+              label="Their newest calls"
+              columns={callColumns}
+              rows={newest.status === 'ready' ? newest.data.calls : undefined}
+              rowKey={(call) => call.id}
+              skeletonRows={3}
+              empty={{ title: 'No calls in this window', description: 'Choose a longer window, or open every call they made.' }}
+            />
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The record page's tile for a person's calls in the last seven days — one
+ * more of view-4's summary tiles. Pressing it opens the Calls tab.
+ */
+export function SubjectCallsTile({ subject, onOpen }: { subject: string; onOpen: () => void }): ReactElement {
+  // A window of its own, pinned when the page opened: the tile says the same
+  // seven days whatever the tab below is set to.
+  const [to] = useState(() => windowEnd());
+  const from = windowStart('7d', to)!;
+  const status = useToolCall<{ totals: Total[] }>('call_totals', { by: ['status'], subject, from, to });
+  const all = status.status === 'ready' ? overall(status.data.totals) : null;
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="rounded-xl text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+      data-testid="subject-calls-tile"
+    >
+      <Card size="sm" className="h-full gap-1 transition-colors hover:bg-muted/40">
+        <CardHeader>
+          <CardDescription>Calls, last 7 days</CardDescription>
+        </CardHeader>
+        <CardContent className="flex min-w-0 flex-col gap-0.5">
+          <span className="truncate font-heading text-xl font-semibold tracking-tight tabular-nums">
+            {status.status === 'failed' ? '–' : all ? formatNumber(all.calls) : <Skeleton className="h-7 w-12" />}
+          </span>
+          <span className="text-xs text-muted-foreground">
+            {all && all.refused + all.error > 0
+              ? `${formatNumber(all.refused)} refused, ${formatNumber(all.error)} failed`
+              : 'Open their calls'}
+          </span>
+        </CardContent>
+      </Card>
+    </button>
+  );
+}

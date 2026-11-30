@@ -42,6 +42,10 @@ manifests kept beside it and no `mcp.json`.
 [[platform/decisions/007-people-are-invited-in-one-step-and-their-state-is-read-with-them|007]]:
 people are invited in one dialog that shows the link, their state and last
 sign-in are read through two relationships, and a reset link is an invitation.
+[[platform/decisions/008-a-list-declares-what-it-opens-on-and-where-its-records-are-read|008]]:
+a list's default order and view, faceted filters, period, inspector and
+related card are presentation settings, a resource read only on its parent's
+page is `nav: false`, and a link into a list writes the list's own filter.
 **Status: draft, August 2026.**
 
 ### [[platform/research-multitenancy-elsewhere|Multitenancy elsewhere]]

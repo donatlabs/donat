@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -77,6 +78,41 @@ export function useInspectorItem(param = 'item'): {
 }
 
 /**
+ * While an item is open, `j` opens the next of `ids` and `k` the previous one
+ * — the request drawer's keys in the reference queue (spec X3), so a journal
+ * or an inbox is read one item after another without the mouse. `ids` is the
+ * order the list shows, less whatever may no longer be opened (a call just
+ * decided). Nothing happens at either end, with a modifier held, while a
+ * field, a menu or a confirmation has the keyboard, or when nothing is open.
+ */
+export function useStepThrough(ids: readonly string[], openId: string | null, open: (id: string) => void): void {
+  const order = ids.join('\n');
+  useEffect(() => {
+    if (!openId) return;
+    const list = order ? order.split('\n') : [];
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key !== 'j' && event.key !== 'k') return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest?.(
+          'input, textarea, select, [contenteditable="true"], [role="listbox"], [role="menu"], [data-slot="dialog-content"], [data-slot="alert-dialog-content"]',
+        )
+      ) {
+        return;
+      }
+      const index = list.indexOf(openId);
+      const next = index < 0 ? undefined : list[index + (event.key === 'j' ? 1 : -1)];
+      if (!next) return;
+      event.preventDefault();
+      open(next);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openId, order, open]);
+}
+
+/**
  * The list and, beside it from `lg` up, the open item's inspector. Put the
  * {@link Inspector} in `inspector`; nothing is drawn beside the list while it
  * is `null`.
@@ -105,7 +141,11 @@ export function InspectorLayout({ children, inspector }: { children: ReactNode; 
   );
 }
 
-/** One item's detail: a side panel on a large screen, a bottom sheet on a small one. */
+/**
+ * One item's detail: a side panel on a large screen, a bottom sheet on a
+ * small one. `footer` is what is done with the item — a decision — kept in
+ * view under the scrolling body, as agent-8's inspector keeps its actions.
+ */
 export function Inspector({
   open,
   onClose,
@@ -113,6 +153,7 @@ export function Inspector({
   description,
   icon: Icon,
   children,
+  footer,
   testId,
 }: {
   open: boolean;
@@ -122,6 +163,8 @@ export function Inspector({
   description?: ReactNode;
   icon?: LucideIcon;
   children: ReactNode;
+  /** Under the body, never scrolled away: what is done with the item. */
+  footer?: ReactNode;
   testId?: string;
 }): ReactElement | null {
   const large = useLargeScreen();
@@ -135,12 +178,13 @@ export function Inspector({
             {description ? <SheetDescription>{description}</SheetDescription> : null}
           </SheetHeader>
           <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4">{children}</div>
+          {footer ? <div className="border-t p-4">{footer}</div> : null}
         </SheetContent>
       </Sheet>
     );
   }
   return (
-    <SidePanel title={title} description={description} icon={Icon} onClose={onClose} testId={testId}>
+    <SidePanel title={title} description={description} icon={Icon} onClose={onClose} footer={footer} testId={testId}>
       {children}
     </SidePanel>
   );
@@ -157,6 +201,7 @@ function SidePanel({
   description,
   icon: Icon,
   onClose,
+  footer,
   testId,
   children,
 }: {
@@ -164,6 +209,7 @@ function SidePanel({
   description?: ReactNode;
   icon?: LucideIcon;
   onClose: () => void;
+  footer?: ReactNode;
   testId?: string;
   children: ReactNode;
 }): ReactElement {
@@ -222,6 +268,7 @@ function SidePanel({
         </Button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4">{children}</div>
+      {footer ? <div className="border-t px-4 py-3">{footer}</div> : null}
     </aside>
   );
 }

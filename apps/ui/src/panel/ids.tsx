@@ -36,6 +36,10 @@ function own(event: MouseEvent): void {
 export function CopyButton({
   value,
   label = 'Copy',
+  text,
+  icon: Icon = CopyIcon,
+  variant = 'outline',
+  size = 'default',
   secret,
   className,
   testId,
@@ -43,6 +47,17 @@ export function CopyButton({
   value: string;
   /** What is copied, for assistive technology: "Copy request id". */
   label?: string;
+  /**
+   * Words on the button — "Copy link" in a header's actions — instead of the
+   * bare icon beside a value; they read "Copied" for a moment after a copy.
+   * With words the button takes `variant` and `size`; without, it is the
+   * small ghost icon every value carries.
+   */
+  text?: string;
+  /** The icon before a copy, with words: a link's, say. */
+  icon?: LucideIcon;
+  variant?: 'outline' | 'ghost' | 'secondary';
+  size?: 'default' | 'sm';
   /** A secret's name ("invitation"): the fallback never shows the value. */
   secret?: string;
   className?: string;
@@ -51,13 +66,16 @@ export function CopyButton({
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
+  const worded = text !== undefined;
   return (
     <Button
       type="button"
-      variant="ghost"
-      size="icon-xs"
-      aria-label={copied ? 'Copied' : label}
-      className={cn('shrink-0 text-muted-foreground hover:text-foreground', className)}
+      variant={worded ? variant : 'ghost'}
+      size={worded ? size : 'icon-xs'}
+      // With words, they are its name ("Copied" for a moment after a copy).
+      aria-label={worded ? undefined : copied ? 'Copied' : label}
+      title={worded ? label : undefined}
+      className={cn(!worded && 'shrink-0 text-muted-foreground hover:text-foreground', className)}
       data-testid={testId}
       onClick={async (event) => {
         own(event);
@@ -72,7 +90,16 @@ export function CopyButton({
         }
       }}
     >
-      {copied ? <CheckIcon /> : <CopyIcon />}
+      {worded ? (
+        <>
+          {copied ? <CheckIcon data-icon="inline-start" /> : <Icon data-icon="inline-start" />}
+          {copied ? 'Copied' : text}
+        </>
+      ) : copied ? (
+        <CheckIcon />
+      ) : (
+        <Icon />
+      )}
       <span className="sr-only" aria-live="polite">
         {copied ? 'Copied' : ''}
       </span>

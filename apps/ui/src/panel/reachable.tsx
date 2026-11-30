@@ -31,14 +31,18 @@ function Working({ testId }: { testId: string }): ReactElement {
 
 /**
  * The panel's first screen for this role: the first resource it may read,
- * else the first agent screen it is offered, else the person's own account.
+ * else the first agent screen it is offered — the agent overview, when the
+ * role has any of the tools behind its cards — else the person's own account.
  */
 export function Landing(): ReactElement {
   const app = useApp();
+  const { stand } = useStand();
   const readable = useReadableResources();
   const tools = useAgentTools();
   if (readable === undefined) return <Working testId="landing-loading" />;
-  const first = app.registry.list().find((def) => readable.includes(def.name));
+  // Never a resource the sidebar does not list (`nav: false`): it is read from the records it points at.
+  const listed = (name: string) => stand.resources.find((entry) => entry.name === name)?.nav !== false;
+  const first = app.registry.list().find((def) => readable.includes(def.name) && listed(def.name));
   if (first) return <Navigate to={`/${first.name}`} replace />;
   if (tools.status === 'loading') return <Working testId="landing-loading" />;
   const screen = tools.status === 'ready' ? AGENT_SCREENS.find((entry) => offers(entry, tools.tools)) : undefined;

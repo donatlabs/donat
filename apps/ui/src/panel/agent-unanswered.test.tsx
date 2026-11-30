@@ -3,7 +3,8 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router';
 import { SidebarProvider } from '@/components/ui/sidebar';
 import { AgentNav } from './agent';
-import { REASONS, UnansweredScreen, countsByReason } from './agent-unanswered';
+import { UnansweredScreen, aroundThen, countsByReason, reasonsPerDay } from './agent-unanswered';
+import { REASONS } from './unanswered-reasons';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -37,14 +38,29 @@ const POLICY = {
 const answers = {
   list_unanswered: (args: Record<string, unknown>) =>
     ok({ questions: args.reason === 'no_knowledge' ? [POLICY] : [SUPPLIER, POLICY], next: null }),
-  unanswered_totals: () =>
-    ok({
+  // Grouped as asked, as the engine groups them: by reason for the tiles, by
+  // day and reason for the chart, by person or by role for who is left.
+  unanswered_totals: (args: Record<string, unknown>) => {
+    const by = (args.by as string[]).join(',');
+    if (by === 'day,reason') {
+      return ok({
+        totals: [
+          { day: '2026-11-30', reason: 'no_data', questions: 7 },
+          { day: '2026-11-29', reason: 'no_knowledge', questions: 3 },
+        ],
+        next: null,
+      });
+    }
+    if (by === 'person') return ok({ totals: [{ person: SUPPLIER.subject, questions: 8 }, { person: 'bob', questions: 2 }], next: null });
+    if (by === 'role') return ok({ totals: [{ role: 'staff', questions: 10 }], next: null });
+    return ok({
       totals: [
         { reason: 'no_data', questions: 7 },
         { reason: 'no_knowledge', questions: 3 },
       ],
       next: null,
-    }),
+    });
+  },
 };
 
 afterEach(() => {
@@ -156,8 +172,8 @@ describe('UnansweredScreen', () => {
       expect.stringMatching(/Not permitted\s*0/),
       expect.stringMatching(/Unclear\s*0/),
     ]);
-    const totals = callsOf(sent, 'unanswered_totals')[0]!.arguments!;
-    expect(totals.by).toEqual(['reason']);
+    // The tiles' count, among the chart's and the breakdown's.
+    const totals = callsOf(sent, 'unanswered_totals').find((call) => (call.arguments!.by as string[]).join(',') === 'reason')!.arguments!;
     expect(totals.to).toBe(callsOf(sent, 'list_unanswered')[0]!.arguments!.to);
   });
 
@@ -288,6 +304,7 @@ describe('UnansweredScreen', () => {
     );
     await screen.findByTestId('agent-nav');
     expect(screen.getAllByRole('link').map((link) => [link.textContent, link.getAttribute('href')])).toEqual([
+      ['Overview', '/agent'],
       ['Calls', '/agent/calls'],
       ['Unanswered', '/agent/unanswered'],
     ]);
@@ -297,5 +314,122 @@ describe('UnansweredScreen', () => {
 describe('unanswered questions, in words', () => {
   it('counts every reason, zero where none was reported', () => {
     expect(countsByReason([{ reason: 'unclear', questions: 2 }])).toEqual({ no_knowledge: 0, no_data: 0, not_permitted: 0, unclear: 2 });
+  });
+});
+
+describe('unanswered questions, over time and by who asked', () => {
+  it('draws the questions per day, stacked by reason, over the window the list is asked', async () => {
+    const { sent } = stubMcp({ tools: TOOLS, calls: answers });
+    renderAgent(<UnansweredScreen />);
+    const card = await screen.findByTestId('unanswered-daily');
+    await waitFor(() => expect(within(card).getByRole('group', { name: 'Show series' })).toBeTruthy());
+    expect(within(card).getByRole('button', { name: /No data/ }).textContent).toContain('7');
+    expect(within(card).getByRole('button', { name: /No knowledge/ }).textContent).toContain('3');
+    const daily = callsOf(sent, 'unanswered_totals').find((call) => (call.arguments!.by as string[]).join(',') === 'day,reason')!;
+    expect(daily.arguments!.limit).toBe(1000);
+    await questionsTable();
+    expect(daily.arguments!.to).toBe(callsOf(sent, 'list_unanswered')[0]!.arguments!.to);
+  });
+
+  it('says who is left without answers, per person or per role, under the reason a tile picks', async () => {
+    const { sent } = stubMcp({ tools: TOOLS, calls: answers });
+    renderAgent(<UnansweredScreen />);
+    const card = await screen.findByTestId('unanswered-who');
+    await waitFor(() => expect(card.querySelectorAll('tbody tr')).toHaveLength(2));
+    const rows = [...card.querySelectorAll('tbody tr')] as HTMLElement[];
+    expect(rows[0]!.textContent).toContain(SUPPLIER.subject);
+    expect(rows[0]!.textContent).toContain('80%');
+    // Read-only: the engine's list cannot be narrowed to a person yet.
+    expect(within(card).queryAllByRole('link')).toEqual([]);
+    expect(rows[0]).not.toHaveAttribute('tabindex');
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Per role' }));
+    await waitFor(() => expect(callsOf(sent, 'unanswered_totals').some((call) => (call.arguments!.by as string[])[0] === 'role')).toBe(true));
+    await waitFor(() => expect(card.querySelector('tbody')!.textContent).toContain('staff'));
+
+    fireEvent.click(screen.getAllByTestId('unanswered-tile')[1]!);
+    await waitFor(() => {
+      const asked = callsOf(sent, 'unanswered_totals').filter((call) => (call.arguments!.by as string[])[0] === 'role');
+      expect(asked.at(-1)?.arguments?.reason).toBe('no_data');
+    });
+    expect(card.textContent).toContain('“No data” only');
+  });
+
+  it('keeps the reason in the URL, and says it as a chip that lets go of it', async () => {
+    const { sent } = stubMcp({ tools: TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <UnansweredScreen />
+        <Location />
+      </>,
+      '/?reason=no_knowledge',
+    );
+    await questionsTable();
+    expect(callsOf(sent, 'list_unanswered')[0]!.arguments!.reason).toBe('no_knowledge');
+    const chips = screen.getByTestId('unanswered-chips');
+    expect(within(chips).getByTestId('filter-chip').textContent).toBe('Reason:No knowledge');
+    fireEvent.click(within(chips).getByRole('button', { name: 'Remove the filter Reason' }));
+    await waitFor(() => expect(at).toBe('/'));
+    await waitFor(() => expect(callsOf(sent, 'list_unanswered').at(-1)?.arguments?.reason).toBeUndefined());
+    expect(screen.queryByTestId('unanswered-chips')).toBeNull();
+  });
+
+  it('leads from a question to the person’s calls around then, and to Knowledge to try it', async () => {
+    stubMcp({
+      tools: [...TOOLS, 'list_calls', 'describe_journal', 'recall_queries'],
+      calls: { ...answers, describe_journal: () => ok({ your_rows: 'shared' }) },
+    });
+    renderAgent(<UnansweredScreen />, '/?question=q1');
+    const inspector = await screen.findByTestId('unanswered-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('rabbits'));
+    const calls = within(inspector).getByRole('link', { name: /This person’s calls around then/ });
+    expect(calls.getAttribute('href')).toBe(
+      `/agent/calls?subject=${SUPPLIER.subject}&from=2026-11-30T08%3A50%3A00.000Z&to=2026-11-30T09%3A01%3A00.000Z`,
+    );
+    const tried = within(inspector).getByRole('link', { name: 'Calls of inventory_lookup by this person around then' });
+    expect(tried.getAttribute('href')).toBe(
+      `/agent/calls?subject=${SUPPLIER.subject}&tool=inventory_lookup&from=2026-11-30T08%3A50%3A00.000Z&to=2026-11-30T09%3A01%3A00.000Z`,
+    );
+    const knowledge = within(inspector).getByRole('link', { name: /Try this question in Knowledge/ });
+    expect(knowledge.getAttribute('href')).toBe('/agent/knowledge?try=Which+supplier+do+we+buy+rabbits+from%3F');
+  });
+
+  it('offers no link to somebody’s calls to a role that reads only its own: it would land on an empty list', async () => {
+    const { sent } = stubMcp({
+      tools: [...TOOLS, 'list_calls', 'describe_journal', 'recall_queries'],
+      calls: { ...answers, describe_journal: () => ok({ your_rows: 'own' }) },
+    });
+    renderAgent(<UnansweredScreen />, '/?question=q1');
+    const inspector = await screen.findByTestId('unanswered-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('rabbits'));
+    await waitFor(() => expect(callsOf(sent, 'describe_journal')).toHaveLength(1));
+    // Its answer read, not only asked for.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(within(inspector).queryByTestId('unanswered-calls-link')).toBeNull();
+    expect(within(inspector).queryByRole('link', { name: /Calls of inventory_lookup/ })).toBeNull();
+    // Knowledge is still a link away.
+    expect(within(inspector).getByRole('link', { name: /Try this question in Knowledge/ })).toBeTruthy();
+  });
+
+  it('offers no link to a screen the role is not given', async () => {
+    stubMcp({ tools: TOOLS, calls: answers });
+    renderAgent(<UnansweredScreen />, '/?question=q1');
+    const inspector = await screen.findByTestId('unanswered-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('rabbits'));
+    expect(within(inspector).queryAllByRole('link')).toEqual([]);
+    expect(screen.queryByTestId('unanswered-onward')).toBeNull();
+  });
+
+  it('counts each day of the window by reason, and knows the window around a question', () => {
+    const points = reasonsPerDay([{ day: '2026-11-30', reason: 'not_permitted', questions: 2 }, { day: '2026-11-30', reason: 'bogus', questions: 9 }], [
+      '2026-11-29',
+      '2026-11-30',
+    ]);
+    expect(points.map((point) => [point.no_knowledge, point.not_permitted])).toEqual([
+      [0, 0],
+      [0, 2],
+    ]);
+    expect(aroundThen('2026-11-30T09:00:00.000Z')).toEqual({ from: '2026-11-30T08:50:00.000Z', to: '2026-11-30T09:01:00.000Z' });
+    expect(aroundThen('not a moment')).toBeNull();
   });
 });

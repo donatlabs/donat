@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { PERSON_STATES, personFacts, personStatus } from './people';
+import {
+  PERSON_STATES,
+  eventFacts,
+  eventState,
+  keyState,
+  peopleResources,
+  personFacts,
+  personStatus,
+  refusalOf,
+  searchEvents,
+} from './people';
 import type { ListFilter } from './types';
 
 const LATER = new Date(Date.now() + 86_400_000).toISOString();
@@ -134,4 +144,104 @@ describe("the status facet's conditions", () => {
       expect(found).toEqual([badge]);
     });
   }
+});
+
+describe('the sign-in journal, said for a person', () => {
+  it('says why a sign-in was refused, from the shape the engine writes', () => {
+    const refused = (reason: string) => eventState({ kind: 'sign_in_failed', detail: { reason } }).label;
+    expect(refused('credentials')).toBe('Sign-in refused · wrong password');
+    expect(refused('blocked')).toBe('Sign-in refused · account blocked');
+    expect(refused('no_role')).toBe('Sign-in refused · no role on this deployment');
+    expect(refused('throttled')).toBe('Sign-in refused · too many attempts');
+    // A reason this panel does not know yet is still said, not hidden.
+    expect(refused('new_reason')).toBe('Sign-in refused · new reason');
+  });
+
+  it('says nothing more where there is no reason, and never a reason for another kind', () => {
+    expect(eventState({ kind: 'sign_in_failed' })).toEqual({ label: 'Sign-in refused', tone: 'negative' });
+    expect(eventState({ kind: 'sign_in', detail: { method: 'password', reason: 'credentials' } }).label).toBe('Signed in');
+    expect(refusalOf({ kind: 'sign_in', detail: { method: 'password' } })).toBeNull();
+  });
+
+  it('is searched by the address typed, or the person by address or name', () => {
+    expect(searchEvents('  ada ')).toEqual([
+      {
+        or: [
+          { field: 'email', op: 'contains', value: 'ada' },
+          {
+            field: 'user',
+            op: 'some',
+            value: {
+              or: [
+                { field: 'user_email', op: 'contains', value: 'ada' },
+                { field: 'user_alias', op: 'contains', value: 'ada' },
+              ],
+            },
+          },
+        ],
+      },
+    ]);
+    expect(searchEvents('   ')).toEqual([]);
+  });
+});
+
+describe("a person's access keys, as the operator reads them", () => {
+  const NOW = Date.parse('2026-11-30T12:00:00Z');
+  const DAY = 86_400_000;
+  const at = (offset: number) => new Date(NOW + offset).toISOString();
+  const key = (fields: Record<string, unknown>) => ({
+    key_id: 'k-1',
+    name: 'Nightly report',
+    created_at: at(-10 * DAY),
+    ...fields,
+  });
+
+  it('says each state as the account page does', () => {
+    expect(keyState(key({ expires_at: at(60 * DAY), revoke_at: null }), NOW)).toEqual({ label: 'Active', tone: 'positive' });
+    expect(keyState(key({ expires_at: at(3 * DAY + 3_600_000), revoke_at: null }), NOW)).toEqual({
+      label: 'Expires in 3 days',
+      tone: 'waiting',
+    });
+    expect(keyState(key({ expires_at: at(60 * DAY), revoke_at: at(DAY) }), NOW).label).toMatch(/^Stops /);
+    expect(keyState(key({ expires_at: at(60 * DAY), revoke_at: at(-DAY) }), NOW)).toEqual({
+      label: 'Revoked',
+      tone: 'neutral',
+    });
+    expect(keyState(key({ expires_at: at(-DAY), revoke_at: null }), NOW)).toEqual({ label: 'Expired', tone: 'negative' });
+  });
+
+  it('is read-only, never selects more than the row holds, and draws an ended key muted', () => {
+    const keys = peopleResources().find((resource) => resource.name === 'keys')!;
+    expect(keys.mapping.updatableFields).toEqual([]);
+    expect(keys.mapping.selectFields).toEqual([
+      'id: key_id',
+      'key_id',
+      'user_id',
+      'name',
+      'user_role',
+      'created_at',
+      'expires_at',
+      'last_used_at',
+      'revoke_at',
+    ]);
+    expect(keys.presentation?.ended?.(key({ expires_at: at(-DAY), revoke_at: null }))).toBe(true);
+    expect(keys.presentation?.ended?.(key({ expires_at: new Date(Date.now() + 400 * DAY).toISOString(), revoke_at: null }))).toBe(
+      false,
+    );
+  });
+});
+
+describe('an event’s facts', () => {
+  it('says a refusal’s reason once, as Why, and keeps the rest of the detail', () => {
+    expect(eventFacts({ kind: 'sign_in_failed', detail: { reason: 'credentials' } })).toEqual({ reason: 'wrong password', detail: null });
+    expect(eventFacts({ kind: 'password_change_required', detail: { reason: 'operator_set', by: 'u-1' } })).toEqual({
+      reason: 'operator set',
+      detail: { by: 'u-1' },
+    });
+    expect(eventFacts({ kind: 'sign_in', detail: { method: 'password' } })).toEqual({ reason: null, detail: { method: 'password' } });
+    // The badge still says why, from the row as the journal reads it.
+    expect(eventState({ kind: 'sign_in_failed', ...eventFacts({ kind: 'sign_in_failed', detail: { reason: 'throttled' } }) }).label).toBe(
+      'Sign-in refused · too many attempts',
+    );
+  });
 });

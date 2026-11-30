@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter, useLocation } from 'react-router';
 import { RefreshProvider, createRefreshBus, type RefreshBus } from './refresh';
 import { useCursorPages } from './pager';
-import { ALL_KEPT, RANGES, RangeSelect, useTimeWindow, windowEnd, windowStart } from './time-window';
+import { ALL_KEPT, EXACT, RANGES, RangeSelect, exactWindow, useTimeWindow, windowEnd, windowStart } from './time-window';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -143,5 +143,43 @@ describe('RangeSelect', () => {
     const trigger = screen.getByTestId('range');
     expect(trigger.querySelector('svg')?.getAttribute('class')).toContain('lucide-calendar');
     expect(trigger.textContent).toContain('Last 7 days');
+  });
+});
+
+describe('a window a link names exactly', () => {
+  it('is two instants, the first before the second, and nothing else', () => {
+    const at = (search: string) => exactWindow(new URLSearchParams(search));
+    expect(at('from=2026-11-29T12:50:00Z&to=2026-11-29T13:01:00Z')).toEqual({
+      from: '2026-11-29T12:50:00.000Z',
+      to: '2026-11-29T13:01:00.000Z',
+    });
+    expect(at('from=2026-11-29T13:01:00Z&to=2026-11-29T12:50:00Z')).toBeUndefined();
+    expect(at('from=yesterday&to=2026-11-29T12:50:00Z')).toBeUndefined();
+    expect(at('from=2026-11-29T12:50:00Z')).toBeUndefined();
+  });
+
+  it('is asked as it is where a screen honours it, and a preset drops it', () => {
+    let search = '';
+    function Where() {
+      search = useLocation().search;
+      return null;
+    }
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <MemoryRouter initialEntries={['/?range=30d&from=2026-11-29T12:50:00Z&to=2026-11-29T13:01:00Z&tool=x']}>
+        {children}
+        <Where />
+      </MemoryRouter>
+    );
+    const honoured = renderHook(() => useTimeWindow({ exact: true }), { wrapper });
+    expect(honoured.result.current.range).toBe(EXACT);
+    expect(honoured.result.current.args).toEqual({ from: '2026-11-29T12:50:00.000Z', to: '2026-11-29T13:01:00.000Z' });
+    act(() => honoured.result.current.setRange('24h'));
+    expect(search).toBe('?range=24h&tool=x');
+    expect(honoured.result.current.exact).toBeUndefined();
+
+    // A screen that does not honour one asks its preset, as before.
+    const ignored = renderHook(() => useTimeWindow(), { wrapper });
+    expect(ignored.result.current.range).toBe('30d');
+    expect(ignored.result.current.exact).toBeUndefined();
   });
 });

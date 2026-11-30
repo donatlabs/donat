@@ -1,0 +1,89 @@
+# The operator sees which keys act as whom, and when each was last used. It
+# cannot make, change or end one — that is the person's, at /auth/keys — and
+# nobody else sees the table at all.
+tests:
+  - name: the operator reads a person's keys and when each was used
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'operator')
+      - sql: >-
+          INSERT INTO donat.auth_key (user_id, name, user_role, created_at, expires_at, last_used_at, revoke_at) VALUES
+          ('user-ada', 'Nightly report', 'operator', '2026-11-01T09:00:00Z', '2027-01-30T09:00:00Z', '2026-11-02T09:00:00Z', NULL),
+          ('user-ada', 'Old script', 'operator', '2026-10-01T09:00:00Z', '2026-12-30T09:00:00Z', NULL, '2026-11-03T09:00:00Z')
+      - as: { role: operator, user: user-operator }
+      - graphql: '{ donat_auth_key(where: {user_id: {_eq: "user-ada"}}, order_by: {created_at: desc}) { user_id name user_role last_used_at revoke_at } }'
+        expect:
+          data:
+            donat_auth_key:
+              - user_id: user-ada
+                name: Nightly report
+                user_role: operator
+                last_used_at: "2026-11-02T09:00:00+00:00"
+                revoke_at: null
+              - user_id: user-ada
+                name: Old script
+                user_role: operator
+                last_used_at: null
+                revoke_at: "2026-11-03T09:00:00+00:00"
+
+  - name: the operator cannot issue, change or remove a key
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'operator')
+      - sql: >-
+          INSERT INTO donat.auth_key (user_id, name, user_role, expires_at)
+          VALUES ('user-ada', 'Nightly report', 'operator', now() + interval '30 days')
+      - as: { role: operator, user: user-operator }
+      - graphql: 'mutation { insert_donat_auth_key_one(object: {user_id: "user-ada", name: "Mine now", user_role: "operator"}) { key_id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.insert_donat_auth_key_one
+                code: validation-failed
+              message: "field 'insert_donat_auth_key_one' not found in type: 'mutation_root'"
+      # Revoking through a column would skip forgetting the key on every
+      # replica and the journal's `key_revoked`: that is /auth/keys/<id>'s.
+      - graphql: 'mutation { update_donat_auth_key(where: {}, _set: {revoke_at: "2026-11-30T00:00:00Z"}) { affected_rows } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.update_donat_auth_key
+                code: validation-failed
+              message: "field 'update_donat_auth_key' not found in type: 'mutation_root'"
+      - graphql: 'mutation { delete_donat_auth_key(where: {}) { affected_rows } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.delete_donat_auth_key
+                code: validation-failed
+              message: "field 'delete_donat_auth_key' not found in type: 'mutation_root'"
+      - sql: SELECT count(*)::int AS live FROM donat.auth_key WHERE revoke_at IS NULL
+        expect: [{ live: 1 }]
+
+  - name: nobody else sees the keys at all
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role)
+          VALUES ('user-ada', 'ada@example.test', 'operator')
+      - sql: >-
+          INSERT INTO donat.auth_key (user_id, name, user_role, expires_at)
+          VALUES ('user-ada', 'Nightly report', 'operator', now() + interval '30 days')
+      - as: { role: visitor, user: user-visitor }
+      - graphql: '{ donat_auth_key { name } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_key
+                code: validation-failed
+              message: "field 'donat_auth_key' not found in type: 'query_root'"
+      # The identity provider reads people, not what acts as them.
+      - as: { role: provisioner, user: user-provider }
+      - graphql: '{ donat_auth_key { name } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_key
+                code: validation-failed
+              message: "field 'donat_auth_key' not found in type: 'query_root'"

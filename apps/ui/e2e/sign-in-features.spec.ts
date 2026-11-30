@@ -37,8 +37,9 @@ test('a password somebody else knows is changed before anything else, then the p
   await page.getByTestId('password-new').fill(FIRSTDAY_OWN);
   await page.getByTestId('password-submit').click();
 
-  // Where it was going, and the panel answers now.
-  await expect(page).toHaveURL(/\/users$/, { timeout: 30_000 });
+  // Where it was going, and the panel answers now. The list writes the order
+  // it opens in (newest first) into its address (ADR platform/008).
+  await expect(page).toHaveURL(/\/users(\?[^/]*)?$/, { timeout: 30_000 });
   await expect(page.getByRole('heading', { name: /users/i })).toBeVisible();
 });
 
@@ -124,9 +125,11 @@ test('an access key is shown once, works as its person, and stops when revoked',
   await row.getByRole('button', { name: /^actions for/i }).click();
   await page.getByRole('menuitem', { name: 'Revoke' }).click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke key' }).click();
-  // Still listed for a while, as what it is now, with nothing left to press.
+  // Still listed for a while, as what it is now, with nothing left to do to
+  // it: its name still opens it to read, but it has no actions.
   await expect(row).toContainText(/revoked/i, { timeout: 30_000 });
-  await expect(row.getByRole('button')).toHaveCount(0);
+  await expect(row.getByRole('button', { name: /^actions for/i })).toHaveCount(0);
+  await expect(row.getByRole('button')).toHaveCount(1);
 
   // Refused from the next request (the engine remembers a key's standing for a
   // few seconds, so this is waited for, not slept through).

@@ -129,13 +129,26 @@ describe('the design system is the only source of the look', () => {
    */
   it('names, on every screen, the design-system block it follows', () => {
     const screens = files.filter(({ path }) =>
-      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-[a-z]+\.tsx|components\/auth-card\.tsx|layout\/app-(shell|breadcrumbs)\.tsx|panel\/(page|states|presentation|table|pager|time-window|confirm|inspector|ids|when|person|refresh|provisioning|connectors-view|record-dialog|people)\.tsx)$/.test(path),
+      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-[a-z]+\.tsx|components\/auth-card\.tsx|layout\/app-(shell|breadcrumbs)\.tsx|panel\/(page|states|presentation|table|pager|time-window|confirm|inspector|ids|when|person|refresh|provisioning|connectors-view|record-dialog|people|declared|settings-parts|settings-sign-in|settings-assistants|filters|stacked-bars|subject-calls|client-snippets)\.tsx)$/.test(path),
     );
     expect(screens.length).toBeGreaterThan(12);
     // The screens a review found it did not cover, by name, so a rename that
     // drops one out of the pattern is noticed.
     const covered = screens.map(({ path }) => path);
-    for (const path of ['panel/provisioning.tsx', 'panel/connectors-view.tsx', 'panel/record-dialog.tsx', 'panel/people.tsx', 'pages/account-connections.tsx']) {
+    for (const path of [
+      'panel/provisioning.tsx',
+      'panel/settings-sign-in.tsx',
+      'panel/settings-assistants.tsx',
+      'panel/declared.tsx',
+      'panel/connectors-view.tsx',
+      'panel/record-dialog.tsx',
+      'panel/people.tsx',
+      'panel/filters.tsx',
+      'panel/stacked-bars.tsx',
+      'panel/subject-calls.tsx',
+      'panel/client-snippets.tsx',
+      'pages/account-connections.tsx',
+    ]) {
       expect(covered).toContain(path);
     }
     // A block name as DS Manager lists it (`list_blocks`): category, dash, number.
@@ -206,6 +219,15 @@ describe('every screen uses the shared primitives', () => {
       Object.entries(countByFile(/from '\.\/agent-[a-z]+'/)).filter(([path]) => /^panel\/agent-[a-z]+\.tsx$/.test(path)),
     );
     expect(imports).toEqual(ALLOWED_UNTIL_PHASE_2);
+  });
+
+  it('mounts an agent screen only from the routes: no module but app.tsx imports one', () => {
+    // A primitive that borrowed a helper from a screen (a person's calls
+    // reading the Calls screen's formatting) pulled the whole screen into the
+    // generic list and record; what is shared lives in a module that is not a
+    // screen (`call-outcomes.ts`, `unanswered-reasons.ts`, `agent.tsx`).
+    const imports = countByFile(/from '(?:\.\/|\.\.\/panel\/|\.\/panel\/)agent-[a-z]+'/, ['app.tsx']);
+    expect(imports).toEqual({});
   });
 
   it('fills the window only in the frame outside the shell (`min-h-svh` in auth-card.tsx)', () => {

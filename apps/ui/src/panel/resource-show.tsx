@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
+import { Fragment, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
 import { serializeResourceState, useApp, useList, useOne, useVisibilityCtx } from '@refinest/react';
@@ -34,6 +34,7 @@ import { failureMessage } from './notify';
 import { Page, SectionCard } from './page';
 import { RecordFormDialog } from './record-dialog';
 import { RecordAvatar, StatusBadge, recordTitles, titleRelation, usePresentation } from './presentation';
+import { useReadableResources } from './readable';
 import {
   canDo,
   fieldsOf,
@@ -44,6 +45,8 @@ import {
   type FieldMeta,
 } from './resource-meta';
 import { ErrorState, RetryButton } from './states';
+import { useSharedJournal } from './call-outcomes';
+import { SubjectCalls, SubjectCallsTile } from './subject-calls';
 import { When } from './when';
 
 /**
@@ -56,7 +59,10 @@ import { When } from './when';
  *
  * The page never names a resource: which fields are tiles, what names a
  * record and what its state is come from the stand's presentation; which
- * records are related comes from the relation fields other resources declare.
+ * records are related comes from the relation fields other resources declare
+ * — those the role may read. A record that is a person sessions name
+ * (`presentation.subjects`) has a Calls tab and a tile for their calls, where
+ * the role reads everybody's calls.
  */
 export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const app = useApp();
@@ -69,7 +75,32 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const single = singularLabel(def, resource);
   const listHref = hrefFor(app.registry, resource, { action: 'list' });
   const [tab, setTab] = useState('overview');
+  // On a phone the tabs scroll sideways: the open one is brought into view,
+  // and the strip starts on a whole tab — never on the tail of a cut one.
+  const tabStrip = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const strip = tabStrip.current;
+    if (!strip) return;
+    // Hidden tabs (Details from `lg` up) take no room.
+    const triggers = [...strip.querySelectorAll<HTMLElement>('[role="tab"]')].filter((trigger) => trigger.offsetWidth > 0);
+    const active = triggers.findIndex((trigger) => trigger.getAttribute('aria-selected') === 'true');
+    if (active < 0) return;
+    // Where each tab sits in the strip's content, whatever it is scrolled to.
+    const left = strip.getBoundingClientRect().left - strip.scrollLeft;
+    const at = triggers.map((trigger) => trigger.getBoundingClientRect().left - left);
+    const pad = at[0]!;
+    const start = tabStripStart(
+      triggers.map((trigger, index) => ({ start: at[index]! - pad, width: trigger.offsetWidth })),
+      active,
+      strip.clientWidth - pad * 2,
+    );
+    // Scrolled at all, the first whole tab sits at the strip's very edge: the
+    // padding would otherwise show the tail of the tab before it.
+    strip.scrollLeft = start === 0 ? 0 : start + pad;
+  }, [tab]);
   const [deleting, setDeleting] = useState(false);
+  const readable = useReadableResources();
+  const journal = useSharedJournal(Boolean(presentation.subjects));
 
   if (query.isLoading) return <RecordSkeleton />;
   // The data provider answers a key nothing has with `record-not-found`:
@@ -116,7 +147,11 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const highlights = (presentation.highlights ?? [])
     .map((name) => byName.get(name))
     .filter((field): field is FieldMeta => Boolean(field));
-  const related = relatedResources(app.registry.list(), resource);
+  // Only what the role may read: a card the engine would refuse says nothing.
+  const related = relatedResources(app.registry.list(), resource).filter(({ def: other }) =>
+    readable === undefined ? false : readable.includes(other.name),
+  );
+  const calls = journal.totals && record.id !== undefined && record.id !== null;
   const editHref = canDo(def, 'edit') ? hrefFor(app.registry, resource, { action: 'edit', id }) : undefined;
   const copyId = key?.kind === 'id';
   const remove = canDo(def, 'delete');
@@ -163,8 +198,10 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               </span>
             )}
             <div className="flex min-w-0 flex-col gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="mb-0 heading-md break-words">
+              {/* An address is one word: the title is cut with an ellipsis
+                  (the whole of it in its tooltip) rather than widen the page. */}
+              <div className="flex min-w-0 flex-wrap items-center gap-2" data-testid="record-title-row">
+                <h1 className="mb-0 max-w-full min-w-0 truncate heading-md" title={heading} data-testid="record-title">
                   {titleField?.kind === 'relation' && record[titleField.name] != null && record[titleField.name] !== '' ? (
                     <FieldValue field={titleField} value={record[titleField.name]} link={false} person={false} />
                   ) : (
@@ -245,7 +282,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
         ) : null}
 
         <Tabs value={tab} onValueChange={(value) => setTab(String(value))} className="mt-5 gap-0">
-          <div className="overflow-x-auto border-b px-4 sm:px-6">
+          <div ref={tabStrip} className="overflow-x-auto border-b px-4 sm:px-6" data-testid="record-tab-strip">
             <TabsList variant="line" className="justify-start gap-4 sm:gap-5">
               <TabsTrigger value="overview" className="flex-none px-0">
                 Overview
@@ -255,6 +292,11 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
                   {pluralLabel(other, other.name)}
                 </TabsTrigger>
               ))}
+              {calls ? (
+                <TabsTrigger value="calls" className="flex-none px-0" data-testid="tab-calls">
+                  Calls
+                </TabsTrigger>
+              ) : null}
               <TabsTrigger value="details" className="flex-none px-0 lg:hidden">
                 Details
               </TabsTrigger>
@@ -262,11 +304,11 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
           </div>
 
           <TabsContent value="overview" className="flex flex-col gap-4 p-4 sm:p-6">
-            {highlights.length ? (
+            {highlights.length || calls ? (
               <div
                 className={cn(
                   'grid grid-cols-2 gap-3',
-                  highlights.length >= 4 ? 'xl:grid-cols-4' : 'md:grid-cols-3',
+                  highlights.length + (calls ? 1 : 0) >= 4 ? 'xl:grid-cols-4' : 'md:grid-cols-3',
                 )}
               >
                 {highlights.map((field) => (
@@ -288,6 +330,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
                     </CardContent>
                   </Card>
                 ))}
+                {calls ? <SubjectCallsTile subject={String(record.id)} onOpen={() => setTab('calls')} /> : null}
               </div>
             ) : null}
             {related.map((entry) => (
@@ -299,6 +342,11 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               <RelatedCard entry={entry} id={id} limit={25} />
             </TabsContent>
           ))}
+          {calls ? (
+            <TabsContent value="calls" className="flex min-w-0 flex-col gap-4 p-4 sm:p-6" data-testid="tab-calls-content">
+              <SubjectCalls subject={String(record.id)} />
+            </TabsContent>
+          ) : null}
           {/* On a narrow screen the details column is gone; its tab says them, once. */}
           <TabsContent value="details" className="p-4 sm:p-6 lg:hidden">
             {details}
@@ -401,6 +449,25 @@ function relatedResources(defs: readonly ResourceDef[], resource: string): Relat
 }
 
 /**
+ * Where a strip of tabs that scrolls sideways should start so that tab
+ * `active` is wholly in view: at the very start when it fits there,
+ * otherwise at the first tab from which it fits — so the strip always
+ * begins on a whole tab, never on the tail of one cut off ("tations").
+ * `tabs` are each tab's start and width from the strip's first tab;
+ * `visible` is how much of the strip shows.
+ */
+export function tabStripStart(tabs: readonly { start: number; width: number }[], active: number, visible: number): number {
+  const target = tabs[active];
+  if (!target) return 0;
+  const end = target.start + target.width;
+  if (end <= visible) return 0;
+  for (const tab of tabs) {
+    if (end - tab.start <= visible) return tab.start;
+  }
+  return target.start;
+}
+
+/**
  * The address of `resource`'s list showing only the rows `filter` keeps: the
  * list's own URL state, so the list opens filtered, says so in its toolbar,
  * and pages through all of them.
@@ -441,16 +508,26 @@ function RelatedCard({ entry, id, limit }: { entry: Related; id: string; limit: 
   const [creating, setCreating] = useState(false);
   const relatedSingle = singularLabel(def, def.name);
   const covered = new Set(presentation.status?.covers ?? []);
-  const columns = listColumns(def)
-    .filter((field) => field.name !== via && field.name !== presentation.title && !covered.has(field.name))
-    .slice(0, 3);
-  const summary = list.isLoading
+  // The stand's own choice for this card, else the first three columns that
+  // say something the page does not: not the record it points at, nor a
+  // title that is that record (an invitation, named by its person).
+  const chosen = presentation.related?.columns;
+  const columns = chosen
+    ? chosen
+        .map((name) => listColumns(def).find((field) => field.name === name) ?? fieldsOf(def).find((field) => field.name === name))
+        .filter((field): field is FieldMeta => Boolean(field))
+    : listColumns(def)
+        .filter((field) => field.name !== via && field.name !== presentation.title && !covered.has(field.name))
+        .slice(0, 3);
+  const count = list.isLoading
     ? 'Loading…'
     : list.isError
       ? `The ${plural.toLowerCase()} could not be loaded.`
       : rows.length
-        ? `${rows.length}${rows.length === limit ? '+' : ''} linked to this record`
+        ? `${rows.length}${rows.length === limit ? '+' : ''} linked to this record.`
         : undefined;
+  const note = presentation.related?.note;
+  const summary = note && !list.isError ? [count, note].filter(Boolean).join(' ') : count;
   const viewAll = filteredListHref(hrefFor(app.registry, def.name, { action: 'list' }), def.name, filter);
   const open = (row: Record<string, unknown>) =>
     navigate(hrefFor(app.registry, def.name, { action: 'show', id: String(row.id) }));
@@ -503,16 +580,21 @@ function RelatedCard({ entry, id, limit }: { entry: Related; id: string; limit: 
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              {presentation.status ? (
+              {presentation.status && !chosen ? (
                 <TableHead className="pl-4 text-muted-foreground">{presentation.status.label}</TableHead>
               ) : null}
               {columns.map((field, index) => (
-                <TableHead
-                  key={field.name}
-                  className={cn('text-muted-foreground', !presentation.status && index === 0 && 'pl-4')}
-                >
-                  {field.label}
-                </TableHead>
+                <Fragment key={field.name}>
+                  <TableHead
+                    className={cn('text-muted-foreground', (chosen || !presentation.status) && index === 0 && 'pl-4')}
+                  >
+                    {field.label}
+                  </TableHead>
+                  {/* Chosen columns lead with the record's name, its state beside it. */}
+                  {presentation.status && chosen && index === 0 ? (
+                    <TableHead className="text-muted-foreground">{presentation.status.label}</TableHead>
+                  ) : null}
+                </Fragment>
               ))}
               <TableHead className="w-0 pr-4">
                 <span className="sr-only">Open</span>
@@ -522,11 +604,16 @@ function RelatedCard({ entry, id, limit }: { entry: Related; id: string; limit: 
           <TableBody>
             {rows.map((row) => {
               const state = presentation.status?.of(row);
+              const ended = presentation.ended?.(row) ?? false;
               return (
                 <TableRow
                   key={String(row.id)}
                   tabIndex={0}
-                  className="cursor-pointer focus-visible:bg-muted/50 focus-visible:outline-none"
+                  className={cn(
+                    'cursor-pointer focus-visible:bg-muted/50 focus-visible:outline-none',
+                    ended && 'bg-muted/30 text-muted-foreground',
+                  )}
+                  data-ended={ended || undefined}
                   onClick={(event) => {
                     if (!fromInside(event)) open(row);
                   }}
@@ -537,18 +624,28 @@ function RelatedCard({ entry, id, limit }: { entry: Related; id: string; limit: 
                     }
                   }}
                 >
-                  {state ? (
+                  {state && !chosen ? (
                     <TableCell className="pl-4">
                       <StatusBadge {...state} />
                     </TableCell>
                   ) : null}
                   {columns.map((field, index) => (
-                    <TableCell
-                      key={field.name}
-                      className={cn('text-muted-foreground', !state && index === 0 && 'pl-4')}
-                    >
-                      <FieldValue field={field} value={row[field.name]} link={false} />
-                    </TableCell>
+                    <Fragment key={field.name}>
+                      <TableCell
+                        className={cn(
+                          // The record's own name, where the stand chose to show it, reads first.
+                          field.name === presentation.title && !ended ? 'font-medium text-foreground' : 'text-muted-foreground',
+                          (chosen || !state) && index === 0 && 'pl-4',
+                        )}
+                      >
+                        <FieldValue field={field} value={row[field.name]} link={false} />
+                      </TableCell>
+                      {state && chosen && index === 0 ? (
+                        <TableCell>
+                          <StatusBadge {...state} />
+                        </TableCell>
+                      ) : null}
+                    </Fragment>
                   ))}
                   <TableCell className="pr-4 text-right">
                     <Link
