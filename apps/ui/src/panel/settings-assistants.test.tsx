@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { AssistantsSettingsScreen, SERVER_NAME, snippets } from './settings-assistants';
+import { CLIENTS, SERVER_NAME } from './client-snippets';
+import { AssistantsSettingsScreen } from './settings-assistants';
 import { json, stubEngine, type Answer } from '../test-engine';
 
 /**
@@ -93,13 +94,10 @@ describe('AssistantsSettingsScreen', () => {
   });
 });
 
-describe('snippets', () => {
-  it('are valid JSON where they are JSON, naming the address once', () => {
-    const code = snippets(URL);
-    expect(JSON.parse(code.claudeDesktop)).toEqual({
-      mcpServers: { [SERVER_NAME]: { command: 'npx', args: ['-y', 'mcp-remote', URL] } },
-    });
-    expect(JSON.parse(code.cursor)).toEqual({ mcpServers: { [SERVER_NAME]: { url: URL } } });
-    expect(code.claudeCode).toBe(`claude mcp add --transport http ${SERVER_NAME} ${URL}`);
+describe('the clients offered', () => {
+  it('are the shared list the new-key dialog offers too, in its order', async () => {
+    show(ON);
+    const tabs = within(await screen.findByTestId('assistants-clients')).getAllByRole('tab');
+    expect(tabs.map((tab) => tab.textContent)).toEqual(CLIENTS.map((client) => client.label));
   });
 });

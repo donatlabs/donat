@@ -27,14 +27,6 @@ import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
-  CodeBlock,
-  CodeBlockActions,
-  CodeBlockContent,
-  CodeBlockCopyButton,
-  CodeBlockHeader,
-  CodeBlockTitle,
-} from '@/components/ui/code-block';
-import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -76,6 +68,7 @@ import {
 } from '../auth/account-api';
 import { expiresInLabel, keyCounts, keyEnded, keyStatus, type KeyStatus } from '../auth/key-status';
 import { LoginRefusal, explainFailure } from '../auth/login-api';
+import { ClientSnippetBlock, clientSnippets } from '../panel/client-snippets';
 import { ConfirmDialog } from '../panel/confirm';
 import { formatRelative, formatWhen, toDate } from '../panel/format';
 import { IdValue } from '../panel/ids';
@@ -416,45 +409,6 @@ function addresses(): { graphql: string; mcp: string } {
   return { graphql: new URL(GRAPHQL_URL, origin).href, mcp: new URL(MCP_PATH, origin).href };
 }
 
-/** A key's name as a client names a server: "Nightly report" → `nightly-report`. */
-export function clientName(name: string): string {
-  const slug = name
-    .normalize('NFKD')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return slug || 'donat';
-}
-
-/** Ready-to-paste ways to connect an AI client (or a shell) with a key, each with its own words. */
-export function clientSnippets(
-  issued: Pick<IssuedKey, 'name' | 'key'>,
-  { graphql, mcp }: { graphql: string; mcp: string },
-): { id: string; label: string; title: string; text: string }[] {
-  const name = clientName(issued.name);
-  const bearer = `Bearer ${issued.key}`;
-  return [
-    {
-      id: 'claude-code',
-      label: 'Claude Code',
-      title: 'Run in a terminal',
-      text: `claude mcp add --transport http ${name} ${mcp} --header "Authorization: ${bearer}"`,
-    },
-    {
-      id: 'json',
-      label: 'JSON config',
-      title: 'Add to the client’s MCP servers',
-      text: JSON.stringify({ mcpServers: { [name]: { type: 'http', url: mcp, headers: { Authorization: bearer } } } }, null, 2),
-    },
-    {
-      id: 'curl',
-      label: 'curl',
-      title: 'One GraphQL request',
-      text: `curl ${graphql} -H "Authorization: ${bearer}" -H "Content-Type: application/json" -d '{"query":"{ __typename }"}'`,
-    },
-  ];
-}
-
 /**
  * settings-11's tabs over a code block: one ready-to-paste block per client,
  * each with its copy button. Each holds the key, so copying one counts as
@@ -469,14 +423,14 @@ function ConnectClient({
   where: { graphql: string; mcp: string };
   onCopied: () => void;
 }): ReactElement {
-  const snippets = clientSnippets(issued, where);
+  const snippets = clientSnippets({ mode: 'key', ...where, key: issued.key, keyName: issued.name });
   const [shown, setShown] = useState(snippets[0]!.id);
   const snippet = snippets.find((entry) => entry.id === shown) ?? snippets[0]!;
   return (
     <div className="flex min-w-0 flex-col gap-3" data-testid="key-clients">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm font-medium text-foreground">Connect an AI client</p>
-        <Tabs value={shown} onValueChange={(value) => setShown(String(value))}>
+        <Tabs value={shown} onValueChange={(value) => setShown(value as typeof shown)}>
           <TabsList aria-label="Client">
             {snippets.map((entry) => (
               <TabsTrigger key={entry.id} value={entry.id} className="px-2.5" data-testid={`key-client-${entry.id}`}>
@@ -486,17 +440,15 @@ function ConnectClient({
           </TabsList>
         </Tabs>
       </div>
-      <CodeBlock size="sm" className="bg-background">
-        <CodeBlockHeader>
-          <CodeBlockTitle>{snippet.title}</CodeBlockTitle>
-          <CodeBlockActions>
-            <CodeBlockCopyButton value={snippet.text} onClick={onCopied} data-testid="key-client-copy" />
-          </CodeBlockActions>
-        </CodeBlockHeader>
-        <CodeBlockContent wrap data-testid="key-client-snippet">
-          {snippet.text}
-        </CodeBlockContent>
-      </CodeBlock>
+      <ClientSnippetBlock
+        snippet={snippet}
+        size="sm"
+        wrap
+        className="bg-background"
+        onCopied={onCopied}
+        copyTestId="key-client-copy"
+        testId="key-client-snippet"
+      />
     </div>
   );
 }

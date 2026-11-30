@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
-import { AccessKeysCard, clientName, clientSnippets, keyLifecycle } from './account-connections';
+import { AccessKeysCard, keyLifecycle } from './account-connections';
+import { clientName, clientSnippets } from '../panel/client-snippets';
 import { AuthProvider } from '../auth/auth-context';
 import type { AuthTransport } from '../auth/session';
 import { json, stubEngine, type Answer } from '../test-engine';
@@ -64,19 +65,23 @@ describe('connecting an AI client with a key just issued', () => {
     expect(clientName('Nightly report')).toBe('nightly-report');
     expect(clientName('  Claude — Ada’s laptop! ')).toBe('claude-ada-s-laptop');
     expect(clientName('🙂')).toBe('donat');
-    const [code, config, curl] = clientSnippets(
-      { name: 'Nightly report', key: 'eyJ.k' },
-      { graphql: 'https://d.example/v1/graphql', mcp: 'https://d.example/mcp' },
-    );
-    expect(code!.text).toBe(
+    const snippets = clientSnippets({
+      mode: 'key',
+      keyName: 'Nightly report',
+      key: 'eyJ.k',
+      graphql: 'https://d.example/v1/graphql',
+      mcp: 'https://d.example/mcp',
+    });
+    const text = (id: string) => snippets.find((entry) => entry.id === id)!.text;
+    expect(text('claude-code')).toBe(
       'claude mcp add --transport http nightly-report https://d.example/mcp --header "Authorization: Bearer eyJ.k"',
     );
-    expect(JSON.parse(config!.text)).toEqual({
+    expect(JSON.parse(text('other'))).toEqual({
       mcpServers: {
         'nightly-report': { type: 'http', url: 'https://d.example/mcp', headers: { Authorization: 'Bearer eyJ.k' } },
       },
     });
-    expect(curl!.text).toContain('curl https://d.example/v1/graphql -H "Authorization: Bearer eyJ.k"');
+    expect(text('curl')).toContain('curl https://d.example/v1/graphql -H "Authorization: Bearer eyJ.k"');
   });
 
   it('offers a snippet per client, and copying one keeps the key', async () => {
@@ -101,8 +106,17 @@ describe('connecting an AI client with a key just issued', () => {
     expect(snippet()).toBe(
       `claude mcp add --transport http nightly-report ${window.location.origin}/mcp --header "Authorization: Bearer eyJ.secret.value"`,
     );
-    fireEvent.click(within(clients).getByTestId('key-client-json'));
+    // The same clients Settings › Assistants offers, from the one module.
+    expect(within(clients).getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
+      'Claude Code',
+      'Claude Desktop',
+      'Cursor',
+      'Other clients',
+      'curl',
+    ]);
+    fireEvent.click(within(clients).getByTestId('key-client-cursor'));
     await waitFor(() => expect(snippet()).toContain('"mcpServers"'));
+    expect(snippet()).toContain('Bearer eyJ.secret.value');
     fireEvent.click(within(clients).getByTestId('key-client-curl'));
     await waitFor(() => expect(snippet()).toMatch(/^curl /));
     // The dialog still says the key is shown once.

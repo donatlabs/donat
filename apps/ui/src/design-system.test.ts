@@ -129,7 +129,7 @@ describe('the design system is the only source of the look', () => {
    */
   it('names, on every screen, the design-system block it follows', () => {
     const screens = files.filter(({ path }) =>
-      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-[a-z]+\.tsx|components\/auth-card\.tsx|layout\/app-(shell|breadcrumbs)\.tsx|panel\/(page|states|presentation|table|pager|time-window|confirm|inspector|ids|when|person|refresh|provisioning|connectors-view|record-dialog|people|declared|settings-parts|settings-sign-in|settings-assistants|filters|stacked-bars|subject-calls)\.tsx)$/.test(path),
+      /^(pages\/[^/]+\.tsx|panel\/resource-(list|show|form)\.tsx|panel\/agent-[a-z]+\.tsx|components\/auth-card\.tsx|layout\/app-(shell|breadcrumbs)\.tsx|panel\/(page|states|presentation|table|pager|time-window|confirm|inspector|ids|when|person|refresh|provisioning|connectors-view|record-dialog|people|declared|settings-parts|settings-sign-in|settings-assistants|filters|stacked-bars|subject-calls|client-snippets)\.tsx)$/.test(path),
     );
     expect(screens.length).toBeGreaterThan(12);
     // The screens a review found it did not cover, by name, so a rename that
@@ -146,6 +146,7 @@ describe('the design system is the only source of the look', () => {
       'panel/filters.tsx',
       'panel/stacked-bars.tsx',
       'panel/subject-calls.tsx',
+      'panel/client-snippets.tsx',
       'pages/account-connections.tsx',
     ]) {
       expect(covered).toContain(path);

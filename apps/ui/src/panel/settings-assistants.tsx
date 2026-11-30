@@ -1,16 +1,9 @@
 import type { ReactElement } from 'react';
 import { LinkIcon } from 'lucide-react';
-import {
-  CodeBlock,
-  CodeBlockActions,
-  CodeBlockContent,
-  CodeBlockCopyButton,
-  CodeBlockHeader,
-  CodeBlockTitle,
-} from '@/components/ui/code-block';
 import { Skeleton } from '@/components/ui/skeleton';
 import { MCP_PATH } from '../data/mcp-client';
 import { ScreenTabs, useScreenView } from './agent';
+import { CLIENTS, ClientSnippetBlock, SERVER_NAME, clientSnippets, type ClientId } from './client-snippets';
 import { DeclaredIn } from './declared';
 import { CopyField, CopyableValue } from './ids';
 import { ButtonLink } from './link';
@@ -52,18 +45,6 @@ interface ProtectedResource {
   authorization_servers?: string[];
 }
 
-/** The name an assistant lists this deployment under. */
-export const SERVER_NAME = 'donat';
-
-export type Client = 'claude-code' | 'claude-desktop' | 'cursor' | 'other';
-const CLIENTS: readonly Client[] = ['claude-code', 'claude-desktop', 'cursor', 'other'];
-const CLIENT_LABELS: Record<Client, string> = {
-  'claude-code': 'Claude Code',
-  'claude-desktop': 'Claude Desktop',
-  cursor: 'Cursor',
-  other: 'Other clients',
-};
-
 /** The public address the MCP address is on: where a client looks for how to sign in. */
 function originOf(url: string): string {
   try {
@@ -71,23 +52,6 @@ function originOf(url: string): string {
   } catch {
     return window.location.origin;
   }
-}
-
-/** The snippet each client is given, for the MCP address `url`. */
-export function snippets(url: string): {
-  claudeCode: string;
-  claudeDesktop: string;
-  cursor: string;
-} {
-  return {
-    claudeCode: `claude mcp add --transport http ${SERVER_NAME} ${url}`,
-    claudeDesktop: JSON.stringify(
-      { mcpServers: { [SERVER_NAME]: { command: 'npx', args: ['-y', 'mcp-remote', url] } } },
-      null,
-      2,
-    ),
-    cursor: JSON.stringify({ mcpServers: { [SERVER_NAME]: { url } } }, null, 2),
-  };
 }
 
 export function AssistantsSettingsScreen(): ReactElement {
@@ -131,16 +95,24 @@ export function AssistantsSettingsScreen(): ReactElement {
   );
 }
 
+/** The client ids, in the shared order: the tabs and the `?client=` values. */
+const CLIENT_IDS: readonly ClientId[] = CLIENTS.map((entry) => entry.id);
+
 function Connect({ url }: { url: string }): ReactElement {
-  const [client, setClient] = useScreenView(CLIENTS, { param: 'client' });
-  const code = snippets(url);
-  const steps: Record<Client, SetupStep[]> = {
+  const [client, setClient] = useScreenView(CLIENT_IDS, { param: 'client' });
+  // The snippets every client is given to sign in, from the module the
+  // new-key dialog draws its own (with a key) from.
+  const code = Object.fromEntries(clientSnippets({ mode: 'sign-in', mcp: url }).map((entry) => [entry.id, entry])) as Record<
+    ClientId,
+    ReturnType<typeof clientSnippets>[number]
+  >;
+  const steps: Record<ClientId, SetupStep[]> = {
     'claude-code': [
       {
         key: 'add',
         title: 'Add the server',
         description: 'In a terminal, once. Add --scope user to have it in every project.',
-        children: <Snippet title="Terminal" value={code.claudeCode} />,
+        children: <ClientSnippetBlock snippet={code['claude-code']} />,
       },
       {
         key: 'sign-in',
@@ -154,7 +126,7 @@ function Connect({ url }: { url: string }): ReactElement {
         title: 'Add it to the configuration',
         description:
           'Settings → Developer → Edit Config opens claude_desktop_config.json. Merge this into it; mcp-remote, run by npx, bridges to this address.',
-        children: <Snippet title="claude_desktop_config.json" value={code.claudeDesktop} />,
+        children: <ClientSnippetBlock snippet={code['claude-desktop']} />,
       },
       {
         key: 'sign-in',
@@ -168,7 +140,7 @@ function Connect({ url }: { url: string }): ReactElement {
         key: 'add',
         title: 'Add the server',
         description: 'In ~/.cursor/mcp.json for every project, or .cursor/mcp.json in one.',
-        children: <Snippet title="mcp.json" value={code.cursor} />,
+        children: <ClientSnippetBlock snippet={code.cursor} />,
       },
       {
         key: 'sign-in',
@@ -181,7 +153,7 @@ function Connect({ url }: { url: string }): ReactElement {
         key: 'add',
         title: 'Give it the address',
         description: 'Any client that speaks MCP over Streamable HTTP connects to this one address.',
-        children: <CopyField id="assistants-other-url" label="MCP address" value={url} copyLabel="Copy the MCP address" />,
+        children: <CopyField id="assistants-other-url" label={code.other.title} value={code.other.text} copyLabel="Copy the MCP address" />,
       },
       {
         key: 'sign-in',
@@ -228,7 +200,7 @@ function Connect({ url }: { url: string }): ReactElement {
       >
         <div className="flex flex-col gap-6">
           <ScreenTabs
-            tabs={CLIENTS.map((value) => ({ value, label: CLIENT_LABELS[value] }))}
+            tabs={CLIENTS.map((entry) => ({ value: entry.id, label: entry.label }))}
             value={client}
             onChange={setClient}
             label="Clients"
@@ -248,20 +220,5 @@ function Connect({ url }: { url: string }): ReactElement {
         testId="assistants-applications-card"
       />
     </div>
-  );
-}
-
-/** A snippet to paste, with its title and a copy button. */
-function Snippet({ title, value }: { title: string; value: string }): ReactElement {
-  return (
-    <CodeBlock>
-      <CodeBlockHeader>
-        <CodeBlockTitle>{title}</CodeBlockTitle>
-        <CodeBlockActions>
-          <CodeBlockCopyButton value={value} aria-label={`Copy ${title}`} />
-        </CodeBlockActions>
-      </CodeBlockHeader>
-      <CodeBlockContent>{value}</CodeBlockContent>
-    </CodeBlock>
   );
 }

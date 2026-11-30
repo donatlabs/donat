@@ -131,6 +131,8 @@ them:
 | Figures over time | `StackedBars` (legend toggles, a click drills down), `Sparkline`, `utcDays` (`stacked-bars.tsx`): Calls' Totals, Unanswered, Numbers, the overview and a person's calls draw the one chart | workspace-2, card-10 |
 | A person's calls on their page | `SubjectCalls`, `SubjectCallsTile` (`subject-calls.tsx`): drawn only where the role reads every call (`useSharedJournal`) | workspace-2, table-1, view-4 |
 | A value made once, to copy | `CopyField` (`ids.tsx`): the invitation and sign-in link dialogs. The account page's new-key dialog keeps a field of its own that reports the copy back, because its Done asks first while nothing was copied | dialog-1, settings-8 |
+| Connecting an AI client | `CLIENTS`, `clientSnippets`, `ClientSnippetBlock` (`client-snippets.tsx`): one client list and one format per client, in two modes — signing in (Settings › Assistants) and an access key just issued (the account's new-key dialog, which adds `curl`) | settings-11 |
+| Copying with words ("Copy link") | `CopyButton` with `text` (`ids.tsx`): the same button as the bare icon beside a value; Numbers' and the agent screens' copy-link buttons | section-header-3, dialog-1 |
 | Reading one item after another | `useStepThrough` (`inspector.tsx`): `j` / `k` beside an open inspector — the sign-in journal and the approvals inbox, which steps over a call just decided | agent-8 |
 
 Words two screens say alike live in a module that is not a screen, since no
