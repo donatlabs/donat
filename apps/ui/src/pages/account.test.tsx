@@ -1,10 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
+import { MemoryRouter } from 'react-router';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { AccountScreen } from './account';
 import { AuthProvider } from '../auth/auth-context';
 import type { AuthTransport, SessionState } from '../auth/session';
+import { forgetAgentTools } from '../panel/agent';
+import { StandProvider } from '../stands/stand-context';
+import type { Stand } from '../stands/types';
 import { json, refused, signedInAs, stubEngine, type Answer } from '../test-engine';
+
+const STAND: Stand = { id: 'test', label: 'test', graphqlUrl: '/v1/graphql', role: '', resources: [] };
 
 /**
  * The account screen, for whoever the session says is signed in.
@@ -34,9 +41,18 @@ function show(session: SessionState, routes: Record<string, Answer> = {}) {
     recover: async () => false,
     signOut,
   };
+  // Inside the shell the account page has a stand and a router: its
+  // connected-accounts card asks `/mcp` which tools the role is given.
+  forgetAgentTools();
   render(
     <AuthProvider transport={transport}>
-      <AccountScreen />
+      <StandProvider stands={[STAND]}>
+        <TooltipProvider>
+          <MemoryRouter>
+            <AccountScreen />
+          </MemoryRouter>
+        </TooltipProvider>
+      </StandProvider>
     </AuthProvider>,
   );
   return { ...engine, signOut };
