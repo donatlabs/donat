@@ -104,7 +104,9 @@ export function ResourceForm({
       if (!writable(field)) continue;
       const value = values[field.name];
       if (isEmpty(value)) {
-        if (field.required) found[field.name] = `${field.label} is required.`;
+        // A write-only value is asked for when the record is made; an edit
+        // that leaves it empty keeps what was written.
+        if (field.required && !(field.writeOnly && mode !== 'create')) found[field.name] = `${field.label} is required.`;
         continue;
       }
       if (field.kind === 'email' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(value).trim())) {

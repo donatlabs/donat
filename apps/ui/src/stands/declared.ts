@@ -111,6 +111,12 @@ export interface DeclaredField {
   kind?: 'string' | 'text' | 'link' | 'number' | 'boolean' | 'dateTime' | 'email';
   /** Shown, never offered for typing: the deployment decides it. */
   readonly?: boolean;
+  /**
+   * Typed, never shown: a secret's value, a database's address. A password
+   * input in the form; never selected, listed or put on the record's page,
+   * because no role reads the column back.
+   */
+  writeOnly?: true;
   /** The engine refuses a write without it, so the form does too. */
   required?: boolean;
   /**
@@ -153,8 +159,21 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
   }
   if (!Array.isArray(c.fields) || c.fields.length === 0) return `${c.name}: no fields`;
   const names = new Set(c.fields.map((field) => field?.name));
-  for (const wanted of [c.displayField, ...(c.list ?? []), c.status?.field, ...(c.highlights ?? []), ...(c.related ?? [])]) {
+  const writeOnly = new Set(c.fields.filter((field) => field?.writeOnly === true).map((field) => field.name));
+  for (const wanted of [
+    c.displayField,
+    ...(c.list ?? []),
+    c.status?.field,
+    ...(c.highlights ?? []),
+    ...(c.related ?? []),
+    c.defaultSort?.field,
+  ]) {
     if (wanted !== undefined && !names.has(wanted)) return `${c.name}: ${wanted} is not one of its fields`;
+    // No role reads such a column back; a list or a title that asked for it
+    // would be refused by the engine on every page.
+    if (wanted !== undefined && writeOnly.has(wanted)) {
+      return `${c.name}: ${wanted} is written and never read, so it cannot be shown`;
+    }
   }
   for (const field of c.fields) {
     if (field?.to !== undefined && !earlier.includes(field.to)) {
@@ -201,7 +220,9 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
       // `row.id` whatever the resource calls its key.
       selectFields: [
         ...(idField !== 'id' ? [`id: ${idField}`] : []),
-        ...Array.from(new Set([idField, ...config.fields.map((field) => field.name)])),
+        ...Array.from(
+          new Set([idField, ...config.fields.filter((field) => !field.writeOnly).map((field) => field.name)]),
+        ),
       ],
       updatableFields: writable,
       orderByField: config.defaultSort?.field ?? idField,
@@ -321,7 +342,12 @@ export function declaredDefinitionOptions(config: DeclaredResourceConfig) {
                   ? f.email(common)
                   : field.kind === 'text'
                     ? f.textarea(common)
-                    : field.kind === 'link'
+                    : field.writeOnly
+                      ? f.string({
+                          ...common,
+                          meta: { ...(field.options ? { options: field.options } : {}), kind: 'secret', writeOnly: true },
+                        })
+                      : field.kind === 'link'
                       ? f.string({ ...common, meta: { ...(field.options ? { options: field.options } : {}), kind: 'link' } })
                       : f.string(common);
       }

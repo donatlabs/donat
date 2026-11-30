@@ -58,6 +58,11 @@ export interface FieldMeta {
    * in 3 days", "Expired yesterday" — with the moment itself in its tooltip.
    */
   expiry?: boolean;
+  /**
+   * Written and never read back (`meta: { writeOnly: true }`): typed in a
+   * form, never on a record's page or in a list, required only to create.
+   */
+  writeOnly?: boolean;
   /** Hides the field for a record or a form state it does not apply to. */
   isVisible: (values: Record<string, unknown> | undefined) => boolean;
   /** The field's own rule: a sentence when the value is refused, else null. */
@@ -69,7 +74,7 @@ interface RawField {
   label?: string;
   system?: boolean;
   visible?: unknown;
-  meta?: { to?: unknown; kind?: unknown; options?: unknown; expiry?: unknown };
+  meta?: { to?: unknown; kind?: unknown; options?: unknown; expiry?: unknown; writeOnly?: unknown };
   opts?: {
     description?: unknown;
     required?: unknown;
@@ -127,6 +132,7 @@ export function fieldMeta(name: string, raw: RawField): FieldMeta {
     to,
     options: optionsOf(raw),
     ...(raw.meta?.expiry === true ? { expiry: true } : {}),
+    ...((raw.meta as { writeOnly?: unknown } | undefined)?.writeOnly === true ? { writeOnly: true } : {}),
     isVisible: (values) =>
       raw.visible === undefined
         ? true

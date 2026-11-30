@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { standFromConfig, standsFromEnv } from './config';
-import { actionVariables, declaredDefinitionOptions, declaredResource, type DeclaredAction } from './declared';
+import { actionVariables, declaredDefinitionOptions, declaredResource, declaredResourceProblem, type DeclaredAction } from './declared';
 import { invitationLink, looksLikeAnAddress } from './people';
 import { fieldMeta } from '../panel/resource-meta';
 
@@ -336,6 +336,28 @@ describe('resources a stand declares', () => {
     >;
     expect(drawn.checkout_url.meta).toEqual({ kind: 'link' });
     expect(fieldMeta('checkout_url', drawn.checkout_url as never).kind).toBe('link');
+    // A value that is written and never read back (a secret's value, a
+    // database's address): typed in the form as a password, never queried.
+    const secrets = declaredResource({
+      name: 'secrets',
+      table: 'org_secret',
+      label: { single: 'Secret', plural: 'Secrets' },
+      fields: [
+        { name: 'name', label: 'Name', required: true },
+        { name: 'value', label: 'Value', required: true, writeOnly: true },
+      ],
+    });
+    expect(secrets.mapping.selectFields).not.toContain('value');
+    expect(secrets.mapping.updatableFields).toContain('value');
+    const secretFields = declaredDefinitionOptions({
+      name: 'secrets',
+      table: 'org_secret',
+      label: { single: 'Secret', plural: 'Secrets' },
+      fields: [{ name: 'value', label: 'Value', writeOnly: true }],
+    }).fields({ string: (options: unknown) => ({ kind: 'string', ...(options as object) }) }) as Record<string, unknown>;
+    const value = fieldMeta('value', secretFields.value as never);
+    expect(value.kind).toBe('secret');
+    expect(value.writeOnly).toBe(true);
     // A status badge says its value in the field's declared words, as the
     // field's cell does, and so do the list's status filters.
     const tracked = declaredResource({
@@ -380,6 +402,24 @@ describe('resources a stand declares', () => {
     expect(stand.resources[0].presentation?.related).toBeUndefined();
     // The key arrives as `id` too, so a relation to a person resolves to the row.
     expect(stand.resources[0].mapping.selectFields.slice(0, 2)).toEqual(['id: user_id', 'user_id']);
+  });
+
+  it('refuses a write-only field anywhere a value is read back', () => {
+    const base = {
+      name: 'connections',
+      table: 'database_connection',
+      label: { single: 'Connection', plural: 'Connections' },
+      fields: [
+        { name: 'name', label: 'Name' },
+        { name: 'url', label: 'Address', writeOnly: true },
+      ],
+    };
+    expect(declaredResourceProblem(base)).toBeNull();
+    expect(declaredResourceProblem({ ...base, list: ['name', 'url'] })).toContain('url is written and never read');
+    expect(declaredResourceProblem({ ...base, displayField: 'url' })).toContain('url is written and never read');
+    expect(
+      declaredResourceProblem({ ...base, highlights: ['url'] }),
+    ).toContain('url is written and never read');
   });
 
   it('refuses a name taken twice, a name the people screens hold, a column that is not one, and a prototype key', () => {

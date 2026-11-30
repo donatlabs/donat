@@ -162,7 +162,9 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   // those fields for the list and the record alike. They stay in the form.
   const covered = new Set(status ? (presentation.status?.covers ?? []) : []);
   // A long text keeps its lines on the page's width (`LongText`), not in a details row.
-  const detailFields = fields.filter((field) => !covered.has(field.name) && field.kind !== 'text');
+  const detailFields = fields.filter(
+    (field) => !covered.has(field.name) && field.kind !== 'text' && !field.writeOnly,
+  );
   const longTexts = fields.filter(
     (field) =>
       field.kind === 'text' &&
