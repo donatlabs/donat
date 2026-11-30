@@ -11,6 +11,10 @@
 //! roles, its published tools, the engine's error codes — and never carry a
 //! person, a tenant or anything a caller typed.
 //!
+//! The same counts are pushed over OTLP when the deployment names a
+//! collector (`crate::otlp`, ADR operations/013); this module is what both
+//! read.
+//!
 //! The metric names, the counter/histogram split and the latency buckets
 //! follow the reference listed in `THIRD_PARTY_NOTICES.md`.
 
@@ -27,12 +31,13 @@ pub const LATENCY_BUCKETS: [f64; 14] = [
 /// The environment variable naming the port `/metrics` is served on.
 pub const METRICS_PORT_VARIABLE: &str = "DONAT_METRICS_PORT";
 
-#[derive(Debug, Default)]
-struct Histogram {
-    /// One count per bucket, cumulative only when rendered.
-    counts: [u64; LATENCY_BUCKETS.len()],
-    sum: f64,
-    count: u64,
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Histogram {
+    /// One count per bucket, cumulative only when rendered. A duration above
+    /// the last bound is in `count` and in no bucket.
+    pub(crate) counts: [u64; LATENCY_BUCKETS.len()],
+    pub(crate) sum: f64,
+    pub(crate) count: u64,
 }
 
 impl Histogram {
@@ -45,21 +50,71 @@ impl Histogram {
     }
 }
 
-#[derive(Debug, Default)]
-struct Registry {
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Registry {
     /// `(surface, role, status)` → calls.
-    requests: BTreeMap<(String, String, String), u64>,
+    pub(crate) requests: BTreeMap<(String, String, String), u64>,
     /// `(surface, role, error_code)` → calls not answered.
-    failures: BTreeMap<(String, String, String), u64>,
+    pub(crate) failures: BTreeMap<(String, String, String), u64>,
     /// `surface` → durations.
-    durations: BTreeMap<String, Histogram>,
+    pub(crate) durations: BTreeMap<String, Histogram>,
     /// `(tool, status)` → MCP tool calls.
-    tools: BTreeMap<(String, String), u64>,
+    pub(crate) tools: BTreeMap<(String, String), u64>,
+    /// `signal` (`metrics`, `traces`) → pushes to the OTLP collector that
+    /// failed (ADR operations/013).
+    pub(crate) export_failures: BTreeMap<String, u64>,
+    /// `reason` (`queue_full`, `export_failed`) → spans that never reached
+    /// the collector.
+    pub(crate) spans_dropped: BTreeMap<String, u64>,
 }
 
 fn registry() -> &'static Mutex<Registry> {
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
+    REGISTRY.get_or_init(|| {
+        // The counts are cumulative from here: the OTLP push names this as
+        // every series' start.
+        let _ = started_unix_nano();
+        Mutex::new(Registry::default())
+    })
+}
+
+/// When this process began counting, in nanoseconds since the Unix epoch.
+pub fn started_unix_nano() -> u64 {
+    static STARTED: OnceLock<u64> = OnceLock::new();
+    *STARTED.get_or_init(unix_nano_now)
+}
+
+/// Now, in nanoseconds since the Unix epoch.
+pub fn unix_nano_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Everything counted so far, copied out of the lock.
+pub(crate) fn snapshot() -> Registry {
+    match registry().lock() {
+        Ok(registry) => registry.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Count one push to the OTLP collector that failed.
+pub fn count_export_failure(signal: &str) {
+    if let Ok(mut registry) = registry().lock() {
+        *registry.export_failures.entry(signal.into()).or_default() += 1;
+    }
+}
+
+/// Count spans that will never reach the collector, and why.
+pub fn count_dropped_spans(reason: &str, spans: u64) {
+    if spans == 0 {
+        return;
+    }
+    if let Ok(mut registry) = registry().lock() {
+        *registry.spans_dropped.entry(reason.into()).or_default() += spans;
+    }
 }
 
 /// One call, as it is counted.
@@ -181,6 +236,34 @@ pub fn render() -> String {
             label(tool),
             label(status)
         );
+    }
+    // The exporter's own counts, only once there is something to say: a
+    // deployment that pushes nothing serves the text it always did.
+    if !registry.export_failures.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP donat_otlp_export_failures_total Pushes to the OTLP collector that failed, by signal.\n# TYPE donat_otlp_export_failures_total counter"
+        );
+        for (signal, count) in &registry.export_failures {
+            let _ = writeln!(
+                out,
+                "donat_otlp_export_failures_total{{signal=\"{}\"}} {count}",
+                label(signal)
+            );
+        }
+    }
+    if !registry.spans_dropped.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP donat_otlp_spans_dropped_total Spans that never reached the OTLP collector, by reason.\n# TYPE donat_otlp_spans_dropped_total counter"
+        );
+        for (reason, count) in &registry.spans_dropped {
+            let _ = writeln!(
+                out,
+                "donat_otlp_spans_dropped_total{{reason=\"{}\"}} {count}",
+                label(reason)
+            );
+        }
     }
     out
 }

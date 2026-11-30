@@ -29,6 +29,7 @@ pub mod local;
 pub mod mcp;
 pub mod memory_cli;
 pub mod migrate;
+pub mod otlp;
 pub mod panel;
 pub mod pgtls;
 pub mod processes;

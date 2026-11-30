@@ -273,6 +273,23 @@
         }
       }
     },
+    "otlp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": { "type": "string" },
+        "headersSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "key": { "type": "string", "minLength": 1 }
+          }
+        },
+        "serviceName": { "type": "string", "minLength": 1 },
+        "intervalSeconds": { "type": "integer", "minimum": 1 }
+      }
+    },
     "autoscaling": {
       "type": "object",
       "additionalProperties": false,
