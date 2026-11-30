@@ -262,6 +262,35 @@ is no admin role to fall back on.**
 runs as. If it is unset, such a request is rejected with
 `x-donat-role header is required`.
 
+## A database that already exists: `donat introspect`
+
+When the person says "we already keep customers and orders in our
+Postgres", do not retype its tables. Declare the database as a source of its
+own, with its URL from an environment variable and a tables file:
+
+```yaml
+# databases/databases.yaml
+- name: crm
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: APP_CRM_DATABASE_URL
+  tables: "!include crm/tables/tables.yaml"
+```
+
+Then run `donat introspect --metadata-dir metadata --source crm --summary
+crm.json`. It writes one file per table, with its relationships from the
+foreign keys and **no permissions**, and appends the `!include` lines. A
+second run writes only what is new; `--check` writes nothing and lists the
+drift. Read `crm.json` (columns, keys, comments, row estimates) and propose,
+in the person's words, what each role may see. Then write those permissions
+and the test beside each table yourself: until you do, every role is refused.
+
+Never write a migration for a source like this. Its schema belongs to the
+company that runs it, and `donat migrate` runs against the engine's own
+database only.
+
 ## Checklist for a new table
 
 1. Migration exists, with the constraints and indexes the filters will need.

@@ -162,6 +162,13 @@ jobs:
         run: |
           python3 scripts/check_skill_triggers.py --self-test
           python3 scripts/check_skill_triggers.py
+      # An assistant with no plugin support (a chat in a browser) is sent to
+      # llms.txt; it lists the skills from their own front matter, so a skill
+      # added or re-described without it would send the assistant astray.
+      - name: llms.txt lists every skill as it is
+        run: |
+          python3 scripts/check_llms_txt.py --self-test
+          python3 scripts/check_llms_txt.py
       # The durable Process journals, the command claim ledger and catalog
       # introspection are all contracts against a real database, so their
       # tests need one. They live in the ordinary crates rather than in the

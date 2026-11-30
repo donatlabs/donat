@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { CLIENTS, SERVER_NAME } from './client-snippets';
 import { AssistantsSettingsScreen } from './settings-assistants';
+import { GUIDE_URL, OPEN_IN, STARTER_PROMPTS } from './starter-prompts';
 import { json, stubEngine, type Answer } from '../test-engine';
 
 /**
@@ -86,6 +87,42 @@ describe('AssistantsSettingsScreen', () => {
     expect(within(screen.getByTestId('assistants-endpoint')).getByText('Off')).toBeTruthy();
     expect(screen.queryByTestId('assistants-setup')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('offers the prompts that send any assistant to the guide first, connected or not', async () => {
+    for (const routes of [ON, {}]) {
+      show(routes);
+      const card = await screen.findByTestId('assistants-prompts');
+      expect(card.textContent).toContain(GUIDE_URL);
+      for (const prompt of STARTER_PROMPTS) {
+        const block = within(card).getByTestId(`assistants-prompt-${prompt.id}`);
+        expect(block.textContent).toBe(prompt.text);
+        expect(prompt.text.startsWith(`Read ${GUIDE_URL} and follow it.`)).toBe(true);
+        expect(within(card).getByTestId(`assistants-prompt-copy-${prompt.id}`)).toBeTruthy();
+        for (const assistant of OPEN_IN) {
+          const link = within(card).getByTestId(`assistants-prompt-open-${assistant.id}-${prompt.id}`) as HTMLAnchorElement;
+          const opened = new globalThis.URL(link.href);
+          expect(opened.searchParams.get('q')).toBe(prompt.text);
+          expect(link.target).toBe('_blank');
+        }
+      }
+      document.body.innerHTML = '';
+    }
+  });
+
+  it('never asks an assistant to change the database: a schema change is proposed, not written', () => {
+    for (const prompt of STARTER_PROMPTS) {
+      expect(prompt.text).not.toMatch(/write (the )?migrations?\b/i);
+      expect(prompt.text).toMatch(/Do not (change|write a migration)/);
+    }
+  });
+
+  it('never puts an address, a key or a password into a prompt', () => {
+    for (const prompt of STARTER_PROMPTS) {
+      const withoutGuide = prompt.text.replaceAll(GUIDE_URL, '');
+      expect(withoutGuide).not.toMatch(/https?:\/\//);
+      expect(withoutGuide).not.toMatch(/Bearer|postgres(ql)?:\/\//i);
+    }
   });
 
   it('says what went wrong when the engine cannot be read', async () => {

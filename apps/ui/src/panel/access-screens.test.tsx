@@ -124,6 +124,8 @@ function mount(
         });
       }
       if (url.includes('/auth/providers')) return json({ password: true, signup: false, sso: [] });
+      // No assistant can sign in here, so the sidebar offers no assistant step.
+      if (url.startsWith('/.well-known/')) return new Response('', { status: 404 });
       if (url === '/mcp') {
         const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string; params?: { name: string; arguments?: Record<string, unknown> } };
         const answer = (result: unknown) => json({ jsonrpc: '2.0', id: rpc.id, result });

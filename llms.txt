@@ -1,0 +1,56 @@
+# donat
+
+> donat is an open-source engine that turns declarations into a working
+> business application: tables, per-role permissions, rules, commands, durable
+> processes, integrations, and the GraphQL, REST and MCP surfaces over them.
+> Everything is SQL migrations and YAML files. Nobody writes application code.
+
+Its documentation is a set of skills, one per kind of declaration, listed
+below. An assistant asked to build or change an application on donat starts
+with the onboarding instruction.
+
+## Start
+
+- [Onboarding instruction](https://raw.githubusercontent.com/donatlabs/donat/main/onboarding.md): how an assistant
+  builds on donat with a person: the work, the checks, an existing database,
+  the rules
+
+## Sources
+
+- [Repository](https://github.com/donatlabs/donat): source code, issues and
+  releases
+- [Petshop](https://github.com/donatlabs/donat/tree/main/examples/petshop): a whole store built only from
+  declarations, tests included
+- [Petshop over MCP](https://github.com/donatlabs/donat/tree/main/examples/petshop-mcp): the same store
+  served to assistants
+- [Everything in one file](https://donatlabs.github.io/donat/llms-full.txt):
+  this page, the onboarding instruction and every skill
+
+## Skills
+
+- [add-command](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/add-command/SKILL.md): Use when the user runs /donat:add-command, or asks to add a domain command, transactional operation or guarded multi-write to a donat application — produces the steps, rule guards, idempotency key and any process effect.
+- [add-process](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/add-process/SKILL.md): Use when the user runs /donat:add-process, or asks to add a durable process, long-running flow, saga or workflow to a donat application — produces states, connector requests, waits, timers, branching and terminals.
+- [add-table](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/add-table/SKILL.md): Use when the user runs /donat:add-table, or asks to add a table, entity or per-role permissions to a donat application — produces the migration, the tracking file, relationships, permissions and validators.
+- [declaring-not-coding](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/declaring-not-coding/SKILL.md): Use on every donat build task. Every requirement becomes a declaration in a migration or in metadata - never a script, service, trigger or client-side check. Name the primitive before writing; escalate rather than improvise.
+- [donat-api-surfaces](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-api-surfaces/SKILL.md): Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), making an agent's call wait for a person's approval or letting it preview a change, keeping a journal of who called what and counting calls per person, team and tool, showing the owners which questions the assistant could not answer, or deciding which surfaces to mount.
+- [donat-app-architecture](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-app-architecture/SKILL.md): Use when starting work on a donat application, deciding whether a rule belongs in a SQL migration or in YAML metadata, or reading an unfamiliar metadata directory. Start here before the other donat skills.
+- [donat-authentication](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-authentication/SKILL.md): Use when an application needs login, users, passwords, registration, invitations or single sign-on. donat signs people in itself - a password or a provider's word, a row per person, one declared role per session - and can also verify another issuer's tokens. Get the first user, the role and the user id right.
+- [donat-automation](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-automation/SKILL.md): Use when something must happen on a schedule, when a row changes, or when an outside system calls in - cron triggers, event triggers, verified inbound webhooks and actions, and which of them need no receiver at all.
+- [donat-commands](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-commands/SKILL.md): Use when a donat domain operation needs more than one write, a guard at write time, or safety under retry — anything a plain CRUD mutation cannot express.
+- [donat-connectors](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-connectors/SKILL.md): Use when a donat process must call an external HTTP provider, or when a provider call is duplicating, timing out ambiguously, or leaking credentials into logs.
+- [donat-deploy-and-verify](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-deploy-and-verify/SKILL.md): Use when setting up a local donat stand, wiring CI, deploying, writing tests for a donat app, or diagnosing an empty result, a rejected request or a parked process.
+- [donat-embedded-go](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-embedded-go/SKILL.md): Use when the donat engine runs inside a Go program rather than as a standalone server, or when something cannot be declared and needs an in-process Go function instead of a webhook service.
+- [donat-file-attachments](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-file-attachments/SKILL.md): Use when a record in a donat application needs an avatar, document or image, or when uploads are lost, left unclaimed, or readable more widely than intended.
+- [donat-multitenancy](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-multitenancy/SKILL.md): Use when an application serves more than one customer organisation - declaring tenancy.yaml, per-tenant isolation, in-tenant grants (iam.yaml), plan ceilings (quotas.yaml), or composing a platform layer over a domain with extends.
+- [donat-platform-ui](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-platform-ui/SKILL.md): Use when someone needs screens over a donat application - the platform its users and operators work in. Build it as TypeScript resource configs, not components; the config is derived from the metadata you already wrote.
+- [donat-processes](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-processes/SKILL.md): Use when a donat operation spans more than one transaction, waits on a human, timer or provider, must compensate a partial failure, or must survive an engine restart.
+- [donat-rules](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-rules/SKILL.md): Use when writing a guard a donat command or process will assert, normalising a provider value into a typed state, or replacing branching logic with a decision table.
+- [donat-schema-and-migrations](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-schema-and-migrations/SKILL.md): Use when adding or changing tables, columns, constraints or indexes in a donat application, or when a command needs a database constraint to stay correct under concurrency.
+- [donat-tables-and-permissions](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-tables-and-permissions/SKILL.md): Use when declaring a table to donat, granting a role access, writing a row filter or check, or debugging why rows are invisible or a write is refused.
+- [donat-validators](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/donat-validators/SKILL.md): Use when a value rule in donat must bind one role rather than every writer, when different conditions need different error messages, or when a validator will not compile at deploy time.
+- [new-app](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/new-app/SKILL.md): Use when the user runs /donat:new-app, or asks to scaffold, bootstrap or start a new donat application — produces migrations, a metadata directory, a first table with per-role permissions, and a compose stand.
+- [review-metadata](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/review-metadata/SKILL.md): Use when the user runs /donat:review-metadata, or asks to review, audit or check a donat metadata directory — finds permission holes, constraints in the wrong layer, unbounded steps and unreachable process branches.
+- [set-goal](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/set-goal/SKILL.md): Use when the user runs /donat:set-goal, or at the start of a piece of donat work, to fix what "done" means in one sentence. Once fixed, drive toward it and stop asking at every step.
+- [using-analytics-mode](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/using-analytics-mode/SKILL.md): Use when working on a donat application with someone who owns the domain but not the codebase - a founder, analyst, PM or ops lead. Talk like a helpful colleague, keep it short, write the schema and metadata yourself.
+- [using-donat](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/using-donat/SKILL.md): Use at the start of any conversation about a donat application - establishes the working mode (analytics or tech), routes to the right donat skills, and requires invoking them before any answer.
+- [using-tech-mode](https://raw.githubusercontent.com/donatlabs/donat/main/plugins/donat/skills/using-tech-mode/SKILL.md): Use when working on a donat application with someone who reads the diff and runs the commands. Show files, commands and real output; verify with a refused request, not an assertion.

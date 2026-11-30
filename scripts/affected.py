@@ -93,6 +93,8 @@ ENGINE_INPUTS = {
     # is how the Go jobs build the wasm core, and the test-module check reads
     # it for `--test` names.
     "plugins/": {"checks"},
+    "llms.txt": {"checks"},
+    "onboarding.md": {"checks"},
     "scripts/check_": {"checks"},
     "scripts/vendor/": {"checks"},
     "Makefile": {"checks", "wasm", "lending"},

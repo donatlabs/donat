@@ -4027,6 +4027,7 @@ mod tests {
             "file_attachments",
             "graphql_mutations",
             "graphql_queries",
+            "introspect",
             "introspection_descriptions",
             "invoke_triggers",
             "jwk",

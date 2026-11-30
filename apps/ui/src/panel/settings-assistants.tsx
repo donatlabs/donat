@@ -1,5 +1,8 @@
-import type { ReactElement } from 'react';
-import { LinkIcon } from 'lucide-react';
+import { useEffect, useRef, type ReactElement } from 'react';
+import { ExternalLinkIcon, LinkIcon } from 'lucide-react';
+import { useLocation } from 'react-router';
+import { buttonVariants } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
 import { MCP_PATH } from '../data/mcp-client';
 import { ScreenTabs, useScreenView } from './agent';
@@ -9,6 +12,7 @@ import { CopyField, CopyableValue } from './ids';
 import { ButtonLink } from './link';
 import { Page, PageHeader, SectionCard } from './page';
 import { StatusBadge } from './presentation';
+import { GUIDE_URL, OPEN_IN, STARTER_PROMPTS } from './starter-prompts';
 import { Steps, usePublicDocument, type SetupStep } from './settings-parts';
 import { ErrorState, RetryButton } from './states';
 
@@ -27,6 +31,12 @@ import { ErrorState, RetryButton } from './states';
  * work. Nothing is configured from here: which tools a role is given is
  * `mcp.yaml`, and an assistant acts as the person who approved it, with
  * their role, and nothing more.
+ *
+ * Below the setup, "Start with a prompt": the sentences to paste into any
+ * assistant, connected or not, that send it to the onboarding instruction first
+ * (`starter-prompts.ts`), each in the same settings-11 code block as a
+ * client's snippet, with "Open in Claude" and "Open in ChatGPT" beside its
+ * copy button, as documentation sites offer them.
  */
 
 const TITLE = 'Assistants';
@@ -91,7 +101,66 @@ export function AssistantsSettingsScreen(): ReactElement {
       ) : (
         <Connect url={resource.data.resource || new URL(MCP_PATH, window.location.origin).href} />
       )}
+      <StartWithAPrompt />
     </Page>
+  );
+}
+
+/**
+ * The sentences that start an assistant on donat. They need no connection:
+ * a chat in a browser reads the onboarding instruction and works from what the person pastes
+ * back, and a connected one also reads this deployment over MCP.
+ */
+function StartWithAPrompt(): ReactElement {
+  const { hash } = useLocation();
+  const card = useRef<HTMLDivElement>(null);
+  // The sidebar's "Ask your assistant something" opens this card.
+  useEffect(() => {
+    if (hash === '#prompts') card.current?.scrollIntoView({ block: 'start' });
+  }, [hash]);
+  return (
+    <div ref={card} id="prompts" className="scroll-mt-6">
+    
+    <SectionCard
+      title="Start with a prompt"
+      description={
+        <>
+          Open one in Claude or ChatGPT, or copy it into any assistant. It reads the onboarding instruction first
+          ({GUIDE_URL}): how the work is done and checked, and where the documentation is. Fill in the part in angle
+          brackets.
+        </>
+      }
+      testId="assistants-prompts"
+    >
+      <div className="flex flex-col gap-4">
+        {STARTER_PROMPTS.map((prompt) => (
+          <div key={prompt.id} className="flex flex-col gap-2">
+            <ClientSnippetBlock
+              snippet={prompt}
+              wrap
+              copyTestId={`assistants-prompt-copy-${prompt.id}`}
+              testId={`assistants-prompt-${prompt.id}`}
+            />
+            <div className="flex flex-wrap gap-2">
+              {OPEN_IN.map((assistant) => (
+                <a
+                  key={assistant.id}
+                  href={assistant.href(prompt.text)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={cn(buttonVariants({ variant: 'outline', size: 'sm' }))}
+                  data-testid={`assistants-prompt-open-${assistant.id}-${prompt.id}`}
+                >
+                  {assistant.label}
+                  <ExternalLinkIcon aria-hidden />
+                </a>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </SectionCard>
+    </div>
   );
 }
 

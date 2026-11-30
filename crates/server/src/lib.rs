@@ -22,6 +22,7 @@ pub mod events;
 pub mod files;
 pub mod gql;
 pub mod help;
+pub mod introspect;
 pub mod invoke;
 pub mod journal;
 pub mod jwt;

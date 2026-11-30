@@ -161,7 +161,7 @@ const SCREENS = [
   ['117-account-connected-accounts', 'Account: connected accounts (staff)', 'A section card of the account block (account-1): the person’s accounts at servers and apps, not connected first, each with Manage.', 'shell'],
   ['118-provisioning-steps', 'Provisioning: the steps (operator)', 'settings-11 with its numbered steps opened: declare it, issue the provider’s key, give it the URL.', 'shell'],
   ['119-provisioning-activity', 'Provisioning: recent activity (operator)', 'workspace-2’s tiles over the provider’s SCIM calls of the last 30 days, each operation a way into its calls.', 'shell'],
-  ['120-settings-assistants', 'Settings: Assistants, Claude Code (operator)', 'settings-11: the MCP endpoint, then one client per tab, each a numbered setup.', 'shell'],
+  ['120-settings-assistants', 'Settings: Assistants, Claude Code (operator)', 'settings-11: the MCP endpoint, one client per tab with a numbered setup, then the prompts to paste into any assistant.', 'shell'],
   ['121-settings-assistants-desktop', 'Settings: Assistants, Claude Desktop', 'The same card on its Claude Desktop tab.', 'shell'],
   ['122-settings-assistants-cursor', 'Settings: Assistants, Cursor', 'The same card on its Cursor tab.', 'shell'],
   ['123-settings-assistants-other', 'Settings: Assistants, other clients', 'The same card on its Other clients tab.', 'shell'],
@@ -726,10 +726,22 @@ for (const theme of ['light', 'dark']) {
   await p.locator('table').getByRole('link', { name: /staff@example\.com/i }).first().click();
   await p.waitForURL(/\/users\/[^/]+$/);
   const staffPage = p.url();
-  await p.getByTestId('tab-calls').click();
-  await p.getByTestId('subject-calls-chart').waitFor();
-  await p.getByTestId('subject-calls-newest').locator('tbody tr').first().waitFor();
-  await shot(p, `${theme}-105-user-calls`, { fullPage: true });
+  // The Calls tab is offered only where the role reading people also reads
+  // everybody's calls; `up agent` gives the journal to staff and managers,
+  // not to the operator, so the walk says it was not offered rather than
+  // waiting for a tab that cannot appear.
+  const callsOffered = await p
+    .getByTestId('tab-calls')
+    .waitFor({ timeout: 5000 })
+    .then(() => true, () => false);
+  if (callsOffered) {
+    await p.getByTestId('tab-calls').click();
+    await p.getByTestId('subject-calls-chart').waitFor();
+    await p.getByTestId('subject-calls-newest').locator('tbody tr').first().waitFor();
+    await shot(p, `${theme}-105-user-calls`, { fullPage: true });
+  } else {
+    console.log(`${theme}: a person's Calls tab is not offered to the operator on this stand; 105 and 129 skipped`);
+  }
   await ctx.close();
 
   // A password an operator typed (e2e/stack.sh's firstday@example.com): the
@@ -756,10 +768,12 @@ for (const theme of ['light', 'dark']) {
   await mp.goto(`${BASE}/users`);
   await mp.getByText('ada@example.test').filter({ visible: true }).first().waitFor();
   await shot(mp, `${theme}-20-mobile-users`);
-  await mp.goto(staffPage);
-  await mp.getByTestId('tab-calls').click();
-  await mp.getByTestId('subject-calls-chart').waitFor();
-  await shot(mp, `${theme}-129-mobile-user-calls`, { fullPage: true });
+  if (callsOffered) {
+    await mp.goto(staffPage);
+    await mp.getByTestId('tab-calls').click();
+    await mp.getByTestId('subject-calls-chart').waitFor();
+    await shot(mp, `${theme}-129-mobile-user-calls`, { fullPage: true });
+  }
   // The account's keys at phone width, one opened.
   await mp.goto(`${BASE}/account`);
   await mp.getByTestId('key-open').first().click();
