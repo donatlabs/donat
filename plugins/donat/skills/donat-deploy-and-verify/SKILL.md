@@ -169,9 +169,11 @@ Where the company runs an OpenTelemetry Collector, a Datadog Agent or Grafana
 Alloy, set `DONAT_OTLP_ENDPOINT` to its OTLP/HTTP address with no path
 (`http://otel-collector:4318`; the engine adds `/v1/metrics` and `/v1/traces`).
 It pushes the counts `/metrics` serves and a span per request, with a child per
-SQL statement and outbound call, every `DONAT_OTLP_INTERVAL_SECONDS` (30) and
-once more on a stop. `DONAT_OTLP_HEADERS` is `name=value,name=value` for an
-intake's key (a value may be a `vault://`-style reference);
+SQL statement and outbound call: the counts every `DONAT_OTLP_INTERVAL_SECONDS`
+(30), the spans every 5 seconds, and both once more on a stop.
+`DONAT_OTLP_HEADERS` is `name=value,name=value` for an intake's key, values
+percent-encoded as in `OTEL_EXPORTER_OTLP_HEADERS` (`authorization=Basic%20…`;
+a value may be a `vault://`-style reference);
 `DONAT_OTLP_SERVICE_NAME` defaults to `donat`. In the chart: `otlp.endpoint`,
 `otlp.headersSecret`. A caller's `traceparent` is continued. Spans never carry
 a query, a variable, a token or a raw path, so nothing needs redacting. A

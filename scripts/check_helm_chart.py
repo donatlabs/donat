@@ -49,6 +49,9 @@ REFUSALS: list[tuple[list[str], str]] = [
     (["--set", "otlp.endpoint=http://otel-collector:4318/v1/traces"], "without a path"),
     (["--set", "otlp.headersSecret.name=otlp"], "otlp.headersSecret is set but otlp.endpoint is empty"),
     (["--set", "otlp.endpoint=http://c:4318", "--set", "otlp.intervalSeconds=0"], "intervalSeconds"),
+    # A blank endpoint is off, so headers beside it are read by nobody.
+    (["--set-string", "otlp.endpoint=  ", "--set", "otlp.headersSecret.name=otlp"],
+     "otlp.headersSecret is set but otlp.endpoint is empty"),
     (["--set", "livenessProbe.httpGet.path=/readyz"], "livenessProbe points at /readyz"),
     (["--set", "readinessProbe.httpGet.path=/healthz"], "readinessProbe must be an httpGet on /readyz"),
     (
@@ -149,6 +152,12 @@ RENDERS: list[tuple[list[str], str]] = [
     (["--set", "otlp.endpoint=http://otel-collector:4318", "--set", "otlp.headersSecret.name=otlp",
       "--show-only", "templates/deployment.yaml"],
      'name: DONAT_OTLP_HEADERS\n              valueFrom:\n                secretKeyRef:\n                  name: "otlp"\n                  key: "headers"'),
+    # The engine reads a scheme in any case; so does the chart.
+    (["--set", "otlp.endpoint=HTTP://otel-collector:4318", "--show-only", "templates/deployment.yaml"],
+     'value: "HTTP://otel-collector:4318"'),
+    # Headers removed with null are no headers, not a template error.
+    (["--set", "otlp.endpoint=http://otel-collector:4318", "--set", "otlp.headersSecret=null",
+      "--show-only", "templates/deployment.yaml"], "name: DONAT_OTLP_ENDPOINT"),
     # The drain finishes before SIGKILL: delay + grace + 10, which with the
     # engine's own defaults (5 + 15) is Kubernetes' default 30.
     ([], "terminationGracePeriodSeconds: 30"),
@@ -195,6 +204,11 @@ ABSENT: list[tuple[list[str], str]] = [
     ([], "DONAT_METRICS_PORT"),
     # And no push.
     ([], "DONAT_OTLP_"),
+    # A blank endpoint is off: none of the OTLP variables, so the engine does
+    # not refuse to boot on a service name without a collector.
+    (["--set-string", "otlp.endpoint=  "], "DONAT_OTLP_"),
+    (["--set", "otlp.endpoint=http://otel-collector:4318", "--set", "otlp.headersSecret=null"],
+     "DONAT_OTLP_HEADERS"),
     (["-f", "{chart}/ci/full-values.yaml", "--show-only", "templates/migrations-job.yaml"],
      "- name: DONAT_METADATA_DIR"),
 ]

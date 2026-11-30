@@ -16,7 +16,9 @@
 //!
 //! [`spawn_dropping`] starts one that records each request and then closes
 //! the connection without answering: a receiver that is broken, for a case
-//! about what the engine does when its pushes fail.
+//! about what the engine does when its pushes fail. [`spawn_silent`] records
+//! each request and never answers, holding the connection open until the
+//! sender gives up: a receiver that hangs.
 //!
 //! A test waits for a delivery with [`CronWebhook::wait_until`], which wakes
 //! on each one rather than on a clock.
@@ -97,18 +99,34 @@ impl CronWebhook {
     }
 }
 
+/// What the stub does once a request is recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// Answer by path, as the module describes.
+    ByPath,
+    /// Close the connection unanswered.
+    Drop,
+    /// Never answer; keep the connection until the sender closes it.
+    Never,
+}
+
 /// Start the stub on an ephemeral localhost port.
 pub fn spawn() -> CronWebhook {
-    spawn_answering(true)
+    spawn_answering(Answer::ByPath)
 }
 
 /// Start a stub that records each request and closes the connection without
 /// answering it.
 pub fn spawn_dropping() -> CronWebhook {
-    spawn_answering(false)
+    spawn_answering(Answer::Drop)
 }
 
-fn spawn_answering(answers: bool) -> CronWebhook {
+/// Start a stub that records each request and never answers it.
+pub fn spawn_silent() -> CronWebhook {
+    spawn_answering(Answer::Never)
+}
+
+fn spawn_answering(answer: Answer) -> CronWebhook {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind cron webhook stub");
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
@@ -144,11 +162,21 @@ fn spawn_answering(answers: bool) -> CronWebhook {
                         headers,
                     });
                     arrived.notify_all();
-                    if !answers {
-                        // Closed unanswered: the sender sees a broken
-                        // exchange, never a status.
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
-                        return;
+                    match answer {
+                        Answer::ByPath => {}
+                        Answer::Drop => {
+                            // Closed unanswered: the sender sees a broken
+                            // exchange, never a status.
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                        Answer::Never => {
+                            // Read until the sender closes: a read returns
+                            // 0 (or fails) only then.
+                            let mut sink = [0u8; 1024];
+                            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+                            return;
+                        }
                     }
                     let list = || {
                         serde_json::json!([

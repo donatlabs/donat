@@ -138,7 +138,9 @@ pub(crate) fn metrics_request(
     let mut metrics = vec![json!({
         "name": "donat_build_info",
         "description": "The engine's version.",
-        "unit": "1",
+        // No unit: a gauge of "1" is renamed `_ratio` by the collector's
+        // Prometheus translation, and this is an info metric.
+        "unit": "",
         "gauge": {
             "dataPoints": [{
                 "attributes": attributes(&[("version", env!("CARGO_PKG_VERSION"))]),
@@ -367,6 +369,7 @@ mod tests {
         assert_eq!(tools["sum"]["dataPoints"][0]["asInt"], "2");
         let build = metric(&body, "donat_build_info");
         assert_eq!(build["gauge"]["dataPoints"][0]["asInt"], "1");
+        assert_eq!(build["unit"], "", "a gauge of unit 1 becomes `_ratio`");
     }
 
     #[test]

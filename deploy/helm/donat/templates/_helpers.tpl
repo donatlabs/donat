@@ -254,10 +254,11 @@ by nobody, which the engine refuses too.
 {{- $endpoint := $otlp.endpoint | default "" | trim -}}
 {{- $headers := ($otlp.headersSecret | default dict).name | default "" -}}
 {{- if $endpoint -}}
-{{- if not (regexMatch "^https?://" $endpoint) -}}
+{{- /* Case-insensitive, as the engine's URL parser reads a scheme and a host. */ -}}
+{{- if not (regexMatch "(?i)^https?://" $endpoint) -}}
 {{- fail (printf "otlp.endpoint must be an http:// or https:// address, as http://otel-collector:4318 (got %q)" $endpoint) -}}
 {{- end -}}
-{{- if not (regexMatch "^https?://[^/?#@\\s]+/?$" $endpoint) -}}
+{{- if not (regexMatch "(?i)^https?://[^/?#@\\s]+/?$" $endpoint) -}}
 {{- fail (printf "otlp.endpoint names the collector's address without a path, user or query, as http://otel-collector:4318: the engine adds /v1/metrics and /v1/traces itself (got %q)" $endpoint) -}}
 {{- end -}}
 {{- else if $headers -}}
@@ -361,19 +362,21 @@ not finished applying.
 {{- end }}
 {{- /* In every container, so `validate` checks what `serve` will read. */ -}}
 {{- with $v.otlp }}
-{{- if .endpoint }}
+{{- /* Blank is off, exactly as the engine reads an empty variable. */ -}}
+{{- if trim (.endpoint | default "") }}
+{{- $headersSecret := .headersSecret | default dict }}
 - name: DONAT_OTLP_ENDPOINT
   value: {{ .endpoint | trim | quote }}
 - name: DONAT_OTLP_SERVICE_NAME
-  value: {{ .serviceName | quote }}
+  value: {{ .serviceName | default "donat" | quote }}
 - name: DONAT_OTLP_INTERVAL_SECONDS
-  value: {{ .intervalSeconds | int | quote }}
-{{- if .headersSecret.name }}
+  value: {{ .intervalSeconds | default 30 | int | quote }}
+{{- if $headersSecret.name }}
 - name: DONAT_OTLP_HEADERS
   valueFrom:
     secretKeyRef:
-      name: {{ .headersSecret.name | quote }}
-      key: {{ .headersSecret.key | quote }}
+      name: {{ $headersSecret.name | quote }}
+      key: {{ $headersSecret.key | default "headers" | quote }}
 {{- end }}
 {{- end }}
 {{- end }}

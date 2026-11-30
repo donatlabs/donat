@@ -3,10 +3,11 @@
 //!
 //! Off unless `DONAT_OTLP_ENDPOINT` names a collector
 //! (`http://otel-collector:4318`): the engine posts to `/v1/metrics` and
-//! `/v1/traces` under it, every `DONAT_OTLP_INTERVAL_SECONDS` (30 by
-//! default), and once more after the last request of a stop is answered.
-//! `DONAT_OTLP_HEADERS` is `name=value,name=value`, sent with every push; a
-//! value may be a secret reference (`vault://…`, `awssm://…`, …), read once
+//! `/v1/traces` under it: the counts every `DONAT_OTLP_INTERVAL_SECONDS` (30
+//! by default), the spans every five seconds or as soon as a push's worth is
+//! queued, and both once more after the last request of a stop is answered.
+//! `DONAT_OTLP_HEADERS` is `name=value,name=value`, percent-decoded, sent with
+//! every push; a value may be a secret reference (`vault://…`, `awssm://…`, …), read once
 //! at start-up as every other credential is. `DONAT_OTLP_SERVICE_NAME` is the
 //! resource's `service.name`, `donat` by default.
 //!
@@ -40,15 +41,22 @@ pub const INTERVAL_VARIABLE: &str = "DONAT_OTLP_INTERVAL_SECONDS";
 
 const DEFAULT_SERVICE_NAME: &str = "donat";
 const DEFAULT_INTERVAL_SECONDS: u64 = 30;
-/// The most spans one `/v1/traces` push carries; a tick sends as many pushes
-/// as the queue holds.
-const SPANS_PER_PUSH: usize = 512;
+/// The most spans one `/v1/traces` push carries. A full push's worth waiting
+/// wakes the exporter early.
+pub(crate) const SPANS_PER_PUSH: usize = 512;
+/// The most pushes one flush sends: what the queue can hold. A flush sends
+/// only what was queued when it began, so steady traffic cannot keep it
+/// pushing past the next metrics push.
+const MAX_PUSHES_PER_FLUSH: usize = trace::QUEUE_CAPACITY / SPANS_PER_PUSH;
+/// How long a finished span waits before it is pushed, as the OpenTelemetry
+/// batch processor's default schedule delay.
+const TRACE_FLUSH: Duration = Duration::from_secs(5);
 /// How long one push may take. A collector slower than this is down, as far
-/// as the next tick is concerned.
+/// as the next flush is concerned.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the deployment configured.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct OtlpConfig {
     /// The collector's address, with no trailing slash.
     pub endpoint: String,
@@ -57,6 +65,25 @@ pub struct OtlpConfig {
     pub headers: Vec<(String, String)>,
     pub service_name: String,
     pub interval: Duration,
+}
+
+/// Header values may be credentials: they are never printed.
+impl std::fmt::Debug for OtlpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtlpConfig")
+            .field("endpoint", &self.endpoint)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| (name.as_str(), "<redacted>"))
+                    .collect::<Vec<_>>(),
+            )
+            .field("service_name", &self.service_name)
+            .field("interval", &self.interval)
+            .finish()
+    }
 }
 
 /// The collector's address, or why `value` is not one.
@@ -87,11 +114,18 @@ pub fn parse_endpoint(value: &str) -> Result<String, String> {
             "{ENDPOINT_VARIABLE} names the collector's address without a query or fragment, {example}"
         ));
     }
-    Ok(value.trim_end_matches('/').to_string())
+    // As the URL standard spells it: scheme and host in lower case, the same
+    // address the chart's check accepts in any case.
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
-/// `name=value,name=value`, or why it is not. Values are never repeated in a
-/// refusal: one may be a credential.
+/// `name=value,name=value`, or why it is not. A value is percent-decoded, as
+/// `OTEL_EXPORTER_OTLP_HEADERS` is (`authorization=Basic%20abc`), so a comma
+/// inside one is written `%2C`.
+///
+/// A refusal names the entry by its position and repeats nothing from it but
+/// a header name that parsed: a fragment of a value split at a comma may be
+/// part of a credential.
 pub fn parse_headers(value: &str) -> Result<Vec<(String, String)>, String> {
     let mut headers = Vec::new();
     for (index, entry) in value.split(',').enumerate() {
@@ -99,22 +133,43 @@ pub fn parse_headers(value: &str) -> Result<Vec<(String, String)>, String> {
         if entry.is_empty() {
             continue;
         }
+        let position = index + 1;
         let Some((name, header_value)) = entry.split_once('=') else {
             return Err(format!(
-                "{HEADERS_VARIABLE} entry {} is not name=value; the variable is a comma-separated list, as authorization=Bearer abc,x-scope=prod",
-                index + 1
+                "{HEADERS_VARIABLE} entry {position} is not name=value; the variable is a comma-separated list, as authorization=Bearer%20abc,x-scope=prod, and a comma inside a value is written %2C"
             ));
         };
         let name = name.trim();
         if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
             return Err(format!(
-                "{HEADERS_VARIABLE} entry {} has `{name}` before '=', which is not a header name",
-                index + 1
+                "{HEADERS_VARIABLE} entry {position} has no header name before '=' (letters, digits and '-'); a comma inside a value is written %2C"
             ));
         }
-        headers.push((name.to_ascii_lowercase(), header_value.trim().to_string()));
+        let name = name.to_ascii_lowercase();
+        let decoded = percent_encoding::percent_decode_str(header_value.trim())
+            .decode_utf8()
+            .map_err(|_| {
+                format!(
+                    "{HEADERS_VARIABLE}: the value of `{name}` is not UTF-8 once percent-decoded"
+                )
+            })?;
+        headers.push((name, decoded.into_owned()));
     }
     Ok(headers)
+}
+
+/// Every value in `headers` that cannot be sent as a header, named by its
+/// header.
+fn unsendable(headers: &[(String, String)]) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|(_, value)| reqwest::header::HeaderValue::from_str(value).is_err())
+        .map(|(name, _)| {
+            format!(
+                "{HEADERS_VARIABLE}: the value of `{name}` cannot be sent as a header (a line break or other control character)"
+            )
+        })
+        .collect()
 }
 
 /// Read the configuration from `env`. `None` when no collector is named.
@@ -177,6 +232,18 @@ pub async fn resolve_headers(
     config: &mut OtlpConfig,
     env: &dyn Environment,
 ) -> Result<(), Vec<String>> {
+    // A plain value is checked now, whatever else there is to read: what
+    // `validate` passes, `serve` sends.
+    let plain: Vec<(String, String)> = config
+        .headers
+        .iter()
+        .filter(|(_, value)| !secrets::is_reference(value))
+        .cloned()
+        .collect();
+    let problems = unsendable(&plain);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
     let references: BTreeMap<String, String> = config
         .headers
         .iter()
@@ -208,14 +275,12 @@ pub async fn resolve_headers(
             *value = secret.clone();
         }
     }
-    for (name, value) in &config.headers {
-        if reqwest::header::HeaderValue::from_str(value).is_err() {
-            return Err(vec![format!(
-                "{HEADERS_VARIABLE}: the value of `{name}` cannot be sent as a header (a line break or other control character)"
-            )]);
-        }
+    let problems = unsendable(&config.headers);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
     }
-    Ok(())
 }
 
 /// What `validate` and the boot refuse: the configuration as `serve` would
@@ -303,9 +368,9 @@ impl Exporter {
         }
     }
 
-    /// Push everything counted, then every span queued. Never fails: a push
-    /// that fails is logged and counted.
-    pub async fn export(&self) {
+    /// Push everything counted. Never fails: a push that fails is logged and
+    /// counted.
+    pub async fn export_metrics(&self) {
         let registry = crate::telemetry::snapshot();
         let body = encode::metrics_request(
             &self.resource,
@@ -317,48 +382,125 @@ impl Exporter {
             crate::telemetry::count_export_failure("metrics");
             tracing::warn!(target: "donat::otlp", signal = "metrics", %reason, "the OTLP push failed");
         }
-        loop {
+    }
+
+    /// Push the spans queued when the flush began, in pushes of
+    /// [`SPANS_PER_PUSH`], stopping early when `stopping` fires between two
+    /// of them. Never fails: a push that fails is logged and counted, and its
+    /// spans are counted as dropped.
+    pub async fn export_spans(&self, stopping: Option<&CancellationToken>) {
+        for _ in 0..pushes_for(trace::queued()) {
+            if stopping.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
             let spans = trace::take(SPANS_PER_PUSH);
             if spans.is_empty() {
                 break;
             }
+            let in_flight = InFlight(spans.len() as u64);
             let body = encode::traces_request(&self.resource, &spans);
-            if let Err(reason) = self.post(&self.traces_url, &body).await {
-                crate::telemetry::count_export_failure("traces");
-                crate::telemetry::count_dropped_spans("export_failed", spans.len() as u64);
-                tracing::warn!(target: "donat::otlp", signal = "traces", spans = spans.len(), %reason, "the OTLP push failed; its spans are dropped");
-                // The collector is down: the rest wait for the next tick
-                // rather than each failing in turn now.
-                break;
-            }
-            if spans.len() < SPANS_PER_PUSH {
-                break;
+            match self.post(&self.traces_url, &body).await {
+                Ok(()) => in_flight.delivered(),
+                Err(reason) => {
+                    crate::telemetry::count_export_failure("traces");
+                    tracing::warn!(target: "donat::otlp", signal = "traces", spans = spans.len(), %reason, "the OTLP push failed; its spans are dropped");
+                    // The collector is down: the rest wait for the next flush
+                    // rather than each failing in turn now.
+                    break;
+                }
             }
         }
     }
 }
 
+/// How many pushes a flush of `queued` spans sends.
+fn pushes_for(queued: usize) -> usize {
+    queued.div_ceil(SPANS_PER_PUSH).min(MAX_PUSHES_PER_FLUSH)
+}
+
+/// Spans taken from the queue and not yet delivered: counted as dropped
+/// unless [`InFlight::delivered`] says otherwise, so a push that fails, or is
+/// abandoned when the stop cuts it off, still shows in the counts.
+struct InFlight(u64);
+
+impl InFlight {
+    fn delivered(mut self) {
+        self.0 = 0;
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        crate::telemetry::count_dropped_spans("export_failed", self.0);
+    }
+}
+
+/// How much of the drain's `grace` the last push may take: less than all of
+/// it, so a collector that accepts and never answers cannot cost a stop the
+/// whole grace, and the drain can still say it finished.
+fn final_budget(grace: Duration) -> Duration {
+    grace.saturating_mul(3) / 4
+}
+
 /// Start recording spans and pushing to the collector.
 ///
-/// The loop waits with [`crate::shutdown::idle`], so a stop does not wait out
-/// an interval. Once the stop begins it waits for `answered` — cancelled when
-/// the listener has answered the requests it held — and sends one last batch,
-/// so the spans and counts of a draining replica's last requests are kept.
-/// It is one of `workers`, so the drain's grace bounds it.
+/// Spans are pushed every [`TRACE_FLUSH`], or as soon as a full push's worth
+/// is queued; the counts every `interval`. The loop waits with
+/// [`crate::shutdown::idle`], and a flush in progress is abandoned when the
+/// stop begins. Then it waits for `answered` — cancelled when the listener has
+/// answered the requests it held — and sends one last batch, so the counts
+/// and spans of a draining replica's last requests are kept. That last batch
+/// has [`final_budget`] of `grace`: it is one of `workers`, and the drain waits
+/// for it.
 pub fn spawn(
     exporter: Arc<Exporter>,
     interval: Duration,
+    grace: Duration,
     stopping: CancellationToken,
     answered: CancellationToken,
     workers: &TaskTracker,
 ) {
     trace::enable();
     workers.spawn(async move {
-        while crate::shutdown::idle(interval, &stopping).await {
-            exporter.export().await;
+        let mut metrics_due = tokio::time::Instant::now() + interval;
+        loop {
+            let wait = metrics_due
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(TRACE_FLUSH);
+            let more = tokio::select! {
+                more = crate::shutdown::idle(wait, &stopping) => more,
+                () = trace::batch_ready() => !stopping.is_cancelled(),
+            };
+            if !more {
+                break;
+            }
+            let flushed = async {
+                // The counts first: a slow collector and a full queue cannot
+                // make them late.
+                if tokio::time::Instant::now() >= metrics_due {
+                    exporter.export_metrics().await;
+                    metrics_due = tokio::time::Instant::now() + interval;
+                }
+                exporter.export_spans(Some(&stopping)).await;
+            };
+            tokio::select! {
+                () = flushed => {}
+                () = stopping.cancelled() => break,
+            }
         }
-        answered.cancelled().await;
-        exporter.export().await;
+        let budget = final_budget(grace);
+        let last = async {
+            answered.cancelled().await;
+            exporter.export_metrics().await;
+            exporter.export_spans(None).await;
+        };
+        if tokio::time::timeout(budget, last).await.is_err() {
+            tracing::warn!(
+                target: "donat::otlp",
+                budget_seconds = budget.as_secs_f64(),
+                "the last OTLP push did not finish within its share of the drain; it is abandoned"
+            );
+        }
         tracing::info!(target: "donat::otlp", "OTLP exporter stopped");
     });
 }
@@ -380,6 +522,80 @@ mod tests {
 
     fn env(pairs: &[(&'static str, &'static str)]) -> Env {
         Env(pairs.iter().copied().collect())
+    }
+
+    #[test]
+    fn a_flush_sends_no_more_than_was_queued_nor_more_than_the_queue_holds() {
+        assert_eq!(pushes_for(0), 0);
+        assert_eq!(pushes_for(1), 1);
+        assert_eq!(pushes_for(SPANS_PER_PUSH), 1);
+        assert_eq!(pushes_for(SPANS_PER_PUSH + 1), 2);
+        assert_eq!(pushes_for(usize::MAX / 2), MAX_PUSHES_PER_FLUSH);
+        assert_eq!(MAX_PUSHES_PER_FLUSH, 8);
+    }
+
+    #[test]
+    fn the_last_push_has_less_than_the_whole_grace() {
+        assert_eq!(
+            final_budget(Duration::from_secs(15)),
+            Duration::from_millis(11_250)
+        );
+        assert_eq!(final_budget(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn header_values_are_percent_decoded_and_never_printed() {
+        let config = config_from(&env(&[
+            (ENDPOINT_VARIABLE, "HTTP://Collector:4318"),
+            (
+                HEADERS_VARIABLE,
+                "Authorization=Basic%20c2VjcmV0,x-list=a%2Cb",
+            ),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.endpoint, "http://collector:4318");
+        assert_eq!(
+            config.headers,
+            vec![
+                ("authorization".to_string(), "Basic c2VjcmV0".to_string()),
+                ("x-list".to_string(), "a,b".to_string()),
+            ]
+        );
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("c2VjcmV0"), "{printed}");
+        assert!(printed.contains("authorization"), "{printed}");
+    }
+
+    #[test]
+    fn a_value_split_at_a_comma_is_not_echoed() {
+        // `Bearer abc,def=ghi` splits into `def` as the second entry's name;
+        // `Bearer abc,de f` into a fragment that is no name at all.
+        let problems = config_from(&env(&[
+            (ENDPOINT_VARIABLE, "http://c:4318"),
+            (HEADERS_VARIABLE, "authorization=Bearer abc,secret part=x"),
+        ]))
+        .unwrap_err();
+        assert!(
+            problems[0].contains("entry 2 has no header name"),
+            "{problems:?}"
+        );
+        assert!(!problems[0].contains("secret"), "{problems:?}");
+    }
+
+    #[tokio::test]
+    async fn a_plain_value_that_cannot_be_sent_is_refused_by_validate_too() {
+        let problems = problems(&env(&[
+            (ENDPOINT_VARIABLE, "http://c:4318"),
+            (HEADERS_VARIABLE, "authorization=Bearer%0Aabc"),
+        ]))
+        .await;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("`authorization` cannot be sent"),
+            "{problems:?}"
+        );
+        assert!(!problems[0].contains("abc"), "{problems:?}");
     }
 
     #[test]
@@ -463,7 +679,8 @@ mod tests {
             (HEADERS_VARIABLE, "bad name=x"),
         ]))
         .unwrap_err();
-        assert!(problems[0].contains("not a header name"), "{problems:?}");
+        assert!(problems[0].contains("has no header name"), "{problems:?}");
+        assert!(!problems[0].contains("bad name"), "{problems:?}");
     }
 
     #[test]

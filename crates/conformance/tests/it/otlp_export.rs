@@ -23,6 +23,9 @@ const VARIABLE: &str = "variable-marker-5521";
 const TOKEN: &str = "token-marker-secret-9f1c";
 const CLAIM: &str = "claim-marker-user-77";
 const PATH_ID: &str = "path-marker-4410";
+/// A caller's trace that is not sampled (flags `00`): nothing of it may be
+/// recorded.
+const UNSAMPLED_TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -124,6 +127,20 @@ fn metrics_and_request_spans_reach_the_collector() {
     // One without a caller's trace starts its own.
     let (status, _) = graphql(&s, &[]);
     assert_eq!(status, 200);
+    // A caller that is not sampling: the engine records nothing of it.
+    let (status, _) = graphql(
+        &s,
+        &[(
+            "traceparent",
+            &format!("00-{UNSAMPLED_TRACE}-b7ad6b7169203331-00"),
+        )],
+    );
+    assert_eq!(status, 200);
+    // Paths no route matches, as anybody can send without signing in: not
+    // traced, so they take no room in the queue.
+    for n in 0..50 {
+        let _ = s.request_url_with_headers("GET", &format!("/no/such/path-{n}"), b"", &[]);
+    }
     // A templated route: the span names the template, never the id.
     let _ = s.request_url_with_headers(
         "GET",
@@ -195,6 +212,14 @@ fn metrics_and_request_spans_reach_the_collector() {
             && span.get("parentSpanId").is_none()),
         "{all:#?}"
     );
+    assert!(
+        all.iter().all(|span| span["traceId"] != UNSAMPLED_TRACE),
+        "an unsampled caller's request was recorded: {all:#?}"
+    );
+    // Every server span names a route: the unmatched paths are not there.
+    for span in all.iter().filter(|span| span["kind"] == 2) {
+        assert!(attribute(span, "http.route").is_some(), "{span:#}");
+    }
 
     // The metrics: the families `/metrics` serves, cumulative.
     let (metrics_body, requests) =
@@ -216,6 +241,32 @@ fn metrics_and_request_spans_reach_the_collector() {
     assert_eq!(
         attribute(resource, "service.name"),
         Some(&json!({ "stringValue": "donat-conformance" }))
+    );
+    // Cumulative from one start: two pushes name the same one.
+    let starts = collector.wait_until(
+        "two pushes counting the GraphQL calls",
+        WITHIN,
+        |received| {
+            let starts: Vec<String> = pushes(received, "/v1/metrics")
+                .filter_map(|push| {
+                    let metric = push.body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+                        .as_array()?
+                        .iter()
+                        .find(|metric| metric["name"] == "donat_requests_total")?
+                        .clone();
+                    Some(
+                        metric["sum"]["dataPoints"][0]["startTimeUnixNano"]
+                            .as_str()?
+                            .to_string(),
+                    )
+                })
+                .collect();
+            (starts.len() >= 2).then_some(starts)
+        },
+    );
+    assert!(
+        starts.windows(2).all(|pair| pair[0] == pair[1]),
+        "{starts:?}"
     );
     let received = collector.received();
     let (_, duration) = latest_points(&received, "donat_request_duration_seconds").unwrap();
@@ -243,6 +294,12 @@ fn metrics_and_request_spans_reach_the_collector() {
         assert_eq!(header("x-scope"), Some("conformance"));
         assert_eq!(header("content-type"), Some("application/json"));
     }
+
+    // Nothing went over the queue's bound.
+    assert!(
+        latest_points(&received, "donat_otlp_spans_dropped_total").is_none(),
+        "spans were dropped"
+    );
 
     // Nothing a caller sent is in what was pushed.
     let everything = serde_json::to_string(
@@ -344,6 +401,59 @@ fn a_collector_that_is_down_fails_no_request_and_holds_up_no_stop() {
     assert!(exit.success(), "{exit:?}");
 }
 
+/// A collector that accepts and never answers: the last push has less than
+/// the drain's grace, so the stop is shorter than the grace and the drain
+/// still finishes.
+#[test]
+fn a_collector_that_never_answers_costs_a_stop_less_than_its_grace() {
+    let collector = cron_webhook::spawn_silent();
+    let s = Suite::new("otlp_export_silent")
+        .env("DONAT_OTLP_ENDPOINT", collector.base_url())
+        .env("DONAT_OTLP_INTERVAL_SECONDS", "3600")
+        .env("DONAT_SHUTDOWN_READINESS_DELAY_SECONDS", "0")
+        .env("DONAT_SHUTDOWN_GRACE_SECONDS", "8")
+        .start();
+    s.setup_v1q("mcp/setup.yaml");
+    let (status, body) = graphql(&s, &[]);
+    assert_eq!(status, 200, "{body}");
+
+    let began = std::time::Instant::now();
+    let exit = s.stop_engine(Duration::from_secs(60));
+    let took = began.elapsed();
+    assert!(exit.success(), "{exit:?}");
+    assert!(
+        took < Duration::from_secs(8),
+        "the stop took {took:?}, the whole grace"
+    );
+    // The last push reached the collector, which never answered it.
+    assert!(
+        collector.count_for("/v1/metrics") >= 1,
+        "the last push was not attempted"
+    );
+    // The harness names the log after the start attempt that ran: the
+    // newest one is this engine's.
+    let logs =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/conformance-logs");
+    let newest = std::fs::read_dir(&logs)
+        .expect("the conformance logs")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("otlp_export_silent.")
+        })
+        .max_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok())
+        .expect("the engine's log");
+    let log = std::fs::read_to_string(newest.path()).expect("the engine's log");
+    assert!(
+        log.contains("did not finish within its share of the drain"),
+        "{log}"
+    );
+    assert!(log.contains("drained"), "{log}");
+    assert!(!log.contains("the drain did not finish"), "{log}");
+}
+
 #[test]
 fn the_last_batch_is_sent_when_the_engine_stops() {
     let collector = cron_webhook::spawn();
@@ -356,9 +466,10 @@ fn the_last_batch_is_sent_when_the_engine_stops() {
     s.setup_v1q("mcp/setup.yaml");
     let (status, _) = graphql(&s, &[]);
     assert_eq!(status, 200);
-    assert!(
-        collector.received().is_empty(),
-        "nothing is pushed before a tick"
+    assert_eq!(
+        collector.count_for("/v1/metrics"),
+        0,
+        "no metrics are pushed before the interval"
     );
 
     let exit = s.stop_engine(Duration::from_secs(60));
@@ -510,4 +621,91 @@ fn an_action_call_is_a_client_span_of_its_request() {
     .unwrap();
     assert!(!everything.contains(VARIABLE), "{everything}");
     assert!(!everything.contains("mirror"), "{everything}");
+}
+
+/// A `request_transform.url` built from a session variable: the span names
+/// the host of the handler as declared, never the URL the transform built,
+/// so a tenant or user id cannot reach the collector.
+#[test]
+fn an_action_url_built_from_the_session_is_not_in_its_span() {
+    let collector = cron_webhook::spawn();
+    let s = Suite::new("otlp_export_action_url")
+        .request_header("X-Donat-Role", "tester")
+        .with_action_webhook()
+        .env("DONAT_OTLP_ENDPOINT", collector.base_url())
+        .env("DONAT_OTLP_INTERVAL_SECONDS", "1")
+        .start();
+    s.setup_v1q("queries/actions/sync/schema_setup.yaml");
+    for doc in [
+        json!({
+            "type": "update_action",
+            "args": {
+                "name": "mirror",
+                "definition": {
+                    "kind": "synchronous",
+                    "arguments": [{ "name": "arg", "type": "InObject!" }],
+                    "output_type": "OutObject",
+                    "handler": "{{ACTION_WEBHOOK_HANDLER}}/mirror-action",
+                    "request_transform": {
+                        "version": 2,
+                        "template_engine": "Kriti",
+                        // `.invalid` never resolves: the call fails, and its
+                        // span is recorded all the same.
+                        "url": "http://{{$session_variables['x-donat-user-id']}}.invalid/mirror-action"
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "create_action_permission",
+            "args": { "action": "mirror", "role": "tester" }
+        }),
+    ] {
+        s.post("/v1/query", &doc, &[]);
+    }
+    let (status, body) = s.post(
+        "/v1/graphql",
+        &json!({
+            "query": "mutation ($id: ID, $name: String) { mirror(arg: {id: $id, name: $name}) { id name } }",
+            "variables": { "id": "some-id", "name": "Alice" },
+        }),
+        &[
+            ("X-Donat-User-Id".to_string(), CLAIM.to_string()),
+            (
+                "traceparent".to_string(),
+                format!("00-{TRACE_ID}-{CALLER_SPAN}-01"),
+            ),
+        ],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.get("errors").is_some(),
+        "the call cannot reach a .invalid host: {body}"
+    );
+
+    let call = collector.wait_until("the action's client span", WITHIN, |received| {
+        spans(received).into_iter().find(|span| {
+            span["traceId"] == TRACE_ID
+                && attribute(span, "donat.outbound") == Some(&json!({ "stringValue": "action" }))
+        })
+    });
+    assert_eq!(
+        attribute(&call, "server.address"),
+        Some(&json!({ "stringValue": "127.0.0.1" })),
+        "{call:#}"
+    );
+    assert_eq!(call["status"], json!({ "code": 2 }), "{call:#}");
+    let everything = serde_json::to_string(
+        &collector
+            .received()
+            .iter()
+            .map(|push| push.body.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(
+        !everything.contains(CLAIM),
+        "the session value was pushed: {everything}"
+    );
+    assert!(!everything.contains(".invalid"), "{everything}");
 }

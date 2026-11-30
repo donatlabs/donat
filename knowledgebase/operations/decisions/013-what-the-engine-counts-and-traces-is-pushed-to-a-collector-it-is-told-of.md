@@ -29,7 +29,9 @@ build cost, and that reason still holds.
 **A push to one collector, configured by environment only.**
 `DONAT_OTLP_ENDPOINT` (`http://otel-collector:4318`) turns it on; unset, the
 engine records no spans and pushes nothing. `DONAT_OTLP_HEADERS`
-(`name=value,…`, a value may be a secret reference read at start-up, ADR 012),
+(`name=value,…`, values percent-decoded as `OTEL_EXPORTER_OTLP_HEADERS` is,
+so a comma inside one is `%2C`; a value may be a secret reference read at
+start-up, ADR 012; a refusal never repeats a value),
 `DONAT_OTLP_SERVICE_NAME` (`donat`) and `DONAT_OTLP_INTERVAL_SECONDS` (30) are
 optional, and are refused without an endpoint. The endpoint is an http(s)
 origin with no path, user or query: the engine adds `/v1/metrics` and
@@ -50,22 +52,44 @@ exporter itself, in both outputs, only once they have a value:
 `donat_otlp_export_failures_total{signal}` and
 `donat_otlp_spans_dropped_total{reason}` (`queue_full`, `export_failed`).
 
-**One server span per HTTP request, a client span per SQL statement and per
-outbound call made inside it.** The request span is named
+**One server span per routed HTTP request, a client span per SQL statement
+and per outbound call made inside it.** The request span is named
 `{method} {route template}` (it runs after routing, so `/api/rest/{*path}`,
 never the path a caller typed) and carries the method, the route, the status,
-and, for a data surface, the surface and the role. A query or mutation span
-carries `db.system.name` and whether it was a query or a mutation. An upstream
-MCP call, an action handler and a remote schema each get a client span with the
-method, the host and the status. `/healthz` and `/readyz` are not traced: an
-orchestrator probes them every few seconds on every replica. The parent is found through a task-local the
-request middleware sets, so nothing threads a context through call sites. Code
+and, for a data surface, the surface and the role. A method outside the
+standard set is `_OTHER`. A request whose future is dropped before it is
+answered (the caller left, the deadline cut it off) is still recorded, as an
+error without a status, so its children are not orphaned. A query span, and a
+Postgres mutation statement, carries `db.system.name` and whether it was a
+query or a mutation. A SQLite or MySQL mutation, which runs several statements
+in one transaction, gets one span for the transaction. An upstream MCP call,
+an action handler and a remote schema each get a client span with the method,
+the host and the status. The host is the one the metadata declares: an
+action's span takes it from the handler before a `request_transform` runs,
+because a transformed `url` may be built from session variables or the
+caller's input. Three kinds of request are not traced. `/healthz` and
+`/readyz`, because an orchestrator probes them every few seconds on every
+replica. A path no route matched, which anybody can send by the thousand
+without signing in, and which would push real requests out of the queue. The
+parent is found through a task-local the request middleware sets, so nothing
+threads a context through call sites. Code
 that runs outside a request (cron, event delivery, Process workers, which
 is where connector calls run) has no parent and records no span.
 
-**A caller's W3C `traceparent` is continued**: its trace id and its span as
-the parent. A caller that is not sampling (flag clear) is not sampled here
-either. Anything that is not a valid `traceparent` starts a new trace.
+**A caller's W3C `traceparent` is continued, and decides sampling**: the
+engine is parent-based, as the W3C recommendation and the OpenTelemetry
+default sampler are. A valid header gives the request its trace id and its
+parent span, and its `sampled` flag decides whether the request is recorded at
+all. A clear flag records nothing, children included. Anything that is not a
+valid `traceparent` starts a new, sampled trace. The header is not
+authenticated, so any caller, signed in or not, can do three things with it.
+It can put its requests into a trace id of its choosing, including one another
+system uses. It can name any span as their parent. It can keep its own
+requests out of the engine's traces by clearing the flag. None of these
+reaches data or counts: the metrics count every request whatever the header
+says, and a span carries only what the engine would record anyway. A
+deployment that needs every request traced regardless of the caller must strip
+`traceparent` at its edge.
 
 **Labels and attributes are bounded the way ADR 011 bounds labels.** A span
 never carries query text, variables, a token, a claim other than the role, a
@@ -74,18 +98,27 @@ that none of these reach the collector.
 
 **Nothing waits on telemetry.** Finished spans go to a bounded queue (4096);
 a full queue drops and counts. One drainable loop
-(`crate::shutdown::idle`, ADR 001) pushes the metrics and then the queued
-spans in batches of 512 every interval. On a stop it waits until the listener
-has answered its last requests, and pushes once more inside the drain's grace.
-A failed push is a warning naming the signal and why (never a header value),
-a count, and, for spans, a drop: it is not retried, because a collector that
-is down would otherwise grow the engine's memory.
+(`crate::shutdown::idle`, ADR 001) pushes the counts every interval. It pushes
+spans every 5 seconds, as the OpenTelemetry batch processor's default delay,
+or as soon as 512 are queued. A flush sends at most what was queued when it
+began, in pushes of 512 (so at most eight). The counts go first when they are
+due, so a slow collector and steady traffic cannot make them late. A stop that
+begins mid-flush abandons it, and the spans it held are counted as dropped. On
+a stop the loop waits until the listener has answered its last requests, then
+pushes once more. That last push has three quarters of the drain's grace: a
+collector that accepts and never answers cannot cost a stop the whole grace,
+and the drain can still say it finished. A failed push is a warning naming the
+signal and why (never a header value), a count, and, for spans, a drop. It is
+not retried, because a collector that is down would otherwise grow the
+engine's memory.
 
 **The chart** adds `otlp.endpoint`, `otlp.headersSecret` (a Secret key holding
 `DONAT_OTLP_HEADERS`), `otlp.serviceName` and `otlp.intervalSeconds`. It sets
 the variables in every container, so the validate step checks what `serve`
 will read. It refuses `env.DONAT_OTLP_*`, an endpoint that is not http(s) or
 has a path, and headers without an endpoint (`scripts/check_helm_chart.py`).
+It reads the scheme in any case, as the engine does, and treats a blank
+endpoint as off.
 
 ## Alternatives
 
@@ -108,5 +141,7 @@ has a path, and headers without an endpoint (`scripts/check_helm_chart.py`).
   only its upgrade, and background work records none.
 - A span per statement adds one allocation and two clock reads when the push
   is on, and one atomic load when it is off.
+- A caller decides whether its own requests are traced (above). The counts do
+  not depend on it.
 - Counts and spans are per process, as in ADR 011. The collector separates
   replicas by `service.instance.id`.

@@ -5,7 +5,8 @@
 //! carried to the code below it in a task-local, so a statement or an
 //! upstream call finds its parent without being handed one. Code that runs
 //! outside a request — a cron delivery, a Process worker — has no parent and
-//! records nothing.
+//! records nothing. Neither do health probes, paths no route matched, and
+//! requests whose caller's `traceparent` says it is not sampling.
 //!
 //! **What a span carries is bounded the way the metrics are**: the method,
 //! the route *template*, the status, the role and the surface on the request;
@@ -109,14 +110,36 @@ fn queue() -> &'static Mutex<BoundedQueue<SpanRecord>> {
     QUEUE.get_or_init(|| Mutex::new(BoundedQueue::new(QUEUE_CAPACITY)))
 }
 
+/// Woken when a full push's worth of spans is waiting, so the exporter does
+/// not let the queue fill between its timed flushes.
+static BATCH_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Queue a finished span, or drop and count it when the queue is full.
 pub(crate) fn push(span: SpanRecord) {
-    let refused = match queue().lock() {
-        Ok(mut queue) => queue.push(span).is_err(),
-        Err(poisoned) => poisoned.into_inner().push(span).is_err(),
+    let (refused, queued) = match queue().lock() {
+        Ok(mut queue) => (queue.push(span).is_err(), queue.items.len()),
+        Err(poisoned) => {
+            let mut queue = poisoned.into_inner();
+            (queue.push(span).is_err(), queue.items.len())
+        }
     };
     if refused {
         count_dropped_spans("queue_full", 1);
+    } else if queued == super::SPANS_PER_PUSH {
+        BATCH_READY.notify_one();
+    }
+}
+
+/// Wait until a full push's worth of spans is queued.
+pub(crate) async fn batch_ready() {
+    BATCH_READY.notified().await;
+}
+
+/// How many finished spans wait for the exporter.
+pub(crate) fn queued() -> usize {
+    match queue().lock() {
+        Ok(queue) => queue.items.len(),
+        Err(poisoned) => poisoned.into_inner().items.len(),
     }
 }
 
@@ -417,13 +440,20 @@ pub async fn trace_request(
         return next.run(request).await;
     }
     let method = known_method(request.method().as_str());
-    let route = request
+    let Some(route) = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .map(|path| path.as_str().to_string());
+        .map(|path| path.as_str().to_string())
+    else {
+        // A path no route matched is answered 404 by the router or served
+        // by the panel's fallback. Anybody can send them by the thousand
+        // without signing in; traced, they would push the requests somebody
+        // made out of a bounded queue.
+        return next.run(request).await;
+    };
     // An orchestrator's probes arrive every few seconds on every replica: a
     // trace of each would bury the requests somebody made.
-    if matches!(route.as_deref(), Some("/healthz" | "/readyz")) {
+    if matches!(route.as_str(), "/healthz" | "/readyz") {
         return next.run(request).await;
     }
     let current = Current {
@@ -433,50 +463,82 @@ pub async fn trace_request(
         span_id: random_id(),
         call: Arc::new(Mutex::new(Call::default())),
     };
-    let start_unix_nano = unix_nano_now();
-    let clock = Instant::now();
-    let response = CURRENT.scope(current.clone(), next.run(request)).await;
-    let elapsed = u64::try_from(clock.elapsed().as_nanos()).unwrap_or(u64::MAX);
-
-    let status = response.status().as_u16();
-    let mut attributes = vec![("http.request.method", Value::Str(method.to_string()))];
-    if let Some(route) = &route {
-        attributes.push(("http.route", Value::Str(route.clone())));
-    }
-    attributes.push(("http.response.status_code", Value::Int(i64::from(status))));
-    if let Ok(call) = current.call.lock() {
-        if let Some(surface) = call.surface {
-            attributes.push(("donat.surface", Value::Str(surface.to_string())));
-        }
-        if let Some(role) = &call.role {
-            attributes.push(("donat.role", Value::Str(role.clone())));
-        }
-    }
-    push(SpanRecord {
-        trace_id: current.trace_id,
-        span_id: current.span_id,
+    let mut span = ServerSpan {
+        current: current.clone(),
         parent_span_id: incoming.map(|parent| parent.parent_span_id),
-        // The HTTP semantic conventions' server span name: the method and the
-        // route, or the method alone when no route matched.
-        name: match (&route, method) {
-            (_, OTHER_METHOD) => "HTTP".to_string(),
-            (Some(route), _) => format!("{method} {route}"),
-            (None, _) => method.to_string(),
-        },
-        kind: SpanKind::Server,
-        start_unix_nano,
-        end_unix_nano: start_unix_nano.saturating_add(elapsed),
-        attributes,
-        // A server span is an error only when the server failed; a refused
-        // request was answered correctly.
-        error: status >= 500,
-    });
+        method,
+        route,
+        start_unix_nano: unix_nano_now(),
+        clock: Instant::now(),
+        status: None,
+    };
+    let response = CURRENT.scope(current, next.run(request)).await;
+    span.status = Some(response.status().as_u16());
     response
+}
+
+/// A request's own span, recorded when it is dropped: after the answer, or
+/// when the request's future is dropped before one (the caller went away, a
+/// deadline cut it off). Its children are queued as they finish, so the
+/// parent is recorded either way rather than leaving them orphaned.
+struct ServerSpan {
+    current: Current,
+    parent_span_id: Option<[u8; 8]>,
+    method: &'static str,
+    route: String,
+    start_unix_nano: u64,
+    clock: Instant,
+    /// The status answered; `None` when the request never was.
+    status: Option<u16>,
+}
+
+impl Drop for ServerSpan {
+    fn drop(&mut self) {
+        let elapsed = u64::try_from(self.clock.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let mut attributes = vec![
+            ("http.request.method", Value::Str(self.method.to_string())),
+            ("http.route", Value::Str(self.route.clone())),
+        ];
+        if let Some(status) = self.status {
+            attributes.push(("http.response.status_code", Value::Int(i64::from(status))));
+        }
+        if let Ok(call) = self.current.call.lock() {
+            if let Some(surface) = call.surface {
+                attributes.push(("donat.surface", Value::Str(surface.to_string())));
+            }
+            if let Some(role) = &call.role {
+                attributes.push(("donat.role", Value::Str(role.clone())));
+            }
+        }
+        push(SpanRecord {
+            trace_id: self.current.trace_id,
+            span_id: self.current.span_id,
+            parent_span_id: self.parent_span_id,
+            // The HTTP semantic conventions' server span name: the method and
+            // the route template.
+            name: if self.method == OTHER_METHOD {
+                "HTTP".to_string()
+            } else {
+                format!("{} {}", self.method, self.route)
+            },
+            kind: SpanKind::Server,
+            start_unix_nano: self.start_unix_nano,
+            end_unix_nano: self.start_unix_nano.saturating_add(elapsed),
+            attributes,
+            // A server span is an error when the server failed or never
+            // answered; a refused request was answered correctly.
+            error: self.status.is_none_or(|status| status >= 500),
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by every test that reads the process-wide queue, so one does not
+    /// take another's spans.
+    pub(crate) static QUEUE_READERS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_valid_traceparent_is_continued() {
@@ -544,23 +606,22 @@ mod tests {
         assert!(!span.is_recording());
     }
 
-    #[tokio::test]
-    async fn a_child_span_inside_a_request_is_parented_on_it() {
+    #[test]
+    fn a_child_span_inside_a_request_is_parented_on_it() {
+        let _turn = QUEUE_READERS.lock().unwrap_or_else(|p| p.into_inner());
         enable();
         let current = Current {
             trace_id: [7; 16],
             span_id: [9; 8],
             call: Arc::new(Mutex::new(Call::default())),
         };
-        CURRENT
-            .scope(current, async {
-                let mut span = ChildSpan::start("unit.child", SpanKind::Client);
-                assert!(span.is_recording());
-                span.set_str("db.system.name", "postgresql");
-                span.set_error();
-                note_call("graphql", "user");
-            })
-            .await;
+        CURRENT.sync_scope(current, || {
+            let mut span = ChildSpan::start("unit.child", SpanKind::Client);
+            assert!(span.is_recording());
+            span.set_str("db.system.name", "postgresql");
+            span.set_error();
+            note_call("graphql", "user");
+        });
         let spans = take(QUEUE_CAPACITY);
         let span = spans
             .iter()
@@ -570,6 +631,37 @@ mod tests {
         assert_eq!(span.parent_span_id, Some([9; 8]));
         assert!(span.error);
         assert!(span.end_unix_nano >= span.start_unix_nano);
+    }
+
+    #[test]
+    fn a_request_dropped_before_its_answer_is_recorded_as_failed() {
+        let _turn = QUEUE_READERS.lock().unwrap_or_else(|p| p.into_inner());
+        let span = ServerSpan {
+            current: Current {
+                trace_id: [3; 16],
+                span_id: [4; 8],
+                call: Arc::new(Mutex::new(Call::default())),
+            },
+            parent_span_id: None,
+            method: "POST",
+            route: "/unit/dropped".to_string(),
+            start_unix_nano: unix_nano_now(),
+            clock: Instant::now(),
+            status: None,
+        };
+        drop(span);
+        let spans = take(QUEUE_CAPACITY);
+        let span = spans
+            .iter()
+            .find(|span| span.name == "POST /unit/dropped")
+            .expect("the dropped request's span was queued");
+        assert!(span.error);
+        assert!(
+            !span
+                .attributes
+                .iter()
+                .any(|(key, _)| *key == "http.response.status_code")
+        );
     }
 
     #[test]

@@ -1707,6 +1707,7 @@ async fn run() -> anyhow::Result<()> {
         donat_server::otlp::spawn(
             exporter.clone(),
             *interval,
+            donat_server::shutdown::drain_grace(),
             shutdown.stopping.clone(),
             requests_answered.clone(),
             &workers,

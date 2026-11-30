@@ -268,9 +268,11 @@ pub(crate) async fn perform_action(call: ActionCall<'_>) -> Result<Json, ActionF
         }
     }
     // A client span of the request this action serves (ADR operations/013):
-    // the handler's host, never its path, the input or the headers.
+    // the host of the handler as declared, never the URL a transform built —
+    // a `request_transform.url` may be made of session variables or the
+    // caller's input — and never a path, the input or the headers.
     let mut span =
-        crate::otlp::trace::ChildSpan::outbound("action", outgoing.method.as_str(), &outgoing.url);
+        crate::otlp::trace::ChildSpan::outbound("action", outgoing.method.as_str(), &base_url);
     let mut req = outgoing.into_request(&state.http);
     // Headers the action declares. `value_from_env` is read here rather than
     // held in the snapshot, so a credential lives in the process environment

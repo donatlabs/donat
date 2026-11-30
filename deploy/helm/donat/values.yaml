@@ -391,7 +391,7 @@ otlp:
     key: headers
   # `service.name` on everything pushed (`DONAT_OTLP_SERVICE_NAME`).
   serviceName: donat
-  # How often the counts and the queued spans are pushed; one last push
+  # How often the counts are pushed (spans go every 5 s); one last push
   # follows the drain on a stop (`DONAT_OTLP_INTERVAL_SECONDS`).
   intervalSeconds: 30
 
