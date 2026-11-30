@@ -292,7 +292,8 @@ engine reads it once at start-up, before anything else.
   the service account (`serviceAccount.annotations:
   {eks.amazonaws.com/role-arn: …}`) and IRSA provides `AWS_ROLE_ARN` and
   `AWS_WEB_IDENTITY_TOKEN_FILE`; elsewhere `AWS_ACCESS_KEY_ID` and
-  `AWS_SECRET_ACCESS_KEY`. The region is the ARN's or `AWS_REGION`.
+  `AWS_SECRET_ACCESS_KEY`. The region is the ARN's or `AWS_REGION`. EKS Pod
+  Identity and instance profiles are not read yet.
 
 A reference that cannot be read stops the pod — and the migration Job's
 `donat validate` — naming the variable and never a value. Rotation is a

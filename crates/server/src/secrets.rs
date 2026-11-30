@@ -281,6 +281,20 @@ pub async fn resolve(
             Err(reason) => problems.push(format!("{variable} ({reference}): {reason}")),
         }
     }
+    // A store's own credentials are given directly: one that is itself a
+    // reference would be sent to the store as its own text.
+    for name in [VAULT_TOKEN, APPROLE_ROLE_ID, APPROLE_SECRET_ID]
+        .into_iter()
+        .chain(aws::SIGN_IN_VARIABLES)
+    {
+        if let Some(value) = env.get(name)
+            && (value.starts_with(VAULT_SCHEME) || value.starts_with(AWS_SCHEME))
+        {
+            problems.push(format!(
+                "{name} is itself a secret reference: a secret store's own credentials are given directly"
+            ));
+        }
+    }
     if !problems.is_empty() {
         return Err(problems);
     }
@@ -311,6 +325,18 @@ pub async fn resolve(
             (Parsed::Aws(reference), _, Some(aws)) => aws.read(reference).await,
             _ => Err("no store was signed in to".to_string()),
         };
+        // An environment variable cannot hold a NUL, and writing one would
+        // print the value: refuse it here, naming only the variable.
+        let read = read.and_then(|value| {
+            if value.contains('\0') {
+                Err(
+                    "the secret holds a NUL character, which an environment variable cannot"
+                        .to_string(),
+                )
+            } else {
+                Ok(value)
+            }
+        });
         match read {
             Ok(value) => {
                 resolved.insert(variable.clone(), value);
@@ -360,6 +386,36 @@ mod tests {
         assert_eq!(
             vault_url("http://vault:8200/", &reference),
             "http://vault:8200/v1/kv/data/app/db"
+        );
+    }
+
+    struct Env(Vec<(&'static str, &'static str)>);
+    impl Environment for Env {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        }
+        fn file(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stores_own_credentials_are_never_references() {
+        let env = Env(vec![
+            ("VAULT_ADDR", "http://127.0.0.1:1"),
+            ("VAULT_TOKEN", "awssm://ops/vault#token"),
+        ]);
+        let references = BTreeMap::from([(
+            "DONAT_DATABASE_URL".to_string(),
+            "vault://secret/donat#url".to_string(),
+        )]);
+        let problems = resolve(&env, &references).await.unwrap_err();
+        assert_eq!(
+            problems,
+            vec!["VAULT_TOKEN is itself a secret reference: a secret store's own credentials are given directly".to_string()]
         );
     }
 

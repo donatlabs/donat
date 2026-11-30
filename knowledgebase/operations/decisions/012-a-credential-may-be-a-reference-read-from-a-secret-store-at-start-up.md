@@ -60,6 +60,14 @@ written again, because that is not safe once other threads exist.
   by the engine (SigV4, tested against AWS's published vectors), with static
   credentials or the web identity IRSA provides, exchanged with STS. No SDK
   and no code from elsewhere: the AWS documentation is the reference.
-  Azure and Google remain.
+  The connectors crate has its own SigV4 signer, bound to connector request
+  plans and credential fields; the engine's start-up signer is kept apart
+  because it runs before any of that exists, and both are pinned to AWS's
+  published vectors plus, here, the exact GetSecretValue request against an
+  independent implementation. Regions of China, the isolated partitions and
+  the European Sovereign Cloud are reached at their own domains. EKS Pod
+  Identity, ECS task roles, instance profiles and `AWS_PROFILE` are not read
+  yet; a deployment that uses them is told it needs credentials. A store's
+  own credentials are never themselves references. Azure and Google remain.
 - A secret is in the process environment for the life of the process, as one
   given directly would be.

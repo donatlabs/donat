@@ -38,6 +38,10 @@ const WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
 const SECRETS_ENDPOINT: &str = "DONAT_AWS_SECRETS_ENDPOINT";
 const STS_ENDPOINT: &str = "DONAT_AWS_STS_ENDPOINT";
 const SERVICE: &str = "secretsmanager";
+
+/// The variables a sign-in to AWS reads: never references themselves.
+pub(super) const SIGN_IN_VARIABLES: [&str; 4] =
+    [ACCESS_KEY_ID, SECRET_ACCESS_KEY, SESSION_TOKEN, ROLE_ARN];
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A parsed `awssm://` reference.
@@ -72,8 +76,11 @@ pub fn parse_aws(reference: &str) -> Result<AwsReference, String> {
     // arn:aws:secretsmanager:<region>:<account>:secret:<name>
     let region = secret_id.strip_prefix("arn:").and_then(|arn| {
         let parts: Vec<&str> = arn.splitn(5, ':').collect();
-        (parts.len() == 5 && parts[1] == SERVICE && !parts[2].is_empty())
-            .then(|| parts[2].to_string())
+        (parts.len() == 5
+            && parts[0].starts_with("aws")
+            && parts[1] == SERVICE
+            && !parts[2].is_empty())
+        .then(|| parts[2].to_string())
     });
     if secret_id.starts_with("arn:") && region.is_none() {
         return Err("an ARN must be a Secrets Manager ARN with a region".to_string());
@@ -83,6 +90,49 @@ pub fn parse_aws(reference: &str) -> Result<AwsReference, String> {
         key,
         region,
     })
+}
+
+/// A region code as AWS spells one; anything else would be put into a
+/// host name.
+fn valid_region(region: &str) -> Result<&str, String> {
+    if !region.is_empty()
+        && region.len() <= 32
+        && region
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    {
+        Ok(region)
+    } else {
+        Err(format!("`{region}` is not an AWS region code"))
+    }
+}
+
+/// The domain of a region's public endpoints: China, the isolated regions and
+/// the European Sovereign Cloud are not under amazonaws.com.
+fn domain(region: &str) -> &'static str {
+    if region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else if region.starts_with("us-isob-") {
+        "sc2s.sgov.gov"
+    } else if region.starts_with("us-iso-") {
+        "c2s.ic.gov"
+    } else if region.starts_with("eusc-") {
+        "amazonaws.eu"
+    } else {
+        "amazonaws.com"
+    }
+}
+
+/// An endpoint override: a scheme, a host and a port, and nothing the
+/// signature would have to cover besides.
+fn endpoint_url(variable: &str, endpoint: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| format!("{variable} is not a URL"))?;
+    if url.host_str().is_none() || !matches!(url.path(), "" | "/") || url.query().is_some() {
+        return Err(format!(
+            "{variable} must be a scheme, a host and a port, with no path"
+        ));
+    }
+    Ok(url)
 }
 
 /// Credentials a request is signed with.
@@ -140,7 +190,12 @@ fn authorization(
     headers.sort_by(|a, b| a.0.cmp(&b.0));
     let canonical_headers: String = headers
         .iter()
-        .map(|(name, value)| format!("{name}:{}\n", value.trim()))
+        .map(|(name, value)| {
+            // Trimmed, and runs of spaces inside made one, as AWS's
+            // canonical form has it.
+            let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("{name}:{value}\n")
+        })
         .collect();
     let signed_headers = headers
         .iter()
@@ -198,10 +253,14 @@ impl SecretsManager {
                     })?;
                     let endpoint = env
                         .get(STS_ENDPOINT)
+                        .map(|endpoint| {
+                            endpoint_url(STS_ENDPOINT, &endpoint).map(|url| url.to_string())
+                        })
                         .unwrap_or_else(|| match &default_region {
-                            Some(region) => format!("https://sts.{region}.amazonaws.com"),
-                            None => "https://sts.amazonaws.com".to_string(),
-                        });
+                            Some(region) => valid_region(region)
+                                .map(|region| format!("https://sts.{region}.{}", domain(region))),
+                            None => Ok("https://sts.amazonaws.com".to_string()),
+                        })?;
                     assume_role_with_web_identity(&http, &endpoint, &role, &token).await?
                 }
                 _ => {
@@ -229,12 +288,12 @@ impl SecretsManager {
                     "the secret's region is unknown: set {REGION}, or name the secret by its ARN"
                 )
             })?;
-        let endpoint = self
-            .endpoint
-            .clone()
-            .unwrap_or_else(|| format!("https://{SERVICE}.{region}.amazonaws.com"));
-        let url = reqwest::Url::parse(&endpoint)
-            .map_err(|_| format!("{SECRETS_ENDPOINT} is not a URL"))?;
+        let region = valid_region(&region)?.to_string();
+        let url = match &self.endpoint {
+            Some(endpoint) => endpoint_url(SECRETS_ENDPOINT, endpoint)?,
+            None => reqwest::Url::parse(&format!("https://{SERVICE}.{region}.{}", domain(&region)))
+                .map_err(|_| format!("`{region}` makes no endpoint"))?,
+        };
         let host = match (url.host_str(), url.port()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
             (Some(host), None) => host.to_string(),
@@ -279,10 +338,12 @@ impl SecretsManager {
         for (name, value) in headers.iter().filter(|(name, _)| name != "host") {
             request = request.header(name.as_str(), value.as_str());
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| "AWS Secrets Manager could not be reached".to_string())?;
+        let response = request.send().await.map_err(|error| {
+            format!(
+                "AWS Secrets Manager could not be reached: {}",
+                error.without_url()
+            )
+        })?;
         let status = response.status();
         let answer: Json = response.json().await.unwrap_or(Json::Null);
         if !status.is_success() {
@@ -335,7 +396,7 @@ async fn assume_role_with_web_identity(
         ])
         .send()
         .await
-        .map_err(|_| "AWS STS could not be reached".to_string())?;
+        .map_err(|error| format!("AWS STS could not be reached: {}", error.without_url()))?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -440,6 +501,73 @@ mod tests {
         assert_eq!(
             header,
             "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+        );
+    }
+
+    /// The request the engine sends — a JSON POST with a session token —
+    /// signed as an independent SigV4 implementation signs it.
+    #[test]
+    fn a_get_secret_value_request_is_signed_with_its_session_token() {
+        let (header, _) = authorization(
+            &Signable {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: vec![
+                    ("content-type".into(), "application/x-amz-json-1.1".into()),
+                    (
+                        "host".into(),
+                        "secretsmanager.eu-west-1.amazonaws.com".into(),
+                    ),
+                    ("x-amz-date".into(), "20261130T010203Z".into()),
+                    (
+                        "x-amz-security-token".into(),
+                        "FQoGZXIvYXdzEJr//////////wEaDGFQ+KMtoken=".into(),
+                    ),
+                    (
+                        "x-amz-target".into(),
+                        "secretsmanager.GetSecretValue".into(),
+                    ),
+                ],
+                payload: br#"{"SecretId":"prod/donat"}"#,
+            },
+            "AKIDEXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "eu-west-1",
+            "secretsmanager",
+            "20261130T010203Z",
+        );
+        assert_eq!(
+            header,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261130/eu-west-1/secretsmanager/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target, Signature=d8263af3992e0767f98f9a65dd9972164f0c55d93089d38d016ba6c360cf5ebf"
+        );
+    }
+
+    #[test]
+    fn a_region_is_a_code_and_its_partition_names_the_domain() {
+        assert!(valid_region("eu-west-1").is_ok());
+        assert!(valid_region("evil.example?").is_err());
+        assert!(valid_region("").is_err());
+        assert_eq!(domain("cn-north-1"), "amazonaws.com.cn");
+        assert_eq!(domain("us-iso-east-1"), "c2s.ic.gov");
+        assert_eq!(domain("us-isob-east-1"), "sc2s.sgov.gov");
+        assert_eq!(domain("us-gov-west-1"), "amazonaws.com");
+        assert!(
+            endpoint_url(
+                "E",
+                "https://vpce-1.secretsmanager.eu-west-1.vpce.amazonaws.com"
+            )
+            .is_ok()
+        );
+        assert!(endpoint_url("E", "http://127.0.0.1:4566/").is_ok());
+        assert!(endpoint_url("E", "https://gateway.example/prefix").is_err());
+        assert!(endpoint_url("E", "https://gateway.example/?x=1").is_err());
+        assert_eq!(
+            parse_aws("awssm://arn:aws-cn:secretsmanager:cn-north-1:1:secret:x")
+                .unwrap()
+                .region
+                .as_deref(),
+            Some("cn-north-1")
         );
     }
 

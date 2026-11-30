@@ -210,7 +210,15 @@ fn stub_aws(database_url: String, answers: usize) -> String {
                 && (signed_by("AKIDTEST")
                     || (signed_by("ASIATEST") && header("x-amz-security-token") == "tok-9"))
             {
-                if body.contains("\"SecretId\":\"prod/donat\"") {
+                if body.contains("\"SecretId\":\"prod/nul\"") {
+                    let secret =
+                        serde_json::json!({ "database_url": "pw-NUL-SECRET\u{0}x" }).to_string();
+                    (
+                        "200 OK",
+                        "application/x-amz-json-1.1",
+                        serde_json::json!({ "SecretString": secret }).to_string(),
+                    )
+                } else if body.contains("\"SecretId\":\"prod/donat\"") {
                     let secret = serde_json::json!({ "database_url": database_url }).to_string();
                     (
                         "200 OK",
@@ -330,6 +338,16 @@ fn an_aws_reference_that_cannot_be_read_says_why_and_never_a_value() {
     );
     assert!(
         !said.contains(&database_url),
+        "a secret was printed:\n{said}"
+    );
+
+    // A value no environment variable can hold is refused, and not printed.
+    let aws = stub_aws(database_url.clone(), 1);
+    let (ok, said) = validate_aws(&dir, &aws, "awssm://prod/nul#database_url", "static");
+    assert!(!ok);
+    assert!(said.contains("the secret holds a NUL character"), "{said}");
+    assert!(
+        !said.contains("pw-NUL-SECRET"),
         "a secret was printed:\n{said}"
     );
 
