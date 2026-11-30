@@ -278,6 +278,15 @@ outcome, their duration, MCP tool calls — on a port of its own
 it. Datadog and an OpenTelemetry Collector scrape the same endpoint. Logs are
 structured (`logFormat: json`) with the caller's `x-request-id` as a field.
 
+`otlp.endpoint` (`http://otel-collector:4318`, no path) pushes the same counts
+and a span per request — with a child per SQL statement and outbound call —
+over OTLP/HTTP JSON to a collector: an OpenTelemetry Collector, a Datadog Agent
+or Grafana Alloy. `otlp.headersSecret` names a Secret key holding
+`name=value,name=value` headers for every push (an intake's API key). A
+caller's `traceparent` is continued; a span never carries a query, a variable,
+a token or a raw path. An endpoint with a path, or not http(s), is refused at
+render time, as the engine refuses it.
+
 ## Credentials from a secret store
 
 Any credential's variable may hold a reference instead of the value. The

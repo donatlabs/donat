@@ -495,6 +495,27 @@ pub enum SourceRuntime {
     },
 }
 
+/// The client span of one mutation against `system`.
+fn mutation_span(system: &'static str) -> crate::otlp::trace::ChildSpan {
+    let mut span =
+        crate::otlp::trace::ChildSpan::start("db.mutation", crate::otlp::trace::SpanKind::Client);
+    span.set_str("db.system.name", system);
+    span.set_str("db.operation.name", "mutation");
+    span
+}
+
+impl SourceRuntime {
+    /// The OpenTelemetry `db.system.name` of this source's database.
+    pub(crate) fn db_system(&self) -> &'static str {
+        match self {
+            SourceRuntime::Postgres { .. } => "postgresql",
+            SourceRuntime::Sqlite { .. } => "sqlite",
+            SourceRuntime::Mysql { .. } => "mysql",
+            SourceRuntime::Clickhouse { .. } => "clickhouse",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimePoolSettings {
     max_connections: usize,
@@ -1424,7 +1445,28 @@ impl AppState {
         self.execute_runtime_query_json(runtime, roots).await
     }
 
+    /// Run `roots` as the one statement they plan to, under a client span of
+    /// the request that asked (ADR operations/013). The span names the
+    /// database system and never the statement's text.
     pub(crate) async fn execute_runtime_query_json(
+        &self,
+        runtime: SourceRuntime,
+        roots: &[RootField],
+    ) -> Result<Json, QueryError> {
+        let mut span =
+            crate::otlp::trace::ChildSpan::start("db.query", crate::otlp::trace::SpanKind::Client);
+        span.set_str("db.system.name", runtime.db_system());
+        span.set_str("db.operation.name", "query");
+        let result = self
+            .execute_runtime_query_json_untraced(runtime, roots)
+            .await;
+        if result.is_err() {
+            span.set_error();
+        }
+        result
+    }
+
+    async fn execute_runtime_query_json_untraced(
         &self,
         runtime: SourceRuntime,
         roots: &[RootField],
@@ -1550,7 +1592,26 @@ impl AppState {
     /// can render the exact permission-error body. The check is computed in
     /// the same DML and the rollback is in the same transaction, so the
     /// permission is still enforced atomically (no bypass).
+    ///
+    /// One client span covers the transaction (ADR operations/013): the
+    /// database system, never a statement's text.
     pub(crate) async fn execute_sqlite_mutations_at(
+        &self,
+        pool: Arc<SqlitePool>,
+        settings: RuntimePoolSettings,
+        roots: &[donat_ir::MutationRoot],
+    ) -> Result<Json, SqliteMutationError> {
+        let mut span = mutation_span("sqlite");
+        let result = self
+            .execute_sqlite_mutations_untraced(pool, settings, roots)
+            .await;
+        if result.is_err() {
+            span.set_error();
+        }
+        result
+    }
+
+    async fn execute_sqlite_mutations_untraced(
         &self,
         pool: Arc<SqlitePool>,
         settings: RuntimePoolSettings,
@@ -1680,7 +1741,28 @@ impl AppState {
     /// rolls the whole transaction back and yields
     /// [`MysqlMutationError::CheckViolation`] — the same atomic enforcement the
     /// Postgres/SQLite paths give.
+    ///
+    /// One client span covers the transaction (ADR operations/013): the
+    /// database system, never a statement's text.
     pub(crate) async fn execute_mysql_mutations_at(
+        &self,
+        primary_keys: HashMap<String, Vec<String>>,
+        pool: mysql::Pool,
+        permits: Arc<tokio::sync::Semaphore>,
+        settings: RuntimePoolSettings,
+        roots: &[donat_ir::MutationRoot],
+    ) -> Result<Json, MysqlMutationError> {
+        let mut span = mutation_span("mysql");
+        let result = self
+            .execute_mysql_mutations_untraced(primary_keys, pool, permits, settings, roots)
+            .await;
+        if result.is_err() {
+            span.set_error();
+        }
+        result
+    }
+
+    async fn execute_mysql_mutations_untraced(
         &self,
         primary_keys: HashMap<String, Vec<String>>,
         pool: mysql::Pool,

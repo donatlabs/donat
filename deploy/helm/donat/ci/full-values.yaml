@@ -119,6 +119,14 @@ ingress:
       hosts:
         - donat.example.com
 
+otlp:
+  endpoint: http://otel-collector.observability:4318
+  headersSecret:
+    name: otlp-intake
+    key: headers
+  serviceName: donat-ci
+  intervalSeconds: 15
+
 extraResources:
   - apiVersion: v1
     kind: ConfigMap

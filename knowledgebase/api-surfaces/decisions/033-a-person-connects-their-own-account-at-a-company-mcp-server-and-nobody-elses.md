@@ -115,6 +115,15 @@ their own id there and never a donat identity — in one statement per
 credential store, and gives `connect_url` where they connect it themselves; the panel's Servers screen offers the same
 actions.
 
+**A call that waits for approval** (amended 2026-11-30 by
+[[034-an-approved-call-to-a-company-mcp-server-is-sent-with-the-requesters-own-account]]):
+an upstream held per person may declare `approval:`. The approved call is
+sent with the account of the person who asked, never the approver's. A
+requester who has not connected yet is told beside their request in
+`list_my_calls` (`not_made`, naming `/connect/<upstream>` when they may
+connect themselves), and the request waits again until they connect and it
+is approved again.
+
 ## Why this is not the management API 041 refused
 
 041's line is authority over the deployment reached through the request path.

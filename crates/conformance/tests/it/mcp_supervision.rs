@@ -571,8 +571,8 @@ fn migrations_before_approval_requests() -> &'static Path {
             std::fs::copy(&path, dir.join(name)).expect("copy a migration");
         }
         assert_eq!(
-            left_out, 5,
-            "one migration creates donat.approval_request and four extend it"
+            left_out, 6,
+            "one migration creates donat.approval_request and five extend it"
         );
         dir
     })
@@ -633,6 +633,44 @@ fn migrations_before_the_reason() -> &'static Path {
         }
         dir
     })
+}
+
+/// Every engine migration but the one that adds why an approval made nothing
+/// (ADR api-surfaces/034): a database migrated before it.
+fn migrations_before_not_made() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "donat_migrations_before_not_made_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the migrations directory");
+        for entry in std::fs::read_dir(engine_migrations()).expect("read the engine's migrations") {
+            let path = entry.expect("a migration file").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("a migration has a name")
+                .to_string();
+            if !name.contains("__donat_approval_request_not_made") {
+                std::fs::copy(&path, dir.join(name)).expect("copy a migration");
+            }
+        }
+        dir
+    })
+}
+
+#[test]
+fn validate_refuses_supervision_on_a_table_without_not_made() {
+    let db = fresh_db(
+        "conf_mcp_supervision_before_not_made",
+        Some(migrations_before_not_made()),
+    );
+    let (ok, output) = validate_against(&metadata_dir(&[]), &db);
+    assert!(!ok, "the deployment unexpectedly validated:\n{output}");
+    let expected = "$.mcp.approval: approval on tool `sell_pet_tool` needs the column not_made of donat.approval_request in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations";
+    assert!(output.contains(expected), "{expected}\n---\n{output}");
 }
 
 #[test]

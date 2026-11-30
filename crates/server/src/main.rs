@@ -1332,6 +1332,14 @@ async fn run() -> anyhow::Result<()> {
             // own problems, so one run names everything.
             if !v.embedded {
                 problems.extend(serve_session_problems(&selected.metadata_dir));
+                // Where `serve` would push metrics and spans, checked the
+                // way `serve` reads it (ADR operations/013).
+                problems.extend(
+                    donat_server::otlp::problems(&donat_server::secrets::ProcessEnvironment)
+                        .await
+                        .into_iter()
+                        .map(|problem| format!("serve would refuse to start: {problem}")),
+                );
             }
             // Advisories, not inconsistencies: printed, and the exit code is
             // the problems' alone.
@@ -1458,6 +1466,23 @@ async fn run() -> anyhow::Result<()> {
     // cannot honour stops the boot here, and `validate` refuses it through
     // this same call, so the deploy gate cannot pass what this would refuse.
     let sessions = donat_server::session_resolution::SessionResolution::from_env()?;
+    // Where metrics and spans are pushed, if anywhere (ADR operations/013).
+    // A malformed address or a header reference that cannot be read stops
+    // the boot here, and `validate` refuses it through the same call.
+    let otlp = donat_server::otlp::from_env(&donat_server::secrets::ProcessEnvironment)
+        .await
+        .map_err(|problems| {
+            anyhow::anyhow!(
+                "the OTLP exporter is misconfigured: {}",
+                problems.join("; ")
+            )
+        })?
+        .map(|config| {
+            donat_server::otlp::Exporter::new(&config)
+                .map(|exporter| (std::sync::Arc::new(exporter), config.interval))
+        })
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let infer_function_permissions = std::env::var("DONAT_GRAPHQL_INFER_FUNCTION_PERMISSIONS")
         .map(|v| !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
@@ -1684,6 +1709,21 @@ async fn run() -> anyhow::Result<()> {
     // Questions agents could not answer are kept the declared days.
     donat_server::mcp::spawn_unanswered_sweep(state.clone(), shutdown.stopping.clone(), &workers)
         .await;
+    // Metrics and spans pushed to the deployment's collector, when it names
+    // one: on a timer, and once more after the last request of a stop is
+    // answered (`requests_answered`, cancelled by the drain below).
+    let requests_answered = tokio_util::sync::CancellationToken::new();
+    if let Some((exporter, interval)) = &otlp {
+        tracing::info!(target: "donat::otlp", interval_seconds = interval.as_secs(), "pushing metrics and spans over OTLP");
+        donat_server::otlp::spawn(
+            exporter.clone(),
+            *interval,
+            donat_server::shutdown::drain_grace(),
+            shutdown.stopping.clone(),
+            requests_answered.clone(),
+            &workers,
+        );
+    }
     workers.close();
     // Liveness/readiness/version are not data APIs — always mounted.
     let mut app = Router::new()
@@ -1877,9 +1917,16 @@ async fn run() -> anyhow::Result<()> {
     // Outermost, so it also catches a panic raised inside the layers above,
     // and so every log line a request produces — including the panic — carries
     // the request's own span.
+    //
+    // The span a request is traced under sits between them: it sees the
+    // route template (it runs after routing) and the 500 a panic became, and
+    // records nothing unless the deployment pushes to a collector.
     let app = app
         .layer(tower_http::catch_panic::CatchPanicLayer::custom(
             panic_response,
+        ))
+        .layer(axum::middleware::from_fn(
+            donat_server::otlp::trace::trace_request,
         ))
         .layer(axum::middleware::from_fn(with_request_id))
         .with_state(state.clone());
@@ -1933,7 +1980,12 @@ async fn run() -> anyhow::Result<()> {
         &shutdown.stopping,
         grace,
         &workers,
-        donat_server::journal::flush_remaining(&state),
+        async {
+            // The OTLP exporter sends its last batch now that the last
+            // requests have their spans.
+            requests_answered.cancel();
+            donat_server::journal::flush_remaining(&state).await;
+        },
     )
     .await?;
     if drained.requests && drained.workers && drained.after_requests {

@@ -16,13 +16,56 @@ env:
 # a step that takes 45 seconds. The budgets below are roughly three times the
 # observed time with a warm cache, which is loose enough for a cold one and
 # still turns a hang into a failure while it is worth looking at.
+#
+# A pull request runs the jobs its change can reach and skips the rest; a push
+# to main runs every job, so what a pull request skipped is still run on the
+# commit it becomes. `changes` decides, from the paths the change touches and
+# the crates' dependency graph — see scripts/affected.py and
+# knowledgebase/engineering/decisions/003-*. A skipped job reports success, so
+# a gate that must see a job run checks the selection as well as the result.
 jobs:
+  changes:
+    name: What this change can reach
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      lint: ${{ steps.select.outputs.lint }}
+      checks: ${{ steps.select.outputs.checks }}
+      workspace: ${{ steps.select.outputs.workspace }}
+      conformance: ${{ steps.select.outputs.conformance }}
+      petshop: ${{ steps.select.outputs.petshop }}
+      lending: ${{ steps.select.outputs.lending }}
+      wasm: ${{ steps.select.outputs.wasm }}
+      panel: ${{ steps.select.outputs.panel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The pull request's base has to be here to diff against it.
+          fetch-depth: 0
+      - name: The selection and the shard split check themselves
+        run: |
+          python3 scripts/affected.py --self-test
+          python3 scripts/conformance_shard.py --self-test
+      - name: Select the jobs
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            python3 scripts/affected.py --base "$BASE" --github-output
+          else
+            python3 scripts/affected.py --all --github-output
+          fi
+
   # Cheap, no services, and the first thing to go red on a mechanical mistake.
   # The toolchain is pinned in rust-toolchain.toml, so what counts as formatted
   # and what clippy warns about are properties of the repository rather than of
   # whichever stable happened to be current on the runner.
   lint:
     name: Format and lint
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -60,12 +103,18 @@ jobs:
           python3 scripts/check_release_signing.py --self-test
           python3 scripts/check_release_signing.py
 
+  # The crates a change reaches and everything that depends on them; the
+  # repository checks run whenever a crate, an example, a plugin or a check
+  # script changed.
   test:
     name: Workspace tests
+    needs: changes
+    if: needs.changes.outputs.workspace != '' || needs.changes.outputs.checks == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       PG_URL: postgresql://postgres:postgres@127.0.0.1:15432/postgres
+      WORKSPACE_ARGS: ${{ needs.changes.outputs.workspace }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -113,12 +162,20 @@ jobs:
       # conformance harness because they test one crate's behaviour, not the
       # engine end to end.
       - name: Start Postgres
+        if: env.WORKSPACE_ARGS != ''
         run: docker compose -f docker-compose.conformance.yml up -d --wait postgres
+      # `--workspace --exclude donat-conformance` when everything runs, one
+      # `-p` per reached crate otherwise.
       - name: Workspace tests
-        run: cargo test --workspace --exclude donat-conformance
+        if: env.WORKSPACE_ARGS != ''
+        run: |
+          read -ra packages <<< "$WORKSPACE_ARGS"
+          cargo test "${packages[@]}"
 
   backend-core:
     name: Shared conformance (${{ matrix.backend }})
+    needs: changes
+    if: needs.changes.outputs.conformance == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -172,33 +229,119 @@ jobs:
         run: cargo test -p donat-server --test clickhouse_runtime -- --include-ignored --nocapture
         env:
           DONAT_EXTERNAL_DB_TESTS: "1"
-      # File attachments have no local-disk backend: every one of their cases
-      # goes to an S3-compatible store, so the Postgres reference leg needs one
-      # exactly the way it needs a database.
-      - name: Start the object store
-        if: matrix.backend == 'postgres'
+
+  # The full Postgres reference run — every engine-contract suite (`tests/it`)
+  # and every application suite (`tests/system`) — was the longest job at
+  # eleven minutes, nearly all of it waiting on engines. It is built once here
+  # and run in four shards below, which split the tests between them by name
+  # (scripts/conformance_shard.py). The shards need no toolchain: the binaries
+  # are this job's, and the harness reads its paths from where they were
+  # built, which is the same checkout path on every runner.
+  conformance-build:
+    name: Conformance binaries
+    needs: changes
+    if: needs.changes.outputs.conformance == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance-build
+      - name: Build the engine and the conformance test binaries
         run: |
-          docker compose -f docker-compose.conformance.yml up -d --wait minio
+          cargo build -p donat-server --bin donat
+          cargo test -p donat-conformance --test it --test system --no-run \
+            --message-format=json-render-diagnostics > build.json
+          mkdir -p dist
+          cp target/debug/donat dist/donat
+          for suite in it system; do
+            binary=$(jq -r --arg suite "$suite" \
+              'select(.reason == "compiler-artifact" and .target.name == $suite and .profile.test) | .executable' \
+              build.json)
+            test -x "$binary"
+            cp "$binary" "dist/$suite"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conformance-binaries
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  conformance:
+    name: Full Postgres reference conformance (${{ matrix.shard }}/4)
+    needs: [changes, conformance-build]
+    if: needs.changes.outputs.conformance == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    # Only Postgres and the object store: no MYSQL_URL or CLICKHOUSE_URL, so
+    # no suite here reaches into another backend's binaries.
+    env:
+      PG_URL: postgresql://postgres:postgres@127.0.0.1:15432/postgres
+      S3_URL: http://127.0.0.1:19000
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-binaries
+          path: dist
+      # An artifact does not keep file modes. The harness and the application
+      # suites look for the engine at target/debug/donat.
+      - name: Put the engine where the suites look for it
+        run: |
+          chmod +x dist/donat dist/it dist/system
+          mkdir -p target/debug
+          cp dist/donat target/debug/donat
+      # File attachments have no local-disk backend: every one of their cases
+      # goes to an S3-compatible store, so the reference run needs one exactly
+      # the way it needs a database.
+      - name: Start Postgres and the object store
+        run: |
+          docker compose -f docker-compose.conformance.yml up -d --wait postgres minio
           docker compose -f docker-compose.conformance.yml run --rm minio-init
       - name: Full Postgres reference conformance
-        if: matrix.backend == 'postgres'
-        run: env -u MYSQL_URL -u CLICKHOUSE_URL cargo test -p donat-conformance -- --test-threads=4
-        env:
-          RUST_BACKTRACE: "1"
-          S3_URL: http://127.0.0.1:19000
+        run: python3 scripts/conformance_shard.py --shard ${{ matrix.shard }}/4 --threads 4 dist/it dist/system
 
+  # One required result for the whole conformance tier. A skipped job reports
+  # success, so this checks the selection too: when the change reaches the
+  # engine every leg must have run and passed, and when it does not, none may
+  # have run at all.
   backend-core-gate:
     name: Conformance matrix
     if: always()
-    needs: backend-core
+    needs: [changes, backend-core, conformance-build, conformance]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require every backend
-        run: test '${{ needs.backend-core.result }}' = success
+      - name: Require every backend and every shard of the reference run
+        env:
+          SELECTED: ${{ needs.changes.outputs.conformance }}
+          SELECTION: ${{ needs.changes.result }}
+          RESULTS: >-
+            backend-core=${{ needs.backend-core.result }}
+            conformance-build=${{ needs.conformance-build.result }}
+            conformance=${{ needs.conformance.result }}
+        run: |
+          test "$SELECTION" = success
+          if [ "$SELECTED" = true ]; then want=success; else want=skipped; fi
+          for result in $RESULTS; do
+            if [ "${result#*=}" != "$want" ]; then
+              echo "$result, want $want"
+              exit 1
+            fi
+          done
 
   mixed-backend-conformance:
     name: Mixed Postgres and ClickHouse conformance
+    needs: changes
+    if: needs.changes.outputs.conformance == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -226,6 +369,8 @@ jobs:
 
   admin-panel:
     name: Admin panel (types, tests, build)
+    needs: changes
+    if: needs.changes.outputs.panel == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Its own npm project, outside the Cargo workspace and outside `make test`
@@ -259,6 +404,8 @@ jobs:
 
   go-sdk:
     name: Go SDK (cgo-free, tests)
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -318,6 +465,8 @@ jobs:
   # runs the Go host against the fresh artifact.
   wasm-core:
     name: Go SDK (wasm core rebuilds from source)
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -341,6 +490,8 @@ jobs:
   # driven through the engine's own handler against Postgres.
   lending-example:
     name: Lending example (commands, rules, in-process handlers)
+    needs: changes
+    if: needs.changes.outputs.lending == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # The example's storage backend resolves its credentials from the
@@ -453,10 +604,22 @@ jobs:
       - name: cargo audit
         run: cargo audit --deny warnings
 
+  # Nine minutes of black-box tests in one job, split over three. Each shard
+  # raises stands of its own, so the tests that steer the mock providers still
+  # run one at a time against their stand; PETSHOP_SHARD picks every third
+  # test (tests-system/conftest.py). Each builds its own engine rather than
+  # waiting for `conformance-build`: with a warm cache that is faster than the
+  # queue it would join.
   petshop-system:
-    name: Petshop system tests
+    name: Petshop system tests (${{ matrix.shard }}/3)
+    needs: changes
+    if: needs.changes.outputs.petshop == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -486,6 +649,7 @@ jobs:
           PETSHOP_PROVIDERS_URL: http://127.0.0.1:8099
           PETSHOP_FAST_BASE_URL: http://127.0.0.1:8081
           PETSHOP_FAST_PROVIDERS_URL: http://127.0.0.1:8098
+          PETSHOP_SHARD: ${{ matrix.shard }}/3
         run: .venv/bin/python -m pytest -q
       - name: Engine log
         if: failure()
@@ -503,6 +667,8 @@ jobs:
   # Every case runs against both stands, and a disagreement fails the job.
   lending-system:
     name: Lending system tests (engine vs Go host)
+    needs: changes
+    if: needs.changes.outputs.lending == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -568,7 +734,10 @@ jobs:
 
   # Gated on the full fleet on purpose: a release binary is only ever built
   # from a commit that passed conformance, and `ci_matrix_covers_backend_registry`
-  # asserts that this list still contains the conformance jobs.
+  # asserts that this list still contains the conformance jobs. A job the
+  # change does not reach is skipped, not failed, so this runs whenever Rust
+  # changed and nothing it waits on failed or was cancelled; on main nothing
+  # is skipped.
   #
   # It was briefly ungated to save wall clock, on the reasoning that nothing
   # consumes these binaries on a pull request. That was wrong twice over. The
@@ -577,7 +746,11 @@ jobs:
   # cache these builds take about three and five minutes, not ten and twenty-two.
   artifacts:
     name: Build artifact (${{ matrix.target.name }})
-    needs: [lint, test, backend-core-gate, mixed-backend-conformance, petshop-system]
+    needs: [changes, lint, test, backend-core-gate, mixed-backend-conformance, petshop-system]
+    if: >-
+      always() && needs.changes.outputs.lint == 'true'
+      && !contains(needs.*.result, 'failure')
+      && !contains(needs.*.result, 'cancelled')
     strategy:
       matrix:
         target:

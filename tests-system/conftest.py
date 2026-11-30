@@ -20,7 +20,50 @@ def pytest_report_header(config):  # pragma: no cover - reporting only
     if resolved is None:
         return "petshop: no stand configured (set PETSHOP_BASE_URL)"
     providers = resolved.providers_url or "not configured"
-    return f"petshop: {resolved.base_url} (providers: {providers})"
+    shard = os.environ.get("PETSHOP_SHARD")
+    suffix = f", shard {shard}" if shard else ""
+    return f"petshop: {resolved.base_url} (providers: {providers}{suffix})"
+
+
+#: Files whose tests are statements about everything the stand accumulated,
+#: not about one scenario. Each shard has a stand of its own, so these run in
+#: every shard, over what that shard's tests left behind; split, each
+#: invariant would be checked against one stand and could pass over a third
+#: of the rows.
+WHOLE_STAND = ("tests/test_store_integrity.py",)
+
+
+def shard_of(nodeids: list[str], index: int, count: int) -> set[str]:
+    """The tests shard `index` (1-based) of `count` runs.
+
+    Every n-th test of the sorted list, so each scenario lands in exactly one
+    shard, the shards agree without talking to each other, and one file's
+    tests are spread over all of them instead of piled into one. The
+    `WHOLE_STAND` files run in all of them.
+    """
+    whole = {nodeid for nodeid in nodeids if nodeid.split("::", 1)[0] in WHOLE_STAND}
+    split = sorted(set(nodeids) - whole)
+    return whole | {nodeid for position, nodeid in enumerate(split) if position % count == index - 1}
+
+
+def pytest_collection_modifyitems(config, items):
+    """`PETSHOP_SHARD=<i>/<n>` runs one n-th of the suite.
+
+    CI splits the suite over several jobs, each with a stand of its own, so
+    the provider-steering tests still run one at a time against their stand.
+    Unset, the whole suite runs, as it always has.
+    """
+    shard = os.environ.get("PETSHOP_SHARD")
+    if not shard:
+        return
+    index, _, count = shard.partition("/")
+    index, count = int(index), int(count)
+    if not 1 <= index <= count:
+        raise pytest.UsageError(f"PETSHOP_SHARD={shard}: want <i>/<n> with 1 <= i <= n")
+    keep = shard_of([item.nodeid for item in items], index, count)
+    deselected = [item for item in items if item.nodeid not in keep]
+    items[:] = [item for item in items if item.nodeid in keep]
+    config.hook.pytest_deselected(items=deselected)
 
 
 @pytest.fixture(scope="session")

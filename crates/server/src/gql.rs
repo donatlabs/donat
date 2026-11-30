@@ -946,7 +946,20 @@ pub(crate) async fn run_postgres_mutation_reporting(
     let mut data = serde_json::Map::new();
     for (root, alias, sql) in &mutation.fields {
         trace_mutation_sql(root, sql);
-        match tx.query_one(sql.as_str(), &[]).await {
+        // A client span per statement (ADR operations/013): the system and
+        // the kind of statement, never its text.
+        let mut span = crate::otlp::trace::ChildSpan::start(
+            "db.mutation",
+            crate::otlp::trace::SpanKind::Client,
+        );
+        span.set_str("db.system.name", "postgresql");
+        span.set_str("db.operation.name", "mutation");
+        let executed = tx.query_one(sql.as_str(), &[]).await;
+        if executed.is_err() {
+            span.set_error();
+        }
+        drop(span);
+        match executed {
             Ok(row) => {
                 // Typename roots produce text, everything else json.
                 // A by-pk mutation that matches no row (e.g. blocked by

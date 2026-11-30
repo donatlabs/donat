@@ -168,7 +168,8 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- if and .Values.database.sslRootCert.secretName .Values.database.sslRootCert.configMapName -}}
 {{- fail "database.sslRootCert names both a Secret and a ConfigMap; name one" -}}
 {{- end -}}
-{{- $owned := list "DONAT_PORT" "DONAT_METRICS_PORT" "DONAT_METADATA_DIR" "DONAT_SHUTDOWN_READINESS_DELAY_SECONDS" "DONAT_SHUTDOWN_GRACE_SECONDS" "DONAT_AUTH_PUBLIC_URL" "DONAT_UI_DIR" "DONAT_LOG_FORMAT" "DONAT_PG_SSL_ROOT_CERT" -}}
+{{- $owned := list "DONAT_PORT" "DONAT_METRICS_PORT" "DONAT_METADATA_DIR" "DONAT_SHUTDOWN_READINESS_DELAY_SECONDS" "DONAT_SHUTDOWN_GRACE_SECONDS" "DONAT_AUTH_PUBLIC_URL" "DONAT_UI_DIR" "DONAT_LOG_FORMAT" "DONAT_PG_SSL_ROOT_CERT" "DONAT_OTLP_ENDPOINT" "DONAT_OTLP_HEADERS" "DONAT_OTLP_SERVICE_NAME" "DONAT_OTLP_INTERVAL_SECONDS" -}}
+{{- include "donat.otlpCheck" . -}}
 {{- range $name, $value := .Values.env -}}
 {{- if has $name $owned -}}
 {{- fail (printf "env.%s is set by the chart; use its own value instead (see values.yaml)" $name) -}}
@@ -239,6 +240,29 @@ be in `metadata.sources` as well.
 {{- fail (printf "migrations.extraSources names %s, which metadata.sources does not list: the Job would migrate it without deploying its Process revisions or validating it" $name) -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+`otlp`: the engine refuses an endpoint that is not an http(s) origin, and one
+with a path (it adds `/v1/metrics` and `/v1/traces` itself); the chart refuses
+the same before a release is made. Headers without an endpoint would be read
+by nobody, which the engine refuses too.
+*/}}
+{{- define "donat.otlpCheck" -}}
+{{- $otlp := .Values.otlp | default dict -}}
+{{- $endpoint := $otlp.endpoint | default "" | trim -}}
+{{- $headers := ($otlp.headersSecret | default dict).name | default "" -}}
+{{- if $endpoint -}}
+{{- /* Case-insensitive, as the engine's URL parser reads a scheme and a host. */ -}}
+{{- if not (regexMatch "(?i)^https?://" $endpoint) -}}
+{{- fail (printf "otlp.endpoint must be an http:// or https:// address, as http://otel-collector:4318 (got %q)" $endpoint) -}}
+{{- end -}}
+{{- if not (regexMatch "(?i)^https?://[^/?#@\\s]+/?$" $endpoint) -}}
+{{- fail (printf "otlp.endpoint names the collector's address without a path, user or query, as http://otel-collector:4318: the engine adds /v1/metrics and /v1/traces itself (got %q)" $endpoint) -}}
+{{- end -}}
+{{- else if $headers -}}
+{{- fail "otlp.headersSecret is set but otlp.endpoint is empty: name the collector, or remove the headers" -}}
 {{- end -}}
 {{- end -}}
 
@@ -335,6 +359,26 @@ not finished applying.
 {{- if or $v.database.sslRootCert.secretName $v.database.sslRootCert.configMapName }}
 - name: DONAT_PG_SSL_ROOT_CERT
   value: /etc/donat/pg-ca/{{ $v.database.sslRootCert.key }}
+{{- end }}
+{{- /* In every container, so `validate` checks what `serve` will read. */ -}}
+{{- with $v.otlp }}
+{{- /* Blank is off, exactly as the engine reads an empty variable. */ -}}
+{{- if trim (.endpoint | default "") }}
+{{- $headersSecret := .headersSecret | default dict }}
+- name: DONAT_OTLP_ENDPOINT
+  value: {{ .endpoint | trim | quote }}
+- name: DONAT_OTLP_SERVICE_NAME
+  value: {{ .serviceName | default "donat" | quote }}
+- name: DONAT_OTLP_INTERVAL_SECONDS
+  value: {{ .intervalSeconds | default 30 | int | quote }}
+{{- if $headersSecret.name }}
+- name: DONAT_OTLP_HEADERS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $headersSecret.name | quote }}
+      key: {{ $headersSecret.key | default "headers" | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- range $name := keys $v.env | sortAlpha }}
 - name: {{ $name }}

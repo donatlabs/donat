@@ -1087,10 +1087,13 @@ their own account. Leave `connect` out and connecting stays an operator's
 An upstream tool that changes something in the company's system can wait for
 a second person, like any other: `approval: { by: [manager] }` on its line
 (never `when:` — it has no typed arguments a rule could read). The call is
-sent once, when approved, with the deployment's credential; a call the
-server never received waits again, and one sent with no answer is never sent
-twice. A server called with an OAuth2 account takes no `approval` yet;
-load refuses the pair.
+sent once, when approved, as the call of the person who asked: with the
+deployment's credential, or — `holder: person` — with that person's own
+account, never the approver's (the approver needs no account at the
+server). A call the server never received waits again, and so does one whose
+requester has not connected their account: they are told in
+`list_my_calls`, and the next approval after they connect sends it. One sent
+with no answer is never sent twice.
 
 A role given any upstream tool is also listed `describe_upstreams`, which
 says which servers it reaches and what each was pinned as, without calling
