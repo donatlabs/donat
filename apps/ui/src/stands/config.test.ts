@@ -188,4 +188,79 @@ describe('an address a person form will send', () => {
       expect(looksLikeAnAddress(notOne), JSON.stringify(notOne)).toBe(false);
     }
   });
+
+  it('offers the tables a stand declares, after its people, as data', () => {
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          resources: [
+            {
+              name: 'organizations',
+              table: 'organization',
+              label: { single: 'Organization', plural: 'Organizations' },
+              idType: 'uuid',
+              displayField: 'name',
+              fields: [
+                { name: 'name', label: 'Name', required: true },
+                { name: 'slug', label: 'Address', readonly: true },
+                { name: 'status', label: 'Status', readonly: true },
+              ],
+              list: ['name', 'slug', 'status'],
+              status: { field: 'status', label: 'Status', tones: { serving: 'positive', locked: 'waiting' } },
+            },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name)).toEqual(['users', 'invitations', 'journal', 'keys', 'organizations']);
+    const organizations = stand.resources.at(-1)!;
+    expect(organizations.mapping.table).toBe('organization');
+    expect(organizations.mapping.pkType).toBe('uuid');
+    // What the deployment decides is shown and never sent.
+    expect(organizations.mapping.updatableFields).toEqual(['name']);
+    expect(organizations.mapping.selectFields).toEqual(['id', 'name', 'slug', 'status']);
+    const status = organizations.presentation!.status!;
+    expect(status.of({ status: 'locked' })).toEqual({ label: 'locked', tone: 'waiting' });
+    expect(status.of({ status: 'deleted' })).toEqual({ label: 'deleted', tone: 'neutral' });
+    expect(status.options!.map((o) => o.label)).toEqual(['serving', 'locked']);
+  });
+
+  it('leaves out a declaration that does not hold together, and keeps the rest', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          resources: [
+            { name: 'Bad Name', table: 't', label: { single: 'A', plural: 'As' }, fields: [{ name: 'a', label: 'A' }] },
+            { name: 'jobs', table: 'provision_job', label: { single: 'Job', plural: 'Jobs' }, fields: [{ name: 'kind', label: 'Kind' }], list: ['missing'] },
+            { name: 'files', table: 'draft_file', label: { single: 'File', plural: 'Files' }, fields: [{ name: 'path', label: 'Path' }] },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name).slice(-1)).toEqual(['files']);
+    expect(errors).toHaveBeenCalledTimes(2);
+    expect(String(errors.mock.calls[1][0])).toContain('missing is not one of its fields');
+    errors.mockRestore();
+  });
+
+  it('offers no people screens to a stand that says so', () => {
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          people: false,
+          resources: [
+            { name: 'files', table: 'draft_file', label: { single: 'File', plural: 'Files' }, fields: [{ name: 'path', label: 'Path' }] },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name)).toEqual(['files']);
+  });
 });

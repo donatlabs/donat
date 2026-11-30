@@ -1,0 +1,155 @@
+import { defineResource } from '@refinest/field-types';
+import type { StandResource, StatusTone } from './types';
+
+/**
+ * A resource a stand declares in its configuration (`VITE_DONAT_STANDS`),
+ * rather than in this repository.
+ *
+ * The panel renders an ordinary role, and an application's tables are that
+ * role's: which of them to offer, under which names, with which columns, is a
+ * fact about the deployment, not about the panel. A deployment declares them
+ * here as data — the same shape `usersResource` builds people from — and the
+ * generic list, record and form screens (table-1, view-4, dialog-1) draw
+ * them. Nothing here can widen access: the role's permissions decide what
+ * the engine answers, and a column the role cannot read fails the query
+ * rather than appearing.
+ */
+export interface DeclaredResourceConfig {
+  /** Registry name and route: `organizations` → `/organizations`. */
+  name: string;
+  /** The table root the role queries. */
+  table: string;
+  label: { single: string; plural: string };
+  /** The field that names a record; `id` when absent. */
+  displayField?: string;
+  /** Primary key column and its GraphQL type, when not `id: Int`. */
+  idField?: string;
+  idType?: 'bigint' | 'uuid' | 'Int' | 'String';
+  /** The columns, in the order the record page shows them. */
+  fields: DeclaredField[];
+  /** The list's columns; the first three fields when absent. */
+  list?: string[];
+  /** One sentence under the list's title. */
+  description?: string;
+  /** One sentence in the list's empty state. */
+  emptyDescription?: string;
+  /** What deleting one does, said before it is done. */
+  deleteDescription?: string;
+  /** The order the list opens in. */
+  defaultSort?: { field: string; direction: 'asc' | 'desc' };
+  /** A field read as one badge, and the tone of each value it holds. */
+  status?: { field: string; label: string; tones: Record<string, StatusTone> };
+  /** Fields shown as tiles at the top of the record page. */
+  highlights?: string[];
+  /** `false`: read only on the page of the record it points at, not in the sidebar. */
+  nav?: false;
+  /** The role may count these rows (`allow_aggregations`): the aggregate root. */
+  aggregate?: string;
+}
+
+export interface DeclaredField {
+  name: string;
+  label: string;
+  kind?: 'string' | 'text' | 'number' | 'boolean' | 'dateTime' | 'email';
+  /** Shown, never offered for typing: the deployment decides it. */
+  readonly?: boolean;
+  /** The engine refuses a write without it, so the form does too. */
+  required?: boolean;
+}
+
+/** What is wrong with one declaration, in a sentence; `null` when nothing is. */
+export function declaredResourceProblem(config: unknown): string | null {
+  if (config === null || typeof config !== 'object') return 'a resource is an object';
+  const c = config as Partial<DeclaredResourceConfig>;
+  if (typeof c.name !== 'string' || !/^[a-z][a-z0-9_]*$/.test(c.name)) {
+    return `resource name ${JSON.stringify(c.name)} is not lower-case letters, digits and underscores`;
+  }
+  if (typeof c.table !== 'string' || c.table === '') return `${c.name}: no table`;
+  if (!c.label || typeof c.label.single !== 'string' || typeof c.label.plural !== 'string') {
+    return `${c.name}: label needs single and plural`;
+  }
+  if (!Array.isArray(c.fields) || c.fields.length === 0) return `${c.name}: no fields`;
+  const names = new Set(c.fields.map((field) => field?.name));
+  for (const wanted of [c.displayField, ...(c.list ?? []), c.status?.field, ...(c.highlights ?? [])]) {
+    if (wanted !== undefined && !names.has(wanted)) return `${c.name}: ${wanted} is not one of its fields`;
+  }
+  return null;
+}
+
+/** Build the registry entry the screens draw from one declaration. */
+export function declaredResource(config: DeclaredResourceConfig): StandResource {
+  const idField = config.idField ?? 'id';
+  const displayField = config.displayField ?? idField;
+  const columns = config.list ?? config.fields.slice(0, 3).map((field) => field.name);
+  const writable = config.fields.filter((field) => !field.readonly).map((field) => field.name);
+  const status = config.status;
+  return {
+    name: config.name,
+    ...(config.nav === false ? { nav: false as const } : {}),
+    mapping: {
+      table: config.table,
+      selectFields: Array.from(new Set([idField, ...config.fields.map((field) => field.name)])),
+      updatableFields: writable,
+      orderByField: config.defaultSort?.field ?? idField,
+      ...(config.idType ? { pkType: config.idType } : {}),
+      ...(idField !== 'id' ? { pkField: idField } : {}),
+      aggregate: config.aggregate ?? false,
+    },
+    presentation: {
+      title: displayField,
+      ...(config.description ? { description: config.description } : {}),
+      ...(config.emptyDescription ? { emptyDescription: config.emptyDescription } : {}),
+      ...(config.deleteDescription ? { deleteDescription: config.deleteDescription } : {}),
+      ...(config.defaultSort ? { defaultSort: config.defaultSort } : {}),
+      ...(config.highlights ? { highlights: config.highlights } : {}),
+      ...(status
+        ? {
+            status: {
+              label: status.label,
+              covers: [status.field],
+              of: (record: Record<string, unknown>) => {
+                const value = String(record[status.field] ?? '');
+                return { label: value || '—', tone: status.tones[value] ?? 'neutral' };
+              },
+              options: Object.entries(status.tones).map(([value, tone]) => ({
+                label: value,
+                tone,
+                where: () => ({ field: status.field, op: 'eq', value }),
+              })),
+            },
+          }
+        : {}),
+    },
+    definition: defineResource(config.name, {
+      basePath: `/${config.name}`,
+      label: config.label,
+      displayField,
+      data: { idField },
+      fields: (f) => {
+        const fields: Record<string, unknown> = {};
+        if (!config.fields.some((field) => field.name === idField)) {
+          fields[idField] = f.string({ system: true, label: 'ID', meta: { kind: 'id' } });
+        }
+        for (const field of config.fields) {
+          const system = field.readonly ?? false;
+          const readOnly = system ? ({ write: 'never' } as const) : ({} as const);
+          const common = { system, ...readOnly, label: field.label, required: field.required ?? false };
+          fields[field.name] =
+            field.kind === 'dateTime'
+              ? f.dateTime({ system: true, label: field.label })
+              : field.kind === 'number'
+                ? f.number(common)
+                : field.kind === 'boolean'
+                  ? f.boolean({ system, ...readOnly, label: field.label })
+                  : field.kind === 'email'
+                    ? f.email(common)
+                    : field.kind === 'text'
+                      ? f.textarea(common)
+                      : f.string(common);
+        }
+        return fields as never;
+      },
+      views: { list: { columns, requiredColumns: [columns[0]] } },
+    }),
+  };
+}

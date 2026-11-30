@@ -1,4 +1,5 @@
 import type { ResourceMapping } from '../data/donat-data-provider';
+import { declaredResource, declaredResourceProblem, type DeclaredResourceConfig } from './declared';
 import { peopleResources } from './people';
 import { usersResource, type Stand, type StandUsers } from './types';
 
@@ -33,6 +34,21 @@ export interface StandConfig {
    * of a table of its own says so here.
    */
   users?: Partial<StandUsers> & { mapping?: Partial<ResourceMapping> };
+  /**
+   * The application's own tables this stand offers, declared as data (see
+   * `declared.ts`): offered after the people, in the order written. A
+   * declaration that does not hold together is reported and left out, so a
+   * typo in one does not take the others with it.
+   */
+  resources?: DeclaredResourceConfig[];
+  /**
+   * `false`: this stand offers no people screens at all. For a role whose
+   * deployment does not let it manage people — a customer-facing console
+   * whose members see their own account and nothing of anybody else's —
+   * where the engine's Users, Invitations, Journal and Keys would only ever
+   * answer with refusals.
+   */
+  people?: false;
 }
 
 function usersFrom(config: NonNullable<StandConfig['users']>): StandUsers {
@@ -86,8 +102,31 @@ export function standFromConfig(config: StandConfig, defaults: Required<Pick<Sta
     // A stand that declares its own people gets exactly the screen it
     // described. One that declares none gets the engine's own: its users, and
     // the invitations that let a new one in.
-    resources: config.users ? [usersResource(usersFrom(config.users))] : peopleResources(),
+    resources: [
+      ...(config.people === false
+        ? []
+        : config.users
+          ? [usersResource(usersFrom(config.users))]
+          : peopleResources()),
+      ...declaredResources(config.resources),
+    ],
   };
+}
+
+function declaredResources(declared: unknown): ReturnType<typeof declaredResource>[] {
+  if (declared === undefined) return [];
+  if (!Array.isArray(declared)) {
+    console.error('[donat-admin] a stand\'s resources is a list; ignoring it');
+    return [];
+  }
+  return declared.flatMap((entry) => {
+    const problem = declaredResourceProblem(entry);
+    if (problem) {
+      console.error(`[donat-admin] stand resource left out: ${problem}`);
+      return [];
+    }
+    return [declaredResource(entry as DeclaredResourceConfig)];
+  });
 }
 
 /**
