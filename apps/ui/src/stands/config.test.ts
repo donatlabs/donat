@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { standFromConfig, standsFromEnv } from './config';
-import { actionVariables, declaredDefinitionOptions, type DeclaredAction } from './declared';
+import { actionVariables, declaredDefinitionOptions, declaredResource, type DeclaredAction } from './declared';
 import { invitationLink, looksLikeAnAddress } from './people';
 import { fieldMeta } from '../panel/resource-meta';
 
@@ -336,6 +336,18 @@ describe('resources a stand declares', () => {
     >;
     expect(drawn.checkout_url.meta).toEqual({ kind: 'link' });
     expect(fieldMeta('checkout_url', drawn.checkout_url as never).kind).toBe('link');
+    // A status badge says its value in the field's declared words, as the
+    // field's cell does, and so do the list's status filters.
+    const tracked = declaredResource({
+      name: 'plan_changes',
+      table: 'plan_change',
+      label: { single: 'Plan change', plural: 'Plan changes' },
+      fields: [{ name: 'status', label: 'Status', options: { awaiting_payment: 'Awaiting payment' } }],
+      status: { field: 'status', label: 'Status', tones: { awaiting_payment: 'waiting', paid: 'positive' } },
+    });
+    expect(tracked.presentation?.status?.of({ status: 'awaiting_payment' })).toEqual({ label: 'Awaiting payment', tone: 'waiting' });
+    expect(tracked.presentation?.status?.of({ status: 'paid' })).toEqual({ label: 'paid', tone: 'positive' });
+    expect(tracked.presentation?.status?.options?.map((option) => option.label)).toEqual(['Awaiting payment', 'paid']);
     errors.mockRestore();
   });
 

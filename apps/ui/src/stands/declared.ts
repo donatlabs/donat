@@ -187,6 +187,10 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
   const displayField = config.displayField ?? idField;
   const writable = config.fields.filter((field) => !field.readonly).map((field) => field.name);
   const status = config.status;
+  // The badge says a value in the words its field declares, as the field's
+  // own cell and tile do: `awaiting_payment` is "Awaiting payment" everywhere.
+  const words = (status && config.fields.find((field) => field.name === status.field)?.options) ?? {};
+  const statusWords = (value: string): string => (Object.hasOwn(words, value) ? words[value] : value);
   return {
     name: config.name,
     ...(config.nav === false ? { nav: false as const } : {}),
@@ -225,10 +229,10 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
               of: (record: Record<string, unknown>) => {
                 const value = String(record[status.field] ?? '');
                 const tone = Object.hasOwn(status.tones, value) ? status.tones[value] : 'neutral';
-                return { label: value || '—', tone };
+                return { label: value ? statusWords(value) : '—', tone };
               },
               options: Object.entries(status.tones).map(([value, tone]) => ({
-                label: value,
+                label: statusWords(value),
                 tone,
                 where: () => ({ field: status.field, op: 'eq', value }),
               })),

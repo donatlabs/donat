@@ -8,7 +8,7 @@ import { standsFromEnv } from '../stands';
 import { EVENTS as JOURNAL_EVENTS } from '../stands/people';
 import type { StatusOption } from '../stands/types';
 import { MASK } from './ids';
-import { dayLabel, sameCondition, statusSelection, withStatus } from './resource-list';
+import { dayLabel, optionFacetFields, sameCondition, statusSelection, withStatus } from './resource-list';
 import { fieldMeta, recordName } from './resource-meta';
 
 /**
@@ -677,6 +677,13 @@ describe('the declarations the screens read', () => {
     const other = { field: 'user_id', op: 'eq', value: 'u-ada' };
     const next = withStatus([other], OPTIONS, [1]);
     expect(next).toEqual([other, { or: [{ field: 'accepted_at', op: 'isNotNull' }] }]);
+  });
+
+  it('offers a field of declared words as a facet once, by the status facet when it is the status', () => {
+    const status = fieldMeta('status', { kind: 'string', meta: { options: { awaiting_payment: 'Awaiting payment' } } });
+    const purpose = fieldMeta('purpose', { kind: 'string', meta: { options: { recovery: 'Password recovery' } } });
+    expect(optionFacetFields([status, purpose], new Set(['status'])).map((field) => field.name)).toEqual(['purpose']);
+    expect(optionFacetFields([status, purpose], new Set()).map((field) => field.name)).toEqual(['status', 'purpose']);
   });
 
   it('reads declared id, secret and option fields', () => {
