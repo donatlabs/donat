@@ -4,7 +4,6 @@ import { useApp, useDataRuntime } from '@refinest/react';
 import {
   CheckIcon,
   ChevronsUpDownIcon,
-  DatabaseIcon,
   HistoryIcon,
   LogOutIcon,
   MailIcon,
@@ -57,6 +56,7 @@ import { AuthOutcome } from '../components/auth-card';
 import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
 import { AssistantOnboardingItem } from '../panel/assistant-onboarding';
+import { DonatMark, PRODUCT_NAME } from '../components/brand';
 import { useReadableResources } from '../panel/readable';
 import { pluralLabel } from '../panel/resource-meta';
 import { RefreshProvider, useRefreshBus } from '../panel/refresh';
@@ -79,11 +79,11 @@ function Brand(): React.ReactElement {
     <SidebarMenu>
       <SidebarMenuItem>
         <SidebarMenuButton size="lg" className="pointer-events-none">
-          <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
-            <DatabaseIcon className="size-4" />
+          <div className="flex aspect-square size-8 items-center justify-center">
+            <DonatMark />
           </div>
           <div className="grid flex-1 text-left text-sm leading-tight">
-            <span className="truncate font-semibold">donat</span>
+            <span className="truncate font-heading text-base font-medium tracking-tight">{PRODUCT_NAME}</span>
             <span className="truncate text-xs text-muted-foreground">{stand.label}</span>
           </div>
         </SidebarMenuButton>

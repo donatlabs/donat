@@ -18,7 +18,7 @@ describe('AuthCard', () => {
       </AuthCard>,
     );
     expect(screen.getByTestId('card').className).toContain('max-w-sm');
-    expect(screen.getByRole('link', { name: 'donat' }).getAttribute('href')).toBe('/');
+    expect(screen.getByRole('link', { name: 'Donat' }).getAttribute('href')).toBe('/');
     expect(screen.getByRole('heading', { level: 1, name: 'Sign in' }).className).toContain('heading-md');
     expect(screen.getByText('Continue to the panel.')).toBeTruthy();
     expect(screen.getByText('body')).toBeTruthy();
