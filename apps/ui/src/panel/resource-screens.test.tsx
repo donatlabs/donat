@@ -8,6 +8,7 @@ import { standsFromEnv } from '../stands';
 import { EVENTS as JOURNAL_EVENTS } from '../stands/people';
 import type { StatusOption } from '../stands/types';
 import { MASK } from './ids';
+import { recordTitles } from './presentation';
 import { dayLabel, optionFacetFields, sameCondition, statusSelection, withStatus } from './resource-list';
 import { fieldMeta, formatDateTime, recordName } from './resource-meta';
 
@@ -724,6 +725,9 @@ describe('the declarations the screens read', () => {
     const name = recordName({ id: 'u-1', period_start: '2026-11-30T22:00:00+00:00' }, samples);
     expect(name).not.toContain('T22:00:00');
     expect(name).toBe(formatDateTime('2026-11-30T22:00:00+00:00'));
+    // And as the list's title, which a stand's presentation names.
+    const { title } = recordTitles({ id: 'u-1', period_start: '2026-11-30T22:00:00+00:00' }, samples, { title: 'period_start' } as never);
+    expect(title).toBe(formatDateTime('2026-11-30T22:00:00+00:00'));
   });
 
   it('reads a routine journal event as information, never as a failure', () => {
