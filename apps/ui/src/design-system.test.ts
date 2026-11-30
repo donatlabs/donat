@@ -158,7 +158,6 @@ describe('every screen uses the shared primitives', () => {
       'pages/account.tsx': 1,
       'panel/agent-connections.tsx': 1,
       'panel/agent-servers.tsx': 1,
-      'panel/provisioning.tsx': 3,
     };
     expect(countByFile(/<h2[^>]*\bborder-b\b|<CardHeader[^>]*\bborder-b\b/, ['panel/page.tsx'])).toEqual(
       ALLOWED_UNTIL_PHASE_2,
