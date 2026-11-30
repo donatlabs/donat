@@ -343,13 +343,15 @@ fn parse_expires_in(raw: &str) -> Result<u64> {
             "--expires-in {raw:?}: expected a number and a unit, such as `1h`, `30m` or `7d`"
         )
     })?;
-    let seconds = match unit {
-        "s" => amount,
-        "m" => amount * 60,
-        "h" => amount * 60 * 60,
-        "d" => amount * 24 * 60 * 60,
+    let multiplier = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
         other => anyhow::bail!("--expires-in {raw:?}: unknown unit `{other}`; use s, m, h or d"),
     };
+    // A number too large to multiply is outside the bounds, not wrapped back into them.
+    let seconds = amount.saturating_mul(multiplier);
     if !(60..=90 * 24 * 60 * 60).contains(&seconds) {
         anyhow::bail!("--expires-in {raw:?}: a link lasts between a minute and ninety days");
     }
@@ -366,7 +368,7 @@ mod expires_in_tests {
         assert_eq!(parse_expires_in(" 30m ").unwrap(), 1_800);
         assert_eq!(parse_expires_in("90d").unwrap(), 90 * 86_400);
         assert_eq!(parse_expires_in("120").unwrap(), 120);
-        for bad in ["", "1w", "h", "30", "91d", "-1h"] {
+        for bad in ["", "1w", "h", "30", "91d", "-1h", "213503982334601d"] {
             assert!(parse_expires_in(bad).is_err(), "{bad:?} must be refused");
         }
     }

@@ -402,6 +402,14 @@ fn lock_timeout_setting(raw: Option<&str>) -> Result<Option<String>, String> {
             )
         })?,
     };
+    // Postgres keeps the setting in milliseconds, in a 32-bit integer.
+    const MAX_SECONDS: u64 = 2_147_483;
+    if seconds > MAX_SECONDS {
+        return Err(format!(
+            "{LOCK_TIMEOUT_VARIABLE}={seconds} is more than Postgres can wait ({MAX_SECONDS} seconds); \
+             0 waits without limit"
+        ));
+    }
     Ok((seconds > 0).then(|| format!("SET LOCAL lock_timeout = '{seconds}s'")))
 }
 
@@ -427,5 +435,7 @@ mod lock_timeout_tests {
         let error = lock_timeout_setting(Some("5s")).unwrap_err();
         assert!(error.contains(LOCK_TIMEOUT_VARIABLE), "{error}");
         assert!(lock_timeout_setting(Some("-1")).is_err());
+        assert!(lock_timeout_setting(Some("2147484")).is_err());
+        assert!(lock_timeout_setting(Some("2147483")).is_ok());
     }
 }

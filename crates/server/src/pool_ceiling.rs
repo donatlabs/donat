@@ -30,40 +30,76 @@ pub fn ceiling_from_env(read: &dyn Fn(&str) -> Option<String>) -> Result<Option<
     }
 }
 
+/// The statement timeout a declaration may not exceed: the deployment's own
+/// default (`DONAT_PG_STATEMENT_TIMEOUT_SECONDS`, 30 when unset).
+fn timeout_ceiling(read: &dyn Fn(&str) -> Option<String>) -> u64 {
+    read("DONAT_PG_STATEMENT_TIMEOUT_SECONDS")
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(30)
+}
+
 /// Everything in `metadata` that asks past `ceiling`, one line each.
-pub fn problems(metadata: &Metadata, ceiling: u64) -> Vec<String> {
+///
+/// What is counted is what the engine will open, not what is written: a
+/// Postgres source that declares no size gets the default pool, and every
+/// source gets a pool of its own, so the sum across sources is what the
+/// database role must hold.
+pub fn problems(
+    metadata: &Metadata,
+    ceiling: u64,
+    timeout_ceiling: u64,
+    default_pool: u64,
+) -> Vec<String> {
     let mut problems = Vec::new();
+    let mut total = 0u64;
+    let mut pools = 0usize;
     for (index, source) in metadata.sources.iter().enumerate() {
-        let Some(settings) = source
+        if !matches!(source.kind, donat_metadata::SourceKind::Postgres) {
+            continue;
+        }
+        let settings = source
             .configuration
             .connection_info
             .as_ref()
             .and_then(|connection| connection.pool_settings.as_ref())
-            .and_then(serde_json::Value::as_object)
-        else {
-            continue;
-        };
+            .and_then(serde_json::Value::as_object);
         let path = format!("sources[{index}].configuration.connection_info.pool_settings");
-        if let Some(asked) = settings
-            .get("max_connections")
+        let asked = settings
+            .and_then(|settings| settings.get("max_connections"))
             .and_then(serde_json::Value::as_u64)
-            && asked > ceiling
-        {
+            .filter(|asked| *asked > 0)
+            .unwrap_or(default_pool);
+        total = total.saturating_add(asked);
+        pools += 1;
+        if asked > ceiling {
             problems.push(format!(
                 "{path}.max_connections is {asked}, above {VARIABLE}={ceiling}: a declaration \
                  cannot exceed the connections its database role was given"
             ));
         }
-        if settings
-            .get("statement_timeout")
+        match settings
+            .and_then(|settings| settings.get("statement_timeout"))
             .and_then(serde_json::Value::as_u64)
-            == Some(0)
         {
-            problems.push(format!(
+            Some(0) => problems.push(format!(
                 "{path}.statement_timeout is 0; under {VARIABLE} a statement timeout is never \
                  disabled"
-            ));
+            )),
+            Some(seconds) if seconds > timeout_ceiling => problems.push(format!(
+                "{path}.statement_timeout is {seconds} seconds, above the deployment's \
+                 {timeout_ceiling}; under {VARIABLE} a declaration may shorten the timeout, \
+                 never lengthen it"
+            )),
+            _ => {}
         }
+    }
+    if pools > 1 && total > ceiling && problems.iter().all(|p| !p.contains("max_connections is")) {
+        problems.push(format!(
+            "{pools} Postgres sources open {total} connections between them, above \
+             {VARIABLE}={ceiling}: each source has a pool of its own, and together they \
+             cannot exceed what the database role was given"
+        ));
     }
     problems
 }
@@ -73,7 +109,11 @@ pub fn problems_from_env(metadata: &Metadata) -> Vec<String> {
     match ceiling_from_env(&|name| std::env::var(name).ok()) {
         Err(problem) => vec![problem],
         Ok(None) => Vec::new(),
-        Ok(Some(ceiling)) => problems(metadata, ceiling),
+        Ok(Some(ceiling)) => {
+            let read = |name: &str| std::env::var(name).ok();
+            let default_pool = crate::state::default_max_connections() as u64;
+            problems(metadata, ceiling, timeout_ceiling(&read), default_pool)
+        }
     }
 }
 
@@ -115,15 +155,19 @@ mod tests {
         assert!(
             problems(
                 &metadata(json!({ "max_connections": 20, "statement_timeout": 30 })),
-                20
+                20,
+                30,
+                16
             )
             .is_empty()
         );
-        assert!(problems(&metadata(json!({})), 20).is_empty());
+        assert!(problems(&metadata(json!({})), 20, 30, 16).is_empty());
         assert_eq!(
             problems(
                 &metadata(json!({ "max_connections": 5000, "statement_timeout": 0 })),
-                20
+                20,
+                30,
+                16
             ),
             vec![
                 "sources[0].configuration.connection_info.pool_settings.max_connections is 5000, \
@@ -134,6 +178,48 @@ mod tests {
                  under DONAT_POOL_MAX_CONNECTIONS_CEILING a statement timeout is never disabled"
                     .to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn an_undeclared_pool_counts_as_the_default_and_a_long_timeout_is_refused() {
+        // No size declared: the default pool, which here exceeds the ceiling.
+        let problems_found = problems(&metadata(json!({})), 8, 30, 16);
+        assert_eq!(problems_found.len(), 1, "{problems_found:?}");
+        assert!(
+            problems_found[0].contains("max_connections is 16, above"),
+            "{problems_found:?}"
+        );
+        // A timeout longer than the deployment's.
+        let long = problems(
+            &metadata(json!({ "statement_timeout": 4_000_000 })),
+            20,
+            30,
+            16,
+        );
+        assert!(
+            long[0].contains("4000000 seconds, above the deployment's 30"),
+            "{long:?}"
+        );
+    }
+
+    #[test]
+    fn several_sources_are_counted_together() {
+        let two: Metadata = serde_json::from_value(json!({
+            "version": 3,
+            "sources": [
+                { "name": "a", "kind": "postgres", "configuration": { "connection_info": {
+                    "database_url": { "from_env": "DONAT_DATABASE_URL" }, "pool_settings": { "max_connections": 8 } } }, "tables": [] },
+                { "name": "b", "kind": "postgres", "configuration": { "connection_info": {
+                    "database_url": { "from_env": "DONAT_DATABASE_URL" }, "pool_settings": { "max_connections": 8 } } }, "tables": [] }
+            ]
+        }))
+        .expect("metadata parses");
+        let found = problems(&two, 12, 30, 12);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("2 Postgres sources open 16 connections"),
+            "{found:?}"
         );
     }
 }

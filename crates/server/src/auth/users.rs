@@ -894,10 +894,16 @@ pub async fn invite(
     let resolved = ensure(&transaction, email, role, user_id, tenant_id).await?;
     let open: Option<String> = transaction
         .query_opt(
-            "select id::text from donat.auth_invitation \
-             where user_id = $1 and purpose = 'invitation' \
-               and accepted_at is null and expires_at > now() \
-             order by expires_at desc limit 1",
+            // Only a link that would still let them in: the address it was
+            // sent to is still theirs, and they are not blocked — the same
+            // conditions accepting it checks. Otherwise a new one is made.
+            "select i.id::text from donat.auth_invitation i \
+             join donat.auth_user u on u.user_id = i.user_id \
+             where i.user_id = $1 and i.purpose = 'invitation' \
+               and i.accepted_at is null and i.expires_at > now() \
+               and lower(u.user_email) is not distinct from lower(i.email) \
+               and not u.blocked \
+             order by i.expires_at desc limit 1",
             &[&resolved],
         )
         .await?

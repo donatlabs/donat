@@ -66,3 +66,24 @@
           owner: alice
         - sku: sku-2
           owner: alice
+
+- description: A later step's check through a relationship reads the rows an insert_many is still writing, whole.
+  url: /v1/graphql
+  status: 200
+  headers:
+    X-Donat-Role: customer
+    X-Donat-User-Id: alice
+  query:
+    query: |
+      mutation SeedLinesWithNotes {
+        seed_lines_with_notes(kind: "default") {
+          notes {
+            sku
+          }
+        }
+      }
+  response:
+    data:
+      seed_lines_with_notes:
+        notes:
+          sku: sku-1

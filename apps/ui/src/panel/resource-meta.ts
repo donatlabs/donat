@@ -90,7 +90,9 @@ function optionsOf(raw: RawField): Record<string, string> | undefined {
 /** A value of a field with declared options, in words; the value itself when it is not one of them. */
 export function optionLabel(field: Pick<FieldMeta, 'options'>, value: unknown): string {
   const text = value === undefined || value === null ? '' : String(value);
-  return field.options?.[text] ?? text;
+  // Own keys only: a row holding `__proto__` or `constructor` is that text,
+  // not the object's prototype handed to React.
+  return field.options && Object.hasOwn(field.options, text) ? field.options[text] : text;
 }
 
 function writeOf(raw: RawField): WriteMode {

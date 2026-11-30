@@ -122,6 +122,9 @@ REFUSALS: list[tuple[list[str], str]] = [
      "two answers to one question"),
     ([*BUNDLE, "--set", "metadata.bundle.url="], "neither metadata.bundle.url nor"),
     ([*BUNDLE, "--set", "metadata.path=/etc/donat/metadata"], "must be under /etc/donat/bundle/"),
+    ([*BUNDLE, "--set", "metadata.path=/etc/donat/bundle/../../etc"], "must not climb out"),
+    # A presigned URL is a credential: never a value in the release.
+    ([*BUNDLE, "--set-string", "metadata.bundle.url=https://b.example/r1.tgz?X-Amz-Signature=abc"], "presigned URL is a credential"),
     ([*BUNDLE, "--set", "migrations.application.source=bundle"], "migrations.application.path must be under /etc/donat/bundle/"),
     (["--set", "migrations.application.source=bundle", "--set", "migrations.application.path=/etc/donat/bundle/migrations"],
      "the migrations travel in the metadata bundle"),
@@ -245,6 +248,11 @@ RENDERS: list[tuple[list[str], str]] = [
     # a ConfigMap.
     ([*BUNDLE, "--show-only", "templates/deployment.yaml"],
      'sha256sum -c -'),
+    # Links are refused before anything is unpacked.
+    ([*BUNDLE, "--show-only", "templates/deployment.yaml"], "grep -q '^[lhbcp]'"),
+    # The policy covers the migration Job's pods too: no component in the selector.
+    (["--set", "networkPolicy.enabled=true", "--show-only", "templates/networkpolicy.yaml"],
+     "      app.kubernetes.io/instance: donat\n  policyTypes"),
     ([*BUNDLE, "--show-only", "templates/deployment.yaml"],
      'mountPath: /etc/donat/bundle\n              readOnly: true'),
     ([*BUNDLE, "--show-only", "templates/migrations-job.yaml"], "- name: bundle"),

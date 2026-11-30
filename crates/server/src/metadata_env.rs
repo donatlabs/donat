@@ -24,6 +24,13 @@ use serde_json::Value;
 /// The environment variable that names the prefix.
 pub const VARIABLE: &str = "DONAT_METADATA_ENV_PREFIX";
 
+/// The fields the engine resolves `{{NAME}}` in: an action's `handler`, a
+/// cron or event trigger's `webhook`, a remote schema's `url`
+/// (`remote::resolve_url_template`). Anywhere else `{{…}}` is text or a Kriti
+/// transform (`{{$body.input.name}}`), and reading it as a variable would
+/// refuse ordinary v2 metadata.
+const TEMPLATED_KEYS: [&str; 3] = ["handler", "webhook", "url"];
+
 /// The variables a database source may name whatever the prefix: this
 /// deployment's own database, as the engine itself reads it.
 const DATABASE_VARIABLES: [&str; 2] = ["DONAT_DATABASE_URL", "DONAT_GRAPHQL_DATABASE_URL"];
@@ -123,14 +130,31 @@ impl Scope {
                                 out.push(self.outside(&child_path, name));
                             }
                         }
-                        Value::String(_) if key == "database_url" => {
+                        Value::String(_)
+                            if key == "database_url" && parent_key == Some("connection_info") =>
+                        {
                             out.push(format!(
                                 "{child_path} is a literal connection string; under {VARIABLE} a \
                                  database is reached through `from_env` only"
                             ));
                         }
+                        // A ClickHouse source's connection is a JSON template: its
+                        // address must come from the environment, never be
+                        // written into the declaration.
+                        Value::String(text)
+                            if key == "template"
+                                && parent_key == Some("configuration")
+                                && spells_an_address(text) =>
+                        {
+                            out.push(format!(
+                                "{child_path} spells a connection address out; under {VARIABLE} a \
+                                 database is reached through getEnvironmentVariable(\"{}…\") only",
+                                self.prefix
+                            ));
+                        }
                         Value::String(text) => {
-                            for name in templated_names(text) {
+                            let braces = TEMPLATED_KEYS.contains(&key.as_str());
+                            for name in templated_names(text, braces) {
                                 if !self.admits(name) {
                                     out.push(self.outside(&child_path, name));
                                 }
@@ -158,17 +182,20 @@ impl Scope {
     }
 }
 
-/// The variables a string names by template: `{{NAME}}` in a URL, and
-/// `getEnvironmentVariable("NAME")` in a connection string.
-fn templated_names(text: &str) -> Vec<&str> {
+/// The variables a string names: `getEnvironmentVariable("NAME")` anywhere
+/// (a connection template), and `{{NAME}}` when `braces` — in a field the
+/// engine resolves it in, and only when what is inside is a variable's name.
+/// `{{$body.input.name}}` is Kriti, and `{{getEnvironmentVariable(…)}}` is the
+/// first form wrapped in braces.
+fn templated_names(text: &str, braces: bool) -> Vec<&str> {
     let mut names = Vec::new();
-    let mut rest = text;
+    let mut rest = if braces { text } else { "" };
     while let Some(start) = rest.find("{{") {
         let after = &rest[start + 2..];
         match after.find("}}") {
             Some(end) => {
                 let name = after[..end].trim();
-                if !name.is_empty() {
+                if is_variable_name(name) {
                     names.push(name);
                 }
                 rest = &after[end + 2..];
@@ -191,6 +218,35 @@ fn templated_names(text: &str) -> Vec<&str> {
         }
     }
     names
+}
+
+fn is_variable_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether a connection template writes an address into itself rather than
+/// reading it: what is left once every `getEnvironmentVariable(…)` is taken
+/// out still holds a `scheme://`.
+fn spells_an_address(template: &str) -> bool {
+    let mut rest = template;
+    let mut kept = String::new();
+    while let Some(start) = rest.find("getEnvironmentVariable(") {
+        kept.push_str(&rest[..start]);
+        let after = &rest[start + "getEnvironmentVariable(".len()..];
+        match after.find(')') {
+            Some(end) => rest = &after[end + 1..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    kept.push_str(rest);
+    kept.contains("://")
 }
 
 /// `validate`'s and `serve`'s shared reading of the process environment:
@@ -325,13 +381,65 @@ mod tests {
     #[test]
     fn templates_in_strings_are_read_too() {
         assert_eq!(
-            templated_names("{{DONAT_TEST_REMOTE_URL}}/graphql?x={{ APP_X }}"),
+            templated_names("{{DONAT_TEST_REMOTE_URL}}/graphql?x={{ APP_X }}", true),
             vec!["DONAT_TEST_REMOTE_URL", "APP_X"]
         );
         assert_eq!(
-            templated_names(r#"{"url": getEnvironmentVariable("DONAT_CH_URL")}"#),
+            templated_names(r#"{"url": getEnvironmentVariable("DONAT_CH_URL")}"#, false),
             vec!["DONAT_CH_URL"]
         );
-        assert!(templated_names("plain {{ unterminated").is_empty());
+        assert!(templated_names("plain {{ unterminated", true).is_empty());
+        // Kriti is not a variable, in a URL or anywhere else.
+        assert!(templated_names("{{$base_url}}/x/{{$body.input.id}}", true).is_empty());
+        // Braces around a getEnvironmentVariable read it once, by its name.
+        assert_eq!(
+            templated_names(r#"{{getEnvironmentVariable("APP_CH")}}"#, true),
+            vec!["APP_CH"]
+        );
+        // Outside a field the engine resolves, braces are text.
+        assert!(templated_names("Hello {{NAME}}", false).is_empty());
+    }
+
+    #[test]
+    fn a_kriti_transform_and_a_prefixed_clickhouse_template_pass() {
+        let md = metadata(json!({
+            "actions": [{
+                "name": "notify",
+                "definition": {
+                    "handler": "{{APP_HOOKS}}/notify",
+                    "request_transform": {
+                        "template_engine": "Kriti",
+                        "url": "{{$base_url}}/x",
+                        "body": { "action": "transform", "template": "{\"name\": {{$body.input.arg.name}}}" }
+                    }
+                }
+            }]
+        }));
+        assert_eq!(scope("APP_").problems(&md), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_clickhouse_template_must_read_its_address_from_the_environment() {
+        let source = |template: &str| {
+            metadata(json!({
+                "sources": [{
+                    "name": "analytics",
+                    "kind": "clickhouse",
+                    "configuration": { "template": template },
+                    "tables": []
+                }]
+            }))
+        };
+        let read = source(r#"{"url": {{getEnvironmentVariable("APP_CH_URL")}}}"#);
+        assert_eq!(scope("APP_").problems(&read), Vec::<String>::new());
+        let spelled = source(r#"{"url": "http://u:p@10.0.0.5:8123"}"#);
+        let problems = scope("APP_").problems(&spelled);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("spells a connection address out"),
+            "{problems:?}"
+        );
+        let engine = source(r#"{"url": {{getEnvironmentVariable("DONAT_DATABASE_URL")}}}"#);
+        assert!(scope("APP_").problems(&engine)[0].contains("`DONAT_DATABASE_URL`"));
     }
 }

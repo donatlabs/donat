@@ -4090,13 +4090,20 @@ enum CommandRejection {
 /// statement. A permission check that traverses a relationship to such a row
 /// must therefore resolve it against that CTE, exactly as the nested-insert
 /// path already does for GraphQL mutations.
+/// The tables an earlier step of this statement is still writing: the CTE a
+/// later check reads their rows from, and the columns it holds (`None`: every
+/// column). A relational insert's step CTE is narrowed to its `returning`, so
+/// a later check reads the `RETURNING *` CTE behind it, as its own check does.
 fn command_written_tables(
     command: &CommandMutation,
     index: usize,
-) -> Vec<(&Table, &str, Vec<&str>)> {
+) -> Vec<(&Table, String, Option<Vec<&str>>)> {
     command.steps[..index]
         .iter()
         .filter_map(|step| match step {
+            CommandExecutionStep::InsertRows { cte, table, .. } => {
+                Some((table, format!("{cte}_inserted"), None))
+            }
             CommandExecutionStep::Insert {
                 cte,
                 table,
@@ -4104,12 +4111,6 @@ fn command_written_tables(
                 ..
             }
             | CommandExecutionStep::InsertMany {
-                cte,
-                table,
-                returning,
-                ..
-            }
-            | CommandExecutionStep::InsertRows {
                 cte,
                 table,
                 returning,
@@ -4134,11 +4135,13 @@ fn command_written_tables(
                 ..
             } => Some((
                 table,
-                cte.as_str(),
-                returning
-                    .iter()
-                    .map(|column| column.name.as_str())
-                    .collect(),
+                cte.clone(),
+                Some(
+                    returning
+                        .iter()
+                        .map(|column| column.name.as_str())
+                        .collect(),
+                ),
             )),
             _ => None,
         })
@@ -4150,7 +4153,7 @@ fn command_written_tables(
 /// override exact.
 fn command_relationship_ctes(
     check: &BoolExp,
-    written: &[(&Table, &str, Vec<&str>)],
+    written: &[(&Table, String, Option<Vec<&str>>)],
 ) -> Vec<RelationshipCteOverride> {
     let mut overrides = Vec::new();
     collect_command_relationship_ctes(check, written, &mut overrides);
@@ -4159,7 +4162,7 @@ fn command_relationship_ctes(
 
 fn collect_command_relationship_ctes(
     exp: &BoolExp,
-    written: &[(&Table, &str, Vec<&str>)],
+    written: &[(&Table, String, Option<Vec<&str>>)],
     overrides: &mut Vec<RelationshipCteOverride>,
 ) {
     match exp {
@@ -4179,14 +4182,16 @@ fn collect_command_relationship_ctes(
             // the relationship can be resolved.
             if let Some((_, cte, _)) = written.iter().find(|(written, _, returning)| {
                 *written == table
-                    && join
-                        .iter()
-                        .all(|(_, remote)| returning.contains(&remote.as_str()))
+                    && join.iter().all(|(_, remote)| {
+                        returning
+                            .as_ref()
+                            .is_none_or(|returning| returning.contains(&remote.as_str()))
+                    })
             }) {
                 overrides.push(RelationshipCteOverride {
                     table: table.clone(),
                     join: join.clone(),
-                    cte: (*cte).to_owned(),
+                    cte: cte.clone(),
                 });
             }
             collect_command_relationship_ctes(predicate, written, overrides);

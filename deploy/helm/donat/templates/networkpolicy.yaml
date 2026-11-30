@@ -16,9 +16,12 @@ metadata:
   labels:
     {{- include "donat.commonLabels" . | nindent 4 }}
 spec:
+  # The release's pods, every component: the engine's, and the migration
+  # Job's, which hold the same database URL and fetch the same bundle.
   podSelector:
     matchLabels:
-      {{- include "donat.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/name: {{ include "donat.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
   policyTypes:
     - Ingress
     - Egress

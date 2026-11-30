@@ -353,7 +353,7 @@ restart, and the start-up log names each such reference.
 | `metadata.source` | `none` | `none`, `configMap`, `image` or `bundle`. |
 | `metadata.bundle.url` / `urlSecretKeyRef` | `""` | `bundle`: where the archive is; a presigned URL goes through a Secret. Exactly one. |
 | `metadata.bundle.digest` | `""` | `bundle`: `sha256:<64 hex>` of the archive. Required. |
-| `metadata.bundle.image` / `sizeLimit` | `alpine:3.20` / `64Mi` | `bundle`: what fetches and unpacks, and how big the emptyDir may grow. |
+| `metadata.bundle.image` / `sizeLimit` | `alpine:3.20@sha256:…` / `64Mi` | `bundle`: what fetches and unpacks, and how big the emptyDir may grow. |
 | `networkPolicy.enabled` | `false` | A default-deny NetworkPolicy for the release's pods: `ingress.from` peers, `egress.rules`, DNS, and the Internet less private ranges and `egress.internet.except`. |
 | `resourceQuota.enabled` / `hard` | `false` / `{}` | A ResourceQuota for the namespace, `hard` as written. |
 | `limitRange.enabled` / `limits` | `false` / `[]` | A LimitRange for the namespace, `limits` as written. |

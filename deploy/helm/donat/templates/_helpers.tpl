@@ -510,6 +510,12 @@ into.
 {{- if and $m.bundle.urlSecretKeyRef.name (not $m.bundle.urlSecretKeyRef.key) -}}
 {{- fail "metadata.bundle.urlSecretKeyRef names a Secret but no key" -}}
 {{- end -}}
+{{- if contains "?" $m.bundle.url -}}
+{{- fail "metadata.bundle.url carries a query, which is how a presigned URL looks: a presigned URL is a credential, so give it through metadata.bundle.urlSecretKeyRef, never in values" -}}
+{{- end -}}
+{{- if contains ".." $m.path -}}
+{{- fail (printf "metadata.path must not climb out with .. (got %q)" $m.path) -}}
+{{- end -}}
 {{- if not (hasPrefix "/etc/donat/bundle/" $m.path) -}}
 {{- fail (printf "metadata.source is bundle, so metadata.path must be under /etc/donat/bundle/ (got %q): the archive is unpacked there and nowhere else" $m.path) -}}
 {{- end -}}
@@ -540,7 +546,14 @@ answers at the URL, only the archive the release names is unpacked.
     - |
       wget -q -O /tmp/bundle.tgz "$DONAT_BUNDLE_URL"
       echo "{{ trimPrefix "sha256:" $b.digest }}  /tmp/bundle.tgz" | sha256sum -c -
+      # Regular files and directories only: a symbolic or hard link would
+      # let the engine read what it points at as metadata.
+      if tar -tvzf /tmp/bundle.tgz | grep -q '^[lhbcp]'; then
+        echo "the bundle holds a link or a special file; refused" >&2
+        exit 1
+      fi
       tar -xzof /tmp/bundle.tgz -C /etc/donat/bundle
+      rm -f /tmp/bundle.tgz
       test -f {{ .Values.metadata.path | quote }}/version.yaml
   env:
     - name: DONAT_BUNDLE_URL

@@ -171,8 +171,9 @@ metadata:
     # `sha256:<64 hex>` of the archive. Whatever answers at the URL, only the
     # archive the release names is unpacked.
     digest: ""
-    # The image that fetches and unpacks: needs `wget`, `sha256sum`, `tar`.
-    image: alpine:3.20
+    # The image that fetches, verifies and unpacks: needs `wget`, `sha256sum`,
+    # `tar`. Pinned by digest, because it is what checks the bundle's.
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     # The emptyDir the bundle is unpacked into.
     sizeLimit: 64Mi
   # Metadata sources the Job deploys Process revisions for and `validate`

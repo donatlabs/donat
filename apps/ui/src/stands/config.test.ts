@@ -353,4 +353,35 @@ describe('resources a stand declares', () => {
     // The key arrives as `id` too, so a relation to a person resolves to the row.
     expect(stand.resources[0].mapping.selectFields.slice(0, 2)).toEqual(['id: user_id', 'user_id']);
   });
+
+  it('refuses a name taken twice, a name the people screens hold, a column that is not one, and a prototype key', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const files = { name: 'files', table: 'draft_file', label: { single: 'File', plural: 'Files' }, fields: [{ name: 'path', label: 'Path' }] };
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          resources: [
+            files,
+            files,
+            { ...files, name: 'users' },
+            { ...files, name: 'odd', fields: [{ name: 'path } evil', label: 'Path' }] },
+            {
+              ...files,
+              name: 'jobs',
+              status: { field: 'path', label: 'Status', tones: { done: 'positive' } },
+            },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name)).toEqual(['users', 'invitations', 'journal', 'keys', 'files', 'jobs']);
+    const messages = errors.mock.calls.map((call) => String(call[0]));
+    expect(messages.filter((m) => m.includes('declared twice'))).toHaveLength(2);
+    expect(messages.some((m) => m.includes('is not a column name'))).toBe(true);
+    const jobs = stand.resources.at(-1)!;
+    expect(jobs.presentation!.status!.of({ path: '__proto__' })).toEqual({ label: '__proto__', tone: 'neutral' });
+    errors.mockRestore();
+  });
 });

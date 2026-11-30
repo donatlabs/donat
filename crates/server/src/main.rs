@@ -2485,14 +2485,6 @@ async fn run_approvals_command(args: &Args, command: &ApprovalsCommand) -> anyho
     }
 }
 
-/// What `serve` would refuse at start-up about how sessions are resolved, as
-/// validation problems.
-///
-/// The environment is read by the same call `serve` makes, so a deployment
-/// that passes here does not fail there on a session key, a JWT
-/// configuration, a key shared by two issuers, or having no way to resolve a
-/// session at all. The metadata is read again only for the checks that need
-/// both; a directory that does not load is already a consistency problem.
 /// What the metadata names in the environment outside the prefix the
 /// deployment allows it, and what it asks of its connection past the ceiling
 /// the deployment set, in the words `serve` refuses with. Nothing without
@@ -2509,6 +2501,14 @@ fn metadata_env_problems(metadata_dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// What `serve` would refuse at start-up about how sessions are resolved, as
+/// validation problems.
+///
+/// The environment is read by the same call `serve` makes, so a deployment
+/// that passes here does not fail there on a session key, a JWT
+/// configuration, a key shared by two issuers, or having no way to resolve a
+/// session at all. The metadata is read again only for the checks that need
+/// both; a directory that does not load is already a consistency problem.
 fn serve_session_problems(metadata_dir: &Path) -> Vec<String> {
     let prefix = "serve would refuse to start";
     match donat_server::session_resolution::SessionResolution::from_env() {

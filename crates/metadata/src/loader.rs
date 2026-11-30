@@ -46,6 +46,15 @@ pub enum LoadError {
         include: String,
         root: PathBuf,
     },
+    #[error(
+        "{path} is a symbolic link to {target}, outside the metadata directory {root}; a \
+         metadata directory is read from its own files only"
+    )]
+    LinkOutsideDirectory {
+        path: PathBuf,
+        target: PathBuf,
+        root: PathBuf,
+    },
     #[error("unsupported metadata version {0} (only version 3 is supported)")]
     UnsupportedVersion(u32),
     #[error("invalid MCP metadata in {path}: {message}")]
@@ -166,10 +175,59 @@ fn load_metadata_dir_tracked(
             message: format!("`{}` extends itself", dir.display()),
         });
     }
+    refuse_links_out(dir)?;
     loading.push(canonical);
     let result = load_one_metadata_dir(dir, loading, composed);
     loading.pop();
     result
+}
+
+/// Refuse a metadata directory that holds a symbolic link leading out of it.
+///
+/// Every file the loader reads is reached by joining a name onto the
+/// directory — the top-level files, a template's body, a knowledge rule, an
+/// upstream's pin — and opening it follows a link wherever it points. A
+/// directory somebody else wrote (a hosted organization's bundle) could
+/// otherwise ship `templates/receipt/body.txt -> /proc/self/environ` and have
+/// the engine's own environment rendered into a document. One walk of the
+/// whole tree, before anything is read, is the one place that covers every
+/// reader; `!include` keeps its own check for a path spelled with `..`.
+/// A link that stays inside the directory is ordinary and left alone.
+fn refuse_links_out(dir: &Path) -> Result<(), LoadError> {
+    let Ok(root) = dir.canonicalize() else {
+        return Ok(());
+    };
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let target = path
+                    .canonicalize()
+                    .unwrap_or_else(|_| std::fs::read_link(&path).unwrap_or_else(|_| path.clone()));
+                if !target.starts_with(&root) {
+                    return Err(LoadError::LinkOutsideDirectory {
+                        path,
+                        target,
+                        root: dir.to_path_buf(),
+                    });
+                }
+                // A link inside the directory is walked where it points, as
+                // the real directory it names; never followed twice.
+                continue;
+            }
+            if meta.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One base, loaded once however many overlays reach it.
@@ -1868,6 +1926,21 @@ mod tests {
         // A symbolic link inside that points outside is caught where it points.
         #[cfg(unix)]
         {
+            // A directory linked out of the metadata directory is refused before
+            // anything in it is read: every reader joins names onto the root.
+            let linked_dir = tempdir("link_dir_outside");
+            write(&linked_dir, "version.yaml", "version: 3\n");
+            std::os::unix::fs::symlink(&outside, linked_dir.join("templates")).unwrap();
+            let error = load_metadata_dir(&linked_dir).expect_err("a linked directory leading out");
+            assert!(
+                matches!(error, LoadError::LinkOutsideDirectory { .. }),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("outside the metadata directory"),
+                "{error}"
+            );
+
             let link = dir.join("databases/default/tables/linked.yaml");
             std::os::unix::fs::symlink(outside.join("secret.yaml"), &link).unwrap();
             write(
@@ -1876,8 +1949,9 @@ mod tests {
                 "- \"!include linked.yaml\"\n",
             );
             let error = load_metadata_dir(&dir).expect_err("a link out of the directory");
+            // The walk meets the link before the include is resolved.
             assert!(
-                matches!(error, LoadError::IncludeOutsideDirectory { .. }),
+                matches!(error, LoadError::LinkOutsideDirectory { .. }),
                 "{error}"
             );
         }

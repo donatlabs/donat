@@ -99,6 +99,16 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
   if (typeof c.name !== 'string' || !/^[a-z][a-z0-9_]*$/.test(c.name)) {
     return `resource name ${JSON.stringify(c.name)} is not lower-case letters, digits and underscores`;
   }
+  // One route per name: a second `organizations`, or one named like the
+  // engine's own people screens, would take the other's address.
+  if (earlier.includes(c.name)) return `${c.name}: declared twice, or named like a screen this stand already has`;
+  // Field names go into the query document: GraphQL names only.
+  const graphqlName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  for (const name of [c.idField, c.defaultSort?.field, ...(Array.isArray(c.fields) ? c.fields.map((f) => f?.name) : [])]) {
+    if (name !== undefined && (typeof name !== 'string' || !graphqlName.test(name))) {
+      return `${c.name}: ${JSON.stringify(name)} is not a column name`;
+    }
+  }
   if (typeof c.table !== 'string' || c.table === '') return `${c.name}: no table`;
   if (!c.label || typeof c.label.single !== 'string' || typeof c.label.plural !== 'string') {
     return `${c.name}: label needs single and plural`;
@@ -158,7 +168,8 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
               covers: [status.field],
               of: (record: Record<string, unknown>) => {
                 const value = String(record[status.field] ?? '');
-                return { label: value || '—', tone: status.tones[value] ?? 'neutral' };
+                const tone = Object.hasOwn(status.tones, value) ? status.tones[value] : 'neutral';
+                return { label: value || '—', tone };
               },
               options: Object.entries(status.tones).map(([value, tone]) => ({
                 label: value,

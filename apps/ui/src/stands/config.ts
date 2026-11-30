@@ -108,12 +108,17 @@ export function standFromConfig(config: StandConfig, defaults: Required<Pick<Sta
         : config.users
           ? [usersResource(usersFrom(config.users))]
           : peopleResources()),
-      ...declaredResources(config.resources),
+      ...declaredResources(
+        config.resources,
+        (config.people === false ? [] : config.users ? ['users'] : peopleResources()).map((entry) =>
+          typeof entry === 'string' ? entry : entry.name,
+        ),
+      ),
     ],
   };
 }
 
-function declaredResources(declared: unknown): ReturnType<typeof declaredResource>[] {
+function declaredResources(declared: unknown, taken: readonly string[] = []): ReturnType<typeof declaredResource>[] {
   if (declared === undefined) return [];
   if (!Array.isArray(declared)) {
     console.error('[donat-admin] a stand\'s resources is a list; ignoring it');
@@ -123,7 +128,7 @@ function declaredResources(declared: unknown): ReturnType<typeof declaredResourc
   // order the registry resolves relations in.
   const accepted: ReturnType<typeof declaredResource>[] = [];
   for (const entry of declared) {
-    const problem = declaredResourceProblem(entry, accepted.map((resource) => resource.name));
+    const problem = declaredResourceProblem(entry, [...taken, ...accepted.map((resource) => resource.name)]);
     if (problem) {
       console.error(`[donat-admin] stand resource left out: ${problem}`);
       continue;

@@ -2709,3 +2709,22 @@ fn an_invitation_is_handed_out_once_while_it_is_open_and_its_life_can_be_set() {
         .get(0);
     assert_eq!(qa, 0, "a refused invitation creates nobody");
 }
+
+/// An open link is handed back only while it would still let the person in:
+/// once their address changes, the old link is dead and a new one is made.
+#[test]
+fn an_invitation_to_an_address_no_longer_theirs_is_not_handed_back() {
+    let s = suite("auth_invite_moved", &[]);
+    let first = invite(&s, "old@example.test", "operator");
+    database(&s)
+        .execute(
+            "update donat.auth_user set user_email = 'new@example.test' where user_email = 'old@example.test'",
+            &[],
+        )
+        .expect("the address changes");
+    let second = invite(&s, "new@example.test", "operator");
+    assert_ne!(
+        first, second,
+        "the link sent to the old address is not printed again"
+    );
+}
