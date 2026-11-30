@@ -895,9 +895,9 @@ const pages = {
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("id-card")}</span><div><div class="heading-xs mb-0">Identity</div><div class="text-xs text-muted-foreground">who is asking</div></div></div>`,
           features: [["SSO: Google, Entra, any OIDC", true], ["Verified tokens only", true], ["One role per session", true], ["Rate limits per role and company", true], ["SCIM provisioning from Entra, Okta, Google", true]] },
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("lock")}</span><div><div class="heading-xs mb-0">Data and secrets</div><div class="text-xs text-muted-foreground">what stays where</div></div></div>`,
-          features: [["Self-hosted, no telemetry", true], ["Credentials sealed, never returned", true], ["Fields hidden per role", true], ["Masked columns: last 4, email domain, hash", true], ["Names and numbers redacted from free text", true], ["Secrets from Vault, AWS, Azure and Google", true]] },
+          features: [["Self-hosted, no telemetry", true], ["Credentials sealed, never returned", true], ["Fields hidden per role", true], ["Masked columns: last 4, email domain, hash", true], ["Names and numbers redacted from free text", true], ["Secrets from Vault, AWS, Azure and Google, rotated without a restart", true]] },
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("shield-check")}</span><div><div class="heading-xs mb-0">Operations</div><div class="text-xs text-muted-foreground">how it is run</div></div></div>`,
-          features: [["Official container image, signed, with an SBOM", true], ["Dependency advisories gated in CI", true], ["Verifiable workflow history", true], ["Journal of every call", true], ["Metrics and traces for Prometheus, Datadog and OpenTelemetry", true]] },
+          features: [["Official container image, signed, with an SBOM", true], ["Dependency advisories gated in CI", true], ["Verifiable workflow history", true], ["Journal of every call", true], ["Metrics and traces for Prometheus, Datadog and OpenTelemetry", true], ["Traces continued into the MCP servers and handlers it calls", true]] },
       ] }),
     comparisonSection6({ tagline: "Threats we design out", title: "Why it can’t happen here.", description: "Each line is enforced by the engine, not by a policy someone has to remember.", ourTitle: "With Donat", theirTitle: "The usual way",
       items: [
@@ -970,7 +970,7 @@ const pages = {
     featureSection2({ tagline: "Connecting takes a minute", title: "Each person signs in as themselves.", description: "Adding Donat to an assistant opens one consent screen. The person signs in with the company login and sees what their assistant will be allowed to do. Block a person, and their assistant’s access ends with it.", media: CONSENT }),
     featureSection13({ tagline: "Built for company-wide", title: "Everything a rollout needs, nothing it doesn’t.", features: [
       ["Every MCP client", "Claude, ChatGPT, Claude Code, Cursor: one setup, the same in each."],
-      ["Your company login", "Single sign-on with the provider you already use."],
+      ["Your company login", "Single sign-on with the provider you already use, or an invitation link; the list shows who has not joined yet."],
       ["One role per session", "Every call is planned under the person’s role; there is no admin role."],
       ["Change once, everyone gets it", "Update a rule or a tool; every assistant follows on its next question."],
       ["Separate companies, separate data", "Tenants are declared once and applied to every answer."],
