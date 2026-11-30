@@ -66,6 +66,7 @@ mod mcp_skills;
 mod mcp_stored_queries;
 mod mcp_supervision;
 mod mcp_tools;
+mod mcp_unanswered;
 mod metrics_endpoint;
 mod migrate;
 mod otlp_export;

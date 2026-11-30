@@ -224,6 +224,40 @@ select (select count(*) from named) + (select count(*) from replaced)",
     Ok(())
 }
 
+/// Where the questions agents could not answer are kept (ADR
+/// api-surfaces/035), and for how many days, as the metadata says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnansweredTarget {
+    /// The database of `context.unanswered.source`, when it is not the one the
+    /// command was pointed at; nothing when it is the same database.
+    pub database_url: Option<String>,
+    /// How many days a question is kept: `--unanswered-days`, else what the
+    /// block declares, else the engine's default.
+    pub days: u32,
+}
+
+/// The client the questions are read through, when the database holds the
+/// table at all: `client` itself, or one to the database the block names.
+async fn unanswered_client<'a>(
+    client: &'a tokio_postgres::Client,
+    target: &UnansweredTarget,
+    own: &'a mut Option<tokio_postgres::Client>,
+) -> Result<Option<&'a tokio_postgres::Client>> {
+    let client = match &target.database_url {
+        Some(url) => &*own.insert(connect(url).await?),
+        None => client,
+    };
+    let present: bool = client
+        .query_one(
+            "select to_regclass('donat.unanswered_question') is not null",
+            &[],
+        )
+        .await
+        .context("looking for donat.unanswered_question")?
+        .get(0);
+    Ok(present.then_some(client))
+}
+
 /// `donat memory forget --subject`: remove everything one person stored, in
 /// every role and every tenant, superseded calls included — the erasure of a
 /// person. `confirm` has to repeat the subject.
@@ -232,6 +266,7 @@ pub async fn forget_subject(
     source: &str,
     subject: &str,
     confirm: Option<&str>,
+    unanswered: &UnansweredTarget,
 ) -> Result<()> {
     if confirm != Some(subject) {
         anyhow::bail!(
@@ -265,8 +300,25 @@ pub async fn forget_subject(
     } else {
         0
     };
+    // The questions the person asked that their agents could not answer
+    // (ADR api-surfaces/035), in the database the block keeps them in, where
+    // the table's migration has reached it: kept under the person's name,
+    // they go with the person.
+    let mut own = None;
+    let questions = if let Some(client) = unanswered_client(&client, unanswered, &mut own).await? {
+        client
+            .execute(
+                "delete from donat.unanswered_question where subject = $1::text",
+                &[&subject],
+            )
+            .await
+            .context("removing the unanswered questions")?
+    } else {
+        0
+    };
     println!("Forgot {forgotten} pair(s).");
     println!("Forgot {facts} fact(s).");
+    println!("Forgot {questions} unanswered question(s).");
     Ok(())
 }
 
@@ -277,7 +329,15 @@ pub async fn forget_subject(
 /// For a database no engine sweeps: a deployment that used to let a role
 /// store and no longer declares it runs no sweep, and the questions stored
 /// there would stay past their expiry for good. Nothing live is touched.
-pub async fn forget_expired(database_url: &str, source: &str) -> Result<()> {
+///
+/// The questions agents could not answer are removed too once they are older
+/// than the days `unanswered` says: a deployment that no longer declares
+/// `context.unanswered` runs no sweep for them either.
+pub async fn forget_expired(
+    database_url: &str,
+    source: &str,
+    unanswered: &UnansweredTarget,
+) -> Result<()> {
     let client = store(database_url, source).await?;
     let forgotten = crate::mcp::remove_expired_stored_queries(&client, || false)
         .await
@@ -285,8 +345,20 @@ pub async fn forget_expired(database_url: &str, source: &str) -> Result<()> {
     let facts = crate::mcp::remove_expired_facts(&client, || false)
         .await
         .context("removing the expired facts")?;
+    let mut own = None;
+    let days = i32::try_from(unanswered.days).unwrap_or(i32::MAX);
+    let questions = match unanswered_client(&client, unanswered, &mut own).await? {
+        Some(client) => crate::mcp::remove_expired_unanswered(client, days, || false)
+            .await
+            .context("removing the expired unanswered questions")?,
+        None => 0,
+    };
     println!("Forgot {forgotten} pair(s).");
     println!("Forgot {facts} fact(s).");
+    println!(
+        "Forgot {questions} unanswered question(s) older than {} day(s).",
+        unanswered.days
+    );
     Ok(())
 }
 

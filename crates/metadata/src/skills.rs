@@ -379,6 +379,27 @@ pub fn engine_tool_roles(metadata: &crate::Metadata, name: &str) -> Option<Vec<S
                 .unwrap_or_default(),
         );
     }
+    let unanswered = mcp
+        .context
+        .as_ref()
+        .and_then(|context| context.unanswered.as_ref());
+    match name {
+        crate::unanswered::REPORT_UNANSWERED => {
+            return Some(sorted(
+                unanswered
+                    .map(|block| block.roles.clone())
+                    .unwrap_or_default(),
+            ));
+        }
+        crate::unanswered::LIST_UNANSWERED | crate::unanswered::UNANSWERED_TOTALS => {
+            return Some(sorted(
+                unanswered
+                    .map(|block| block.readers.clone())
+                    .unwrap_or_default(),
+            ));
+        }
+        _ => {}
+    }
     let supervised = || crate::supervision::supervised_tools(mcp);
     let roles = match name {
         crate::supervision::PREVIEW_CALL => mcp
@@ -396,10 +417,13 @@ pub fn engine_tool_roles(metadata: &crate::Metadata, name: &str) -> Option<Vec<S
             .collect(),
         _ => return None,
     };
-    let mut roles: Vec<String> = roles;
+    Some(sorted(roles))
+}
+
+fn sorted(mut roles: Vec<String>) -> Vec<String> {
     roles.sort();
     roles.dedup();
-    Some(roles)
+    roles
 }
 
 /// The tool names a skill's Markdown puts in code spans: every inline code

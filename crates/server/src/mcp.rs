@@ -42,6 +42,7 @@ mod metrics;
 pub(crate) mod protocol;
 mod supervision;
 pub(crate) mod tenant_gate;
+mod unanswered;
 
 pub(crate) use context::{
     ContextCatalog, compile as compile_context, remove_expired_facts,
@@ -53,6 +54,10 @@ pub(crate) use supervision::{
     remove_expired_approvals,
 };
 pub use supervision::{spawn_approval_sweep, supervised_write_routes, unauthorized_approval_role};
+pub(crate) use unanswered::{
+    UnansweredStore, remove_expired as remove_expired_unanswered, unanswered_problem,
+};
+pub use unanswered::{spawn as spawn_unanswered_sweep, unauthorized_unanswered_role};
 
 /// The legacy revision every fixture pins. The revisions served, and which
 /// era a request is answered in, are `protocol`'s (spec 015).
@@ -2512,6 +2517,9 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     }
     // Then the journal's tools, for a role `journal:` names.
     tools.extend(journal::tool_defs(&engine, &session.role));
+    // Then the unanswered-question tools, for a role `context.unanswered`
+    // names as a reporter or a reader.
+    tools.extend(unanswered::tool_defs(state, &engine, &session.role));
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
@@ -2984,6 +2992,11 @@ async fn call_configured_tool(
     }
     // Who called what: read from the journal, for a role `journal:` names.
     if let Some(result) = journal::call(state, session, name, params).await {
+        return result;
+    }
+    // A question the agent could not answer, reported or read back, for a
+    // role `context.unanswered` names.
+    if let Some(result) = unanswered::call(state, session, name, params).await {
         return result;
     }
     // A tool of a company's MCP server, called by the engine as a client.

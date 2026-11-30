@@ -492,6 +492,29 @@ customer gets none of them. The two cases at the end of
 Bob listed nothing of hers, a manager counting it, and a customer's refused
 `list_calls` journalled as refused.
 
+## What the assistant could not answer
+
+"Show the manager which questions the assistant could not answer, so we can
+add what is missing" is one more block under `context:`:
+
+```yaml
+context:
+  unanswered:
+    roles: [staff]       # staff's assistant reports what it could not answer
+    readers: [manager]   # a manager reads and counts them
+    retention_days: 90
+```
+
+Staff's assistant gets `report_unanswered`: the person's question, why it went
+unanswered (`no_knowledge`, `no_data`, `not_permitted` or `unclear`) and the
+tools it tried. The engine keeps it in `donat.unanswered_question` under the
+person who asked. A manager reads them with `list_unanswered` and counts them
+per reason or day with `unanswered_totals`, and the panel shows them on the
+Unanswered screen. The two cases at the end of
+[`mcp_test.yaml`](metadata/mcp_test.yaml) show Alice's assistant reporting a
+question about suppliers, a manager reading and counting it, and staff and
+customers refused the other side.
+
 ## Auth
 
 The MCP request carries the same auth as the rest of the engine: a verified

@@ -1,6 +1,6 @@
 ---
 name: donat-api-surfaces
-description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), making an agent's call wait for a person's approval or letting it preview a change, keeping a journal of who called what and counting calls per person, team and tool, or deciding which surfaces to mount.
+description: Use when exposing a donat application over REST without writing controllers, publishing permission-scoped MCP tools for an agent, telling that agent the business's rules and worked examples (context and knowledge files), making an agent's call wait for a person's approval or letting it preview a change, keeping a journal of who called what and counting calls per person, team and tool, showing the owners which questions the assistant could not answer, or deciding which surfaces to mount.
 ---
 
 # GraphQL, REST and MCP
@@ -529,6 +529,48 @@ person does not; a call the role's tool refuses — and a call to a tool the
 role holds that writes — is not stored (assert the table with a `sql:` step on
 `donat.stored_query`); a role the block does not name cannot call
 `store_query`.
+
+### What the agent could not answer: `context.unanswered`
+
+"Show the manager which questions the assistant could not answer, so we can
+add what is missing" is one more block under `context:` — never a feedback
+table, a `questions` tool of your own, or a scan of the journal:
+
+```yaml
+context:
+  permissions: [customer, staff]
+  unanswered:
+    roles: [staff]          # whose agents report; exact role names
+    readers: [manager]      # who reads every report of their tenant; exact role names
+    retention_days: 90      # 90 when left out; 1 to 3650
+```
+
+The roles in `roles` are listed `report_unanswered`; its description tells the
+agent to call it once, just before it tells the person it cannot answer, with
+`question` (the person's words, one line, at most 500 characters), `reason`
+(`no_knowledge`, `no_data`, `not_permitted` or `unclear`) and optionally
+`tried` (names of tools it called — only published or engine tools; anything
+else is refused). The engine keeps it in `donat.unanswered_question` for the
+role, person (`subject`, `X-Donat-User-Id` by default) and tenant of the
+session, and journals the call. The `readers` are listed `list_unanswered`
+(newest first; `reason`, `from`, `to`; `after`/`next`) and `unanswered_totals`
+(`by` up to two of `reason`, `day`, `person`, `role`), always within their own
+tenant; the panel draws them on the Unanswered screen. `tried` may name the
+deployment's tools, table tools, `upstreams:` tools and the engine's own. A reporter does not
+read, a reader does not report, and a role named in neither list gets
+neither — the tool is "unknown" to it. Never name the role unauthenticated
+requests run as: the engine refuses to start. With `unbounded_permissions:
+declared`, add `unbounded: operator` to the block. `donat memory forget
+--subject` and a tenant's erasure remove the questions with the person; once
+the block is removed, `donat memory forget --expired [--unanswered-days N]`
+removes what no sweep removes any more.
+
+**The test is in `mcp_test.yaml`** (`scripts/check_app_tests.py` refuses the
+block without a case that calls `list_unanswered`): a member of staff reports
+and the row is asserted with a `sql:` step on `donat.unanswered_question`; a
+reader lists it (capture `id` and `asked_at`) and counts it with
+`unanswered_totals`; a reporter calling `list_unanswered` and a role named in
+neither list calling `report_unanswered` are refused, and nothing was kept.
 
 ### Numbers an agent can ask for: `cubes.yaml` and `metrics:`
 
@@ -1086,6 +1128,9 @@ any of them. The panel's Servers screen is built on it. Nothing to declare.
 10. For a journal: every reader is named with `rows: own` or `shared`, the
     unauthenticated role is not among them, and `mcp_test.yaml` proves an
     `own` reader is not shown a colleague's calls.
+11. For unanswered questions: `context.unanswered` names who reports and who
+    reads, neither is the unauthenticated role, and `mcp_test.yaml` proves a
+    reporter cannot read and a role in neither list cannot report.
 
 ## Files to read
 
@@ -1106,4 +1151,7 @@ any of them. The panel's Servers screen is built on it. Nothing to declare.
 - the `journal:` entry of `examples/petshop-mcp/metadata/mcp.yaml` and its two
   cases at the end of `mcp_test.yaml` — staff read their own calls, a manager
   everybody's, a customer none
-- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context,mcp_metrics,mcp_supervision,mcp_journal}.rs`
+- the `unanswered:` entry under `context:` of `examples/petshop-mcp/metadata/mcp.yaml`
+  and its two cases at the end of `mcp_test.yaml` — staff's assistant reports,
+  a manager reads and counts, staff and customers are refused the other tool
+- `crates/conformance/tests/it/{rest_endpoints,mcp_tools,mcp_context,mcp_metrics,mcp_supervision,mcp_journal,mcp_unanswered}.rs`

@@ -1357,3 +1357,148 @@ tests:
             role: customer
             subject: "1"
             status: refused
+
+  # Unanswered questions: staff's assistant reports what it could not answer,
+  # a manager reads and counts them, and nobody else does either.
+  - name: a question staff's assistant could not answer is kept, and a manager reads it
+    steps:
+      - description: >-
+          Alice asked which supplier the shop buys rabbits from. No tool of
+          staff's returns suppliers, so the assistant reports it.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: report_unanswered
+            arguments:
+              question: Which supplier do we buy rabbits from?
+              reason: no_data
+              tried: [inventory_lookup, describe_schema]
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: false
+            structuredContent:
+              reported: true
+      # It is kept under the person and role of the session, never anything
+      # the call named.
+      - sql: >-
+          select role, subject, question, reason, array_to_string(tried, ',') as tried
+          from donat.unanswered_question
+        expect:
+          - role: staff
+            subject: alice
+            question: Which supplier do we buy rabbits from?
+            reason: no_data
+            tried: inventory_lookup,describe_schema
+      - description: A manager reads it, with who asked and when. The id and the time are the engine's.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: list_unanswered
+            arguments: {}
+        capture:
+          question_id: /result/structuredContent/questions/0/id
+          asked_at: /result/structuredContent/questions/0/asked_at
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: false
+            structuredContent:
+              questions:
+                - id: ${question_id}
+                  asked_at: ${asked_at}
+                  question: Which supplier do we buy rabbits from?
+                  reason: no_data
+                  tried: [inventory_lookup, describe_schema]
+                  role: staff
+                  subject: alice
+              next: null
+      - description: And counts the questions per reason.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: manager
+          X-Donat-User-Id: carol
+        body:
+          jsonrpc: "2.0"
+          id: 3
+          method: tools/call
+          params:
+            name: unanswered_totals
+            arguments: { by: [reason] }
+        response:
+          jsonrpc: "2.0"
+          id: 3
+          result:
+            isError: false
+            structuredContent:
+              totals:
+                - reason: no_data
+                  questions: 1
+              next: null
+
+  - name: staff do not read unanswered questions, and a customer cannot report one
+    steps:
+      - description: list_unanswered is a manager's tool; staff are refused it as unknown.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: staff
+          X-Donat-User-Id: alice
+        body:
+          jsonrpc: "2.0"
+          id: 1
+          method: tools/call
+          params:
+            name: list_unanswered
+            arguments: {}
+        response:
+          jsonrpc: "2.0"
+          id: 1
+          result:
+            isError: true
+      - description: report_unanswered is staff's tool; a customer's assistant is refused it.
+        url: /mcp
+        method: POST
+        status: 200
+        headers:
+          X-Donat-Role: customer
+          X-Donat-User-Id: "1"
+        body:
+          jsonrpc: "2.0"
+          id: 2
+          method: tools/call
+          params:
+            name: report_unanswered
+            arguments:
+              question: Do you sell parrots?
+              reason: no_knowledge
+        response:
+          jsonrpc: "2.0"
+          id: 2
+          result:
+            isError: true
+      # Nothing was kept.
+      - sql: select count(*)::int as questions from donat.unanswered_question
+        expect:
+          - questions: 0

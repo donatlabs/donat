@@ -531,6 +531,9 @@ fn validate_knowledge(
     if let Some(problem) = crate::journal::journal_problem(metadata, &catalogs) {
         problems.push(format!("$.mcp.journal: {problem}"));
     }
+    if let Some(problem) = crate::mcp::unanswered_problem(metadata, &catalogs) {
+        problems.push(format!("$.mcp.context.unanswered: {problem}"));
+    }
     // A declared OAuth2 credential is read from a table whose latest columns
     // the engine's migrations add; the boot makes the same check.
     if let Some(problem) = crate::credentials::schema::catalog_problem(metadata, &catalogs) {

@@ -859,6 +859,7 @@ mod tests {
             permissions: vec!["user".to_string()],
             instructions: instructions.map(str::to_string),
             store_query: None,
+            unanswered: None,
         };
         assert_eq!(initialize_instructions(&context(None), false), WORKFLOW);
         assert_eq!(initialize_instructions(&context(Some("")), false), WORKFLOW);
@@ -881,6 +882,7 @@ mod tests {
             permissions: vec!["user".to_string()],
             instructions: Some(longest),
             store_query: None,
+            unanswered: None,
         };
         let bytes = initialize_instructions(&context, false).len();
         assert!(bytes <= 2_000, "initialize.instructions is {bytes} bytes");
@@ -897,6 +899,7 @@ mod tests {
             permissions: vec!["user".to_string()],
             instructions: instructions.map(str::to_string),
             store_query: None,
+            unanswered: None,
         };
         let step = "5. For named metrics, call `list_cubes` and `describe_cube`, then `query_cube`, instead of fetching rows and adding them up.";
         assert_eq!(
@@ -930,6 +933,7 @@ mod tests {
             permissions: vec!["user".to_string()],
             instructions: Some(longest.clone()),
             store_query,
+            unanswered: None,
         };
         let storing = serde_json::from_value(json!({ "permissions": ["user"] }))
             .expect("store_query deserializes");
