@@ -850,6 +850,9 @@ fn connect_or_refuse(upstream: &McpUpstream, tool: &McpUpstreamTool, url: String
     fail(upstream, tool, Fault::ConnectAt(url))
 }
 
+/// How long `describe_upstreams` waits for a credential store.
+const DESCRIBE_BUDGET: Duration = Duration::from_secs(10);
+
 /// One holder `describe_upstreams` asks about: `(source, tenant, person)`,
 /// the store it is read through, and the upstreams asked of it.
 type AskedHolder = (
@@ -903,12 +906,15 @@ async fn own_accounts(
             None => asked.push((key, Arc::clone(runtime), vec![upstream.name.clone()])),
         }
     }
-    let mut connected = Vec::new();
+    let mut connected: Vec<(String, String)> = Vec::new();
     for ((source, tenant, person), runtime, names) in asked {
-        let Ok(client) = runtime.pool().get().await else {
+        // Bounded like every other checkout: the pool's own wait has no
+        // timeout.
+        let Ok(Ok(client)) = tokio::time::timeout(DESCRIBE_BUDGET, runtime.pool().get()).await
+        else {
             continue;
         };
-        if let Ok(found) = crate::credentials::store::connected_instances(
+        if let Ok(found) = crate::credentials::store::connected_accounts(
             &**client,
             &source,
             donat_metadata::upstreams::CREDENTIAL_CONNECTOR,
@@ -922,12 +928,14 @@ async fn own_accounts(
         }
     }
     for entry in entries.iter_mut() {
-        if entry
-            .get("name")
-            .and_then(Json::as_str)
-            .is_some_and(|name| connected.iter().any(|found| found == name))
-        {
+        let Some(name) = entry.get("name").and_then(Json::as_str).map(str::to_owned) else {
+            continue;
+        };
+        // The person's own provider account the upstream is called as — their
+        // id there, never a donat identity — so they can see which is bound.
+        if let Some((_, subject)) = connected.iter().find(|(instance, _)| *instance == name) {
             entry["connected"] = json!(true);
+            entry["connected_as"] = json!(subject);
         }
     }
 }
