@@ -9,7 +9,7 @@ import { EVENTS as JOURNAL_EVENTS } from '../stands/people';
 import type { StatusOption } from '../stands/types';
 import { MASK } from './ids';
 import { dayLabel, optionFacetFields, sameCondition, statusSelection, withStatus } from './resource-list';
-import { fieldMeta, recordName } from './resource-meta';
+import { fieldMeta, formatDateTime, recordName } from './resource-meta';
 
 /**
  * The data screens — a resource's list, its record, the create and edit
@@ -713,6 +713,17 @@ describe('the declarations the screens read', () => {
     >[1];
     expect(recordName({ id: 'p-1', name: '' }, plain)).toBe('p-1');
     expect(recordName({ id: 'p-1', name: 'Luna' }, plain)).toBe('Luna');
+  });
+
+  it('names a record whose display field is a time as a person reads that time', () => {
+    const samples = {
+      name: 'traffic',
+      displayField: 'period_start',
+      fields: { id: { kind: 'string' }, period_start: { kind: 'dateTime' } },
+    } as unknown as Parameters<typeof recordName>[1];
+    const name = recordName({ id: 'u-1', period_start: '2026-11-30T22:00:00+00:00' }, samples);
+    expect(name).not.toContain('T22:00:00');
+    expect(name).toBe(formatDateTime('2026-11-30T22:00:00+00:00'));
   });
 
   it('reads a routine journal event as information, never as a failure', () => {

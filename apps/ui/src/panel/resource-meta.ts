@@ -178,6 +178,11 @@ export function recordName(record: Record<string, unknown> | undefined, def: Res
   const secret = (name: string) => fields.some((meta) => meta.name === name && meta.kind === 'secret');
   const field = def?.displayField;
   const value = field && !secret(field) ? record[field] : undefined;
+  // A record named by a time (a window of traffic, a backup) is named as a
+  // person reads that time, as its column is.
+  if (value !== undefined && value !== null && value !== '' && fields.some((meta) => meta.name === field && meta.kind === 'dateTime')) {
+    return formatDateTime(value);
+  }
   if (value !== undefined && value !== null && value !== '') return String(value);
   if (secret(keyField(def)?.name ?? 'id') || secret('id')) return '';
   return record.id === undefined || record.id === null ? '' : String(record.id);
