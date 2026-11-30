@@ -47,6 +47,12 @@ close gaps between the internal-component threat model recorded in
   documented `cosign verify` the release smoke runs, and a CI check that
   refuses an image pushed without them
 
+- [[decisions/013-what-the-engine-counts-and-traces-is-pushed-to-a-collector-it-is-told-of]]
+  — `DONAT_OTLP_ENDPOINT` pushes the `/metrics` families and a span per
+  request (children per SQL statement and outbound call) over OTLP/HTTP JSON;
+  a caller's `traceparent` is continued, a span carries no query, token or
+  raw path, and a collector that is down fails no request
+
 ## Related
 
 - [[decisions/012-a-credential-may-be-a-reference-read-from-a-secret-store-at-start-up]]

@@ -372,6 +372,29 @@ metrics:
     interval: 30s
     labels: {}
 
+# The same counts, and a span per request (with a child per SQL statement and
+# outbound call), pushed over OTLP/HTTP JSON to a collector the cluster runs:
+# an OpenTelemetry Collector, a Datadog Agent with OTLP intake, Grafana Alloy.
+# Off while `endpoint` is empty. A caller's W3C `traceparent` is continued.
+# Spans carry the method, the route template, the status, the role and the
+# database or host called, never a query, a variable, a token or a path.
+otlp:
+  # The collector's OTLP/HTTP address, without a path: the engine posts to
+  # `/v1/metrics` and `/v1/traces` under it (`DONAT_OTLP_ENDPOINT`).
+  #   endpoint: http://otel-collector.observability:4318
+  endpoint: ""
+  # A Secret key holding `DONAT_OTLP_HEADERS`: `name=value,name=value` sent
+  # with every push (an API key for a hosted intake). A value may be a secret
+  # reference (`vault://…`, `awssm://…`), read at start-up like any other.
+  headersSecret:
+    name: ""
+    key: headers
+  # `service.name` on everything pushed (`DONAT_OTLP_SERVICE_NAME`).
+  serviceName: donat
+  # How often the counts are pushed (spans go every 5 s); one last push
+  # follows the drain on a stop (`DONAT_OTLP_INTERVAL_SECONDS`).
+  intervalSeconds: 30
+
 # ---------------------------------------------------------------------------
 # Optional
 # ---------------------------------------------------------------------------
