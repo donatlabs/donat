@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { Link, useLocation } from 'react-router';
-import { UsersRoundIcon, type LucideIcon } from 'lucide-react';
+import { BotIcon, KeyRoundIcon, LinkIcon, UsersRoundIcon, type LucideIcon } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import {
   CodeBlock,
   CodeBlockActions,
@@ -19,14 +20,21 @@ import {
 } from '@/components/ui/sidebar';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { cn } from '@/lib/utils';
 import { useAuth } from '@/auth/auth-context';
 import { GRAPHQL_URL } from '@/env';
 import { USERS_TABLE } from '@/stands/people';
+import { StatTiles, useAgentTools, useToolCall, type StatTile } from './agent';
+import { callsHref, MONTH_DAYS, useTotalsByTool, useWindowStart, type CallTotal } from './call-outcomes';
+import { DeclaredIn } from './declared';
 import { formatNumber } from './format';
-import { CopyableValue } from './ids';
+import { CopyField, CopyableValue } from './ids';
+import { TextLink } from './link';
 import { Page, PageHeader, SectionCard } from './page';
 import { StatusBadge, YesNoBadge } from './presentation';
 import { useRefreshable } from './refresh';
+import { filteredListHref } from './resource-show';
+import { Steps } from './settings-parts';
 import { ErrorState, RetryButton } from './states';
 
 /**
@@ -35,8 +43,13 @@ import { ErrorState, RetryButton } from './states';
  * sends them, and what it may do. Built from the webhooks settings block
  * (settings-11), its right-hand column: the endpoint card (a ruled head with
  * an On badge, the URL to copy, a description list of facts), the card
- * tables of what is served and of the groups, and the code blocks that set
- * it up — every card head through `SectionCard`.
+ * tables of what is served and of the groups, and the setup as numbered
+ * steps (section-header-1 per step) — every card head through `SectionCard`,
+ * each with the file it is declared in as its badge.
+ *
+ * Off, the setup comes first, open, right under a slim Off card: there is
+ * nothing else to say yet. On, the endpoint, what it serves and its groups
+ * come first, and how it was set up is last and closed until asked.
  *
  * Read-only. Whether SCIM is served is `scim.yaml`, a deploy-time file; the
  * provider's key is issued by `donat auth key`. The screen reads the
@@ -44,7 +57,9 @@ import { ErrorState, RetryButton } from './states';
  * served and which groups are declared (ADR api-surfaces/035) and holds
  * nothing about anybody. How many people each group has is read through
  * GraphQL, under the role viewing the screen: a role that cannot read the
- * users table is shown no count.
+ * users table is shown no count, and a count links to Users filtered by
+ * that role. For a role the deployment's `journal:` names, the journal says
+ * how the provider's calls of the last 30 days went — the proof it syncs.
  */
 
 const TITLE = 'Provisioning';
@@ -269,12 +284,142 @@ export function ProvisioningScreen(): ReactElement {
       ) : (
         <div className="flex flex-col gap-6">
           <Endpoint config={config.status === 'on' ? config.config : undefined} endpoint={endpoint} />
-          {config.status === 'on' ? <Served config={config.config} /> : null}
-          {config.status === 'on' ? <Groups groups={declaredGroups(config.config)} /> : null}
-          <SetUp />
+          {config.status === 'on' ? (
+            <>
+              <Activity />
+              <Served config={config.config} />
+              <Groups groups={declaredGroups(config.config)} />
+            </>
+          ) : null}
+          {/* Off, the steps are what there is to read; on, they are history. */}
+          <SetUp endpoint={endpoint} running={config.status === 'on'} />
         </div>
       )}
     </Page>
+  );
+}
+
+const DECLARED_HOW = 'Whether SCIM is served, and its groups, are declared in scim.yaml. They change with a deploy, never here.';
+
+/** The provider's REST operations as the journal names them (`scim POST /Users`). */
+const SCIM_PREFIX = 'scim ';
+const CREATED = ['scim POST /Users'];
+const CHANGED = ['scim PATCH /Users/{id}', 'scim PUT /Users/{id}', 'scim PATCH /Groups/{id}', 'scim PUT /Groups/{id}'];
+const REMOVED = ['scim DELETE /Users/{id}'];
+
+/** What a SCIM operation is, in words; one the screen does not know is shown as the journal names it. */
+const OPERATION_WORDS: Record<string, string> = {
+  'scim POST /Users': 'Create a person',
+  'scim GET /Users': 'Find people',
+  'scim GET /Users/{id}': 'Read a person',
+  'scim PATCH /Users/{id}': 'Change a person',
+  'scim PUT /Users/{id}': 'Replace a person',
+  'scim DELETE /Users/{id}': 'Remove a person',
+  'scim GET /Groups': 'List groups',
+  'scim GET /Groups/{id}': 'Read a group',
+  'scim PATCH /Groups/{id}': 'Change who is in a group',
+  'scim PUT /Groups/{id}': 'Replace who is in a group',
+};
+
+/** The SCIM operations among a surface's totals, most called first. */
+export function scimOperations(totals: ReadonlyMap<string, CallTotal>): { tool: string; total: CallTotal }[] {
+  return [...totals.entries()]
+    .filter(([tool]) => tool.startsWith(SCIM_PREFIX))
+    .map(([tool, total]) => ({ tool, total }))
+    .sort((a, b) => b.total.calls - a.total.calls || a.tool.localeCompare(b.tool));
+}
+
+/**
+ * The provider's calls of the last 30 days, from the journal: workspace-2's
+ * stat tiles — people created, changed and removed (answered calls only), and
+ * the calls refused or failed — over the operations it called, each linked to
+ * its calls. Drawn only for a role the journal is published to; for any other
+ * nothing is asked.
+ */
+function Activity(): ReactElement | null {
+  const tools = useAgentTools();
+  const offered = tools.status === 'ready' && tools.tools.has('call_totals');
+  const canListCalls = tools.status === 'ready' && tools.tools.has('list_calls');
+  const from = useWindowStart(MONTH_DAYS);
+  const totals = useTotalsByTool(offered, { surface: 'rest', from });
+  const journal = useToolCall<{ your_rows: 'own' | 'shared' }>(
+    'describe_journal',
+    offered && tools.tools.has('describe_journal') ? {} : null,
+  );
+  if (!offered) return null;
+  const operations = totals ? scimOperations(totals) : null;
+  const ok = (names: string[]) =>
+    operations ? operations.filter((row) => names.includes(row.tool)).reduce((acc, row) => acc + row.total.ok, 0) : null;
+  const failed = operations ? operations.reduce((acc, row) => acc + row.total.refused + row.total.error, 0) : null;
+  const shown = (value: number | null) => (value === null ? null : formatNumber(value));
+  const tiles: StatTile[] = [
+    { key: 'created', label: 'People created', value: shown(ok(CREATED)) },
+    { key: 'changed', label: 'Changed', value: shown(ok(CHANGED)), note: 'people and group members' },
+    { key: 'removed', label: 'Removed', value: shown(ok(REMOVED)) },
+    {
+      key: 'failed',
+      label: 'Refused or failed',
+      value: shown(failed),
+      note: failed ? 'see the calls below' : undefined,
+      alert: Boolean(failed),
+    },
+  ];
+  const own = journal.status === 'ready' && journal.data.your_rows === 'own';
+  return (
+    <SectionCard
+      title="Recent activity"
+      description={
+        own
+          ? 'Your provider’s calls of the last 30 days that your role may read: you are shown only your own calls, so a provider’s may not be among them.'
+          : 'Your provider’s calls of the last 30 days, as the journal kept them. Nothing it sent is kept.'
+      }
+      testId="provisioning-activity"
+    >
+      <div className="flex flex-col gap-4">
+        <StatTiles tiles={tiles} label="Provisioning in the last 30 days" testId="provisioning-activity-tiles" />
+        {operations && operations.length === 0 ? (
+          <p className="text-sm text-pretty text-muted-foreground" data-testid="provisioning-activity-none">
+            No call from a provider in the last 30 days. Once it syncs, its calls are counted here.
+          </p>
+        ) : operations ? (
+          <div className="overflow-hidden rounded-xl border">
+            <Table data-testid="provisioning-activity-table">
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="pl-4 text-muted-foreground">Operation</TableHead>
+                  <TableHead className="text-right text-muted-foreground">Calls</TableHead>
+                  <TableHead className="hidden text-right text-muted-foreground sm:table-cell">Refused</TableHead>
+                  <TableHead className={cn('text-right text-muted-foreground', !canListCalls && 'pr-4')}>Failed</TableHead>
+                  {canListCalls ? <TableHead className="pr-4" /> : null}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {operations.map(({ tool, total }) => (
+                  <TableRow key={tool}>
+                    <TableCell className="pl-4 whitespace-normal">
+                      <span className="font-medium">{OPERATION_WORDS[tool] ?? tool}</span>
+                      <span className="block font-mono text-xs text-muted-foreground">{tool.slice(SCIM_PREFIX.length)}</span>
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">{formatNumber(total.calls)}</TableCell>
+                    <TableCell className="hidden text-right tabular-nums sm:table-cell">{formatNumber(total.refused)}</TableCell>
+                    <TableCell className={cn('text-right tabular-nums', total.error > 0 && 'text-destructive', !canListCalls && 'pr-4')}>
+                      {formatNumber(total.error)}
+                    </TableCell>
+                    {canListCalls ? (
+                      <TableCell className="pr-4 text-right">
+                        <TextLink to={callsHref(tool)} className="text-xs" data-testid="provisioning-activity-calls">
+                          Calls
+                        </TextLink>
+                      </TableCell>
+                    ) : null}
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        ) : null}
+      </div>
+    </SectionCard>
   );
 }
 
@@ -288,11 +433,16 @@ function Endpoint({ config, endpoint }: { config?: ServiceProviderConfig; endpoi
     return (
       <SectionCard
         title="SCIM endpoint"
-        badge={<StatusBadge label="Off" tone="neutral" />}
+        badge={
+          <>
+            <StatusBadge label="Off" tone="neutral" />
+            <DeclaredIn file="scim.yaml" how={DECLARED_HOW} />
+          </>
+        }
         description={
           <span data-testid="provisioning-off">
-            This deployment declares no <code className="font-mono text-xs">scim.yaml</code>, so no provider can reach
-            its people. Add the file and a key, as shown below, and deploy.
+            Provisioning is off: this deployment declares no <code className="font-mono text-xs">scim.yaml</code>, so no
+            provider can reach its people. The steps below turn it on.
           </span>
         }
         testId="provisioning-endpoint"
@@ -317,7 +467,12 @@ function Endpoint({ config, endpoint }: { config?: ServiceProviderConfig; endpoi
   return (
     <SectionCard
       title="SCIM endpoint"
-      badge={<StatusBadge label="On" tone="positive" />}
+      badge={
+        <>
+          <StatusBadge label="On" tone="positive" />
+          <DeclaredIn file="scim.yaml" how={DECLARED_HOW} />
+        </>
+      }
       description={<CopyableValue value={endpoint} label="tenant URL" testId="provisioning-url" />}
       testId="provisioning-endpoint"
     >
@@ -337,34 +492,87 @@ function Endpoint({ config, endpoint }: { config?: ServiceProviderConfig; endpoi
   );
 }
 
-/** How it is set up: the declaration and the key, both made at deploy time. */
-function SetUp(): ReactElement {
+/**
+ * How it is set up, as three numbered steps: the declaration, the provider's
+ * key, and what the provider is given. Open while provisioning is off — it is
+ * what there is to do — and closed once it runs, behind "Show the steps".
+ */
+function SetUp({ endpoint, running }: { endpoint: string; running: boolean }): ReactElement {
+  const [open, setOpen] = useState(!running);
+  const id = 'provisioning-steps';
   return (
     <SectionCard
-      title="Set it up"
-      description="Both steps are made at deploy time: the declaration with the metadata, the key by whoever runs the deployment. Grant the role its permissions on the users table like any other table’s, and bound them to the people it manages: never an operator’s row."
+      title={running ? 'How it was set up' : 'Set it up'}
+      badge={<DeclaredIn file="scim.yaml" how={DECLARED_HOW} />}
+      description="Made at deploy time: the declaration with the metadata, the key by whoever runs the deployment. Grant the role its permissions on the users table like any other table’s, and bound them to the people it manages: never an operator’s row."
+      action={
+        running ? (
+          <Button
+            variant="outline"
+            size="sm"
+            aria-expanded={open}
+            aria-controls={open ? id : undefined}
+            onClick={() => setOpen((shown) => !shown)}
+            data-testid="provisioning-steps-toggle"
+          >
+            {open ? 'Hide the steps' : 'Show the steps'}
+          </Button>
+        ) : undefined
+      }
+      testId="provisioning-setup"
     >
-      <div className="flex flex-col gap-4">
-        <CodeBlock>
-          <CodeBlockHeader>
-            <CodeBlockTitle>scim.yaml</CodeBlockTitle>
-            <CodeBlockActions>
-              <CodeBlockCopyButton value={SCIM_YAML} />
-            </CodeBlockActions>
-          </CodeBlockHeader>
-          <CodeBlockContent>{SCIM_YAML}</CodeBlockContent>
-        </CodeBlock>
-        <CodeBlock>
-          <CodeBlockHeader>
-            <CodeBlockTitle>The provider’s access key</CodeBlockTitle>
-            <CodeBlockActions>
-              <CodeBlockCopyButton value={KEY_COMMAND} />
-            </CodeBlockActions>
-          </CodeBlockHeader>
-          <CodeBlockContent>{KEY_COMMAND}</CodeBlockContent>
-        </CodeBlock>
-      </div>
+      {open ? (
+        <div id={id}>
+          <Steps
+            testId="provisioning-steps"
+            steps={[
+              {
+                key: 'declare',
+                title: 'Declare it',
+                description: 'Beside the deployment’s metadata. The role is the one the provider’s key is issued for.',
+                children: <Code title="scim.yaml" value={SCIM_YAML} />,
+              },
+              {
+                key: 'key',
+                title: 'Issue the provider’s key',
+                description: 'A user holding that role, and an access key for it. The key is printed once: keep it for the next step.',
+                children: <Code title="At deploy time" value={KEY_COMMAND} />,
+              },
+              {
+                key: 'give',
+                title: 'Give your provider the URL and the key',
+                description: 'In its SCIM settings: the URL as the tenant URL, the key as the secret token.',
+                children: (
+                  <CopyField
+                    id="provisioning-steps-url"
+                    label="Tenant URL"
+                    value={endpoint}
+                    copyLabel="Copy the tenant URL"
+                    icon={LinkIcon}
+                    testId="provisioning-steps-url"
+                  />
+                ),
+              },
+            ]}
+          />
+        </div>
+      ) : undefined}
     </SectionCard>
+  );
+}
+
+/** A step's code, with its title and a copy button. */
+function Code({ title, value }: { title: string; value: string }): ReactElement {
+  return (
+    <CodeBlock>
+      <CodeBlockHeader>
+        <CodeBlockTitle>{title}</CodeBlockTitle>
+        <CodeBlockActions>
+          <CodeBlockCopyButton value={value} />
+        </CodeBlockActions>
+      </CodeBlockHeader>
+      <CodeBlockContent>{value}</CodeBlockContent>
+    </CodeBlock>
   );
 }
 
@@ -393,7 +601,7 @@ function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
     { what: 'Bulk', detail: 'Not served.', served: config.bulk?.supported ?? false },
   ];
   return (
-    <SectionCard title="What your provider can do" flush>
+    <SectionCard title="What your provider can do" badge={<DeclaredIn file="scim.yaml" how={DECLARED_HOW} />} flush>
       <Table data-testid="provisioning-served">
         <TableHeader>
           <TableRow className="hover:bg-transparent">
@@ -422,9 +630,18 @@ function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
   );
 }
 
+/** Where the people screens list people: the `users` resource of `stands/people.ts`. */
+const USERS_LIST = '/users';
+
+/** The Users list showing only the people who have `role`, in the list's own address state. */
+export function usersWithRole(role: string): string {
+  return filteredListHref(USERS_LIST, 'users', { field: 'user_role', op: 'eq', value: role } as never);
+}
+
 /**
  * The groups `scim.yaml` declares, each the role it gives and how many people
  * have that role — the same settings-11 card table as what the provider may do.
+ * A count the role could read links to those people.
  */
 function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
   const counts = useGroupCounts(groups);
@@ -444,7 +661,7 @@ function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
           : 'How many people each group has could not be read.';
   if (groups.length === 0) {
     return (
-      <SectionCard title="Groups" testId="provisioning-groups">
+      <SectionCard title="Groups" badge={<DeclaredIn file="scim.yaml" how={DECLARED_HOW} />} testId="provisioning-groups">
         <p className="text-sm text-pretty text-muted-foreground" data-testid="provisioning-no-groups">
           No groups are declared, so your provider cannot give anybody a role. Map the directory’s groups to roles under{' '}
           <code className="font-mono text-xs">groups:</code> in <code className="font-mono text-xs">scim.yaml</code>.
@@ -453,7 +670,7 @@ function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
     );
   }
   return (
-    <SectionCard title="Groups" flush testId="provisioning-groups">
+    <SectionCard title="Groups" badge={<DeclaredIn file="scim.yaml" how={DECLARED_HOW} />} flush testId="provisioning-groups">
       <Table data-testid="provisioning-groups-table">
         <TableHeader>
           <TableRow className="hover:bg-transparent">
@@ -470,7 +687,20 @@ function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
                 <code className="font-mono text-xs">{group.role}</code>
               </TableCell>
               <TableCell className="pr-4 text-right tabular-nums">
-                {counts.status === 'loading' ? <Skeleton className="ml-auto h-4 w-8" /> : count(index)}
+                {counts.status === 'loading' ? (
+                  <Skeleton className="ml-auto h-4 w-8" />
+                ) : counts.status === 'counted' ? (
+                  // The role read them, so it may open them: Users, filtered to this role.
+                  <TextLink
+                    to={usersWithRole(group.role)}
+                    aria-label={`${count(index)} people with role ${group.role}: show them`}
+                    data-testid="provisioning-group-people"
+                  >
+                    {count(index)}
+                  </TextLink>
+                ) : (
+                  count(index)
+                )}
               </TableCell>
             </TableRow>
           ))}
@@ -483,6 +713,8 @@ function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
 
 /** The settings screens, as the sidebar and the breadcrumbs name them. */
 export const SETTINGS_SCREENS: { path: string; label: string; icon: LucideIcon }[] = [
+  { path: '/settings/sign-in', label: 'Sign-in', icon: KeyRoundIcon },
+  { path: '/settings/assistants', label: 'Assistants', icon: BotIcon },
   { path: '/settings/provisioning', label: TITLE, icon: UsersRoundIcon },
 ];
 
