@@ -83,7 +83,7 @@ const link = (href, label, cls) => `<a href="${href}"${href.startsWith("http") ?
 
 const PAGES = [
   ["#/", "Overview"], ["#/knowledge", "Knowledge"], ["#/memory", "Memory"],
-  ["#/tools", "Data sources"], ["#/integrations", "Apps"], ["#/logic", "Logic"], ["#/workflows", "Workflows"], ["#/approvals", "Approvals"], ["#/use-cases", "Use cases"], ["#/rollout", "Rollout"],
+  ["#/tools", "Data sources"], ["#/integrations", "Apps"], ["#/logic", "Logic"], ["#/workflows", "Workflows"], ["#/approvals", "Approvals"], ["#/use-cases", "Use cases"], ["#/enterprise", "Enterprise"],
 ];
 
 const MENU = [
@@ -95,7 +95,7 @@ const MENU = [
     ] },
   { label: "Use cases", href: "#/use-cases" },
   { label: "Security", href: "#/security" },
-  { label: "Rollout", href: "#/rollout" },
+  { label: "Enterprise", href: "#/enterprise" },
   { label: "Docs", href: L.docs },
 ];
 function lpNavbar8(current) {
@@ -119,7 +119,7 @@ function lpNavbar8(current) {
         : `<li>${link(item.href, item.label, "btn btn-ghost h-10 rounded-3xl px-4.5 font-normal text-foreground/70 hover:text-foreground" + (item.href === current ? " !text-foreground" : ""))}</li>`).join("")}</ul>
       ${mega(MENU[0])}
     </div></div>
-    <div class="relative z-10 hidden items-center gap-2 lg:flex">${link(L.contact, "Talk to us", "btn btn-ghost")}${link("#/rollout", "Get started", "btn btn-default")}</div>
+    <div class="relative z-10 hidden items-center gap-2 lg:flex">${link(L.contact, "Talk to us", "btn btn-ghost")}${link("#/enterprise", "Get started", "btn btn-default")}</div>
     <div id="mobile-menu" hidden class="flex flex-col gap-5 pb-2 lg:hidden">
       <div class="-mx-3 flex flex-col gap-1">${MENU.map(item => item.groups
         ? `<div class="w-full"><button type="button" class="btn btn-ghost w-full justify-between pr-5 pl-3 text-foreground/70 hover:text-foreground" aria-expanded="false" onclick="const d=this.nextElementSibling; d.hidden=!d.hidden; this.setAttribute('aria-expanded', String(!d.hidden)); this.querySelector('svg').classList.toggle('rotate-180')">${item.label}${ic("chevron-down", "size-4 transition-transform duration-200 stroke-[1.75]")}</button>
@@ -128,7 +128,7 @@ function lpNavbar8(current) {
           </div></div>`
         : `<div class="w-full">${link(item.href, item.label, "btn btn-ghost w-full justify-start px-3 text-foreground/70 hover:text-foreground")}</div>`).join("")}</div>
       <div role="presentation" class="h-px w-full shrink-0 bg-border"></div>
-      <div class="flex flex-col gap-2">${link(L.contact, "Talk to us", "btn btn-outline w-full")}${link("#/rollout", "Get started", "btn btn-default w-full")}</div>
+      <div class="flex flex-col gap-2">${link(L.contact, "Talk to us", "btn btn-outline w-full")}${link("#/enterprise", "Get started", "btn btn-default w-full")}</div>
     </div>
   </div></div>
 </nav>`;
@@ -469,7 +469,7 @@ const CONSENT = `<div class="card mx-auto w-full max-w-sm gap-0 py-0 shadow-xs">
 
 const CLIENTS = [["sparkle", "Claude"], ["circle-dot", "ChatGPT"], ["square-terminal", "Claude Code"], ["mouse-pointer-2", "Cursor"], ["code", "Codex"], ["plug", "Any MCP client"]];
 
-const CTA_BOTTOM = (title) => ctaSection6({ tagline: "Get started", title, description: "Start from the example application, or tell an analyst’s agent what your business needs and review what it writes.", primary: ["Plan a rollout", "#/rollout"], secondary: ["Talk to us", L.contact] });
+const CTA_BOTTOM = (title) => ctaSection6({ tagline: "Get started", title, description: "Start from the example application, or tell an analyst’s agent what your business needs and review what it writes.", primary: ["Get started", "#/enterprise"], secondary: ["Talk to us", L.contact] });
 
 
 const ICON_FALLBACK = { microsoftteams: "users", microsoftoutlook: "mail", postmark: "send", amazonses: "mail", microsoftexcel: "sheet", microsoftonedrive: "cloud", mondaydotcom: "kanban", pipedrive: "handshake", freshdesk: "life-buoy", acuityscheduling: "calendar-check", jotform: "clipboard-list", bamboohr: "id-card", harvest: "timer", uptimerobot: "activity" };
@@ -626,7 +626,7 @@ const pages = {
       title: "Where AI learns your business and gets real work done.",
       description: "Connectors tell an agent where your data lives. Donat tells it what your business means, what each person may see and what it may do, inside the assistants your people already use.",
       bullets: ["A knowledge base every assistant reads before it answers", "Your databases and metrics become tools, cut to each person", "65+ apps and your processes, with a second person where it matters", "Business logic in configuration, with no programmers"],
-      primary: ["Plan a rollout", "#/rollout"], secondary: ["Let our agent set it up", "#/rollout"],
+      primary: ["Get started", "#/enterprise"], secondary: ["Let our agent set it up", "#/enterprise"],
       media: PANEL_KNOWLEDGE,
     }),
     logoSection8({ title: "Set up once in Donat. Used from the assistant each person already has.", logos: CLIENTS }),
@@ -648,7 +648,7 @@ const pages = {
       tagline: "Onboarding by agent",
       title: "Hand us your systems. Our agent builds the setup.",
       description: "Point Donat at your database, your apps and your policy documents. An AI agent reads them, asks the people who own each process what it can’t infer, and drafts the whole setup (roles and permissions, metrics, knowledge, tools and approval rules) with a test proving every refusal. Your team reviews it in plain language. Nothing goes live until the engine says it holds.",
-      primary: ["Start onboarding", L.contact], secondary: ["How onboarding works", "#/rollout"],
+      primary: ["Start onboarding", L.contact], secondary: ["How onboarding works", "#/enterprise"],
       media: `<div class="card w-full gap-0 py-0 shadow-xs">
   <div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="flex items-center gap-2 font-medium">${ic("sparkles", "size-4 text-muted-foreground")}Draft setup · Acme</span><span class="badge badge-secondary">ready for review</span></div>
   <div class="flex flex-col divide-y text-sm">${[
@@ -683,7 +683,7 @@ const pages = {
           media: row(`<span class="font-mono text-xs">product_search</span><span class="badge badge-outline">everyone</span>`) + row(`<span class="font-mono text-xs">query_cube</span><span class="badge badge-outline">support</span>`) + row(`<span class="font-mono text-xs">refund_order</span><span class="badge badge-outline">support</span>`) },
         { span: "lg:col-span-2", title: "Approvals", description: "Which actions wait for a second person, and who decides.", href: "#/approvals",
           media: `<div class="rounded-lg bg-background p-3 ring-1 ring-foreground/10"><div class="font-medium">Refund order #4821 · $640</div><div class="mt-1 text-xs text-muted-foreground">asked by Ana · waits for a manager</div><div class="mt-3 flex gap-1.5"><span class="btn btn-sm btn-outline">Reject</span><span class="btn btn-sm btn-default">Approve</span></div></div>` },
-        { span: "lg:col-span-2", title: "Rollout", description: "Company login, roles, and one address every client connects to.", href: "#/rollout",
+        { span: "lg:col-span-2", title: "Enterprise", description: "Company login, roles, and one address every client connects to.", href: "#/enterprise",
           media: `<div class="flex flex-col items-center gap-2"><span class="btn btn-outline w-52">${ic("log-in")}Continue with Google</span><span class="btn btn-outline w-52">${ic("building-2")}Continue with Microsoft</span><div class="mt-1 font-mono text-xs text-muted-foreground">ai.acme.com/mcp</div></div>` },
       ],
     }),
@@ -691,7 +691,7 @@ const pages = {
       tagline: "How it works", title: "Know. Answer. Act.",
       description: "Three things an assistant needs to be useful at work, each one declared by the business and enforced by the engine.",
       steps: [["Know", "“Add our refund policy and the meaning of ‘active customer’ to the knowledge base.” Definitions, rules and worked examples, reviewed like documents.", "Knowledge · memory"], ["Answer", "“What did we refund last month, by reason?” The assistant asks a declared metric, under the person’s own permissions, no guessed SQL.", "Data sources · metrics"], ["Act", "“Refund order #4821 and tell the customer.” A published operation runs, a manager approves if the rule says so, the apps are updated.", "Operations · apps · approvals"]],
-      primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs],
+      primary: ["Get started", "#/enterprise"], secondary: ["Read the docs", L.docs],
     }),
     comparisonSection2({
       tagline: "How Donat compares", title: "More than a model, more than a gateway.",
@@ -709,8 +709,8 @@ const pages = {
       ],
       cta: ["Talk to us", L.contact],
     }),
-    statsSection2({ tagline: "Proof, not promises", title: "Checked on every change.", description: "Donat is open source, and the evidence is in the repository.",
-      stats: [["720+", "conformance fixtures the engine must pass on every change."], ["4", "databases tested in CI on every pull request."], ["177", "declared tests in the example store, each beside the rule it proves."], ["0", "telemetry. Nothing is sent back to us."]] }),
+    statsSection2({ tagline: "In numbers", title: "What you get on day one.", description: "Open source under Apache-2.0. Every figure below can be checked in the repository.",
+      stats: [["65+", "ready app connectors, plus any HTTP API you describe."], ["1", "address every assistant in the company connects to."], ["0", "lines of application code in our example store: rules, approvals and tests are all declared."], ["0", "data sent back to us. It runs next to your database."]] }),
     faqSection3({
       tagline: "FAQ", title: "Frequently asked questions", description: "What leaders ask before rolling assistants out to the whole company.",
       items: [
@@ -728,7 +728,7 @@ const pages = {
   ],
 
   "#/knowledge": () => [
-    heroSection6({ tagline: "Knowledge base", title: "Write it once. Every assistant knows it.", description: "Your rules, definitions and worked examples in one knowledge base, told to every assistant before it answers, and only what the reader’s role may read.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Knowledge base", title: "Write it once. Every assistant knows it.", description: "Your rules, definitions and worked examples in one knowledge base, told to every assistant before it answers, and only what the reader’s role may read.", cta: ["Get started", "#/enterprise"] }),
     featureSection1({ tagline: "One brief for everyone", title: "The pricing rule stops living in five places.", description: "A rule is a short note in plain language, with the roles that may read it and the tools it applies to. Change it once and every assistant follows the new version, in Claude, ChatGPT or anywhere else.", primary: ["See an example", L.knowledgeExample], media: CHAT }),
     featureSection2({ tagline: "See what each role is told", title: "Open the panel and read the brief.", description: "The Knowledge screen shows exactly what an assistant is told when it works for a given role: the rules, what the data means, and the worked examples it can follow.", media: PANEL_KNOWLEDGE }),
     featureSection13({ tagline: "What a knowledge base holds", title: "Built for the business, checked like software.", features: [
@@ -747,7 +747,7 @@ const pages = {
   ],
 
   "#/memory": () => [
-    heroSection6({ tagline: "Memory", title: "Assistants that learn and never gossip.", description: "Each assistant remembers what answered a question, and the facts its person told it, for that person only. The best answers become company knowledge, after someone reviews them.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Memory", title: "Assistants that learn and never gossip.", description: "Each assistant remembers what answered a question, and the facts its person told it, for that person only. The best answers become company knowledge, after someone reviews them.", cta: ["Get started", "#/enterprise"] }),
     featureSection1({ tagline: "Personal memory", title: "It remembers what worked.", description: "When a question gets a good answer, the assistant can keep the question and the tool call that answered it. Next time it starts from there, for that person, under their permissions as they are today.", media: PANEL_MEMORY }),
     comparisonSection3({ tagline: "Two kinds of memory", title: "Personal memory, company knowledge.", description: "What one assistant learns stays with one person. What the company decides is true is shared on purpose.", cards: [
       { head: `<span class="badge badge-secondary">${ic("brain")}Memory</span><div class="heading-xs mb-0">Learned by one assistant</div>`, features: [["Who sees it", "One person"], ["How it is added", "Automatically"], ["What it can hold", "Answers that worked, facts you told it"], ["How long it stays", "90 days"], ["Re-checked on every read", true]] },
@@ -755,7 +755,7 @@ const pages = {
     ] }),
     featureSection24({ tagline: "From memory to knowledge", title: "Nothing is shared by accident.", description: "A loop the business controls: assistants propose, people decide.",
       steps: [["Ask", "An employee asks their assistant a question it has not seen before.", "Every day"], ["Remember", "The assistant keeps the question and the call that answered it, for that person only.", "Automatic"], ["Review", "The stored answers are exported as draft examples. They do not count until a person approves them.", "Weekly"], ["Share", "An approved example joins the knowledge base, for the roles you name.", "On approval"]],
-      primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs] }),
+      primary: ["Get started", "#/enterprise"], secondary: ["Read the docs", L.docs] }),
     featureSection13({ tagline: "Guarantees", title: "Memory that cannot leak.", features: [
       ["One person, one memory", "Scoped to the person, their role and their company, taken from the sign-in, never from the request."],
       ["Re-proven on every read", "If someone loses access, their old answers stop working too."],
@@ -770,7 +770,7 @@ const pages = {
   ],
 
   "#/tools": () => [
-    heroSection6({ tagline: "Data sources", title: "Your data, understood. Not just connected.", description: "Connect your databases. Then tell assistants what the data means: the metrics, definitions and examples that turn tables into answers your business would sign.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Data sources", title: "Your data, understood. Not just connected.", description: "Connect your databases. Then tell assistants what the data means: the metrics, definitions and examples that turn tables into answers your business would sign.", cta: ["Get started", "#/enterprise"] }),
     comparisonSection4({ tagline: "What you connect", title: "Databases, meaning and files.", description: "The data stays where it is. Donat plans each answer as one query, under the person asking.",
       cards: [
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("database")}</span><div><div class="heading-xs mb-0">Databases</div><div class="text-xs text-muted-foreground">where the data lives</div></div></div>`,
@@ -791,7 +791,7 @@ const pages = {
   ],
 
   "#/integrations": () => [
-    heroSection6({ tagline: "Apps", title: "Reach every app the company runs on.", description: "65+ ready connectors, built-in documents and imports, and any HTTP API you describe. Assistants work through them inside your rules, and never see a single key.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Apps", title: "Reach every app the company runs on.", description: "65+ ready connectors, built-in documents and imports, and any HTTP API you describe. Assistants work through them inside your rules, and never see a single key.", cta: ["Get started", "#/enterprise"] }),
     logoSection9({ tagline: "Ready connectors", title: "Works with the apps your teams already use", description: "Where your data sources are what the business knows, apps are where the work happens: nearly 500 operations across messaging, email, files, CRM, support, finance and engineering, each typed, retried and kept within bounds.", allLabel: "All",
       categories: ["Communication", "Email", "Files & docs", "Work management", "Sales & support", "Commerce & finance", "Scheduling & forms", "People & time", "Engineering", "AI & built-in"],
       integrations: INTEGRATIONS, browseAll: ["See how a connector is described", L.connectorExample], browseNote: "Plus any HTTP API, described in one file" }),
@@ -799,7 +799,7 @@ const pages = {
       media: `<div class="card w-full gap-0 py-0 shadow-xs"><div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="font-medium">Acme ERP</span><span class="badge badge-secondary">custom connector</span></div><div class="flex flex-col divide-y">${[["stock.get", "Stock level for a product"], ["order.create", "Create a sales order"], ["invoice.get", "Fetch an invoice"], ["shipment.track", "Where a shipment is"]].map(([o, d]) => `<div class="flex items-center justify-between gap-3 px-4 py-2.5"><div><div class="font-mono text-xs">${o}</div><div class="text-xs text-muted-foreground">${d}</div></div>${ic("check", "size-4 text-primary")}</div>`).join("")}</div><div class="border-t px-4 py-3 text-xs text-muted-foreground">Keys come from the deployment’s environment, never from the assistant, never from a file.</div></div>` }),
     featureSection24({ tagline: "How an assistant uses them", title: "The assistant asks. The workflow calls.", description: "An assistant never talks to Slack or Salesforce directly. It calls a tool you published; the engine runs the workflow behind it.",
       steps: [["Ask", "“Open a Jira ticket for order #4821 and tell the customer in Zendesk.”", "Instantly"], ["Start", "The published tool starts a declared workflow, under the person’s role.", "Within the request"], ["Call", "The workflow calls Jira and Zendesk, with retries, rate limits and typed answers.", "Seconds"], ["Record", "Every step is kept: what was sent, what came back, what happens next.", "Always"]],
-      primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs] }),
+      primary: ["Get started", "#/enterprise"], secondary: ["Read the docs", L.docs] }),
     featureSection13({ tagline: "Safe by construction", title: "Connectors that can’t be misused.", features: [
       ["Keys never reach the assistant", "Credentials come from the deployment; OAuth tokens are sealed and refreshed by the engine."],
       ["Typed answers", "A provider’s response is checked into your own vocabulary before anything uses it."],
@@ -817,7 +817,7 @@ const pages = {
 
 
   "#/logic": () => [
-    heroSection6({ tagline: "Business logic", title: "Your business logic. No programmers.", description: "Prices, discounts, approval thresholds, refunds, onboarding steps, written as configuration your team can read, checked by the engine before it goes live. Nothing to code, review or maintain.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Business logic", title: "Your business logic. No programmers.", description: "Prices, discounts, approval thresholds, refunds, onboarding steps, written as configuration your team can read, checked by the engine before it goes live. Nothing to code, review or maintain.", cta: ["Get started", "#/enterprise"] }),
     comparisonSection6({ tagline: "Configuration, not code", title: "Change a rule in an afternoon, not a sprint.", description: "The same requirement, two ways to get it live.", ourTitle: "With Donat", theirTitle: "With code",
       items: [
         ["percent", "A new discount rule", "Someone describes it; the agent adds one row to a decision table; it is reviewed and live the same day.", "A ticket, a developer, a code review, a release window."],
@@ -845,7 +845,7 @@ const pages = {
   <div class="border-t px-4 py-3 text-sm text-muted-foreground">Rows are read top to bottom; the first match wins. Every assistant, screen and API uses this same table.</div></div>` }),
     featureSection24({ tagline: "How a rule goes live", title: "From a sentence to live logic.", description: "Nobody writes code. An analyst works with an AI agent; the engine is the reviewer that never gets tired.",
       steps: [["Say it", "“Gold customers get 12% off orders of $1,000 or more.”", "One sentence"], ["Declared", "The agent adds the row to the decision table and a test beside it.", "Minutes"], ["Checked", "The engine refuses anything that doesn’t add up: a missing field, an unreachable branch, a test that fails.", "Before go-live"], ["Live", "Every assistant, screen and API applies the new rule on its next request.", "Same day"]],
-      primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs] }),
+      primary: ["Get started", "#/enterprise"], secondary: ["Read the docs", L.docs] }),
     featureSection13({ tagline: "Why it holds", title: "Configuration you can trust in production.", features: [
       ["Checked like a compiler", "A rule that names a missing field or can never match is a failed deploy, not a bug in production."],
       ["A test beside every rule", "“A Silver customer gets 3% on a small order” is a test that runs on every change."],
@@ -859,7 +859,7 @@ const pages = {
   ],
 
   "#/workflows": () => [
-    heroSection6({ tagline: "Workflows", title: "Work that takes longer than a chat.", description: "Some requests end in an answer. Others start a refund that waits for a courier, a contract that waits for a signature, an invoice that goes out on the first of the month. Donat runs those too.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Workflows", title: "Work that takes longer than a chat.", description: "Some requests end in an answer. Others start a refund that waits for a courier, a contract that waits for a signature, an invoice that goes out on the first of the month. Donat runs those too.", cta: ["Get started", "#/enterprise"] }),
     bentoGrid3({ tagline: "What you can declare", title: "Work that runs while nobody watches.", description: "Each is described once, checked before it goes live, and survives a restart.",
       cards: [
         { span: "lg:col-span-3", title: "Long-running workflows", description: "Steps that wait for a person, a timer or a provider, with retries, deadlines and an undo for every step that already happened.",
@@ -877,7 +877,7 @@ const pages = {
 
 
   "#/contact": () => [
-    contactSection1({ tagline: "Contact", title: "Plan your rollout with us", description: "Tell us about your company and the assistants your people use. We’ll show you Donat on your own processes.", nameLabel: "Name", namePlaceholder: "Your name", emailLabel: "Work email", emailPlaceholder: "you@company.com", messageLabel: "What would you like assistants to do?", messagePlaceholder: "Answer support questions from our order data, with refunds over $500 approved by a manager…", consent: "I agree to be contacted about Donat.", submitLabel: "Send" }),
+    contactSection1({ tagline: "Contact", title: "Plan your setup with us", description: "Tell us about your company and the assistants your people use. We’ll show you Donat on your own processes.", nameLabel: "Name", namePlaceholder: "Your name", emailLabel: "Work email", emailPlaceholder: "you@company.com", messageLabel: "What would you like assistants to do?", messagePlaceholder: "Answer support questions from our order data, with refunds over $500 approved by a manager…", consent: "I agree to be contacted about Donat.", submitLabel: "Send" }),
   ],
 
   "#/security": () => [
@@ -919,7 +919,7 @@ const pages = {
 
 
   "#/use-cases": () => [
-    heroSection6({ tagline: "Use cases", title: "Assistants that know your business.", description: "Six teams, six ordinary requests. Before: exports, chats and copy-paste. With Donat: one question to the assistant they already use, inside the rules the business set.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Use cases", title: "Assistants that know your business.", description: "Six teams, six ordinary requests. Before: exports, chats and copy-paste. With Donat: one question to the assistant they already use, inside the rules the business set.", cta: ["Get started", "#/enterprise"] }),
     CASES_TABLE("Before and after, team by team.", "Every example runs on the same building blocks: a knowledge base, declared metrics, published operations, approval rules and connected apps."),
     ...CASES.map((c, i) => (i % 2 ? featureSection2 : featureSection1)({ tagline: c.team, title: c.title, description: c.afterShort + " " + c.rule, media: BEFORE_AFTER(c) })),
     CTA_BOTTOM("Which team goes first?"),
@@ -927,11 +927,11 @@ const pages = {
 
 
   "#/approvals": () => [
-    heroSection6({ tagline: "Approvals", title: "Agents act. People decide.", description: "Your rules decide which actions wait for a second person. The approver sees exactly what was asked; the action then runs once, as the person who asked.", cta: ["Plan a rollout", "#/rollout"] }),
+    heroSection6({ tagline: "Approvals", title: "Agents act. People decide.", description: "Your rules decide which actions wait for a second person. The approver sees exactly what was asked; the action then runs once, as the person who asked.", cta: ["Get started", "#/enterprise"] }),
     featureSection1({ tagline: "The approver’s inbox", title: "Decide in the panel, or from your own assistant.", description: "A manager sees what waits for them, who asked, from which assistant, and why the rule stopped it. Approve, or reject with a reason the requester will read.", media: PANEL_APPROVALS }),
     featureSection24({ tagline: "What happens", title: "Ask, wait, decide, run once.", description: "Nothing runs twice, and nothing runs for someone who no longer may.",
       steps: [["Ask", "Ana asks her assistant to refund order #4821 for $640, confirms it in her client and says why.", "Instantly"], ["Wait", "The rule “refunds of $500 or more” holds; the call waits for a manager.", "Until decided"], ["Decide", "A manager approves or rejects with a reason, in the panel or their own assistant.", "Minutes"], ["Run once", "The engine checks Ana still may do this, then runs it once, as Ana.", "On approval"]],
-      primary: ["Plan a rollout", "#/rollout"], secondary: ["Read the docs", L.docs] }),
+      primary: ["Get started", "#/enterprise"], secondary: ["Read the docs", L.docs] }),
     featureSection13({ tagline: "Control", title: "Oversight that holds up at scale.", features: [
       ["Rules decide, not habit", "Only the actions your rules name wait, so approvers aren’t buried in routine."],
       ["The person confirms first", "A current MCP client asks the employee, not the model, before anything is sent for approval, and the reason they give goes with it."],
@@ -949,9 +949,9 @@ const pages = {
     CTA_BOTTOM("Keep people on what matters."),
   ],
 
-  "#/rollout": () => [
-    heroSection6({ tagline: "Rollout", title: "One setup for the whole company.", description: "Connect your company login, map your roles, publish one address. Each employee connects the assistant they already use, and gets exactly their role’s setup.", cta: ["Talk to us", L.contact] }),
-    featureSection24({ tagline: "Rollout plan", title: "You hand over access. We do the setup.", description: "Nobody on your side writes configuration. The agent drafts it, your people review it, the engine refuses anything that doesn’t hold.",
+  "#/enterprise": () => [
+    heroSection6({ tagline: "Enterprise", title: "One setup for the whole company.", description: "Connect your company login, map your roles, publish one address. Each employee connects the assistant they already use, and gets exactly their role’s setup.", cta: ["Talk to us", L.contact] }),
+    featureSection24({ tagline: "How setup works", title: "You hand over access. We do the setup.", description: "Nobody on your side writes configuration. The agent drafts it, your people review it, the engine refuses anything that doesn’t hold.",
       steps: [["Hand over access", "Read access to your database, the apps you use and your policy documents, plus your company login.", "Day one"], ["Agent drafts the setup", "Roles, permissions, metrics, knowledge, tools and approval rules, with a test for every refusal. It asks process owners what it can’t infer.", "First week"], ["Review and pilot", "Your team reads the draft in plain language; one team connects and tries it.", "Two weeks"], ["Roll out", "Share one address. Every new hire gets their role’s setup on first sign-in.", "Ongoing"]],
       primary: ["Talk to us", L.contact], secondary: ["Read the docs", L.docs] }),
     featureSection1({ tagline: "What the agent hands you", title: "A complete draft, not a blank page.", description: "The draft reads as the sentences it came from: “support may refund orders under $500”, “a customer sees only their own orders”. Every permission has a test proving what it refuses, and anything the agent could not declare is listed as an open question, never improvised.", primary: ["Start onboarding", L.contact], media: `<div class="card w-full gap-0 py-0 shadow-xs">
@@ -968,7 +968,7 @@ const pages = {
   <div class="flex items-center justify-between gap-3 border-t bg-muted/40 px-4 py-3 text-sm"><span class="flex items-center gap-2 text-muted-foreground">${ic("message-circle-question", "size-4")}3 questions for you, such as “Who approves refunds over $500?”</span><span class="btn btn-sm btn-default">Review</span></div>
 </div>` }),
     featureSection2({ tagline: "Connecting takes a minute", title: "Each person signs in as themselves.", description: "Adding Donat to an assistant opens one consent screen. The person signs in with the company login and sees what their assistant will be allowed to do. Block a person, and their assistant’s access ends with it.", media: CONSENT }),
-    featureSection13({ tagline: "Built for company-wide", title: "Everything a rollout needs, nothing it doesn’t.", features: [
+    featureSection13({ tagline: "Built for company-wide", title: "Everything a company-wide setup needs, nothing it doesn’t.", features: [
       ["Every MCP client", "Claude, ChatGPT, Claude Code, Cursor: one setup, the same in each."],
       ["Your company login", "Single sign-on with the provider you already use, or an invitation link; the list shows who has not joined yet."],
       ["One role per session", "Every call is planned under the person’s role; there is no admin role."],
@@ -980,7 +980,7 @@ const pages = {
       ["Deploy your way", "An official container image and Docker Compose, a Helm chart and a Terraform module for larger fleets."],
       ["Adoption and usage", "Every call counted per person, team, tool and day, so you see who uses assistants and for what."],
     ] }),
-    faqSection3({ tagline: "Rollout FAQ", title: "Questions from IT and security", description: "What usually comes up before a company-wide rollout.", items: [
+    faqSection3({ tagline: "IT and security FAQ", title: "Questions from IT and security", description: "What usually comes up before a company-wide launch.", items: [
       ["Do employees need new accounts?", "No. They sign in with the company login; Donat issues a session for exactly one role."],
       ["Can we start with one team?", "Yes. Roles decide who gets what; a pilot is a role with a few people in it."],
       ["What happens when someone leaves?", "Blocking them in your login ends their sessions, including their assistant’s."],
@@ -996,6 +996,7 @@ const pages = {
 
 if (new URLSearchParams(location.search).has("roadmap")) document.body.classList.add("show-roadmap");
 function render() {
+  if (location.hash === "#/rollout") history.replaceState(null, "", "#/enterprise");
   const route = pages[location.hash] ? location.hash : "#/";
   document.getElementById("app").innerHTML = lpNavbar8(route) + pages[route]().join("") + footer4();
   lucide.createIcons();
