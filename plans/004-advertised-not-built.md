@@ -42,9 +42,7 @@ the address.
 | Feature | What the README says | What is true today | Effort |
 |---|---|---|---|
 | Secret rotation without a restart | Credentials from a secret manager, with rotation. | Vault, AWS Secrets Manager, Azure Key Vault and Google Secret Manager references are read at start-up (ADR operations/012); rotating a value is a rolling restart, by that decision. | S |
-| SCIM groups | Users and groups provisioned from your directory with SCIM. | Users are provisioned over SCIM as one declared role (ADR api-surfaces/032). Groups are not served. | M |
 | Multi-region | Self-hosted, multi-region or air-gapped. | Air-gapped holds (no telemetry, no outbound calls the deployment did not declare). Nothing specific to multi-region; rate limits are per replica (ADR operations/007). | M |
-| Traces export | Traces and metrics export to OpenTelemetry, Datadog and Prometheus. | Metrics are served on a port of their own in Prometheus format, which Datadog and an OpenTelemetry Collector scrape (ADR operations/011). No traces are exported, and nothing is pushed over OTLP. | M |
 
 ## Business
 
