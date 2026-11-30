@@ -209,7 +209,7 @@ config:
   wait:
     webhook:
       connector: stripe_live
-      trigger: payment_intent_succeeded
+      trigger: checkout.session.completed   # the one Stripe event the engine reads
       correlate:
         client_reference_id: { input: order_id }
       guard:
@@ -220,6 +220,10 @@ config:
     on_timeout: timed_out
 ```
 
+- The Stripe module reads one event, `checkout.session.completed`, and gives
+  a process `checkout_session_id`, `client_reference_id` (a uuid) and
+  `payment_status`. Other Stripe events are verified, audited and refused;
+  a process cannot wait on them.
 - `correlate` binds the delivery to **this** instance by a domain key. Without
   it, an authentic webhook advances the wrong order.
 - `guard` is a rule over the event's own fields — an authentic, correlated

@@ -156,6 +156,12 @@ jobs:
         run: |
           python3 scripts/check_agent_plugin.py --self-test
           python3 scripts/check_agent_plugin.py
+      # A skill's example is copied; one naming a connector trigger the
+      # engine does not declare becomes metadata the engine refuses.
+      - name: A trigger a skill shows is one a connector declares
+        run: |
+          python3 scripts/check_skill_triggers.py --self-test
+          python3 scripts/check_skill_triggers.py
       # The durable Process journals, the command claim ledger and catalog
       # introspection are all contracts against a real database, so their
       # tests need one. They live in the ordinary crates rather than in the
