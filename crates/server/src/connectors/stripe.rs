@@ -28,7 +28,7 @@ use donat_connectors::sdk::{
     RawHttpResponse, ReqwestTransport, Secret, SignatureEncoding, SystemResolver,
     TransportErrorKind, Trigger, WebhookVerifier,
 };
-use donat_ir::TypedValue;
+use donat_ir::{CanonicalNumber, TypedValue};
 use donat_metadata::{ConnectorConfig, ConnectorOperation, ConnectorOperationProfile};
 // HMAC now lives behind the SDK's verifier; the alias survives for the
 // crate-local tests that sign a fixture body.
@@ -60,7 +60,9 @@ pub const CREATE_CHECKOUT_SESSION_OPERATION: &str = "checkout.create_session";
 pub const COMPLETED_WEBHOOK_OPERATION: &str = "checkout.completed_webhook";
 pub const STRIPE_OPERATION_VERSION: &str = "v1";
 pub const COMPLETED_WEBHOOK_TRIGGER: &str = "checkout.session.completed";
-pub const STRIPE_TRIGGER_VERSION: &str = "1.0.0";
+/// 1.1.0: the event also says which Payment Link, amount and currency it
+/// paid (empty or zero when the checkout came from no link).
+pub const STRIPE_TRIGGER_VERSION: &str = "1.1.0";
 
 const STRIPE_API_ORIGIN: &str = "https://api.stripe.com";
 const WEBHOOK_TIMESTAMP_TOLERANCE: i64 = 300;
@@ -683,6 +685,16 @@ impl StripeConnector {
             id: String,
             client_reference_id: String,
             payment_status: String,
+            /// The Payment Link the checkout was opened from, when it was:
+            /// what a process compares to know *what* was paid for, since
+            /// `client_reference_id` is a parameter the buyer can put on any
+            /// link of the account.
+            #[serde(default)]
+            payment_link: Option<String>,
+            #[serde(default)]
+            amount_total: Option<i64>,
+            #[serde(default)]
+            currency: Option<String>,
         }
 
         let event: Event =
@@ -718,6 +730,20 @@ impl StripeConnector {
             (
                 "payment_status".to_owned(),
                 TypedValue::String(event.data.object.payment_status),
+            ),
+            (
+                "payment_link".to_owned(),
+                TypedValue::String(event.data.object.payment_link.unwrap_or_default()),
+            ),
+            (
+                "amount_total".to_owned(),
+                TypedValue::Number(CanonicalNumber::I64(
+                    event.data.object.amount_total.unwrap_or_default(),
+                )),
+            ),
+            (
+                "currency".to_owned(),
+                TypedValue::String(event.data.object.currency.unwrap_or_default()),
             ),
         ]));
         let redacted_metadata = TypedValue::Object(BTreeMap::from([(
@@ -1157,8 +1183,8 @@ mod tests {
 
     use super::{
         super::{ConnectorErrorClass, canonical_json_sha256},
-        CheckoutLineItem, CheckoutMode, CheckoutSessionInput, HmacSha256, StripeConnector,
-        TypedValue,
+        CanonicalNumber, CheckoutLineItem, CheckoutMode, CheckoutSessionInput, HmacSha256,
+        StripeConnector, TypedValue,
     };
 
     const WEBHOOK_SECRET: &str = "whsec_independent_test_secret";
@@ -1213,6 +1239,35 @@ mod tests {
 
     fn deadline() -> tokio::time::Instant {
         tokio::time::Instant::now() + Duration::from_secs(2)
+    }
+
+    #[test]
+    fn a_completed_checkout_says_which_payment_link_and_amount_it_paid() {
+        let connector = StripeConnector::for_test("sk_test_unused", WEBHOOK_SECRET, "2026-07-27")
+            .expect("test Stripe connector builds");
+        let body = br#"{"id":"evt_link","type":"checkout.session.completed","data":{"object":{"object":"checkout.session","id":"cs_link","client_reference_id":"00000000-0000-4000-8000-000000000042","payment_status":"paid","payment_link":"plink_team","amount_total":4900,"currency":"usd"}}}"#;
+        let event = connector
+            .verify_completed_webhook_at(
+                &signed_signature_headers(1_700_000_000, body),
+                body,
+                1_700_000_100,
+            )
+            .expect("a signed completion from a Payment Link verifies");
+        let TypedValue::Object(output) = event.output() else {
+            panic!("verified webhook output is an object");
+        };
+        assert_eq!(
+            output.get("payment_link"),
+            Some(&TypedValue::String("plink_team".to_owned()))
+        );
+        assert_eq!(
+            output.get("amount_total"),
+            Some(&TypedValue::Number(CanonicalNumber::I64(4900)))
+        );
+        assert_eq!(
+            output.get("currency"),
+            Some(&TypedValue::String("usd".to_owned()))
+        );
     }
 
     fn signature_headers(value: &str) -> HeaderMap {
@@ -1507,6 +1562,17 @@ mod tests {
         assert_eq!(
             output.get("payment_status"),
             Some(&TypedValue::String("paid".to_owned()))
+        );
+
+        // A checkout that did not come from a Payment Link has neither: the
+        // fields are there, empty, so a process can still compare them.
+        assert_eq!(
+            output.get("payment_link"),
+            Some(&TypedValue::String(String::new()))
+        );
+        assert_eq!(
+            output.get("amount_total"),
+            Some(&TypedValue::Number(CanonicalNumber::I64(0)))
         );
 
         let mut modified = COMPLETED_BODY.to_vec();

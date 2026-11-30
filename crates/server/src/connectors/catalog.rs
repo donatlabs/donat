@@ -46,6 +46,9 @@ pub(super) fn compile_stripe_checkout_completed_trigger_spec(
             ("checkout_session_id", "string!"),
             ("client_reference_id", "uuid!"),
             ("payment_status", "string!"),
+            ("payment_link", "string!"),
+            ("amount_total", "bigint!"),
+            ("currency", "string!"),
         ]
         .into_iter(),
     )?;
@@ -56,7 +59,7 @@ pub(super) fn compile_stripe_checkout_completed_trigger_spec(
         trigger: TriggerId::parse(super::stripe::COMPLETED_WEBHOOK_TRIGGER)
             .map_err(|_| "Stripe webhook trigger is not a canonical ABI ID".to_owned())?,
         trigger_version: parse_stable_semver(super::stripe::STRIPE_TRIGGER_VERSION)?,
-        event_version: StableSemver::new(1, 0, 0),
+        event_version: StableSemver::new(1, 1, 0),
         runtime_abi_epoch: definition.runtime_abi,
         authenticator: VersionedProcessorRef {
             id: AuthenticatorId::literal("stripe.webhook.signature"),
