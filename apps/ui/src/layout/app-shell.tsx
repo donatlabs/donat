@@ -46,6 +46,7 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
+  SidebarMenuSkeleton,
   SidebarProvider,
   SidebarRail,
   SidebarTrigger,
@@ -55,6 +56,7 @@ import { AuthOutcome } from '../components/auth-card';
 import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
 import { SettingsNav } from '../panel/provisioning';
+import { useReadableResources } from '../panel/readable';
 import { pluralLabel } from '../panel/resource-meta';
 import { RefreshProvider, useRefreshBus } from '../panel/refresh';
 import { LoadingState } from '../panel/states';
@@ -141,15 +143,50 @@ function StandSwitcher(): React.ReactElement | null {
  * gives this role, or nothing for a role it gives none.
  */
 function ResourceNav(): React.ReactElement {
-  const app = useApp();
-  const { pathname } = useLocation();
   return (
     <>
-      <SidebarGroup>
+      <DataNav />
+      <AgentNav />
+      <SettingsNav />
+    </>
+  );
+}
+
+/**
+ * The stand's resources the role may read, and only those: a list it cannot
+ * read is a refused query and a failed screen, journalled each time it is
+ * opened. Skeleton rows while the schema is read; no group at all for a role
+ * that reads none of them.
+ */
+function DataNav(): React.ReactElement | null {
+  const app = useApp();
+  const { pathname } = useLocation();
+  const readable = useReadableResources();
+  if (readable === undefined) {
+    return (
+      <SidebarGroup aria-busy="true" data-testid="data-nav-loading">
         <SidebarGroupLabel>Data</SidebarGroupLabel>
         <SidebarGroupContent>
           <SidebarMenu>
-            {app.registry.list().map((def) => {
+            {[0, 1, 2].map((index) => (
+              <SidebarMenuItem key={index}>
+                <SidebarMenuSkeleton showIcon />
+              </SidebarMenuItem>
+            ))}
+          </SidebarMenu>
+        </SidebarGroupContent>
+      </SidebarGroup>
+    );
+  }
+  const defs = app.registry.list().filter((def) => readable.includes(def.name));
+  if (defs.length === 0) return null;
+  return (
+    <>
+      <SidebarGroup data-testid="data-nav">
+        <SidebarGroupLabel>Data</SidebarGroupLabel>
+        <SidebarGroupContent>
+          <SidebarMenu>
+            {defs.map((def) => {
               const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
               const label = pluralLabel(def, def.name);
               const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
@@ -173,8 +210,6 @@ function ResourceNav(): React.ReactElement {
           </SidebarMenu>
         </SidebarGroupContent>
       </SidebarGroup>
-      <AgentNav />
-      <SettingsNav />
     </>
   );
 }

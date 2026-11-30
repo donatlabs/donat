@@ -463,8 +463,16 @@ describe('a record', () => {
   });
 
   it('says a record that is not there is not there, with a way back', async () => {
-    mount('/users/u-nobody', { found: false });
+    const sent = mount('/users/u-nobody', { found: false });
+    // Once the engine has answered, not only before it is asked: the
+    // provider's `record-not-found` is "no such user", never "could not be loaded".
+    await waitFor(() => expect(sent.some((body) => (body.query ?? '').includes('donat_auth_user_by_pk('))).toBe(true), {
+      timeout: 5000,
+    });
     const missing = await screen.findByTestId('not-found', undefined, { timeout: 5000 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByText(/could not be loaded/)).toBeNull();
+    expect(screen.getByTestId('not-found')).toBe(missing);
     expect(missing.textContent).toContain('No such user');
     expect(within(missing).getByRole('link', { name: 'Back to users' }).getAttribute('href')).toBe('/users');
   });

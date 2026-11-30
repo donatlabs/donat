@@ -64,7 +64,10 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const [deleting, setDeleting] = useState(false);
 
   if (query.isLoading) return <RecordSkeleton />;
-  if (query.isError) {
+  // The data provider answers a key nothing has with `record-not-found`:
+  // that is "no such user", with a way back, not a failure to retry.
+  const missing = query.isError && (query.error as { code?: unknown } | null)?.code === 'record-not-found';
+  if (query.isError && !missing) {
     return (
       <Page>
         <ErrorState
@@ -291,7 +294,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
 }
 
 /** While the record loads: the page's own shape — header, tabs, tiles, details — in skeletons. */
-function RecordSkeleton(): ReactElement {
+export function RecordSkeleton(): ReactElement {
   return (
     <div className="flex min-h-full" aria-busy="true" data-testid="record-loading">
       <div className="min-w-0 flex-1">

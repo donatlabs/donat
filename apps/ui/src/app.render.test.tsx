@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from './app';
-import { BrowserRouter, MemoryRouter } from 'react-router';
+import { BrowserRouter, MemoryRouter, useLocation } from 'react-router';
 import { Providers } from './components/providers';
+import { forgetAgentTools } from './panel/agent';
 import { standFromConfig, standsFromEnv } from './stands';
 
 /**
@@ -58,6 +59,14 @@ function App(): React.ReactElement {
 const PEOPLE = [{ id: 1, name: 'Alice', email: 'alice@example.com' }];
 const OTHER_PEOPLE = [{ id: 9, full_name: 'Morgan', login: 'morgan@example.com' }];
 
+/** The engine's per-role schema, as `__type(name: "query_root")` answers it. */
+function schemaOf(roots: string[]): Response {
+  return new Response(JSON.stringify({ data: { __type: { fields: roots.map((name) => ({ name })) } } }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
 /**
  * Answers whichever collection the document asked for, and answers
  * `/auth/session` the way a deployment with an unauthorized role does:
@@ -80,6 +89,8 @@ function engineStub(status = 200, authenticated = true, roles?: string[]) {
     }
     if (status !== 200) return new Response('', { status });
     const body = JSON.parse((init?.body as string) ?? '{}') as { query: string };
+    // Both stands' people tables are readable to the roles that run them.
+    if (body.query?.includes('PanelReadableRoots')) return schemaOf(['customer', 'account']);
     const data = body.query.includes('aggregate')
       ? { meta: { aggregate: { count: 1 } } }
       : { items: body.query.includes('customer(') ? PEOPLE : OTHER_PEOPLE };
@@ -261,13 +272,14 @@ describe('the panel', () => {
     // be read as "this account holds none".
     vi.stubGlobal(
       'fetch',
-      vi.fn<typeof fetch>(async (input) => {
+      vi.fn<typeof fetch>(async (input, init) => {
         if (String(input).includes('/auth/session')) {
           return new Response(JSON.stringify({ authenticated: true, role: 'support' }), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           });
         }
+        if (String(init?.body ?? '').includes('PanelReadableRoots')) return schemaOf(['customer', 'account']);
         return new Response(JSON.stringify({ data: { items: [], total: { aggregate: { count: 0 } } } }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
@@ -317,10 +329,31 @@ describe('the panel', () => {
      * replaces `window.location` to watch a navigation, and a route chosen
      * here should not depend on what that left behind.
      */
+    const PEOPLE_ROOTS = ['donat_auth_user', 'donat_auth_user_by_pk', 'donat_auth_invitation', 'donat_auth_invitation_by_pk', 'donat_auth_event'];
+
+    function Where(): React.ReactElement {
+      const at = useLocation();
+      return <output data-testid="where">{at.pathname}</output>;
+    }
+
     function mount(
       path = '/users',
-      { user = ADA as Record<string, unknown>, users }: { user?: Record<string, unknown>; users?: Record<string, unknown>[] } = {},
+      {
+        user = ADA as Record<string, unknown>,
+        users,
+        roots = PEOPLE_ROOTS,
+        tools = [],
+      }: {
+        user?: Record<string, unknown>;
+        users?: Record<string, unknown>[];
+        /** The query roots the role's schema has. */
+        roots?: string[];
+        /** The MCP tools the role is published. */
+        tools?: string[];
+      } = {},
     ) {
+      // `tools/list` is kept per stand for the page's life; each case is a new page.
+      forgetAgentTools();
       const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
         if (String(input).includes('/auth/session')) {
           return new Response(
@@ -339,7 +372,19 @@ describe('the panel', () => {
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
         }
+        if (String(input) === '/mcp') {
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string; params?: { name?: string } };
+          const result =
+            rpc.method === 'tools/list'
+              ? { tools: tools.map((name) => ({ name })) }
+              : { content: [{ type: 'text', text: '{}' }], structuredContent: { calls: [], totals: [], next: null }, isError: false };
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
         const { query } = JSON.parse((init?.body as string) ?? '{}') as { query: string };
+        if (query.includes('PanelReadableRoots')) return schemaOf(roots);
         const data = query.includes('donat_auth_invitation_by_pk(')
           ? { item: INVITATION }
           : query.includes('donat_auth_invitation(')
@@ -358,11 +403,70 @@ describe('the panel', () => {
         <MemoryRouter initialEntries={[path]}>
           <Providers stands={platform}>
             <AppRoutes />
+            <Where />
           </Providers>
         </MemoryRouter>,
       );
       return fetchStub;
     }
+
+    const documents = (fetchStub: ReturnType<typeof mount>) =>
+      fetchStub.mock.calls
+        .filter((call) => String(call[0]) === '/v1/graphql')
+        .map((call) => String(call[1]?.body ?? ''));
+    const peopleAsked = (fetchStub: ReturnType<typeof mount>) =>
+      documents(fetchStub).filter((body) => body.includes('donat_auth_user'));
+
+    /**
+     * Regression: a manager, who may read no people, was sent to the Users
+     * list, which the engine refused (and journalled) every time.
+     */
+    it('lands a role that reads no table on the first agent screen it is offered, asking nothing of the people', async () => {
+      const fetchStub = mount('/', { roots: ['pet', 'pet_by_pk'], tools: ['list_calls'] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/agent/calls'), { timeout: 5000 });
+      await screen.findByRole('heading', { level: 1, name: 'Calls' });
+      // No Data group: nothing in it would open.
+      expect(screen.queryByTestId('data-nav')).toBeNull();
+      expect(screen.queryByTestId('data-nav-loading')).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Users' })).toBeNull();
+      expect(peopleAsked(fetchStub)).toEqual([]);
+    });
+
+    it('lands a role offered nothing at all on its own account', async () => {
+      mount('/', { roots: [], tools: [] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/account'), { timeout: 5000 });
+    });
+
+    it('still lands a role that reads people on Users, with them in the sidebar', async () => {
+      mount('/');
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/users'), { timeout: 5000 });
+      const nav = await screen.findByTestId('data-nav');
+      expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Users', 'Invitations', 'Sign-in journal']);
+    });
+
+    it('lists in the sidebar only the tables the role may read', async () => {
+      mount('/invitations', { roots: ['donat_auth_invitation', 'donat_auth_invitation_by_pk'] });
+      const nav = await screen.findByTestId('data-nav', undefined, { timeout: 5000 });
+      expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Invitations']);
+    });
+
+    it('says a role cannot read a table it is sent to directly, and asks the engine nothing about it', async () => {
+      const fetchStub = mount('/users', { roots: ['pet', 'pet_by_pk'], tools: ['list_calls'] });
+      const state = await screen.findByTestId('resource-unreadable-state', undefined, { timeout: 5000 });
+      expect(state.textContent).toContain('Your role cannot read Users');
+      expect(screen.getByRole('link', { name: 'Go to the start' }).getAttribute('href')).toBe('/');
+      expect(screen.getByTestId('where').textContent).toBe('/users');
+      // A record's address too: nothing mounts that would read it.
+      expect(peopleAsked(fetchStub)).toEqual([]);
+    });
+
+    it('asks nothing of a record a role cannot read, at its own address', async () => {
+      const fetchStub = mount('/users/u-ada/edit', { roots: ['pet'] });
+      expect((await screen.findByTestId('resource-unreadable-state', undefined, { timeout: 5000 })).textContent).toContain(
+        'Your role cannot read Users',
+      );
+      expect(peopleAsked(fetchStub)).toEqual([]);
+    });
 
     it('lists the engine’s own users, keyed by the id a session carries', async () => {
       const fetchStub = mount();

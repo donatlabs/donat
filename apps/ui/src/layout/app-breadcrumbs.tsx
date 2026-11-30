@@ -13,7 +13,9 @@ import {
 import { cn } from '@/lib/utils';
 import { AGENT_SCREENS } from '../panel/agent';
 import { SETTINGS_SCREENS } from '../panel/provisioning';
+import { useCanRead } from '../panel/readable';
 import { pluralLabel, recordName, singularLabel } from '../panel/resource-meta';
+import { useStand } from '../stands/stand-context';
 import { useRouteMatch } from './route-match';
 
 export interface Crumb {
@@ -52,9 +54,13 @@ export function AppBreadcrumbs(): ReactElement | null {
   const app = useApp();
   const match = useRouteMatch();
   const { pathname } = useLocation();
+  const { stand } = useStand();
+  // The record is named only for a role that may read it: otherwise its
+  // page says so, and the crumb asking for it would be a refused query.
+  const readable = useCanRead(match?.id ? stand.resources.find((entry) => entry.name === match.resource) : undefined);
   const query = useOne(match?.resource ?? 'users', {
     id: match?.id ?? '',
-    enabled: Boolean(match?.id),
+    enabled: Boolean(match?.id) && readable === true,
   });
 
   let crumbs: Crumb[];

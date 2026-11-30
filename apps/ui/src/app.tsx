@@ -1,6 +1,6 @@
 import type { ReactElement } from 'react';
 import { useMemo } from 'react';
-import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router';
+import { BrowserRouter, Outlet, Route, Routes } from 'react-router';
 import { generateRouteDescriptors, useApp, type RouteDescriptor } from '@refinest/react';
 import { Providers } from './components/providers';
 import AppShell from './layout/app-shell';
@@ -21,7 +21,8 @@ import { JournalScreen } from './panel/agent-journal';
 import { UnansweredScreen } from './panel/agent-unanswered';
 import { ProvisioningScreen } from './panel/provisioning';
 import { Page } from './panel/page';
-import { NotFound } from './panel/resource-show';
+import { NotFound, RecordSkeleton } from './panel/resource-show';
+import { Landing, ReadableResource } from './panel/reachable';
 
 import { ServersScreen } from './panel/agent-servers';
 import { ConnectionsScreen } from './panel/agent-connections';
@@ -89,7 +90,6 @@ export function AppRoutes(): ReactElement {
         ),
     [descriptors],
   );
-  const firstList = resourceRoutes.find((d) => d.action === 'list');
 
   return (
     <Routes>
@@ -117,16 +117,8 @@ export function AppRoutes(): ReactElement {
       <Route path="/password" element={<ChangePasswordPage />} />
       <Route path="/device" element={<DevicePage />} />
       <Route element={<AdminFrame />}>
-        <Route
-          index
-          element={
-            firstList ? (
-              <Navigate to={`/${firstList.resource}`} replace />
-            ) : (
-              <div className="p-6 text-muted-foreground">No resources yet.</div>
-            )
-          }
-        />
+        {/* The first screen this role may reach: never a list it would only see refused. */}
+        <Route index element={<Landing />} />
         {/* Inside the shell: it is about a session, and the shell is what
             establishes that there is one. */}
         <Route path="/account" element={<AccountScreen />} />
@@ -150,15 +142,22 @@ export function AppRoutes(): ReactElement {
             key={`${descriptor.resource}:${descriptor.action}`}
             path={descriptor.path}
             element={
-              descriptor.action === 'list' ? (
-                <ResourceListBody resource={descriptor.resource} />
-              ) : descriptor.action === 'show' ? (
-                <ResourceShowBody resource={descriptor.resource} />
-              ) : descriptor.action === 'create' ? (
-                <ResourceCreateBody resource={descriptor.resource} />
-              ) : (
-                <ResourceEditBody resource={descriptor.resource} />
-              )
+              // Mounted only for a role that may read the resource: an
+              // address naming one it may not says so and asks nothing.
+              <ReadableResource
+                resource={descriptor.resource}
+                checking={descriptor.action === 'show' || descriptor.action === 'edit' ? <RecordSkeleton /> : undefined}
+              >
+                {descriptor.action === 'list' ? (
+                  <ResourceListBody resource={descriptor.resource} />
+                ) : descriptor.action === 'show' ? (
+                  <ResourceShowBody resource={descriptor.resource} />
+                ) : descriptor.action === 'create' ? (
+                  <ResourceCreateBody resource={descriptor.resource} />
+                ) : (
+                  <ResourceEditBody resource={descriptor.resource} />
+                )}
+              </ReadableResource>
             }
           />
         ))}

@@ -69,3 +69,19 @@ export function useCanRead(resource: StandResource | undefined): boolean | undef
   if (roots === undefined) return undefined;
   return roots !== null && roots.has(readRoot(resource));
 }
+
+/**
+ * The stand's resources the role may read, by name, in the stand's order:
+ * what the sidebar lists, and what the first screen a person lands on is
+ * chosen from. `undefined` while the schema is being read. A schema the
+ * engine did not answer reads as none: the panel never offers a list it
+ * would only see refused.
+ */
+export function useReadableResources(): readonly string[] | undefined {
+  const { stand } = useStand();
+  const roots = useReadableRoots(stand.resources.length > 0);
+  if (stand.resources.length === 0) return [];
+  if (roots === undefined) return undefined;
+  if (roots === null) return [];
+  return stand.resources.filter((resource) => roots.has(readRoot(resource))).map((resource) => resource.name);
+}
