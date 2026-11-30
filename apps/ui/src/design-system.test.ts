@@ -131,11 +131,8 @@ describe('every screen uses the shared primitives', () => {
   });
 
   it('fills the window only in the frame outside the shell (`min-h-svh` in auth-card.tsx)', () => {
-    const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      // WrongRole: to be drawn through AuthCard.
-      'layout/app-shell.tsx': 1,
-    };
-    expect(countByFile(/\bmin-h-svh\b/, ['components/auth-card.tsx'])).toEqual(ALLOWED_UNTIL_PHASE_2);
+    // WrongRole, the last screen outside the shell with a frame of its own, is drawn through AuthCard.
+    expect(countByFile(/\bmin-h-svh\b/, ['components/auth-card.tsx'])).toEqual({});
   });
 
   it('announces a refusal only through FormError, and a failed load only through ErrorState', () => {

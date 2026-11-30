@@ -12,6 +12,7 @@ import {
   MoonIcon,
   RefreshCwIcon,
   ServerIcon,
+  ShieldXIcon,
   SunIcon,
   TableIcon,
   UserIcon,
@@ -50,6 +51,7 @@ import {
   SidebarTrigger,
 } from '@/components/ui/sidebar';
 import { useAuth } from '../auth/auth-context';
+import { AuthOutcome } from '../components/auth-card';
 import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
 import { SettingsNav } from '../panel/provisioning';
@@ -287,7 +289,12 @@ function RefreshButton(): React.ReactElement {
   );
 }
 
-/** A signed-in account this panel's role was not granted to. */
+/**
+ * A signed-in account this panel's role was not granted to: a refusal, drawn
+ * as every screen outside the shell is — AuthCard, through AuthOutcome (the
+ * sign-in block's frame with sign-in-11's icon chip) — with one way on, a
+ * full-width Sign out.
+ */
 function WrongRole({
   wanted,
   granted,
@@ -298,41 +305,39 @@ function WrongRole({
   onSignOut: () => void;
 }): React.ReactElement {
   return (
-    <div className="flex min-h-svh items-center justify-center bg-background p-6">
-      <div className="w-full max-w-md space-y-6" data-testid="wrong-role">
-        <div className="space-y-3">
-          <h1 className="mb-0 heading-md">This account cannot use the panel</h1>
-          <p className="text-sm text-muted-foreground">
-            It is signed in, but{' '}
-            {wanted ? (
-              <>
-                the panel acts as <code className="text-foreground">{wanted}</code> and this account
-                holds{' '}
-              </>
-            ) : (
-              <>this account holds </>
-            )}
-            {granted.length ? (
-              <>
-                only{' '}
-                {granted.map((role, index) => (
-                  <span key={role}>
-                    {index > 0 ? ', ' : ''}
-                    <code className="text-foreground">{role}</code>
-                  </span>
-                ))}
-              </>
-            ) : (
-              'no roles'
-            )}
-            . Somebody who manages this deployment's people can grant it.
-          </p>
-        </div>
-        <Button variant="outline" data-testid="wrong-role-sign-out" onClick={onSignOut}>
-          Sign out
-        </Button>
-      </div>
-    </div>
+    <AuthOutcome
+      icon={ShieldXIcon}
+      title="This account cannot use the panel"
+      testId="wrong-role"
+      description={
+        <>
+          It is signed in, but{' '}
+          {wanted ? (
+            <>
+              the panel acts as <code className="text-foreground">{wanted}</code> and this account
+              holds{' '}
+            </>
+          ) : (
+            <>this account holds </>
+          )}
+          {granted.length ? (
+            <>
+              only{' '}
+              {granted.map((role, index) => (
+                <span key={role}>
+                  {index > 0 ? ', ' : ''}
+                  <code className="text-foreground">{role}</code>
+                </span>
+              ))}
+            </>
+          ) : (
+            'no roles'
+          )}
+          . Somebody who manages this deployment's people can grant it.
+        </>
+      }
+      action={{ label: 'Sign out', onClick: onSignOut, testId: 'wrong-role-sign-out' }}
+    />
   );
 }
 

@@ -1,23 +1,15 @@
 import { useState, type FormEvent, type ReactElement } from 'react';
-import { Link } from 'react-router';
-import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Button, buttonVariants } from '@/components/ui/button';
-import { cn } from '@/lib/utils';
+import { MailCheckIcon, MailXIcon } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { TextLink } from '@/panel/link';
-import { AuthCard, FormError } from '../components/auth-card';
+import { AuthCard, AuthOutcome, FormError } from '../components/auth-card';
 import { explainFailure, requestRecovery } from '../auth/login-api';
 import { OfferFallback, useLoginOptions } from '../auth/login-options';
 
-// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-in block (sign-in-1), through AuthCard.
-
-/**
- * A link that looks like the outline button. A real `<a>` rather than Base
- * UI's Button rendered as one, which would announce it as a button.
- */
-const OUTLINE_LINK = cn(buttonVariants({ variant: 'outline' }), 'w-full');
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): sign-in-1's form column, through AuthCard; sign-in-11's outcome (icon chip, heading, one action) once the link is sent.
 
 /**
  * A forgotten password: `/recover`.
@@ -37,6 +29,9 @@ const OUTLINE_LINK = cn(buttonVariants({ variant: 'outline' }), 'w-full');
  * able to sign anybody out.
  */
 
+const TITLE = 'Forgot your password?';
+const BACK = { label: 'Back to signing in', to: '/login' } as const;
+
 export default function RecoverPage(): ReactElement {
   const { offer, retry } = useLoginOptions();
   const [email, setEmail] = useState('');
@@ -44,37 +39,38 @@ export default function RecoverPage(): ReactElement {
   const [error, setError] = useState('');
   const [sentTo, setSentTo] = useState<string | null>(null);
 
-  if (offer.kind !== 'ready') return <OfferFallback offer={offer} retry={retry} />;
+  if (offer.kind !== 'ready') return <OfferFallback offer={offer} retry={retry} title={TITLE} />;
 
   if (!offer.options.recovery) {
     return (
-      <AuthCard title="Forgot your password?" testId="recover-closed">
-        <p className="text-sm text-muted-foreground" data-testid="recover-closed-reason">
-          This deployment does not send password recovery links. Ask whoever manages its people
-          for a new invitation — it lets you choose a password again.
-        </p>
-        <Link to="/login" className={OUTLINE_LINK}>
-          Back to signing in
-        </Link>
-      </AuthCard>
+      <AuthOutcome
+        icon={MailXIcon}
+        title={TITLE}
+        testId="recover-closed"
+        descriptionTestId="recover-closed-reason"
+        description="This deployment does not send password recovery links. Ask whoever manages its people for a new invitation — it lets you choose a password again."
+        action={BACK}
+      />
     );
   }
 
   if (sentTo !== null) {
     return (
-      <AuthCard title="Check your mail" testId="recover-sent">
-        <Alert role="status">
-          <AlertDescription data-testid="recover-sent-message">
+      <AuthOutcome
+        icon={MailCheckIcon}
+        title="Check your mail"
+        testId="recover-sent"
+        descriptionTestId="recover-sent-message"
+        description={
+          <>
             If an account signs in with a password at{' '}
-            <strong className="font-medium text-foreground">{sentTo}</strong>, a link to choose a
-            new one is on its way. It works once, for an hour. Your current password keeps working
-            until you use it.
-          </AlertDescription>
-        </Alert>
-        <Link to="/login" className={OUTLINE_LINK}>
-          Back to signing in
-        </Link>
-      </AuthCard>
+            <strong className="font-medium text-foreground">{sentTo}</strong>, a link to choose a new
+            one is on its way. It works once, for an hour. Your current password keeps working until
+            you use it.
+          </>
+        }
+        action={BACK}
+      />
     );
   }
 
@@ -93,11 +89,15 @@ export default function RecoverPage(): ReactElement {
 
   return (
     <AuthCard
-      title="Forgot your password?"
+      title={TITLE}
       description="Say which account, and a link to choose a new password is sent to its address."
       testId="recover"
+      footer={
+        <p>
+          <TextLink to="/login">Back to signing in</TextLink>
+        </p>
+      }
     >
-      <FormError testId="recover-error">{error}</FormError>
       <form onSubmit={submit} noValidate className="flex flex-col gap-4">
         <FieldGroup className="gap-4">
           <Field>
@@ -106,15 +106,19 @@ export default function RecoverPage(): ReactElement {
               id="recover-email"
               type="email"
               autoComplete="email"
+              autoFocus
               required
+              className="h-10"
               data-testid="recover-email"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
             />
           </Field>
         </FieldGroup>
+        <FormError testId="recover-error">{error}</FormError>
         <Button
           type="submit"
+          size="lg"
           className="w-full"
           data-testid="recover-submit"
           disabled={busy || email.trim() === ''}
@@ -123,9 +127,6 @@ export default function RecoverPage(): ReactElement {
           {busy ? 'Sending…' : 'Send the link'}
         </Button>
       </form>
-      <p className="text-center text-sm text-muted-foreground">
-        <TextLink to="/login">Back to signing in</TextLink>
-      </p>
     </AuthCard>
   );
 }

@@ -50,6 +50,18 @@ afterEach(() => {
 });
 
 describe('registering', () => {
+  it('asks for the name first, as sign-up-1 does, and says it may be left out', async () => {
+    show({ 'GET /auth/providers': offers() });
+    await waitFor(() => expect(screen.getByTestId('signup-submit')).toBeTruthy());
+
+    const order = Array.from(document.querySelectorAll('form input')).map((input) => input.id);
+    expect(order).toEqual(['signup-name', 'signup-email', 'signup-password']);
+    expect(screen.getByLabelText(/^Name/).id).toBe('signup-name');
+    expect(screen.getByText('(optional)')).toBeTruthy();
+    // Asked for once, because it can be read back.
+    expect(screen.getByRole('button', { name: 'Show password' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
   it('creates the account, and the same answer signs it in', async () => {
     const { calls } = show({
       'GET /auth/providers': offers(),

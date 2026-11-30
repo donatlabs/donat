@@ -1,18 +1,7 @@
 import { useEffect, useState, type ReactElement } from 'react';
 import { useLocation } from 'react-router';
-import { SendIcon, ShieldCheckIcon } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import {
-  Item,
-  ItemContent,
-  ItemDescription,
-  ItemGroup,
-  ItemMedia,
-  ItemTitle,
-} from '@/components/ui/item';
-import { Spinner } from '@/components/ui/spinner';
-import { Alert, AlertDescription } from '@/components/ui/alert';
-import { AuthCard, FormError } from '../components/auth-card';
+import { AppWindowIcon, SendIcon, ShieldCheckIcon, ShieldXIcon } from 'lucide-react';
+import { AuthCard, AuthOutcome } from '../components/auth-card';
 import { useAuth } from '../auth/auth-context';
 import {
   ConnectRefusal,
@@ -21,9 +10,11 @@ import {
   explainConnectFailure,
   type ConnectionRequest,
 } from '../auth/connect-api';
+import { ConsentSummary, type ConsentFact } from '../auth/consent-summary';
+import { NotYou } from '../auth/not-you';
 import type { SessionState } from '../auth/session';
 
-// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-in block (sign-in-1) frame, with an outlined Item list.
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): sign-in-1's form column, through AuthCard, with sign-in-11's icon chip, outlined list and "Not you? Sign out" line; sign-in-11's outcome for a refused request.
 
 /**
  * Letting an application act as you: `/connect`.
@@ -37,7 +28,8 @@ import type { SessionState } from '../auth/session';
  * So the screen says three things before it offers a button: who is asking,
  * where the answer will be sent, and who the application would be acting as.
  * The name is whatever the application chose to call itself, which is why the
- * address is shown beside it and is the thing to judge by.
+ * address is shown beside it and is the thing to judge by. Whoever is not the
+ * person named can sign out and come back to the same request as themselves.
  *
  * Approving does not share a password or this browser's session. The
  * application receives a session of its own for the same account: it can do
@@ -59,6 +51,8 @@ type Stage =
   | { kind: 'ready'; request: ConnectionRequest; session: SessionState; search: string }
   /** The request cannot be approved by anybody; `message` says why. */
   | { kind: 'refused'; message: string };
+
+const TITLE = 'Connect an application';
 
 export default function ConnectPage(): ReactElement {
   const auth = useAuth();
@@ -101,32 +95,26 @@ export default function ConnectPage(): ReactElement {
   }, [auth, location.pathname, location.search]);
 
   if (stage.kind === 'loading') {
-    return (
-      <AuthCard title="Connect an application">
-        <p
-          className="flex items-center justify-center gap-2 text-sm text-muted-foreground"
-          role="status"
-          aria-live="polite"
-        >
-          <Spinner />
-          Loading…
-        </p>
-      </AuthCard>
-    );
+    return <AuthCard title={TITLE} icon={AppWindowIcon} loading />;
   }
 
   if (stage.kind === 'refused') {
+    // Nothing to answer here; the panel is the one place left to go.
     return (
-      <AuthCard title="This application cannot be connected" testId="connect-refused">
-        <Alert variant="destructive">
-          <AlertDescription data-testid="connect-refused-reason">{stage.message}</AlertDescription>
-        </Alert>
-      </AuthCard>
+      <AuthOutcome
+        icon={ShieldXIcon}
+        title="This application cannot be connected"
+        testId="connect-refused"
+        descriptionTestId="connect-refused-reason"
+        description={stage.message}
+        action={{ label: 'Go to the panel', to: '/' }}
+      />
     );
   }
 
   const { request, session, search } = stage;
   const who = session.user?.email ?? session.user?.name ?? 'your account';
+  const here = `${location.pathname}${search}`;
 
   const decide = async (approve: boolean) => {
     setError('');
@@ -138,7 +126,7 @@ export default function ConnectPage(): ReactElement {
     } catch (cause: unknown) {
       if (cause instanceof ConnectRefusal && cause.code === 'login_required') {
         // The session ended while the screen was open.
-        auth.signIn(`${location.pathname}${location.search}`);
+        auth.signIn(here);
         return;
       }
       setError(explainConnectFailure(cause));
@@ -146,69 +134,46 @@ export default function ConnectPage(): ReactElement {
     }
   };
 
+  const facts: ConsentFact[] = [
+    {
+      icon: SendIcon,
+      label: 'Its answer will be sent to',
+      value: request.redirectAddress,
+      testId: 'connect-destination',
+    },
+  ];
+  if (session.role) {
+    facts.push({ icon: ShieldCheckIcon, label: 'It will act under the role', value: session.role, testId: 'connect-role' });
+  }
+
   return (
     <AuthCard
-      title="Connect an application"
+      title={TITLE}
+      icon={AppWindowIcon}
       description={
         <>
-          <strong className="font-medium text-foreground" data-testid="connect-client">{request.clientName ?? 'An application'}</strong>{' '}
-          wants to act as <strong className="font-medium text-foreground" data-testid="connect-who">{who}</strong>.
+          <strong className="font-medium text-foreground" data-testid="connect-client">
+            {request.clientName ?? 'An application'}
+          </strong>{' '}
+          wants to act as{' '}
+          <strong className="font-medium text-foreground" data-testid="connect-who">
+            {who}
+          </strong>
+          .
         </>
       }
       testId="connect"
+      footer={<NotYou returnTo={here} testId="connect-sign-out" />}
     >
-      <FormError testId="connect-error">{error}</FormError>
-      <ItemGroup className="gap-2">
-        <Item variant="outline" size="sm" role="listitem">
-          <ItemMedia variant="icon">
-            <SendIcon aria-hidden="true" />
-          </ItemMedia>
-          <ItemContent>
-            <ItemDescription>Its answer will be sent to</ItemDescription>
-            <ItemTitle className="line-clamp-none break-all" data-testid="connect-destination">
-              {request.redirectAddress}
-            </ItemTitle>
-          </ItemContent>
-        </Item>
-        {session.role && (
-          <Item variant="outline" size="sm" role="listitem">
-            <ItemMedia variant="icon">
-              <ShieldCheckIcon aria-hidden="true" />
-            </ItemMedia>
-            <ItemContent>
-              <ItemDescription>It will act under the role</ItemDescription>
-              <ItemTitle data-testid="connect-role">{session.role}</ItemTitle>
-            </ItemContent>
-          </Item>
-        )}
-      </ItemGroup>
-      <p className="text-sm text-muted-foreground">
-        It will be able to do what you can do here, and nothing your role is not granted. The name
-        above is what the application calls itself; check where its answer is going before you
-        allow it.
-      </p>
-      <div className="flex flex-col gap-2">
-        <Button
-          type="button"
-          className="w-full"
-          data-testid="connect-allow"
-          disabled={busy}
-          onClick={() => decide(true)}
-        >
-          {busy && <Spinner data-icon="inline-start" />}
-          {busy ? 'Connecting…' : 'Allow'}
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          className="w-full"
-          data-testid="connect-deny"
-          disabled={busy}
-          onClick={() => decide(false)}
-        >
-          Deny
-        </Button>
-      </div>
+      <ConsentSummary
+        facts={facts}
+        warning="It will be able to do what you can do here, and nothing your role is not granted. The name above is what the application calls itself; check where its answer is going before you allow it."
+        error={error}
+        busy={busy}
+        onAllow={() => void decide(true)}
+        onDeny={() => void decide(false)}
+        testIdPrefix="connect"
+      />
     </AuthCard>
   );
 }

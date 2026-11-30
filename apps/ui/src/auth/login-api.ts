@@ -213,6 +213,15 @@ export async function signOutEverywhere(): Promise<void> {
   await send('/logout/everywhere', {});
 }
 
+/**
+ * End this browser's session and nothing else, by asking rather than by
+ * navigating: the page that asks stays in charge of where the browser goes
+ * next — back to the same request, once somebody else has signed in.
+ */
+export async function endThisSession(): Promise<void> {
+  await send('/logout', {});
+}
+
 export async function acceptInvitation(
   id: string,
   acceptance: { password: string; name?: string },

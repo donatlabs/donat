@@ -58,13 +58,26 @@ describe('an invitation that is still open', () => {
     const { calls } = show({ [`GET ${ROUTE}`]: open() });
 
     await waitFor(() =>
-      expect(screen.getByTestId('invitation-email').textContent).toBe('grace@example.test'),
+      expect((screen.getByTestId('invitation-email') as HTMLInputElement).value).toBe('grace@example.test'),
     );
     // Asked for by the id in the address, and with nothing else.
     expect(calls).toEqual([
       { method: 'GET', path: ROUTE, body: undefined, credentials: 'include', contentType: undefined },
     ]);
     expect(screen.getByText('At least 12 characters.')).toBeTruthy();
+  });
+
+  /** A password manager saves the new password under this, and nobody can change whose it is. */
+  it('shows the account as the first, read-only field, and marks the name optional', async () => {
+    show({ [`GET ${ROUTE}`]: open() });
+
+    const account = (await screen.findByTestId('invitation-email')) as HTMLInputElement;
+    expect(account.readOnly).toBe(true);
+    expect(account.getAttribute('autocomplete')).toBe('username');
+    const fields = Array.from(document.querySelectorAll('form input')).filter((input) => !(input as HTMLInputElement).hidden);
+    expect(fields[0]).toBe(account);
+    expect(screen.getByLabelText(/^Name/).id).toBe('invitation-name');
+    expect(screen.getByText('(optional)')).toBeTruthy();
   });
 
   it('starts from the name the account already carries', async () => {
@@ -101,7 +114,7 @@ describe('an invitation that is still open', () => {
     await waitFor(() => expect(screen.getByText('Choose a new password')).toBeTruthy());
     // What setting it will do to whoever is signed in under the old one.
     expect(screen.getByText(/signs this account out everywhere else/i)).toBeTruthy();
-    expect(screen.getByTestId('invitation-email').textContent).toBe('grace@example.test');
+    expect((screen.getByTestId('invitation-email') as HTMLInputElement).value).toBe('grace@example.test');
     // They have a name here already; a forgotten password is not a reason to
     // ask for it again, or to send one.
     expect(screen.queryByTestId('invitation-name')).toBeNull();
@@ -194,7 +207,7 @@ describe('an invitation that opens nothing', () => {
       /does not exist, was already used, or has expired/i,
     );
     expect(screen.queryByTestId('invitation-password')).toBeNull();
-    expect(screen.getByRole('link', { name: /go to signing in/i }).getAttribute('href')).toBe(
+    expect(screen.getByRole('link', { name: /back to signing in/i }).getAttribute('href')).toBe(
       '/login',
     );
   });
@@ -238,7 +251,7 @@ describe('an invitation that opens nothing', () => {
     fireEvent.click(screen.getByRole('button', { name: /try again/i }));
 
     await waitFor(() =>
-      expect(screen.getByTestId('invitation-email').textContent).toBe('grace@example.test'),
+      expect((screen.getByTestId('invitation-email') as HTMLInputElement).value).toBe('grace@example.test'),
     );
   });
 });

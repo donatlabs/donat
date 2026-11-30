@@ -55,6 +55,9 @@ describe('a forgotten password', () => {
     expect(said.startsWith('If an account signs in with a password at ada@example.test')).toBe(true);
     expect(said).toContain('Your current password keeps working');
     expect(screen.queryByTestId('recover-submit')).toBeNull();
+    // An outcome, not a dead end: one way on, in the words every screen uses.
+    expect(screen.getByTestId('recover-sent-message')).toHaveAttribute('role', 'status');
+    expect(screen.getByRole('link', { name: 'Back to signing in' }).getAttribute('href')).toBe('/login');
   });
 
   it('says when to try again after too many requests, and keeps the form', async () => {

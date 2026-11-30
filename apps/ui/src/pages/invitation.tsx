@@ -1,11 +1,11 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
-import { Link, useParams } from 'react-router';
-import { Button, buttonVariants } from '@/components/ui/button';
-import { cn } from '@/lib/utils';
+import { useParams } from 'react-router';
+import { MailXIcon, ShieldAlertIcon } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
-import { AuthCard, FormError } from '../components/auth-card';
+import { AuthCard, AuthOutcome, FormError } from '../components/auth-card';
 import {
   LoginRefusal,
   acceptInvitation,
@@ -14,23 +14,19 @@ import {
   passwordHint,
   type Invitation,
 } from '../auth/login-api';
+import { PasswordInput, UsernameField } from '../auth/password-input';
 
-// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-up block (sign-up-1), through AuthCard.
-
-/**
- * A link that looks like the outline button. A real `<a>` rather than Base
- * UI's Button rendered as one, which would announce it as a button.
- */
-const OUTLINE_LINK = cn(buttonVariants({ variant: 'outline' }), 'w-full');
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-up block (sign-up-1), through AuthCard (sign-in-1's form column); sign-in-11's outcome for a link that can no longer be used.
 
 /**
  * Accepting an invitation: `/invitation/<id>`.
  *
  * An invitation is the right to choose the password of one account, once, for
  * a while. The link is the whole of it — whoever holds it may use it — so the
- * screen says whose account it is before asking for anything, and somebody
- * who was sent the wrong link sees that instead of setting a stranger's
- * password.
+ * screen says whose account it is before asking for anything (the address, as
+ * the form's first field: read-only, and the username a password manager
+ * saves the new password under), and somebody who was sent the wrong link sees
+ * that instead of setting a stranger's password.
  *
  * Accepting signs the person in with the same answer. The one case where it
  * does not is an account nobody has given a role yet: the password is set, the
@@ -58,16 +54,13 @@ type Stage =
   | { kind: 'loading' }
   | { kind: 'ready'; invitation: Invitation }
   /** Nothing more can be done with this link; `message` says why. */
-  | { kind: 'closed'; title: string; message: string }
+  | { kind: 'closed'; passwordSet: boolean; message: string }
   /** The engine could not answer. Nothing is known about the link yet. */
   | { kind: 'failed'; message: string };
 
 const closed = (cause: unknown): Stage => ({
   kind: 'closed',
-  title:
-    cause instanceof LoginRefusal && cause.code === 'no_role'
-      ? 'Your password is set'
-      : 'This invitation cannot be used',
+  passwordSet: cause instanceof LoginRefusal && cause.code === 'no_role',
   message: explainFailure(cause, HERE),
 });
 
@@ -78,6 +71,8 @@ const closed = (cause: unknown): Stage => ({
 const ENDS_IT = new Set(['invitation_not_found', 'no_role', 'not_configured', 'password_disabled']);
 
 const ends = (cause: unknown): boolean => cause instanceof LoginRefusal && ENDS_IT.has(cause.code);
+
+const TITLE = 'Accept your invitation';
 
 export default function InvitationPage(): ReactElement {
   const { id = '' } = useParams();
@@ -110,27 +105,17 @@ export default function InvitationPage(): ReactElement {
   }, [id, attempt]);
 
   if (stage.kind === 'loading') {
-    return (
-      <AuthCard title="Invitation">
-        <p
-          className="flex items-center justify-center gap-2 text-sm text-muted-foreground"
-          role="status"
-          aria-live="polite"
-        >
-          <Spinner />
-          Loading…
-        </p>
-      </AuthCard>
-    );
+    return <AuthCard title={TITLE} loading />;
   }
 
   if (stage.kind === 'failed') {
     return (
-      <AuthCard title="Invitation">
+      <AuthCard title={TITLE}>
         <FormError testId="invitation-unavailable">{stage.message}</FormError>
         <Button
           type="button"
           variant="outline"
+          size="lg"
           className="w-full"
           onClick={() => setAttempt((n) => n + 1)}
         >
@@ -142,14 +127,14 @@ export default function InvitationPage(): ReactElement {
 
   if (stage.kind === 'closed') {
     return (
-      <AuthCard title={stage.title} testId="invitation-closed">
-        <p className="text-sm text-muted-foreground" data-testid="invitation-closed-reason">
-          {stage.message}
-        </p>
-        <Link to="/login" className={OUTLINE_LINK}>
-          Go to signing in
-        </Link>
-      </AuthCard>
+      <AuthOutcome
+        icon={stage.passwordSet ? ShieldAlertIcon : MailXIcon}
+        title={stage.passwordSet ? 'Your password is set' : 'This invitation cannot be used'}
+        testId="invitation-closed"
+        descriptionTestId="invitation-closed-reason"
+        description={stage.message}
+        action={{ label: 'Back to signing in', to: '/login' }}
+      />
     );
   }
 
@@ -179,26 +164,27 @@ export default function InvitationPage(): ReactElement {
 
   return (
     <AuthCard
-      title={invitation.recovery ? 'Choose a new password' : 'Accept your invitation'}
+      title={invitation.recovery ? 'Choose a new password' : TITLE}
       description={
-        <>
-          {invitation.recovery ? 'A new password for' : 'Choose a password for'}{' '}
-          <strong className="font-medium text-foreground" data-testid="invitation-email">{invitation.email ?? 'this account'}</strong>.
-          {invitation.recovery && ' Setting it signs this account out everywhere else.'}
-        </>
+        invitation.recovery
+          ? 'A new password for this account. Setting it signs this account out everywhere else.'
+          : 'Choose the password this account will sign in with.'
       }
       testId="invitation"
     >
-      <FormError testId="invitation-error">{error}</FormError>
       <form onSubmit={submit} noValidate className="flex flex-col gap-4">
         <FieldGroup className="gap-4">
+          {invitation.email ? <UsernameField id="invitation-email" value={invitation.email} className="h-10" /> : null}
           {/* Somebody replacing a password already has a name here. */}
           {!invitation.recovery && (
             <Field>
-              <FieldLabel htmlFor="invitation-name">Name</FieldLabel>
+              <FieldLabel htmlFor="invitation-name">
+                Name <span className="font-normal text-muted-foreground">(optional)</span>
+              </FieldLabel>
               <Input
                 id="invitation-name"
                 autoComplete="name"
+                className="h-10"
                 data-testid="invitation-name"
                 value={name}
                 onChange={(event) => setName(event.target.value)}
@@ -207,11 +193,12 @@ export default function InvitationPage(): ReactElement {
           )}
           <Field>
             <FieldLabel htmlFor="invitation-password">Password</FieldLabel>
-            <Input
+            <PasswordInput
               id="invitation-password"
-              type="password"
               autoComplete="new-password"
+              autoFocus
               required
+              className="h-10"
               aria-describedby={hint ? 'invitation-password-hint' : undefined}
               data-testid="invitation-password"
               value={password}
@@ -220,8 +207,10 @@ export default function InvitationPage(): ReactElement {
             {hint && <FieldDescription id="invitation-password-hint">{hint}</FieldDescription>}
           </Field>
         </FieldGroup>
+        <FormError testId="invitation-error">{error}</FormError>
         <Button
           type="submit"
+          size="lg"
           className="w-full"
           data-testid="invitation-submit"
           disabled={busy || password === ''}

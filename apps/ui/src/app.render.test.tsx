@@ -239,6 +239,11 @@ describe('the panel', () => {
     expect(screen.getByTestId('wrong-role').textContent).toMatch(/support/);
     expect(screen.getByTestId('wrong-role').textContent).toMatch(/reader/);
     expect(screen.getByTestId('wrong-role-sign-out')).toBeTruthy();
+    // In the one frame every screen outside the shell shares: the mark, the
+    // column's width, and a full-width way out.
+    expect(screen.getByTestId('wrong-role').className).toContain('max-w-sm');
+    expect(screen.getByRole('link', { name: 'donat' }).getAttribute('href')).toBe('/');
+    expect(screen.getByTestId('wrong-role-sign-out').className).toContain('w-full');
     // Nothing was asked of the data plane: the answer was already known.
     const calls = (globalThis.fetch as ReturnType<typeof engineStub>).mock.calls;
     expect(calls.every((call) => String(call[0]).startsWith('/auth/'))).toBe(true);
