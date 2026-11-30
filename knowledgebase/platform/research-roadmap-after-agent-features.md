@@ -1,6 +1,6 @@
 ---
 type: research
-status: draft
+status: in-progress
 date: 2026-11-29
 ---
 
@@ -22,6 +22,29 @@ system ([[platform/decisions/005-the-panel-looks-like-the-design-system-and-its-
 Every item still obeys the blocking rules: no admin role, a role only from a
 verified token, configuration at deploy time, one statement per operation.
 Where an item seems to need a management API, the note says how it avoids one.
+
+## Status (2026-11-30)
+
+Every item has shipped at least its first slice. What each one is, and what is
+left of it:
+
+| Item | Shipped | Left |
+|---|---|---|
+| 1. MCP 2026-07-28 | #88: both eras served, a request says which | — |
+| 2. Skills per role | #90: a playbook is a skill, served to the roles it names | — |
+| 3. Agent Plugin | #85: the builder plugin installs as one Agent Plugin | — |
+| 4. Journal and counts | #83, #84: every call journalled, counted per person, team and tool, on the Calls and Numbers screens | marking an unanswered question |
+| 5. Elicitation | #96: the person confirms a supervised call and says why; #103: the person is asked for an argument their agent left out; URL mode sends a person to connect their own account (item 10) | — |
+| 6. Masking | #93: masked columns computed in the database; #102: free-text PII redacted by Presidio through declared connectors (`examples/support-notes`) | — |
+| 7. Secrets | #91, #100, #101: Vault, AWS, Azure and Google references read at start-up | rotation is a rolling restart by decision ([[operations/decisions/012-a-credential-may-be-a-reference-read-from-a-secret-store-at-start-up]]), not a gap |
+| 8. Telemetry | #89: metrics on a port of their own, scraped by Prometheus, Datadog and an OpenTelemetry Collector | trace export |
+| 9. Helm and Terraform | #81 | — |
+| 10. Company MCP servers | #92: published tool by tool, pinned; #98: the Servers screen; #104: a call may wait for approval, sent at most once; #105: each person's own OAuth2 account (`holder: person`); a person connects their own account (`connect: person`, [[api-surfaces/decisions/033-a-person-connects-their-own-account-at-a-company-mcp-server-and-nobody-elses]]) | approval of a call made with a person's account |
+| 11. SCIM, signed images | #87: signed images and an SBOM; #97: SCIM users as one declared role | SCIM groups |
+| 12. Facts | #94: an agent remembers facts for its person, a newer one closes the older | — |
+
+`plans/004-advertised-not-built.md` keeps the features the README and the site
+describe that are still not built.
 
 ## Where LiteLLM's code may be read
 
