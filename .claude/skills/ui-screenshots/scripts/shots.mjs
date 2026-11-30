@@ -42,7 +42,7 @@ const SCREENS = [
   ['08-user', 'A user', 'The record view block (view-4): header, line tabs, summary cards, details column.', 'data'],
   ['09-user-delete', 'Confirming a delete', 'AlertDialog with the destructive action.', 'data'],
   ['10-user-edit', 'Editing', 'The dialog block (dialog-1) over the record; a create-only field is shown read-only.', 'data'],
-  ['11-user-create-invalid', 'Creating: refused value', 'The create dialog over the list: error under the field, a sentence above the footer.', 'data'],
+  ['11-user-create-invalid', 'Inviting: refused value', 'The Invite dialog over the list: an address that is not one, and no role chosen, each said under its field.', 'data'],
   ['12-invitations', 'Invitations: list', 'A related record is shown by its name, not its id.', 'data'],
   ['13-invitation', 'An invitation', 'A record named only by an id is titled by what it is.', 'data'],
   ['14-invitation-create', 'New invitation', 'The create dialog; the user is chosen through a server-searched Combobox.', 'data'],
@@ -54,6 +54,12 @@ const SCREENS = [
   ['22-users-selected', 'Rows selected', 'The table block’s bulk bar: count, clear, delete.', 'data'],
   ['23-user-related', 'Related records', 'The record view block’s tab for the records that point at this one.', 'data'],
   ['24-user-invite', 'Inviting from the person', 'New invitation from a user’s page: the person is filled in and not offered.', 'data'],
+  ['57-invite', 'Inviting a person', 'The Invite dialog (dialog-1): address, name, a role from the ones people here have, and what that role means.', 'data'],
+  ['58-invite-link', 'The invitation link', 'Made in the same step: the link to send, a copy button, and until when it works.', 'data'],
+  ['59-new-sign-in-link', 'A new sign-in link', 'For somebody already here: said before it is made.', 'data'],
+  ['60-new-sign-in-link-made', 'The new link', 'The link and how long it works.', 'data'],
+  ['61-block', 'Blocking a person', 'Said before it is done: what stops working and that it can be undone.', 'data'],
+  ['62-invite-existing', 'Inviting an address that is here', 'Asked before anything is made: the person already here, and the way to their page.', 'data'],
   ['25-knowledge', 'Knowledge (staff)', 'The knowledge-sources block (workspace-1): counts, filter tabs, worked examples with their source; the rules and the data in the project page’s side cards (workspace-4).', 'agent'],
   ['26-knowledge-call', 'The call behind an example', 'The question, the tool, its arguments as code, and the author’s notes (dialog-1).', 'agent'],
   ['27-knowledge-rules', 'Every rule, whole', 'get_instructions as an agent of the role is handed it, drawn from its Markdown.', 'agent'],
@@ -109,6 +115,27 @@ async function signIn(page, email = EMAIL) {
   await page.waitForTimeout(800);
 }
 /** `fullPage` for a screen taller than the window, so nothing below the fold goes unseen. */
+/**
+ * Invite somebody through the Invite dialog and hand back the link's path.
+ * A role nobody has yet is typed under "Another role…".
+ */
+async function inviteThroughDialog(p, { email, name, role }) {
+  await p.goto(`${BASE}/users/create`);
+  await p.getByTestId('invite-email').fill(email);
+  if (name) await p.getByTestId('invite-name').fill(name);
+  await p.getByTestId('invite-role').click();
+  const known = p.getByRole('option', { name: role, exact: true });
+  if (await known.count()) await known.click();
+  else {
+    await p.getByRole('option', { name: 'Another role…' }).click();
+    await p.getByTestId('invite-role-typed').fill(role);
+  }
+  await p.getByTestId('invite-submit').click();
+  const link = await p.getByTestId('sign-in-link').inputValue();
+  await p.getByTestId('invite-done').click();
+  return new URL(link).pathname;
+}
+
 async function shot(page, name, { fullPage = false } = {}) {
   await page.waitForTimeout(700);
   await page.screenshot({ path: `${OUT}/${name}.png`, fullPage });
@@ -177,22 +204,29 @@ async function mcpConfirmed(page, name, args, reason) {
   const ctx = await context('light');
   const p = await ctx.newPage();
   await signIn(p);
+  // Each through the Invite dialog; Ada accepts hers, so the list has
+  // somebody active with a last sign-in beside the people still invited.
+  const links = {};
   for (const [email, name, role] of [
     ['ada@example.test', 'Ada Lovelace', 'operator'],
     ['grace@example.test', 'Grace Hopper', 'support'],
-    ['linus@example.test', '', ''],
+    ['linus@example.test', '', 'support'],
   ]) {
-    await p.goto(`${BASE}/users/create`);
-    await p.getByLabel(/^email/i).fill(email);
-    if (name) await p.getByLabel(/^name/i).fill(name);
-    if (role) await p.getByLabel(/^role/i).fill(role);
-    await p.getByRole('button', { name: /^create$/i }).click();
-    await p.waitForURL(/\/users\/[^/]+$/);
+    links[email] = await inviteThroughDialog(p, { email, name, role });
   }
+  const invitee = await context('light');
+  const ip = await invitee.newPage();
+  await ip.goto(`${BASE}${links['ada@example.test']}`);
+  await ip.getByTestId('invitation-password').fill('ada-chose-this-passphrase-2026');
+  await ip.getByTestId('invitation-submit').click();
+  await ip.waitForURL((u) => !u.pathname.startsWith('/invitation'));
+  await invitee.close();
+  // A second link for Grace through the invitations screen, which is still
+  // where an operator makes one for somebody by name.
   await p.goto(`${BASE}/invitations/create`);
   await p.waitForTimeout(800);
   await p.locator('#field-user_id').click();
-  await p.locator('#field-user_id').fill('ada');
+  await p.locator('#field-user_id').fill('grace');
   await p.waitForTimeout(1200);
   await p.getByRole('option').first().click();
   await p.getByRole('button', { name: /^create$/i }).click();
@@ -319,6 +353,16 @@ for (const theme of ['light', 'dark']) {
   await p.getByRole('button', { name: /new invitation/i }).first().click();
   await shot(p, `${theme}-24-user-invite`);
   await p.keyboard.press('Escape');
+  await p.getByRole('button', { name: /^new sign-in link$/i }).click();
+  await shot(p, `${theme}-59-new-sign-in-link`);
+  await p.getByTestId('new-sign-in-link-make').click();
+  await p.getByTestId('sign-in-link').waitFor();
+  await shot(p, `${theme}-60-new-sign-in-link-made`);
+  await p.keyboard.press('Escape');
+  await p.getByTestId('record-more').click();
+  await p.getByRole('menuitem', { name: /^block$/i }).click();
+  await shot(p, `${theme}-61-block`);
+  await p.keyboard.press('Escape');
   await p.getByRole('button', { name: /^delete$/i }).click();
   await shot(p, `${theme}-09-user-delete`);
   await p.keyboard.press('Escape');
@@ -326,9 +370,24 @@ for (const theme of ['light', 'dark']) {
   await p.waitForURL(/edit$/);
   await shot(p, `${theme}-10-user-edit`);
   await p.goto(`${BASE}/users/create`);
-  await p.getByLabel(/^email/i).fill('dawdaw');
-  await p.getByRole('button', { name: /^create$/i }).click();
+  await p.getByTestId('invite-email').fill('dawdaw');
+  await p.getByTestId('invite-submit').click();
   await shot(p, `${theme}-11-user-create-invalid`);
+  await p.getByTestId('invite-email').fill('Ada@example.test');
+  await p.getByTestId('invite-role').click();
+  await p.getByRole('option', { name: 'support', exact: true }).click();
+  await p.getByTestId('invite-submit').click();
+  await p.getByTestId('invite-existing').waitFor();
+  await shot(p, `${theme}-62-invite-existing`);
+  await p.getByTestId('invite-email').fill(`${theme}.newcomer@example.test`);
+  await p.getByTestId('invite-name').fill(theme === 'light' ? 'Margaret Hamilton' : 'Katherine Johnson');
+  await p.getByTestId('invite-role').click();
+  await p.getByRole('option', { name: 'support', exact: true }).click();
+  await shot(p, `${theme}-57-invite`);
+  await p.getByTestId('invite-submit').click();
+  await p.getByTestId('sign-in-link').waitFor();
+  await shot(p, `${theme}-58-invite-link`);
+  await p.getByTestId('invite-done').click();
   await p.goto(`${BASE}/invitations`);
   await p.waitForTimeout(1200);
   await shot(p, `${theme}-12-invitations`);

@@ -139,30 +139,41 @@ function StandSwitcher(): React.ReactElement | null {
  */
 function ResourceNav(): React.ReactElement {
   const app = useApp();
+  const { stand } = useStand();
   const { pathname } = useLocation();
+  // Grouped by the label each resource declares (`nav`), in the order the
+  // groups first appear: an application's own tables under Data, the engine's
+  // people under Access.
+  const groups = new Map<string, ReturnType<typeof app.registry.list>>();
+  for (const def of app.registry.list()) {
+    const label = stand.resources.find((entry) => entry.name === def.name)?.nav ?? 'Data';
+    groups.set(label, [...(groups.get(label) ?? []), def]);
+  }
   return (
     <>
-      <SidebarGroup>
-        <SidebarGroupLabel>Data</SidebarGroupLabel>
-        <SidebarGroupContent>
-          <SidebarMenu>
-            {app.registry.list().map((def) => {
-              const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
-              const label = pluralLabel(def, def.name);
-              const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
-              const active = pathname === href || pathname.startsWith(`${href}/`);
-              return (
-                <SidebarMenuItem key={def.name}>
-                  <SidebarMenuButton isActive={active} tooltip={label} render={<Link to={href} />}>
-                    <Icon />
-                    <span>{label}</span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              );
-            })}
-          </SidebarMenu>
-        </SidebarGroupContent>
-      </SidebarGroup>
+      {[...groups].map(([label, defs]) => (
+        <SidebarGroup key={label}>
+          <SidebarGroupLabel>{label}</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {defs.map((def) => {
+                const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
+                const label = pluralLabel(def, def.name);
+                const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
+                const active = pathname === href || pathname.startsWith(`${href}/`);
+                return (
+                  <SidebarMenuItem key={def.name}>
+                    <SidebarMenuButton isActive={active} tooltip={label} render={<Link to={href} />}>
+                      <Icon />
+                      <span>{label}</span>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                );
+              })}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      ))}
       <AgentNav />
       <SettingsNav />
     </>
@@ -447,4 +458,3 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
     </SidebarProvider>
   );
 }
-

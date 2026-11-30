@@ -20,6 +20,9 @@ import { ApprovalsScreen } from './panel/agent-approvals';
 import { JournalScreen } from './panel/agent-journal';
 import { UnansweredScreen } from './panel/agent-unanswered';
 import { ProvisioningScreen } from './panel/provisioning';
+// The people screens' dialogs — inviting, sign-in links, blocking — register
+// themselves by the names `stands/people.ts` asks for.
+import './panel/people';
 
 import { ServersScreen } from './panel/agent-servers';
 import { ConnectionsScreen } from './panel/agent-connections';

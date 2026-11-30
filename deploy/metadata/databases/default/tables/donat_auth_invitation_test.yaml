@@ -71,3 +71,31 @@ tests:
                 path: $.selectionSet.insert_donat_auth_invitation_one
                 code: validation-failed
               message: "field 'purpose' not found in type: 'donat_auth_invitation_insert_input'"
+
+  # The panel's Invite dialog: the person and their first link in one
+  # document, so a refused invitation leaves nobody half-made.
+  - name: the operator makes a person and their invitation together, or neither
+    steps:
+      - as: { role: operator, user: user-operator }
+      - graphql: >-
+          mutation {
+            person: insert_donat_auth_user_one(object: {user_id: "user-grace", user_email: "grace@example.test", user_role: support}) { user_id }
+            invitation: insert_donat_auth_invitation_one(object: {user_id: "user-grace"}) { user_id accepted_at }
+          }
+        expect:
+          data:
+            person: { user_id: user-grace }
+            invitation: { user_id: user-grace, accepted_at: null }
+      - graphql: >-
+          mutation {
+            person: insert_donat_auth_user_one(object: {user_id: "user-linus", user_email: "linus@example.test", user_role: support}) { user_id }
+            invitation: insert_donat_auth_invitation_one(object: {user_id: "user-nobody"}) { id }
+          }
+        expect:
+          errors:
+            - extensions:
+                path: $
+                code: constraint-violation
+              message: 'Foreign key violation. insert or update on table "auth_invitation" violates foreign key constraint "auth_invitation_user_id_fkey"'
+      - sql: SELECT user_id FROM donat.auth_user WHERE user_id IN ('user-grace', 'user-linus') ORDER BY user_id
+        expect: [{ user_id: user-grace }]

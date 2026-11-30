@@ -39,6 +39,9 @@ engine rather than a surface the engine grows (`apps/ui`). Also
 [[platform/decisions/006-the-builder-plugin-is-one-agent-plugin-with-native-manifests-beside-it|006]]:
 the builder plugin is one Agent Plugin 1.0.0 package, with the client-native
 manifests kept beside it and no `mcp.json`.
+[[platform/decisions/007-people-are-invited-in-one-step-and-their-state-is-read-with-them|007]]:
+people are invited in one dialog that shows the link, their state and last
+sign-in are read through two relationships, and a reset link is an invitation.
 **Status: draft, August 2026.**
 
 ### [[platform/research-multitenancy-elsewhere|Multitenancy elsewhere]]
