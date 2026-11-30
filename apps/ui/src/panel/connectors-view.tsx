@@ -106,8 +106,10 @@ export function ConnectorIcon({ icon: Icon, size = 'md' }: { icon: LucideIcon; s
 /**
  * Which of the listed names the address points at, under `param`. A name the
  * list does not hold is nobody's: the address is anybody's to write.
+ * `open` only selects one — a link from elsewhere in the panel (Your
+ * account's connected accounts) to its detail; it starts nothing.
  */
-export function useAddressedName(names: readonly string[], param: 'connected' | 'confirm'): string | null {
+export function useAddressedName(names: readonly string[], param: 'connected' | 'confirm' | 'open'): string | null {
   const [params] = useSearchParams();
   const named = params.get(param);
   return named && names.includes(named) ? named : null;
@@ -237,7 +239,12 @@ export interface ConnectorRow {
   name: string;
   icon: LucideIcon;
   statusIcon: LucideIcon;
-  status: string;
+  status: ReactNode;
+  /**
+   * At the row's trailing edge from `lg` up, beside the row rather than in it
+   * (a button is never inside another): agent-5's inline Connect.
+   */
+  action?: ReactNode;
 }
 
 /** What the detail's head needs from the view: Back, and the title's id and ref. */
@@ -296,6 +303,11 @@ export function ConnectorsView<T extends { name: string }>({
     shown.find((item) => item.name === chosen) ?? shown.find((item) => item.name === opened) ?? shown[0];
   const phone = view ?? (opened && selected?.name === opened ? 'detail' : 'list');
 
+  // A row's own Connect names another item on the address: it is the one shown.
+  useEffect(() => {
+    if (opened) setChosen(opened);
+  }, [opened]);
+
   useEffect(() => {
     onViewChange?.(phone);
   }, [onViewChange, phone]);
@@ -350,7 +362,7 @@ export function ConnectorsView<T extends { name: string }>({
                 const StatusIcon = drawn.statusIcon;
                 const active = item.name === selected?.name;
                 return (
-                  <li key={item.name}>
+                  <li key={item.name} className="flex items-center gap-1">
                     <button
                       type="button"
                       ref={(node) => {
@@ -364,7 +376,7 @@ export function ConnectorsView<T extends { name: string }>({
                         setView('detail');
                       }}
                       className={cn(
-                        'flex w-full items-center gap-3 rounded-lg p-2 text-left outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring',
+                        'flex w-full min-w-0 flex-1 items-center gap-3 rounded-lg p-2 text-left outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring',
                         active && 'lg:bg-muted lg:hover:bg-muted',
                       )}
                     >
@@ -378,6 +390,7 @@ export function ConnectorsView<T extends { name: string }>({
                       </span>
                       <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground lg:hidden" aria-hidden="true" />
                     </button>
+                    {drawn.action ? <span className="shrink-0 max-lg:hidden">{drawn.action}</span> : null}
                   </li>
                 );
               })}
@@ -496,6 +509,43 @@ export function ConnectorsSkeleton(): ReactElement {
 }
 
 /**
+ * Ask the question that names the person before connecting `name`: put
+ * `?confirm=<name>` on the address — where the engine's own `/connect/<name>`
+ * sends a person — and drop what an earlier attempt left there.
+ */
+export function useAskToConnect(): (name: string) => void {
+  const [, setSearch] = useSearchParams();
+  return (name: string) =>
+    setSearch((current) => {
+      const next = new URLSearchParams(current);
+      next.delete('connected');
+      next.delete('connect_error');
+      next.set('confirm', name);
+      return next;
+    });
+}
+
+/**
+ * agent-5's Connect on a list row: a small text button at the row's trailing
+ * edge, asking the same question as the detail's Connect.
+ */
+export function ConnectRowButton({ name, testId }: { name: string; testId?: string }): ReactElement {
+  const ask = useAskToConnect();
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      aria-label={`Connect ${name}`}
+      data-testid={testId}
+      onClick={() => ask(name)}
+    >
+      Connect
+    </Button>
+  );
+}
+
+/**
  * The person's own account at a connector, while it is not connected:
  * agent-5's connect panel — why it matters and, where the deployment lets
  * them, a Connect button. It starts nothing by itself: it asks the question
@@ -515,7 +565,7 @@ export function YourAccountConnect({
   /** `server` or `connection`: prefixes the panel's test ids. */
   testId: string;
 }): ReactElement {
-  const [, setSearch] = useSearchParams();
+  const ask = useAskToConnect();
   return (
     <div className="flex flex-col items-start gap-4 rounded-xl border p-5" data-testid={`${testId}-connect`}>
       <p className="text-sm text-pretty text-muted-foreground">
@@ -528,15 +578,7 @@ export function YourAccountConnect({
         <Button
           type="button"
           data-testid={`${testId}-connect-start`}
-          onClick={() =>
-            setSearch((current) => {
-              const next = new URLSearchParams(current);
-              next.delete('connected');
-              next.delete('connect_error');
-              next.set('confirm', name);
-              return next;
-            })
-          }
+          onClick={() => ask(name)}
         >
           <PlugIcon data-icon="inline-start" />
           Connect {name}
@@ -547,9 +589,10 @@ export function YourAccountConnect({
 }
 
 /**
- * The person's own account at a connector, once connected: agent-5's footer
- * — as which account calls go out, and Disconnect where the deployment lets
- * them. Disconnecting asks first (dialog-1), is a POST to the same origin,
+ * The person's own account at a connector, once connected: agent-5's
+ * connection row, drawn directly under the head — as which account calls go
+ * out, and Disconnect where the deployment lets them, so the person's one
+ * action is above the fold. Disconnecting asks first (dialog-1), is a POST to the same origin,
  * and is said with a toast when done; a failure is said in the dialog, which
  * stays open to try again.
  */
@@ -576,7 +619,7 @@ export function YourAccountConnected({
   const [asking, setAsking] = useState(false);
   return (
     <div
-      className="flex flex-col gap-4 border-t pt-6 sm:flex-row sm:items-center sm:justify-between"
+      className="flex flex-col gap-4 rounded-xl border p-4 sm:flex-row sm:items-center sm:justify-between"
       data-testid={`${testId}-connected`}
     >
       <p className="min-w-0 text-sm text-pretty text-muted-foreground">

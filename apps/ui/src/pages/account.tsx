@@ -28,6 +28,7 @@ import { useAuth } from '../auth/auth-context';
 import { keyCounts } from '../auth/key-status';
 import { PasswordInput, UsernameField } from '../auth/password-input';
 import { AccessKeysCard, ConnectedApplicationsCard, ListRow } from './account-connections';
+import { ConnectedAccountsCard } from './account-connected-accounts';
 import {
   LoginRefusal,
   changePassword,
@@ -633,6 +634,7 @@ export function AccountScreen(): ReactElement {
           ) : null}
 
           {user ? <ConnectedApplicationsCard onLoaded={(rows) => setApplications(rows ? rows.length : null)} /> : null}
+          {user ? <ConnectedAccountsCard /> : null}
           {user ? <AccessKeysCard onLoaded={(rows) => setKeys(rows ? keyCounts(rows).active : null)} /> : null}
           {user ? <SessionsCard email={user.email} applications={applications} keys={keys} /> : null}
         </div>

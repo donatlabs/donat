@@ -56,7 +56,9 @@ describe('ServersScreen', () => {
     });
     renderAgent(<ServersScreen />);
     const list = await screen.findByTestId('servers-list');
-    expect(within(list).getByRole('heading', { name: /^Servers you reach\s*2$/ })).toBeTruthy();
+    // Neither waits for the person's account: both are ready, and the header counts them.
+    expect(within(list).getByRole('heading', { name: /^Ready\s*2$/ })).toBeTruthy();
+    expect(screen.getByTestId('servers-count').textContent).toBe('2 servers');
     expect(within(list).getByText('jira')).toBeTruthy();
     expect(within(list).getByText(/2 tools · Your account · jira.example.com/)).toBeTruthy();
     expect(screen.getByTestId('server-account').textContent).toBe('Your own account there, never your session');
@@ -94,10 +96,17 @@ describe('ServersScreen', () => {
     expect(tools.className).toContain('rounded-xl');
     expect(within(tools).getByRole('group', { name: /^Read\s*1$/ })).toBeTruthy();
     expect(within(tools).getByRole('group', { name: /^Write\s*1$/ })).toBeTruthy();
-    // The note that this is set at deploy time comes once, straight under the header.
-    const notes = screen.getAllByRole('note');
-    expect(notes).toHaveLength(1);
-    expect(screen.getByRole('banner').nextElementSibling?.contains(notes[0]!)).toBe(true);
+    // That this is set at deploy time is said once, as a badge beside the title,
+    // never as a note that pushes the list below the fold.
+    expect(screen.queryAllByRole('note')).toHaveLength(0);
+    const declared = screen.getByTestId('servers-declared');
+    expect(screen.getByRole('banner').contains(declared)).toBe(true);
+    expect(declared.textContent).toContain('Declared in mcp.yaml');
+    expect(declared.textContent).toContain('donat mcp pin');
+    // …and the detail says it in one muted line under its facts.
+    expect(screen.getByTestId('server-declared').textContent).toContain('reviewed with donat mcp pin');
+    // How to point an assistant here is a link from the header to Settings.
+    expect(screen.getByTestId('servers-connect-assistant').getAttribute('href')).toBe('/settings/assistants');
   });
 
   it('on a phone, opens a server from the list and comes back with Back', async () => {
@@ -135,7 +144,13 @@ describe('ServersScreen', () => {
     renderAgent(<ServersScreen />);
     await screen.findByTestId('server-connect');
     expect(screen.getByTestId('server-connection').textContent).toBe('Not connected');
-    expect(within(screen.getByTestId('servers-list')).getByText(/Your account, not connected/)).toBeTruthy();
+    const waiting = within(screen.getByTestId('servers-list')).getByRole('region', { name: /^Needs your account\s*1$/ });
+    expect(within(waiting).getByText('Connect your account to use its 2 tools')).toBeTruthy();
+    // The connect panel comes straight under the name, before the facts and the tools.
+    const detail = screen.getByTestId('server-detail');
+    const panel = screen.getByTestId('server-connect');
+    expect(panel.compareDocumentPosition(within(detail).getByTestId('server-account')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(panel.compareDocumentPosition(screen.getByTestId('server-tools')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByTestId('server-account-note')).toBeNull();
     expect(screen.queryByTestId('server-disconnect')).toBeNull();
     // Starting asks the question that names the person; its form, posted to
@@ -294,5 +309,141 @@ describe('ServersScreen', () => {
     stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => refuse('the catalogue could not be read') } });
     renderAgent(<ServersScreen />);
     expect((await screen.findByRole('alert')).textContent).toContain('the catalogue could not be read');
+  });
+
+  it('lists the servers waiting for your account first, each with its own Connect', async () => {
+    const waiting = { ...JIRA, connected: false, connect_url: 'http://localhost:8080/connect/jira' };
+    stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [GITHUB, waiting] }) } });
+    renderAgent(<ServersScreen />);
+    const list = await screen.findByTestId('servers-list');
+    const groups = within(list).getAllByRole('region');
+    expect(groups.map((group) => group.getAttribute('aria-labelledby') && within(group).getByRole('heading').textContent)).toEqual([
+      'Needs your account1',
+      'Ready1',
+    ]);
+    // The one waiting is the one shown first.
+    expect(within(screen.getByTestId('server-detail')).getByRole('heading', { level: 2 }).textContent).toBe('jira');
+    // Its row's Connect asks the same question as the detail's: nothing starts until it is answered.
+    expect(within(groups[1]!).queryByTestId('server-row-connect')).toBeNull();
+    fireEvent.click(within(groups[0]!).getByTestId('server-row-connect'));
+    const go = await screen.findByTestId('connect-confirm-continue');
+    expect(go.closest('form')?.getAttribute('action')).toBe('/connect/jira');
+  });
+
+  it('puts the connected account and Disconnect straight under the name', async () => {
+    stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [CONNECTED_JIRA] }) } });
+    renderAgent(<ServersScreen />);
+    const connected = await screen.findByTestId('server-connected');
+    expect(connected.compareDocumentPosition(screen.getByTestId('server-account')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(connected.compareDocumentPosition(screen.getByTestId('server-tools')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(connected).getByTestId('server-disconnect')).toBeTruthy();
+  });
+
+  it('opens the server a link from elsewhere names, and only one the list holds', async () => {
+    stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [JIRA, GITHUB] }) } });
+    renderAgent(<ServersScreen />, '/?open=github');
+    await screen.findByTestId('servers-list');
+    expect(within(screen.getByTestId('server-detail')).getByRole('heading', { level: 2 }).textContent).toBe('github');
+    // Opening starts nothing.
+    expect(screen.queryByTestId('connect-confirm')).toBeNull();
+  });
+
+  it('lists what each tool takes, from the pinned input schema tools/list gives the role', async () => {
+    stubMcp({
+      tools: [
+        'describe_upstreams',
+        {
+          name: 'jira_search',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              jql: { type: 'string', description: 'A JQL query.' },
+              limit: { type: ['integer', 'null'] },
+              fields: { type: 'array', items: { type: 'string' } },
+              order: { enum: ['asc', 'desc'] },
+            },
+            required: ['jql'],
+          },
+        },
+        { name: 'jira_comment', inputSchema: { type: 'object', properties: {} } },
+      ],
+      calls: { describe_upstreams: () => ok({ upstreams: [JIRA] }) },
+    });
+    renderAgent(<ServersScreen />);
+    const read = await screen.findByTestId('server-tools-read');
+    const toggle = await within(read).findByTestId('server-tool-arguments-toggle');
+    expect(toggle.textContent).toBe('Arguments (4)');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    const rows = within(within(read).getByTestId('server-tool-argument-list')).getAllByRole('term');
+    expect(rows.map((row) => row.textContent)).toEqual(['jqlrequired', 'limit', 'fields', 'order']);
+    const values = within(read).getAllByRole('definition').map((value) => value.textContent);
+    expect(values).toEqual(['stringA JQL query.', 'integer', 'list of string', 'one of asc, desc']);
+    expect(within(screen.getByTestId('server-tools-write')).getByTestId('server-tool-arguments').textContent).toBe(
+      'Takes no arguments.',
+    );
+  });
+
+  it('shows no arguments, and asks nothing more, for a tool tools/list gives no schema', async () => {
+    stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [JIRA] }) } });
+    renderAgent(<ServersScreen />);
+    await screen.findByTestId('server-tools');
+    expect(screen.queryByTestId('server-tool-arguments')).toBeNull();
+  });
+
+  it('says how the week’s calls went to a journal reader, and links each tool to its calls', async () => {
+    const { sent } = stubMcp({
+      tools: ['describe_upstreams', 'call_totals', 'list_calls'],
+      calls: {
+        describe_upstreams: () => ok({ upstreams: [CONNECTED_JIRA, GITHUB] }),
+        call_totals: () =>
+          ok({
+            totals: [
+              { tool: 'jira_search', calls: 12, ok: 9, refused: 1, error: 2, average_ms: 300 },
+              { tool: 'jira_comment', calls: 4, ok: 4, refused: 0, error: 0, average_ms: 100 },
+            ],
+            next: null,
+          }),
+        list_calls: () =>
+          ok({
+            calls: [
+              { id: 'c2', started_at: '2026-11-29T10:00:00Z', operation: 'jira_search', status: 'error', error_code: 'unavailable' },
+              { id: 'c1', started_at: '2026-11-28T10:00:00Z', operation: 'jira_search', status: 'error', error_code: 'upstream-refused' },
+            ],
+            next: null,
+          }),
+      },
+    });
+    renderAgent(<ServersScreen />);
+    const list = await screen.findByTestId('servers-list');
+    // jira_search is also github's only tool: both rows count its failures.
+    expect((await within(list).findAllByTestId('server-row-errors'))[0]!.textContent).toBe(' · 2 errors this week');
+    expect(within(list).getAllByTestId('server-row-errors')[0]!.className).toContain('text-destructive');
+
+    const tiles = screen.getByTestId('server-outcomes');
+    expect(within(tiles).getByText('16')).toBeTruthy();
+    // The average is weighted by calls: (12 × 300 + 4 × 100) / 16.
+    expect(within(tiles).getByText('250 ms')).toBeTruthy();
+    const search = within(screen.getByTestId('server-tools-read')).getByTestId('server-tool-outcomes');
+    await waitFor(() => expect(search.textContent).toContain('last failure: The server could not be reached'));
+    expect(search.textContent).toContain('12 calls this week· 1 refused· 2 failed');
+    expect(within(search).getByRole('link', { name: 'See its calls' }).getAttribute('href')).toBe('/agent/calls?tool=jira_search');
+
+    // One window, pinned: the totals per tool on MCP, and the failures only because there were some.
+    const totals = callsOf(sent, 'call_totals');
+    expect(totals).toHaveLength(1);
+    expect(totals[0]!.arguments).toMatchObject({ by: ['tool'], surface: 'mcp' });
+    expect(Date.now() - Date.parse(String(totals[0]!.arguments!.from))).toBeGreaterThan(6.9 * 86_400_000);
+    expect(callsOf(sent, 'list_calls')[0]?.arguments).toMatchObject({ status: 'error', surface: 'mcp', from: totals[0]!.arguments!.from });
+  });
+
+  it('asks the journal nothing, and draws no outcomes, for a role it is not published to', async () => {
+    const { sent } = stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [CONNECTED_JIRA] }) } });
+    renderAgent(<ServersScreen />);
+    await screen.findByTestId('server-tools');
+    expect(callsOf(sent, 'call_totals')).toEqual([]);
+    expect(callsOf(sent, 'list_calls')).toEqual([]);
+    expect(screen.queryByTestId('server-outcomes')).toBeNull();
+    expect(screen.queryByTestId('server-tool-calls')).toBeNull();
   });
 });

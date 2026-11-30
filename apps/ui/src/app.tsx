@@ -20,6 +20,8 @@ import { ApprovalsScreen } from './panel/agent-approvals';
 import { JournalScreen } from './panel/agent-journal';
 import { UnansweredScreen } from './panel/agent-unanswered';
 import { ProvisioningScreen } from './panel/provisioning';
+import { AssistantsSettingsScreen } from './panel/settings-assistants';
+import { SignInSettingsScreen } from './panel/settings-sign-in';
 import { Page } from './panel/page';
 import { NotFound, RecordSkeleton } from './panel/resource-show';
 import { Landing, ReadableResource } from './panel/reachable';
@@ -141,6 +143,8 @@ export function AppRoutes(): ReactElement {
         <Route path="/agent/calls" element={<JournalScreen />} />
         <Route path="/agent/unanswered" element={<UnansweredScreen />} />
         <Route path="/settings/provisioning" element={<ProvisioningScreen />} />
+        <Route path="/settings/sign-in" element={<SignInSettingsScreen />} />
+        <Route path="/settings/assistants" element={<AssistantsSettingsScreen />} />
 
         <Route path="/agent/servers" element={<ServersScreen />} />
         <Route path="/agent/connections" element={<ConnectionsScreen />} />
