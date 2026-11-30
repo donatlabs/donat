@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactElement, type ReactNode } from 'react';
 import { useHref, useLocation, useSearchParams } from 'react-router';
-import { ArrowDownRightIcon, ArrowUpRightIcon, BoxIcon, LinkIcon, ListFilterIcon, PlayIcon } from 'lucide-react';
+import { ArrowDownRightIcon, ArrowUpRightIcon, BoxIcon, CheckIcon, LinkIcon, ListFilterIcon, PlayIcon, PlusIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/card';
 import { type ChartConfig } from '@/components/ui/chart';
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
+import { Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from '@/components/ui/popover';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -579,22 +580,27 @@ function Cube({ cube, definition }: { cube: CubeSummary; definition: ToolCall<Cu
               Ask
             </Button>
           </form>
-          <FilterChips
-            fields={[]}
-            values={{}}
-            extra={(fromUrl.filters ?? []).map((filter) => {
-              const words = filterWords(filter);
-              return {
-                key: filter,
-                label: words.dimension,
-                value: words.value,
-                onRemove: () => write({ ...fromUrl, filters: (fromUrl.filters ?? []).filter((entry) => entry !== filter) }),
-              };
-            })}
-            onRemove={() => {}}
-            onClear={() => write({ ...fromUrl, filters: [] })}
-            testId="numbers-chips"
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            {cube.dimensions.length ? (
+              <AddFilter cube={cube} measure={fromUrl.measures[0]!} filters={fromUrl.filters ?? []} onNarrow={narrow} />
+            ) : null}
+            <FilterChips
+              fields={[]}
+              values={{}}
+              extra={(fromUrl.filters ?? []).map((filter) => {
+                const words = filterWords(filter);
+                return {
+                  key: filter,
+                  label: words.dimension,
+                  value: words.value,
+                  onRemove: () => write({ ...fromUrl, filters: (fromUrl.filters ?? []).filter((entry) => entry !== filter) }),
+                };
+              })}
+              onRemove={() => {}}
+              onClear={() => write({ ...fromUrl, filters: [] })}
+              testId="numbers-chips"
+            />
+          </div>
         </CardContent>
       </Card>
 
@@ -891,6 +897,107 @@ function AboutCard({ cube, definition }: { cube: CubeSummary; definition: CubeDe
         </p>
       </CardContent>
     </Card>
+  );
+}
+
+/** The question `AddFilter` asks for a dimension's values: its top 20 by the first measure. */
+export function topValuesArguments(cube: string, measure: string, dimension: string): Record<string, unknown> {
+  return { cube, measures: [measure], dimensions: [dimension], order_by: [`${measure}:desc`], limit: 20 };
+}
+
+/**
+ * "Add filter": the table block's (table-1) faceted filter as a popover —
+ * pick a dimension, then one of its values, the top 20 by the first measure
+ * as the engine counts them under the role. Picking one narrows the numbers
+ * as a click on a row or a bar does, said by the same chip. The values are
+ * asked only while the popover is open.
+ */
+function AddFilter({
+  cube,
+  measure,
+  filters,
+  onNarrow,
+}: {
+  cube: CubeSummary;
+  measure: string;
+  filters: string[];
+  onNarrow: (filter: string) => void;
+}): ReactElement {
+  const [open, setOpen] = useState(false);
+  const [dimension, setDimension] = useState(cube.dimensions[0]!);
+  const values = useToolCall<CubeResult>('query_cube', open ? topValuesArguments(cube.name, measure, dimension) : null);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger render={<Button variant="outline" size="sm" className="border-dashed" data-testid="numbers-add-filter" />}>
+        <PlusIcon data-icon="inline-start" />
+        Add filter
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-72" data-testid="numbers-add-filter-popover">
+        <PopoverHeader>
+          <PopoverTitle>Count only one value</PopoverTitle>
+          <PopoverDescription>The values with the most {measure}, as the engine counts them for your role.</PopoverDescription>
+        </PopoverHeader>
+        {cube.dimensions.length > 1 ? (
+          <Select
+            value={dimension}
+            onValueChange={(value) => value && setDimension(String(value))}
+            items={cube.dimensions.map((name) => ({ value: name, label: name }))}
+          >
+            <SelectTrigger aria-label="Dimension" className="w-full" data-testid="numbers-filter-dimension">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {cube.dimensions.map((name) => (
+                <SelectItem key={name} value={name}>
+                  {name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : (
+          <span className="text-xs text-muted-foreground">{dimension}</span>
+        )}
+        {values.status === 'failed' ? (
+          <p className="text-xs text-pretty text-destructive">{values.message}</p>
+        ) : values.status !== 'ready' ? (
+          <div className="flex flex-col gap-1.5" aria-busy="true">
+            {Array.from({ length: 4 }, (_, index) => (
+              <Skeleton key={index} className="h-7 w-full" />
+            ))}
+          </div>
+        ) : values.data.rows.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No {dimension} to count for your role.</p>
+        ) : (
+          <ul className="-mx-1 flex max-h-64 flex-col overflow-y-auto" aria-label={`Values of ${dimension}`}>
+            {values.data.rows.map((row, index) => {
+              const filter = valueFilter(dimension, row[dimension]);
+              const on = filters.includes(filter);
+              const shown = row[dimension] === null || row[dimension] === undefined ? 'None' : String(row[dimension]);
+              return (
+                <li key={index}>
+                  <button
+                    type="button"
+                    disabled={on}
+                    onClick={() => {
+                      onNarrow(filter);
+                      setOpen(false);
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-sm outline-none hover:bg-muted focus-visible:bg-muted disabled:text-muted-foreground"
+                    aria-label={`Only ${dimension} ${row[dimension] === null || row[dimension] === undefined ? 'empty' : `= ${shown}`}`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {on ? <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" /> : null}
+                      <span className="truncate">{shown}</span>
+                    </span>
+                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatMeasure(row[measure])}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </PopoverContent>
+    </Popover>
   );
 }
 

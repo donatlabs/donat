@@ -414,6 +414,64 @@ describe('a question kept in the URL', () => {
     info.mockRestore();
   });
 
+  it('adds a filter from a dimension’s top values, asked only while the popover is open', async () => {
+    const TWO = { ...CUBE, dimensions: ['status', 'channel'] };
+    const top = (dimension: string) => ({
+      columns: [dimension, 'revenue'],
+      rows:
+        dimension === 'channel'
+          ? [
+              { channel: 'web', revenue: 2000 },
+              { channel: null, revenue: 80.5 },
+            ]
+          : [{ status: 'delivered', revenue: 770 }],
+      row_count: 1,
+      truncated: false,
+    });
+    const { sent } = stubMcp({
+      tools: METRICS,
+      calls: {
+        ...answers,
+        list_cubes: () => ok({ cubes: [TWO] }),
+        query_cube: (args) => (args.limit === 20 ? ok(top((args.dimensions as string[])[0]!)) : answers.query_cube(args)),
+      },
+    });
+    renderAgent(
+      <>
+        <NumbersScreen />
+        <Location />
+      </>,
+    );
+    await within(await screen.findByTestId('numbers-tiles')).findByText('2,280.5');
+    const topAsked = () => callsOf(sent, 'query_cube').filter((call) => call.arguments?.limit === 20);
+    expect(topAsked()).toEqual([]);
+
+    fireEvent.click(screen.getByTestId('numbers-add-filter'));
+    const popover = await screen.findByTestId('numbers-add-filter-popover');
+    await waitFor(() => expect(topAsked().map((call) => call.arguments)).toEqual([
+      { cube: 'order_lines', measures: ['revenue'], dimensions: ['status'], order_by: ['revenue:desc'], limit: 20 },
+    ]));
+    await within(popover).findByRole('button', { name: 'Only status = delivered' });
+
+    await choose('numbers-filter-dimension', 'channel');
+    await waitFor(() => expect(topAsked().at(-1)?.arguments?.dimensions).toEqual(['channel']));
+    const web = await within(popover).findByRole('button', { name: 'Only channel = web' });
+    expect(web.textContent).toContain('2,000');
+    expect(within(popover).getByRole('button', { name: 'Only channel empty' })).toBeTruthy();
+    fireEvent.click(web);
+
+    // The same chip a row or a bar gives, and the question narrowed by it.
+    await waitFor(() => expect(at).toBe('/?f=channel%3Aeq%3Aweb'));
+    expect(within(screen.getByTestId('numbers-chips')).getByTestId('filter-chip').textContent).toBe('channel:= web');
+    await waitFor(() => expect(callsOf(sent, 'query_cube').at(-1)?.arguments?.filters).toEqual(['channel:eq:web']));
+    await waitFor(() => expect(screen.queryByTestId('numbers-add-filter-popover')).toBeNull());
+
+    // Open again: the value already on is not offered twice.
+    fireEvent.click(screen.getByTestId('numbers-add-filter'));
+    await choose('numbers-filter-dimension', 'channel');
+    expect(await screen.findByRole('button', { name: 'Only channel = web' })).toBeDisabled();
+  });
+
   it('copies a link to the numbers as they are asked', async () => {
     const writeText = vi.fn(async () => {});
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
