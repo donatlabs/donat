@@ -1,5 +1,13 @@
 import { expect, test } from '@playwright/test';
-import { OPERATOR_ROLE, createPerson, invite, removePersonByEmail, scratchEmail, signIn } from './panel';
+import {
+  OPERATOR_ROLE,
+  createPerson,
+  invite,
+  inviteThroughDialog,
+  removePersonByEmail,
+  scratchEmail,
+  signIn,
+} from './panel';
 
 /**
  * The screens the panel serves by default, and one of them written to.
@@ -52,17 +60,34 @@ test('a person can be made, opened and removed again', async ({ page }) => {
   const email = scratchEmail('lifecycle');
 
   try {
-    await page.goto('/users/create');
-    await page.getByLabel(/^email/i).first().fill(email);
-    await page.getByLabel(/^name/i).first().fill('E2E Lifecycle');
-    await page.getByRole('button', { name: /^create$/i }).first().click();
-
-    // Creating lands on the record, which is read by `user_id` — the table
-    // has no `id`. A regression there shows up here as "Failed to load
-    // record" rather than as a wrong link somewhere.
-    await page.waitForURL(/\/users\/(?!create$)[^/]+$/, { timeout: 30_000 });
+    // Inviting makes the person and their link in one step; their page is
+    // read by `user_id` — the table has no `id`. A regression there shows up
+    // here as "Failed to load record" rather than as a wrong link somewhere.
+    await inviteThroughDialog(page, { email, name: 'E2E Lifecycle', role: OPERATOR_ROLE });
+    await expect(page.getByText('Invited').first()).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(/failed to load/i)).toHaveCount(0);
     await expect(page.getByText(email).first()).toBeVisible({ timeout: 30_000 });
+
+    // The Status facet asks the engine through the relationships the list
+    // reads a person's state with: somebody just invited is among the
+    // Invited, and not among the Active.
+    for (const [state, found] of [
+      ['Invited', true],
+      ['Active', false],
+    ] as const) {
+      await page.goto('/users');
+      await page.getByRole('button', { name: /^status$/i }).click();
+      await page.getByRole('menuitemcheckbox', { name: state }).click();
+      await page.keyboard.press('Escape');
+      await expect(page.getByText(/could not be loaded/i)).toHaveCount(0);
+      if (found) await expect(page.getByText(email).first()).toBeVisible({ timeout: 30_000 });
+      else {
+        // The operator signed in to run this, so the list has rows: the
+        // invited person is missing from it, not everybody.
+        await expect(page.getByText('operator@example.com').first()).toBeVisible({ timeout: 30_000 });
+        await expect(page.getByText(email)).toHaveCount(0);
+      }
+    }
 
     await page.goto('/users');
     await expect(page.getByText(email).first()).toBeVisible({ timeout: 30_000 });

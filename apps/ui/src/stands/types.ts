@@ -140,6 +140,20 @@ export interface Presentation {
   };
   /** Fields shown as summary tiles at the top of the record page. */
   highlights?: string[];
+  /**
+   * Fields worked out from related rows (see `ResourceMapping.derive`): shown
+   * like any other, but the engine has no column to order the list by them.
+   */
+  unsortable?: string[];
+  /**
+   * A dialog of the stand's own in place of the generic create form, for a
+   * resource where making a record is more than one row — inviting a person
+   * makes them and their invitation together. `label` names the list's
+   * button ("Invite"); `dialog` is the name it was registered under
+   * (`registerCreateDialog`), and it opens at the same `/<resource>/create`
+   * address the generic one does.
+   */
+  create?: { label: string; dialog: string };
 }
 
 /**
@@ -153,6 +167,11 @@ export type StatusTone = 'positive' | 'neutral' | 'waiting' | 'negative' | 'info
 export interface StandResource {
   definition: any;
   name: string;
+  /**
+   * The sidebar group the resource is listed under. Absent is `Data`, where
+   * an application's own tables go; the engine's people go under `Access`.
+   */
+  nav?: string;
   mapping: ResourceMapping;
   presentation?: Presentation;
 }

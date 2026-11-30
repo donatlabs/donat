@@ -117,6 +117,20 @@ function variablesOf(fetchImpl: ReturnType<typeof okFetch>, call = 0): Record<st
 }
 
 describe('filtersToWhere', () => {
+  it('asks for related rows through a relationship, and for none of them under not', () => {
+    const some = {
+      field: 'invitations',
+      op: 'some',
+      value: { and: [{ field: 'accepted_at', op: 'isNull' }, { field: 'purpose', op: 'eq', value: 'invitation' }] },
+    };
+    expect(filtersToWhere(some as never)).toEqual({
+      invitations: { _and: [{ accepted_at: { _is_null: true } }, { purpose: { _eq: 'invitation' } }] },
+    });
+    expect(filtersToWhere({ not: { field: 'events', op: 'some', value: { field: 'kind', op: 'in', value: ['sign_in'] } } } as never)).toEqual({
+      _not: { events: { kind: { _in: ['sign_in'] } } },
+    });
+  });
+
   it('maps a contains filter to a wrapped _ilike', () => {
     expect(filtersToWhere({ field: 'title', op: 'contains', value: 'kibble' } as never)).toEqual({
       title: { _ilike: '%kibble%' },

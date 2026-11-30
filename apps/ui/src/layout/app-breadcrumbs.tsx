@@ -71,7 +71,9 @@ export function AppBreadcrumbs(): ReactElement | null {
   } else {
     const def = app.registry.get(match.resource);
     crumbs = [{ label: pluralLabel(def, match.resource), href: `/${match.resource}` }];
-    if (match.action === 'create') crumbs.push({ label: 'New' });
+    // A stand's own create dialog says its own word ("Invite").
+    const create = stand.resources.find((entry) => entry.name === match.resource)?.presentation?.create;
+    if (match.action === 'create') crumbs.push({ label: create?.label ?? 'New' });
     if (match.id) {
       const named = recordName(query.data?.data as Record<string, unknown> | undefined, def);
       // A record named only by its id is called what it is, as on its page.

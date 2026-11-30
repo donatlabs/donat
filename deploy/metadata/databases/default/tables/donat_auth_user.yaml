@@ -27,6 +27,23 @@
 table:
   name: auth_user
   schema: donat
+# A person's invitations and journal, so one read of the people says who is
+# still waiting on a link and when each last signed in. A relationship grants
+# nothing: it is reached only by a role the far table already lets read — the
+# operator here; the provisioner reads neither table, so it gets neither field.
+array_relationships:
+  - name: invitations
+    using:
+      foreign_key_constraint_on:
+        table: { schema: donat, name: auth_invitation }
+        column: user_id
+  # The journal keeps an event after its person is deleted, so its `user_id`
+  # is not a foreign key; the relationship says which column matches.
+  - name: events
+    using:
+      manual_configuration:
+        remote_table: { schema: donat, name: auth_event }
+        column_mapping: { user_id: user_id }
 select_permissions:
   - role: operator
     permission:

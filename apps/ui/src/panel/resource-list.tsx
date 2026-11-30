@@ -41,6 +41,7 @@ import type { ListFilter, Presentation, StatusOption, StatusTone } from '../stan
 import {
   ActionMenuItem,
   CopyIdMenuItem,
+  copyIdLabel,
   DeleteMenuItem,
   DeleteRecordsDialog,
   itemActions,
@@ -97,6 +98,15 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
   const list = useResourceList(resource);
   const presentation = usePresentation(resource);
   const def = list.def;
+  // A sort by a derived column arrives only by URL — its header offers none —
+  // and the engine has no column to order by. It is dropped, not sent.
+  const unsortable = presentation.unsortable;
+  const sort = list.sorting.value;
+  useEffect(() => {
+    if (unsortable?.length && sort.some((entry) => unsortable.includes(entry.field))) {
+      list.sorting.set(sort.filter((entry) => !unsortable.includes(entry.field)));
+    }
+  }, [list.sorting, sort, unsortable]);
   const plural = pluralLabel(def, resource);
   const single = singularLabel(def, resource);
   const all = listColumns(def);
@@ -138,9 +148,9 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
         description={presentation.description}
         actions={
           canDo(def, 'create') ? (
-            <ButtonLink to={list.routing.createHref} className="self-start sm:self-auto">
+            <ButtonLink to={list.routing.createHref} className="self-start sm:self-auto" data-testid="list-create">
               <PlusIcon data-icon="inline-start" />
-              New {single.toLowerCase()}
+              {createLabel(presentation, single)}
             </ButtonLink>
           ) : null
         }
@@ -549,6 +559,11 @@ function BulkBar({
   );
 }
 
+/** What the list's create button says: the stand's own word, or "New <thing>". */
+function createLabel(presentation: Presentation, single: string): string {
+  return presentation.create?.label ?? `New ${single.toLowerCase()}`;
+}
+
 /* -------------------------------------------------------------------- table */
 
 function ariaSort(list: ListController, field: string): 'ascending' | 'descending' | undefined {
@@ -704,7 +719,7 @@ function RowMenu({
       <DropdownMenuContent align="end" className="w-48">
         {href ? <DropdownMenuItem render={<Link to={href} />}>Open</DropdownMenuItem> : null}
         {editHref ? <DropdownMenuItem render={<Link to={editHref} />}>Edit</DropdownMenuItem> : null}
-        {copyId ? <CopyIdMenuItem value={id} /> : null}
+        {copyId ? <CopyIdMenuItem value={id} label={copyIdLabel(keyField(list.def)?.label)} /> : null}
         {actions.length ? <DropdownMenuSeparator /> : null}
         {actions.map((action) => (
           <ActionMenuItem key={action.name} resource={resource} action={action} record={record} />
@@ -807,8 +822,14 @@ function ListBody({
     const lead = !named && index === 0;
     table.push({
       key: field.name,
-      header: <SortHeader field={field.name} label={field.label} list={list} />,
-      sort: ariaSort(list, field.name),
+      // A derived column (a person's last sign-in) has no column in the
+      // engine to order by: its heading is only its name.
+      header: presentation.unsortable?.includes(field.name) ? (
+        field.label
+      ) : (
+        <SortHeader field={field.name} label={field.label} list={list} />
+      ),
+      sort: presentation.unsortable?.includes(field.name) ? undefined : ariaSort(list, field.name),
       from: lead ? undefined : shownFrom(field, named ? index + 1 : index, required),
       className: lead ? 'font-medium' : 'text-muted-foreground',
       cell: (row) => {
@@ -965,7 +986,7 @@ function emptyList(
         creates ? (
           <ButtonLink to={list.routing.createHref}>
             <PlusIcon data-icon="inline-start" />
-            New {single.toLowerCase()}
+            {createLabel(presentation, single)}
           </ButtonLink>
         ) : null
       }

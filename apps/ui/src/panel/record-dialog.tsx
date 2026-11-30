@@ -10,7 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { CopyButton } from './ids';
+import { CopyField } from './ids';
 import { notify } from './notify';
 import { usePresentation } from './presentation';
 import { ResourceForm } from './resource-form';
@@ -92,14 +92,14 @@ export function RecordFormDialog({
               <DialogTitle className="mb-0 pr-8 leading-none heading-xs">{reveal.title}</DialogTitle>
               <DialogDescription className="text-pretty">{reveal.description}</DialogDescription>
             </DialogHeader>
-            <div
-              role="status"
-              className="flex min-w-0 items-center gap-2 rounded-lg border bg-muted/40 py-1 pr-1 pl-3"
-              data-testid="created-value"
-            >
-              <code className="min-w-0 flex-1 truncate font-mono text-xs">{made.value}</code>
-              <CopyButton value={made.value} label={`Copy the ${reveal.label}`} />
-            </div>
+            <CopyField
+              id="created-value"
+              label={reveal.label.replace(/^\w/, (first) => first.toUpperCase())}
+              value={made.value}
+              copyLabel={`Copy the ${reveal.label}`}
+              icon={LinkIcon}
+              testId="created-value"
+            />
             <DialogFooter>
               <Button onClick={finish}>Done</Button>
             </DialogFooter>

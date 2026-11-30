@@ -833,6 +833,9 @@ fn an_operator_manages_people_through_the_tables_the_default_deployment_tracks()
         include_str!(
             "../../../../deploy/metadata/databases/default/tables/donat_auth_invitation.yaml"
         ),
+        // A person's `events` relationship reaches the journal, so the
+        // journal is tracked beside them, as the deployment ships it.
+        include_str!("../../../../deploy/metadata/databases/default/tables/donat_auth_event.yaml"),
     ] {
         let entry = serde_yaml::from_str(declaration).expect("the deployment's table metadata");
         s.edit_metadata(|metadata| {

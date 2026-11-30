@@ -1,5 +1,15 @@
-import { createContext, useContext, useMemo, useState, type ReactElement, type ReactNode } from 'react';
-import { useNavigate } from 'react-router';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
+import { useLocation, useNavigate } from 'react-router';
 import {
   createDispatcher,
   normalizeEntityRef,
@@ -11,12 +21,14 @@ import {
 } from '@refinest/core';
 import { useAction, useApp, useDataRuntime, useDeleteOne } from '@refinest/react';
 import {
+  BanIcon,
   CopyIcon,
   DownloadIcon,
   LinkIcon,
   MailIcon,
   RefreshCwIcon,
   SendIcon,
+  ShieldCheckIcon,
   Trash2Icon,
   type LucideIcon,
 } from 'lucide-react';
@@ -35,6 +47,52 @@ import { pluralLabel, singularLabel } from './resource-meta';
  */
 
 const DispatcherContext = createContext<Dispatcher | null>(null);
+
+/** What a dialog an action opens is given: its props, and the way to close it. */
+export type ActionModalProps<P = Record<string, unknown>> = P & { onClose: () => void };
+
+/**
+ * The dialogs an action may open by name — `{ modal: { component, props } }`
+ * from its handler. A stand registers its own (`people.ts` registers the
+ * sign-in link and the block confirmation), so the dispatcher never names a
+ * resource's dialog itself.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const MODALS = new Map<string, ComponentType<ActionModalProps<any>>>();
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function registerModal(name: string, component: ComponentType<ActionModalProps<any>>): void {
+  MODALS.set(name, component);
+}
+
+/** What a stand's own create dialog is given by the screen that opens it. */
+export interface CreateDialogProps {
+  open: boolean;
+  /** Closed without making anything, or finished: back to the list. */
+  onClose: () => void;
+  /** Go to the record just made. */
+  onDone: (saved: { id: string }) => void;
+}
+
+const CREATE_DIALOGS = new Map<string, ComponentType<CreateDialogProps>>();
+
+/** A create dialog a stand names in `presentation.create.dialog`. */
+export function registerCreateDialog(name: string, component: ComponentType<CreateDialogProps>): void {
+  CREATE_DIALOGS.set(name, component);
+}
+
+export function createDialog(name: string | undefined): ComponentType<CreateDialogProps> | undefined {
+  return name ? CREATE_DIALOGS.get(name) : undefined;
+}
+
+/** Every list and record read again: after a dialog changed something an action could not say. */
+export function useRefetchData(): () => Promise<void> {
+  const runtime = useDataRuntime();
+  return useCallback(
+    () => runtime.queryClient.invalidateQueries({ predicate: (q) => isDataQuery(q.queryKey) }),
+    [runtime.queryClient],
+  );
+}
 
 /** Resolve an action's `redirect` descriptor to a URL path. */
 function resolveRedirect(to: RouteDescriptor): string {
@@ -63,6 +121,15 @@ function isDataQuery(key: readonly unknown[]): boolean {
 export function DispatcherProvider({ children }: { children: ReactNode }): ReactElement {
   const navigate = useNavigate();
   const runtime = useDataRuntime();
+  const [modal, setModal] = useState<{ component: string; props?: Record<string, unknown> } | null>(null);
+  // A dialog belongs to the page it was opened on: leaving it (Back, a link)
+  // closes it rather than leaving it over the next page.
+  const { pathname } = useLocation();
+  const [openedOn, setOpenedOn] = useState(pathname);
+  const here = useRef(pathname);
+  here.current = pathname;
+  if (modal && openedOn !== pathname) setModal(null);
+  if (!modal && openedOn !== pathname) setOpenedOn(pathname);
   const dispatcher = useMemo(
     () =>
       createDispatcher({
@@ -109,13 +176,24 @@ export function DispatcherProvider({ children }: { children: ReactNode }): React
           anchor.click();
           if (objectUrl) setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
         },
-        modal: () => {
-          notify.error('This action opens a dialog this panel does not have.');
+        modal: (requested) => {
+          if (!MODALS.has(requested.component)) {
+            notify.error('This action opens a dialog this panel does not have.');
+            return;
+          }
+          setOpenedOn(here.current);
+          setModal(requested);
         },
       }),
     [navigate, runtime.queryClient],
   );
-  return <DispatcherContext.Provider value={dispatcher}>{children}</DispatcherContext.Provider>;
+  const Modal = modal ? MODALS.get(modal.component) : undefined;
+  return (
+    <DispatcherContext.Provider value={dispatcher}>
+      {children}
+      {Modal ? <Modal {...modal?.props} onClose={() => setModal(null)} /> : null}
+    </DispatcherContext.Provider>
+  );
 }
 
 function useDispatcher(): Dispatcher {
@@ -132,12 +210,16 @@ const ACTION_ICONS: Record<string, LucideIcon> = {
   Send: SendIcon,
   Download: DownloadIcon,
   RefreshCw: RefreshCwIcon,
+  Ban: BanIcon,
+  ShieldCheck: ShieldCheckIcon,
 };
 
 type Surface = 'row' | 'show';
 
 type ItemAction = Omit<ActionHandler, 'visible'> & {
   label?: string;
+  /** A button of its own in a record's header; otherwise behind its "…". */
+  pinned?: boolean;
   icon?: string;
   showIn?: readonly string[];
   visible?: boolean | ((di: { record: Record<string, unknown>; ctx: unknown }) => boolean);
@@ -246,6 +328,15 @@ export function CopyIdMenuItem({ value, label = 'ID' }: { value: string; label?:
       Copy {label}
     </DropdownMenuItem>
   );
+}
+
+/**
+ * What "Copy …" names: the key field's own label where it says it is an ID
+ * ("User ID" → "Copy user ID"), otherwise just "ID".
+ */
+export function copyIdLabel(keyLabel: string | undefined): string {
+  if (!keyLabel || !/\bID$/.test(keyLabel)) return 'ID';
+  return keyLabel.replace(/^[A-Z](?=[a-z])/, (first) => first.toLowerCase());
 }
 
 /** "Delete user" as the last item of a menu, after a separator the caller draws: table-1's destructive row item. */

@@ -18,7 +18,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import type { ListFilter } from '../stands/types';
-import { ActionButton, CopyIdMenuItem, DeleteMenuItem, DeleteRecordsDialog, itemActions } from './actions';
+import {
+  ActionButton,
+  ActionMenuItem,
+  CopyIdMenuItem,
+  DeleteMenuItem,
+  DeleteRecordsDialog,
+  copyIdLabel,
+  itemActions,
+} from './actions';
 import { FieldValue } from './field-value';
 import { IdValue, Unbroken } from './ids';
 import { ButtonLink } from './link';
@@ -102,6 +110,9 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const heading = titledById ? single : title;
   const status = presentation.status?.of(record);
   const actions = itemActions(def, record, 'show', visibility);
+  // A record's header keeps the stand's pinned actions as buttons and the
+  // rest behind "…", so its title is not squeezed.
+  const unpinned = actions.filter((action) => !action.pinned);
   const highlights = (presentation.highlights ?? [])
     .map((name) => byName.get(name))
     .filter((field): field is FieldMeta => Boolean(field));
@@ -179,28 +190,33 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
             </div>
           </div>
           <div className="flex gap-2 sm:shrink-0">
-            {actions.map((action) => (
-              <ActionButton
-                key={action.name}
-                resource={resource}
-                action={action}
-                record={record}
-                className="flex-1 sm:flex-none"
-              />
-            ))}
+            {actions
+              .filter((action) => action.pinned)
+              .map((action) => (
+                <ActionButton
+                  key={action.name}
+                  resource={resource}
+                  action={action}
+                  record={record}
+                  className="flex-1 sm:flex-none"
+                />
+              ))}
             {editHref ? (
               <ButtonLink to={editHref} className="flex-1 sm:flex-none">
                 <PencilIcon data-icon="inline-start" />
                 Edit
               </ButtonLink>
             ) : null}
-            {copyId || remove ? (
+            {copyId || remove || unpinned.length ? (
+              // One "…" for everything a record offers but does not put
+              // first: the stand's unpinned actions (blocking a person), the
+              // key to copy, and Delete after a separator — as on a list row.
               <DropdownMenu>
                 <Tooltip>
                   <TooltipTrigger
                     render={
                       <DropdownMenuTrigger
-                        render={<Button variant="outline" size="icon" aria-label="More actions" />}
+                        render={<Button variant="outline" size="icon" aria-label="More actions" data-testid="record-more" />}
                       />
                     }
                   >
@@ -209,8 +225,11 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
                   <TooltipContent>More actions</TooltipContent>
                 </Tooltip>
                 <DropdownMenuContent align="end" className="w-48">
-                  {copyId ? <CopyIdMenuItem value={String(record.id)} /> : null}
-                  {copyId && remove ? <DropdownMenuSeparator /> : null}
+                  {unpinned.map((action) => (
+                    <ActionMenuItem key={action.name} resource={resource} action={action} record={record} />
+                  ))}
+                  {copyId ? <CopyIdMenuItem value={String(record.id)} label={copyIdLabel(key?.label)} /> : null}
+                  {(copyId || unpinned.length > 0) && remove ? <DropdownMenuSeparator /> : null}
                   {remove ? <DeleteMenuItem single={single} onSelect={() => setDeleting(true)} /> : null}
                 </DropdownMenuContent>
               </DropdownMenu>

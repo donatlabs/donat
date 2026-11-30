@@ -23,6 +23,9 @@ import { ProvisioningScreen } from './panel/provisioning';
 import { Page } from './panel/page';
 import { NotFound, RecordSkeleton } from './panel/resource-show';
 import { Landing, ReadableResource } from './panel/reachable';
+// The people screens' dialogs — inviting, sign-in links, blocking — register
+// themselves by the names `stands/people.ts` asks for.
+import './panel/people';
 
 import { ServersScreen } from './panel/agent-servers';
 import { ConnectionsScreen } from './panel/agent-connections';

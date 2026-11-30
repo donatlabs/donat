@@ -1,6 +1,8 @@
-import { Fragment, useEffect, useRef, useState, type MouseEvent, type ReactElement } from 'react';
-import { CheckIcon, CopyIcon, EyeIcon, EyeOffIcon } from 'lucide-react';
+import { Fragment, useEffect, useRef, useState, type MouseEvent, type ReactElement, type ReactNode } from 'react';
+import { CheckIcon, CopyIcon, EyeIcon, EyeOffIcon, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { notify } from './notify';
@@ -161,6 +163,61 @@ export function CopyableValue({
       </code>
       <CopyButton value={value} label={`Copy ${label}`} />
     </span>
+  );
+}
+
+/**
+ * A value made once and handed over now — a sign-in link, a new invitation's
+ * link: dialog-1's copy-link row. A labelled read-only field holding the
+ * whole value (selected on focus, so it can be copied by hand where the page
+ * has no clipboard) and `CopyButton` at its end. Every dialog that shows such
+ * a value once draws it through this, so they all look and copy alike.
+ */
+export function CopyField({
+  id,
+  label,
+  value,
+  copyLabel,
+  icon: Icon,
+  description,
+  testId,
+}: {
+  /** The input's id, for its label. */
+  id: string;
+  /** The field's label: "Link". */
+  label: string;
+  value: string;
+  /** The copy button's name: "Copy the link". */
+  copyLabel: string;
+  icon?: LucideIcon;
+  /** Under the field: how long it works, who it is for. */
+  description?: ReactNode;
+  /** On the input, whose value is the whole thing. */
+  testId?: string;
+}): ReactElement {
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <InputGroup>
+        {Icon ? (
+          <InputGroupAddon>
+            <Icon aria-hidden="true" />
+          </InputGroupAddon>
+        ) : null}
+        <InputGroupInput
+          id={id}
+          readOnly
+          value={value}
+          className="font-mono text-xs"
+          data-testid={testId}
+          onFocus={(event) => event.currentTarget.select()}
+        />
+        <InputGroupAddon align="inline-end">
+          <CopyButton value={value} label={copyLabel} testId={testId ? `${testId}-copy` : undefined} />
+        </InputGroupAddon>
+      </InputGroup>
+      {description ? <FieldDescription>{description}</FieldDescription> : null}
+    </Field>
   );
 }
 

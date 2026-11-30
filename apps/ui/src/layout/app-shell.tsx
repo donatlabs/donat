@@ -155,17 +155,22 @@ function ResourceNav(): React.ReactElement {
 /**
  * The stand's resources the role may read, and only those: a list it cannot
  * read is a refused query and a failed screen, journalled each time it is
- * opened. Skeleton rows while the schema is read; no group at all for a role
- * that reads none of them.
+ * opened. Grouped by the label each resource declares (`nav`), in the order
+ * the groups first appear — an application's own tables under Data, the
+ * engine's people under Access — and a group none of whose tables the role
+ * reads is not drawn at all. Skeleton rows while the schema is read.
  */
 function DataNav(): React.ReactElement | null {
   const app = useApp();
+  const { stand } = useStand();
   const { pathname } = useLocation();
   const readable = useReadableResources();
+  const groupOf = (name: string) => stand.resources.find((entry) => entry.name === name)?.nav ?? 'Data';
   if (readable === undefined) {
+    const first = app.registry.list()[0];
     return (
       <SidebarGroup aria-busy="true" data-testid="data-nav-loading">
-        <SidebarGroupLabel>Data</SidebarGroupLabel>
+        <SidebarGroupLabel>{first ? groupOf(first.name) : 'Data'}</SidebarGroupLabel>
         <SidebarGroupContent>
           <SidebarMenu>
             {[0, 1, 2].map((index) => (
@@ -178,38 +183,45 @@ function DataNav(): React.ReactElement | null {
       </SidebarGroup>
     );
   }
-  const defs = app.registry.list().filter((def) => readable.includes(def.name));
-  if (defs.length === 0) return null;
+  const groups = new Map<string, ReturnType<typeof app.registry.list>>();
+  for (const def of app.registry.list()) {
+    if (!readable.includes(def.name)) continue;
+    const label = groupOf(def.name);
+    groups.set(label, [...(groups.get(label) ?? []), def]);
+  }
+  if (groups.size === 0) return null;
   return (
     <>
-      <SidebarGroup data-testid="data-nav">
-        <SidebarGroupLabel>Data</SidebarGroupLabel>
-        <SidebarGroupContent>
-          <SidebarMenu>
-            {defs.map((def) => {
-              const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
-              const label = pluralLabel(def, def.name);
-              const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
-              const active = pathname === href || pathname.startsWith(`${href}/`);
-              return (
-                <SidebarMenuItem key={def.name}>
-                  <SidebarMenuButton
-                    isActive={active}
-                    // `isActive` only styles it; the link it renders says
-                    // which screen is this one.
-                    aria-current={active ? 'page' : undefined}
-                    tooltip={label}
-                    render={<Link to={href} />}
-                  >
-                    <Icon />
-                    <span>{label}</span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              );
-            })}
-          </SidebarMenu>
-        </SidebarGroupContent>
-      </SidebarGroup>
+      {[...groups].map(([group, defs]) => (
+        <SidebarGroup key={group} data-testid={`nav-${group.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
+          <SidebarGroupLabel>{group}</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {defs.map((def) => {
+                const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
+                const label = pluralLabel(def, def.name);
+                const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
+                const active = pathname === href || pathname.startsWith(`${href}/`);
+                return (
+                  <SidebarMenuItem key={def.name}>
+                    <SidebarMenuButton
+                      isActive={active}
+                      // `isActive` only styles it; the link it renders says
+                      // which screen is this one.
+                      aria-current={active ? 'page' : undefined}
+                      tooltip={label}
+                      render={<Link to={href} />}
+                    >
+                      <Icon />
+                      <span>{label}</span>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                );
+              })}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      ))}
     </>
   );
 }
@@ -503,4 +515,3 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
     </RefreshProvider>
   );
 }
-

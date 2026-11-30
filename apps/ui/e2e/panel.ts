@@ -166,6 +166,29 @@ export async function invite(page: Page, userId: string): Promise<{ id: string; 
   return { id: created.item.id, path: `/invitation/${created.item.id}` };
 }
 
+/**
+ * Invite somebody the way an operator does: the Invite dialog over the people
+ * list, then the link it shows. Hands back the link's path and the person.
+ */
+export async function inviteThroughDialog(
+  page: Page,
+  { email, name, role }: { email: string; name?: string; role: string },
+): Promise<{ path: string; userId: string }> {
+  await page.goto('/users');
+  await page.getByTestId('list-create').click();
+  await expect(page.getByTestId('invite-dialog')).toBeVisible({ timeout: 30_000 });
+  await page.getByTestId('invite-email').fill(email);
+  if (name) await page.getByTestId('invite-name').fill(name);
+  await page.getByTestId('invite-role').click();
+  await page.getByRole('option', { name: role, exact: true }).click();
+  await page.getByTestId('invite-submit').click();
+  const link = await page.getByTestId('sign-in-link').inputValue({ timeout: 30_000 });
+  await page.getByTestId('invite-open').click();
+  await page.waitForURL(/\/users\/(?!create$)[^/]+$/, { timeout: 30_000 });
+  const userId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop()!);
+  return { path: new URL(link).pathname, userId };
+}
+
 /** Follow an invitation link and choose a password, as the person it was sent to. */
 export async function acceptInvitation(
   page: Page,

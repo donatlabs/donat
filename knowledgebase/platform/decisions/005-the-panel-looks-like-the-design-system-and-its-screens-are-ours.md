@@ -121,7 +121,7 @@ them:
 | List / breakdown | `DataTable`, `BreakdownTable`, `ShareBar` (`table.tsx`) | table-1, workspace-2 |
 | Paging, time window | `Pager`, `useCursorPages`, `useStepBackWhenEmpty` (`pager.tsx`); `RangeSelect`, `useTimeWindow` (`time-window.tsx`) | table-1, workspace-2 |
 | Moments and numbers | `formatWhen`, `formatNumber` (`format.ts`), `<When>` (`when.tsx`) | table-1 |
-| Ids, secrets, people | `IdValue`, `SecretValue`, `CopyableValue` (`ids.tsx`), `PersonCell` (`person.tsx`) | settings-11, table-1 |
+| Ids, secrets, people | `IdValue`, `SecretValue`, `CopyableValue`, `CopyField` — a value made once, to copy (`ids.tsx`), `PersonCell` (`person.tsx`) | settings-11, table-1, dialog-1 |
 | States | `StatusBadge` (icon override, `info` tone), `YesNoBadge` (`presentation.tsx`); `EmptyState` with `items` / `filtered` (`states.tsx`) | table-1, empty-section-2 |
 | Confirming, detail | `ConfirmDialog` (`confirm.tsx`), `Inspector` (`inspector.tsx`) | dialog-1, agent-8 |
 | Refresh | `useRefreshable` (`refresh.tsx`): every loader registers, the shell's button calls them and spins while any loads | app-shell-4 |

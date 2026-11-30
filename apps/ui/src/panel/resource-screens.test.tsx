@@ -236,13 +236,22 @@ describe('a list a role manages (users)', () => {
     await waitFor(() => expect(screen.queryByRole('region', { name: 'Bulk actions' })).toBeNull());
   });
 
-  it('offers Open, Edit, Copy ID and — last, after a separator — Delete in the row menu', async () => {
+  it('offers Open, Edit, Copy user ID, the stand’s actions and — last, after a separator — Delete in the row menu', async () => {
     mount('/users');
     const frame = await table();
     const trigger = await within(frame).findByRole('button', { name: 'Actions for Ada Lovelace' }, { timeout: 5000 });
     openMenu(trigger);
     const items = await screen.findAllByRole('menuitem');
-    expect(items.map((item) => item.textContent)).toEqual(['Open', 'Edit', 'Copy ID', 'Delete user']);
+    // The key's own label names what is copied; a person's actions (#116)
+    // follow it, and Delete stays last.
+    expect(items.map((item) => item.textContent)).toEqual([
+      'Open',
+      'Edit',
+      'Copy user ID',
+      'New sign-in link',
+      'Block',
+      'Delete user',
+    ]);
   });
 
   it('asks for the name typed before deleting a person, and says what deleting does', async () => {
@@ -351,6 +360,22 @@ describe('a list on a phone (invitations)', () => {
     });
   });
 
+  it('filters people by a state worked out from related rows, through the relationships', async () => {
+    const sent = mount('/users');
+    openMenu(await screen.findByRole('button', { name: /^status$/i }, { timeout: 5000 }));
+    const offered = (await screen.findAllByRole('menuitemcheckbox')).map((item) => item.textContent);
+    expect(offered).toEqual(['Invited', 'Invitation expired', 'Active', 'Blocked']);
+    fireEvent.click(screen.getByRole('menuitemcheckbox', { name: 'Invited' }));
+    await waitFor(() => {
+      const asked = sent.filter((body) => (body.query ?? '').includes('donat_auth_user(')).at(-1);
+      const where = JSON.stringify(asked?.variables.where);
+      // Not blocked, never signed in, and holding an operator's link that still works.
+      expect(where).toContain('{"blocked":{"_eq":false}}');
+      expect(where).toContain('{"_not":{"events":{"kind":{"_in":["sign_in","sign_in_sso","invitation_accepted"]}}}}');
+      expect(where).toMatch(/\{"invitations":\{"_and":\[\{"accepted_at":\{"_is_null":true\}\},\{"purpose":\{"_eq":"invitation"\}\},\{"expires_at":\{"_gte":"[^"]+"\}\}\]\}\}/);
+    });
+  });
+
   it('names the record a list is filtered to, and lets the filter go', async () => {
     const href = (await import('./resource-show')).filteredListHref('/invitations', 'invitations', {
       field: 'user_id',
@@ -370,7 +395,7 @@ describe('a list on a phone (invitations)', () => {
 });
 
 describe('a record', () => {
-  it('keeps Delete and Copy ID under More, one Edit label, and the details once', async () => {
+  it('keeps unpinned actions, Copy ID and Delete under one More, one Edit label, and the details once', async () => {
     mount('/users/u-ada');
     const more = await screen.findByRole('button', { name: 'More actions' }, { timeout: 5000 });
     expect(screen.queryByRole('button', { name: /^delete/i })).toBeNull();
@@ -381,7 +406,10 @@ describe('a record', () => {
     expect(screen.getAllByRole('heading', { name: 'Details' })).toHaveLength(1);
     openMenu(more);
     const items = await screen.findAllByRole('menuitem');
-    expect(items.map((item) => item.textContent)).toEqual(['Copy ID', 'Delete user']);
+    // One "…": the stand's unpinned action (Block), the key, then Delete.
+    expect(items.map((item) => item.textContent)).toEqual(['Block', 'Copy user ID', 'Delete user']);
+    // The pinned one is a button of its own.
+    expect(screen.getByRole('button', { name: 'New sign-in link' })).toBeDefined();
   });
 
   it('masks an invitation’s id, which is its secret', async () => {
@@ -508,8 +536,10 @@ describe('making and changing a record', () => {
     fireEvent.click(await screen.findByRole('button', { name: /new invitation/i }, { timeout: 5000 }));
     fireEvent.click(await screen.findByRole('button', { name: /^create$/i }));
     const shown = await screen.findByTestId('created-value');
-    expect(shown.textContent).toContain(`${window.location.origin}/invitation/new-invitation-id`);
-    fireEvent.click(within(shown).getByRole('button', { name: 'Copy the invitation link' }));
+    // Drawn as dialog-1's copy-link row (`CopyField`), the one way every
+    // dialog shows a link made once.
+    expect((shown as HTMLInputElement).value).toBe(`${window.location.origin}/invitation/new-invitation-id`);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy the invitation link' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/invitation/new-invitation-id`));
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     await waitFor(() => expect(screen.queryByTestId('created-value')).toBeNull());
