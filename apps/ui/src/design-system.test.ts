@@ -98,7 +98,6 @@ describe('every screen uses the shared primitives', () => {
     // An id is an `IdValue` (cut by CSS, copied whole); a moment is a `<When>`
     // (the reader's day, not the UTC date a cut ISO string gives).
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-approvals.tsx': 1,
       'panel/agent-memory.tsx': 1,
       'panel/agent-servers.tsx': 1,
     };
@@ -108,7 +107,6 @@ describe('every screen uses the shared primitives', () => {
   it('prints dates and numbers in the reader’s locale, never a fixed one', () => {
     // `format.ts` is the one policy: `formatWhen`, `formatNumber`, `<When>`.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'panel/agent-approvals.tsx': 1,
       'panel/agent-numbers.tsx': 2,
     };
     expect(countByFile(/['"]en-US['"]/)).toEqual(ALLOWED_UNTIL_PHASE_2);
