@@ -1,0 +1,16 @@
+---
+source: crates/server/src/introspect.rs
+assertion_line: 615
+expression: customer
+---
+table:
+  name: customer
+  schema: public
+array_relationships:
+  - name: orders
+    using:
+      foreign_key_constraint_on:
+        column: customer_id
+        table:
+          name: order
+          schema: public
