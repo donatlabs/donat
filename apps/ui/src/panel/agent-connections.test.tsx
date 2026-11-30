@@ -46,19 +46,28 @@ function stubDisconnect(status: number): { posted: string[]; credentials: (Reque
 }
 
 describe('ConnectionsScreen', () => {
-  it('lists each connection, grouped by whether it is connected, and as whom', async () => {
+  it('lists each connection, the ones waiting for your account first, and as whom', async () => {
     const { sent } = stubMcp({
       tools: ['describe_my_connections'],
-      calls: { describe_my_connections: () => ok({ connections: [CRM, MAIL] }) },
+      calls: { describe_my_connections: () => ok({ connections: [MAIL, CRM] }) },
     });
     renderAgent(<ConnectionsScreen />);
     const list = await screen.findByTestId('connections-list');
     const connected = within(list).getByRole('region', { name: /^Connected\s*1$/ });
-    const not = within(list).getByRole('region', { name: /^Not connected\s*1$/ });
+    // A process the person starts uses it, so it waits for them: named so, and first.
+    const not = within(list).getByRole('region', { name: /^Needs your account\s*1$/ });
+    expect(not.compareDocumentPosition(connected) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(connected).getByText('Connected as ana@acme.example')).toBeTruthy();
     expect(within(not).getByText('crm')).toBeTruthy();
     expect(within(not).getByText('Not connected · used by 1 process')).toBeTruthy();
+    // The row carries its own Connect (from lg up), beside the row's button rather than in it.
+    const rowConnect = within(not).getByTestId('connection-row-connect');
+    expect(rowConnect.parentElement?.className).toContain('max-lg:hidden');
+    expect(rowConnect.parentElement?.parentElement?.tagName).toBe('LI');
+    expect(within(list).queryAllByTestId('connection-row-connect')).toHaveLength(1);
     // The first one listed is the one shown.
+    expect(screen.getByTestId('connection-status').textContent).toBe('Not connected');
+    fireEvent.click(within(list).getByText('mail'));
     expect(screen.getByTestId('connection-status').textContent).toBe('Connected');
     expect(screen.getByTestId('connection-connected-as').textContent).toBe('ana@acme.example');
     expect(within(screen.getByTestId('connection-used-by')).getByText('send_invoice')).toBeTruthy();
@@ -83,10 +92,13 @@ describe('ConnectionsScreen', () => {
     expect(list.className).toContain('lg:w-88');
     expect(list.className).toContain('lg:border-r');
     expect(list.closest('[data-slot="card"]')).toBeNull();
-    const title = within(screen.getByTestId('connection-detail')).getByRole('heading', { level: 2, name: 'mail' });
+    const title = within(screen.getByTestId('connection-detail')).getByRole('heading', { level: 2, name: 'crm' });
     expect(title.className).toContain('heading-sm');
     expect(screen.getByTestId('connection-status').querySelector('svg')).not.toBeNull();
-    expect(screen.getAllByRole('note')).toHaveLength(1);
+    // Read-only is said once, as the header's badge, not as a note eating the first screen.
+    expect(screen.queryAllByRole('note')).toHaveLength(0);
+    expect(screen.getByTestId('connections-declared').textContent).toContain('Declared in connectors.yaml');
+    expect(screen.getByRole('banner').contains(screen.getByTestId('connections-declared'))).toBe(true);
   });
 
   it('on a phone, opens a connection from the list and comes back with Back', async () => {
@@ -311,5 +323,38 @@ describe('ConnectionsScreen', () => {
     });
     renderAgent(<ConnectionsScreen />);
     expect((await screen.findByRole('alert')).textContent).toContain('the credential store could not be read');
+  });
+
+  it('calls the ones nothing of yours uses plainly "Not connected", still first', async () => {
+    const idle = { ...CRM, used_by: [] };
+    stubMcp({
+      tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [MAIL, idle] }) },
+    });
+    renderAgent(<ConnectionsScreen />);
+    const list = await screen.findByTestId('connections-list');
+    const headings = within(list).getAllByRole('heading').map((heading) => heading.textContent);
+    expect(headings).toEqual(['Not connected1', 'Connected1']);
+  });
+
+  it('puts the connected account and Disconnect straight under the name', async () => {
+    stubMcp({
+      tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [CONNECTED_CRM] }) },
+    });
+    renderAgent(<ConnectionsScreen />);
+    const connected = await screen.findByTestId('connection-connected');
+    expect(connected.compareDocumentPosition(screen.getByTestId('connection-used-by')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('opens the connection a link from Your account names', async () => {
+    stubMcp({
+      tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [CRM, MAIL] }) },
+    });
+    renderAgent(<ConnectionsScreen />, '/?open=mail');
+    await screen.findByTestId('connections-list');
+    expect(screen.getByTestId('connection-status').textContent).toBe('Connected');
+    expect(screen.queryByTestId('connect-confirm')).toBeNull();
   });
 });
