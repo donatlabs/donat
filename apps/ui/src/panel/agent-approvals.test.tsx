@@ -633,7 +633,9 @@ describe('ApprovalsScreen, stepping through the inbox', () => {
     const table = await inboxTable();
     await approveFromRow(within(table).getByText('200').closest('tr')!, /^approve/i);
     await waitFor(() => expect(screen.queryByTestId('approve-dialog')).toBeNull());
-    fireEvent.click(within(inboxNow()).getByText('100'));
+    // The inbox is read again after the decision: wait for the row to be back
+    // on screen, not for the read to have happened by the next line.
+    fireEvent.click(await waitFor(() => within(inboxNow()).getByText('100')));
     await waitFor(() => expect(where()).toBe('?request=first'));
     fireEvent.keyDown(window, { key: 'j' });
     await waitFor(() => expect(where()).toBe('?request=third'));
