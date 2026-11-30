@@ -1487,8 +1487,13 @@ async fn run() -> anyhow::Result<()> {
             )
         })?
         .map(|config| {
-            donat_server::otlp::Exporter::new(&config)
-                .map(|exporter| (std::sync::Arc::new(exporter), config.interval))
+            donat_server::otlp::Exporter::new(&config).map(|exporter| {
+                (
+                    std::sync::Arc::new(exporter),
+                    config.interval,
+                    config.propagate,
+                )
+            })
         })
         .transpose()
         .map_err(anyhow::Error::msg)?;
@@ -1722,8 +1727,13 @@ async fn run() -> anyhow::Result<()> {
     // one: on a timer, and once more after the last request of a stop is
     // answered (`requests_answered`, cancelled by the drain below).
     let requests_answered = tokio_util::sync::CancellationToken::new();
-    if let Some((exporter, interval)) = &otlp {
-        tracing::info!(target: "donat::otlp", interval_seconds = interval.as_secs(), "pushing metrics and spans over OTLP");
+    if let Some((exporter, interval, propagate)) = &otlp {
+        tracing::info!(target: "donat::otlp", interval_seconds = interval.as_secs(), propagate = *propagate, "pushing metrics and spans over OTLP");
+        // An outbound call made inside a traced request tells the callee its
+        // client span (`traceparent`), unless the deployment said not to.
+        if *propagate {
+            donat_server::otlp::trace::enable_propagation();
+        }
         donat_server::otlp::spawn(
             exporter.clone(),
             *interval,

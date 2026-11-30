@@ -45,6 +45,9 @@ REFUSALS: list[tuple[list[str], str]] = [
     # engine would refuse it: not http(s), or a path the engine adds itself.
     (["--set", "env.DONAT_OTLP_ENDPOINT=http://c:4318"], "is set by the chart"),
     (["--set", "env.DONAT_OTLP_HEADERS=a=b"], "is set by the chart"),
+    (["--set", "env.DONAT_OTLP_PROPAGATE=false"], "is set by the chart"),
+    # Propagation is true or false, as the engine reads it, and nothing else.
+    (["--set", "otlp.endpoint=http://c:4318", "--set-string", "otlp.propagate=maybe"], "propagate"),
     (["--set", "otlp.endpoint=grpc://otel-collector:4317"], "otlp.endpoint must be an http:// or https:// address"),
     (["--set", "otlp.endpoint=http://otel-collector:4318/v1/traces"], "without a path"),
     (["--set", "otlp.headersSecret.name=otlp"], "otlp.headersSecret is set but otlp.endpoint is empty"),
@@ -152,6 +155,16 @@ RENDERS: list[tuple[list[str], str]] = [
     (["--set", "otlp.endpoint=http://otel-collector:4318", "--set", "otlp.headersSecret.name=otlp",
       "--show-only", "templates/deployment.yaml"],
      'name: DONAT_OTLP_HEADERS\n              valueFrom:\n                secretKeyRef:\n                  name: "otlp"\n                  key: "headers"'),
+    # Trace context goes on to the callees by default; false switches it off,
+    # and `default` must not turn an explicit false back on.
+    (["--set", "otlp.endpoint=http://otel-collector:4318", "--show-only", "templates/deployment.yaml"],
+     'name: DONAT_OTLP_PROPAGATE\n              value: "true"'),
+    (["--set", "otlp.endpoint=http://otel-collector:4318", "--set", "otlp.propagate=false",
+      "--show-only", "templates/deployment.yaml"],
+     'name: DONAT_OTLP_PROPAGATE\n              value: "false"'),
+    (["--set", "otlp.endpoint=http://otel-collector:4318", "--set", "otlp.propagate=null",
+      "--show-only", "templates/deployment.yaml"],
+     'name: DONAT_OTLP_PROPAGATE\n              value: "true"'),
     # The engine reads a scheme in any case; so does the chart.
     (["--set", "otlp.endpoint=HTTP://otel-collector:4318", "--show-only", "templates/deployment.yaml"],
      'value: "HTTP://otel-collector:4318"'),

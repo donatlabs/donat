@@ -283,8 +283,10 @@ and a span per request — with a child per SQL statement and outbound call —
 over OTLP/HTTP JSON to a collector: an OpenTelemetry Collector, a Datadog Agent
 or Grafana Alloy. `otlp.headersSecret` names a Secret key holding
 `name=value,name=value` headers for every push (an intake's API key). A
-caller's `traceparent` is continued; a span never carries a query, a variable,
-a token or a raw path. An endpoint with a path, or not http(s), is refused at
+caller's `traceparent` is continued, and an MCP upstream, action handler or
+remote schema called inside a traced request receives the `traceparent` of the
+engine's call (`otlp.propagate: false` stops that header and keeps the spans);
+a span never carries a query, a variable, a token or a raw path. An endpoint with a path, or not http(s), is refused at
 render time, as the engine refuses it.
 
 ## Credentials from a secret store

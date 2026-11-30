@@ -529,6 +529,29 @@ fn a_malformed_endpoint_is_refused_by_validate_and_by_the_boot() {
     );
     let (ok, said) = validate("http://otel-collector:4318");
     assert!(ok, "{said}");
+    // Propagation is switched by `true` or `false`, and by nothing else.
+    let propagate = |value: &str| {
+        let output = Command::new(engine_binary())
+            .args(["validate", "--metadata-dir"])
+            .arg(s.metadata_dir())
+            .env("DONAT_DATABASE_URL", s.db_url())
+            .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")
+            .env("DONAT_OTLP_ENDPOINT", "http://otel-collector:4318")
+            .env("DONAT_OTLP_PROPAGATE", value)
+            .output()
+            .expect("run donat validate");
+        let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&output.stderr));
+        (output.status.success(), said)
+    };
+    let (ok, said) = propagate("off");
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("DONAT_OTLP_PROPAGATE must be true or false"),
+        "{said}"
+    );
+    let (ok, said) = propagate("false");
+    assert!(ok, "{said}");
 
     // The boot refuses before it reads anything else.
     let output = Command::new(engine_binary())
@@ -708,4 +731,296 @@ fn an_action_url_built_from_the_session_is_not_in_its_span() {
         "the session value was pushed: {everything}"
     );
     assert!(!everything.contains(".invalid"), "{everything}");
+}
+
+/// An engine serving the `mirror_headers` action, whose handler answers with
+/// the headers it received, to the role `tester`.
+fn mirror_headers_suite(name: &str, env: &[(&str, &str)]) -> donat_conformance::Running {
+    let mut suite = Suite::new(name)
+        .request_header("X-Donat-Role", "tester")
+        .with_action_webhook();
+    for (key, value) in env {
+        suite = suite.env(key, value);
+    }
+    let s = suite.start();
+    s.setup_v1q("queries/actions/sync/schema_setup.yaml");
+    s.post(
+        "/v1/query",
+        &json!({
+            "type": "create_action_permission",
+            "args": { "action": "mirror_headers", "role": "tester" }
+        }),
+        &[],
+    );
+    s
+}
+
+/// What the handler received, as `(name, value)` with lower-cased names.
+fn mirrored(s: &donat_conformance::Running, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    let headers: Vec<(String, String)> = extra
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let (status, body) = s.post(
+        "/v1/graphql",
+        &json!({ "query": "{ mirror_headers { headers { name value } } }" }),
+        &headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    body["data"]["mirror_headers"]["headers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the handler's headers: {body}"))
+        .iter()
+        .map(|header| {
+            (
+                header["name"].as_str().unwrap().to_string(),
+                header["value"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn named<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+/// A caller's trace context, in full: the `traceparent` the engine continues,
+/// and a `tracestate` and `baggage` it never passes on.
+fn callers_context() -> Vec<(&'static str, String)> {
+    vec![
+        ("traceparent", format!("00-{TRACE_ID}-{CALLER_SPAN}-01")),
+        ("tracestate", "vendor=state-marker-31".to_string()),
+        ("baggage", "user=baggage-marker-62".to_string()),
+    ]
+}
+
+fn as_pairs<'a>(context: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    context.iter().map(|(k, v)| (*k, v.as_str())).collect()
+}
+
+/// The handler an action calls inside a traced request is told of the call's
+/// client span — the one the collector receives — and of nothing else the
+/// caller sent. A caller that is not sampling has nothing recorded, so nothing
+/// is sent; a `traceparent` the action declares is the one sent.
+#[test]
+fn an_action_handler_continues_the_trace_under_the_calls_client_span() {
+    let collector = cron_webhook::spawn();
+    let mut s = mirror_headers_suite(
+        "otlp_export_propagate",
+        &[
+            ("DONAT_OTLP_ENDPOINT", collector.base_url()),
+            ("DONAT_OTLP_INTERVAL_SECONDS", "1"),
+        ],
+    );
+    let context = callers_context();
+    let received = mirrored(&s, &as_pairs(&context));
+    let sent = named(&received, "traceparent");
+    assert_eq!(sent.len(), 1, "{received:?}");
+    let parts: Vec<&str> = sent[0].split('-').collect();
+    assert_eq!(parts.len(), 4, "{sent:?}");
+    assert_eq!(parts[0], "00");
+    assert_eq!(parts[1], TRACE_ID, "the caller's trace goes on");
+    assert_ne!(
+        parts[2], CALLER_SPAN,
+        "the handler's parent is the engine's span"
+    );
+    assert_eq!(parts[2].len(), 16);
+    assert_eq!(parts[3], "01");
+    for name in ["tracestate", "baggage"] {
+        assert!(named(&received, name).is_empty(), "{name}: {received:?}");
+    }
+
+    // The span id sent is the client span the collector receives, under the
+    // request's server span.
+    let (server, call) = collector.wait_until("the action's client span", WITHIN, |pushed| {
+        let spans = spans(pushed);
+        let call = spans
+            .iter()
+            .find(|span| span["traceId"] == TRACE_ID && span["spanId"] == parts[2])?
+            .clone();
+        let server = spans
+            .iter()
+            .find(|span| span["spanId"] == call["parentSpanId"])?
+            .clone();
+        Some((server, call))
+    });
+    assert_eq!(call["kind"], 3);
+    assert_eq!(
+        attribute(&call, "donat.outbound"),
+        Some(&json!({ "stringValue": "action" }))
+    );
+    assert_eq!(server["kind"], 2);
+    assert_eq!(server["parentSpanId"], CALLER_SPAN);
+    // What the caller put in `tracestate` and `baggage` reached nobody.
+    let everything = serde_json::to_string(
+        &collector
+            .received()
+            .iter()
+            .map(|push| push.body.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(!everything.contains("state-marker-31"), "{everything}");
+    assert!(!everything.contains("baggage-marker-62"), "{everything}");
+
+    // A request without a caller's trace starts one, and the handler is told
+    // of it.
+    let received = mirrored(&s, &[]);
+    let sent = named(&received, "traceparent");
+    assert_eq!(sent.len(), 1, "{received:?}");
+    assert!(!sent[0].contains(TRACE_ID), "{sent:?}");
+
+    // A caller that is not sampling: nothing is recorded, nothing is sent.
+    let unsampled = format!("00-{UNSAMPLED_TRACE}-b7ad6b7169203331-00");
+    let received = mirrored(&s, &[("traceparent", &unsampled)]);
+    assert!(named(&received, "traceparent").is_empty(), "{received:?}");
+
+    // A `traceparent` the action declares is the deployment's: it is sent as
+    // declared, once, whatever the request's trace.
+    let declared = "00-11111111111111111111111111111111-2222222222222222-01";
+    s.restart_with(|metadata| {
+        let action = metadata
+            .actions
+            .iter_mut()
+            .find(|action| action.name == "mirror_headers")
+            .expect("the mirror_headers action");
+        action.definition.headers =
+            serde_json::from_value(json!([{ "name": "traceparent", "value": declared }]))
+                .expect("an action header");
+    });
+    let received = mirrored(&s, &as_pairs(&context));
+    assert_eq!(
+        named(&received, "traceparent"),
+        vec![declared],
+        "{received:?}"
+    );
+}
+
+/// `DONAT_OTLP_PROPAGATE=false` records the call and tells the handler
+/// nothing.
+#[test]
+fn with_propagation_switched_off_the_handler_is_told_nothing() {
+    let collector = cron_webhook::spawn();
+    let s = mirror_headers_suite(
+        "otlp_export_propagate_off",
+        &[
+            ("DONAT_OTLP_ENDPOINT", collector.base_url()),
+            ("DONAT_OTLP_INTERVAL_SECONDS", "1"),
+            ("DONAT_OTLP_PROPAGATE", "false"),
+        ],
+    );
+    let received = mirrored(&s, &as_pairs(&callers_context()));
+    for name in ["traceparent", "tracestate", "baggage"] {
+        assert!(named(&received, name).is_empty(), "{name}: {received:?}");
+    }
+    // The call is still traced: only the header is switched off.
+    collector.wait_until("the action's client span", WITHIN, |pushed| {
+        spans(pushed).into_iter().find(|span| {
+            span["traceId"] == TRACE_ID
+                && attribute(span, "donat.outbound") == Some(&json!({ "stringValue": "action" }))
+        })
+    });
+}
+
+/// With no collector named, the engine adds no trace header to what it
+/// sends, and passes on none of the caller's.
+#[test]
+fn without_a_collector_the_handler_is_told_nothing() {
+    let s = mirror_headers_suite("otlp_export_propagate_none", &[]);
+    let received = mirrored(&s, &as_pairs(&callers_context()));
+    for name in ["traceparent", "tracestate", "baggage"] {
+        assert!(named(&received, name).is_empty(), "{name}: {received:?}");
+    }
+}
+
+/// A remote schema forward made inside a traced request carries the
+/// `traceparent` of its client span, beside the client headers it forwards
+/// (`forward_client_headers`), and none of the caller's `tracestate` or
+/// `baggage`. A caller that is not sampling has nothing sent.
+#[test]
+fn a_remote_schema_continues_the_trace_under_the_forwards_client_span() {
+    let (remote, seen) = donat_conformance::remote_graphql::spawn_recording();
+    let collector = cron_webhook::spawn();
+    let s = Suite::new("otlp_export_remote_schema")
+        .request_header("X-Donat-Role", "user")
+        .env("GRAPHQL_SERVICE_1", &remote)
+        .env("DONAT_OTLP_ENDPOINT", collector.base_url())
+        .env("DONAT_OTLP_INTERVAL_SECONDS", "1")
+        .start();
+    s.post(
+        "/v1/metadata",
+        &json!({
+            "type": "add_remote_schema",
+            "args": {
+                "name": "remote",
+                "definition": { "url": "{{GRAPHQL_SERVICE_1}}", "forward_client_headers": true }
+            }
+        }),
+        &[],
+    );
+    s.post(
+        "/v1/metadata",
+        &json!({
+            "type": "add_remote_schema_permissions",
+            "args": {
+                "remote_schema": "remote",
+                "role": "user",
+                "definition": { "schema": "type Query { hello: String }\nschema { query: Query }\n" }
+            }
+        }),
+        &[],
+    );
+    let forward = |headers: Vec<(&'static str, String)>| {
+        let before = seen.lock().unwrap().len();
+        let headers: Vec<(String, String)> = headers
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect();
+        let (status, body) = s.post("/v1/graphql", &json!({ "query": "{ hello }" }), &headers);
+        assert_eq!(status, 200, "{body}");
+        assert!(body["data"]["hello"].is_string(), "{body}");
+        let forwarded = seen.lock().unwrap()[before..].to_vec();
+        assert_eq!(forwarded.len(), 1, "one forward: {forwarded:?}");
+        forwarded.into_iter().next().unwrap()
+    };
+
+    let mut context = callers_context();
+    context.push(("x-donat-marker", "forwarded".to_string()));
+    let received = forward(context);
+    let sent = named(&received, "traceparent");
+    assert_eq!(sent.len(), 1, "{received:?}");
+    let parts: Vec<&str> = sent[0].split('-').collect();
+    assert_eq!(parts.len(), 4, "{sent:?}");
+    assert_eq!((parts[0], parts[1], parts[3]), ("00", TRACE_ID, "01"));
+    assert_ne!(parts[2], CALLER_SPAN, "the remote's parent is the forward");
+    assert_eq!(parts[2].len(), 16);
+    for name in ["tracestate", "baggage"] {
+        assert!(named(&received, name).is_empty(), "{name}: {received:?}");
+    }
+    // What `forward_client_headers` forwards still goes.
+    assert_eq!(
+        named(&received, "x-donat-marker"),
+        vec!["forwarded"],
+        "{received:?}"
+    );
+    // The span id sent is the forward's client span.
+    collector.wait_until("the forward's client span", WITHIN, |pushed| {
+        spans(pushed).into_iter().find(|span| {
+            span["traceId"] == TRACE_ID
+                && span["spanId"] == parts[2]
+                && attribute(span, "donat.outbound")
+                    == Some(&json!({ "stringValue": "remote_schema" }))
+        })
+    });
+
+    // A caller that is not sampling: nothing recorded, nothing sent.
+    let received = forward(vec![(
+        "traceparent",
+        format!("00-{UNSAMPLED_TRACE}-b7ad6b7169203331-00"),
+    )]);
+    assert!(named(&received, "traceparent").is_empty(), "{received:?}");
 }

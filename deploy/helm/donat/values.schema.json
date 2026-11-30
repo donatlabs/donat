@@ -287,7 +287,8 @@
           }
         },
         "serviceName": { "type": "string", "minLength": 1 },
-        "intervalSeconds": { "type": "integer", "minimum": 1 }
+        "intervalSeconds": { "type": "integer", "minimum": 1 },
+        "propagate": { "type": "boolean" }
       }
     },
     "autoscaling": {

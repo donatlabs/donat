@@ -644,7 +644,9 @@ impl<'a> Client<'a> {
         // the upstream's host, never the message or its arguments.
         let mut span =
             crate::otlp::trace::ChildSpan::outbound("mcp_upstream", "POST", &self.upstream.url);
-        let sent = request.json(&body).send().await;
+        // The upstream continues the trace under that span, unless the
+        // deployment switched propagation off.
+        let sent = span.send(request.json(&body)).await;
         match &sent {
             Ok(response) => span.set_response_status(response.status().as_u16()),
             Err(_) => span.set_error(),

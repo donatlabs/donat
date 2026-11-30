@@ -26,7 +26,7 @@ pub mod cron_webhook;
 pub mod idp_stub;
 pub mod journal;
 pub mod object_store;
-mod remote_graphql;
+pub mod remote_graphql;
 
 // The leaf helpers an application test needs as much as a conformance suite
 // does — stubs, fixture loading, response comparison, migrations — live in

@@ -302,7 +302,10 @@ pub(crate) async fn perform_action(call: ActionCall<'_>) -> Result<Json, ActionF
         }
     }
 
-    let response = match req.send().await {
+    // The handler continues the trace under the client span (`traceparent`),
+    // unless the deployment switched propagation off or the action's own
+    // `headers` or transform already set one: a declared value wins.
+    let response = match span.send(req).await {
         Ok(r) => r,
         Err(e) => {
             span.set_error();
