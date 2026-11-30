@@ -110,6 +110,13 @@ describe('AssistantsSettingsScreen', () => {
     }
   });
 
+  it('never asks an assistant to change the database: a schema change is proposed, not written', () => {
+    for (const prompt of STARTER_PROMPTS) {
+      expect(prompt.text).not.toMatch(/write (the )?migrations?\b/i);
+      expect(prompt.text).toMatch(/Do not (change|write a migration)/);
+    }
+  });
+
   it('never puts an address, a key or a password into a prompt', () => {
     for (const prompt of STARTER_PROMPTS) {
       const withoutGuide = prompt.text.replaceAll(GUIDE_URL, '');
