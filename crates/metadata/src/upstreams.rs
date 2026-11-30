@@ -476,6 +476,15 @@ mod load_tests {
             said.contains("upstream tool `jira_search`: approval.when is judged over a saved query's typed variables"),
             "{said}"
         );
+        let twice = MCP.replace(
+            "      - { upstream: searchIssues, name: jira_search, permissions: [staff] }\n",
+            "      - { upstream: searchIssues, name: jira_search, permissions: [staff], approval: { by: [boss] } }\n      - { upstream: searchIssues, name: jira_search_free, permissions: [staff] }\n",
+        );
+        let said = deployment(&twice, Some(PIN));
+        assert!(
+            said.contains("a call could go round the approval"),
+            "{said}"
+        );
         let empty = MCP.replace(
             "permissions: [staff] }",
             "permissions: [staff], approval: { by: [] } }",

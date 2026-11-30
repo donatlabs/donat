@@ -419,6 +419,13 @@ update donat.approval_request
    set status = 'pending', decided_at = null, decider_role = null, decider_subject = null
  where id = $1::uuid and status = 'dispatched'";
 
+/// The second, when nothing was sent and the same call waits again already:
+/// this request ends instead. `$1` id.
+pub(super) const MARK_NOT_SENT_EXPIRED: &str = "\
+update donat.approval_request
+   set status = 'expired', decided_at = null, decider_role = null, decider_subject = null
+ where id = $1::uuid and status = 'dispatched'";
+
 #[cfg(test)]
 mod tests {
     use super::*;

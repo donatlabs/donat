@@ -68,9 +68,14 @@ ceiling and tenancy, because the call is an ordinary `tools/call`.
   undoes an HTTP call: the request is proven again (still published to the
   role that asked), marked `dispatched` and committed; then it is sent once
   with the deployment's credential and recorded `executed` or `failed`. A
-  fault that sent nothing (unreachable, busy, no credential) puts it back to
-  waiting; a timeout, or a crash between the two, leaves it `dispatched`,
-  never sent again. **Exactly once becomes at most once** for these tools.
+  fault that provably sent nothing — before the call (no permit, no credential,
+  the handshake failed) or no connection for it — puts it back to waiting; a
+  refusal by the server (an error result, 401/403, 429) marks it failed; any
+  other fault after the call was sent (a timeout, a broken-off exchange, a
+  5xx, an answer that is not MCP), or a crash between the two transactions,
+  leaves it `dispatched`, never sent again. An answer too large to keep is
+  recorded executed, its result omitted. Sending and recording run on a task
+  of their own, so a request dropped mid-call still records the outcome. **Exactly once becomes at most once** for these tools.
   The approver need not be published the tool: the call is the deployment's,
   never the approver's. Where only upstream tools are supervised, requests
   are kept in the tenanted source or the only Postgres source;

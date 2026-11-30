@@ -58,8 +58,8 @@ use uuid::Uuid;
 
 use super::decide::{Decider, admitted, decider, not_waiting, required_id, unrecorded};
 use super::store::{
-    MARK_DISPATCHED, MARK_EXECUTED, MARK_FAILED, MARK_NOT_SENT, MARK_SENT_EXECUTED,
-    MARK_SENT_FAILED,
+    MARK_DISPATCHED, MARK_EXECUTED, MARK_FAILED, MARK_NOT_SENT, MARK_NOT_SENT_EXPIRED,
+    MARK_SENT_EXECUTED, MARK_SENT_FAILED,
 };
 use super::{Call, PlannedWrite, Unplanned, build_call, database_error, plan_write, published_to};
 use crate::gql::{self, PostgresMutation};
@@ -357,6 +357,26 @@ async fn approve_upstream(
         ));
     }
 
+    // What the pinned schema requires is still given: after a re-pin an old
+    // request may lack an argument the server now needs.
+    if let Some(missing) =
+        crate::mcp::gateway::missing_required(metadata, &claimed.tool, &claimed.arguments)
+    {
+        return Err(format!(
+            "call `{id}` cannot run: it lacks the argument `{missing}`, which `{}` now requires",
+            claimed.tool
+        ));
+    }
+    // The connection the outcome is recorded on, before anything is sent: a
+    // pool that cannot give one now refuses the approval with nothing sent.
+    let recorder = who
+        .store
+        .pool(engine)
+        .map_err(unrecorded)?
+        .get()
+        .await
+        .map_err(|error| unrecorded(error.to_string()))?;
+
     // 1. Decided, and marked sent, before anything is sent.
     let marked = tx
         .execute(MARK_DISPATCHED, &[&id, &who.role, &who.subject])
@@ -371,58 +391,72 @@ async fn approve_upstream(
         .await
         .map_err(|error| unrecorded(database_error(error)))?;
 
-    // 2. Sent, once; then what it came to.
-    let sent =
-        crate::mcp::gateway::dispatch(metadata, &claimed.tool, Json::Object(claimed.arguments))
-            .await;
-    let client = who
-        .store
-        .pool(engine)
-        .map_err(unrecorded)?
-        .get()
-        .await
-        .map_err(|error| unrecorded(error.to_string()))?;
-    let unrecorded_answer = |error: tokio_postgres::Error| {
-        format!(
-            "call `{id}` was sent, and what it came to could not be recorded ({}); it will not be sent again",
-            database_error(error)
-        )
-    };
+    // 2. Sent, once, and what it came to recorded — on a task of its own, so
+    //    a request dropped while the call is in flight (a client that went
+    //    away, a drain) still records what the call came to.
+    let metadata = engine.metadata.clone();
+    let tool = claimed.tool.clone();
+    let arguments = Json::Object(claimed.arguments);
+    let task = tokio::spawn(async move {
+        let sent = crate::mcp::gateway::dispatch(&metadata, &tool, arguments).await;
+        let recorded = record_dispatch(&recorder, id, &sent).await;
+        if let Err(error) = &recorded {
+            tracing::error!(target: "donat::mcp", %id, %error, outcome = sent.word(), "an approved upstream call was sent and its outcome could not be recorded");
+        }
+        (sent, recorded)
+    });
+    let (sent, recorded) = task.await.map_err(|_| {
+        format!("call `{id}` was sent, and what it came to is not known; it will not be sent again")
+    })?;
+    if let Err(error) = recorded {
+        return Err(format!(
+            "call `{id}` was sent, and what it came to could not be recorded ({error}); it will not be sent again"
+        ));
+    }
     match sent {
-        crate::mcp::gateway::Dispatch::Answered(result) => {
-            let fits =
-                serde_json::to_vec(&result).is_ok_and(|encoded| encoded.len() <= MAX_RESULT_BYTES);
-            let (result, omitted) = if fits {
-                (Some(result), false)
-            } else {
-                (None, true)
-            };
-            client
-                .execute(MARK_SENT_EXECUTED, &[&id, &result, &omitted])
-                .await
-                .map_err(unrecorded_answer)?;
-            Ok(Approved::Executed(id))
-        }
-        crate::mcp::gateway::Dispatch::Refused(error) => {
-            client
-                .execute(MARK_SENT_FAILED, &[&id, &error])
-                .await
-                .map_err(unrecorded_answer)?;
-            Ok(Approved::Failed(id))
-        }
-        crate::mcp::gateway::Dispatch::NotSent(why) => {
-            client
-                .execute(MARK_NOT_SENT, &[&id])
-                .await
-                .map_err(unrecorded_answer)?;
-            Err(format!(
-                "call `{id}` was not sent: {why} It still waits; approve it again later."
-            ))
-        }
+        crate::mcp::gateway::Dispatch::Answered(_) => Ok(Approved::Executed(id)),
+        crate::mcp::gateway::Dispatch::Refused(_) => Ok(Approved::Failed(id)),
+        crate::mcp::gateway::Dispatch::NotSent(why) => Err(format!(
+            "call `{id}` was not sent: {why} It still waits; approve it again later."
+        )),
         crate::mcp::gateway::Dispatch::Unknown(why) => Err(format!(
             "call `{id}` was sent and no answer came: {why} Whether it was made is unknown; it will not be sent again."
         )),
     }
+}
+
+/// Record what sending an approved upstream call came to.
+async fn record_dispatch(
+    client: &deadpool_postgres::Object,
+    id: Uuid,
+    sent: &crate::mcp::gateway::Dispatch,
+) -> Result<(), String> {
+    use crate::mcp::gateway::Dispatch;
+    let outcome = match sent {
+        Dispatch::Answered(result) => {
+            let kept = result.as_ref().filter(|result| {
+                serde_json::to_vec(result).is_ok_and(|encoded| encoded.len() <= MAX_RESULT_BYTES)
+            });
+            let omitted = kept.is_none();
+            client
+                .execute(MARK_SENT_EXECUTED, &[&id, &kept, &omitted])
+                .await
+        }
+        Dispatch::Refused(error) => client.execute(MARK_SENT_FAILED, &[&id, error]).await,
+        Dispatch::NotSent(_) => match client.execute(MARK_NOT_SENT, &[&id]).await {
+            // The same call was asked for again while this one was being
+            // sent, and waits already: this one ends, the other waits.
+            Err(error)
+                if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) =>
+            {
+                client.execute(MARK_NOT_SENT_EXPIRED, &[&id]).await
+            }
+            other => other,
+        },
+        // Left as it is: dispatched, never sent again.
+        Dispatch::Unknown(_) => return Ok(()),
+    };
+    outcome.map(|_| ()).map_err(database_error)
 }
 
 /// Why a call did not plan, in one line: the planner's first message, or why

@@ -518,3 +518,128 @@ fn an_approved_upstream_call_that_cannot_be_sent_waits_again() {
         "it waits again: {pending}"
     );
 }
+
+/// An MCP server that answers the handshake and, given a `tools/call`, reads
+/// it whole and drops the connection without a word: the call may have been
+/// made. The count is how many `tools/call` it read.
+fn stub_dropping() -> (String, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub upstream");
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(0usize));
+    let counted = calls.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end().to_string();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let message: Json = serde_json::from_slice(&body).unwrap_or(Json::Null);
+            match message["method"].as_str().unwrap_or_default() {
+                "tools/call" => {
+                    *counted.lock().unwrap() += 1;
+                    // Gone, with the request read: no status line at all.
+                    drop(stream);
+                }
+                "notifications/initialized" => {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                }
+                _ => {
+                    let answer = json!({ "jsonrpc": "2.0", "id": message["id"], "result": {
+                        "protocolVersion": "2025-06-18", "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "stub-jira", "version": "1.0" } } })
+                    .to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                }
+            }
+        }
+    });
+    (url, calls)
+}
+
+#[test]
+fn an_approved_upstream_call_whose_answer_never_comes_is_never_sent_again() {
+    let (url, calls) = stub_dropping();
+    let pinned = format!(
+        "upstream: jira\nurl: {url}\npinned_at: 2026-11-30T00:00:00Z\nprotocol_version: 2025-06-18\ntools:\n  - name: createIssue\n    description: Create an issue.\n    input_schema: {{ type: object }}\n"
+    );
+    let s = Suite::new("mcp_gateway_approval_dropped")
+        .env("JIRA_MCP_TOKEN", "tok-1")
+        .start();
+    s.setup_v1q("mcp/setup.yaml");
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&supervised_yaml(&url)).expect("mcp.yaml parses"),
+    );
+    s.add_metadata_file("mcp_upstreams/jira.yaml", &pinned);
+    let tool = |headers: &[(String, String)], name: &str, arguments: Json| {
+        let (_, resp) = s.post(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }),
+            headers,
+        );
+        resp["result"].clone()
+    };
+    let waiting = tool(
+        &person("user", "alice"),
+        "jira_create",
+        json!({ "summary": "x" }),
+    );
+    let id = waiting["structuredContent"]["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let unknown = tool(
+        &person("status_editor", "carol"),
+        "approve_call",
+        json!({ "id": id }),
+    );
+    assert_eq!(unknown["isError"], json!(true), "{unknown}");
+    assert!(
+        unknown["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("was sent and no answer came"),
+        "{unknown}"
+    );
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    // It is not waiting, and a second approval sends nothing.
+    let again = tool(
+        &person("status_editor", "carol"),
+        "approve_call",
+        json!({ "id": id }),
+    );
+    assert_eq!(again["isError"], json!(true), "{again}");
+    assert_eq!(*calls.lock().unwrap(), 1, "never sent twice");
+    let mine = tool(&person("user", "alice"), "list_my_calls", json!({}));
+    assert_eq!(
+        mine["structuredContent"]["calls"][0]["status"],
+        json!("dispatched"),
+        "{mine}"
+    );
+}

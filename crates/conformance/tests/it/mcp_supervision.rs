@@ -2167,7 +2167,7 @@ fn list_my_calls_refusals_say_why() {
     assert_eq!(message("clerk", json!({ "id": 7 })), "id must be a UUID");
     assert_eq!(
         message("clerk", json!({ "status": "done" })),
-        "status must be one of pending, executed, rejected, failed, expired"
+        "status must be one of pending, dispatched, executed, rejected, failed, expired"
     );
     for limit in [json!(0), json!(201), json!(1.5), json!("10")] {
         assert_eq!(

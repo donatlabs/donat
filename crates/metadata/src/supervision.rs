@@ -132,6 +132,22 @@ pub(crate) fn validate_supervision(mcp: &McpMetadata) -> Result<(), String> {
             ));
         }
     }
+    for upstream in &mcp.upstreams {
+        // One upstream tool published twice, once waiting and once not, is a
+        // way round the approval.
+        for tool in upstream.tools.iter().filter(|tool| tool.approval.is_some()) {
+            if let Some(other) = upstream.tools.iter().find(|other| {
+                other.upstream == tool.upstream
+                    && other.name != tool.name
+                    && other.approval.is_none()
+            }) {
+                return Err(format!(
+                    "upstream tool `{}` waits for approval, and `{}` publishes the same `{}` without it: a call could go round the approval",
+                    tool.name, other.name, tool.upstream
+                ));
+            }
+        }
+    }
     for tool in mcp.upstreams.iter().flat_map(|upstream| &upstream.tools) {
         let Some(approval) = &tool.approval else {
             continue;
