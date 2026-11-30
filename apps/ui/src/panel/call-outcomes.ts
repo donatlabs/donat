@@ -3,7 +3,7 @@ import { CheckIcon, CircleAlertIcon, ShieldXIcon, type LucideIcon } from 'lucide
 import type { StatusTone } from '../stands/types';
 import { useAgentTools, useToolCall } from './agent';
 import { formatNumber, toDate } from './format';
-import type { BarSeries } from './stacked-bars';
+import type { BarPoint, BarSeries } from './stacked-bars';
 
 /**
  * How calls actually went, read from the journal: what the Servers and
@@ -45,12 +45,44 @@ export const CALL_STATUS: Record<JournalledCall['status'], { label: string; tone
   error: { label: 'Failed', tone: 'negative', icon: CircleAlertIcon },
 };
 
-/** Each outcome's bars in a daily chart, in the outcome's order and a colour of the system's. */
-export const OUTCOME_SERIES: BarSeries[] = [
-  { key: 'ok', label: CALL_STATUS.ok.label, color: 'var(--chart-2)' },
-  { key: 'refused', label: CALL_STATUS.refused.label, color: 'var(--chart-4)' },
-  { key: 'error', label: CALL_STATUS.error.label, color: 'var(--destructive)' },
-];
+/**
+ * The one colour each outcome is drawn in, on every chart that draws calls:
+ * answered in the first chart colour (the system's own), refused in a
+ * colour of its own, failed in the destructive one. Never assigned by a
+ * series' position, so a chart with one outcome missing draws the others
+ * as every other chart does.
+ */
+export const OUTCOME_COLORS: Record<JournalledCall['status'], string> = {
+  ok: 'var(--chart-1)',
+  refused: 'var(--chart-4)',
+  error: 'var(--destructive)',
+};
+
+/** Each outcome's bars in a daily chart, in the outcome's order and its fixed colour. */
+export const OUTCOME_SERIES: BarSeries[] = (['ok', 'refused', 'error'] as const).map((status) => ({
+  key: status,
+  label: CALL_STATUS[status].label,
+  color: OUTCOME_COLORS[status],
+}));
+
+/**
+ * The calls per UTC day by outcome, for a chart: one point a day of the
+ * window (a day with none is an empty bar), from `call_totals` by day and
+ * status. With no days (everything kept), the days the engine counted.
+ */
+export function outcomesPerDay(totals: readonly CallTotal[], days: readonly string[]): BarPoint[] {
+  const empty = (day: string): BarPoint => ({ label: utcDay(day), ok: 0, refused: 0, error: 0 });
+  const points = new Map<string, BarPoint>(days.map((day) => [day, empty(day)]));
+  for (const group of totals) {
+    const day = String(group.day ?? '');
+    if (!day) continue;
+    const point = points.get(day) ?? empty(day);
+    const status = String(group.status ?? '');
+    if (Object.hasOwn(CALL_STATUS, status)) point[status] = Number(point[status] ?? 0) + group.calls;
+    points.set(day, point);
+  }
+  return [...points.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, point]) => point);
+}
 
 /** The days a "recent" count looks back. */
 export const WEEK_DAYS = 7;

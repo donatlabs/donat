@@ -9,8 +9,9 @@ import { forgetAgentTools } from './agent';
 import type { Presentation } from '../stands/types';
 import { facetSelection, nextSort, periodFilters, periodHolds, periodStart, withFacet } from './resource-list';
 import { expiryLabel, expiresWithinADay } from './field-value';
-import { perDay } from './subject-calls';
+import { OUTCOME_COLORS, outcomesPerDay } from './call-outcomes';
 import { usersWithRole } from './provisioning';
+import { tabStripStart } from './resource-show';
 
 /**
  * The access screens over the engine's own people — users, a person's page,
@@ -147,7 +148,10 @@ function mount(
                   { status: 'refused', calls: 2, ok: 0, refused: 2, error: 0, average_ms: 5 },
                 ]
               : by === 'day'
-                ? [{ day: new Date(NOW.getTime() - DAY).toISOString().split('T')[0], calls: 42, ok: 40, refused: 2, error: 0, average_ms: 19 }]
+                ? [
+                    { day: new Date(NOW.getTime() - DAY).toISOString().split('T')[0], status: 'ok', calls: 40, ok: 40, refused: 0, error: 0, average_ms: 19 },
+                    { day: new Date(NOW.getTime() - DAY).toISOString().split('T')[0], status: 'refused', calls: 2, ok: 0, refused: 2, error: 0, average_ms: 5 },
+                  ]
                 : [{ tool: 'products_lookup', calls: 42, ok: 40, refused: 2, error: 0, average_ms: 19 }];
           return ok({ totals, next: null });
         }
@@ -166,6 +170,21 @@ function mount(
                 recorded: {},
                 status: 'ok',
                 error_code: null,
+                request_id: null,
+              },
+              // Refused before it named a tool: an argument the engine does not know.
+              {
+                id: 'c-0',
+                started_at: iso(-120_000),
+                duration_ms: 1,
+                surface: 'mcp',
+                operation: null,
+                operation_name: null,
+                role: 'support',
+                subject: 'u-ada',
+                recorded: {},
+                status: 'error',
+                error_code: 'invalid-params',
                 request_id: null,
               },
             ],
@@ -350,6 +369,61 @@ describe('a person’s page', () => {
     expect(screen.getByRole('tab', { name: 'Access keys' })).toBeDefined();
   });
 
+  it('never widens the window: a long address in the title is cut, and the Calls tab and the shell give way', async () => {
+    mount('/users/u-ada');
+    const title = await screen.findByTestId('record-title', undefined, { timeout: 5000 });
+    // Cut with an ellipsis rather than set the page's minimum width; the whole title on hover.
+    expect(title.className.split(' ')).toEqual(expect.arrayContaining(['truncate', 'min-w-0', 'max-w-full']));
+    expect(title.getAttribute('title')).toBe('Ada Lovelace');
+    expect(screen.getByTestId('record-title-row').className.split(' ')).toContain('min-w-0');
+    // The shell's content column may be narrower than what is in it: nothing inside pushes it past its slot.
+    expect((document.querySelector('[data-slot="sidebar-inset"]') as HTMLElement).className.split(' ')).toContain('min-w-0');
+    expect(screen.getByTestId('app-main').className.split(' ')).toContain('min-w-0');
+    fireEvent.click(await screen.findByTestId('subject-calls-tile'));
+    expect((await screen.findByTestId('tab-calls-content')).className.split(' ')).toContain('min-w-0');
+    expect(screen.getByTestId('subject-calls').className.split(' ')).toContain('min-w-0');
+  });
+
+  it('brings the open tab into view on a phone, the strip starting on a whole tab', async () => {
+    // A phone's strip: 300 px wide with 16 px padding, six tabs of 100 px, 10 px apart.
+    const rect = (left: number, width: number) => ({ left, right: left + width, width, top: 0, bottom: 0, height: 0, x: left, y: 0, toJSON: () => ({}) });
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const strip = this.closest('[data-testid="record-tab-strip"]') as HTMLElement | null;
+      if (this.getAttribute('data-testid') === 'record-tab-strip') return rect(0, 300) as DOMRect;
+      if (strip && this.getAttribute('role') === 'tab') {
+        const index = [...strip.querySelectorAll('[role="tab"]')].indexOf(this);
+        return rect(16 + index * 110 - strip.scrollLeft, 100) as DOMRect;
+      }
+      return rect(0, 0) as DOMRect;
+    });
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute('role') === 'tab' ? 100 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute('data-testid') === 'record-tab-strip' ? 300 : 0;
+    });
+    mount('/users/u-ada');
+    const strip = await screen.findByTestId('record-tab-strip', undefined, { timeout: 5000 });
+    // Something else scrolled it — a click that brought the tab into view mid-word.
+    strip.scrollLeft = 377;
+    fireEvent.click(await within(strip).findByRole('tab', { name: 'Calls' }));
+    // Calls (the fifth tab, 440–540) ends inside the strip from the fourth tab
+    // on, which then sits at the strip's edge (past the 16 px padding).
+    await waitFor(() => expect(strip.scrollLeft).toBe(346));
+    fireEvent.click(within(strip).getByRole('tab', { name: 'Overview' }));
+    await waitFor(() => expect(strip.scrollLeft).toBe(0));
+  });
+
+  it('starts a tab strip on a whole tab, at the start whenever the open tab fits there', () => {
+    const tabs = [0, 110, 220, 330, 440, 550].map((start) => ({ start, width: 100 }));
+    expect(tabStripStart(tabs, 0, 268)).toBe(0);
+    expect(tabStripStart(tabs, 1, 268)).toBe(0);
+    expect(tabStripStart(tabs, 4, 268)).toBe(330);
+    expect(tabStripStart(tabs, 5, 268)).toBe(440);
+    // A tab wider than the strip: it starts the strip.
+    expect(tabStripStart([{ start: 0, width: 100 }, { start: 110, width: 400 }], 1, 268)).toBe(110);
+  });
+
   it('has no keys tab where the role may not read keys', async () => {
     mount('/users/u-ada', { roots: ['donat_auth_user', 'donat_auth_invitation', 'donat_auth_event'] });
     await screen.findByTestId('related-invitations', undefined, { timeout: 5000 });
@@ -382,6 +456,35 @@ describe('a person’s page', () => {
     for (const call of asked.filter((entry) => entry.name === 'call_totals' || entry.name === 'list_calls')) {
       expect(call.arguments.subject).toBe('u-ada');
     }
+  });
+
+  it('draws their calls per day by outcome, each outcome in the colour every chart of calls uses', async () => {
+    mount('/users/u-ada');
+    fireEvent.click(await screen.findByTestId('subject-calls-tile', undefined, { timeout: 5000 }));
+    const chart = await screen.findByTestId('subject-calls-chart');
+    const legend = await within(chart).findByRole('group', { name: 'Show series' });
+    const dots = [...legend.querySelectorAll('button')].map((button) => [
+      button.textContent,
+      (button.querySelector('span[aria-hidden]') as HTMLElement).style.backgroundColor,
+    ]);
+    expect(dots).toEqual([
+      ['Answered40', OUTCOME_COLORS.ok],
+      ['Refused2', OUTCOME_COLORS.refused],
+      ['Failed0', OUTCOME_COLORS.error],
+    ]);
+  });
+
+  it('says a call refused before it named a tool in words among their newest, never "unknown"', async () => {
+    mount('/users/u-ada');
+    fireEvent.click(await screen.findByTestId('subject-calls-tile', undefined, { timeout: 5000 }));
+    const newest = await screen.findByTestId('subject-calls-newest');
+    await waitFor(() => expect(within(newest).getAllByTestId('call-unnamed').length).toBeGreaterThan(0));
+    expect(within(newest).getAllByTestId('call-unnamed')[0]!.textContent).toBe('A call the engine refused before it named a tool');
+    expect(newest.textContent).not.toMatch(/unknown/i);
+    // A sentence wraps in its cell rather than push the other columns out of the table's frame.
+    const words = within(newest).getAllByTestId('call-unnamed')[0]!;
+    expect(words.className.split(' ')).toContain('whitespace-normal');
+    expect(words.className.split(' ')).not.toContain('truncate');
   });
 
   it('lands a top tool of their Calls tab on the Calls screen, narrowed to them and that tool', async () => {
@@ -508,6 +611,9 @@ describe('the sign-in journal', () => {
     const inspector = await screen.findByTestId('entry-inspector');
     expect(within(inspector).getByText('Why')).toBeDefined();
     expect(within(inspector).getByText('wrong password')).toBeDefined();
+    // Said once, as Why: not again as the raw detail it came from.
+    expect(within(inspector).queryByText('Details')).toBeNull();
+    expect(inspector.textContent).not.toContain('credentials');
     expect(within(inspector).getByText('nobody@example.test')).toBeDefined();
     fireEvent.keyDown(window, { key: 'j' });
     await waitFor(() => expect(new URL(location(), 'http://panel').searchParams.get('event')).toBe('1'));
@@ -590,17 +696,19 @@ describe('the pieces, alone', () => {
     expect(expiresWithinADay(at(-1), now)).toBe(false);
   });
 
-  it('draws every day of a window, a quiet one at zero', () => {
-    const days = perDay(
-      [{ day: '2026-11-29', calls: 3, ok: 3, refused: 0, error: 0, average_ms: 1 }],
-      '2026-11-27T12:00:00Z',
-      '2026-11-30T12:01:00Z',
+  it('draws every day of a window by outcome, a quiet one at zero', () => {
+    const days = outcomesPerDay(
+      [
+        { day: '2026-11-29', status: 'ok', calls: 3, ok: 3, refused: 0, error: 0, average_ms: 1 },
+        { day: '2026-11-29', status: 'error', calls: 1, ok: 0, refused: 0, error: 1, average_ms: 1 },
+      ],
+      ['2026-11-27', '2026-11-28', '2026-11-29', '2026-11-30'],
     );
-    expect(days.map((day) => [day.day, day.calls])).toEqual([
-      ['2026-11-27', 0],
-      ['2026-11-28', 0],
-      ['2026-11-29', 3],
-      ['2026-11-30', 0],
+    expect(days.map((day) => [day.ok, day.refused, day.error])).toEqual([
+      [0, 0, 0],
+      [0, 0, 0],
+      [3, 0, 1],
+      [0, 0, 0],
     ]);
   });
 });

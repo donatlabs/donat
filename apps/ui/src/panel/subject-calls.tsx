@@ -3,18 +3,19 @@ import { ChevronRightIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
-import { OperationName, StatTiles, ToolName, callsLink, useToolCall, type StatTile } from './agent';
+import { CalledName, StatTiles, callsLink, useToolCall, type StatTile } from './agent';
 import {
   CALL_STATUS as STATUS,
+  OUTCOME_SERIES,
+  outcomesPerDay,
   averageTime as formatDuration,
   shareOfCalls as share,
   sumTotals as overall,
-  utcDay,
 } from './call-outcomes';
 import { formatNumber } from './format';
 import { ButtonLink } from './link';
 import { StatusBadge } from './presentation';
-import { StackedBars, utcDays, type BarSeries } from './stacked-bars';
+import { StackedBars, utcDays } from './stacked-bars';
 import { ErrorState, RetryButton } from './states';
 import { BreakdownTable, DataTable, ShareBar, type BreakdownColumn, type Column } from './table';
 import { RangeSelect, useTimeWindow, windowEnd, windowStart } from './time-window';
@@ -52,27 +53,15 @@ interface Total {
   [key: string]: unknown;
 }
 
-/**
- * Calls per UTC day for the chart: every day of the window, a day with none
- * at zero, so a quiet day is a gap and not a day left out. With no start
- * (everything kept), the days the engine counted, oldest first.
- */
-export function perDay(totals: Total[], from: string | undefined, to: string): { day: string; label: string; calls: number }[] {
-  const counted = new Map(totals.map((row) => [String(row.day), row.calls]));
-  const days = from ? utcDays(from, to) : [...counted.keys()].sort();
-  return days.map((day) => ({ day, label: utcDay(`${day}T00:00:00Z`), calls: counted.get(day) ?? 0 }));
-}
 
-/** One series, the calls: drawn as every other daily chart of calls is. */
-const CALLS_SERIES: BarSeries[] = [{ key: 'calls', label: 'Calls', color: 'var(--chart-1)' }];
 
 /** The tab: a person's calls over the chosen window. */
 export function SubjectCalls({ subject }: { subject: string }): ReactElement {
   const time = useTimeWindow({ defaultRange: '7d' });
   const scope = { subject, ...time.args };
   const status = useToolCall<{ totals: Total[] }>('call_totals', { by: ['status'], ...scope });
-  // Every day of the window: the engine's ceiling, not its default of the 100 busiest.
-  const days = useToolCall<{ totals: Total[] }>('call_totals', { by: ['day'], limit: 1000, ...scope });
+  // Every day of the window by outcome: the engine's ceiling, not its default of the 100 busiest.
+  const days = useToolCall<{ totals: Total[] }>('call_totals', { by: ['day', 'status'], limit: 1000, ...scope });
   const tools = useToolCall<{ totals: Total[] }>('call_totals', { by: ['tool'], limit: 10, ...scope });
   const newest = useToolCall<{ calls: Call[] }>('list_calls', { limit: 5, ...scope });
   const all = status.status === 'ready' ? overall(status.data.totals) : null;
@@ -136,7 +125,7 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
       phone: 'title',
       cell: (call) => (
         <span className="flex min-w-0 items-center gap-1.5">
-          {call.surface === 'mcp' ? <ToolName name={call.operation ?? 'unknown'} /> : <OperationName name={call.operation ?? '–'} />}
+          <CalledName surface={call.surface} operation={call.operation} />
           <Badge variant="secondary" className="font-normal uppercase">
             {call.surface}
           </Badge>
@@ -163,10 +152,10 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
     },
   ];
 
-  const chart = days.status === 'ready' ? perDay(days.data.totals, time.from, time.to) : null;
+  const chart = days.status === 'ready' ? outcomesPerDay(days.data.totals, utcDays(time.from, time.to)) : null;
 
   return (
-    <div className="flex flex-col gap-4" data-testid="subject-calls">
+    <div className="flex min-w-0 flex-col gap-4" data-testid="subject-calls">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <p className="text-sm text-pretty text-muted-foreground">
           Every call this person made, through GraphQL, the REST endpoints or an agent’s tools. Days are UTC days.
@@ -199,17 +188,17 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
               <CardTitle className="mb-0 heading-sm">
                 <h2 className="mb-0">Calls per day</h2>
               </CardTitle>
-              <CardDescription>{time.label}, by UTC day.</CardDescription>
+              <CardDescription>{time.label}, by UTC day: answered, refused and failed.</CardDescription>
             </CardHeader>
             <CardContent>
               {chart === null ? (
                 <Skeleton className="h-56 w-full" />
-              ) : chart.length === 0 || chart.every((day) => day.calls === 0) ? (
+              ) : chart.length === 0 || chart.every((day) => !day.ok && !day.refused && !day.error) ? (
                 <p className="py-10 text-center text-sm text-muted-foreground" data-testid="subject-calls-chart-empty">
                   No calls in this window.
                 </p>
               ) : (
-                <StackedBars points={chart} series={CALLS_SERIES} testId="subject-calls-chart" />
+                <StackedBars points={chart} series={OUTCOME_SERIES} testId="subject-calls-chart" />
               )}
             </CardContent>
           </Card>
@@ -222,8 +211,8 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
             rowKey={(row) => String(row.tool)}
             empty="No calls in this window."
           />
-          <section className="flex flex-col gap-3" aria-labelledby="subject-calls-newest">
-            <div className="flex items-center justify-between gap-2">
+          <section className="flex min-w-0 flex-col gap-3" aria-labelledby="subject-calls-newest">
+            <div className="flex min-w-0 items-center justify-between gap-2">
               <h2 id="subject-calls-newest" className="mb-0 heading-sm">
                 Newest calls
               </h2>

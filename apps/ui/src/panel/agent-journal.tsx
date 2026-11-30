@@ -12,8 +12,7 @@ import {
   ScopeBadge,
   ScreenTabs,
   StatTiles,
-  OperationName,
-  ToolName,
+  CalledName,
   useScreenView,
   useToolCall,
   type StatTile,
@@ -23,6 +22,7 @@ import {
   CALL_STATUS as STATUS,
   OUTCOME_SERIES,
   averageTime as formatDuration,
+  outcomesPerDay,
   shareOfCalls,
   sumTotals as overall,
   utcDay,
@@ -37,7 +37,7 @@ import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './page
 import { PersonCell } from './person';
 import { StatusBadge } from './presentation';
 import { EmptyState, ErrorState, RetryButton } from './states';
-import { StackedBars, utcDays, type BarPoint } from './stacked-bars';
+import { StackedBars, utcDays } from './stacked-bars';
 import { BreakdownTable, DataTable, ShareBar, type BreakdownColumn, type Column } from './table';
 import { ALL_KEPT, EXACT, RANGES, RangeSelect, useTimeWindow, type RangeOption, type TimeWindow } from './time-window';
 import { When } from './when';
@@ -290,11 +290,7 @@ function CallName({ call, who = false, narrow = false }: { call: Call; who?: boo
   return (
     <div className="flex min-w-0 flex-col gap-1">
       <span className="flex min-w-0 items-center gap-1.5">
-        {call.surface === 'mcp' ? (
-          <ToolName name={call.operation ?? 'unknown'} />
-        ) : (
-          <OperationName name={call.operation ?? '–'} />
-        )}
+        <CalledName surface={call.surface} operation={call.operation} />
         <Badge variant="secondary" className="font-normal uppercase">
           {call.surface}
         </Badge>
@@ -603,24 +599,6 @@ export function groupFilter(by: string, value: unknown): Record<string, string |
   }
   const param = GROUP_FILTER[by];
   return param ? { [param]: String(value) } : null;
-}
-
-/**
- * The calls per UTC day by outcome, for the chart: one point a day of the
- * window (a day with none is an empty bar), from `call_totals` by day and
- * status.
- */
-export function outcomesPerDay(totals: Total[], days: string[]): BarPoint[] {
-  const points = new Map<string, BarPoint>(days.map((day) => [day, { label: utcDay(day), ok: 0, refused: 0, error: 0 }]));
-  for (const group of totals) {
-    const day = String(group.day ?? '');
-    if (!day) continue;
-    const point = points.get(day) ?? { label: utcDay(day), ok: 0, refused: 0, error: 0 };
-    const status = String(group.status ?? '');
-    if (Object.hasOwn(STATUS, status)) point[status] = Number(point[status] ?? 0) + group.calls;
-    points.set(day, point);
-  }
-  return [...points.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, point]) => point);
 }
 
 function Totals({ journal, journalLoading }: { journal: Journal | null; journalLoading: boolean }): ReactElement {

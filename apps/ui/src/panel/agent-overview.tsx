@@ -13,6 +13,7 @@ import {
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Skeleton } from '@/components/ui/skeleton';
+import { cn } from '@/lib/utils';
 import {
   AGENT_SCREENS,
   AGENT_SOURCE,
@@ -236,8 +237,18 @@ function Overview({ tools }: { tools: ReadonlySet<string> }): ReactElement {
             key: 'calls',
             label: 'Calls',
             value: calls ? formatNumber(calls.calls) : callsByDay.status === 'failed' ? '–' : null,
-            note: calls ? `${formatNumber(calls.refused)} refused · ${formatNumber(calls.error)} failed` : undefined,
-            alert: Boolean(calls && calls.error > 0),
+            // Only failures above nothing are a warning: "0 failed" is not
+            // red, and a refusal is the engine doing its job (neutral, as
+            // its badge is everywhere).
+            note: calls ? (
+              <>
+                <span data-testid="overview-calls-refused">{formatNumber(calls.refused)} refused</span>
+                {' · '}
+                <span className={cn(calls.error > 0 && 'text-destructive')} data-testid="overview-calls-failed">
+                  {formatNumber(calls.error)} failed
+                </span>
+              </>
+            ) : undefined,
             icon: ScrollTextIcon,
             to: callsLink({ view: 'totals', range: time.range }),
           },

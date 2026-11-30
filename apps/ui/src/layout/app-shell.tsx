@@ -496,7 +496,7 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
           </SidebarFooter>
           <SidebarRail />
         </Sidebar>
-        <SidebarInset>
+        <SidebarInset className="min-w-0">
           <header
             className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-4"
             data-testid="app-header"
@@ -509,7 +509,10 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
             <Badge variant="outline">role: {role || '—'}</Badge>
             <RefreshButton />
           </header>
-          <main id="content" className="flex-1">
+          {/* `min-w-0`: a screen never widens the window past its slot — a word
+              too long to wrap (an address in a title) is cut or scrolls
+              inside the screen, not beside the sidebar. */}
+          <main id="content" className="min-w-0 flex-1" data-testid="app-main">
             {children}
           </main>
         </SidebarInset>

@@ -1,4 +1,4 @@
-import { Fragment, useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
+import { Fragment, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
 import { serializeResourceState, useApp, useList, useOne, useVisibilityCtx } from '@refinest/react';
@@ -75,6 +75,29 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const single = singularLabel(def, resource);
   const listHref = hrefFor(app.registry, resource, { action: 'list' });
   const [tab, setTab] = useState('overview');
+  // On a phone the tabs scroll sideways: the open one is brought into view,
+  // and the strip starts on a whole tab — never on the tail of a cut one.
+  const tabStrip = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const strip = tabStrip.current;
+    if (!strip) return;
+    // Hidden tabs (Details from `lg` up) take no room.
+    const triggers = [...strip.querySelectorAll<HTMLElement>('[role="tab"]')].filter((trigger) => trigger.offsetWidth > 0);
+    const active = triggers.findIndex((trigger) => trigger.getAttribute('aria-selected') === 'true');
+    if (active < 0) return;
+    // Where each tab sits in the strip's content, whatever it is scrolled to.
+    const left = strip.getBoundingClientRect().left - strip.scrollLeft;
+    const at = triggers.map((trigger) => trigger.getBoundingClientRect().left - left);
+    const pad = at[0]!;
+    const start = tabStripStart(
+      triggers.map((trigger, index) => ({ start: at[index]! - pad, width: trigger.offsetWidth })),
+      active,
+      strip.clientWidth - pad * 2,
+    );
+    // Scrolled at all, the first whole tab sits at the strip's very edge: the
+    // padding would otherwise show the tail of the tab before it.
+    strip.scrollLeft = start === 0 ? 0 : start + pad;
+  }, [tab]);
   const [deleting, setDeleting] = useState(false);
   const readable = useReadableResources();
   const journal = useSharedJournal(Boolean(presentation.subjects));
@@ -175,8 +198,10 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               </span>
             )}
             <div className="flex min-w-0 flex-col gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="mb-0 heading-md break-words">
+              {/* An address is one word: the title is cut with an ellipsis
+                  (the whole of it in its tooltip) rather than widen the page. */}
+              <div className="flex min-w-0 flex-wrap items-center gap-2" data-testid="record-title-row">
+                <h1 className="mb-0 max-w-full min-w-0 truncate heading-md" title={heading} data-testid="record-title">
                   {titleField?.kind === 'relation' && record[titleField.name] != null && record[titleField.name] !== '' ? (
                     <FieldValue field={titleField} value={record[titleField.name]} link={false} person={false} />
                   ) : (
@@ -257,7 +282,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
         ) : null}
 
         <Tabs value={tab} onValueChange={(value) => setTab(String(value))} className="mt-5 gap-0">
-          <div className="overflow-x-auto border-b px-4 sm:px-6">
+          <div ref={tabStrip} className="overflow-x-auto border-b px-4 sm:px-6" data-testid="record-tab-strip">
             <TabsList variant="line" className="justify-start gap-4 sm:gap-5">
               <TabsTrigger value="overview" className="flex-none px-0">
                 Overview
@@ -318,7 +343,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
             </TabsContent>
           ))}
           {calls ? (
-            <TabsContent value="calls" className="flex flex-col gap-4 p-4 sm:p-6">
+            <TabsContent value="calls" className="flex min-w-0 flex-col gap-4 p-4 sm:p-6" data-testid="tab-calls-content">
               <SubjectCalls subject={String(record.id)} />
             </TabsContent>
           ) : null}
@@ -421,6 +446,25 @@ function relatedResources(defs: readonly ResourceDef[], resource: string): Relat
     if (via) out.push({ def: other, via: via.name });
   }
   return out;
+}
+
+/**
+ * Where a strip of tabs that scrolls sideways should start so that tab
+ * `active` is wholly in view: at the very start when it fits there,
+ * otherwise at the first tab from which it fits — so the strip always
+ * begins on a whole tab, never on the tail of one cut off ("tations").
+ * `tabs` are each tab's start and width from the strip's first tab;
+ * `visible` is how much of the strip shows.
+ */
+export function tabStripStart(tabs: readonly { start: number; width: number }[], active: number, visible: number): number {
+  const target = tabs[active];
+  if (!target) return 0;
+  const end = target.start + target.width;
+  if (end <= visible) return 0;
+  for (const tab of tabs) {
+    if (end - tab.start <= visible) return tab.start;
+  }
+  return target.start;
 }
 
 /**

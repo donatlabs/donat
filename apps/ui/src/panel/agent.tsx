@@ -576,6 +576,28 @@ export function ToolName({ name }: { name: string }): ReactElement {
  * donat_auth_user`): one line, cut at the end where the column is narrower,
  * the whole of it in a tooltip — never wrapped inside a name.
  */
+/** What a call the journal names no tool or operation for is, in words. */
+export const UNNAMED_CALL = 'A call the engine refused before it named a tool';
+
+/**
+ * What a journalled call called, as the journal recorded it: an MCP tool as
+ * `ToolName`, any other operation as `OperationName` — or, where the engine
+ * refused the call before it named one (a malformed request, an argument it
+ * does not know), that, said in words. Never a made-up name like "unknown".
+ */
+export function CalledName({ surface, operation }: { surface: string; operation: string | null | undefined }): ReactElement {
+  if (!operation) {
+    return (
+      // A sentence, not a name: it wraps in its cell (table cells do not wrap
+      // by default) rather than push the table's other columns out of view.
+      <span className="min-w-0 text-sm text-pretty whitespace-normal text-muted-foreground italic" data-testid="call-unnamed">
+        {UNNAMED_CALL}
+      </span>
+    );
+  }
+  return surface === 'mcp' ? <ToolName name={operation} /> : <OperationName name={operation} />;
+}
+
 export function OperationName({ name }: { name: string }): ReactElement {
   return (
     <Tooltip>

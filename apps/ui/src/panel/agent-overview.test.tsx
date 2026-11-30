@@ -104,6 +104,9 @@ describe('OverviewScreen', () => {
     ]);
     await waitFor(() => expect(tiles()[0]!.textContent).toMatch(/^Waiting for you2/));
     expect(tiles()[1]!.textContent).toBe('Calls122 refused · 1 failed');
+    // Only the failures are red, and only because there are some.
+    expect(screen.getByTestId('overview-calls-failed').className).toContain('text-destructive');
+    expect(screen.getByTestId('overview-calls-refused').className).not.toContain('text-destructive');
     await waitFor(() => expect(tiles()[2]!.textContent).toBe('Unanswered4Most: No data'));
   });
 
@@ -124,6 +127,23 @@ describe('OverviewScreen', () => {
     expect(callsOf(sent, 'call_totals').map((call) => call.arguments?.by)).toEqual([['day'], ['tool']]);
     expect(callsOf(sent, 'call_totals')[1]?.arguments?.limit).toBe(8);
     expect(callsOf(sent, 'list_unanswered')[0]?.arguments?.limit).toBe(5);
+  });
+
+  it('says "0 failed" in the muted colour: red is for a count above nothing', async () => {
+    stubMcp({
+      tools: MANAGER,
+      calls: {
+        ...answers,
+        call_totals: (args: Record<string, unknown>) =>
+          (args.by as string[])[0] === 'day'
+            ? ok({ totals: [{ day: today, calls: 29, ok: 29, refused: 0, error: 0, average_ms: 40 }], next: null })
+            : answers.call_totals(args),
+      },
+    });
+    overview();
+    await waitFor(() => expect(tiles()[1]!.textContent).toContain('0 failed'));
+    expect(screen.getByTestId('overview-calls-failed').className).not.toContain('text-destructive');
+    expect(screen.getByTestId('overview-calls-failed').closest('[class*="text-destructive"]')).toBeNull();
   });
 
   it('draws the calls per day, stacked by how they ended', async () => {
