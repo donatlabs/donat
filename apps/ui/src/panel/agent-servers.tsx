@@ -327,18 +327,6 @@ function Detail({
   canListCalls: boolean;
 }): ReactElement {
   const yours = upstream.account === 'yours';
-  // The newest failure of each of this server's tools, asked only when the
-  // week had one and the role may read calls.
-  const failures = useToolCall<{ calls: JournalledCall[] }>(
-    'list_calls',
-    canListCalls && outcomes && outcomes.error > 0 ? { status: 'error', surface: 'mcp', from, limit: 100 } : null,
-  );
-  const lastFailure = new Map<string, string | null>();
-  if (failures.status === 'ready') {
-    for (const call of failures.data.calls) {
-      if (call.operation && !lastFailure.has(call.operation)) lastFailure.set(call.operation, call.error_code);
-    }
-  }
   return (
     <ConnectorDetail
       header={head}
@@ -436,7 +424,7 @@ function Detail({
         upstream={upstream}
         totals={totals}
         schemas={schemas}
-        lastFailure={lastFailure}
+        from={from}
         canListCalls={canListCalls}
       />
     </ConnectorDetail>
@@ -471,13 +459,14 @@ function Tools({
   upstream,
   totals,
   schemas,
-  lastFailure,
+  from,
   canListCalls,
 }: {
   upstream: Upstream;
   totals: ReadonlyMap<string, CallTotal> | null;
   schemas: ReadonlyMap<string, InputSchema> | null;
-  lastFailure: ReadonlyMap<string, string | null>;
+  /** The start of the week the totals count, for the newest failure in it. */
+  from: string;
   canListCalls: boolean;
 }): ReactElement {
   const groups = [
@@ -530,7 +519,7 @@ function Tools({
                       <ToolOutcomes
                         tool={tool.name}
                         total={totals.get(tool.name)}
-                        lastFailure={lastFailure.has(tool.name) ? outcomeWords(lastFailure.get(tool.name)) : undefined}
+                        from={from}
                         canListCalls={canListCalls}
                       />
                     ) : canListCalls ? (
@@ -550,18 +539,29 @@ function Tools({
   );
 }
 
-/** A tool's week from the journal, in one muted line, and the way to its calls. */
+/**
+ * A tool's week from the journal, in one muted line, and the way to its calls.
+ * Its newest failure is asked of this tool alone: read from every tool's
+ * failures together, a tool whose last one is older than a hundred newer
+ * failures elsewhere would be said to have none while its count says it had.
+ */
 function ToolOutcomes({
   tool,
   total,
-  lastFailure,
+  from,
   canListCalls,
 }: {
   tool: string;
   total: CallTotal | undefined;
-  lastFailure?: string;
+  from: string;
   canListCalls: boolean;
 }): ReactElement {
+  const failed = useToolCall<{ calls: JournalledCall[] }>(
+    'list_calls',
+    canListCalls && total && total.error > 0 ? { tool, status: 'error', surface: 'mcp', from, limit: 1 } : null,
+  );
+  const newest = failed.status === 'ready' ? failed.data.calls[0] : undefined;
+  const lastFailure = newest ? outcomeWords(newest.error_code) : undefined;
   const calls = total?.calls ?? 0;
   const parts: ReactNode[] = [`${formatNumber(calls)} ${calls === 1 ? 'call' : 'calls'} this week`];
   if (total && total.refused > 0) parts.push(`${formatNumber(total.refused)} refused`);

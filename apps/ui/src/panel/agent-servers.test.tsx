@@ -437,6 +437,48 @@ describe('ServersScreen', () => {
     expect(callsOf(sent, 'list_calls')[0]?.arguments).toMatchObject({ status: 'error', surface: 'mcp', from: totals[0]!.arguments!.from });
   });
 
+  it('finds a tool’s last failure however many newer failures other tools had', async () => {
+    // A hundred newer failures of a tool on another server: read from every
+    // tool's failures together, jira_search's would be past the page.
+    const elsewhere = Array.from({ length: 100 }, (_, index) => ({
+      id: `x${index}`,
+      started_at: '2026-11-29T12:00:00Z',
+      operation: 'crm_lookup',
+      status: 'error',
+      error_code: 'unavailable',
+    }));
+    const { sent } = stubMcp({
+      tools: ['describe_upstreams', 'call_totals', 'list_calls'],
+      calls: {
+        describe_upstreams: () => ok({ upstreams: [CONNECTED_JIRA] }),
+        call_totals: () =>
+          ok({
+            totals: [
+              { tool: 'jira_search', calls: 12, ok: 11, refused: 0, error: 1, average_ms: 300 },
+              { tool: 'jira_comment', calls: 4, ok: 4, refused: 0, error: 0, average_ms: 100 },
+              { tool: 'crm_lookup', calls: 100, ok: 0, refused: 0, error: 100, average_ms: 50 },
+            ],
+            next: null,
+          }),
+        list_calls: (args) =>
+          ok({
+            calls: args.tool
+              ? [{ id: 'c1', started_at: '2026-11-28T10:00:00Z', operation: args.tool, status: 'error', error_code: 'upstream-refused' }]
+              : elsewhere,
+            next: null,
+          }),
+      },
+    });
+    renderAgent(<ServersScreen />);
+    const search = await within(await screen.findByTestId('server-tools-read')).findByTestId('server-tool-outcomes');
+    await waitFor(() => expect(search.textContent).toContain('last failure: The server refused'));
+    // Asked of that tool alone, its newest only; a tool with no failure is asked nothing.
+    expect(callsOf(sent, 'list_calls').map((call) => call.arguments)).toEqual([
+      expect.objectContaining({ tool: 'jira_search', status: 'error', surface: 'mcp', limit: 1 }),
+    ]);
+    expect(within(screen.getByTestId('server-tools-write')).getByTestId('server-tool-outcomes').textContent).not.toContain('last failure');
+  });
+
   it('asks the journal nothing, and draws no outcomes, for a role it is not published to', async () => {
     const { sent } = stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [CONNECTED_JIRA] }) } });
     renderAgent(<ServersScreen />);
