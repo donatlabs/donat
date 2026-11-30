@@ -53,7 +53,7 @@ import { ConfirmDialog } from './confirm';
 import { TextLink } from './link';
 import { formatNumber, formatRelative, formatWhen, toDate } from './format';
 import { IdValue } from './ids';
-import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen } from './inspector';
+import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen, useStepThrough } from './inspector';
 import { notify } from './notify';
 import { Page, PageHeader, Section } from './page';
 import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './pager';
@@ -287,7 +287,17 @@ function Inbox({
     };
   }, []);
 
+  // Calls decided here, until the page read again no longer lists them: j and
+  // k step over them rather than open a call that waits no more.
+  const [done, setDone] = useState<ReadonlySet<string>>(() => new Set());
+  useStepThrough(
+    (rows ?? []).map((call) => call.id).filter((id) => !done.has(id)),
+    open.item,
+    open.open,
+  );
+
   const decided = (call: PendingCall) => {
+    if (mounted.current) setDone((current) => new Set(current).add(call.id));
     if (mounted.current && latest.current.item === call.id) latest.current.close();
     page.reload();
     announcePendingChange();

@@ -557,6 +557,68 @@ describe('ApprovalsScreen, as an approver', () => {
   });
 });
 
+describe('ApprovalsScreen, stepping through the inbox', () => {
+  const three = ['first', 'second', 'third'].map((id, index) => ({ ...WAITING, id, arguments: { pet_id: index, price: 100 * (index + 1) } }));
+
+  function Where() {
+    const location = useLocation();
+    return <output data-testid="where">{location.search}</output>;
+  }
+  const where = () => screen.getByTestId('where').textContent;
+
+  it('opens the next call with j and the previous one with k, and stops at either end', async () => {
+    stubMcp({ tools: APPROVER, calls: { list_pending_calls: () => ok({ calls: three, next: null }) } });
+    largeScreen();
+    renderAgent(
+      <>
+        <ApprovalsScreen />
+        <Where />
+      </>,
+      '/?request=first',
+    );
+    await screen.findByTestId('approvals-inspector');
+    await waitFor(() => expect(screen.getByTestId('approvals-inspector').textContent).toContain('"price": 100'));
+    fireEvent.keyDown(window, { key: 'k' });
+    expect(where()).toBe('?request=first');
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => expect(where()).toBe('?request=second'));
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => expect(where()).toBe('?request=third'));
+    fireEvent.keyDown(window, { key: 'j' });
+    expect(where()).toBe('?request=third');
+    fireEvent.keyDown(window, { key: 'k' });
+    await waitFor(() => expect(where()).toBe('?request=second'));
+    // Not while a modifier is held: that is the browser's.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(where()).toBe('?request=second');
+  });
+
+  it('skips a call that was just decided, even while the page still lists it', async () => {
+    // The engine is slow to forget: the page read again still lists `second`.
+    stubMcp({
+      tools: APPROVER,
+      calls: {
+        list_pending_calls: () => ok({ calls: three, next: null }),
+        approve_call: (args) => ok({ id: args.id, status: 'executed' }),
+      },
+    });
+    largeScreen();
+    renderAgent(
+      <>
+        <ApprovalsScreen />
+        <Where />
+      </>,
+    );
+    const table = await inboxTable();
+    await approveFromRow(within(table).getByText('200').closest('tr')!, /^approve/i);
+    await waitFor(() => expect(screen.queryByTestId('approve-dialog')).toBeNull());
+    fireEvent.click(within(inboxNow()).getByText('100'));
+    await waitFor(() => expect(where()).toBe('?request=first'));
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => expect(where()).toBe('?request=third'));
+  });
+});
+
 describe('ApprovalsScreen, as the person who asked', () => {
   const mine = [
     {
