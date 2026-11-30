@@ -9,6 +9,7 @@ import { CopyField, CopyableValue } from './ids';
 import { ButtonLink } from './link';
 import { Page, PageHeader, SectionCard } from './page';
 import { StatusBadge } from './presentation';
+import { GUIDE_URL, STARTER_PROMPTS } from './starter-prompts';
 import { Steps, usePublicDocument, type SetupStep } from './settings-parts';
 import { ErrorState, RetryButton } from './states';
 
@@ -27,6 +28,11 @@ import { ErrorState, RetryButton } from './states';
  * work. Nothing is configured from here: which tools a role is given is
  * `mcp.yaml`, and an assistant acts as the person who approved it, with
  * their role, and nothing more.
+ *
+ * Below the setup, "Start with a prompt": the sentences to paste into any
+ * assistant, connected or not, that send it to the guide first
+ * (`starter-prompts.ts`), each in the same settings-11 code block as a
+ * client's snippet.
  */
 
 const TITLE = 'Assistants';
@@ -91,7 +97,40 @@ export function AssistantsSettingsScreen(): ReactElement {
       ) : (
         <Connect url={resource.data.resource || new URL(MCP_PATH, window.location.origin).href} />
       )}
+      <StartWithAPrompt />
     </Page>
+  );
+}
+
+/**
+ * The sentences that start an assistant on donat. They need no connection:
+ * a chat in a browser reads the guide and works from what the person pastes
+ * back, and a connected one also reads this deployment over MCP.
+ */
+function StartWithAPrompt(): ReactElement {
+  return (
+    <SectionCard
+      title="Start with a prompt"
+      description={
+        <>
+          Paste one into ChatGPT, Claude or any assistant. It reads the guide first ({GUIDE_URL}), where the sources and
+          the documentation are and how a change is checked. Fill in the part in angle brackets.
+        </>
+      }
+      testId="assistants-prompts"
+    >
+      <div className="flex flex-col gap-4">
+        {STARTER_PROMPTS.map((prompt) => (
+          <ClientSnippetBlock
+            key={prompt.id}
+            snippet={prompt}
+            wrap
+            copyTestId={`assistants-prompt-copy-${prompt.id}`}
+            testId={`assistants-prompt-${prompt.id}`}
+          />
+        ))}
+      </div>
+    </SectionCard>
   );
 }
 
