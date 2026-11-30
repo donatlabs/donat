@@ -733,6 +733,13 @@ fn load_mcp(dir: &Path) -> Result<crate::types::McpMetadata, LoadError> {
     Ok(mcp)
 }
 
+/// `<dir>/tenancy.yaml` as declared, when there is one: what `donat mcp pin`
+/// reads beside the upstreams, to spell a holder's tenant and find the source
+/// an upstream's credential is kept in before the pinned catalogs exist.
+pub fn load_tenancy(dir: &Path) -> Result<Option<crate::TenancyMetadata>, LoadError> {
+    load_section(dir, "tenancy.yaml")
+}
+
 /// The `upstreams:` of `<dir>/mcp.yaml` as declared, without asking for
 /// their pinned catalogs: what `donat mcp pin` reads to write them.
 pub fn load_upstreams(dir: &Path) -> Result<Vec<crate::upstreams::McpUpstream>, LoadError> {
@@ -919,6 +926,7 @@ fn validate_mcp_references(metadata: &Metadata) -> Result<(), String> {
         }
     }
     crate::knowledge::validate_store_query_references(metadata)?;
+    crate::upstreams::validate_upstream_references(metadata)?;
     crate::journal::validate_journal_references(metadata)?;
     crate::supervision::validate_supervision_references(metadata)
 }

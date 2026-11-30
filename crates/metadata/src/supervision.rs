@@ -146,6 +146,15 @@ pub(crate) fn validate_supervision(mcp: &McpMetadata) -> Result<(), String> {
                     tool.name, other.name, tool.upstream
                 ));
             }
+            // An approved call is sent later, by nobody's session; an
+            // upstream that answers to an OAuth2 account has no account to
+            // send it with yet.
+            if upstream.credential.oauth2().is_some() {
+                return Err(format!(
+                    "upstream tool `{}` waits for approval, and `{}` is called with an OAuth2 account: an approved call to it cannot be sent yet; leave `approval` out, or call the server with a `header` credential",
+                    tool.name, upstream.name
+                ));
+            }
         }
     }
     for tool in mcp.upstreams.iter().flat_map(|upstream| &upstream.tools) {

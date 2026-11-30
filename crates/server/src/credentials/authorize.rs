@@ -29,7 +29,7 @@ use chrono::Utc;
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use super::declaration::OauthDeclaration;
+use super::declaration::{Holder, OauthDeclaration};
 use super::keys::{KeyError, SealingKey};
 use super::oauth::{self, CredentialFailure, GrantRequest, TokenExchange, TokenRequest};
 use super::store;
@@ -80,6 +80,8 @@ pub enum AuthorizeError {
         instance: String,
         stored: Vec<String>,
         arrived: String,
+        /// The person, when the row is one person's upstream account.
+        holder: Option<String>,
     },
     Exchange(CredentialFailure),
     Key(KeyError),
@@ -124,6 +126,20 @@ impl fmt::Display for AuthorizeError {
                 instance,
                 stored,
                 arrived,
+                holder: Some(holder),
+            } => write!(
+                formatter,
+                "`{instance}` already holds a credential for `{holder}` at provider account \
+                 `{}`, and this authorization came back as `{arrived}`; one person holds one \
+                 account, so approve as the account they hold, or revoke that one first with \
+                 `donat connector credentials revoke --instance {instance} --holder {holder}`",
+                stored.join("`, `"),
+            ),
+            Self::AnotherAccountAuthorized {
+                instance,
+                stored,
+                arrived,
+                holder: None,
             } => write!(
                 formatter,
                 "connector instance `{instance}` already holds a credential for provider account \
@@ -302,6 +318,33 @@ pub async fn complete(
     subject_override: Option<&str>,
     budget: Duration,
 ) -> Result<AuthorizedCredential, AuthorizeError> {
+    complete_for(
+        client,
+        key,
+        declaration,
+        exchange,
+        redirected,
+        subject_override,
+        &Holder::Deployment,
+        budget,
+    )
+    .await
+}
+
+/// [`complete`] for the account of `holder`: the deployment's, or one
+/// person's in one tenant (spec 021 §3). One account per holder, as one per
+/// instance for the deployment.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_for(
+    client: &mut tokio_postgres::Client,
+    key: &SealingKey,
+    declaration: &OauthDeclaration,
+    exchange: &dyn TokenExchange,
+    redirected: &RedirectedCode,
+    subject_override: Option<&str>,
+    holder: &Holder,
+    budget: Duration,
+) -> Result<AuthorizedCredential, AuthorizeError> {
     let grant = exchange
         .exchange(TokenRequest {
             token_endpoint: &declaration.token_endpoint,
@@ -334,7 +377,7 @@ pub async fn complete(
         .map(str::to_owned)
         .or_else(|| grant.subject.clone())
         .ok_or(AuthorizeError::UnknownSubject)?;
-    let identity = declaration.identity(&subject);
+    let identity = declaration.identity_for(&subject, holder);
 
     let scopes = grant
         .granted_scopes
@@ -363,11 +406,14 @@ pub async fn complete(
     // found it. (Two `authorize` runs racing each other would both read an
     // empty table; this is a deploy-time command an operator runs at a
     // terminal, and the request path refuses the outcome either way.)
-    let stored = store::subjects(
+    let (holder_tenant, holder_name) = holder.columns();
+    let stored = store::subjects_of(
         &transaction,
         &declaration.source,
         &declaration.connector,
         &declaration.instance,
+        holder_tenant,
+        holder_name,
     )
     .await
     .map_err(|error| AuthorizeError::Store(error.to_string()))?;
@@ -376,6 +422,7 @@ pub async fn complete(
             instance: declaration.instance.clone(),
             stored,
             arrived: subject,
+            holder: (!holder_name.is_empty()).then(|| holder_name.to_owned()),
         });
     }
 
@@ -643,6 +690,27 @@ connectors:
         .expect("a matching redirect parses");
         assert_eq!(redirected.code, "the-code");
         assert_eq!(redirected.verifier, request.verifier);
+    }
+
+    /// One account per holder: a person's second account is refused with a
+    /// way out that names the person, not the provider account.
+    #[test]
+    fn a_persons_second_account_is_refused_naming_the_person() {
+        let refused = AuthorizeError::AnotherAccountAuthorized {
+            instance: "jira".to_owned(),
+            stored: vec!["acct-1".to_owned()],
+            arrived: "acct-2".to_owned(),
+            holder: Some("alice".to_owned()),
+        }
+        .to_string();
+        assert!(
+            refused.contains("`jira` already holds a credential for `alice`"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("credentials revoke --instance jira --holder alice"),
+            "{refused}"
+        );
     }
 
     #[test]

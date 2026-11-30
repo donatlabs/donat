@@ -24,7 +24,7 @@ use std::time::Duration;
 use donat_metadata::Metadata;
 use futures_util::future::BoxFuture;
 
-use super::declaration::{DeclarationError, OauthDeclaration};
+use super::declaration::{DeclarationError, Holder, OauthDeclaration};
 use super::keys::{KeyError, SealingKey};
 use super::oauth::{self, CredentialFailure, HttpTokenExchange, TokenExchange};
 use super::refresh::{self, AccessToken, AppliedHeader, Attempt, RefreshOptions};
@@ -43,12 +43,19 @@ pub enum CredentialRuntimeError {
     Declaration(DeclarationError),
     /// The source-local credential store could not be read at startup.
     StoreUnreachable,
+    /// The source's database was migrated before the credential table this
+    /// binary reads: the sentence names the table or columns and the step.
+    StoreBehind(String),
     /// Spec 011 §7: an instance that declares OAuth2 and has no stored
     /// credential is a startup failure, not an activity failure. A deployment
     /// in this state cannot run the activities that need it, and discovering
     /// that at the first attempt is the same defect as never applying the
     /// header at all.
     MissingCredential { instance: String },
+    /// The same, for an `mcp.yaml` upstream the deployment holds one account
+    /// at (spec 021 §9). One held per person is never missing: nobody has to
+    /// have connected for the deployment to start.
+    MissingUpstreamCredential { upstream: String, source: String },
     /// The stored grant covers fewer scopes than the instance declares.
     ///
     /// `donat connector authorize` refuses to *write* a row whose grant falls
@@ -71,10 +78,17 @@ impl fmt::Display for CredentialRuntimeError {
             Self::StoreUnreachable => formatter.write_str(
                 "the source-local connector credential store could not be read at startup",
             ),
+            Self::StoreBehind(problem) => formatter.write_str(problem),
             Self::MissingCredential { instance } => write!(
                 formatter,
                 "connector instance `{instance}` declares `config.oauth2` but has no stored \
                  credential; run `donat connector authorize` before serving"
+            ),
+            Self::MissingUpstreamCredential { upstream, source } => write!(
+                formatter,
+                "upstream `{upstream}` is called with the deployment's own OAuth2 account, which \
+                 has no stored credential; run `donat connector authorize --source {source} \
+                 --instance {upstream}` before serving"
             ),
             Self::ScopeShortfall { instance, missing } => write!(
                 formatter,
@@ -173,6 +187,63 @@ impl CredentialRuntime {
         }))
     }
 
+    /// Resolve every `mcp.yaml` upstream that declares `credential.oauth2`,
+    /// one runtime per source their credentials are kept in, each holding
+    /// the upstreams of that source keyed by upstream name.
+    ///
+    /// `pool_of` opens the pool of a source. An empty answer means no upstream
+    /// declares OAuth2, and needs no sealing key.
+    pub fn resolve_upstreams_with(
+        metadata: &Metadata,
+        pool_of: &dyn Fn(&str) -> Result<deadpool_postgres::Pool, CredentialRuntimeError>,
+        read_env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<Self>, CredentialRuntimeError> {
+        let declarations = OauthDeclaration::resolve_all_upstreams(metadata, read_env)?;
+        if declarations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_source: BTreeMap<String, BTreeMap<String, OauthDeclaration>> = BTreeMap::new();
+        for declaration in declarations {
+            by_source
+                .entry(declaration.source.clone())
+                .or_default()
+                .insert(declaration.instance.clone(), declaration);
+        }
+        let mut runtimes = Vec::new();
+        for (source, declarations) in by_source {
+            let key = match read_env(super::keys::CREDENTIAL_KEY_ENV) {
+                Some(raw) => SealingKey::from_base64(&raw)?,
+                None => return Err(CredentialRuntimeError::Key(KeyError::Missing)),
+            };
+            runtimes.push(Self {
+                pool: pool_of(&source)?,
+                source,
+                key,
+                declarations,
+                exchange: Arc::new(HttpTokenExchange::new()),
+            });
+        }
+        Ok(runtimes)
+    }
+
+    /// Whether the instance (or upstream) `instance` is held per person.
+    pub fn per_person(&self, instance: &str) -> bool {
+        self.declarations
+            .get(instance)
+            .is_some_and(OauthDeclaration::per_person)
+    }
+
+    /// The session variable naming the person a per-person `instance` is
+    /// used for.
+    pub fn person_variable(&self, instance: &str) -> Option<&str> {
+        self.declarations.get(instance)?.person.as_deref()
+    }
+
+    /// The pool of the source the credentials are kept in.
+    pub fn pool(&self) -> &deadpool_postgres::Pool {
+        &self.pool
+    }
+
     /// Replace the token endpoint client. Tests use this so no test in this
     /// workspace ever reaches a real provider.
     pub fn with_exchange(mut self, exchange: Arc<dyn TokenExchange>) -> Self {
@@ -191,20 +262,43 @@ impl CredentialRuntime {
     }
 
     /// Prove every declared instance has a credential to use (spec 011 §7).
+    ///
+    /// An upstream held per person is not checked: nobody has to have
+    /// connected for the deployment to start (spec 021 §9). Only rows the
+    /// deployment holds answer for the others.
     pub async fn validate_stored_credentials(&self) -> Result<(), CredentialRuntimeError> {
         let client = self
             .pool
             .get()
             .await
             .map_err(|_| CredentialRuntimeError::StoreUnreachable)?;
+        // A database migrated before the holder columns cannot answer the
+        // statement below; say which step mends it, not that it failed.
+        if let Some(problem) = super::schema::database_problem(&**client, &self.source)
+            .await
+            .map_err(|_| CredentialRuntimeError::StoreUnreachable)?
+        {
+            return Err(CredentialRuntimeError::StoreBehind(problem));
+        }
         let stored = store::list(&**client, &self.source)
             .await
             .map_err(|_| CredentialRuntimeError::StoreUnreachable)?;
         for (instance, declaration) in &self.declarations {
-            let Some(credential) = stored
-                .iter()
-                .find(|credential| &credential.instance == instance)
-            else {
+            if declaration.per_person() {
+                continue;
+            }
+            let Some(credential) = stored.iter().find(|credential| {
+                &credential.instance == instance
+                    && credential.connector == declaration.connector
+                    && credential.holder.is_empty()
+                    && credential.holder_tenant.is_empty()
+            }) else {
+                if declaration.connector == donat_metadata::upstreams::CREDENTIAL_CONNECTOR {
+                    return Err(CredentialRuntimeError::MissingUpstreamCredential {
+                        upstream: instance.clone(),
+                        source: self.source.clone(),
+                    });
+                }
                 return Err(CredentialRuntimeError::MissingCredential {
                     instance: instance.clone(),
                 });
@@ -248,13 +342,36 @@ impl CredentialRuntime {
             &'a AppliedHeader,
         ) -> BoxFuture<'a, Result<Attempt<T>, CredentialFailure>>,
     ) -> Result<T, CredentialFailure> {
+        self.with_authorization_as(instance, &Holder::Deployment, budget, scheme, attempt)
+            .await
+    }
+
+    /// [`CredentialRuntime::with_authorization`] with the account of
+    /// `holder`: the deployment's, or one person's in one tenant (spec 021
+    /// §3). The holder only chooses the row; it is never a permission input.
+    pub async fn with_authorization_as<T>(
+        &self,
+        instance: &str,
+        holder: &Holder,
+        budget: Duration,
+        scheme: &'static str,
+        attempt: impl for<'a> FnMut(
+            &'a AppliedHeader,
+        ) -> BoxFuture<'a, Result<Attempt<T>, CredentialFailure>>,
+    ) -> Result<T, CredentialFailure> {
         let declaration = self
             .declarations
             .get(instance)
             .ok_or(oauth::INSTANCE_NOT_DECLARED)?;
+        // A per-person declaration is never used as the deployment's account,
+        // nor a deployment's as a person's.
+        if declaration.per_person() != matches!(holder, Holder::Person { .. }) {
+            return Err(oauth::NO_CREDENTIAL);
+        }
         let tokens = PooledTokens {
             runtime: self,
             declaration,
+            holder,
             budget,
         };
         refresh::with_access_token(&tokens, scheme, attempt).await
@@ -285,12 +402,16 @@ impl CredentialRuntime {
         &self,
         client: &tokio_postgres::Client,
         declaration: &OauthDeclaration,
+        holder: &Holder,
     ) -> Result<String, CredentialFailure> {
-        let mut subjects = store::subjects(
+        let (holder_tenant, holder) = holder.columns();
+        let mut subjects = store::subjects_of(
             client,
             &self.source,
             &declaration.connector,
             &declaration.instance,
+            holder_tenant,
+            holder,
         )
         .await
         .map_err(|_| oauth::DATABASE_UNAVAILABLE)?;
@@ -311,23 +432,45 @@ impl CredentialRuntime {
 struct PooledTokens<'a> {
     runtime: &'a CredentialRuntime,
     declaration: &'a OauthDeclaration,
+    holder: &'a Holder,
     budget: Duration,
 }
 
 impl refresh::AccessTokenSource for PooledTokens<'_> {
     fn acquire(&self, force: bool) -> BoxFuture<'_, Result<AccessToken, CredentialFailure>> {
+        self.acquire_with(force, None)
+    }
+
+    fn acquire_after_refusal(
+        &self,
+        refused_rotation: i64,
+    ) -> BoxFuture<'_, Result<AccessToken, CredentialFailure>> {
+        self.acquire_with(true, Some(refused_rotation))
+    }
+}
+
+impl PooledTokens<'_> {
+    fn acquire_with(
+        &self,
+        force: bool,
+        refused_rotation: Option<i64>,
+    ) -> BoxFuture<'_, Result<AccessToken, CredentialFailure>> {
         Box::pin(async move {
             let mut client = self.runtime.checkout(self.budget).await?;
-            let subject = self.runtime.subject(&client, self.declaration).await?;
-            refresh::access_token(
+            let subject = self
+                .runtime
+                .subject(&client, self.declaration, self.holder)
+                .await?;
+            refresh::access_token_for(
                 &mut client,
                 &self.runtime.key,
                 self.declaration,
-                &subject,
+                &self.declaration.identity_for(&subject, self.holder),
                 self.runtime.exchange.as_ref(),
                 RefreshOptions {
                     budget: self.budget,
                     force,
+                    refused_rotation,
                     ..RefreshOptions::default()
                 },
             )

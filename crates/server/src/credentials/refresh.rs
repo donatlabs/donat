@@ -133,6 +133,13 @@ pub struct RefreshOptions {
     /// Refresh even if the stored access token still looks fresh. This is what
     /// a mid-attempt `401` means: the provider disagrees with our expiry.
     pub force: bool,
+    /// With `force`: the rotation of the token the provider refused. Another
+    /// attempt refused with the same token may have refreshed it already;
+    /// under the row lock, a row that has rotated past this is that refresh,
+    /// and is used as it is rather than exchanged again — so concurrent `401`s
+    /// on one token cost one exchange, not one each (which, at a provider that
+    /// rotates refresh tokens, would also invalidate the others' new tokens).
+    pub refused_rotation: Option<i64>,
     /// Fault injection for `oauth_rotation_is_atomic`: abort the transaction
     /// after the provider exchange and before the commit, which is exactly
     /// what a crash at that instant does. Aborting is always safe, so this
@@ -146,6 +153,7 @@ impl Default for RefreshOptions {
         Self {
             budget: Duration::from_secs(20),
             force: false,
+            refused_rotation: None,
             abort_before_commit: false,
         }
     }
@@ -161,18 +169,31 @@ pub async fn access_token(
     options: RefreshOptions,
 ) -> Result<AccessToken, CredentialFailure> {
     let identity = declaration.identity(subject);
+    access_token_for(client, key, declaration, &identity, exchange, options).await
+}
 
+/// [`access_token`] for one row identity — the deployment's or one person's
+/// (spec 021 §3) — under the same fast path, row lock and rotation rules.
+pub async fn access_token_for(
+    client: &mut tokio_postgres::Client,
+    key: &SealingKey,
+    declaration: &OauthDeclaration,
+    identity: &CredentialIdentity,
+    exchange: &dyn TokenExchange,
+    options: RefreshOptions,
+) -> Result<AccessToken, CredentialFailure> {
+    let subject = identity.subject.as_str();
     if !options.force {
         // The fast path takes no lock at all: a comfortably fresh token is the
         // overwhelmingly common case and must not serialize attempts.
-        let row = store::read(&*client, &identity)
+        let row = store::read(&*client, identity)
             .await
             .map_err(|_| oauth::DATABASE_UNAVAILABLE)?
             .ok_or(oauth::NO_CREDENTIAL)?;
         check_usable(&row, declaration)?;
         if row.access_expires_at > Utc::now() + declaration.refresh_skew {
             let token = key
-                .open(&identity, &row.access_token_sealed)
+                .open(identity, &row.access_token_sealed)
                 .map_err(|_| oauth::SEALED_VALUE_UNOPENABLE)?;
             return Ok(AccessToken {
                 token,
@@ -184,7 +205,7 @@ pub async fn access_token(
         }
     }
 
-    refresh_locked(client, key, declaration, &identity, exchange, options).await
+    refresh_locked(client, key, declaration, identity, exchange, options).await
 }
 
 /// Where one attempt's access token comes from.
@@ -203,6 +224,17 @@ pub trait AccessTokenSource: Sync {
     /// A usable access token. `force` is the mid-attempt `401`: refresh even
     /// though the stored token still looks fresh.
     fn acquire(&self, force: bool) -> BoxFuture<'_, Result<AccessToken, CredentialFailure>>;
+
+    /// A usable access token after the provider refused the one at rotation
+    /// `refused_rotation`: a refresh, unless another attempt already made one.
+    /// The default refreshes unconditionally, as `acquire(true)`.
+    fn acquire_after_refusal(
+        &self,
+        refused_rotation: i64,
+    ) -> BoxFuture<'_, Result<AccessToken, CredentialFailure>> {
+        let _ = refused_rotation;
+        self.acquire(true)
+    }
 }
 
 /// Run one provider attempt with a live header, replaying once if the provider
@@ -226,6 +258,7 @@ pub async fn with_access_token<T>(
     ) -> BoxFuture<'a, Result<Attempt<T>, CredentialFailure>>,
 ) -> Result<T, CredentialFailure> {
     let token = tokens.acquire(false).await?;
+    let refused_rotation = token.rotation_count;
     {
         let header = token.authorization_header(authorization_scheme)?;
         match attempt(&header).await? {
@@ -237,7 +270,7 @@ pub async fn with_access_token<T>(
 
     // Exactly one refresh and exactly one replay. A second `Unauthorized` is
     // the provider's answer, not a reason to keep asking.
-    let refreshed = tokens.acquire(true).await?;
+    let refreshed = tokens.acquire_after_refusal(refused_rotation).await?;
     let header = refreshed.authorization_header(authorization_scheme)?;
     match attempt(&header).await? {
         Attempt::Done(value) => Ok(value),
@@ -291,7 +324,11 @@ async fn refresh_locked(
 
     // Re-checked *after* the lock, against the clock as it is now: this is
     // where the second concurrent claimer discovers the first one's work.
-    if !options.force && row.access_expires_at > Utc::now() + declaration.refresh_skew {
+    let fresh = row.access_expires_at > Utc::now() + declaration.refresh_skew;
+    let refreshed_by_another = options
+        .refused_rotation
+        .is_some_and(|refused| row.rotation_count > refused);
+    if fresh && (!options.force || refreshed_by_another) {
         let token = key
             .open(identity, &row.access_token_sealed)
             .map_err(|_| oauth::SEALED_VALUE_UNOPENABLE)?;
