@@ -132,7 +132,7 @@ fn resolve(metadata: &Metadata, target: &ConnectorTarget) -> Result<OauthDeclara
 /// call finds it, and how `donat tenancy erase` removes it.
 async fn holder(
     client: &tokio_postgres::Client,
-    metadata: &Metadata,
+    tenancy: Option<&donat_metadata::TenancyMetadata>,
     declaration: &OauthDeclaration,
     args: &HolderArgs,
 ) -> Result<Holder> {
@@ -159,7 +159,11 @@ async fn holder(
             declaration.person.as_deref().unwrap_or_default()
         );
     };
-    let tenant = match (&metadata.tenancy, args.tenant.as_deref()) {
+    let tenant = match (tenancy, args.tenant.as_deref().map(str::trim)) {
+        (_, Some("")) => bail!(
+            "`--tenant` is empty; name the person's tenant, or leave it out where the deployment \
+             declares no tenancy"
+        ),
         (None, None) => String::new(),
         (None, Some(_)) => {
             bail!("this deployment declares no tenancy, so `--tenant` names nothing")
@@ -207,8 +211,18 @@ pub async fn authorize(
     let key = SealingKey::from_env()?;
     let metadata = load_metadata(metadata_dir)?;
     let declaration = resolve(&metadata, target)?;
-    let mut client = connect(database_url).await?;
-    let holder = holder(&client, &metadata, &declaration, holder_args).await?;
+    // The holder is resolved on a connection of its own, closed before the
+    // person signs in: nothing holds the database open while a browser waits.
+    let holder = {
+        let client = connect(database_url).await?;
+        holder(
+            &client,
+            metadata.tenancy.as_ref(),
+            &declaration,
+            holder_args,
+        )
+        .await?
+    };
 
     let request = authorize::begin(&declaration);
     if let Holder::Person { person, .. } = &holder {
@@ -243,6 +257,7 @@ pub async fn authorize(
 
     let redirected = authorize::parse_redirect(&declaration, &request, &redirected_url)?;
     let exchange = HttpTokenExchange::new();
+    let mut client = connect(database_url).await?;
     let written = authorize::complete_for(
         &mut client,
         &key,
@@ -285,31 +300,36 @@ pub async fn authorize(
 /// path a call takes. Nothing of it is printed.
 pub async fn pin_authorization(
     database_url: &str,
+    metadata_dir: &Path,
     upstream: &donat_metadata::upstreams::McpUpstream,
-    source: &str,
+    source: Option<&str>,
     holder_args: &HolderArgs,
 ) -> Result<String> {
     let key = SealingKey::from_env()?;
+    // The pinned catalogs this command writes are what the whole deployment
+    // needs to load, so `tenancy.yaml` is read beside `mcp.yaml` on its own.
+    let tenancy = donat_metadata::load_tenancy(metadata_dir)?;
+    let oauth2 = upstream.credential.oauth2().ok_or_else(|| {
+        anyhow!(
+            "upstream `{}` declares no `credential.oauth2`",
+            upstream.name
+        )
+    })?;
+    let derived = donat_metadata::upstreams::credential_source_with(tenancy.as_ref(), oauth2);
+    if let Some(source) = source
+        && source != derived
+    {
+        bail!(
+            "upstream `{}` keeps its credentials in source `{derived}`, not `{source}`; pass \
+             `--source {derived}` or leave it out",
+            upstream.name
+        );
+    }
+    let source = derived;
     let declaration =
         OauthDeclaration::for_upstream(source, upstream, &|name| std::env::var(name).ok())?;
-    let holder = match (declaration.per_person(), holder_args.holder.as_deref()) {
-        (false, None) => Holder::Deployment,
-        (false, Some(_)) => bail!(
-            "`{}` uses one account for the whole deployment; `--holder` is for an upstream \
-             declared with `holder: person`",
-            upstream.name
-        ),
-        (true, None) => bail!(
-            "upstream `{}` is used with each person's own account: pass `--holder <person>` \
-             (and `--tenant <tenant>`) to list it as one person who has connected",
-            upstream.name
-        ),
-        (true, Some(person)) => Holder::Person {
-            tenant: holder_args.tenant.clone().unwrap_or_default(),
-            person: person.to_owned(),
-        },
-    };
     let mut client = connect(database_url).await?;
+    let holder = holder(&client, tenancy.as_ref(), &declaration, holder_args).await?;
     let (holder_tenant, holder_name) = holder.columns();
     let mut subjects = store::subjects_of(
         &client,
@@ -461,7 +481,13 @@ pub async fn revoke(
     let metadata = load_metadata(metadata_dir)?;
     let declaration = resolve(&metadata, target)?;
     let client = connect(database_url).await?;
-    let holder = holder(&client, &metadata, &declaration, holder_args).await?;
+    let holder = holder(
+        &client,
+        metadata.tenancy.as_ref(),
+        &declaration,
+        holder_args,
+    )
+    .await?;
 
     let subject = match subject {
         Some(subject) => subject.to_owned(),

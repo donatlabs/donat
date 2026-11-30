@@ -97,6 +97,31 @@ fn per_person(upstream: &McpUpstream) -> bool {
         .is_some_and(|oauth2| oauth2.per_person())
 }
 
+/// Why a deployment may not start with `unauthorized_role` as the role its
+/// unauthenticated requests run as, when a tool of an upstream held per
+/// person is published to it: a call is made with the caller's own account,
+/// and a request nothing authenticated is nobody who could have one.
+pub(crate) fn unauthorized_upstream_role(
+    metadata: &donat_metadata::Metadata,
+    unauthorized_role: Option<&str>,
+) -> Option<String> {
+    let role = unauthorized_role?;
+    metadata
+        .mcp
+        .upstreams
+        .iter()
+        .filter(|upstream| per_person(upstream))
+        .find_map(|upstream| {
+            let tool = upstream.tools.iter().find(|tool| {
+                mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, role)
+            })?;
+            Some(format!(
+                "upstreams[{}] holds credentials per person and publishes `{}` to `{role}`, the role an unauthenticated request runs as; a call needs a person",
+                upstream.name, tool.name
+            ))
+        })
+}
+
 /// The upstream tools `role` is given, by upstream, in declaration order.
 fn given<'a>(
     metadata: &'a donat_metadata::Metadata,
@@ -255,7 +280,8 @@ pub(crate) async fn dispatch(
             Phase::Call,
             fault @ (Fault::ToolError(_)
             | Fault::Rpc(..)
-            | Fault::CredentialRefused
+            | Fault::Unauthorized
+            | Fault::Forbidden
             | Fault::Limited
             | Fault::Redirect),
         )) => {
@@ -289,8 +315,14 @@ pub enum Fault {
     ToolError(String),
     /// A JSON-RPC error object.
     Rpc(i64, String),
-    /// HTTP 401 or 403.
-    CredentialRefused,
+    /// HTTP 401: the server did not accept the credential. With an OAuth2
+    /// token it is refreshed once and the call replayed once; this is what
+    /// remains when the replay was refused as well, or there is no token to
+    /// refresh. The request was sent, and refused.
+    Unauthorized,
+    /// HTTP 403: the server accepted the credential and refused this call
+    /// for that account. Never retried: a fresh token is the same account.
+    Forbidden,
     /// No answer within the timeout, after the request was sent.
     Timeout,
     /// Nothing was sent: connect, DNS or TLS.
@@ -339,11 +371,29 @@ pub fn answer(upstream: &McpUpstream, tool: &str, fault: Fault) -> (String, &'st
             ),
             "upstream-refused",
         ),
-        Fault::CredentialRefused => (
+        Fault::Unauthorized if per_person(upstream) => (
+            format!(
+                "`{name}` refused your account's credential, even after it was renewed; ask whoever operates this deployment to connect it again (`donat connector authorize --instance {name} --holder <your id>`). Nothing is known to have changed."
+            ),
+            "upstream-not-connected",
+        ),
+        Fault::Unauthorized => (
             format!(
                 "`{name}` refused this deployment's credential; whoever operates this deployment renews it. Nothing is known to have changed."
             ),
             "unavailable",
+        ),
+        Fault::Forbidden if per_person(upstream) => (
+            format!(
+                "`{name}` refused `{tool}` for your account (HTTP 403): your account there may not do this. Nothing is known to have changed."
+            ),
+            "upstream-refused",
+        ),
+        Fault::Forbidden => (
+            format!(
+                "`{name}` refused `{tool}` for this deployment's account (HTTP 403): that account may not do this. Nothing is known to have changed."
+            ),
+            "upstream-refused",
         ),
         Fault::Timeout => (
             format!(
@@ -527,8 +577,11 @@ impl<'a> Client<'a> {
         if status.is_redirection() {
             return Err(Fault::Redirect);
         }
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(Fault::CredentialRefused);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(Fault::Unauthorized);
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(Fault::Forbidden);
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(Fault::Limited);
@@ -841,8 +894,10 @@ async fn holder_of(
     let engine = state.engine.read().await.clone();
     let tenant = match &engine.metadata.tenancy {
         None => String::new(),
+        // A tenanted deployment keeps a person's account with their tenant:
+        // a session that names none is nobody's account, not the untenanted one.
         Some(tenancy) => match claim(&tenancy.variable) {
-            None => String::new(),
+            None => return Err(Fault::NotConnected),
             Some(tenant) => {
                 const UNREADABLE: Fault =
                     Fault::CredentialUnavailable("the tenant registry could not be read");
@@ -917,8 +972,9 @@ async fn make_with_token(
                 .await
                 .map_err(|(_, fault)| fault);
                 Ok(match called {
-                    // The upstream refused the token: refresh once, replay once.
-                    Err(Fault::CredentialRefused) if pass == 0 => Attempt::Unauthorized,
+                    // The upstream did not accept the token (401, never a
+                    // 403): refresh once, replay once.
+                    Err(Fault::Unauthorized) if pass == 0 => Attempt::Unauthorized,
                     other => Attempt::Done(other),
                 })
             })
@@ -927,8 +983,16 @@ async fn make_with_token(
     drop(permit);
     let result = match outcome {
         Ok(Ok(result)) => result,
-        Ok(Err(Fault::CredentialRefused)) if per_person => return Err(Fault::NotConnected),
         Ok(Err(fault)) => return Err(fault),
+        // A credential failure after a request was refused with a 401 — the
+        // refresh that followed it failed — is that refusal: something was
+        // sent, so "nothing was sent" would be false.
+        Err(failure) if passes.load(Ordering::SeqCst) > 0 => {
+            return Err(match credential_fault(failure, per_person) {
+                Fault::NotConnected | Fault::DeploymentNotConnected => Fault::Unauthorized,
+                other => other,
+            });
+        }
         Err(failure) => return Err(credential_fault(failure, per_person)),
     };
     relayed(&name, &result)

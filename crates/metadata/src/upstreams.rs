@@ -196,7 +196,16 @@ pub const CREDENTIAL_CONNECTOR: &str = "mcp";
 /// carries its holder's tenant, and erasing a tenant is one connection to one
 /// database.
 pub fn credential_source<'a>(metadata: &'a crate::Metadata, oauth2: &'a UpstreamOauth2) -> &'a str {
-    match (&oauth2.source, &metadata.tenancy) {
+    credential_source_with(metadata.tenancy.as_ref(), oauth2)
+}
+
+/// [`credential_source`] from `tenancy.yaml` alone, for a command that reads
+/// it beside `mcp.yaml` before the whole deployment loads.
+pub fn credential_source_with<'a>(
+    tenancy: Option<&'a crate::TenancyMetadata>,
+    oauth2: &'a UpstreamOauth2,
+) -> &'a str {
+    match (&oauth2.source, tenancy) {
         (Some(source), _) => source,
         (None, Some(tenancy)) => &tenancy.source,
         (None, None) => "default",

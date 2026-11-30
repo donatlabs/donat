@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use donat_conformance::{Running, Suite, engine_binary};
+use donat_conformance::{
+    Running, Suite, VALIDATE_SESSION_ENV, engine_binary, fixture_root, pg_admin_url,
+};
 use donat_metadata::McpMetadata;
 use serde_json::{Value as Json, json};
 
@@ -208,6 +210,22 @@ fn mcp_stub(valid: Arc<Mutex<HashSet<String>>>) -> (String, Seen) {
                 respond(stream, "202 Accepted", "", "");
                 continue;
             }
+            // A call this account may not make, and one no token is accepted
+            // for: the server's own answers to `tools/call`, after a good
+            // handshake.
+            if method == "tools/call" {
+                match message["params"]["arguments"]["query"].as_str() {
+                    Some("forbidden") => {
+                        respond(stream, "403 Forbidden", "", "");
+                        continue;
+                    }
+                    Some("unauthorized") => {
+                        respond(stream, "401 Unauthorized", "", "");
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let result = match method.as_str() {
                 "initialize" => json!({
                     "protocolVersion": "2025-06-18",
@@ -331,6 +349,12 @@ fn authorize(s: &Running, dir: &Path, instance: &str, holder: Option<&str>, code
     if let Some(holder) = holder {
         command.args(["--holder", holder]);
     }
+    run_authorize(command, code)
+}
+
+/// Run an `authorize` command as an operator does: read the URL it prints,
+/// approve as `code`, paste the redirect back. Returns what it said.
+fn run_authorize(mut command: Command, code: &str) -> String {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -390,14 +414,30 @@ fn as_person(person: Option<&str>) -> Vec<(String, String)> {
 }
 
 fn call(s: &Running, tool: &str, person: Option<&str>) -> Json {
+    call_with(s, tool, &as_person(person), "x")
+}
+
+fn call_with(s: &Running, tool: &str, headers: &[(String, String)], query: &str) -> Json {
     let (status, resp) = s.post(
         "/mcp",
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                 "params": { "name": tool, "arguments": { "query": "x" } } }),
-        &as_person(person),
+                 "params": { "name": tool, "arguments": { "query": query } } }),
+        headers,
     );
     assert_eq!(status, 200, "{resp}");
     resp["result"].clone()
+}
+
+/// How many `tools/call` requests the stub saw, and how many grants the token
+/// endpoint answered.
+fn counts(seen: &Seen, tokens: &TokenEndpoint) -> (usize, usize) {
+    let calls = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == "tools/call")
+        .count();
+    (calls, tokens.grants.lock().unwrap().len())
 }
 
 /// What the upstream answered: the token it was called with.
@@ -508,6 +548,41 @@ fn an_upstream_is_called_with_the_deployments_token_or_the_persons_own() {
     assert!(!refused.status.success());
     assert!(
         String::from_utf8_lossy(&refused.stderr).contains("pass `--holder <person>`"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    // The source is derived as the engine derives it, and checked when given;
+    // the holder is checked as `authorize` checks it.
+    let refused = donat_command(&s)
+        .args(["mcp", "pin", "--metadata-dir"])
+        .arg(&dir)
+        .args(["--upstream", "wiki", "--source", "elsewhere"])
+        .output()
+        .expect("run donat mcp pin");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("keeps its credentials in source `default`, not `elsewhere`"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let refused = donat_command(&s)
+        .args(["mcp", "pin", "--metadata-dir"])
+        .arg(&dir)
+        .args([
+            "--upstream",
+            "jira",
+            "--holder",
+            "alice",
+            "--tenant",
+            "acme",
+        ])
+        .output()
+        .expect("run donat mcp pin");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("this deployment declares no tenancy, so `--tenant` names nothing"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -645,6 +720,43 @@ fn an_upstream_is_called_with_the_deployments_token_or_the_persons_own() {
         }
     }
 
+    // A 403 is this account refused this call: sent once, never refreshed or
+    // replayed, and answered without claiming nothing was sent.
+    let before = counts(&seen, &tokens);
+    let forbidden = call_with(&s, "jira_search", &as_person(Some("alice")), "forbidden");
+    assert_eq!(forbidden["isError"], json!(true), "{forbidden}");
+    assert_eq!(
+        forbidden["content"][0]["text"],
+        json!(
+            "`jira` refused `jira_search` for your account (HTTP 403): your account there may not do this. Nothing is known to have changed."
+        )
+    );
+    assert_eq!(
+        counts(&seen, &tokens),
+        (before.0 + 1, before.1),
+        "exactly one tools/call, and no refresh"
+    );
+
+    // A 401 is refreshed once and replayed once; refused again, the account
+    // was refused — something was sent, so the answer does not say otherwise.
+    // The token the refresh will issue is one the server accepts, so the
+    // replay reaches `tools/call` again.
+    valid.lock().unwrap().insert("tok-bob-3".to_string());
+    let before = counts(&seen, &tokens);
+    let unauthorized = call_with(&s, "jira_search", &as_person(Some("bob")), "unauthorized");
+    assert_eq!(unauthorized["isError"], json!(true), "{unauthorized}");
+    assert_eq!(
+        unauthorized["content"][0]["text"],
+        json!(
+            "`jira` refused your account's credential, even after it was renewed; ask whoever operates this deployment to connect it again (`donat connector authorize --instance jira --holder <your id>`). Nothing is known to have changed."
+        )
+    );
+    assert_eq!(
+        counts(&seen, &tokens),
+        (before.0 + 2, before.1 + 1),
+        "one refresh, one replay"
+    );
+
     // Revoking one person's credential disconnects that person only.
     let revoked = donat(&s, &dir)
         .args([
@@ -687,22 +799,37 @@ fn a_deployment_held_upstream_without_a_credential_does_not_start() {
     // The engine refuses to serve: the deployment's account at `wiki` was
     // never connected. Nobody has connected at `jira` either, which is no
     // reason to stop: a person-held upstream needs nobody to have connected.
+    let said = refused_boot(&dir, s.db_url(), "anonymous", "unauthorized");
+    assert!(
+        said.contains(
+            "upstream `wiki` is called with the deployment's own OAuth2 account, which has no \
+             stored credential"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("`jira`"), "{said}");
+}
+
+/// Start the engine on `dir` against `db`, with unauthenticated requests
+/// running as `unauthorized_role`, wait for it to give up, and return what
+/// it said.
+fn refused_boot(dir: &Path, db: &str, unauthorized_role: &str, label: &str) -> String {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
     let log = std::env::temp_dir().join(format!(
-        "dist_mcp_gateway_oauth_boot_{}.log",
+        "dist_mcp_gateway_oauth_boot_{label}_{}.log",
         std::process::id()
     ));
     let child = Command::new(engine_binary())
         .args(["--port", &port.to_string(), "--metadata-dir"])
-        .arg(&dir)
-        .env("DONAT_DATABASE_URL", s.db_url())
+        .arg(dir)
+        .env("DONAT_DATABASE_URL", db)
         .env("DONAT_CREDENTIAL_KEY", CREDENTIAL_KEY)
         .env("UPSTREAM_CLIENT_ID", "client-1")
-        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", unauthorized_role)
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
@@ -717,16 +844,275 @@ fn a_deployment_held_upstream_without_a_credential_does_not_start() {
     });
     let Ok(status) = exit.recv_timeout(std::time::Duration::from_secs(120)) else {
         let _ = Command::new("kill").arg(&pid).status();
-        panic!("the engine served without the deployment's credential at `wiki`");
+        panic!(
+            "the engine is serving a deployment it must refuse:\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
     };
-    assert!(!status.expect("wait for donat").success());
     let said = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(
+        !status.expect("wait for donat").success(),
+        "the engine exited cleanly:\n{said}"
+    );
+    said
+}
+
+/// An anonymous caller is nobody who could have connected an account: a
+/// per-person upstream tool published to the role unauthenticated requests
+/// run as stops the boot.
+#[test]
+fn a_per_person_upstream_tool_is_never_published_to_the_unauthenticated_role() {
+    let tokens = token_endpoint();
+    let (base, _) = mcp_stub(Arc::default());
+    let s = Suite::new("mcp_gateway_oauth_anonymous")
+        .env("DONAT_CREDENTIAL_KEY", CREDENTIAL_KEY)
+        .env("UPSTREAM_CLIENT_ID", "client-1")
+        .start();
+    let dir = cli_metadata("mcp_gateway_oauth_anonymous", &base, &tokens.url);
+    let said = refused_boot(&dir, s.db_url(), "user", "anonymous");
+    assert!(
         said.contains(
-            "upstream `wiki` is called with the deployment's own OAuth2 account, which has no \
-             stored credential"
+            "upstreams[jira] holds credentials per person and publishes `jira_search` to `user`, \
+             the role an unauthenticated request runs as; a call needs a person"
         ),
         "{said}"
     );
-    assert!(!said.contains("`jira`"), "{said}");
+}
+
+/// A database migrated before the holder columns: `donat validate` and the
+/// boot both name the step that mends it, rather than a failed read.
+#[test]
+fn a_database_migrated_before_holders_is_refused_by_validate_and_boot() {
+    let tokens = token_endpoint();
+    let (base, _) = mcp_stub(Arc::default());
+    let name = "conf_mcp_gateway_oauth_before_holders";
+    let admin = pg_admin_url();
+    let mut client = postgres::Client::connect(&admin, postgres::NoTls).expect("connect to PG_URL");
+    client
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        .expect("drop a stale database");
+    client
+        .batch_execute(&format!("CREATE DATABASE {name}"))
+        .expect("create the database");
+    let db = format!("{}/{name}", admin.rsplit_once('/').unwrap().0);
+
+    let before = std::env::temp_dir().join(format!(
+        "dist_migrations_before_holders_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&before);
+    std::fs::create_dir_all(&before).unwrap();
+    for entry in std::fs::read_dir(fixture_root().join("../../../migrations")).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        if !file.contains("__connector_credential_holder") {
+            std::fs::copy(&path, before.join(file)).unwrap();
+        }
+    }
+    let migrated = Command::new(engine_binary())
+        .args(["migrate", "--migrations-dir"])
+        .arg(&before)
+        .env("DONAT_DATABASE_URL", &db)
+        .output()
+        .expect("run donat migrate");
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+
+    let dir = cli_metadata("mcp_gateway_oauth_before_holders", &base, &tokens.url);
+    const BEHIND: &str = "OAuth2 credentials are kept in the columns holder and holder_tenant of donat.connector_credential in source `default`, which the engine's migrations create: run donat migrate --migrations-dir /usr/share/donat/migrations";
+    let validated = Command::new(engine_binary())
+        .args(["validate", "--metadata-dir"])
+        .arg(&dir)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
+        .env("DONAT_DATABASE_URL", &db)
+        .output()
+        .expect("run donat validate");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&validated.stdout),
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    assert!(!validated.status.success(), "validate passed:\n{said}");
+    assert!(said.contains(&format!("$.credentials: {BEHIND}")), "{said}");
+
+    let said = refused_boot(&dir, &db, "anonymous", "before_holders");
+    assert!(said.contains(BEHIND), "{said}");
+
+    client
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        .expect("drop the database");
+}
+
+const TENANTED_TABLES: &str = "
+CREATE TABLE shop (id TEXT PRIMARY KEY, status TEXT NOT NULL);
+INSERT INTO shop VALUES ('alpha', 'active'), ('beta', 'active');
+";
+
+const TENANCY: &str = "\
+source: default
+variable: X-Donat-Tenant-Id
+key: tenant_id
+registry:
+  table: { schema: public, name: shop }
+  key: id
+  status: { column: status, serving: [active] }
+keys:
+  - table: { schema: public, name: shop }
+    key: id
+";
+
+/// A person's account is theirs in one tenant: the same person id in two
+/// tenants holds two accounts, each call uses its own tenant's, and a session
+/// that names no tenant is refused without anything being sent.
+#[test]
+fn a_persons_account_is_kept_with_their_tenant() {
+    let tokens = token_endpoint();
+    let valid: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(
+        ["tok-alpha-1", "tok-beta-1"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    ));
+    let (base, seen) = mcp_stub(valid);
+    let dir = std::env::temp_dir().join(format!(
+        "dist_mcp_gateway_oauth_tenanted_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("mcp_upstreams")).unwrap();
+    std::fs::create_dir_all(dir.join("databases")).unwrap();
+    let mcp = format!(
+        "upstreams:\n  - name: jira\n    url: {base}/jira/mcp\n    transport: streamable_http\n    credential:\n{}    tools:\n      - {{ upstream: search, name: jira_search, reads_only: true, permissions: [clerk] }}\n",
+        oauth2("person", &tokens.url)
+    );
+    for (rel, text) in [
+        ("version.yaml", "version: 3\n".to_string()),
+        (
+            "databases/databases.yaml",
+            "- name: default\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url:\n        from_env: DONAT_DATABASE_URL\n  tables:\n    - table: { schema: public, name: shop }\n      select_permissions:\n        - role: clerk\n          permission: { columns: '*', filter: {} }\n".to_string(),
+        ),
+        ("tenancy.yaml", TENANCY.to_string()),
+        ("mcp.yaml", mcp),
+        ("mcp_upstreams/jira.yaml", pin("jira", &base)),
+    ] {
+        std::fs::write(dir.join(rel), text).unwrap();
+    }
+    let metadata = donat_metadata::load_metadata_dir(&dir).expect("the deployment loads");
+    let s = Suite::new("mcp_gateway_oauth_tenanted")
+        .initial_metadata(metadata)
+        .with_migrations()
+        .env("DONAT_CREDENTIAL_KEY", CREDENTIAL_KEY)
+        .env("UPSTREAM_CLIENT_ID", "client-1")
+        .start();
+    postgres::Client::connect(s.db_url(), postgres::NoTls)
+        .expect("connect to the database")
+        .batch_execute(TENANTED_TABLES)
+        .expect("create the registry");
+    s.add_metadata_file("mcp_upstreams/jira.yaml", &pin("jira", &base));
+
+    // The tenant is required, and never empty.
+    let refused = donat(&s, &dir)
+        .args([
+            "connector",
+            "authorize",
+            "--source",
+            "default",
+            "--instance",
+            "jira",
+            "--holder",
+            "alice",
+            "--tenant",
+            " ",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run donat");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("`--tenant` is empty"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    for tenant in ["alpha", "beta"] {
+        let said = authorize_in(&s, &dir, "alice", tenant, tenant);
+        assert!(said.contains(&format!("tenant         {tenant}")), "{said}");
+    }
+    // `donat mcp pin` lists as one person in one tenant, the tenant spelled
+    // as the registry spells it and the source derived from tenancy.yaml.
+    let pinned = donat_command(&s)
+        .args(["mcp", "pin", "--metadata-dir"])
+        .arg(&dir)
+        .args([
+            "--upstream",
+            "jira",
+            "--holder",
+            "alice",
+            "--tenant",
+            "beta",
+        ])
+        .output()
+        .expect("run donat mcp pin");
+    assert!(
+        pinned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pinned.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(dir.join("mcp_upstreams/jira.yaml"))
+            .unwrap()
+            .contains("Search, listed as tok-beta-1."),
+        "the pin listed as alice in beta"
+    );
+
+    let as_alice = |tenant: Option<&str>| {
+        let mut headers = vec![
+            ("X-Donat-Role".to_string(), "clerk".to_string()),
+            ("X-Donat-User-Id".to_string(), "alice".to_string()),
+        ];
+        if let Some(tenant) = tenant {
+            headers.push(("X-Donat-Tenant-Id".to_string(), tenant.to_string()));
+        }
+        headers
+    };
+    assert_eq!(
+        searched_as(&call_with(&s, "jira_search", &as_alice(Some("alpha")), "x")),
+        "searched as tok-alpha-1"
+    );
+    assert_eq!(
+        searched_as(&call_with(&s, "jira_search", &as_alice(Some("beta")), "x")),
+        "searched as tok-beta-1"
+    );
+    let sent = seen.lock().unwrap().len();
+    for tenant in [None, Some(""), Some("null")] {
+        let refused = call_with(&s, "jira_search", &as_alice(tenant), "x");
+        assert_eq!(refused["isError"], json!(true), "{tenant:?}: {refused}");
+        assert_eq!(
+            refused["content"][0]["text"],
+            json!(NOT_CONNECTED),
+            "{tenant:?}"
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), sent, "nothing was sent");
+}
+
+/// `donat connector authorize --holder <person> --tenant <tenant>`, approved
+/// as `code`.
+fn authorize_in(s: &Running, dir: &Path, person: &str, tenant: &str, code: &str) -> String {
+    let mut command = donat(s, dir);
+    command.args([
+        "connector",
+        "authorize",
+        "--source",
+        "default",
+        "--instance",
+        "jira",
+        "--holder",
+        person,
+        "--tenant",
+        tenant,
+    ]);
+    run_authorize(command, code)
 }

@@ -2412,3 +2412,100 @@ async fn client_for(url: &str) -> tokio_postgres::Client {
     });
     client
 }
+
+// ---------------------------------------------------------------------------
+// concurrent_refusals_of_one_token_refresh_it_once
+// ---------------------------------------------------------------------------
+
+/// Two attempts are refused with the same token at once (a provider that
+/// revoked it, say). Each refreshes with `force`, naming the rotation of the
+/// token it was refused with; the second, under the row lock, finds the row
+/// already rotated past it and uses that token instead of exchanging again.
+/// A refresh with no rotation named still exchanges, as before.
+#[tokio::test]
+async fn concurrent_refusals_of_one_token_refresh_it_once() {
+    let database = TestDatabase::create("oauth_refused_once").await;
+    let stub = TokenStub::start(
+        StubOptions {
+            rotate: true,
+            ..StubOptions::default()
+        },
+        SENTINEL_REFRESH,
+    )
+    .await;
+    let declaration = declaration_for(&stub.token_endpoint(), "read, write");
+    let key = key();
+    let identity = declaration.identity("acct_stub_1");
+    let seeder = database.client().await;
+    // Comfortably fresh: only a refusal makes anyone refresh it.
+    seed(
+        &seeder,
+        &key,
+        &identity,
+        SENTINEL_REFRESH,
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
+
+    let refused = RefreshOptions {
+        force: true,
+        refused_rotation: Some(0),
+        ..RefreshOptions::default()
+    };
+    let mut left = database.client().await;
+    let mut right = database.client().await;
+    let (left_exchange, right_exchange) = (StubExchange::real(), StubExchange::real());
+    let (first, second) = tokio::join!(
+        refresh::access_token(
+            &mut left,
+            &key,
+            &declaration,
+            "acct_stub_1",
+            &left_exchange,
+            refused
+        ),
+        refresh::access_token(
+            &mut right,
+            &key,
+            &declaration,
+            "acct_stub_1",
+            &right_exchange,
+            refused
+        ),
+    );
+    let (first, second) = (first.expect("a token"), second.expect("a token"));
+    assert_eq!(stub.exchanges(), 1, "one refused token, one exchange");
+    assert!(first.refreshed ^ second.refreshed);
+    assert_eq!((first.rotation_count, second.rotation_count), (1, 1));
+    assert_eq!(
+        first
+            .authorization_header(donat_connectors::sdk::BEARER_SCHEME)
+            .unwrap()
+            .expose(),
+        second
+            .authorization_header(donat_connectors::sdk::BEARER_SCHEME)
+            .unwrap()
+            .expose()
+    );
+
+    // A refusal of the token now stored is a refusal of something new: it
+    // exchanges again.
+    let again = refresh::access_token(
+        &mut left,
+        &key,
+        &declaration,
+        "acct_stub_1",
+        &left_exchange,
+        RefreshOptions {
+            force: true,
+            refused_rotation: Some(1),
+            ..RefreshOptions::default()
+        },
+    )
+    .await
+    .expect("a token");
+    assert!(again.refreshed);
+    assert_eq!(stub.exchanges(), 2);
+
+    database.drop_database().await;
+}

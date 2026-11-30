@@ -123,8 +123,21 @@ path, with one replay after a `401`.
   removes one person's row, and `donat mcp pin` lists an OAuth2 upstream with
   a stored token (`--holder` for a per-person one).
 
+- **A 401 and a 403 are different answers.** A 401 means the token was not
+  accepted: it is refreshed once and the call replayed once, and a replay
+  refused again is answered as a refused account — the request was sent, so
+  the answer never says nothing was. A 403 means the account was accepted and
+  may not make this call: it is answered as that refusal, sent once, never
+  refreshed or replayed. "Nothing was sent" is said only of a failure before
+  any request left. Concurrent 401s on one token refresh it once: under the
+  row lock, a row already rotated past the refused token is used as it is.
+- **The boot refuses** a per-person upstream tool published to
+  `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` (an anonymous caller is nobody who could
+  have connected), and — like `donat validate` — a credential source whose
+  `donat.connector_credential` lacks the holder columns, naming `donat
+  migrate`. In a tenanted deployment a session that names no tenant is
+  nobody's account at a per-person upstream.
+
 Still open: `describe_upstreams` says whose account a tool uses (`account:
 yours | deployment | none`) but not yet whether the caller has connected;
-the boot does not yet refuse a per-person upstream published to the
-unauthenticated role (such a call is refused at run time, naming no person);
 a self-service "connect my account" page stays out, as ADR 041 decided.

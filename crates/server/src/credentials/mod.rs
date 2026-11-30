@@ -55,6 +55,7 @@ pub mod oauth;
 pub mod probe;
 pub mod refresh;
 pub mod runtime;
+pub mod schema;
 mod seal;
 pub mod store;
 

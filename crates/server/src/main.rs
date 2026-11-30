@@ -1021,9 +1021,11 @@ enum McpCommand {
         #[arg(long)]
         check: bool,
         /// For an OAuth2 upstream: the source whose credential store holds
-        /// the token it is listed with (the tenanted source, else `default`).
-        #[arg(long, default_value = "default")]
-        source: String,
+        /// the token it is listed with. Derived as the engine derives it —
+        /// `credential.oauth2.source`, else the tenanted source, else
+        /// `default` — and checked when given.
+        #[arg(long)]
+        source: Option<String>,
         /// For an upstream held per person: list it as this person, who has
         /// connected with `donat connector authorize --holder`.
         #[arg(long)]
@@ -1061,14 +1063,15 @@ async fn run_mcp_command(args: &Args, command: &McpCommand) -> anyhow::Result<()
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "`{upstream}` is listed with a stored OAuth2 token: set DONAT_DATABASE_URL \
-                         to the database of source `{source}`"
+                         to the database its credential is kept in"
                     )
                 })?;
             Some(
                 donat_server::credentials::cli::pin_authorization(
                     &database_url,
+                    metadata_dir,
                     declared,
-                    source,
+                    source.as_deref(),
                     &donat_server::credentials::cli::HolderArgs {
                         holder: holder.clone(),
                         tenant: tenant.clone(),

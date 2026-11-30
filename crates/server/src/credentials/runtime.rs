@@ -43,6 +43,9 @@ pub enum CredentialRuntimeError {
     Declaration(DeclarationError),
     /// The source-local credential store could not be read at startup.
     StoreUnreachable,
+    /// The source's database was migrated before the credential table this
+    /// binary reads: the sentence names the table or columns and the step.
+    StoreBehind(String),
     /// Spec 011 §7: an instance that declares OAuth2 and has no stored
     /// credential is a startup failure, not an activity failure. A deployment
     /// in this state cannot run the activities that need it, and discovering
@@ -75,6 +78,7 @@ impl fmt::Display for CredentialRuntimeError {
             Self::StoreUnreachable => formatter.write_str(
                 "the source-local connector credential store could not be read at startup",
             ),
+            Self::StoreBehind(problem) => formatter.write_str(problem),
             Self::MissingCredential { instance } => write!(
                 formatter,
                 "connector instance `{instance}` declares `config.oauth2` but has no stored \
@@ -268,6 +272,14 @@ impl CredentialRuntime {
             .get()
             .await
             .map_err(|_| CredentialRuntimeError::StoreUnreachable)?;
+        // A database migrated before the holder columns cannot answer the
+        // statement below; say which step mends it, not that it failed.
+        if let Some(problem) = super::schema::database_problem(&**client, &self.source)
+            .await
+            .map_err(|_| CredentialRuntimeError::StoreUnreachable)?
+        {
+            return Err(CredentialRuntimeError::StoreBehind(problem));
+        }
         let stored = store::list(&**client, &self.source)
             .await
             .map_err(|_| CredentialRuntimeError::StoreUnreachable)?;
@@ -426,6 +438,23 @@ struct PooledTokens<'a> {
 
 impl refresh::AccessTokenSource for PooledTokens<'_> {
     fn acquire(&self, force: bool) -> BoxFuture<'_, Result<AccessToken, CredentialFailure>> {
+        self.acquire_with(force, None)
+    }
+
+    fn acquire_after_refusal(
+        &self,
+        refused_rotation: i64,
+    ) -> BoxFuture<'_, Result<AccessToken, CredentialFailure>> {
+        self.acquire_with(true, Some(refused_rotation))
+    }
+}
+
+impl PooledTokens<'_> {
+    fn acquire_with(
+        &self,
+        force: bool,
+        refused_rotation: Option<i64>,
+    ) -> BoxFuture<'_, Result<AccessToken, CredentialFailure>> {
         Box::pin(async move {
             let mut client = self.runtime.checkout(self.budget).await?;
             let subject = self
@@ -441,6 +470,7 @@ impl refresh::AccessTokenSource for PooledTokens<'_> {
                 RefreshOptions {
                     budget: self.budget,
                     force,
+                    refused_rotation,
                     ..RefreshOptions::default()
                 },
             )
