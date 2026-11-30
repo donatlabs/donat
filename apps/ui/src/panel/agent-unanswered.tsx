@@ -6,7 +6,7 @@ import type { StatusTone } from '../stands/types';
 import { AgentGate, ScopeBadge, StatTiles, ToolName, useSessionTenanted, useToolCall, type StatTile } from './agent';
 import { formatNumber, formatRelative, toDate } from './format';
 import { IdValue } from './ids';
-import { FactList, Inspector, InspectorLayout, useInspectorItem } from './inspector';
+import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen } from './inspector';
 import { Page, PageHeader, Section } from './page';
 import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './pager';
 import { PersonCell } from './person';
@@ -151,6 +151,28 @@ const COLUMNS: Column<Question>[] = [
   },
 ];
 
+/**
+ * The columns, all of them or — while a question is open in the inspector
+ * beside the list, on a large screen — the ones that still fit: When, the
+ * question cut at two lines, and why. Who asked and what was tried are in
+ * the inspector.
+ */
+function questionColumns(besideInspector: boolean): Column<Question>[] {
+  if (!besideInspector) return COLUMNS;
+  return COLUMNS.filter((column) => column.key !== 'who').map((column) =>
+    column.key === 'question'
+      ? {
+          ...column,
+          cell: (question: Question) => (
+            <span className="line-clamp-2 text-sm font-normal text-pretty" data-testid="question-text">
+              {question.question}
+            </span>
+          ),
+        }
+      : column,
+  );
+}
+
 export function UnansweredScreen(): ReactElement {
   return (
     <AgentGate screen="unanswered" title={TITLE} description={DESCRIPTION} testId="agent-unanswered">
@@ -182,6 +204,8 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
     time.setRange(ALL_KEPT);
   };
   const selected = open.item && rows ? (rows.find((question) => question.id === open.item) ?? null) : null;
+  const large = useLargeScreen();
+  const beside = large && Boolean(open.item);
   // Every question of the tenant, in a deployment that has tenants: said as
   // the deployment is, the way Calls says it.
   const tenanted = useSessionTenanted();
@@ -269,7 +293,7 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
             <DataTable
               testId="unanswered-table"
               label="Questions"
-              columns={COLUMNS}
+              columns={questionColumns(beside)}
               rows={rows}
               rowKey={(question) => question.id}
               onRowClick={(question) => open.open(question.id)}

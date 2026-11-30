@@ -184,10 +184,23 @@ describe('JournalScreen', () => {
         <Location />
       </>,
     );
+    expect([...(await callsTable()).querySelectorAll('thead th')].map((th) => th.textContent)).toEqual([
+      'When',
+      'Call',
+      'Who',
+      'Outcome',
+      'Took',
+    ]);
     const row = bodyRows(await callsTable())[1]!;
     row.focus();
     fireEvent.click(row);
 
+    // Beside it the table keeps what still fits: Who folds into the Call
+    // cell, and Took is the inspector's.
+    const heads = [...(await callsTable()).querySelectorAll('thead th')].map((th) => th.textContent);
+    expect(heads).toEqual(['When', 'Call', 'Outcome']);
+    const openRow = bodyRows(await callsTable())[1]!;
+    expect(within(openRow).getByTestId('call-who').textContent).toContain(CALL.subject);
     // agent-8's side panel, not a sheet: an <aside> in the page, beside a list that asks for no width.
     const inspector = await screen.findByTestId('journal-inspector');
     expect(inspector.tagName).toBe('ASIDE');
@@ -196,10 +209,33 @@ describe('JournalScreen', () => {
     await waitFor(() => expect(document.activeElement).toBe(inspector));
     expect(at).toBe('/?call=c2');
 
+    expect(inspector.textContent).toContain('1.52 s');
+
     fireEvent.keyDown(inspector, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByTestId('journal-inspector')).toBeNull());
+    // Closed, the table has its columns back.
+    expect([...(await callsTable()).querySelectorAll('thead th')].map((th) => th.textContent)).toHaveLength(5);
     expect(at).toBe('/');
     expect(document.activeElement).toBe(row);
+  });
+
+  /** Regression: `query donat_auth_user` wrapped as "query donat_auth_u" / "ser" beside the inspector. */
+  it('never wraps a tool or an operation name inside it: cut at the end, the whole in a tooltip', async () => {
+    const graphql = { ...CALL, id: 'c3', surface: 'graphql', operation: 'query donat_auth_user' };
+    stubMcp({ tools: JOURNAL_TOOLS, calls: { ...answers, list_calls: () => ok({ calls: [CALL, graphql], next: null }) } });
+    renderAgent(<JournalScreen />);
+    const rows = bodyRows(await callsTable());
+    const tool = within(rows[0]!).getByTestId('tool-name');
+    expect(tool.className).toContain('max-w-full');
+    expect(tool.querySelector('span')?.className).toContain('truncate');
+    const operation = within(rows[1]!).getByTestId('operation-name');
+    expect(operation.textContent).toBe('query donat_auth_user');
+    expect(operation.className).toContain('truncate');
+    expect(operation.className).not.toMatch(/break-(all|words)/);
+    fireEvent.focus(operation);
+    fireEvent.pointerEnter(operation);
+    fireEvent.mouseEnter(operation);
+    await waitFor(() => expect(screen.getAllByText('query donat_auth_user').length).toBeGreaterThan(1));
   });
 
   it('opens the call a link names, and says so when it carries no request id', async () => {

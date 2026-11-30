@@ -11,6 +11,7 @@ import {
   ScopeBadge,
   ScreenTabs,
   StatTiles,
+  OperationName,
   ToolName,
   useScreenView,
   useToolCall,
@@ -19,7 +20,7 @@ import {
 } from './agent';
 import { formatNumber, formatRelative, toDate } from './format';
 import { IdValue } from './ids';
-import { FactList, Inspector, InspectorLayout, useInspectorItem, type Fact } from './inspector';
+import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen, type Fact } from './inspector';
 import { Page, PageHeader, Section } from './page';
 import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './pager';
 import { PersonCell } from './person';
@@ -190,21 +191,30 @@ const STATUS_FILTER = [
   ...(Object.keys(STATUS) as Call['status'][]).map((status) => ({ value: status, label: STATUS[status].label })),
 ];
 
-/** What was called: the tool or operation, the surface, and the operation's own name. */
-function CallName({ call }: { call: Call }): ReactElement {
+/**
+ * What was called: the tool or operation, the surface, and the operation's
+ * own name. With `who`, also who made it, as a line under it — the table's
+ * Who column, folded in while the inspector takes the room beside the list.
+ */
+function CallName({ call, who = false }: { call: Call; who?: boolean }): ReactElement {
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <span className="flex flex-wrap items-center gap-1.5">
+      <span className="flex min-w-0 items-center gap-1.5">
         {call.surface === 'mcp' ? (
           <ToolName name={call.operation ?? 'unknown'} />
         ) : (
-          <span className="font-mono text-sm break-all">{call.operation ?? '–'}</span>
+          <OperationName name={call.operation ?? '–'} />
         )}
         <Badge variant="secondary" className="font-normal uppercase">
           {call.surface}
         </Badge>
       </span>
-      {call.operation_name ? <span className="text-xs text-muted-foreground">{call.operation_name}</span> : null}
+      {call.operation_name ? <span className="truncate text-xs text-muted-foreground">{call.operation_name}</span> : null}
+      {who ? (
+        <span className="min-w-0 text-xs text-muted-foreground" data-testid="call-who">
+          <PersonCell subject={call.subject} role={call.role} />
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -214,6 +224,19 @@ function recordedText(call: Call): string {
   return Object.values(call.recorded ?? {})
     .map(String)
     .join(' · ');
+}
+
+/**
+ * The table's columns, all of them or — while a call is open in the
+ * inspector beside the list, on a large screen — the ones that still fit:
+ * When, the call with who made it under it, and how it ended. Who has a
+ * line in the Call cell; Took is in the inspector.
+ */
+function callColumns(besideInspector: boolean): Column<Call>[] {
+  if (!besideInspector) return CALL_COLUMNS;
+  return CALL_COLUMNS.filter((column) => column.key !== 'who' && column.key !== 'took').map((column) =>
+    column.key === 'call' ? { ...column, cell: (call: Call) => <CallName call={call} who /> } : column,
+  );
 }
 
 const CALL_COLUMNS: Column<Call>[] = [
@@ -278,6 +301,8 @@ function Calls(): ReactElement {
     time.setRange(ALL_KEPT);
   };
   const selected = open.item && rows ? (rows.find((call) => call.id === open.item) ?? null) : null;
+  const large = useLargeScreen();
+  const beside = large && Boolean(open.item);
 
   return (
     <Section
@@ -330,7 +355,7 @@ function Calls(): ReactElement {
           <DataTable
             testId="journal-calls"
             label="Calls"
-            columns={CALL_COLUMNS}
+            columns={callColumns(beside)}
             rows={rows}
             rowKey={(call) => call.id}
             onRowClick={(call) => open.open(call.id)}

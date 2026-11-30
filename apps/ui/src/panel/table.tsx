@@ -143,6 +143,12 @@ export function DataTable<T>({
   const edge = (index: number) => cn(index === 0 && 'pl-3', index === columns.length - 1 && 'pr-3');
   const cellClass = (column: Column<T>, index: number) =>
     cn(column.from && SHOWN_FROM[column.from], column.align === 'end' && 'text-right', edge(index), column.className);
+  // A column's classes are for its cells (`align-top` beside a tall cell, a
+  // muted date); its header keeps the width and the breakpoint but always
+  // sits in the middle of the header row, in the header's own colour, so
+  // one column's cell styling never lifts or greys its header.
+  const headClass = (column: Column<T>, index: number) =>
+    cn(cellClass(column, index), 'align-middle font-medium text-foreground');
   const title = columns.find((column) => column.phone === 'title') ?? columns[0];
   const trailing = columns.filter((column) => column.phone === 'trailing');
   const meta = columns.filter((column) => column.phone === 'meta');
@@ -150,12 +156,14 @@ export function DataTable<T>({
 
   return (
     <div className="flex flex-col" data-testid={testId} aria-busy={waiting || undefined}>
-      <div className="hidden overflow-hidden rounded-lg border md:block">
+      {/* Scrolls sideways, never clips: a table wider than its column (an
+          inspector beside it) is read by scrolling, not cut at the frame. */}
+      <div className="hidden overflow-x-auto rounded-lg border md:block" data-testid={testId ? `${testId}-frame` : undefined}>
         <Table aria-label={label}>
           <TableHeader className="bg-muted/40">
             <TableRow className="hover:bg-transparent">
               {columns.map((column, index) => (
-                <TableHead key={column.key} aria-sort={column.sort} className={cellClass(column, index)}>
+                <TableHead key={column.key} aria-sort={column.sort} className={headClass(column, index)}>
                   {column.header}
                 </TableHead>
               ))}

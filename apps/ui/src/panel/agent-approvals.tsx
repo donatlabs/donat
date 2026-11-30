@@ -44,7 +44,7 @@ import {
 } from './agent';
 import { formatRelative, formatWhen, toDate } from './format';
 import { IdValue } from './ids';
-import { FactList, Inspector, InspectorLayout, useInspectorItem } from './inspector';
+import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen } from './inspector';
 import { notify } from './notify';
 import { Page, PageHeader, Section } from './page';
 import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './pager';
@@ -232,6 +232,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
   const client = useMcpClient();
   const pages = useCursorPages();
   const open = useInspectorItem('request');
+  const large = useLargeScreen();
   const page = useToolCall<{ calls: PendingCall[]; next: string | null }>('list_pending_calls', {
     limit: PAGE,
     ...(pages.after ? { after: pages.after } : {}),
@@ -379,6 +380,11 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
     { key: 'decide', header: <span className="sr-only">Decide</span>, cell: actions, className: 'w-44', phone: 'line' },
   ];
   const selected = open.item && rows ? (rows.find((call) => call.id === open.item) ?? null) : null;
+  // While a call is open beside the list on a large screen, the table keeps
+  // what tells the calls apart — the call, and how long it waits — and the
+  // inspector says the rest: who asked, why it waits, and the decision.
+  const beside = large && Boolean(open.item);
+  const shown = beside ? columns.filter((column) => column.key === 'call' || column.key === 'until') : columns;
 
   return (
     <div className="flex flex-col gap-4">
@@ -392,7 +398,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
         <DataTable
           testId="approvals-inbox"
           label="Calls waiting for you"
-          columns={columns}
+          columns={shown}
           rows={rows}
           rowKey={(call) => call.id}
           skeletonRows={3}

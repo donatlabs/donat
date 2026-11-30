@@ -486,12 +486,45 @@ export function ArgumentChips({ args, className }: { args: Record<string, unknow
   );
 }
 
-/** A tool's name, as code: what a call called, never a message about a tool. */
+/**
+ * A tool's name, as code: what a call called, never a message about a tool.
+ * Never broken inside the name: where the column is narrower than it, it is
+ * cut at the end, and the whole name is in a tooltip.
+ */
 export function ToolName({ name }: { name: string }): ReactElement {
   return (
-    <Badge variant="outline" className="font-mono font-normal">
-      {name}
-    </Badge>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Badge
+            variant="outline"
+            className="max-w-full min-w-0 shrink justify-start font-mono font-normal"
+            data-testid="tool-name"
+          />
+        }
+      >
+        <span className="min-w-0 truncate">{name}</span>
+      </TooltipTrigger>
+      <TooltipContent className="font-mono">{name}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/**
+ * A GraphQL or REST operation as the journal names it (`query
+ * donat_auth_user`): one line, cut at the end where the column is narrower,
+ * the whole of it in a tooltip — never wrapped inside a name.
+ */
+export function OperationName({ name }: { name: string }): ReactElement {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<span className="block max-w-full min-w-0 truncate font-mono text-sm" data-testid="operation-name" />}
+      >
+        {name}
+      </TooltipTrigger>
+      <TooltipContent className="font-mono">{name}</TooltipContent>
+    </Tooltip>
   );
 }
 

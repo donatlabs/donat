@@ -82,6 +82,38 @@ async function choose(testId: string, label: string) {
 }
 
 describe('UnansweredScreen', () => {
+  /**
+   * Regression: with a question open, the table squeezed into the space left
+   * beside the inspector — questions wrapped to three lines and the tried
+   * tools stacked.
+   */
+  it('keeps When, the question at two lines and Why while a question is open beside it', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    stubMcp({ tools: TOOLS, calls: answers });
+    renderAgent(<UnansweredScreen />);
+    const headers = async () => [...(await questionsTable()).querySelectorAll('thead th')].map((th) => th.textContent);
+    expect(await headers()).toEqual(['When', 'Question', 'Why', 'Who']);
+    fireEvent.click(bodyRows(await questionsTable())[0]!);
+
+    const inspector = await screen.findByTestId('unanswered-inspector');
+    await waitFor(async () => expect(await headers()).toEqual(['When', 'Question', 'Why']));
+    const row = bodyRows(await questionsTable())[0]!;
+    expect(within(row).getByTestId('question-text').className).toContain('line-clamp-2');
+    // Who asked and what was tried left the row for the inspector.
+    expect(within(row).queryByText('inventory_lookup')).toBeNull();
+    expect(within(inspector).getAllByText('inventory_lookup').length).toBeGreaterThan(0);
+    expect(inspector.textContent).toContain('Person');
+  });
+
   it('lists the questions in the engine’s order, with why, who and what was tried', async () => {
     const { sent } = stubMcp({ tools: TOOLS, calls: answers });
     renderAgent(<UnansweredScreen />);

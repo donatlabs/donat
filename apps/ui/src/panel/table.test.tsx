@@ -74,6 +74,29 @@ describe('DataTable', () => {
     expect(within(table()).getByRole('button', { name: 'Show everything kept' })).toBeTruthy();
   });
 
+  /** Regression: a column's `align-top` lifted its header above the others in the header row. */
+  it('centres every header and draws it in the header colour, whatever its column does to its cells', () => {
+    const columns = [
+      { key: 'when', header: 'When', cell: (row: { id: string }) => row.id, className: 'w-36 align-top text-muted-foreground' },
+      { key: 'what', header: 'What', cell: (row: { id: string }) => row.id },
+    ];
+    render(<DataTable label="Calls" columns={columns} rows={[{ id: 'a' }]} rowKey={(row) => row.id} testId="t" />);
+    const heads = [...table().querySelectorAll('thead th')] as HTMLElement[];
+    for (const head of heads) {
+      expect(head.className).toContain('align-middle');
+      expect(head.className).not.toContain('align-top');
+      expect(head.className).toContain('text-foreground');
+      expect(head.className).not.toContain('text-muted-foreground');
+    }
+    // The column's cells keep what it asked for, width included.
+    const cell = table().querySelector('tbody td') as HTMLElement;
+    expect(cell.className).toContain('align-top');
+    expect(heads[0]!.className).toContain('w-36');
+    // A table wider than its frame scrolls in it rather than being cut.
+    expect(screen.getByTestId('t-frame').className).toContain('overflow-x-auto');
+    expect(screen.getByTestId('t-frame').className).not.toContain('overflow-hidden');
+  });
+
   it('opens a row by click or Enter, but not from a button inside it, and marks the open one', () => {
     const open = vi.fn();
     render(<DataTable label="Calls" columns={COLUMNS} rows={ROWS} rowKey={(row) => row.id} onRowClick={open} selectedKey="b" />);

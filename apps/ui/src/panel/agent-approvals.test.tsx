@@ -280,6 +280,22 @@ describe('ApprovalsScreen, as an approver', () => {
     await waitFor(() => expect(at).toBe('/'));
   });
 
+  it('keeps only the call and how long it waits in the table while a call is open beside it', async () => {
+    stubMcp({ tools: APPROVER, calls: { list_pending_calls: () => ok({ calls: [WAITING], next: null }) } });
+    largeScreen();
+    renderAgent(<ApprovalsScreen />);
+    const headers = async () => [...(await inboxTable()).querySelectorAll('thead th')].map((th) => th.textContent);
+    expect(await headers()).toEqual(['Call', 'Asked by', 'Why it waits', 'Waits until', 'Decide']);
+    fireEvent.click((await inboxTable()).querySelector('tbody tr')!);
+    await screen.findByTestId('approvals-inspector');
+    await waitFor(async () => expect(await headers()).toEqual(['Call', 'Waits until']));
+    // What left the table is in the inspector.
+    const inspector = screen.getByTestId('approvals-inspector');
+    expect(inspector.textContent).toContain('Asked by');
+    expect(inspector.textContent).toContain('Why it waits');
+    expect(within(inspector).getByRole('button', { name: /^approve/i })).toBeTruthy();
+  });
+
   it('leaves the call the person opened meanwhile open when an earlier approval answers', async () => {
     stubMcp({
       tools: APPROVER,
@@ -299,7 +315,8 @@ describe('ApprovalsScreen, as an approver', () => {
     const rows = (await inboxTable()).querySelectorAll('tbody tr');
     fireEvent.click(rows[0]!);
     await waitFor(() => expect(at).toBe(`/?request=${WAITING.id}`));
-    fireEvent.click(within(rows[0] as HTMLElement).getByRole('button', { name: /^approve/i }));
+    // Beside the inspector the row is only the call: the decision is the inspector's.
+    fireEvent.click(within(await screen.findByTestId('approvals-inspector')).getByRole('button', { name: /^approve/i }));
     // While it runs, the person opens the other call.
     fireEvent.click(rows[1]!);
     await waitFor(() => expect(at).toBe('/?request=second'));
@@ -328,7 +345,7 @@ describe('ApprovalsScreen, as an approver', () => {
     const row = (await inboxTable()).querySelector('tbody tr') as HTMLElement;
     fireEvent.click(row);
     await waitFor(() => expect(at).toBe(`/?request=${WAITING.id}`));
-    fireEvent.click(within(row).getByRole('button', { name: /^approve/i }));
+    fireEvent.click(within(await screen.findByTestId('approvals-inspector')).getByRole('button', { name: /^approve/i }));
     fireEvent.click(screen.getByRole('tab', { name: /my requests/i }));
     await waitFor(() => expect(at).toBe('/?view=mine'));
     await act(async () => release());
