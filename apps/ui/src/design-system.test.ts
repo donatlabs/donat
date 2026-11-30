@@ -99,10 +99,8 @@ describe('every screen uses the shared primitives', () => {
     // (the reader's day, not the UTC date a cut ISO string gives).
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
       'panel/agent-approvals.tsx': 1,
-      'panel/agent-journal.tsx': 3,
       'panel/agent-memory.tsx': 1,
       'panel/agent-servers.tsx': 1,
-      'panel/agent-unanswered.tsx': 2,
     };
     expect(countByFile(/\.slice\(0,\s*(?:8|10)\)/)).toEqual(ALLOWED_UNTIL_PHASE_2);
   });
@@ -111,9 +109,7 @@ describe('every screen uses the shared primitives', () => {
     // `format.ts` is the one policy: `formatWhen`, `formatNumber`, `<When>`.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
       'panel/agent-approvals.tsx': 1,
-      'panel/agent-journal.tsx': 7,
       'panel/agent-numbers.tsx': 2,
-      'panel/agent-unanswered.tsx': 1,
     };
     expect(countByFile(/['"]en-US['"]/)).toEqual(ALLOWED_UNTIL_PHASE_2);
   });
@@ -122,7 +118,6 @@ describe('every screen uses the shared primitives', () => {
     // What two screens share lives in `agent.tsx` or a primitive, not in one of them.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
       'panel/agent-connections.tsx': 1,
-      'panel/agent-unanswered.tsx': 1,
     };
     const imports = Object.fromEntries(
       Object.entries(countByFile(/from '\.\/agent-[a-z]+'/)).filter(([path]) => /^panel\/agent-[a-z]+\.tsx$/.test(path)),
