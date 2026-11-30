@@ -93,6 +93,43 @@ pub async fn validate_check_violation_helper(
     Ok(())
 }
 
+/// Whether `source` needs the engine's runtime schema (`donat.*`) in its
+/// database: it does when the deployment writes there — a write permission
+/// on one of its tables (direct or for a command), an event trigger, an
+/// attachment, a tracked function — or runs a command or a process on it,
+/// and when it is the first Postgres source, which keeps the engine's own
+/// rows. A source that only grants reads needs none of it, so a company's
+/// database can be connected without anything being installed in it.
+pub fn source_needs_engine_schema(metadata: &Metadata, source: &donat_metadata::Source) -> bool {
+    let first = metadata
+        .sources
+        .iter()
+        .find(|candidate| candidate.kind == SourceKind::Postgres)
+        .is_some_and(|candidate| candidate.name == source.name);
+    let writes = source.tables.iter().any(|table| {
+        !table.insert_permissions.is_empty()
+            || !table.update_permissions.is_empty()
+            || !table.delete_permissions.is_empty()
+            || !table.command_insert_permissions.is_empty()
+            || !table.command_update_permissions.is_empty()
+            || !table.command_delete_permissions.is_empty()
+            || !table.event_triggers.is_empty()
+            || !table.attachments.is_empty()
+    });
+    first
+        || source.name == "default"
+        || writes
+        || !source.functions.is_empty()
+        || metadata
+            .commands
+            .iter()
+            .any(|command| command.source == source.name)
+        || metadata
+            .processes
+            .iter()
+            .any(|process| process.source == source.name)
+}
+
 /// Validate every real Postgres source and build the exact immutable catalog
 /// published to workers. No write query is issued by this function.
 pub async fn validate_serving_catalogs(
@@ -121,11 +158,28 @@ pub async fn validate_serving_catalogs(
                 source.name
             );
         };
+        // A source the deployment only reads — a company's own database,
+        // connected to it — holds nothing of the engine's, and is never
+        // asked to: every write, command, process and trigger needs the
+        // runtime schema, and a read needs none of it (ADR
+        // declarative-saas/104).
+        if !source_needs_engine_schema(metadata, source) {
+            sources.insert(source.name.clone(), DeployedSourceProcessCatalog::default());
+            continue;
+        }
         let client = pool
             .get()
             .await
             .with_context(|| format!("checking Process source `{}`", source.name))?;
-        validate_check_violation_helper(&client).await?;
+        validate_check_violation_helper(&client).await.with_context(|| {
+            format!(
+                "source `{}` is written to (a write permission, a command, a process, a trigger, \
+                 an attachment or a tracked function), so it needs the engine's own schema: run \
+                 `donat migrate --migrations-dir <engine migrations>` against it, or grant only \
+                 reads there",
+                source.name
+            )
+        })?;
         let commands = command_catalog.source(&source.name).ok_or_else(|| {
             anyhow::anyhow!(
                 "compiled Command catalog for Process source `{}` is missing",
@@ -447,4 +501,60 @@ async fn persisted_revision_exists(
         .await
         .context("checking deployed Process revision status")?
         .get(0))
+}
+
+#[cfg(test)]
+mod engine_schema_tests {
+    use super::source_needs_engine_schema;
+    use donat_metadata::Metadata;
+    use serde_json::json;
+
+    fn metadata(company_table: serde_json::Value, extra: serde_json::Value) -> Metadata {
+        let mut value = json!({
+            "version": 3,
+            "sources": [
+                { "name": "default", "kind": "postgres",
+                  "configuration": { "connection_info": { "database_url": { "from_env": "DONAT_DATABASE_URL" } } },
+                  "tables": [] },
+                { "name": "company", "kind": "postgres",
+                  "configuration": { "connection_info": { "database_url": { "from_env": "APP_COMPANY_DATABASE_URL" } } },
+                  "tables": [company_table] }
+            ]
+        });
+        if let (Some(target), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+            for (key, entry) in extra {
+                target.insert(key.clone(), entry.clone());
+            }
+        }
+        serde_json::from_value(value).expect("metadata")
+    }
+
+    fn needs(metadata: &Metadata, name: &str) -> bool {
+        let source = metadata
+            .sources
+            .iter()
+            .find(|source| source.name == name)
+            .unwrap();
+        source_needs_engine_schema(metadata, source)
+    }
+
+    #[test]
+    fn only_a_source_written_to_or_the_engines_own_needs_its_schema() {
+        let read = json!({ "table": "customer", "select_permissions": [{ "role": "user", "permission": { "columns": "*", "filter": {} } }] });
+        let only_read = metadata(read.clone(), json!({}));
+        assert!(
+            needs(&only_read, "default"),
+            "the first source keeps the engine's own rows"
+        );
+        assert!(!needs(&only_read, "company"));
+
+        let mut written = read.clone();
+        written["update_permissions"] = json!([{ "role": "user", "permission": { "columns": "*", "filter": {}, "check": {} } }]);
+        assert!(needs(&metadata(written, json!({})), "company"));
+
+        let mut for_a_command = read.clone();
+        for_a_command["command_insert_permissions"] =
+            json!([{ "role": "user", "permission": { "columns": "*", "check": {} } }]);
+        assert!(needs(&metadata(for_a_command, json!({})), "company"));
+    }
 }

@@ -291,6 +291,12 @@ Never write a migration for a source like this. Its schema belongs to the
 company that runs it, and `donat migrate` runs against the engine's own
 database only.
 
+Grant only reads there. A source the deployment only reads needs nothing of
+the engine's in its database. A write permission, a command, a process, an
+event trigger or an attachment on it needs the engine's runtime schema
+there, and the engine refuses to start until someone installs it. That is a
+change to the company's database: propose it to the person, never make it.
+
 ## Checklist for a new table
 
 1. Migration exists, with the constraints and indexes the filters will need.

@@ -368,3 +368,153 @@ fn secondary_postgres_query_relationship_and_mutation_stay_on_the_owner() {
     assert_eq!(default_count, 0, "default source must remain untouched");
     assert_eq!(secondary_count, 1, "secondary source owns the mutation");
 }
+
+/// A company's own database, connected only to be read: a source whose
+/// tables grant reads and nothing else, with none of the engine's schema in
+/// it. The engine serves it without asking for anything there.
+fn read_only_secondary_metadata(secondary_url: &str, writable: bool) -> Metadata {
+    let mut customer = json!({
+        "table": { "schema": "public", "name": "customer" },
+        "configuration": { "custom_name": "company_customer" },
+        "select_permissions": [{
+            "role": "user",
+            "permission": { "columns": "*", "filter": {} }
+        }]
+    });
+    if writable {
+        customer["insert_permissions"] = json!([{
+            "role": "user",
+            "permission": { "columns": "*", "check": {} }
+        }]);
+    }
+    serde_json::from_value(json!({
+        "version": 3,
+        "sources": [{
+            "name": "default",
+            "kind": "postgres",
+            "configuration": {
+                "connection_info": { "database_url": { "from_env": "DONAT_DATABASE_URL" } }
+            },
+            "tables": [postgres_table("author", "default_author")]
+        }, {
+            "name": "company",
+            "kind": "postgres",
+            "configuration": {
+                "connection_info": { "database_url": secondary_url }
+            },
+            "tables": [customer]
+        }]
+    }))
+    .expect("read-only source metadata")
+}
+
+fn company_database() -> PostgresDatabase {
+    let company = PostgresDatabase::create();
+    let mut client = postgres::Client::connect(&company.url, postgres::NoTls).expect("company");
+    client
+        .batch_execute(
+            "CREATE TABLE customer (id BIGINT PRIMARY KEY, name TEXT NOT NULL); \
+             INSERT INTO customer VALUES (1, 'Ada');",
+        )
+        .expect("seed the company's database");
+    company
+}
+
+fn has_engine_schema(url: &str) -> bool {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).expect("connect");
+    client
+        .query_one(
+            "SELECT count(*) FROM pg_namespace WHERE nspname = 'donat'",
+            &[],
+        )
+        .expect("read the namespaces")
+        .get::<_, i64>(0)
+        > 0
+}
+
+#[test]
+fn a_source_only_read_is_served_with_nothing_of_the_engines_in_it() {
+    let company = company_database();
+    let suite = Suite::new("multi-source-read-only")
+        .backend(BackendId::Postgres)
+        .initial_metadata(read_only_secondary_metadata(&company.url, false))
+        .without_engine_schema("company")
+        .start();
+    let (status, body) = graphql(&suite.base_url(), "query { company_customer { id name } }");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"data":{"company_customer":[{"id":1,"name":"Ada"}]}}"#
+    );
+    assert!(
+        !has_engine_schema(&company.url),
+        "serving must install nothing in a database it only reads"
+    );
+}
+
+#[test]
+fn a_source_written_to_without_the_engines_schema_is_refused_with_what_to_do() {
+    use std::process::{Command, Stdio};
+
+    let company = company_database();
+    let default = PostgresDatabase::create();
+    let migrated = Command::new(donat_conformance::engine_binary())
+        .args(["migrate", "--migrations-dir"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../migrations"))
+        .env("DONAT_DATABASE_URL", &default.url)
+        .output()
+        .expect("run donat migrate");
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+
+    let dir = std::env::temp_dir().join(format!("read_only_source_refused_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("databases")).unwrap();
+    std::fs::write(dir.join("version.yaml"), "version: 3\n").unwrap();
+    let metadata = read_only_secondary_metadata(&company.url, true);
+    std::fs::write(
+        dir.join("databases/databases.yaml"),
+        serde_yaml::to_string(&serde_json::to_value(&metadata.sources).unwrap()).unwrap(),
+    )
+    .unwrap();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let log = dir.join("serve.log");
+    let mut child = Command::new(donat_conformance::engine_binary())
+        .args(["--port", &port.to_string(), "--metadata-dir"])
+        .arg(&dir)
+        .env("DONAT_DATABASE_URL", &default.url)
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "user")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .expect("run donat");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for donat") {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(120) {
+            let _ = child.kill();
+            panic!(
+                "the engine is serving a source it writes to without its schema:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!status.success(), "{said}");
+    assert!(
+        said.contains("source `company` is written to (a write permission, a command, a process, a trigger, an attachment or a tracked function), so it needs the engine's own schema"),
+        "{said}"
+    );
+    assert!(!has_engine_schema(&company.url));
+}
