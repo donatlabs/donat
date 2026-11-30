@@ -66,15 +66,141 @@ pub enum UpstreamTransport {
     StreamableHttp,
 }
 
-/// How the engine authenticates to the upstream: nothing, or a header whose
-/// value comes from the environment. Never the caller's session.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// How the engine authenticates to the upstream: nothing, a header whose
+/// value comes from the environment, or an OAuth2 access token held by the
+/// deployment or by each person. Never the caller's session.
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum UpstreamCredential {
     /// `credential: none`.
     Word(CredentialWord),
     /// `credential: { header: { name, scheme?, value_from_env } }`.
     Header(HeaderCredential),
+    /// `credential: { oauth2: { holder, … } }`.
+    Oauth2(Oauth2Credential),
+}
+
+/// Read by the key it holds, so a mistake inside `header:` or `oauth2:` is
+/// reported in its own words rather than as "no variant matched".
+impl<'de> Deserialize<'de> for UpstreamCredential {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        let key = |name: &str| {
+            value
+                .as_mapping()
+                .is_some_and(|map| map.len() == 1 && map.contains_key(name))
+        };
+        if value.as_str() == Some("none") {
+            Ok(UpstreamCredential::Word(CredentialWord::None))
+        } else if key("header") {
+            serde_yaml::from_value(value)
+                .map(UpstreamCredential::Header)
+                .map_err(|error| D::Error::custom(format!("credential.header: {error}")))
+        } else if key("oauth2") {
+            serde_yaml::from_value(value)
+                .map(UpstreamCredential::Oauth2)
+                .map_err(|error| D::Error::custom(format!("credential.oauth2: {error}")))
+        } else {
+            Err(D::Error::custom(
+                "credential is `none`, `{ header: { name, scheme?, value_from_env } }` or `{ oauth2: { holder: deployment | person, … } }`",
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Oauth2Credential {
+    pub oauth2: UpstreamOauth2,
+}
+
+/// Whose account at the upstream a call is made as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialHolder {
+    /// One account the deployment holds, authorized once by an operator.
+    Deployment,
+    /// The account of the person the verified session names, in their tenant.
+    Person,
+}
+
+/// The session variable that names the person a per-person credential is
+/// used for, when `person:` names none.
+pub const DEFAULT_PERSON_VARIABLE: &str = "X-Donat-User-Id";
+
+/// The connector instance's `config.oauth2` fields, plus whose account is
+/// used. The token is kept in `donat.connector_credential` with connector
+/// `mcp` and instance = the upstream's name, and obtained at deploy time by
+/// `donat connector authorize --instance <upstream> [--holder <person>]`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamOauth2 {
+    pub holder: CredentialHolder,
+    /// `holder: person` only: the session variable naming the person.
+    /// Defaults to [`DEFAULT_PERSON_VARIABLE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// The Postgres source whose `donat.connector_credential` keeps the
+    /// token: the tenanted source by default, else `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<String>,
+    pub redirect_uri: String,
+    pub client_id: crate::SecretRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<crate::SecretRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_skew_seconds: Option<u64>,
+}
+
+impl UpstreamOauth2 {
+    /// The same declaration a connector instance's `config.oauth2` is, so
+    /// one resolution, one authorization flow and one refresh path serve both.
+    pub fn as_connector_oauth2(&self) -> crate::ConnectorOauth2 {
+        crate::ConnectorOauth2 {
+            authorization_endpoint: self.authorization_endpoint.clone(),
+            token_endpoint: self.token_endpoint.clone(),
+            revocation_endpoint: self.revocation_endpoint.clone(),
+            redirect_uri: self.redirect_uri.clone(),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            scopes: self.scopes.clone(),
+            refresh_skew_seconds: self.refresh_skew_seconds,
+        }
+    }
+
+    /// The session variable naming the person, for `holder: person`.
+    pub fn person_variable(&self) -> &str {
+        self.person.as_deref().unwrap_or(DEFAULT_PERSON_VARIABLE)
+    }
+
+    /// Whether each person's own account is used.
+    pub fn per_person(&self) -> bool {
+        self.holder == CredentialHolder::Person
+    }
+}
+
+/// The connector name an upstream's OAuth2 credential is kept under in
+/// `donat.connector_credential`; the instance is the upstream's name.
+pub const CREDENTIAL_CONNECTOR: &str = "mcp";
+
+/// The source an upstream's OAuth2 credential is kept in: the one
+/// `credential.oauth2.source` names, else the tenanted source, else
+/// `default`. The tenanted source comes first because a per-person row
+/// carries its holder's tenant, and erasing a tenant is one connection to one
+/// database.
+pub fn credential_source<'a>(metadata: &'a crate::Metadata, oauth2: &'a UpstreamOauth2) -> &'a str {
+    match (&oauth2.source, &metadata.tenancy) {
+        (Some(source), _) => source,
+        (None, Some(tenancy)) => &tenancy.source,
+        (None, None) => "default",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -95,6 +221,15 @@ impl UpstreamCredential {
         match self {
             UpstreamCredential::Word(CredentialWord::None) => None,
             UpstreamCredential::Header(credential) => Some(&credential.header),
+            UpstreamCredential::Oauth2(_) => None,
+        }
+    }
+
+    /// The OAuth2 declaration, when the upstream is called with a token.
+    pub fn oauth2(&self) -> Option<&UpstreamOauth2> {
+        match self {
+            UpstreamCredential::Oauth2(credential) => Some(&credential.oauth2),
+            _ => None,
         }
     }
 }
@@ -282,6 +417,9 @@ pub(crate) fn validate_upstreams(
                 "{at}: credential.header names a header (letters, digits, '-') and the variable its value is read from"
             ));
         }
+        if let Some(oauth2) = upstream.credential.oauth2() {
+            check_oauth2(&at, oauth2)?;
+        }
         if upstream.tools.is_empty() {
             return Err(format!("{at} publishes no tool"));
         }
@@ -345,6 +483,95 @@ pub(crate) fn validate_upstreams(
     Ok(())
 }
 
+/// What `credential.oauth2` must say by itself: whose account, and for a
+/// person's, which session variable names the person — never one that names a
+/// role, which everyone acting in the role shares.
+fn check_oauth2(at: &str, oauth2: &UpstreamOauth2) -> Result<(), String> {
+    let field = format!("{at}.credential.oauth2");
+    if oauth2.scopes.is_empty() {
+        return Err(format!(
+            "{field}.scopes must not be empty; a credential with no declared scopes cannot be verified against what was granted"
+        ));
+    }
+    match (oauth2.holder, &oauth2.person) {
+        (CredentialHolder::Deployment, Some(_)) => Err(format!(
+            "{field}.person names a person, but `holder: deployment` uses one account for everyone; say `holder: person` or remove `person`"
+        )),
+        (CredentialHolder::Deployment, None) => Ok(()),
+        (CredentialHolder::Person, _) => {
+            let person = oauth2.person_variable();
+            if !crate::knowledge::is_session_variable(person) {
+                return Err(format!(
+                    "{field}.person `{person}` must be a session variable (X-Donat-…)"
+                ));
+            }
+            if crate::knowledge::names_a_role(person) {
+                return Err(format!(
+                    "{field}.person `{person}` names a role, not a person: everyone acting in the role would share one account"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// What `upstreams:` names, checked against the composition that serves it:
+/// an upstream's name is also a connector instance name to `donat connector
+/// authorize`, and a credential's person and source are read against
+/// `tenancy.yaml` and the deployment's sources.
+pub(crate) fn validate_upstream_references(metadata: &crate::Metadata) -> Result<(), String> {
+    for upstream in &metadata.mcp.upstreams {
+        if metadata
+            .connectors
+            .iter()
+            .any(|instance| instance.name == upstream.name)
+        {
+            return Err(format!(
+                "upstream `{}` has the name of a connector instance; the two share `donat connector authorize --instance` and must differ",
+                upstream.name
+            ));
+        }
+        let Some(oauth2) = upstream.credential.oauth2() else {
+            continue;
+        };
+        let field = format!("upstreams[{}].credential.oauth2", upstream.name);
+        if let Some(tenancy) = &metadata.tenancy
+            && oauth2.per_person()
+            && crate::knowledge::same_session_variable(&tenancy.variable, oauth2.person_variable())
+        {
+            return Err(format!(
+                "{field}.person `{}` is the tenant of tenancy.yaml, not a person: everyone in the tenant would share one account",
+                oauth2.person_variable()
+            ));
+        }
+        let name = credential_source(metadata, oauth2);
+        // A deployment that declares no source is served from `default`,
+        // which the engine adds at boot.
+        if metadata.sources.is_empty() && name == "default" {
+            continue;
+        }
+        let Some(source) = metadata.sources.iter().find(|source| source.name == name) else {
+            return Err(format!(
+                "{field}.source `{name}` is not a source of this deployment; the credential is kept in a Postgres source's donat.connector_credential"
+            ));
+        };
+        if source.kind != crate::types::SourceKind::Postgres {
+            return Err(format!(
+                "{field}.source `{name}` is not a Postgres source; credentials are kept in Postgres"
+            ));
+        }
+        if let Some(tenancy) = &metadata.tenancy
+            && tenancy.source != name
+        {
+            return Err(format!(
+                "{field}.source must be the tenanted source `{}`, so that erasing a tenant erases its people's credentials",
+                tenancy.source
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +600,10 @@ mod tests {
 #[cfg(test)]
 mod load_tests {
     fn deployment(mcp: &str, pin: Option<&str>) -> String {
+        deployment_with(mcp, pin, &[])
+    }
+
+    fn deployment_with(mcp: &str, pin: Option<&str>, extra: &[(&str, &str)]) -> String {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -392,6 +623,9 @@ mod load_tests {
         std::fs::write(root.join("mcp.yaml"), mcp).unwrap();
         if let Some(pin) = pin {
             std::fs::write(root.join("mcp_upstreams/jira.yaml"), pin).unwrap();
+        }
+        for (path, text) in extra {
+            std::fs::write(root.join(path), text).unwrap();
         }
         match crate::load_metadata_dir(&root) {
             Ok(_) => "loaded".to_string(),
@@ -446,6 +680,100 @@ mod load_tests {
         );
         assert!(
             said.contains("reserved for the engine's journal tools"),
+            "{said}"
+        );
+    }
+
+    fn oauth2(holder_lines: &str) -> String {
+        MCP.replace(
+            "    credential: none\n",
+            &format!(
+                "    credential:\n      oauth2:\n{holder_lines}        authorization_endpoint: https://auth.example.com/authorize\n        token_endpoint: https://auth.example.com/token\n        redirect_uri: https://ops.example.com/oauth/jira\n        client_id: {{ value_from_env: JIRA_CLIENT_ID }}\n        scopes: [read]\n"
+            ),
+        )
+    }
+
+    #[test]
+    fn an_oauth2_upstream_loads_held_by_the_deployment_or_by_each_person() {
+        assert_eq!(
+            deployment(&oauth2("        holder: deployment\n"), Some(PIN)),
+            "loaded"
+        );
+        assert_eq!(
+            deployment(&oauth2("        holder: person\n"), Some(PIN)),
+            "loaded"
+        );
+        assert_eq!(
+            deployment(
+                &oauth2("        holder: person\n        person: X-Donat-Employee-Id\n"),
+                Some(PIN)
+            ),
+            "loaded"
+        );
+    }
+
+    #[test]
+    fn a_person_credential_is_never_keyed_by_a_role_or_a_tenant() {
+        for (holder, message) in [
+            (
+                "        holder: person\n        person: X-Donat-Role\n",
+                "upstreams[jira].credential.oauth2.person `X-Donat-Role` names a role, not a person: everyone acting in the role would share one account",
+            ),
+            (
+                "        holder: person\n        person: x-hasura-default-role\n",
+                "upstreams[jira].credential.oauth2.person `x-hasura-default-role` names a role, not a person: everyone acting in the role would share one account",
+            ),
+            (
+                "        holder: person\n        person: employee\n",
+                "upstreams[jira].credential.oauth2.person `employee` must be a session variable (X-Donat-…)",
+            ),
+            (
+                "        holder: deployment\n        person: X-Donat-User-Id\n",
+                "upstreams[jira].credential.oauth2.person names a person, but `holder: deployment` uses one account for everyone; say `holder: person` or remove `person`",
+            ),
+            (
+                "        holder: somebody\n",
+                "credential.oauth2: unknown variant `somebody`, expected `deployment` or `person`",
+            ),
+        ] {
+            let said = deployment(&oauth2(holder), Some(PIN));
+            assert!(said.contains(message), "{holder}\n{said}");
+        }
+        let said = deployment(
+            &oauth2("        holder: person\n").replace("[read]", "[]"),
+            Some(PIN),
+        );
+        assert!(
+            said.contains("upstreams[jira].credential.oauth2.scopes must not be empty"),
+            "{said}"
+        );
+        let tenancy = "source: default\nvariable: X-Donat-Tenant-Id\nkey: tenant_id\nregistry:\n  table: { schema: public, name: pet }\n  key: id\n  status: { column: status, serving: [active] }\n";
+        let said = deployment_with(
+            &oauth2("        holder: person\n        person: X-Hasura-Tenant-Id\n"),
+            Some(PIN),
+            &[("tenancy.yaml", tenancy)],
+        );
+        assert!(
+            said.contains("upstreams[jira].credential.oauth2.person `X-Hasura-Tenant-Id` is the tenant of tenancy.yaml, not a person: everyone in the tenant would share one account"),
+            "{said}"
+        );
+        let said = deployment_with(
+            &oauth2("        holder: person\n        source: elsewhere\n"),
+            Some(PIN),
+            &[],
+        );
+        assert!(
+            said.contains("upstreams[jira].credential.oauth2.source `elsewhere` is not a source of this deployment"),
+            "{said}"
+        );
+        let connector = "- name: jira\n  module: http\n  config: {}\n";
+        let said = deployment_with(
+            &oauth2("        holder: deployment\n"),
+            Some(PIN),
+            &[("connectors.yaml", connector)],
+        );
+        assert!(
+            said.contains("upstream `jira` has the name of a connector instance"),
             "{said}"
         );
     }

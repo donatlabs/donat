@@ -641,6 +641,14 @@ struct ConnectorAuthorizeArgs {
     /// carry one.
     #[arg(long)]
     subject: Option<String>,
+    /// For an `mcp.yaml` upstream held per person: the person this account
+    /// is used for — the value of the upstream's `person` session variable
+    /// in their session. The person signs in at the printed URL themselves.
+    #[arg(long)]
+    holder: Option<String>,
+    /// With `--holder`, in a tenanted deployment: the person's tenant.
+    #[arg(long)]
+    tenant: Option<String>,
     /// Capture the redirect with a one-shot listener on `127.0.0.1:<port>`
     /// instead of pasting it. Never binds a public address.
     #[arg(long)]
@@ -665,9 +673,16 @@ struct CredentialsRevokeArgs {
     instance: String,
     #[arg(long)]
     connector: Option<String>,
-    /// Which provider account to revoke.
+    /// Which provider account to revoke. May be left out with `--holder`: one
+    /// person holds one account.
+    #[arg(long, required_unless_present = "holder")]
+    subject: Option<String>,
+    /// For an `mcp.yaml` upstream held per person: whose credential.
     #[arg(long)]
-    subject: String,
+    holder: Option<String>,
+    /// With `--holder`, in a tenanted deployment: the person's tenant.
+    #[arg(long)]
+    tenant: Option<String>,
     #[arg(long)]
     metadata_dir: Option<PathBuf>,
 }
@@ -1005,14 +1020,29 @@ enum McpCommand {
         upstream: String,
         #[arg(long)]
         check: bool,
+        /// For an OAuth2 upstream: the source whose credential store holds
+        /// the token it is listed with (the tenanted source, else `default`).
+        #[arg(long, default_value = "default")]
+        source: String,
+        /// For an upstream held per person: list it as this person, who has
+        /// connected with `donat connector authorize --holder`.
+        #[arg(long)]
+        holder: Option<String>,
+        /// With `--holder`, in a tenanted deployment: the person's tenant, as
+        /// the tenant registry spells its key.
+        #[arg(long)]
+        tenant: Option<String>,
     },
 }
 
-async fn run_mcp_command(command: &McpCommand) -> anyhow::Result<()> {
+async fn run_mcp_command(args: &Args, command: &McpCommand) -> anyhow::Result<()> {
     let McpCommand::Pin {
         metadata_dir,
         upstream,
         check,
+        source,
+        holder,
+        tenant,
     } = command;
     let upstreams = donat_metadata::load_upstreams(metadata_dir)?;
     let Some(declared) = upstreams
@@ -1021,9 +1051,37 @@ async fn run_mcp_command(command: &McpCommand) -> anyhow::Result<()> {
     else {
         anyhow::bail!("mcp.yaml declares no upstream `{upstream}`");
     };
-    let (initialized, listed) = donat_server::mcp_gateway_list_tools(declared)
-        .await
-        .map_err(anyhow::Error::msg)?;
+    // An OAuth2 upstream is listed with a stored token, read from the
+    // credential store of `--source`: `mcp.yaml` alone is read here, since
+    // the full metadata needs the pinned catalog this command writes.
+    let authorization = match declared.credential.oauth2() {
+        None => None,
+        Some(_) => {
+            let database_url = resolve_global_database_url(args, &|name| std::env::var(name))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`{upstream}` is listed with a stored OAuth2 token: set DONAT_DATABASE_URL \
+                         to the database of source `{source}`"
+                    )
+                })?;
+            Some(
+                donat_server::credentials::cli::pin_authorization(
+                    &database_url,
+                    declared,
+                    source,
+                    &donat_server::credentials::cli::HolderArgs {
+                        holder: holder.clone(),
+                        tenant: tenant.clone(),
+                    },
+                )
+                .await?,
+            )
+        }
+    };
+    let (initialized, listed) =
+        donat_server::mcp_gateway_list_tools(declared, authorization.as_deref())
+            .await
+            .map_err(anyhow::Error::msg)?;
     let mut tools = Vec::new();
     for published in &declared.tools {
         let Some(found) = listed.iter().find(|tool| {
@@ -1365,7 +1423,7 @@ async fn run() -> anyhow::Result<()> {
             return run_approvals_command(&args, command).await;
         }
         Some(Command::Mcp(command)) => {
-            return run_mcp_command(command).await;
+            return run_mcp_command(&args, command).await;
         }
         _ => {}
     }
@@ -1485,6 +1543,12 @@ async fn run() -> anyhow::Result<()> {
         // that declares `config.oauth2` and cannot use it must not serve.
         registry
             .attach_credentials(&metadata, &database_url)
+            .await?;
+        // And the OAuth2 credentials of `mcp.yaml`'s upstreams (spec 021 §3):
+        // a deployment-held one must be stored before serving; one held per
+        // person needs nobody to have connected yet.
+        registry
+            .attach_upstream_credentials(&metadata, &database_url)
             .await?;
         Arc::new(registry)
     };
@@ -1948,7 +2012,7 @@ async fn run_tenancy_command(args: &Args, command: &TenancyCommand) -> anyhow::R
 }
 
 async fn run_connector_command(args: &Args, command: &ConnectorCommand) -> anyhow::Result<()> {
-    use donat_server::credentials::cli::{self, ConnectorTarget};
+    use donat_server::credentials::cli::{self, ConnectorTarget, HolderArgs};
 
     fn selection(
         args: &Args,
@@ -1976,6 +2040,10 @@ async fn run_connector_command(args: &Args, command: &ConnectorCommand) -> anyho
                     connector: authorize.connector.clone(),
                 },
                 authorize.subject.as_deref(),
+                &HolderArgs {
+                    holder: authorize.holder.clone(),
+                    tenant: authorize.tenant.clone(),
+                },
                 authorize.listen,
             )
             .await
@@ -1999,7 +2067,11 @@ async fn run_connector_command(args: &Args, command: &ConnectorCommand) -> anyho
                     instance: revoke.instance.clone(),
                     connector: revoke.connector.clone(),
                 },
-                &revoke.subject,
+                revoke.subject.as_deref(),
+                &HolderArgs {
+                    holder: revoke.holder.clone(),
+                    tenant: revoke.tenant.clone(),
+                },
             )
             .await
         }

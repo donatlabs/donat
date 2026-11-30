@@ -10,10 +10,19 @@
 //! untrusted, and held to the upstream's size bound; every fault is answered
 //! in one sentence that says whether anything was sent.
 //!
+//! The credential is `none`, a header from the environment, or an OAuth2
+//! access token (spec 021 §3): the deployment's own, or — `holder: person` —
+//! the account of the person the verified session names, in their tenant. A
+//! person's token is used only for a call that person made, and decides only
+//! which upstream account the call is made as; which tools a role may call is
+//! `permissions:` alone. A person who has not connected is told so, and
+//! nothing is sent.
+//!
 //! The request sequence and the fault classes follow the reference listed in
 //! `THIRD_PARTY_NOTICES.md`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -21,6 +30,10 @@ use donat_metadata::upstreams::{DESCRIBE_UPSTREAMS, McpUpstream, McpUpstreamTool
 use serde_json::{Map as JsonMap, Value as Json, json};
 
 use super::{json_encoded_len, mcp_role_allowed, sanitize_tool_message, tool_err};
+use crate::credentials::CredentialFailure;
+use crate::credentials::declaration::Holder;
+use crate::credentials::refresh::Attempt;
+use crate::credentials::runtime::CredentialRuntime;
 use crate::state::SharedState;
 use donat_schema::Session;
 
@@ -31,6 +44,8 @@ const ACCEPTED_VERSIONS: [&str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"];
 const MAX_RELAYED_BYTES: usize = 512;
 /// At most this many events are read from one SSE answer.
 const MAX_SSE_EVENTS: usize = 1000;
+/// The text a JSON `null` claim is carried as in a session.
+const NULL_CLAIM: &str = "null";
 
 /// What a published upstream tool is listed as, for `role`.
 pub(crate) fn tool_defs(metadata: &donat_metadata::Metadata, role: &str) -> Vec<Json> {
@@ -48,9 +63,15 @@ pub(crate) fn tool_defs(metadata: &donat_metadata::Metadata, role: &str) -> Vec<
                 .clone()
                 .or_else(|| pinned.description.clone())
                 .unwrap_or_default();
+            let mut description = format!("{description} (From `{}`.)", upstream.name)
+                .trim()
+                .to_string();
+            if per_person(upstream) {
+                description.push_str(&format!(" Uses your own account at `{}`.", upstream.name));
+            }
             let mut def = json!({
                 "name": tool.name,
-                "description": format!("{description} (From `{}`.)", upstream.name).trim().to_string(),
+                "description": description,
                 "annotations": {
                     "readOnlyHint": tool.reads_only,
                     "destructiveHint": !tool.reads_only,
@@ -66,6 +87,14 @@ pub(crate) fn tool_defs(metadata: &donat_metadata::Metadata, role: &str) -> Vec<
         }
     }
     defs
+}
+
+/// Whether each person's own account at `upstream` is used.
+fn per_person(upstream: &McpUpstream) -> bool {
+    upstream
+        .credential
+        .oauth2()
+        .is_some_and(|oauth2| oauth2.per_person())
 }
 
 /// The upstream tools `role` is given, by upstream, in declaration order.
@@ -118,8 +147,16 @@ pub(crate) fn describe(metadata: &donat_metadata::Metadata, role: &str) -> Json 
         .into_iter()
         .map(|(upstream, tools)| {
             let pin = upstream.pin.as_ref();
+            let account = if per_person(upstream) {
+                "yours"
+            } else if upstream.credential.header().is_some() || upstream.credential.oauth2().is_some() {
+                "deployment"
+            } else {
+                "none"
+            };
             json!({
                 "name": upstream.name,
+                "account": account,
                 "host": url::Url::parse(&upstream.url).ok().and_then(|url| url.host_str().map(str::to_string)),
                 "server": pin.and_then(|pin| pin.server.as_ref()).map(|server| json!({ "name": server.name, "version": server.version })),
                 "pinned_at": pin.map(|pin| pin.pinned_at.clone()),
@@ -182,6 +219,15 @@ pub enum Fault {
     Busy(u32),
     /// The deployment's credential is not configured.
     NoCredential(String),
+    /// A per-person upstream, and the caller's account at it is not connected,
+    /// was refused, or the session names no person. Nothing was sent.
+    NotConnected,
+    /// The deployment's own OAuth2 credential is missing or was refused
+    /// before anything was sent.
+    DeploymentNotConnected,
+    /// The OAuth2 credential could not be read or renewed — the token
+    /// endpoint or the credential store did not answer. The call was not made.
+    CredentialUnavailable(&'static str),
 }
 
 /// The sentence and journal code of `fault`, for the published `tool` of
@@ -252,6 +298,38 @@ pub fn answer(upstream: &McpUpstream, tool: &str, fault: Fault) -> (String, &'st
             ),
             "unavailable",
         ),
+        Fault::NotConnected => (
+            format!(
+                "your account at `{name}` is not connected, or it was refused; ask whoever operates this deployment to connect it (`donat connector authorize --instance {name} --holder <your id>`). Nothing was sent to `{name}`."
+            ),
+            "upstream-not-connected",
+        ),
+        Fault::DeploymentNotConnected => (
+            format!(
+                "`{name}` has no usable credential for this deployment; whoever operates this deployment authorizes it again (`donat connector authorize --instance {name}`). Nothing was sent to `{name}`."
+            ),
+            "unavailable",
+        ),
+        Fault::CredentialUnavailable(reason) => (
+            format!(
+                "the credential for `{name}` could not be renewed: {reason}. The call was not made."
+            ),
+            "unavailable",
+        ),
+    }
+}
+
+/// What a credential failure means to the caller. For a person's account,
+/// every failure that only an operator can mend — no row, a refused or
+/// unopenable one — is "your account is not connected"; for the deployment's,
+/// the operator renews it. A token endpoint or store that did not answer is
+/// neither.
+fn credential_fault(failure: CredentialFailure, per_person: bool) -> Fault {
+    use crate::credentials::CredentialErrorClass;
+    match failure.class {
+        CredentialErrorClass::Authentication if per_person => Fault::NotConnected,
+        CredentialErrorClass::Authentication => Fault::DeploymentNotConnected,
+        _ => Fault::CredentialUnavailable(failure.message),
     }
 }
 
@@ -264,29 +342,36 @@ fn relay(text: &str) -> String {
     sanitize_tool_message(text[..end].to_string()).0
 }
 
+/// The header a `credential: { header: … }` upstream is called with, read
+/// from the environment; nothing for `none`. An OAuth2 upstream's header is
+/// applied per attempt instead, by the credential runtime.
+fn header_auth(
+    upstream: &McpUpstream,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<(String, String)>, Fault> {
+    let Some(header) = upstream.credential.header() else {
+        return Ok(None);
+    };
+    let value = env(&header.value_from_env)
+        .ok_or_else(|| Fault::NoCredential(header.value_from_env.clone()))?;
+    let value = match &header.scheme {
+        Some(scheme) => format!("{scheme} {value}"),
+        None => value,
+    };
+    Ok(Some((header.name.clone(), value)))
+}
+
 /// One MCP session with an upstream, for one call.
 struct Client<'a> {
     http: reqwest::Client,
     upstream: &'a McpUpstream,
-    auth: Option<(String, String)>,
+    auth: Option<(&'a str, &'a str)>,
     session: Option<String>,
     next_id: i64,
 }
 
 impl<'a> Client<'a> {
-    fn new(upstream: &'a McpUpstream, env: &dyn Fn(&str) -> Option<String>) -> Result<Self, Fault> {
-        let auth = match upstream.credential.header() {
-            None => None,
-            Some(header) => {
-                let value = env(&header.value_from_env)
-                    .ok_or_else(|| Fault::NoCredential(header.value_from_env.clone()))?;
-                let value = match &header.scheme {
-                    Some(scheme) => format!("{scheme} {value}"),
-                    None => value,
-                };
-                Some((header.name.clone(), value))
-            }
-        };
+    fn new(upstream: &'a McpUpstream, auth: Option<(&'a str, &'a str)>) -> Result<Self, Fault> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(u64::from(upstream.timeout_seconds)))
             .redirect(reqwest::redirect::Policy::none())
@@ -321,8 +406,8 @@ impl<'a> Client<'a> {
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", CLIENT_PROTOCOL_VERSION);
-        if let Some((name, value)) = &self.auth {
-            request = request.header(name.as_str(), value.as_str());
+        if let Some((name, value)) = self.auth {
+            request = request.header(name, value);
         }
         if let Some(session) = &self.session {
             request = request.header("mcp-session-id", session.as_str());
@@ -538,7 +623,10 @@ pub(crate) async fn call(
             None,
         ));
     }
-    let outcome = make(&upstream, &tool, arguments).await;
+    let outcome = match upstream.credential.oauth2() {
+        None => make(&upstream, &tool, arguments).await,
+        Some(_) => make_with_token(state, session, upstream.clone(), &tool, arguments).await,
+    };
     Some(match outcome {
         Ok(result) => {
             if json_encoded_len(&result) > upstream.max_result_bytes as usize {
@@ -573,17 +661,152 @@ async fn make(
         .try_acquire_owned()
         .map_err(|_| Fault::Busy(upstream.max_concurrent))?;
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let mut client = Client::new(upstream, &env)?;
-    client.initialize().await?;
-    let result = client
-        .send(
-            "tools/call",
-            json!({ "name": tool.upstream, "arguments": arguments }),
-            false,
-        )
-        .await?;
+    let auth = header_auth(upstream, &env)?;
+    let result = session_call(
+        upstream,
+        auth.as_ref()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+        &tool.upstream,
+        arguments,
+    )
+    .await?;
     drop(permit);
     relayed(&upstream.name, &result)
+}
+
+/// `initialize`, `notifications/initialized` and `tools/call` in one fresh
+/// session, with `auth` the one credential header sent.
+async fn session_call(
+    upstream: &McpUpstream,
+    auth: Option<(&str, &str)>,
+    tool: &str,
+    arguments: Json,
+) -> Result<Json, Fault> {
+    let mut client = Client::new(upstream, auth)?;
+    client.initialize().await?;
+    client
+        .send(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+            false,
+        )
+        .await
+}
+
+/// The holder of an OAuth2 upstream's credential for this call: the
+/// deployment, or the person the session names in their tenant — the tenant
+/// as the registry spells its key, which is how `donat connector authorize`
+/// kept it. Nothing of a tool argument names either.
+async fn holder_of(
+    state: &SharedState,
+    session: &Session,
+    runtime: &CredentialRuntime,
+    upstream: &str,
+    budget: Duration,
+) -> Result<Holder, Fault> {
+    let Some(variable) = runtime.person_variable(upstream) else {
+        return Ok(Holder::Deployment);
+    };
+    let claim = |name: &str| {
+        session
+            .var(name)
+            .filter(|value| !value.is_empty() && *value != NULL_CLAIM)
+            .map(str::to_owned)
+    };
+    let person = claim(variable).ok_or(Fault::NotConnected)?;
+    let engine = state.engine.read().await.clone();
+    let tenant = match &engine.metadata.tenancy {
+        None => String::new(),
+        Some(tenancy) => match claim(&tenancy.variable) {
+            None => String::new(),
+            Some(tenant) => {
+                const UNREADABLE: Fault =
+                    Fault::CredentialUnavailable("the tenant registry could not be read");
+                let catalog = engine.catalogs.get(&tenancy.source).ok_or(UNREADABLE)?;
+                let gate = super::tenant_gate::ServingGate::resolve(tenancy, catalog)
+                    .map_err(|_| UNREADABLE)?;
+                // A checkout is bounded by the call's own budget: the pool's
+                // wait has no timeout of its own.
+                let client = tokio::time::timeout(budget, runtime.pool().get())
+                    .await
+                    .map_err(|_| UNREADABLE)?
+                    .map_err(|_| UNREADABLE)?;
+                client
+                    .query_one(
+                        &format!("SELECT {}", gate.registry_spelling("$1::text")),
+                        &[&tenant],
+                    )
+                    .await
+                    .map_err(|_| UNREADABLE)?
+                    .get(0)
+            }
+        },
+    };
+    Ok(Holder::Person { tenant, person })
+}
+
+/// A call to an OAuth2 upstream: the holder's access token, refreshed on use
+/// through the one refresh path every credential takes, and one replay after
+/// a `401` with a refreshed token. A holder with no usable credential is
+/// refused before anything is sent.
+async fn make_with_token(
+    state: &SharedState,
+    session: &Session,
+    upstream: McpUpstream,
+    tool: &McpUpstreamTool,
+    arguments: Json,
+) -> Result<Json, Fault> {
+    let per_person = per_person(&upstream);
+    let runtime = state
+        .connectors
+        .upstream_credentials(&upstream.name)
+        .cloned()
+        .ok_or(if per_person {
+            Fault::NotConnected
+        } else {
+            Fault::DeploymentNotConnected
+        })?;
+    let budget = Duration::from_secs(u64::from(upstream.timeout_seconds));
+    let holder = holder_of(state, session, &runtime, &upstream.name, budget).await?;
+    let permit = semaphore(&upstream)
+        .try_acquire_owned()
+        .map_err(|_| Fault::Busy(upstream.max_concurrent))?;
+    let upstream = Arc::new(upstream);
+    let name = upstream.name.clone();
+    let upstream_tool = tool.upstream.clone();
+    let passes = Arc::new(AtomicUsize::new(0));
+    let outcome = runtime
+        .with_authorization_as(&name, &holder, budget, "Bearer", |header| {
+            let upstream = Arc::clone(&upstream);
+            let passes = Arc::clone(&passes);
+            let tool = upstream_tool.clone();
+            let arguments = arguments.clone();
+            let authorization = header.expose();
+            Box::pin(async move {
+                let pass = passes.fetch_add(1, Ordering::SeqCst);
+                let called = session_call(
+                    &upstream,
+                    Some(("authorization", authorization)),
+                    &tool,
+                    arguments,
+                )
+                .await;
+                Ok(match called {
+                    // The upstream refused the token: refresh once, replay once.
+                    Err(Fault::CredentialRefused) if pass == 0 => Attempt::Unauthorized,
+                    other => Attempt::Done(other),
+                })
+            })
+        })
+        .await;
+    drop(permit);
+    let result = match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(Fault::CredentialRefused)) if per_person => return Err(Fault::NotConnected),
+        Ok(Err(fault)) => return Err(fault),
+        Err(failure) => return Err(credential_fault(failure, per_person)),
+    };
+    relayed(&name, &result)
 }
 
 /// A fault, answered and journalled.
@@ -598,10 +821,32 @@ fn fail(upstream: &McpUpstream, tool: &McpUpstreamTool, fault: Fault) -> Json {
 
 /// What `donat mcp pin` reads: the upstream's own definition of each tool the
 /// deployment publishes, listed once with the deployment's credential.
-pub async fn list_tools(upstream: &McpUpstream) -> Result<(Json, Vec<Json>), String> {
+///
+/// An OAuth2 upstream is listed with `authorization`, the `Authorization`
+/// value of an account the operator chose (`donat mcp pin --holder`), read
+/// from the credential store by the caller.
+pub async fn list_tools(
+    upstream: &McpUpstream,
+    authorization: Option<&str>,
+) -> Result<(Json, Vec<Json>), String> {
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let describe = |fault: Fault| answer(upstream, "tools/list", fault).0;
-    let mut client = Client::new(upstream, &env).map_err(describe)?;
+    let auth = match (upstream.credential.oauth2(), authorization) {
+        (Some(_), Some(value)) => Some(("authorization".to_string(), value.to_string())),
+        (Some(_), None) => {
+            return Err(format!(
+                "`{}` is called with an OAuth2 credential: list it with a stored one",
+                upstream.name
+            ));
+        }
+        (None, _) => header_auth(upstream, &env).map_err(describe)?,
+    };
+    let mut client = Client::new(
+        upstream,
+        auth.as_ref()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    )
+    .map_err(describe)?;
     let initialized = client.initialize().await.map_err(describe)?;
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
@@ -668,6 +913,75 @@ mod tests {
                 &json!({ "isError": true, "content": [{ "type": "text", "text": "no such project" }] })
             ),
             Err(Fault::ToolError("no such project".to_string()))
+        );
+    }
+
+    fn upstream(credential: &str) -> McpUpstream {
+        serde_yaml::from_str(&format!(
+            "name: jira\nurl: https://mcp.example.com/mcp\ntransport: streamable_http\ncredential:\n{credential}tools: []\n"
+        ))
+        .expect("an upstream parses")
+    }
+
+    const OAUTH2: &str = "  oauth2:\n    holder: HOLDER\n    authorization_endpoint: https://a.example/authorize\n    token_endpoint: https://a.example/token\n    redirect_uri: https://ops.example/cb\n    client_id: { value_from_env: X }\n    scopes: [read]\n";
+
+    /// A person who has not connected is told so, in a refusal that says
+    /// nothing was sent; a store or token endpoint that did not answer is an
+    /// error of the engine's, and the deployment's own credential is the
+    /// operator's to renew.
+    #[test]
+    fn a_credential_failure_is_answered_for_whose_account_it_was() {
+        use crate::credentials::oauth;
+        let person = upstream(&OAUTH2.replace("HOLDER", "person"));
+        assert!(per_person(&person));
+        for failure in [
+            oauth::NO_CREDENTIAL,
+            oauth::CREDENTIAL_UNUSABLE,
+            oauth::INVALID_GRANT_FAILURE,
+            oauth::SEALED_VALUE_UNOPENABLE,
+        ] {
+            assert_eq!(credential_fault(failure, true), Fault::NotConnected);
+            assert_eq!(
+                credential_fault(failure, false),
+                Fault::DeploymentNotConnected
+            );
+        }
+        assert_eq!(
+            credential_fault(oauth::TOKEN_ENDPOINT_TRANSPORT, true),
+            Fault::CredentialUnavailable("the connector's token endpoint did not answer")
+        );
+        let (sentence, code) = answer(&person, "jira_search", Fault::NotConnected);
+        assert_eq!(code, "upstream-not-connected");
+        assert_eq!(
+            sentence,
+            "your account at `jira` is not connected, or it was refused; ask whoever operates this deployment to connect it (`donat connector authorize --instance jira --holder <your id>`). Nothing was sent to `jira`."
+        );
+        let deployment = upstream(&OAUTH2.replace("HOLDER", "deployment"));
+        assert!(!per_person(&deployment));
+        assert_eq!(
+            answer(&deployment, "jira_search", Fault::DeploymentNotConnected).1,
+            "unavailable"
+        );
+        let defs = {
+            let mut metadata: donat_metadata::Metadata =
+                serde_yaml::from_str("version: 3\n").unwrap();
+            let mut listed = person.clone();
+            listed.tools = vec![
+                serde_yaml::from_str("{ upstream: s, name: jira_search, permissions: [staff] }")
+                    .unwrap(),
+            ];
+            listed.pin = Some(
+                serde_yaml::from_str(
+                    "upstream: jira\nurl: https://mcp.example.com/mcp\npinned_at: x\nprotocol_version: 2025-06-18\ntools:\n  - { name: s, description: Search., input_schema: { type: object } }\n",
+                )
+                .unwrap(),
+            );
+            metadata.mcp.upstreams = vec![listed];
+            tool_defs(&metadata, "staff")
+        };
+        assert_eq!(
+            defs[0]["description"],
+            json!("Search. (From `jira`.) Uses your own account at `jira`.")
         );
     }
 

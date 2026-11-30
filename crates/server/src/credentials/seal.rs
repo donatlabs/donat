@@ -13,7 +13,116 @@ mod tests {
             instance: "acme-main".to_owned(),
             subject: "acct_123".to_owned(),
             token_origin: "https://provider.example/oauth/token".to_owned(),
+            holder_tenant: String::new(),
+            holder: String::new(),
         }
+    }
+
+    fn person(tenant: &str, holder: &str) -> CredentialIdentity {
+        CredentialIdentity {
+            connector: "mcp".to_owned(),
+            instance: "jira".to_owned(),
+            holder_tenant: tenant.to_owned(),
+            holder: holder.to_owned(),
+            ..identity()
+        }
+    }
+
+    /// The AAD every row was sealed under before per-person credentials,
+    /// spelled out here independently of `CredentialIdentity::aad`.
+    fn legacy_aad(identity: &CredentialIdentity) -> Vec<u8> {
+        let mut framed = Vec::new();
+        for field in [
+            b"donat.connector_credential.v1".as_slice(),
+            identity.source.as_bytes(),
+            identity.connector.as_bytes(),
+            identity.instance.as_bytes(),
+            identity.subject.as_bytes(),
+            identity.token_origin.as_bytes(),
+        ] {
+            framed.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            framed.extend_from_slice(field);
+        }
+        framed
+    }
+
+    /// A row a deployment stored before the holder columns existed still
+    /// opens: its AAD is byte-identical, and bytes sealed under the old
+    /// layout — by AES-256-GCM directly, with no code of this module — open
+    /// under the deployment's identity.
+    #[test]
+    fn a_row_sealed_before_holders_existed_still_opens() {
+        use base64::Engine as _;
+        use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+
+        let identity = identity();
+        assert_eq!(identity.aad(), legacy_aad(&identity));
+        assert_eq!(
+            &identity.aad()[..33],
+            b"\0\0\0\x1ddonat.connector_credential.v1",
+            "the domain tag leads, length-framed"
+        );
+
+        let raw = [7u8; 32];
+        let old = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &raw).unwrap());
+        let nonce = [3u8; NONCE_LEN];
+        let mut sealed = nonce.to_vec();
+        let mut body = SENTINEL.as_bytes().to_vec();
+        let tag = old
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(legacy_aad(&identity)),
+                &mut body,
+            )
+            .unwrap();
+        sealed.extend_from_slice(&body);
+        sealed.extend_from_slice(tag.as_ref());
+
+        let key = SealingKey::from_base64(&base64::engine::general_purpose::STANDARD.encode(raw))
+            .unwrap();
+        assert_eq!(
+            key.open(&identity, &sealed)
+                .expect("an old row opens")
+                .expose(),
+            SENTINEL.as_bytes()
+        );
+        // Under a person's identity the same bytes are not a credential.
+        assert!(key.open(&person("", "alice"), &sealed).is_err());
+    }
+
+    /// A person's token is bound to that person and their tenant: lifted into
+    /// another person's row, another tenant's, or the deployment's, it does
+    /// not open.
+    #[test]
+    fn a_persons_token_opens_only_in_that_persons_row() {
+        let key = key();
+        let alice = person("acme", "alice");
+        let sealed = key.seal(&alice, SENTINEL.as_bytes());
+        assert_eq!(
+            key.open(&alice, &sealed).expect("opens").expose(),
+            SENTINEL.as_bytes()
+        );
+        for foreign in [
+            person("acme", "bob"),
+            person("globex", "alice"),
+            person("", "alice"),
+            CredentialIdentity {
+                holder_tenant: String::new(),
+                holder: String::new(),
+                ..alice.clone()
+            },
+            // The two holder fields cannot be slid into each other either.
+            person("acmea", "lice"),
+        ] {
+            assert!(
+                matches!(key.open(&foreign, &sealed), Err(SealError::Unopenable)),
+                "{foreign:?}"
+            );
+        }
+        let deployment = person("", "");
+        let sealed = key.seal(&deployment, SENTINEL.as_bytes());
+        assert!(key.open(&alice, &sealed).is_err());
+        assert_ne!(alice.aad(), legacy_aad(&alice));
     }
 
     fn key() -> SealingKey {

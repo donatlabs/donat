@@ -159,3 +159,10 @@ through `refresh::with_access_token`, resolves the declaration and the sealing
 key at boot rather than per CLI command, and makes a declared credential that
 cannot be applied fail the attempt instead of downgrading it to an
 unauthenticated request.
+
+Per-end-user tokens got their permission story for one surface only — a
+company MCP server published through `mcp.yaml` (`holder: person`, see
+[[../../api-surfaces/decisions/028-a-companys-mcp-server-is-published-tool-by-tool-and-called-with-a-credential-that-is-never-the-session]]):
+the holder chooses the upstream account a call is made as and never enters
+a permission decision, and its row is bound into the seal. Connector
+instances still hold one account each.

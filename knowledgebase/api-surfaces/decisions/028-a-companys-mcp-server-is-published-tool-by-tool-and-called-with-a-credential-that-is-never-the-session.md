@@ -61,7 +61,8 @@ ceiling and tenancy, because the call is an ordinary `tools/call`.
 ## Consequences
 
 **Not yet in this slice** (spec 021 §3, §6, §8):
-- per-person OAuth credentials (`holder: person`);
+- ~~per-person OAuth credentials (`holder: person`)~~ — added 2026-11-30,
+  below;
 - `approval:` on an upstream tool, which needs the two-transaction "at most
   once" dispatch;
 - ~~the engine tool `describe_upstreams`, and a panel screen built on it~~ —
@@ -71,3 +72,41 @@ ceiling and tenancy, because the call is an ordinary `tools/call`.
 
 **Sessions.** A call opens a fresh MCP session each time, with no session
 cache yet.
+
+**OAuth2 credentials (added 2026-11-30).** `credential: { oauth2: { holder:
+deployment | person, … } }` carries the fields of a connector instance's
+`config.oauth2`, and reuses everything built for it
+([[../../declarative-saas/decisions/041-a-credential-the-engine-writes-is-still-not-an-admin-api]]):
+the token lives in `donat.connector_credential` under connector `mcp` and
+instance = the upstream's name, is obtained only by `donat connector
+authorize` at deploy time, and is refreshed on use through the one refresh
+path, with one replay after a `401`.
+- **`holder: deployment`** is one account; the engine does not start while it
+  has no stored row.
+- **`holder: person`** is the account of the person the verified session
+  names (`person:`, default `X-Donat-User-Id`) in their tenant, kept in the
+  new `holder` and `holder_tenant` columns. This is the permission story ADR
+  041 asked of per-end-user tokens: the holder only chooses which upstream
+  account a call is made as, for a call that person made; which tools a role
+  may call is `permissions:` alone. A `person:` that names a role or the
+  tenancy variable is refused at load. A person who has not connected is
+  told so, and nothing is sent; nobody has to have connected for the
+  deployment to start. An operator authorizes with `--holder <person>
+  [--tenant <t>]` while the person signs in at the printed URL; there is
+  still no route that accepts a code.
+- **The seal binds the holder.** A deployment's row keeps the exact AAD every
+  row had before, so stored rows still open; a person's row appends
+  `holder_tenant | holder`, so a token lifted into another person's row does
+  not open.
+- **Where the token is kept:** `credential.oauth2.source`, else the tenanted
+  source, else `default` — the tenanted source because `donat tenancy erase`
+  removes a tenant's people's rows there in the same transaction.
+- `donat connector credentials list` prints each holder, `revoke --holder`
+  removes one person's row, and `donat mcp pin` lists an OAuth2 upstream with
+  a stored token (`--holder` for a per-person one).
+
+Still open: `describe_upstreams` says whose account a tool uses (`account:
+yours | deployment | none`) but not yet whether the caller has connected;
+the boot does not yet refuse a per-person upstream published to the
+unauthenticated role (such a call is refused at run time, naming no person);
+a self-service "connect my account" page stays out, as ADR 041 decided.

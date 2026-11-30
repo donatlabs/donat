@@ -919,6 +919,7 @@ fn validate_mcp_references(metadata: &Metadata) -> Result<(), String> {
         }
     }
     crate::knowledge::validate_store_query_references(metadata)?;
+    crate::upstreams::validate_upstream_references(metadata)?;
     crate::journal::validate_journal_references(metadata)?;
     crate::supervision::validate_supervision_references(metadata)
 }

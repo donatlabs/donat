@@ -3999,6 +3999,7 @@ mod tests {
             "jwt_claims_map",
             "mcp_context",
             "mcp_gateway",
+            "mcp_gateway_oauth",
             "mcp_journal",
             "mcp_metrics",
             "mcp_oauth",

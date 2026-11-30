@@ -54,6 +54,7 @@ mod jwt;
 mod jwt_claims_map;
 mod mcp_context;
 mod mcp_gateway;
+mod mcp_gateway_oauth;
 mod mcp_journal;
 mod mcp_metrics;
 mod mcp_oauth;

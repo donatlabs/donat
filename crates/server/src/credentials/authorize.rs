@@ -29,7 +29,7 @@ use chrono::Utc;
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use super::declaration::OauthDeclaration;
+use super::declaration::{Holder, OauthDeclaration};
 use super::keys::{KeyError, SealingKey};
 use super::oauth::{self, CredentialFailure, GrantRequest, TokenExchange, TokenRequest};
 use super::store;
@@ -302,6 +302,33 @@ pub async fn complete(
     subject_override: Option<&str>,
     budget: Duration,
 ) -> Result<AuthorizedCredential, AuthorizeError> {
+    complete_for(
+        client,
+        key,
+        declaration,
+        exchange,
+        redirected,
+        subject_override,
+        &Holder::Deployment,
+        budget,
+    )
+    .await
+}
+
+/// [`complete`] for the account of `holder`: the deployment's, or one
+/// person's in one tenant (spec 021 §3). One account per holder, as one per
+/// instance for the deployment.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_for(
+    client: &mut tokio_postgres::Client,
+    key: &SealingKey,
+    declaration: &OauthDeclaration,
+    exchange: &dyn TokenExchange,
+    redirected: &RedirectedCode,
+    subject_override: Option<&str>,
+    holder: &Holder,
+    budget: Duration,
+) -> Result<AuthorizedCredential, AuthorizeError> {
     let grant = exchange
         .exchange(TokenRequest {
             token_endpoint: &declaration.token_endpoint,
@@ -334,7 +361,7 @@ pub async fn complete(
         .map(str::to_owned)
         .or_else(|| grant.subject.clone())
         .ok_or(AuthorizeError::UnknownSubject)?;
-    let identity = declaration.identity(&subject);
+    let identity = declaration.identity_for(&subject, holder);
 
     let scopes = grant
         .granted_scopes
@@ -363,11 +390,14 @@ pub async fn complete(
     // found it. (Two `authorize` runs racing each other would both read an
     // empty table; this is a deploy-time command an operator runs at a
     // terminal, and the request path refuses the outcome either way.)
-    let stored = store::subjects(
+    let (holder_tenant, holder_name) = holder.columns();
+    let stored = store::subjects_of(
         &transaction,
         &declaration.source,
         &declaration.connector,
         &declaration.instance,
+        holder_tenant,
+        holder_name,
     )
     .await
     .map_err(|error| AuthorizeError::Store(error.to_string()))?;

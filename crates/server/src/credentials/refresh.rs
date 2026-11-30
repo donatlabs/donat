@@ -161,18 +161,31 @@ pub async fn access_token(
     options: RefreshOptions,
 ) -> Result<AccessToken, CredentialFailure> {
     let identity = declaration.identity(subject);
+    access_token_for(client, key, declaration, &identity, exchange, options).await
+}
 
+/// [`access_token`] for one row identity — the deployment's or one person's
+/// (spec 021 §3) — under the same fast path, row lock and rotation rules.
+pub async fn access_token_for(
+    client: &mut tokio_postgres::Client,
+    key: &SealingKey,
+    declaration: &OauthDeclaration,
+    identity: &CredentialIdentity,
+    exchange: &dyn TokenExchange,
+    options: RefreshOptions,
+) -> Result<AccessToken, CredentialFailure> {
+    let subject = identity.subject.as_str();
     if !options.force {
         // The fast path takes no lock at all: a comfortably fresh token is the
         // overwhelmingly common case and must not serialize attempts.
-        let row = store::read(&*client, &identity)
+        let row = store::read(&*client, identity)
             .await
             .map_err(|_| oauth::DATABASE_UNAVAILABLE)?
             .ok_or(oauth::NO_CREDENTIAL)?;
         check_usable(&row, declaration)?;
         if row.access_expires_at > Utc::now() + declaration.refresh_skew {
             let token = key
-                .open(&identity, &row.access_token_sealed)
+                .open(identity, &row.access_token_sealed)
                 .map_err(|_| oauth::SEALED_VALUE_UNOPENABLE)?;
             return Ok(AccessToken {
                 token,
@@ -184,7 +197,7 @@ pub async fn access_token(
         }
     }
 
-    refresh_locked(client, key, declaration, &identity, exchange, options).await
+    refresh_locked(client, key, declaration, identity, exchange, options).await
 }
 
 /// Where one attempt's access token comes from.
