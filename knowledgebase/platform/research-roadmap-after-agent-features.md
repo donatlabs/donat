@@ -33,7 +33,7 @@ left of it:
 | 1. MCP 2026-07-28 | #88: both eras served, a request says which | — |
 | 2. Skills per role | #90: a playbook is a skill, served to the roles it names | — |
 | 3. Agent Plugin | #85: the builder plugin installs as one Agent Plugin | — |
-| 4. Journal and counts | #83, #84: every call journalled, counted per person, team and tool, on the Calls and Numbers screens | marking an unanswered question |
+| 4. Journal and counts | #83, #84: every call journalled, counted per person, team and tool, on the Calls and Numbers screens; an agent reports a question it could not answer and a reader lists and counts them on the Unanswered screen ([[api-surfaces/decisions/035-an-agent-reports-a-question-it-could-not-answer-and-the-engine-keeps-it-for-the-owners]]) | — |
 | 5. Elicitation | #96: the person confirms a supervised call and says why; #103: the person is asked for an argument their agent left out; URL mode sends a person to connect their own account (item 10) | — |
 | 6. Masking | #93: masked columns computed in the database; #102: free-text PII redacted by Presidio through declared connectors (`examples/support-notes`) | — |
 | 7. Secrets | #91, #100, #101: Vault, AWS, Azure and Google references read at start-up | rotation is a rolling restart by decision ([[operations/decisions/012-a-credential-may-be-a-reference-read-from-a-secret-store-at-start-up]]), not a gap |

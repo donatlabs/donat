@@ -86,6 +86,8 @@ const SCREENS = [
   ['52-calls-settings', 'Call journal: settings (manager)', 'The description-list block (description-list-1): what mcp.yaml declares about the journal, read-only.', 'agent'],
   ['53-calls-own', 'Call journal: own calls only (staff)', 'A role that reads `rows: own`: only the person’s own calls, and the badge says so.', 'agent'],
   ['54-mobile-calls', 'Phone: Call journal', 'At phone width each call is a list row: the call, how long, who and when, the outcome.', 'agent'],
+  ['55-unanswered', 'Unanswered questions (manager)', 'Tiles per reason from the dashboard workspace block (workspace-2), then the table-header block (table-header-2) over the table block (table-1): each question staff’s assistant could not answer, why, who asked, what it tried.', 'agent'],
+  ['56-mobile-unanswered', 'Phone: Unanswered questions', 'At phone width each question is a list row: the question, who and when, the reason.', 'agent'],
 ];
 
 const browser = await chromium.launch();
@@ -225,6 +227,18 @@ for (const theme of ['light', 'dark']) {
     tags: 'sales',
   });
   // Three facts staff told the agent; the third replaces the first.
+  // Two questions staff's assistant could not answer, reported as an agent
+  // reports them: what the manager reads on the Unanswered screen.
+  await mcp(staff.page, 'report_unanswered', {
+    question: 'Which supplier do we buy rabbits from, and at what price?',
+    reason: 'no_data',
+    tried: ['inventory_lookup', 'describe_schema'],
+  });
+  await mcp(staff.page, 'report_unanswered', {
+    question: 'Can a customer return a pet that falls ill in the first week?',
+    reason: 'no_knowledge',
+    tried: ['get_instructions'],
+  });
   for (const [about, topic, fact] of [
     ['customer 42', 'payment', 'Pays by card'],
     ['the Berlin warehouse', 'delivery', 'Takes deliveries on weekdays between 8 and 14'],
@@ -515,6 +529,9 @@ for (const theme of ['light', 'dark']) {
     await qp.goto(`${BASE}/agent/calls`);
     await qp.getByTestId('journal-call-item').first().waitFor();
     await shot(qp, `${theme}-54-mobile-calls`, { fullPage: true });
+    await qp.goto(`${BASE}/agent/unanswered`);
+    await qp.getByTestId('unanswered-item').first().waitFor();
+    await shot(qp, `${theme}-56-mobile-unanswered`, { fullPage: true });
     await qc.close();
   }
   {
@@ -529,6 +546,9 @@ for (const theme of ['light', 'dark']) {
     await jp.getByRole('tab', { name: 'Settings' }).click();
     await jp.getByTestId('journal-settings').waitFor();
     await shot(jp, `${theme}-52-calls-settings`);
+    await jp.goto(`${BASE}/agent/unanswered`);
+    await jp.getByTestId('unanswered-row').first().waitFor();
+    await shot(jp, `${theme}-55-unanswered`, { fullPage: true });
     await jc.close();
     const { ctx: sc2, page: sp2 } = await as('staff@example.com', theme);
     await sp2.goto(`${BASE}/agent/calls`);

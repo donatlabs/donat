@@ -173,6 +173,14 @@ impl SessionResolution {
         {
             return Some(problem);
         }
+        // An unanswered question is kept for a person and read by one: the
+        // role every unauthenticated request runs as may neither report nor
+        // read them.
+        if let Some(problem) =
+            crate::mcp::unauthorized_unanswered_role(metadata, self.unauthorized_role.as_deref())
+        {
+            return Some(problem);
+        }
         // The journal is read by a person: the role every unauthenticated
         // request runs as may not read it.
         crate::journal::unauthorized_journal_role(metadata, self.unauthorized_role.as_deref())

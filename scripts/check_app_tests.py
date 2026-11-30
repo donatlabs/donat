@@ -43,6 +43,12 @@ So is the journal, with no baseline. An `mcp.yaml` that declares `journal:`
 keeps every call and lets the roles it names read them, each its own calls or
 everybody's, and `mcp_test.yaml` beside it is where a reader is shown what it
 may read and nothing more: it must hold a test case that calls `list_calls`.
+
+So are unanswered questions, with no baseline. An `mcp.yaml` whose `context:`
+section declares `unanswered:` keeps the questions a role's agents could not
+answer under the person who asked, and lets the roles it names read them;
+`mcp_test.yaml` beside it must hold a test case that calls `list_unanswered`,
+where a reader is shown what it may read and somebody else is refused.
 """
 
 from __future__ import annotations
@@ -87,6 +93,15 @@ APPROVE_CALL = re.compile(r"(?<![\w.-])approve_call(?![\w.-])")
 JOURNAL_KEY = re.compile(r"""^["']?journal["']?[ \t]*:(?=[ \t]|$)""", re.MULTILINE)
 # The read a journal test exercises, named as a tool in a test step.
 LIST_CALLS = re.compile(r"(?<![\w.-])list_calls(?![\w.-])")
+# The top-level `context:` section of `mcp.yaml`, quoted or not, up to the
+# next top-level key: where `unanswered` is declared.
+CONTEXT_SECTION = re.compile(
+    r"""^["']?context["']?[ \t]*:.*?(?=^[^\s#]|\Z)""", re.MULTILINE | re.DOTALL
+)
+# `unanswered` as a key inside that section, in block or flow style.
+UNANSWERED_KEY = re.compile(r"""(?<![\w.-])["']?unanswered["']?[ \t]*:(?=[ \t]|$)""", re.MULTILINE)
+# The read an unanswered-question test exercises, named as a tool in a step.
+LIST_UNANSWERED = re.compile(r"(?<![\w.-])list_unanswered(?![\w.-])")
 
 
 def tables_with_permissions(metadata_dir: Path) -> list[Path]:
@@ -190,6 +205,25 @@ def tests_the_journal(test_file: Path) -> bool:
     )
 
 
+def declares_unanswered(metadata_dir: Path) -> bool:
+    mcp = metadata_dir / MCP_FILE
+    if not mcp.exists():
+        return False
+    section = CONTEXT_SECTION.search(without_comments(mcp.read_text(encoding="utf-8")))
+    return section is not None and UNANSWERED_KEY.search(section.group(0)) is not None
+
+
+def tests_unanswered(test_file: Path) -> bool:
+    return (
+        test_file.exists()
+        and has_test_cases(test_file)
+        and LIST_UNANSWERED.search(
+            without_comments(test_file.read_text(encoding="utf-8"))
+        )
+        is not None
+    )
+
+
 def tests_a_decision(test_file: Path) -> bool:
     return (
         test_file.exists()
@@ -275,6 +309,12 @@ def check(metadata_dir: Path, baseline_path: Path | None) -> list[str]:
             f"{MCP_FILE}: journal: keeps every call and lets roles read them, but no "
             f"{MCP_TEST} test case calls list_calls to show that a reader is listed "
             "what it may read and nothing more"
+        )
+    if declares_unanswered(metadata_dir) and not tests_unanswered(metadata_dir / MCP_TEST):
+        problems.append(
+            f"{MCP_FILE}: context.unanswered: keeps the questions agents could not answer "
+            f"and lets roles read them, but no {MCP_TEST} test case calls list_unanswered "
+            "to show that a reader reads them and nobody else does"
         )
     return problems
 
@@ -384,6 +424,16 @@ def self_test() -> int:
     case("a comment that mentions journal declares nothing", {"mcp.yaml": "# journal: later\ntools: []\n"}, None, 0)
     case("an indented journal key is not the section", {"mcp.yaml": "tools:\n  - name: t\n    journal: x\n"}, None, 0)
     case("the baseline does not excuse a journal", {"mcp.yaml": journal}, "mcp.yaml\n", 2)
+    unanswered = "context:\n  permissions: [r]\n  unanswered:\n    roles: [r]\n    readers: [m]\n"
+    lists = "tests:\n  - name: a reader reads it\n    steps:\n      - url: /mcp\n        body: { params: { name: list_unanswered } }\n"
+    case("unanswered questions with no test fail", {"mcp.yaml": unanswered}, None, 1)
+    case("an mcp test that reads no unanswered question does not excuse it", {"mcp.yaml": unanswered, "mcp_test.yaml": tests}, None, 1)
+    case("an mcp test that only mentions list_unanswered in a comment does not count", {"mcp.yaml": unanswered, "mcp_test.yaml": tests + "# list_unanswered later\n"}, None, 1)
+    case("unanswered questions with a list_unanswered test pass", {"mcp.yaml": unanswered, "mcp_test.yaml": lists}, None, 0)
+    case("a comment that mentions unanswered declares nothing", {"mcp.yaml": "#  unanswered: later\ntools: []\n"}, None, 0)
+    case("an unanswered key outside context: is not the block", {"mcp.yaml": "tools:\n  - name: t\n    unanswered: x\ncontext:\n  permissions: [r]\n"}, None, 0)
+    case("a flow-style unanswered block with no test fails", {"mcp.yaml": "context: { permissions: [r], unanswered: { roles: [r] } }\n"}, None, 1)
+    case("an unanswered block after other sections is found", {"mcp.yaml": "tools: []\ncontext:\n  permissions: [r]\n  unanswered:\n    roles: [r]\njournal: {}\n", "mcp_test.yaml": reads}, None, 1)
     skill = "---\nname: s\n---\nBody\n"
     refusal = "tests:\n  - name: a customer cannot read s\n    steps:\n      - body: { params: { name: read_skill_file, arguments: { uri: skill://s/SKILL.md } } }\n        response: { result: { isError: true } }\n"
     served = refusal.replace("isError: true", "isError: false")
@@ -424,6 +474,7 @@ def main() -> int:
         + (", and what its agents store" if declares_store_query(args.metadata_dir) else "")
         + (", and who decides a call that waits" if declares_approval(args.metadata_dir) else "")
         + (", and who reads the journal" if declares_journal(args.metadata_dir) else "")
+        + (", and who reads the unanswered questions" if declares_unanswered(args.metadata_dir) else "")
     )
     return 0
 

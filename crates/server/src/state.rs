@@ -712,6 +712,9 @@ pub struct Engine {
     /// What the snapshot journals, and where: nothing without `journal:` in
     /// `mcp.yaml`.
     pub(crate) journal: Option<Arc<crate::journal::JournalStore>>,
+    /// Where the questions agents could not answer are kept, and who reports
+    /// and reads them: nothing without `context.unanswered` in `mcp.yaml`.
+    pub(crate) unanswered: Option<Arc<crate::mcp::UnansweredStore>>,
 }
 
 /// Stages 1-7 of Process candidate construction. The value contains only
@@ -727,6 +730,7 @@ pub struct PureEngineCandidate {
     mcp_context: Arc<crate::mcp::ContextCatalog>,
     mcp_supervision: Arc<crate::mcp::SupervisionCatalog>,
     journal: Option<Arc<crate::journal::JournalStore>>,
+    unanswered: Option<Arc<crate::mcp::UnansweredStore>>,
 }
 
 impl PureEngineCandidate {
@@ -865,6 +869,17 @@ fn compile_journal(
         .map_err(|problem| PlanError::validation("$.mcp.journal", problem))
 }
 
+/// Where the snapshot keeps unanswered questions — or why the deployment
+/// cannot keep the ones it declares.
+fn compile_unanswered(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+) -> Result<Option<Arc<crate::mcp::UnansweredStore>>, PlanError> {
+    crate::mcp::UnansweredStore::compile(metadata, catalogs)
+        .map(|store| store.map(Arc::new))
+        .map_err(|problem| PlanError::validation("$.mcp.context.unanswered", problem))
+}
+
 /// Compile one all-or-nothing serving candidate in dependency order without
 /// touching a database or publishing mutable state.
 pub fn compile_pure_engine_candidate(
@@ -929,6 +944,7 @@ pub fn compile_pure_engine_candidate(
         compiled.as_deref().expect("the schema was compiled above"),
     )?;
     let journal = compile_journal(metadata, catalogs)?;
+    let unanswered = compile_unanswered(metadata, catalogs)?;
 
     Ok(PureEngineCandidate {
         rule_catalog,
@@ -940,6 +956,7 @@ pub fn compile_pure_engine_candidate(
         mcp_context,
         mcp_supervision,
         journal,
+        unanswered,
     })
 }
 
@@ -978,6 +995,7 @@ impl Engine {
             mcp_context: Arc::default(),
             mcp_supervision: Arc::default(),
             journal: None,
+            unanswered: None,
         }
     }
 
@@ -1030,6 +1048,7 @@ impl Engine {
         let mcp_supervision =
             compile_mcp_supervision(&metadata, &catalogs, rule_catalog.as_ref(), &compiled)?;
         let journal = compile_journal(&metadata, &catalogs)?;
+        let unanswered = compile_unanswered(&metadata, &catalogs)?;
         let allowed_queries = compile_allowed_queries(&metadata);
         let rest_queries = crate::rest::compile_saved_queries(&metadata);
         let remote_permission_schemas = crate::remote::compile_permission_schemas(&metadata);
@@ -1049,6 +1068,7 @@ impl Engine {
             mcp_context,
             mcp_supervision,
             journal,
+            unanswered,
         })
     }
 
@@ -1078,6 +1098,7 @@ impl Engine {
             mcp_context: candidate.mcp_context,
             mcp_supervision: candidate.mcp_supervision,
             journal: candidate.journal,
+            unanswered: candidate.unanswered,
         }
     }
 }

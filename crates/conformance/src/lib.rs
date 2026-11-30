@@ -4010,6 +4010,7 @@ mod tests {
             "mcp_stored_queries",
             "mcp_supervision",
             "mcp_tools",
+            "mcp_unanswered",
             "metrics_endpoint",
             "migrate",
             "petshop_mcp_yaml",
