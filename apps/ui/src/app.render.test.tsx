@@ -182,10 +182,15 @@ describe('the panel', () => {
 
     // The sidebar says which screen is this one, to assistive technology too
     // (`isActive` alone only styles it), and says it of that one only.
+    // Settings is one entry in the sidebar; the section is current in the
+    // Settings page's own list.
     const current = document.querySelectorAll('[data-sidebar="menu-button"][aria-current="page"]');
-    expect([...current].map((link) => link.textContent)).toEqual(['Provisioning']);
+    expect([...current].map((link) => link.textContent)).toEqual(['Settings']);
     expect(current[0]?.tagName).toBe('A');
-    expect(current[0]?.getAttribute('href')).toBe('/settings/provisioning');
+    const section = screen.getByTestId('settings-sections').querySelectorAll('[aria-current="page"]');
+    expect([...section].map((link) => link.textContent)).toEqual(['Provisioning']);
+    expect(current[0]?.getAttribute('href')).toBe('/settings');
+    expect(section[0]?.getAttribute('href')).toBe('/settings/provisioning');
   });
 
   it('switches stands, and the role switches with it', async () => {

@@ -11,6 +11,7 @@ import {
   MonitorIcon,
   MoonIcon,
   RefreshCwIcon,
+  Settings2Icon,
   ServerIcon,
   ShieldXIcon,
   SunIcon,
@@ -55,7 +56,7 @@ import { useAuth } from '../auth/auth-context';
 import { AuthOutcome } from '../components/auth-card';
 import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
-import { SettingsNav } from '../panel/provisioning';
+import { AssistantOnboardingItem } from '../panel/assistant-onboarding';
 import { useReadableResources } from '../panel/readable';
 import { pluralLabel } from '../panel/resource-meta';
 import { RefreshProvider, useRefreshBus } from '../panel/refresh';
@@ -147,8 +148,40 @@ function ResourceNav(): React.ReactElement {
     <>
       <DataNav />
       <AgentNav />
-      <SettingsNav />
+      <WorkspaceNav />
     </>
+  );
+}
+
+/**
+ * The sidebar's last group, at its foot (app-shell-5's secondary navigation):
+ * the one Settings entry, whose sections the Settings page lists itself, and,
+ * until the person's assistant has made its first request, the entry that
+ * gets them there.
+ */
+function WorkspaceNav(): React.ReactElement {
+  const { pathname } = useLocation();
+  const inSettings = pathname === '/settings' || pathname.startsWith('/settings/');
+  return (
+    <SidebarGroup className="mt-auto" data-testid="workspace-nav">
+      <SidebarGroupContent>
+        <SidebarMenu>
+          <AssistantOnboardingItem />
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={inSettings}
+              aria-current={inSettings ? 'page' : undefined}
+              tooltip="Settings"
+              render={<Link to="/settings" />}
+              data-testid="nav-settings"
+            >
+              <Settings2Icon />
+              <span>Settings</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarGroupContent>
+    </SidebarGroup>
   );
 }
 

@@ -1,5 +1,6 @@
-import type { ReactElement } from 'react';
+import { useEffect, useRef, type ReactElement } from 'react';
 import { ExternalLinkIcon, LinkIcon } from 'lucide-react';
+import { useLocation } from 'react-router';
 import { buttonVariants } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -111,7 +112,15 @@ export function AssistantsSettingsScreen(): ReactElement {
  * back, and a connected one also reads this deployment over MCP.
  */
 function StartWithAPrompt(): ReactElement {
+  const { hash } = useLocation();
+  const card = useRef<HTMLDivElement>(null);
+  // The sidebar's "Ask your assistant something" opens this card.
+  useEffect(() => {
+    if (hash === '#prompts') card.current?.scrollIntoView({ block: 'start' });
+  }, [hash]);
   return (
+    <div ref={card} id="prompts" className="scroll-mt-6">
+    
     <SectionCard
       title="Start with a prompt"
       description={
@@ -151,6 +160,7 @@ function StartWithAPrompt(): ReactElement {
         ))}
       </div>
     </SectionCard>
+    </div>
   );
 }
 
