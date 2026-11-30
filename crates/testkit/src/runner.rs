@@ -439,13 +439,17 @@ impl CaseContext {
                 Await::Row { row, capture } => self.await_row(row, capture),
                 Await::Failed { failed, expect } => self.await_failed(failed, expect.as_ref()),
                 Await::Receptive { receptive, state } => self.await_receptive(receptive, state),
-                Await::Held { held } => {
-                    if self.stand.providers().await_held(held, AWAIT_DEADLINE) {
+                Await::Held { held, count } => {
+                    if self
+                        .stand
+                        .providers()
+                        .await_held(held, *count, AWAIT_DEADLINE)
+                    {
                         Ok(())
                     } else {
                         let mut client = self.stand.pg()?;
                         Err(anyhow!(
-                            "no request to {held} was held: {}",
+                            "fewer than {count} request(s) to {held} were held: {}",
                             process_diagnostics(&mut client, &self.source)
                         ))
                     }
@@ -736,6 +740,13 @@ impl CaseContext {
         }
     }
 
+    /// Waits until no instance of `process` is running and, with `expect`,
+    /// until one of them has ended with an output it matches — an instance
+    /// that starts late, from an event still on its way, is waited for. Every
+    /// instance must have ended in the terminal state; `capture` reads the
+    /// newest matching output. A process the case started more than once — a
+    /// record changed twice — is awaited as a whole, not by guessing which
+    /// instance is meant.
     fn await_terminal(
         &mut self,
         process: &str,
@@ -745,27 +756,50 @@ impl CaseContext {
         let mut client = self.stand.pg()?;
         let deadline = Instant::now() + AWAIT_DEADLINE;
         let output = loop {
-            let row = client
-                .query_opt(
+            let rows = client
+                .query(
                     "SELECT status, terminal_output_json
                      FROM donat.process_instances
-                     WHERE source_name = $1 AND process_name = $2",
+                     WHERE source_name = $1 AND process_name = $2
+                     ORDER BY created_at DESC, id DESC",
                     &[&self.source, &process],
                 )
                 .context("polling donat.process_instances")?;
-            if let Some(row) = row {
-                let status: String = row.get(0);
-                if status != "running" {
-                    if status != "terminal" {
-                        return Err(anyhow!(
-                            "process '{process}' ended with status {status}: {}",
-                            process_diagnostics(&mut client, &self.source)
-                        ));
-                    }
-                    break row.get::<_, Option<Json>>(1).unwrap_or(Json::Null);
+            let ended =
+                !rows.is_empty() && rows.iter().all(|row| row.get::<_, String>(0) != "running");
+            if ended {
+                if let Some(row) = rows
+                    .iter()
+                    .find(|row| row.get::<_, String>(0) != "terminal")
+                {
+                    let status: String = row.get(0);
+                    return Err(anyhow!(
+                        "process '{process}' ended with status {status}: {}",
+                        process_diagnostics(&mut client, &self.source)
+                    ));
                 }
-            }
-            if Instant::now() >= deadline {
+                let outputs: Vec<Json> = rows
+                    .iter()
+                    .map(|row| row.get::<_, Option<Json>>(1).unwrap_or(Json::Null))
+                    .collect();
+                let matching = match expect {
+                    None => outputs.first().cloned(),
+                    Some(expect) => outputs
+                        .iter()
+                        .find(|output| subset_matches(expect, output))
+                        .cloned(),
+                };
+                if let Some(output) = matching {
+                    break output;
+                }
+                if Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "terminal output of '{process}' mismatch\nexpected:\n{}\nactual:\n{}",
+                        expect.map(pretty).unwrap_or_default(),
+                        outputs.iter().map(pretty).collect::<Vec<_>>().join("\n")
+                    ));
+                }
+            } else if Instant::now() >= deadline {
                 return Err(anyhow!(
                     "process '{process}' never reached a terminal state: {}",
                     process_diagnostics(&mut client, &self.source)
@@ -773,15 +807,6 @@ impl CaseContext {
             }
             std::thread::sleep(AWAIT_POLL);
         };
-        if let Some(expect) = expect
-            && !subset_matches(expect, &output)
-        {
-            return Err(anyhow!(
-                "terminal output of '{process}' mismatch\nexpected:\n{}\nactual:\n{}",
-                pretty(expect),
-                pretty(&output)
-            ));
-        }
         self.capture(capture, &output, "the terminal output")
     }
 

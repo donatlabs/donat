@@ -1,8 +1,9 @@
 # Redacting one version of a ticket's note: ask Presidio's analyzer where the
 # personal data is, ask its anonymizer to replace each finding with its kind,
-# and store the result as the ticket's redacted note. If Presidio cannot be
-# reached or refuses, nothing is stored: the redacted note stays empty, and
-# the raw note is never copied into it.
+# and store the result as the ticket's redacted note. Each call is tried five
+# times over about fifteen seconds. If Presidio still cannot be reached or
+# refuses, nothing is stored: the redacted note stays empty, and the raw note
+# is never copied into it.
 name: note_redaction
 kind: process
 version: 1
@@ -15,6 +16,8 @@ input:
   - { name: note, type: string! }
 output:
   - { name: ticket_id, type: uuid! }
+  # Which version of the note was redacted.
+  - { name: note_revision, type: uuid! }
 idempotency:
   key: { input: note_revision }
   scope:
@@ -33,9 +36,9 @@ states:
         start_to_close: 6s
       retry:
         retry_on: [transport, timeout, http_429, http_5xx]
-        max_attempts: 3
-        initial_interval: 200ms
-        max_interval: 2s
+        max_attempts: 5
+        initial_interval: 1s
+        max_interval: 8s
         jitter: deterministic_full
       next: anonymize_note
       on_error:
@@ -56,9 +59,9 @@ states:
         start_to_close: 6s
       retry:
         retry_on: [transport, timeout, http_429, http_5xx]
-        max_attempts: 3
-        initial_interval: 200ms
-        max_interval: 2s
+        max_attempts: 5
+        initial_interval: 1s
+        max_interval: 8s
         jitter: deterministic_full
       next: store_redacted_note
       on_error:
@@ -81,6 +84,7 @@ states:
     output:
       values:
         ticket_id: { input: ticket_id }
+        note_revision: { input: note_revision }
 
   - id: presidio_failed
     fail:

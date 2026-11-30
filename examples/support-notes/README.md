@@ -20,12 +20,30 @@ There is no script and no service of our own.
    - asks Presidio's **anonymizer** to replace each finding with its kind,
      handing it exactly what the analyzer found;
    - stores the result in `support_ticket.note_redacted`.
-4. If Presidio is down or refuses, nothing is stored. The redacted copy stays
-   empty; the raw note is never copied into it.
+4. If Presidio is down or refuses, each call is tried five times over about
+   fifteen seconds. After that nothing is stored: the redacted copy stays
+   empty, and the raw note is never copied into it.
 
 Changing a note drops the copy of the old one at once and redacts the new one.
 A redaction that finishes late, for a note that has since changed, writes
-nothing.
+nothing and ends normally.
+
+## Limits
+
+- **The copy is only as good as Presidio.** When the analyzer finds nothing,
+  the copy is the note as written. A name or number Presidio misses reaches the
+  agent. The process asks in English (`language: en`), so names in other
+  languages are often missed.
+- **A note Presidio could not redact stays unread by the agent until it is
+  edited.** The failed process stays in the journal (`donat process inspect
+  --source default --instance <id>` shows one); starting it again does
+  nothing, because it is keyed on that version of the note. Any edit to the
+  note starts a new redaction.
+- **The note is kept in the engine's journal.** The process's input and its
+  connector calls (the `donat.process_*` tables) and the table's change log
+  (`donat.event_log`) hold the note as written. No role reads them, and
+  nothing removes those copies, so deleting a ticket does not erase its note
+  everywhere.
 
 ## Who sees what
 
@@ -38,9 +56,8 @@ nothing.
 The note is not in the agent's schema at all: it cannot select it, filter by
 it, or sort by it.
 
-The note never reaches a log: both connectors redact the request body's
-`text`. It does live in the process journal (the `donat.*` tables, which no
-role reads), as it lives in the ticket's own row.
+The note never reaches a log: the HTTP connector logs no request or response
+body. It does live in the engine's journal, as described under Limits.
 
 ## Files
 

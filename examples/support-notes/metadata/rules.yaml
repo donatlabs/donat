@@ -1,9 +1,19 @@
 types:
   # One piece of personal data Presidio's analyzer found in a text: what kind
-  # it is, where it starts and ends, and how sure the analyzer is.
+  # it is, where it starts and ends, and how sure the analyzer is. Presidio
+  # also says which recognizer found it and, when asked to, why; those are
+  # kept as they come and handed back to the anonymizer unchanged.
   - name: PresidioFinding
     object:
       entity_type: string!
       start: int!
       end: int!
       score: decimal!
+      analysis_explanation: PresidioDetail
+      recognition_metadata: PresidioDetail
+  # Whatever Presidio says about a finding beyond where it is, bounded.
+  - name: PresidioDetail
+    opaque_json:
+      maximum_bytes: 4096
+      maximum_depth: 6
+      maximum_nodes: 256

@@ -189,6 +189,10 @@ fn ok() -> u16 {
     200
 }
 
+fn one() -> usize {
+    1
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwaitStep {
@@ -199,8 +203,9 @@ pub struct AwaitStep {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Await {
-    /// A process (by name) whose instance reaches the `terminal` status;
-    /// `expect` and `capture` then apply to its terminal output.
+    /// A process (by name) whose instances have all reached the `terminal`
+    /// status; `expect` must match one of their terminal outputs and
+    /// `capture` reads that one (the newest, without `expect`).
     Terminal {
         terminal: String,
         #[serde(default)]
@@ -227,8 +232,13 @@ pub enum Await {
     /// unexpected rather than matched late, so a test that sends one waits
     /// for the timer, not merely for the state name.
     Receptive { receptive: String, state: String },
-    /// The engine's request to a held provider path arriving.
-    Held { held: String },
+    /// The engine's requests to a held provider path arriving: at least
+    /// `count` of them (one by default) parked at once.
+    Held {
+        held: String,
+        #[serde(default = "one")]
+        count: usize,
+    },
 }
 
 #[derive(Debug, Deserialize)]

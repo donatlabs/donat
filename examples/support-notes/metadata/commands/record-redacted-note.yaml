@@ -1,6 +1,7 @@
 # Stores the redacted copy of a note. It writes only when the ticket still
 # holds the version of the note that was redacted: a copy of an older note
-# never lands on a newer one.
+# never lands on a newer one, and finding nothing to write is not an error -
+# the newer note has a redaction of its own on the way.
 name: record_redacted_note
 source: default
 permissions:
@@ -22,6 +23,7 @@ steps:
       set:
         note_redacted: { arg: note_redacted }
       returning: [id]
+      require_affected: false
 result:
   ticket_id: { arg: ticket_id }
 idempotency:

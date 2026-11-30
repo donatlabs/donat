@@ -1322,6 +1322,15 @@ impl OperationBuilder {
                 "an operation with a no-content success must not declare a required output pointer",
             ));
         }
+        // A no-content answer has no document, so the whole of it is nothing a
+        // field could hold.
+        if !self.no_content_statuses.is_empty()
+            && self.outputs.iter().any(|output| output.pointer.is_empty())
+        {
+            return Err(OperationError::new(
+                "an operation with a no-content success must not take the whole answer (pointer \"\") as an output",
+            ));
+        }
 
         // The effect gate: a class is admitted against the method it was
         // declared for, and the header a class binds its key to is the SDK's
@@ -2489,6 +2498,16 @@ mod tests {
                 .build()
                 .is_ok(),
             "the empty pointer is the whole document"
+        );
+        assert!(
+            Operation::post("item.create", "/v1/items")
+                .version("1.0.0")
+                .success_statuses([StatusCode::OK, StatusCode::NO_CONTENT])
+                .no_content_statuses([StatusCode::NO_CONTENT])
+                .output_pointer("items", "", ValueScalar::String, Required::No)
+                .build()
+                .is_err(),
+            "a no-content answer has no whole document to take"
         );
     }
 

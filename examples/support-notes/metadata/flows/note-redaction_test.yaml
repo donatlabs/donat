@@ -7,15 +7,21 @@ tests:
   - name: a note is redacted by Presidio and the redacted copy is stored
     steps:
       - providers:
+          # What Presidio's analyzer answers: each finding also names the
+          # recognizer that found it.
           /analyze:
             - entity_type: PERSON
               start: 5
               end: 13
               score: 0.85
+              analysis_explanation: null
+              recognition_metadata: { recognizer_name: SpacyRecognizer, recognizer_identifier: SpacyRecognizer_140 }
             - entity_type: PHONE_NUMBER
               start: 17
               end: 29
               score: 0.75
+              analysis_explanation: null
+              recognition_metadata: { recognizer_name: PhoneRecognizer, recognizer_identifier: PhoneRecognizer_141 }
           /anonymize:
             text: ${redacted}
             items:
@@ -76,11 +82,33 @@ tests:
       - await: { held: /analyze }
       - sql: SELECT note_redacted FROM support_ticket WHERE id = '${ticket_id}'
         expect: [{ note_redacted: null }]
+      # Staff change the note once more before Presidio answers, so the
+      # redaction already on its way is of a note the ticket no longer holds.
+      - graphql: |
+          mutation {
+            update_support_ticket_by_pk(pk_columns: { id: "${ticket_id}" }, _set: { note: "Call Jane Doe tomorrow." }) { id }
+          }
+      - sql: SELECT note_revision::text FROM support_ticket WHERE id = '${ticket_id}'
+        capture: { latest: note_revision }
+      - providers:
+          /analyze: [{ body: [] }, { body: [] }]
+          /anonymize: { text: "Call <PERSON> tomorrow.", items: [] }
+      - release: /analyze
+      # Both redactions finish: the stale one stores nothing and is not an
+      # error, and the ticket ends up with the copy of its latest note.
+      - await: { terminal: note_redaction, expect: { note_revision: "${latest}" } }
+      - sql: |
+          SELECT count(*)::int AS finished FROM donat.process_instances
+          WHERE process_name = 'note_redaction' AND status = 'terminal'
+        expect: [{ finished: 3 }]
+      - sql: SELECT note_redacted FROM support_ticket WHERE id = '${ticket_id}'
+        expect: [{ note_redacted: "Call <PERSON> tomorrow." }]
 
   - name: when Presidio fails the redacted note stays empty
     steps:
       - providers:
-          /analyze: [{ status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }]
+          # Five tries of the process, three requests each.
+          /analyze: [{ status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }, { status: 503 }]
       - as: { role: staff, user: alice }
       - graphql: |
           mutation {
@@ -102,7 +130,7 @@ tests:
     steps:
       - providers:
           /analyze:
-            - { entity_type: PERSON, start: 5, end: 13, score: 0.85 }
+            - { entity_type: PERSON, start: 5, end: 13, score: 0.85, analysis_explanation: null, recognition_metadata: { recognizer_name: SpacyRecognizer } }
           /anonymize: [{ status: 422 }]
       - as: { role: staff, user: alice }
       - graphql: |

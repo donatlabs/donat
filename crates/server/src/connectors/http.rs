@@ -2483,6 +2483,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_empty_pointer_takes_an_answer_that_is_an_array_at_its_top() {
+        async fn response() -> Json<JsonValue> {
+            Json(json!([{"entity_type": "PERSON", "start": 5, "end": 13}]))
+        }
+
+        let server = LocalServer::start(Router::new().route("/analyze", post(response))).await;
+        let operation = HttpOperation::builder("analyze", HttpMethod::Post, "/analyze")
+            .success_statuses([StatusCode::OK])
+            .response_pointer("findings", "", true)
+            .build()
+            .expect("the whole document is a valid pointer");
+        let result = local_connector(&server.base_url)
+            .execute(&operation, json!({}), context())
+            .await
+            .expect("the array is the field");
+
+        assert_eq!(
+            result.output,
+            json!({"findings": [{"entity_type": "PERSON", "start": 5, "end": 13}]})
+        );
+    }
+
+    #[tokio::test]
     async fn local_test_connector_never_follows_redirects() {
         async fn redirect() -> impl IntoResponse {
             (StatusCode::FOUND, [("location", "/redirect-target")])

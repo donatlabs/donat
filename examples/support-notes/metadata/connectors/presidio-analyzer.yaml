@@ -53,6 +53,7 @@ operations:
     capacity:
       max_in_flight: 8
       rate_limit: { permits: 20, per: 1s, burst: 8 }
-    # The text is the note itself: it never reaches a log or stored evidence.
-    redaction:
-      request_body: [text]
+    # The request carries the note itself. The HTTP connector logs no request
+    # or response body, so the note reaches no log. It is kept in the process
+    # journal (the donat.* tables, which no role reads), and nothing removes
+    # it there.
