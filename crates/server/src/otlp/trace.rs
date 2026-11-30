@@ -538,7 +538,7 @@ mod tests {
 
     /// Held by every test that reads the process-wide queue, so one does not
     /// take another's spans.
-    pub(crate) static QUEUE_READERS: Mutex<()> = Mutex::new(());
+    static QUEUE_READERS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_valid_traceparent_is_continued() {
