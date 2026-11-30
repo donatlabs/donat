@@ -9,6 +9,7 @@ import { forgetAgentTools } from './agent';
 import { facetSelection, nextSort, periodHolds, periodStart, withFacet } from './resource-list';
 import { expiryLabel, expiresWithinADay } from './field-value';
 import { perDay } from './subject-calls';
+import { usersWithRole } from './provisioning';
 
 /**
  * The access screens over the engine's own people — users, a person's page,
@@ -288,6 +289,27 @@ describe('the people list', () => {
     expect(calls.getAttribute('href')).toBe('/agent/calls?subject=u-ada');
   });
 
+  it('lands a row’s Calls on the Calls screen, asking the engine for that person’s calls', async () => {
+    const { asked } = mount('/users');
+    const trigger = await screen.findAllByRole('button', { name: 'Actions for Ada Lovelace' }, { timeout: 5000 });
+    openMenu(trigger[0]!);
+    fireEvent.click(await screen.findByTestId('row-calls'));
+    await screen.findByTestId('agent-journal', undefined, { timeout: 5000 });
+    await waitFor(() => expect(asked.filter((call) => call.name === 'list_calls').at(-1)?.arguments).toMatchObject({ subject: 'u-ada' }));
+  });
+
+  it('opens on a role from Provisioning’s group link, the role ticked in its facet', async () => {
+    // The link Settings › Provisioning puts on a group's people count.
+    const { sent } = mount(usersWithRole('support'));
+    await waitFor(() => expect(lastList(sent, 'donat_auth_user')?.variables.where).toEqual({ user_role: { _in: ['support'] } }), {
+      timeout: 5000,
+    });
+    // Never read unfiltered first, and said in the facet as if picked there.
+    expect(sent.filter((body) => body.query.includes('List_donat_auth_user') && !body.variables.where)).toEqual([]);
+    const facet = await screen.findByRole('button', { name: /^role/i });
+    await waitFor(() => expect(facet.textContent).toContain('support'));
+  });
+
   it('offers no Calls to a role that reads only its own calls', async () => {
     const { asked } = mount('/users', { rows: 'own' });
     const trigger = await screen.findAllByRole('button', { name: 'Actions for Ada Lovelace' }, { timeout: 5000 });
@@ -341,6 +363,18 @@ describe('a person’s page', () => {
     for (const call of asked.filter((entry) => entry.name === 'call_totals' || entry.name === 'list_calls')) {
       expect(call.arguments.subject).toBe('u-ada');
     }
+  });
+
+  it('lands a top tool of their Calls tab on the Calls screen, narrowed to them and that tool', async () => {
+    const { asked } = mount('/users/u-ada');
+    fireEvent.click(await screen.findByTestId('subject-calls-tile', undefined, { timeout: 5000 }));
+    const tab = await screen.findByTestId('subject-calls');
+    fireEvent.click(await within(tab).findByRole('link', { name: 'Calls of products_lookup' }));
+    await screen.findByTestId('agent-journal', undefined, { timeout: 5000 });
+    await waitFor(() =>
+      expect(asked.filter((call) => call.name === 'list_calls').at(-1)?.arguments).toMatchObject({ subject: 'u-ada', tool: 'products_lookup' }),
+    );
+    await waitFor(() => expect(location()).toBe('/agent/calls?subject=u-ada&tool=products_lookup'));
   });
 
   it('shows neither the tile nor the tab to a role that reads only its own calls', async () => {

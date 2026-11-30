@@ -3,10 +3,9 @@ import { CheckIcon, ChevronRightIcon, ServerIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
-import { AgentGate, StatTiles, ToolName, useMcpClient, useToolCall, type StatTile } from './agent';
+import { AgentGate, StatTiles, ToolName, callsLink, useMcpClient, useToolCall, type StatTile } from './agent';
 import {
   averageTime,
-  callsHref,
   outcomeWords,
   sumTotals,
   useTotalsByTool,
@@ -535,7 +534,7 @@ function Tools({
                         canListCalls={canListCalls}
                       />
                     ) : canListCalls ? (
-                      <TextLink to={callsHref(tool.name)} className="self-start text-xs" data-testid="server-tool-calls">
+                      <TextLink to={callsLink({ tool: tool.name })} className="self-start text-xs" data-testid="server-tool-calls">
                         See its calls
                       </TextLink>
                     ) : null}
@@ -583,7 +582,7 @@ function ToolOutcomes({
         </span>
       ))}
       {canListCalls && calls > 0 ? (
-        <TextLink to={callsHref(tool)} className="ml-1" data-testid="server-tool-calls">
+        <TextLink to={callsLink({ tool })} className="ml-1" data-testid="server-tool-calls">
           See its calls
         </TextLink>
       ) : null}

@@ -1,6 +1,5 @@
 import { useState, type FormEvent, type ReactElement, type ReactNode } from 'react';
 import { useNavigate } from 'react-router';
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
 import {
   BookOpenIcon,
   BrainIcon,
@@ -12,7 +11,6 @@ import {
   SearchIcon,
 } from 'lucide-react';
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
@@ -32,12 +30,16 @@ import {
   type ToolCall,
   type WorkedExample,
 } from './agent';
+import { OUTCOME_SERIES } from './call-outcomes';
 import { formatNumber, toDate } from './format';
 import { ButtonLink, TextLink } from './link';
 import { PageHeader, Page } from './page';
+import { StatusBadge } from './presentation';
+import { StackedBars, utcDays, type BarPoint } from './stacked-bars';
 import { EmptyState, ErrorState, RetryButton } from './states';
 import { BreakdownTable, ShareBar, type BreakdownColumn } from './table';
 import { RANGES, ALL_KEPT, RangeSelect, useTimeWindow, type RangeOption } from './time-window';
+import { REASONS, REASON_ORDER, REASON_SERIES, isReason, reasonLabel, type Reason } from './unanswered-reasons';
 import { When } from './when';
 
 /**
@@ -89,8 +91,6 @@ interface CallTotal {
   [key: string]: unknown;
 }
 
-type Reason = 'no_knowledge' | 'no_data' | 'not_permitted' | 'unclear';
-
 interface UnansweredTotal {
   reason: Reason;
   questions: number;
@@ -104,38 +104,12 @@ interface Question {
   reason: Reason;
 }
 
-/** The reasons as the Unanswered screen names them. */
-const REASON_LABELS: Record<Reason, string> = {
-  no_knowledge: 'No knowledge',
-  no_data: 'No data',
-  not_permitted: 'Not permitted',
-  unclear: 'Unclear',
-};
-
-const reasonLabel = (reason: string): string => REASON_LABELS[reason as Reason] ?? reason;
-
 export function OverviewScreen(): ReactElement {
   return (
     <AgentGate screen="overview" title={TITLE} description={DESCRIPTION} testId="agent-overview">
       {(tools) => <Overview tools={tools} />}
     </AgentGate>
   );
-}
-
-/** Every UTC day a window covers, oldest first, as the engine names a day (`YYYY-MM-DD`). */
-export function daysOf(from: string | undefined, to: string): string[] {
-  const end = toDate(to);
-  const start = toDate(from);
-  if (!end || !start) return [];
-  const days: string[] = [];
-  const cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
-  // `to` is the start of the next minute: a window ending at midnight does not reach into that day.
-  const last = new Date(end.getTime() - 1);
-  while (cursor.getTime() <= last.getTime()) {
-    days.push(cursor.toISOString().split('T')[0]!);
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-  return days;
 }
 
 /** A UTC day as a short date in the reader's words, in UTC so a western reader's "Nov 30" stays Nov 30. */
@@ -154,7 +128,7 @@ export function perDay<T>(
   days: string[],
   series: readonly string[],
   value: (row: T) => { day: string; key: string; count: number }[],
-): Record<string, string | number>[] {
+): BarPoint[] {
   const byDay = new Map(days.map((day) => [day, Object.fromEntries(series.map((key) => [key, 0])) as Record<string, number>]));
   for (const row of rows) {
     for (const { day, key, count } of value(row)) {
@@ -165,12 +139,19 @@ export function perDay<T>(
   return days.map((day) => ({ day, label: dayLabel(day), ...byDay.get(day) }));
 }
 
+/** Why a question went unanswered, as the Unanswered screen's rows badge it. */
+function ReasonBadge({ reason }: { reason: string }): ReactElement {
+  if (!isReason(reason)) return <StatusBadge label={reasonLabel(reason)} tone="info" />;
+  const entry = REASONS[reason];
+  return <StatusBadge label={entry.label} tone={entry.tone} icon={entry.icon} />;
+}
+
 function Overview({ tools }: { tools: ReadonlySet<string> }): ReactElement {
   const has = (name: string) => tools.has(name);
   const time = useTimeWindow({ defaultRange: '7d', ranges: OVERVIEW_RANGES });
   const counted = has('call_totals');
   const unansweredCounted = has('unanswered_totals');
-  const days = daysOf(time.from, time.to);
+  const days = utcDays(time.from, time.to);
 
   // Calls: one count per day is the figure and the chart.
   const callsByDay = useToolCall<{ totals: CallTotal[] }>(
@@ -311,20 +292,7 @@ function Overview({ tools }: { tools: ReadonlySet<string> }): ReactElement {
 
 /* ------------------------------------------------------------------ chart */
 
-const CALL_SERIES = ['ok', 'refused', 'error'] as const;
-const CALL_CONFIG = {
-  ok: { label: 'Answered', color: 'var(--chart-1)' },
-  refused: { label: 'Refused', color: 'var(--chart-4)' },
-  error: { label: 'Failed', color: 'var(--destructive)' },
-} satisfies ChartConfig;
-
-const REASON_SERIES = ['no_knowledge', 'no_data', 'not_permitted', 'unclear'] as const;
-const REASON_CONFIG = {
-  no_knowledge: { label: REASON_LABELS.no_knowledge, color: 'var(--chart-1)' },
-  no_data: { label: REASON_LABELS.no_data, color: 'var(--chart-4)' },
-  not_permitted: { label: REASON_LABELS.not_permitted, color: 'var(--destructive)' },
-  unclear: { label: REASON_LABELS.unclear, color: 'var(--chart-3)' },
-} satisfies ChartConfig;
+const OUTCOME_KEYS = OUTCOME_SERIES.map((entry) => entry.key);
 
 /** The chart card's frame: workspace-2's daily-usage card, its head a `heading-sm` title and a muted line. */
 function ChartCard({
@@ -354,64 +322,6 @@ function ChartCard({
   );
 }
 
-/** A day's bars stacked by series, the way the Numbers chart draws them. */
-function StackedDays({
-  data,
-  config,
-  series,
-}: {
-  data: Record<string, string | number>[];
-  config: ChartConfig;
-  series: readonly string[];
-}): ReactElement {
-  return (
-    <>
-      <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm" aria-label="Series">
-        {series.map((key) => (
-          <li key={key} className="flex items-center gap-2">
-            <span
-              aria-hidden="true"
-              className="size-2.5 rounded-[3px] ring-1 ring-foreground/10"
-              style={{ backgroundColor: config[key]?.color }}
-            />
-            {config[key]?.label}
-            <span className="text-muted-foreground tabular-nums">
-              {formatNumber(data.reduce((sum, row) => sum + Number(row[key] ?? 0), 0))}
-            </span>
-          </li>
-        ))}
-      </ul>
-      <ChartContainer config={config} className="aspect-auto h-56 w-full" initialDimension={{ width: 560, height: 224 }}>
-        <BarChart data={data} margin={{ top: 4, right: 0, bottom: 0, left: 0 }} barCategoryGap={2}>
-          <CartesianGrid vertical={false} />
-          <XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8} minTickGap={16} />
-          <YAxis
-            tickLine={false}
-            axisLine={false}
-            width={40}
-            tickCount={4}
-            allowDecimals={false}
-            tickFormatter={(value: number) => formatNumber(value)}
-          />
-          <ChartTooltip cursor={{ fill: 'var(--muted)', opacity: 0.6 }} content={<ChartTooltipContent indicator="dot" />} />
-          {series.map((key, index) => (
-            <Bar
-              key={key}
-              dataKey={key}
-              stackId="days"
-              fill={`var(--color-${key})`}
-              stroke="var(--card)"
-              strokeWidth={1.5}
-              radius={index === series.length - 1 ? [4, 4, 0, 0] : 0}
-              isAnimationActive={false}
-            />
-          ))}
-        </BarChart>
-      </ChartContainer>
-    </>
-  );
-}
-
 function CallsChart({
   state,
   days,
@@ -433,11 +343,10 @@ function CallsChart({
       ) : state.status !== 'ready' ? (
         <Skeleton className="h-64 w-full" />
       ) : (
-        <StackedDays
-          config={CALL_CONFIG}
-          series={CALL_SERIES}
-          data={perDay(state.data.totals, days, CALL_SERIES, (row) =>
-            CALL_SERIES.map((key) => ({ day: String(row.day ?? ''), key, count: Number(row[key] ?? 0) })),
+        <StackedBars
+          series={OUTCOME_SERIES}
+          points={perDay(state.data.totals, days, OUTCOME_KEYS, (row) =>
+            OUTCOME_KEYS.map((key) => ({ day: String(row.day ?? ''), key, count: Number(row[key] ?? 0) })),
           )}
         />
       )}
@@ -466,10 +375,9 @@ function UnansweredChart({
       ) : state.status !== 'ready' ? (
         <Skeleton className="h-64 w-full" />
       ) : (
-        <StackedDays
-          config={REASON_CONFIG}
+        <StackedBars
           series={REASON_SERIES}
-          data={perDay(state.data.totals, days, REASON_SERIES, (row) => [
+          points={perDay(state.data.totals, days, REASON_ORDER, (row) => [
             { day: String(row.day ?? ''), key: row.reason, count: row.questions },
           ])}
         />
@@ -604,8 +512,7 @@ function LatestUnanswered({ state, range }: { state: ToolCall<{ questions: Quest
                 >
                   <span className="line-clamp-2 text-sm text-pretty">{question.question}</span>
                   <span className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
-                    {reasonLabel(question.reason)}
-                    <span aria-hidden="true">·</span>
+                    <ReasonBadge reason={question.reason} />
                     <When value={question.asked_at} style="relative" />
                   </span>
                 </TextLink>

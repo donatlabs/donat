@@ -3,7 +3,8 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router';
 import { SidebarProvider } from '@/components/ui/sidebar';
 import { AgentNav } from './agent';
-import { OverviewScreen, daysOf, perDay } from './agent-overview';
+import { OverviewScreen, perDay } from './agent-overview';
+import { utcDays } from './stacked-bars';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -129,7 +130,7 @@ describe('OverviewScreen', () => {
     stubMcp({ tools: MANAGER, calls: answers });
     overview();
     const chart = await screen.findByTestId('overview-chart');
-    await waitFor(() => expect(within(chart).getByRole('list', { name: 'Series' }).textContent).toBe('Answered9Refused2Failed1'));
+    await waitFor(() => expect(within(chart).getByRole('group', { name: 'Show series' }).textContent).toBe('Answered9Refused2Failed1'));
   });
 
   it('lists the most used tools, each a link to its calls', async () => {
@@ -148,6 +149,8 @@ describe('OverviewScreen', () => {
     const link = within(list).getByRole('link', { name: /cheapest for cat food/ });
     expect(link.getAttribute('href')).toBe('/agent/unanswered?range=7d&question=q1');
     expect(link.textContent).toContain('No data');
+    // The Unanswered screen's badge for the reason, its icon with it (`unanswered-reasons.ts`).
+    expect(link.querySelector('[data-slot="badge"] svg.lucide-database')).not.toBeNull();
   });
 
   it('asks every card again for another window, kept in the URL', async () => {
@@ -236,7 +239,7 @@ describe('OverviewScreen', () => {
     overview();
     const chart = await screen.findByTestId('overview-chart');
     expect(chart.textContent).toContain('Unanswered per day');
-    await waitFor(() => expect(within(chart).getByRole('list', { name: 'Series' }).textContent).toContain('No data3'));
+    await waitFor(() => expect(within(chart).getByRole('group', { name: 'Show series' }).textContent).toContain('No data3'));
     expect(callsOf(sent, 'unanswered_totals')).toHaveLength(1);
     expect(callsOf(sent, 'unanswered_totals')[0]?.arguments?.by).toEqual(['day', 'reason']);
     await waitFor(() => expect(tiles()[0]!.textContent).toBe('Unanswered3Most: No data'));
@@ -277,8 +280,8 @@ describe('OverviewScreen', () => {
 });
 
 describe('the overview’s days', () => {
-  it('lists every UTC day a window covers, and no day it only touches at its end', () => {
-    expect(daysOf('2026-11-23T10:01:00.000Z', '2026-11-30T10:01:00.000Z')).toEqual([
+  it('charts every UTC day a window covers, and no day it only touches at its end (the shared days of `stacked-bars`)', () => {
+    expect(utcDays('2026-11-23T10:01:00.000Z', '2026-11-30T10:01:00.000Z')).toEqual([
       '2026-11-23',
       '2026-11-24',
       '2026-11-25',
@@ -288,8 +291,8 @@ describe('the overview’s days', () => {
       '2026-11-29',
       '2026-11-30',
     ]);
-    expect(daysOf('2026-11-29T00:00:00.000Z', '2026-11-30T00:00:00.000Z')).toEqual(['2026-11-29']);
-    expect(daysOf(undefined, '2026-11-30T00:00:00.000Z')).toEqual([]);
+    expect(utcDays('2026-11-29T00:00:00.000Z', '2026-11-30T00:00:00.000Z')).toEqual(['2026-11-29']);
+    expect(utcDays(undefined, '2026-11-30T00:00:00.000Z')).toEqual([]);
   });
 
   it('gives a day the engine counted nothing on its zeros', () => {

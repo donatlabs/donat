@@ -1,6 +1,9 @@
 import { useState } from 'react';
+import { CheckIcon, CircleAlertIcon, ShieldXIcon, type LucideIcon } from 'lucide-react';
+import type { StatusTone } from '../stands/types';
 import { useToolCall } from './agent';
 import { formatNumber } from './format';
+import type { BarSeries } from './stacked-bars';
 
 /**
  * How calls actually went, read from the journal: what the Servers and
@@ -28,6 +31,26 @@ export interface JournalledCall {
   status: 'ok' | 'refused' | 'error';
   error_code: string | null;
 }
+
+/**
+ * How a call ended: the one map its badge, its filter, its tile and its bars
+ * are drawn from — on the Calls screen, the agent overview, a person's calls
+ * and wherever else a call's outcome is said. Not a screen: agent screens do
+ * not import one another (`src/design-system.test.ts`).
+ */
+export const CALL_STATUS: Record<JournalledCall['status'], { label: string; tone: StatusTone; icon: LucideIcon }> = {
+  ok: { label: 'Answered', tone: 'positive', icon: CheckIcon },
+  // Turned down, not pending and not broken: a shield, in the muted tone.
+  refused: { label: 'Refused', tone: 'neutral', icon: ShieldXIcon },
+  error: { label: 'Failed', tone: 'negative', icon: CircleAlertIcon },
+};
+
+/** Each outcome's bars in a daily chart, in the outcome's order and a colour of the system's. */
+export const OUTCOME_SERIES: BarSeries[] = [
+  { key: 'ok', label: CALL_STATUS.ok.label, color: 'var(--chart-2)' },
+  { key: 'refused', label: CALL_STATUS.refused.label, color: 'var(--chart-4)' },
+  { key: 'error', label: CALL_STATUS.error.label, color: 'var(--destructive)' },
+];
 
 /** The days a "recent" count looks back. */
 export const WEEK_DAYS = 7;
@@ -93,12 +116,4 @@ const OUTCOME_WORDS: Record<string, string> = {
 export function outcomeWords(code: string | null | undefined): string {
   if (!code) return 'Failed without a code';
   return OUTCOME_WORDS[code] ?? code;
-}
-
-/**
- * The Calls screen, filtered to one tool as the journal names it — a
- * published MCP tool, or a REST operation such as `scim POST /Users`.
- */
-export function callsHref(tool: string): string {
-  return `/agent/calls?${new URLSearchParams({ tool }).toString()}`;
 }

@@ -24,8 +24,8 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '@/auth/auth-context';
 import { GRAPHQL_URL } from '@/env';
 import { USERS_TABLE } from '@/stands/people';
-import { StatTiles, useAgentTools, useToolCall, type StatTile } from './agent';
-import { callsHref, MONTH_DAYS, useTotalsByTool, useWindowStart, type CallTotal } from './call-outcomes';
+import { StatTiles, callsLink, useAgentTools, useToolCall, type StatTile } from './agent';
+import { MONTH_DAYS, useTotalsByTool, useWindowStart, type CallTotal } from './call-outcomes';
 import { DeclaredIn } from './declared';
 import { formatNumber } from './format';
 import { CopyField, CopyableValue } from './ids';
@@ -33,6 +33,7 @@ import { TextLink } from './link';
 import { Page, PageHeader, SectionCard } from './page';
 import { StatusBadge, YesNoBadge } from './presentation';
 import { useRefreshable } from './refresh';
+import { withFacet } from './resource-list';
 import { filteredListHref } from './resource-show';
 import { Steps } from './settings-parts';
 import { ErrorState, RetryButton } from './states';
@@ -407,7 +408,7 @@ function Activity(): ReactElement | null {
                     </TableCell>
                     {canListCalls ? (
                       <TableCell className="pr-4 text-right">
-                        <TextLink to={callsHref(tool)} className="text-xs" data-testid="provisioning-activity-calls">
+                        <TextLink to={callsLink({ tool })} className="text-xs" data-testid="provisioning-activity-calls">
                           Calls
                         </TextLink>
                       </TableCell>
@@ -633,9 +634,14 @@ function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
 /** Where the people screens list people: the `users` resource of `stands/people.ts`. */
 const USERS_LIST = '/users';
 
-/** The Users list showing only the people who have `role`, in the list's own address state. */
+/**
+ * The Users list showing only the people who have `role`, in the list's own
+ * address state — written as its Role facet writes a pick (`withFacet`), so
+ * the list opens with that role ticked in the facet, not only filtered.
+ */
 export function usersWithRole(role: string): string {
-  return filteredListHref(USERS_LIST, 'users', { field: 'user_role', op: 'eq', value: role } as never);
+  const [filter] = withFacet([], 'user_role', [role]);
+  return filteredListHref(USERS_LIST, 'users', filter!);
 }
 
 /**

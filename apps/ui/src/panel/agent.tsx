@@ -817,16 +817,21 @@ export function CopyLinkButton({ link, label = 'Copy link' }: { link: string; la
   );
 }
 
+/** What the Calls screen can be narrowed to from its address: the engine's `list_calls` filters, and a window. */
+export type CallsFilter = Partial<Record<'tool' | 'subject' | 'role' | 'surface' | 'status' | 'range' | 'from' | 'to', string>>;
+
 /**
- * The address of the Calls screen narrowed to one tool or one person
- * (`/agent/calls?tool=…`, `?subject=…`), with an optional window.
+ * The address of the Calls screen narrowed by `filter` — the one way every
+ * screen links into it (`/agent/calls?tool=…`, `?subject=…&tool=…`), each
+ * parameter named as the engine's argument and as the screen reads it back
+ * (`useUrlFilters` in `agent-journal.tsx`). Parameters keep the order they are
+ * given in; empty ones are left out.
  */
-export function callsLink(filter: { tool?: string; subject?: string; range?: string }): string {
+export function callsLink(filter: CallsFilter): string {
   const search = new URLSearchParams();
-  if (filter.tool) search.set('tool', filter.tool);
-  if (filter.subject) search.set('subject', filter.subject);
-  if (filter.range) search.set('range', filter.range);
-  return `/agent/calls?${search.toString()}`;
+  for (const [key, value] of Object.entries(filter)) if (value) search.set(key, value);
+  const text = search.toString();
+  return text ? `/agent/calls?${text}` : '/agent/calls';
 }
 
 /** The Knowledge screen asking the engine what an agent would be given for `question`. */

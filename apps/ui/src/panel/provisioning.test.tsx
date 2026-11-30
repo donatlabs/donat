@@ -269,7 +269,8 @@ describe('ProvisioningScreen', () => {
       resource: 'users',
       defaults: { filters: [], sort: [], page: 1, pageSize: 10, search: '', visibleColumns: null },
     });
-    expect(state.filters).toEqual([{ field: 'user_role', op: 'eq', value: 'engineer' }]);
+    // The Users list's own Role facet form, so the facet shows the role picked.
+    expect(state.filters).toEqual([{ field: 'user_role', op: 'in', value: ['engineer'] }]);
     expect(links[0]!.getAttribute('href')).toBe(usersWithRole('engineer'));
   });
 

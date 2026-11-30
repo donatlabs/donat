@@ -1,15 +1,15 @@
 import { useState, type ReactElement } from 'react';
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
 import { ChevronRightIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart';
 import { Skeleton } from '@/components/ui/skeleton';
-import { OperationName, StatTiles, ToolName, useAgentTools, useToolCall, type StatTile } from './agent';
-import { STATUS, formatDuration, overall, utcDay } from './agent-journal';
+import { OperationName, StatTiles, ToolName, callsLink, useAgentTools, useToolCall, type StatTile } from './agent';
+import { formatDuration, overall, utcDay } from './agent-journal';
+import { CALL_STATUS as STATUS } from './call-outcomes';
 import { formatNumber } from './format';
 import { ButtonLink } from './link';
 import { StatusBadge } from './presentation';
+import { StackedBars, utcDays, type BarSeries } from './stacked-bars';
 import { ErrorState, RetryButton } from './states';
 import { BreakdownTable, DataTable, ShareBar, type BreakdownColumn, type Column } from './table';
 import { RangeSelect, useTimeWindow, windowEnd, windowStart } from './time-window';
@@ -47,13 +47,6 @@ interface Total {
   [key: string]: unknown;
 }
 
-/** Where the Calls screen opens filtered to one person, and to one of their tools. */
-export function callsHref(subject: string, tool?: string): string {
-  const params = new URLSearchParams({ subject });
-  if (tool) params.set('tool', tool);
-  return `/agent/calls?${params.toString()}`;
-}
-
 /**
  * What the role may read of the journal about other people: `calls` — every
  * call, not only its own, so the Calls screen filtered to a person shows
@@ -69,19 +62,6 @@ export function useSharedJournal(enabled: boolean): { calls: boolean; totals: bo
   return { calls: shared, totals: shared && Boolean(offered?.has('call_totals')) };
 }
 
-/** The UTC days from `from` to `to`, oldest first, as the engine names a `day` group. */
-export function utcDays(from: string, to: string): string[] {
-  const days: string[] = [];
-  const start = new Date(from);
-  const day = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
-  const end = new Date(to).getTime();
-  while (day.getTime() < end && days.length < 400) {
-    days.push(day.toISOString().split('T')[0]!);
-    day.setUTCDate(day.getUTCDate() + 1);
-  }
-  return days;
-}
-
 /**
  * Calls per UTC day for the chart: every day of the window, a day with none
  * at zero, so a quiet day is a gap and not a day left out. With no start
@@ -93,7 +73,8 @@ export function perDay(totals: Total[], from: string | undefined, to: string): {
   return days.map((day) => ({ day, label: utcDay(`${day}T00:00:00Z`), calls: counted.get(day) ?? 0 }));
 }
 
-const CHART: ChartConfig = { calls: { label: 'Calls', color: 'var(--chart-1)' } };
+/** One series, the calls: drawn as every other daily chart of calls is. */
+const CALLS_SERIES: BarSeries[] = [{ key: 'calls', label: 'Calls', color: 'var(--chart-1)' }];
 
 function share(part: number, whole: number): string {
   return whole ? `${Math.round((part / whole) * 100)}% of calls` : '–';
@@ -134,7 +115,7 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
             variant="ghost"
             size="sm"
             className="-ml-2 max-w-full justify-start"
-            to={callsHref(subject, String(row.tool))}
+            to={callsLink({ subject, tool: String(row.tool) })}
             aria-label={`Calls of ${String(row.tool)}`}
           >
             <span className="min-w-0 truncate font-mono">{String(row.tool)}</span>
@@ -205,7 +186,7 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
         </p>
         <div className="flex shrink-0 gap-2">
           <RangeSelect value={time.range} onChange={time.setRange} testId="subject-calls-range" />
-          <ButtonLink variant="outline" to={callsHref(subject)} data-testid="subject-calls-all">
+          <ButtonLink variant="outline" to={callsLink({ subject })} data-testid="subject-calls-all">
             View all
             <ChevronRightIcon data-icon="inline-end" />
           </ButtonLink>
@@ -241,27 +222,7 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
                   No calls in this window.
                 </p>
               ) : (
-                <ChartContainer
-                  config={CHART}
-                  className="aspect-auto h-56 w-full"
-                  initialDimension={{ width: 560, height: 224 }}
-                  data-testid="subject-calls-chart"
-                >
-                  <BarChart data={chart} margin={{ top: 4, right: 0, bottom: 0, left: 0 }} barCategoryGap={2}>
-                    <CartesianGrid vertical={false} />
-                    <XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8} minTickGap={16} />
-                    <YAxis
-                      tickLine={false}
-                      axisLine={false}
-                      width={40}
-                      tickCount={4}
-                      allowDecimals={false}
-                      tickFormatter={(value: number) => formatNumber(value)}
-                    />
-                    <ChartTooltip cursor={{ fill: 'var(--muted)', opacity: 0.6 }} content={<ChartTooltipContent indicator="dot" />} />
-                    <Bar dataKey="calls" fill="var(--color-calls)" radius={[4, 4, 0, 0]} isAnimationActive={false} />
-                  </BarChart>
-                </ChartContainer>
+                <StackedBars points={chart} series={CALLS_SERIES} testId="subject-calls-chart" />
               )}
             </CardContent>
           </Card>
@@ -279,7 +240,7 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
               <h2 id="subject-calls-newest" className="mb-0 heading-sm">
                 Newest calls
               </h2>
-              <ButtonLink variant="ghost" size="sm" to={callsHref(subject)}>
+              <ButtonLink variant="ghost" size="sm" to={callsLink({ subject })}>
                 View all
               </ButtonLink>
             </div>

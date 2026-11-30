@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -74,6 +75,41 @@ export function useInspectorItem(param = 'item'): {
     [param, setSearch],
   );
   return { item, open, close };
+}
+
+/**
+ * While an item is open, `j` opens the next of `ids` and `k` the previous one
+ * — the request drawer's keys in the reference queue (spec X3), so a journal
+ * or an inbox is read one item after another without the mouse. `ids` is the
+ * order the list shows, less whatever may no longer be opened (a call just
+ * decided). Nothing happens at either end, with a modifier held, while a
+ * field, a menu or a confirmation has the keyboard, or when nothing is open.
+ */
+export function useStepThrough(ids: readonly string[], openId: string | null, open: (id: string) => void): void {
+  const order = ids.join('\n');
+  useEffect(() => {
+    if (!openId) return;
+    const list = order ? order.split('\n') : [];
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key !== 'j' && event.key !== 'k') return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest?.(
+          'input, textarea, select, [contenteditable="true"], [role="listbox"], [role="menu"], [data-slot="dialog-content"], [data-slot="alert-dialog-content"]',
+        )
+      ) {
+        return;
+      }
+      const index = list.indexOf(openId);
+      const next = index < 0 ? undefined : list[index + (event.key === 'j' ? 1 : -1)];
+      if (!next) return;
+      event.preventDefault();
+      open(next);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openId, order, open]);
 }
 
 /**

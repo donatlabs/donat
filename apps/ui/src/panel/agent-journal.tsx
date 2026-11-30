@@ -1,12 +1,11 @@
 import { useState, type ReactElement, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import { CheckIcon, ChevronRightIcon, CircleAlertIcon, LockIcon, ScrollTextIcon, ShieldXIcon, type LucideIcon } from 'lucide-react';
+import { ChevronRightIcon, LockIcon, ScrollTextIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
-import type { StatusTone } from '../stands/types';
 import {
   AgentGate,
   ReadOnlyNote,
@@ -20,6 +19,7 @@ import {
   type StatTile,
   type ToolCall,
 } from './agent';
+import { CALL_STATUS as STATUS, OUTCOME_SERIES } from './call-outcomes';
 import { FilterChips, FilterLink, FiltersSheet, searchWith, useUrlFilters, type FilterField } from './filters';
 import { formatNumber, formatRelative, toDate } from './format';
 import { IdValue } from './ids';
@@ -30,7 +30,7 @@ import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './page
 import { PersonCell } from './person';
 import { StatusBadge } from './presentation';
 import { EmptyState, ErrorState, RetryButton } from './states';
-import { StackedBars, utcDays, type BarPoint, type BarSeries } from './stacked-bars';
+import { StackedBars, utcDays, type BarPoint } from './stacked-bars';
 import { BreakdownTable, DataTable, ShareBar, type BreakdownColumn, type Column } from './table';
 import { ALL_KEPT, EXACT, RANGES, RangeSelect, useTimeWindow, type RangeOption, type TimeWindow } from './time-window';
 import { When } from './when';
@@ -107,13 +107,6 @@ interface Journal {
   tenanted: boolean;
 }
 
-/** How a call ended: the one map its badge, its filter and its tile are drawn from. */
-export const STATUS: Record<Call['status'], { label: string; tone: StatusTone; icon: LucideIcon }> = {
-  ok: { label: 'Answered', tone: 'positive', icon: CheckIcon },
-  // Turned down, not pending and not broken: a shield, in the muted tone.
-  refused: { label: 'Refused', tone: 'neutral', icon: ShieldXIcon },
-  error: { label: 'Failed', tone: 'negative', icon: CircleAlertIcon },
-};
 
 function CallStatus({ status }: { status: Call['status'] }): ReactElement {
   const entry = STATUS[status] ?? STATUS.error;
@@ -615,12 +608,6 @@ const GROUPINGS = [
 /** The `list_calls` filter a group of each fixed grouping narrows the list to. */
 const GROUP_FILTER: Record<string, string> = { tool: 'tool', person: 'subject', role: 'role', surface: 'surface' };
 
-/** One outcome's series in the daily chart, in the outcome's order and a colour of the system's. */
-const OUTCOME_SERIES: BarSeries[] = [
-  { key: 'ok', label: STATUS.ok.label, color: 'var(--chart-2)' },
-  { key: 'refused', label: STATUS.refused.label, color: 'var(--chart-4)' },
-  { key: 'error', label: STATUS.error.label, color: 'var(--destructive)' },
-];
 
 function share(part: number, whole: number): string {
   return whole ? `${Math.round((part / whole) * 100)}% of calls` : '–';

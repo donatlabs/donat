@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router';
-import { JournalScreen, STATUS, filterArguments, formatDuration, groupFilter, outcomesPerDay, overall, utcDay } from './agent-journal';
+import { CALL_STATUS as STATUS } from './call-outcomes';
+import { JournalScreen, filterArguments, formatDuration, groupFilter, outcomesPerDay, overall, utcDay } from './agent-journal';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 import { RefreshProvider, createRefreshBus } from './refresh';
 

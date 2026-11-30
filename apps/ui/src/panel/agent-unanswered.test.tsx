@@ -3,7 +3,8 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { useLocation } from 'react-router';
 import { SidebarProvider } from '@/components/ui/sidebar';
 import { AgentNav } from './agent';
-import { REASONS, UnansweredScreen, aroundThen, countsByReason, reasonsPerDay } from './agent-unanswered';
+import { UnansweredScreen, aroundThen, countsByReason, reasonsPerDay } from './agent-unanswered';
+import { REASONS } from './unanswered-reasons';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**

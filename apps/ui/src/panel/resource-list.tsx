@@ -61,7 +61,7 @@ import {
 } from './actions';
 import { FieldValue } from './field-value';
 import { formatNumber, formatWhen, toDate } from './format';
-import { FactList, Inspector, InspectorLayout, useInspectorItem, type Fact } from './inspector';
+import { FactList, Inspector, InspectorLayout, useInspectorItem, useStepThrough, type Fact } from './inspector';
 import { ButtonLink, TextLink } from './link';
 import { Page, PageHeader } from './page';
 import { Pager } from './pager';
@@ -86,7 +86,8 @@ import {
 } from './resource-meta';
 import { filteredListHref } from './resource-show';
 import { EmptyState, ErrorState, RetryButton } from './states';
-import { callsHref, useSharedJournal } from './subject-calls';
+import { callsLink } from './agent';
+import { useSharedJournal } from './subject-calls';
 import { DataTable, type Column } from './table';
 import { RangeSelect, type RangeOption } from './time-window';
 import { When } from './when';
@@ -1133,7 +1134,7 @@ function RowMenu({
         {editHref ? <DropdownMenuItem render={<Link to={editHref} />}>Edit</DropdownMenuItem> : null}
         {copyId ? <CopyIdMenuItem value={id} label={copyIdLabel(keyField(list.def)?.label)} /> : null}
         {calls ? (
-          <DropdownMenuItem render={<Link to={callsHref(id)} />} data-testid="row-calls">
+          <DropdownMenuItem render={<Link to={callsLink({ subject: id })} />} data-testid="row-calls">
             <ScrollTextIcon />
             Calls
           </DropdownMenuItem>
@@ -1531,24 +1532,11 @@ function ActivityBody({
   const inspecting = Boolean(presentation.inspect);
   const inspected = useInspectorItem(presentation.inspect ?? 'item');
   const openId = inspecting ? inspected.item : null;
-  const rows = list.rows;
-  const { open: openEntry } = inspected;
-  useEffect(() => {
-    if (!openId) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key !== 'j' && event.key !== 'k') return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest?.('input, textarea, select, [contenteditable="true"], [role="listbox"], [role="menu"]')) return;
-      const index = rows.findIndex((row) => String(row.id) === openId);
-      const next = index < 0 ? undefined : rows[index + (event.key === 'j' ? 1 : -1)];
-      if (!next) return;
-      event.preventDefault();
-      openEntry(String(next.id));
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [openId, rows, openEntry]);
+  useStepThrough(
+    list.rows.map((row) => String(row.id)),
+    openId,
+    inspected.open,
+  );
 
   const empty = emptyList(list, plural, plural, presentation);
   if (empty) return empty;

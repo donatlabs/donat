@@ -1,20 +1,10 @@
 import { useState, type ReactElement } from 'react';
 import { Link } from 'react-router';
-import {
-  BookOpenIcon,
-  BookXIcon,
-  CircleHelpIcon,
-  DatabaseIcon,
-  MessageCircleQuestionIcon,
-  ScrollTextIcon,
-  ShieldXIcon,
-  type LucideIcon,
-} from 'lucide-react';
+import { BookOpenIcon, BookXIcon, MessageCircleQuestionIcon, ScrollTextIcon } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import type { StatusTone } from '../stands/types';
 import { AGENT_SCREENS, AgentGate, ScopeBadge, StatTiles, ToolName, useSessionTenanted, useToolCall, type StatTile } from './agent';
 import { FilterChips, filteredHref, useUrlFilters } from './filters';
 import { formatNumber, formatRelative, toDate } from './format';
@@ -26,9 +16,10 @@ import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './page
 import { PersonCell } from './person';
 import { StatusBadge } from './presentation';
 import { EmptyState, ErrorState, RetryButton } from './states';
-import { StackedBars, utcDays, type BarPoint, type BarSeries } from './stacked-bars';
+import { StackedBars, utcDays, type BarPoint } from './stacked-bars';
 import { BreakdownTable, DataTable, ShareBar, type BreakdownColumn, type Column } from './table';
 import { ALL_KEPT, RangeSelect, useTimeWindow, type TimeWindow } from './time-window';
+import { REASONS, REASON_ORDER, REASON_SERIES, type Reason } from './unanswered-reasons';
 import { When } from './when';
 
 /**
@@ -73,8 +64,6 @@ const DESCRIPTION =
 const PAGE = 25;
 const ALL = '__all__';
 
-export type Reason = 'no_knowledge' | 'no_data' | 'not_permitted' | 'unclear';
-
 interface Question {
   id: string;
   asked_at: string;
@@ -89,28 +78,6 @@ interface ReasonTotal {
   reason: Reason;
   questions: number;
 }
-
-/**
- * Each reason as a person reads it, with what the owner can do about it: the
- * one map the tiles, the filter, the row badges and the inspector are drawn
- * from. A reason is a fact, not a state: an outline badge with its own icon,
- * and only a missing permission in the destructive tone.
- */
-export const REASONS: Record<Reason, { label: string; note: string; tone: StatusTone; icon: LucideIcon }> = {
-  no_knowledge: { label: 'No knowledge', note: 'add a rule or a worked example', tone: 'info', icon: BookXIcon },
-  no_data: { label: 'No data', note: 'publish a tool or a number', tone: 'info', icon: DatabaseIcon },
-  not_permitted: { label: 'Not permitted', note: 'review the role’s permissions', tone: 'negative', icon: ShieldXIcon },
-  unclear: { label: 'Unclear', note: 'the question could not be understood', tone: 'info', icon: CircleHelpIcon },
-};
-
-const REASON_ORDER: Reason[] = ['no_knowledge', 'no_data', 'not_permitted', 'unclear'];
-
-/** Each reason's bars in the daily chart: the system's chart colours, a missing permission in the destructive one. */
-const REASON_SERIES: BarSeries[] = REASON_ORDER.map((reason, index) => ({
-  key: reason,
-  label: REASONS[reason].label,
-  color: reason === 'not_permitted' ? 'var(--destructive)' : `var(--chart-${index + 1})`,
-}));
 
 const REASON_FILTER = [{ value: ALL, label: 'Any reason' }, ...REASON_ORDER.map((reason) => ({ value: reason, label: REASONS[reason].label }))];
 
