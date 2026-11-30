@@ -411,6 +411,9 @@ describe('a question kept in the URL', () => {
     );
     await waitFor(() => expect(info).toHaveBeenCalledWith('That cube is not offered to your role', expect.any(String)));
     await waitFor(() => expect(at).toBe('/'));
+    await screen.findByTestId('numbers-tiles');
+    // Said once: its member `total` is not reported again as missing from the first cube.
+    expect(info).toHaveBeenCalledTimes(1);
     info.mockRestore();
   });
 
@@ -477,8 +480,11 @@ describe('a question kept in the URL', () => {
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
     stubMcp({ tools: METRICS, calls: answers });
     renderAgent(<NumbersScreen />, '/?range=30d&by=');
-    fireEvent.click(await screen.findByTestId('numbers-copy-link'));
+    const button = await screen.findByTestId('numbers-copy-link');
+    fireEvent.click(button);
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/?range=30d&by=`));
+    // The shared copy button: it says so on itself, as every copy in the panel does.
+    await waitFor(() => expect(button.textContent).toContain('Copied'));
   });
 });
 

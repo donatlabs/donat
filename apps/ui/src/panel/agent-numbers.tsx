@@ -20,6 +20,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { AgentGate, ScopeBadge, ScreenSkeleton, StatTiles, useToolCall, type ToolCall } from './agent';
 import { FilterChips } from './filters';
 import { formatNumber as formatFigure } from './format';
+import { CopyButton } from './ids';
 import { notify } from './notify';
 import { Page, PageHeader } from './page';
 import { Sparkline, StackedBars, chartColor, type BarPoint, type BarSeries } from './stacked-bars';
@@ -294,27 +295,18 @@ export function NumbersScreen(): ReactElement {
   );
 }
 
-/** "Copy link": the page as it is asked, to share. */
+/** "Copy link": the page as it is asked, to share — the shared copy button, with its words. */
 function CopyLinkButton(): ReactElement {
   const location = useLocation();
   const href = useHref({ pathname: location.pathname, search: location.search });
   return (
-    <Button
-      variant="outline"
-      data-testid="numbers-copy-link"
-      onClick={async () => {
-        const link = new URL(href, window.location.origin).toString();
-        try {
-          await navigator.clipboard.writeText(link);
-          notify.success('Link copied', 'It opens these numbers, asked the same way.');
-        } catch {
-          notify.info('Copy this', link);
-        }
-      }}
-    >
-      <LinkIcon data-icon="inline-start" />
-      Copy link
-    </Button>
+    <CopyButton
+      value={new URL(href, window.location.origin).toString()}
+      text="Copy link"
+      label="Copy a link that opens these numbers, asked the same way"
+      icon={LinkIcon}
+      testId="numbers-copy-link"
+    />
   );
 }
 
@@ -391,7 +383,10 @@ function Numbers(): ReactElement {
           description={cubes.message}
           action={<RetryButton onRetry={cubes.reload} />}
         />
-      ) : cubes.status !== 'ready' ? (
+      ) : cubes.status !== 'ready' || unknownCube ? (
+        // A link naming a cube the role is not offered: its members mean
+        // nothing in the first cube, so that cube waits until the address is
+        // cleared rather than call them "not offered" a second time.
         <ScreenSkeleton rows={4} />
       ) : !cube ? (
         <EmptyState

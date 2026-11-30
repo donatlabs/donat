@@ -52,8 +52,7 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '../auth/auth-context';
 import { createMcpClient, mcpErrorMessage, type McpClient } from '../data/mcp-client';
 import { useStand } from '../stands/stand-context';
-import { notify } from './notify';
-import { IdValue } from './ids';
+import { CopyButton, IdValue } from './ids';
 import { ButtonLink } from './link';
 import { Page, PageHeader, PageNotice } from './page';
 import { useRefreshable } from './refresh';
@@ -790,30 +789,15 @@ export function CallDialog({
  * toast instead.
  */
 export function CopyLinkButton({ link, label = 'Copy link' }: { link: string; label?: string }): ReactElement {
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  const absolute = new URL(link, window.location.origin).toString();
   return (
-    <Button
-      type="button"
-      variant="outline"
+    <CopyButton
+      value={new URL(link, window.location.origin).toString()}
+      text={label}
+      label="Copy a link to this"
+      icon={Link2Icon}
       size="sm"
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(absolute);
-          setCopied(true);
-          clearTimeout(timer.current);
-          timer.current = setTimeout(() => setCopied(false), 1500);
-        } catch {
-          notify.info('Copy this', absolute);
-        }
-      }}
-      data-testid="copy-link"
-    >
-      <Link2Icon data-icon="inline-start" />
-      {copied ? 'Copied' : label}
-    </Button>
+      testId="copy-link"
+    />
   );
 }
 

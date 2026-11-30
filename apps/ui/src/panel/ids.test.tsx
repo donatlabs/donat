@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { COPIED_FOR_MS, CopyableValue, IdValue, MASK, SecretValue, Unbroken } from './ids';
+import { COPIED_FOR_MS, CopyButton, CopyableValue, IdValue, MASK, SecretValue, Unbroken } from './ids';
 import { notify } from './notify';
 
 /**
@@ -21,6 +21,38 @@ afterEach(() => {
 });
 
 const SUBJECT = 'alice@example.com-0f9c2b1e-7a7d-4d0e';
+
+describe('CopyButton, with words', () => {
+  it('says what it does, copies the whole value, says "Copied" for a moment, and is the same button bare', async () => {
+    vi.useFakeTimers();
+    render(<CopyButton value="https://panel.example/agent/numbers?range=30d" text="Copy link" label="Copy a link" testId="copy" />);
+    const button = screen.getByTestId('copy');
+    expect(button.textContent).toBe('Copy link');
+    // Its words are its name; the longer sentence is its title.
+    expect(button.getAttribute('aria-label')).toBeNull();
+    expect(button.getAttribute('title')).toBe('Copy a link');
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(writeText).toHaveBeenCalledWith('https://panel.example/agent/numbers?range=30d');
+    expect(button.textContent).toContain('Copied');
+    await act(async () => {
+      vi.advanceTimersByTime(COPIED_FOR_MS);
+    });
+    expect(button.textContent).toBe('Copy link');
+  });
+
+  it('says the value in a toast where the page has no clipboard', async () => {
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    const info = vi.spyOn(notify, 'info').mockImplementation(() => {});
+    render(<CopyButton value="https://panel.example/x" text="Copy link" testId="copy" />);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('copy'));
+    });
+    expect(info).toHaveBeenCalledWith('Copy this', 'https://panel.example/x');
+    info.mockRestore();
+  });
+});
 
 describe('IdValue', () => {
   it('keeps the whole value in the page and cuts it with CSS only', () => {
