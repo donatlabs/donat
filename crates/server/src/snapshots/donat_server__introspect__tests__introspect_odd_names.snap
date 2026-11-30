@@ -1,0 +1,12 @@
+---
+source: crates/server/src/introspect.rs
+assertion_line: 1071
+expression: "plans[0].document"
+---
+table:
+  name: Order Line
+  schema: public
+configuration:
+  custom_name: Order_Line
+  custom_column_names:
+    unit price: unit_price_2

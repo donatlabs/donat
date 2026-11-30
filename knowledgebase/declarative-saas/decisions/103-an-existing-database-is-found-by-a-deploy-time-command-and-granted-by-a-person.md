@@ -36,6 +36,22 @@ every relation the source does not yet track:
   plural, and `<name>_by_<columns>` on a clash;
 - the `!include` line in the source's `tables.yaml`.
 
+Each file also carries what the database already says and what a GraphQL
+schema needs:
+- the table's and the columns' comments (`configuration.comment`,
+  `column_config`);
+- a `custom_name` or `custom_column_names` entry for a name a GraphQL schema
+  cannot carry, or for one two tables would share;
+- a `manual_configuration` that names the target table, where one column
+  set points at two tables.
+
+File names are lower-case letters, digits and `_`, unique on disk. The
+command skips the engine's own tables (`refinery_schema_history`),
+partitions, which belong to their parent, and relations an extension owns. A
+tenanted source is told which new tables lack the tenant key before anything
+is written. Everything is decided before the first file is written, and a
+failure takes back what was written.
+
 It writes **no permission**. A tracked table nobody was granted is refused to
 every role, so the command can never make a row visible. Granting is the
 analyst's decision, written by their agent with the test beside it.
@@ -70,6 +86,10 @@ migration and suggests none: a company's database is changed by the company.
   for a database the person connects.
 - Postgres only. MySQL, SQLite and ClickHouse have catalog readers, and each
   joins when someone needs it.
+- The catalog reader now ignores the copies of a foreign key that Postgres
+  keeps on each partition (`conparentid <> 0`). Before this change a key to
+  a partitioned table could resolve to one of its partitions. Every planner
+  that reads foreign keys gains the same fix.
 - Composite foreign keys list their columns in name order, since the catalog
   keys them by name. The engine matches a key by its column set, so the order
   carries no meaning.

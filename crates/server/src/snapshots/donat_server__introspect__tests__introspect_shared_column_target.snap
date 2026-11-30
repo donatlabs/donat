@@ -1,0 +1,17 @@
+---
+source: crates/server/src/introspect.rs
+assertion_line: 1055
+expression: a
+---
+table:
+  name: a
+  schema: public
+array_relationships:
+  - name: cs
+    using:
+      manual_configuration:
+        remote_table:
+          name: c
+          schema: public
+        column_mapping:
+          id: x_id

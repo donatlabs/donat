@@ -1046,6 +1046,16 @@ struct IntrospectArgs {
 }
 
 async fn run_introspect_command(args: &Args, cli: &IntrospectArgs) -> anyhow::Result<()> {
+    // The connection is resolved by loading the directory, which needs the
+    // source's tables file to be where introspect may write it.
+    donat_server::introspect::prepare(&donat_server::introspect::Options {
+        metadata_dir: &cli.metadata_dir,
+        source: &cli.source,
+        database_url: "",
+        schemas: &cli.schemas,
+        summary: cli.summary.as_deref(),
+        check: cli.check,
+    })?;
     let selected =
         resolve_metadata_source(args, cli.metadata_dir.clone(), Some(&cli.source), &|name| {
             std::env::var(name)

@@ -1,0 +1,25 @@
+---
+source: crates/server/src/introspect.rs
+assertion_line: 1053
+expression: c
+---
+table:
+  name: c
+  schema: public
+object_relationships:
+  - name: a
+    using:
+      manual_configuration:
+        remote_table:
+          name: a
+          schema: public
+        column_mapping:
+          x_id: id
+  - name: b
+    using:
+      manual_configuration:
+        remote_table:
+          name: b
+          schema: public
+        column_mapping:
+          x_id: id
