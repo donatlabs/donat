@@ -11,6 +11,7 @@ import {
   FieldLabel,
 } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import { Spinner } from '@/components/ui/spinner';
 import { FormError } from '@/components/auth-card';
 import { RelationPicker } from './relation';
@@ -303,6 +304,21 @@ function FieldInput({
         disabled={disabled}
         invalid={Boolean(error)}
         describedBy={describedBy}
+      />
+    );
+  } else if (field.kind === 'text') {
+    control = (
+      <Textarea
+        id={id}
+        name={field.name}
+        rows={8}
+        className="font-mono text-xs"
+        value={value === undefined || value === null ? '' : String(value)}
+        onChange={(event) => onChange(event.target.value)}
+        disabled={disabled}
+        required={field.required}
+        aria-invalid={Boolean(error) || undefined}
+        aria-describedby={describedBy}
       />
     );
   } else if (field.kind === 'dateTime') {

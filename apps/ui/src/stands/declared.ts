@@ -25,6 +25,12 @@ export interface DeclaredResourceConfig {
   /** Primary key column and its GraphQL type, when not `id: Int`. */
   idField?: string;
   idType?: 'bigint' | 'uuid' | 'Int' | 'String';
+  /**
+   * `false` when the id is unique but not the table's primary key (a
+   * surrogate beside a composite key): a record is then read with a `where`
+   * on it and `limit: 1`, since the engine's `_by_pk` root takes the whole key.
+   */
+  byPk?: false;
   /** The columns, in the order the record page shows them. */
   fields: DeclaredField[];
   /** The list's columns; the first three fields when absent. */
@@ -45,20 +51,49 @@ export interface DeclaredResourceConfig {
   nav?: false;
   /** The role may count these rows (`allow_aggregations`): the aggregate root. */
   aggregate?: string;
+  /**
+   * What the screens do not offer, because the role's permissions do not
+   * allow it (a row only a command writes): no New button, no Edit, no
+   * Delete. The engine would refuse them anyway; offering them is a lie.
+   */
+  operations?: { create?: false; edit?: false; delete?: false };
+  /**
+   * These records are the people a session names (`presentation.subjects`):
+   * a column pointing here is drawn as a person — initials, name and the
+   * `subtitle` field under it — and so is the record itself. One resource of
+   * a stand, at most.
+   */
+  people?: { subtitle?: string };
 }
 
 export interface DeclaredField {
   name: string;
   label: string;
+  /** `text` is a long one — a file, what a check printed — kept with its lines. */
   kind?: 'string' | 'text' | 'number' | 'boolean' | 'dateTime' | 'email';
   /** Shown, never offered for typing: the deployment decides it. */
   readonly?: boolean;
   /** The engine refuses a write without it, so the form does too. */
   required?: boolean;
+  /**
+   * The resource this column points at, declared earlier in the same stand:
+   * drawn by that record's name, with a link to it, instead of its id.
+   */
+  to?: string;
+  /**
+   * The values a text column holds, each in words: an event's
+   * `release_published` read as "Published a release". A value not listed
+   * is shown as it is.
+   */
+  options?: Record<string, string>;
 }
 
-/** What is wrong with one declaration, in a sentence; `null` when nothing is. */
-export function declaredResourceProblem(config: unknown): string | null {
+/**
+ * What is wrong with one declaration, in a sentence; `null` when nothing is.
+ * `earlier` names the resources declared before it, the only ones a column
+ * may point at: a relation resolves against a resource already registered.
+ */
+export function declaredResourceProblem(config: unknown, earlier: readonly string[] = []): string | null {
   if (config === null || typeof config !== 'object') return 'a resource is an object';
   const c = config as Partial<DeclaredResourceConfig>;
   if (typeof c.name !== 'string' || !/^[a-z][a-z0-9_]*$/.test(c.name)) {
@@ -73,6 +108,11 @@ export function declaredResourceProblem(config: unknown): string | null {
   for (const wanted of [c.displayField, ...(c.list ?? []), c.status?.field, ...(c.highlights ?? [])]) {
     if (wanted !== undefined && !names.has(wanted)) return `${c.name}: ${wanted} is not one of its fields`;
   }
+  for (const field of c.fields) {
+    if (field?.to !== undefined && !earlier.includes(field.to)) {
+      return `${c.name}: ${field.name} points at ${field.to}, which is not declared before it`;
+    }
+  }
   return null;
 }
 
@@ -80,7 +120,6 @@ export function declaredResourceProblem(config: unknown): string | null {
 export function declaredResource(config: DeclaredResourceConfig): StandResource {
   const idField = config.idField ?? 'id';
   const displayField = config.displayField ?? idField;
-  const columns = config.list ?? config.fields.slice(0, 3).map((field) => field.name);
   const writable = config.fields.filter((field) => !field.readonly).map((field) => field.name);
   const status = config.status;
   return {
@@ -88,11 +127,18 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
     ...(config.nav === false ? { nav: false as const } : {}),
     mapping: {
       table: config.table,
-      selectFields: Array.from(new Set([idField, ...config.fields.map((field) => field.name)])),
+      // A key that is not `id` is selected twice, as `people.ts` does: the
+      // framework's lists and its batched relation reads find a row by
+      // `row.id` whatever the resource calls its key.
+      selectFields: [
+        ...(idField !== 'id' ? [`id: ${idField}`] : []),
+        ...Array.from(new Set([idField, ...config.fields.map((field) => field.name)])),
+      ],
       updatableFields: writable,
       orderByField: config.defaultSort?.field ?? idField,
       ...(config.idType ? { pkType: config.idType } : {}),
       ...(idField !== 'id' ? { pkField: idField } : {}),
+      ...(config.byPk === false ? { byPkRoot: false as const } : {}),
       aggregate: config.aggregate ?? false,
     },
     presentation: {
@@ -102,6 +148,9 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
       ...(config.deleteDescription ? { deleteDescription: config.deleteDescription } : {}),
       ...(config.defaultSort ? { defaultSort: config.defaultSort } : {}),
       ...(config.highlights ? { highlights: config.highlights } : {}),
+      ...(config.people
+        ? { subjects: true, avatar: true, ...(config.people.subtitle ? { subtitle: config.people.subtitle } : {}) }
+        : {}),
       ...(status
         ? {
             status: {
@@ -120,36 +169,58 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
           }
         : {}),
     },
-    definition: defineResource(config.name, {
-      basePath: `/${config.name}`,
-      label: config.label,
-      displayField,
-      data: { idField },
-      fields: (f) => {
-        const fields: Record<string, unknown> = {};
-        if (!config.fields.some((field) => field.name === idField)) {
-          fields[idField] = f.string({ system: true, label: 'ID', meta: { kind: 'id' } });
-        }
-        for (const field of config.fields) {
-          const system = field.readonly ?? false;
-          const readOnly = system ? ({ write: 'never' } as const) : ({} as const);
-          const common = { system, ...readOnly, label: field.label, required: field.required ?? false };
-          fields[field.name] =
-            field.kind === 'dateTime'
-              ? f.dateTime({ system: true, label: field.label })
-              : field.kind === 'number'
-                ? f.number(common)
-                : field.kind === 'boolean'
-                  ? f.boolean({ system, ...readOnly, label: field.label })
-                  : field.kind === 'email'
-                    ? f.email(common)
-                    : field.kind === 'text'
-                      ? f.textarea(common)
-                      : f.string(common);
-        }
-        return fields as never;
-      },
-      views: { list: { columns, requiredColumns: [columns[0]] } },
-    }),
+    definition: defineResource(config.name, declaredDefinitionOptions(config) as never),
+  };
+}
+
+/**
+ * What `defineResource` is given for one declaration — kept apart so a test
+ * can read the options (`defineResource` hands back a plugin, not them).
+ */
+export function declaredDefinitionOptions(config: DeclaredResourceConfig) {
+  const idField = config.idField ?? 'id';
+  const displayField = config.displayField ?? idField;
+  const columns = config.list ?? config.fields.slice(0, 3).map((field) => field.name);
+  return {
+    basePath: `/${config.name}`,
+    label: config.label,
+    displayField,
+    data: { idField },
+    ...(config.operations ? { operations: config.operations } : {}),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    fields: (f: any) => {
+      const fields: Record<string, unknown> = {};
+      if (!config.fields.some((field) => field.name === idField)) {
+        fields[idField] = f.string({ system: true, label: 'ID', meta: { kind: 'id' } });
+      }
+      for (const field of config.fields) {
+        // A field the deployment decides is shown and never sent: `system`
+        // keeps it out of the way, `write: 'never'` out of the form's checks.
+        const system = field.readonly ?? false;
+        const readOnly = system ? ({ write: 'never' } as const) : ({} as const);
+        const common = {
+          system,
+          ...readOnly,
+          label: field.label,
+          required: field.required ?? false,
+          ...(field.options ? { meta: { options: field.options } } : {}),
+        };
+        fields[field.name] = field.to
+          ? f.relation({ to: field.to, system, label: field.label, required: field.required ?? false })
+          : field.kind === 'dateTime'
+            ? f.dateTime({ system: true, label: field.label })
+            : field.kind === 'number'
+              ? f.number(common)
+              : field.kind === 'boolean'
+                ? f.boolean({ system, ...readOnly, label: field.label })
+                : field.kind === 'email'
+                  ? f.email(common)
+                  : field.kind === 'text'
+                    ? f.textarea(common)
+                    : f.string(common);
+      }
+      return fields as never;
+    },
+    views: { list: { columns, requiredColumns: [columns[0]] } },
   };
 }

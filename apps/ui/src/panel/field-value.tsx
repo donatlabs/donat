@@ -5,6 +5,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { expiresInLabel } from '../auth/key-status';
 import { formatFullWhen, formatNumber, toDate } from './format';
 import { IdValue, SecretValue, Unbroken } from './ids';
+import { firstLine } from './long-text';
 import { PersonCell } from './person';
 import { StatusBadge, YesNoBadge, usePresentation } from './presentation';
 import { RelationName } from './relation';
@@ -54,6 +55,8 @@ export function FieldValue({
   // An address wraps at its "@" and dots, never inside a word.
   if (field.kind === 'email') return <Unbroken value={String(value)} />;
   if (field.kind === 'secret') return <SecretValue value={String(value)} label={field.label.toLowerCase()} />;
+  // A long text in a cell or a row: its first line. The record's page draws it whole (`LongText`).
+  if (field.kind === 'text') return <span className="break-words">{firstLine(String(value))}</span>;
   if (field.kind === 'number') {
     return <span className="tabular-nums">{typeof value === 'number' ? formatNumber(value) : String(value)}</span>;
   }

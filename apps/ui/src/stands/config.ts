@@ -119,14 +119,18 @@ function declaredResources(declared: unknown): ReturnType<typeof declaredResourc
     console.error('[donat-admin] a stand\'s resources is a list; ignoring it');
     return [];
   }
-  return declared.flatMap((entry) => {
-    const problem = declaredResourceProblem(entry);
+  // A column may point only at a resource declared before it: that is the
+  // order the registry resolves relations in.
+  const accepted: ReturnType<typeof declaredResource>[] = [];
+  for (const entry of declared) {
+    const problem = declaredResourceProblem(entry, accepted.map((resource) => resource.name));
     if (problem) {
       console.error(`[donat-admin] stand resource left out: ${problem}`);
-      return [];
+      continue;
     }
-    return [declaredResource(entry as DeclaredResourceConfig)];
-  });
+    accepted.push(declaredResource(entry as DeclaredResourceConfig));
+  }
+  return accepted;
 }
 
 /**

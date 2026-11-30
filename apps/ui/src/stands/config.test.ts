@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { standFromConfig, standsFromEnv } from './config';
+import { declaredDefinitionOptions } from './declared';
 import { invitationLink, looksLikeAnAddress } from './people';
 
 const DEFAULTS = { graphqlUrl: '/v1/graphql', role: 'admin' };
@@ -188,7 +189,9 @@ describe('an address a person form will send', () => {
       expect(looksLikeAnAddress(notOne), JSON.stringify(notOne)).toBe(false);
     }
   });
+});
 
+describe('resources a stand declares', () => {
   it('offers the tables a stand declares, after its people, as data', () => {
     const [stand] = standsFromEnv(
       JSON.stringify([
@@ -262,5 +265,92 @@ describe('an address a person form will send', () => {
       DEFAULTS,
     );
     expect(stand.resources.map((r) => r.name)).toEqual(['files']);
+  });
+
+  it('reads a record by a surrogate id that is not the primary key', () => {
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          people: false,
+          resources: [
+            {
+              name: 'files',
+              table: 'draft_file',
+              idType: 'uuid',
+              byPk: false,
+              label: { single: 'File', plural: 'Files' },
+              fields: [{ name: 'path', label: 'Path' }],
+            },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources[0].mapping.byPkRoot).toBe(false);
+  });
+
+  it('points a column at an earlier resource, and refuses one that points ahead', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const org = {
+      name: 'organizations',
+      table: 'organization',
+      label: { single: 'Organization', plural: 'Organizations' },
+      fields: [{ name: 'name', label: 'Name' }],
+    };
+    const releases = {
+      name: 'releases',
+      table: 'release',
+      label: { single: 'Release', plural: 'Releases' },
+      operations: { create: false as const, edit: false as const, delete: false as const },
+      fields: [{ name: 'organization_id', label: 'Organization', to: 'organizations' }],
+    };
+    const [ahead] = standsFromEnv(JSON.stringify([{ role: 'member', people: false, resources: [releases, org] }]), DEFAULTS);
+    expect(ahead.resources.map((r) => r.name)).toEqual(['organizations']);
+    expect(String(errors.mock.calls[0][0])).toContain('points at organizations, which is not declared before it');
+    const [ordered] = standsFromEnv(JSON.stringify([{ role: 'member', people: false, resources: [org, releases] }]), DEFAULTS);
+    expect(ordered.resources.map((r) => r.name)).toEqual(['organizations', 'releases']);
+    // What the role may not do is not offered: no New, Edit or Delete.
+    expect(declaredDefinitionOptions(releases).operations).toEqual({ create: false, edit: false, delete: false });
+    // A known set of values is put into words.
+    const audit = declaredDefinitionOptions({
+      name: 'audit',
+      table: 'audit_event',
+      label: { single: 'Event', plural: 'Audit log' },
+      fields: [{ name: 'action', label: 'What', options: { release_published: 'Published a release' } }],
+    });
+    const built = audit.fields({ string: (options: unknown) => options }) as Record<string, { meta?: unknown }>;
+    expect(built.action.meta).toEqual({ options: { release_published: 'Published a release' } });
+    errors.mockRestore();
+  });
+
+  it('draws a column pointing at the people resource as a person', () => {
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          people: false,
+          resources: [
+            {
+              name: 'people',
+              table: 'donat_auth_user',
+              idField: 'user_id',
+              idType: 'String',
+              displayField: 'user_alias',
+              people: { subtitle: 'user_email' },
+              label: { single: 'Person', plural: 'People' },
+              fields: [
+                { name: 'user_alias', label: 'Name' },
+                { name: 'user_email', label: 'Email', kind: 'email' },
+              ],
+            },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources[0].presentation).toMatchObject({ subjects: true, avatar: true, subtitle: 'user_email' });
+    // The key arrives as `id` too, so a relation to a person resolves to the row.
+    expect(stand.resources[0].mapping.selectFields.slice(0, 2)).toEqual(['id: user_id', 'user_id']);
   });
 });

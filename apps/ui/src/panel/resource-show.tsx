@@ -48,6 +48,7 @@ import { ErrorState, RetryButton } from './states';
 import { useSharedJournal } from './call-outcomes';
 import { SubjectCalls, SubjectCallsTile } from './subject-calls';
 import { When } from './when';
+import { LongText } from './long-text';
 
 /**
  * One record, on the "Donat" record view block (view-4): a header with the
@@ -160,7 +161,15 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   // event's kind) is not a row of its own as well: `status.covers` names
   // those fields for the list and the record alike. They stay in the form.
   const covered = new Set(status ? (presentation.status?.covers ?? []) : []);
-  const detailFields = fields.filter((field) => !covered.has(field.name));
+  // A long text keeps its lines on the page's width (`LongText`), not in a details row.
+  const detailFields = fields.filter((field) => !covered.has(field.name) && field.kind !== 'text');
+  const longTexts = fields.filter(
+    (field) =>
+      field.kind === 'text' &&
+      !covered.has(field.name) &&
+      typeof record[field.name] === 'string' &&
+      record[field.name] !== '',
+  );
 
   const details = (
     <div className="flex flex-col gap-6">
@@ -333,6 +342,9 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
                 {calls ? <SubjectCallsTile subject={String(record.id)} onOpen={() => setTab('calls')} /> : null}
               </div>
             ) : null}
+            {longTexts.map((field) => (
+              <LongText key={field.name} title={field.label} value={String(record[field.name])} />
+            ))}
             {related.map((entry) => (
               <RelatedCard key={entry.def.name} entry={entry} id={id} limit={5} />
             ))}
