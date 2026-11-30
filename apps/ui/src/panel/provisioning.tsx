@@ -308,7 +308,12 @@ const CREATED = ['scim POST /Users'];
 const CHANGED = ['scim PATCH /Users/{id}', 'scim PUT /Users/{id}', 'scim PATCH /Groups/{id}', 'scim PUT /Groups/{id}'];
 const REMOVED = ['scim DELETE /Users/{id}'];
 
-/** What a SCIM operation is, in words; one the screen does not know is shown as the journal names it. */
+/**
+ * What a SCIM operation is, in words: every method on every resource the
+ * engine journals a provider's call as (`scim <METHOD> /Users[/{id}]`,
+ * `/Groups[/{id}]` — `crates/server/src/scim.rs`), groups included, whether
+ * or not this deployment serves it — a provider may still try.
+ */
 const OPERATION_WORDS: Record<string, string> = {
   'scim POST /Users': 'Create a person',
   'scim GET /Users': 'Find people',
@@ -316,11 +321,38 @@ const OPERATION_WORDS: Record<string, string> = {
   'scim PATCH /Users/{id}': 'Change a person',
   'scim PUT /Users/{id}': 'Replace a person',
   'scim DELETE /Users/{id}': 'Remove a person',
+  'scim POST /Groups': 'Create a group',
   'scim GET /Groups': 'List groups',
   'scim GET /Groups/{id}': 'Read a group',
   'scim PATCH /Groups/{id}': 'Change who is in a group',
   'scim PUT /Groups/{id}': 'Replace who is in a group',
+  'scim DELETE /Groups/{id}': 'Remove a group',
 };
+
+/** A method a provider sent, as what it asks for. */
+const METHOD_WORDS: Record<string, string> = {
+  GET: 'Read',
+  POST: 'Create',
+  PUT: 'Replace',
+  PATCH: 'Change',
+  DELETE: 'Remove',
+};
+
+/**
+ * A SCIM operation in words. One this screen has no words for — another
+ * path, another method — is still said in words ("Create — a request to Bulk
+ * from your provider"), never as the journal's `scim …` name; that name is
+ * the line under it.
+ */
+export function operationWords(tool: string): string {
+  const known = OPERATION_WORDS[tool];
+  if (known) return known;
+  const [, method = '', path = ''] = /^scim (\S+) (.*)$/.exec(tool) ?? [];
+  const what = path.replace(/^\//, '').split('/')[0];
+  const verb = METHOD_WORDS[method.toUpperCase()];
+  if (verb && what) return `${verb} — a request to ${what} from your provider`;
+  return 'A request from your provider';
+}
 
 /** The SCIM operations among a surface's totals, most called first. */
 export function scimOperations(totals: ReadonlyMap<string, CallTotal>): { tool: string; total: CallTotal }[] {
@@ -398,7 +430,7 @@ function Activity(): ReactElement | null {
                 {operations.map(({ tool, total }) => (
                   <TableRow key={tool}>
                     <TableCell className="pl-4 whitespace-normal">
-                      <span className="font-medium">{OPERATION_WORDS[tool] ?? tool}</span>
+                      <span className="font-medium">{operationWords(tool)}</span>
                       <span className="block font-mono text-xs text-muted-foreground">{tool.slice(SCIM_PREFIX.length)}</span>
                     </TableCell>
                     <TableCell className="text-right tabular-nums">{formatNumber(total.calls)}</TableCell>

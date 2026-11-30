@@ -521,11 +521,27 @@ export function refusalOf(record: Record<string, unknown>): string | null {
   return REFUSALS[reason] ?? reason.replace(/_/g, ' ');
 }
 
+/**
+ * An event's facts as the journal shows them: the reason in words as "Why"
+ * (`reason`), and `detail` without it, so the reason is said once — "Why:
+ * wrong password", never also "Details: reason: credentials". A detail that
+ * held only the reason is then empty, and an empty fact is not shown.
+ */
+export function eventFacts(record: Record<string, unknown>): { reason: string | null; detail: unknown } {
+  const reason = refusalOf(record);
+  const detail = record.detail;
+  if (!reason || !detail || typeof detail !== 'object' || Array.isArray(detail)) return { reason, detail };
+  const { reason: _said, ...rest } = detail as Record<string, unknown>;
+  return { reason, detail: Object.keys(rest).length ? rest : null };
+}
+
 /** What happened, said as the journal's badge and its entry: the refusal's reason after it. */
 export function eventState(record: Record<string, unknown>): { label: string; tone: StatusTone } {
   const kind = String(record.kind);
   const event = EVENTS[kind] ?? { label: kind, tone: 'info' as const };
-  const why = kind === 'sign_in_failed' ? refusalOf(record) : null;
+  // A journal row carries its reason in words already (`eventFacts`, which
+  // takes it out of `detail`); a row read some other way still has it there.
+  const why = kind === 'sign_in_failed' ? (typeof record.reason === 'string' && record.reason ? record.reason : refusalOf(record)) : null;
   return why ? { label: `${event.label} · ${why}`, tone: event.tone } : event;
 }
 
@@ -591,7 +607,7 @@ function journalResource(): StandResource {
     mapping: {
       table: JOURNAL_TABLE,
       selectFields: ['id: event_id', 'event_id', 'at', 'kind', 'user_id', 'email', 'client_id', 'key_id', 'address', 'detail'],
-      derive: (row) => ({ reason: refusalOf(row) }),
+      derive: (row) => eventFacts(row),
       updatableFields: [],
       pkType: 'bigint',
       pkField: 'event_id',

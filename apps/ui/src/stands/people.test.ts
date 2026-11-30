@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   PERSON_STATES,
+  eventFacts,
   eventState,
   keyState,
   peopleResources,
@@ -226,6 +227,21 @@ describe("a person's access keys, as the operator reads them", () => {
     expect(keys.presentation?.ended?.(key({ expires_at: at(-DAY), revoke_at: null }))).toBe(true);
     expect(keys.presentation?.ended?.(key({ expires_at: new Date(Date.now() + 400 * DAY).toISOString(), revoke_at: null }))).toBe(
       false,
+    );
+  });
+});
+
+describe('an event’s facts', () => {
+  it('says a refusal’s reason once, as Why, and keeps the rest of the detail', () => {
+    expect(eventFacts({ kind: 'sign_in_failed', detail: { reason: 'credentials' } })).toEqual({ reason: 'wrong password', detail: null });
+    expect(eventFacts({ kind: 'password_change_required', detail: { reason: 'operator_set', by: 'u-1' } })).toEqual({
+      reason: 'operator set',
+      detail: { by: 'u-1' },
+    });
+    expect(eventFacts({ kind: 'sign_in', detail: { method: 'password' } })).toEqual({ reason: null, detail: { method: 'password' } });
+    // The badge still says why, from the row as the journal reads it.
+    expect(eventState({ kind: 'sign_in_failed', ...eventFacts({ kind: 'sign_in_failed', detail: { reason: 'throttled' } }) }).label).toBe(
+      'Sign-in refused · too many attempts',
     );
   });
 });

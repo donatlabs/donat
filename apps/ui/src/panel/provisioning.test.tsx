@@ -7,7 +7,7 @@ import { AuthProvider } from '@/auth/auth-context';
 import { StandProvider } from '@/stands/stand-context';
 import type { Stand } from '@/stands/types';
 import { forgetAgentTools } from './agent';
-import { GROUPS_EXTENSION, ProvisioningScreen, groupCountsQuery, scimOperations, usersWithRole } from './provisioning';
+import { GROUPS_EXTENSION, ProvisioningScreen, groupCountsQuery, operationWords, scimOperations, usersWithRole } from './provisioning';
 
 /**
  * The Provisioning screen reads the engine's public
@@ -370,5 +370,22 @@ describe('groupCountsQuery', () => {
         'g0: donat_auth_user(where: { user_role: { _eq: $r0 } }, limit: 1001) { user_id } ' +
         'g1: donat_auth_user(where: { user_role: { _eq: $r1 } }, limit: 1001) { user_id } }',
     );
+  });
+});
+
+describe('a provider’s operation, in words', () => {
+  it('says every operation the journal can name, groups included, and never the journal’s own name', () => {
+    for (const resource of ['/Users', '/Groups']) {
+      for (const method of ['GET', 'POST']) expect(operationWords(`scim ${method} ${resource}`)).not.toMatch(/^scim /);
+      for (const method of ['GET', 'PATCH', 'PUT', 'DELETE']) expect(operationWords(`scim ${method} ${resource}/{id}`)).not.toMatch(/^scim /);
+    }
+    expect(operationWords('scim POST /Groups')).toBe('Create a group');
+    expect(operationWords('scim DELETE /Groups/{id}')).toBe('Remove a group');
+  });
+
+  it('says one it has no words for generically, still in words', () => {
+    expect(operationWords('scim POST /Bulk')).toBe('Create — a request to Bulk from your provider');
+    expect(operationWords('scim OPTIONS /Users')).toBe('A request from your provider');
+    expect(operationWords('scim')).toBe('A request from your provider');
   });
 });
