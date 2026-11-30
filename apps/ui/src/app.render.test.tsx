@@ -584,7 +584,7 @@ describe('the panel', () => {
       );
       // The shell is around it: the sidebar is there, and so is the role.
       expect(screen.getByText('role: support')).toBeDefined();
-      expect(screen.getByTestId('account-save-password')).toBeDefined();
+      expect(screen.getByTestId('account-change-password')).toBeDefined();
     });
   });
 });

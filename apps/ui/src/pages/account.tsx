@@ -2,42 +2,32 @@ import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import {
   AppWindowIcon,
   BadgeCheckIcon,
+  ChevronRightIcon,
   CircleCheckIcon,
   KeyRoundIcon,
   KeySquareIcon,
   LogOutIcon,
   MailIcon,
+  MonitorIcon,
   MonitorSmartphoneIcon,
   ShieldIcon,
-  type LucideIcon,
 } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  Card,
-  CardAction,
-  CardContent,
-  CardDescription,
-  CardFooter,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card';
-import {
-  Field,
-  FieldDescription,
-  FieldError,
-  FieldGroup,
-  FieldLabel,
-} from '@/components/ui/field';
-import { Input } from '@/components/ui/input';
+import { CardContent, CardFooter } from '@/components/ui/card';
+import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
-import { Page, PageHeader } from '@/panel/page';
+import { ConfirmDialog } from '@/panel/confirm';
+import { Page, PageHeader, SectionCard } from '@/panel/page';
 import { SummaryTile } from '@/panel/presentation';
 import { LoadingState } from '@/panel/states';
+import { FormError } from '../components/auth-card';
 import { useAuth } from '../auth/auth-context';
-import { AccessKeysCard, ConnectedApplicationsCard } from './account-connections';
+import { keyCounts } from '../auth/key-status';
+import { PasswordInput, UsernameField } from '../auth/password-input';
+import { AccessKeysCard, ConnectedApplicationsCard, ListRow } from './account-connections';
 import {
   LoginRefusal,
   changePassword,
@@ -47,6 +37,8 @@ import {
   signOutEverywhere,
 } from '../auth/login-api';
 import type { SessionState } from '../auth/session';
+
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): account-1 — the page header, the section nav (aria-current on the section in view), the summary tiles, section cards of list rows, and on a phone the bordered section list ending with Sign out; settings-9 — the Password card, collapsed with "Change password" in CardAction and opened to one column with a ghost Cancel and a primary action, and the Sessions card; settings-8 — the access keys (account-connections.tsx); dialog-1 — the destructive confirmation before signing out everywhere.
 
 /**
  * The signed-in person's own account.
@@ -88,7 +80,17 @@ function fieldOf(cause: unknown): PasswordField | null {
 
 type Refusal = { message: string; field: PasswordField | null };
 
-function PasswordForm({ minLength }: { minLength: number | null }): ReactElement {
+const PASSWORD_FORM = 'account-password-form';
+
+/**
+ * settings-9's Password card: closed, it is a head with "Change password" as
+ * its action; open, one column of fields with a ghost Cancel and the primary
+ * action in the footer. The new password is typed twice here — there is no
+ * reset link to fall back on from inside a session — and once changed, the
+ * card closes and says what happened to every other session.
+ */
+function PasswordCard({ minLength, email }: { minLength: number | null; email: string | null }): ReactElement {
+  const [open, setOpen] = useState(false);
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [repeat, setRepeat] = useState('');
@@ -110,22 +112,28 @@ function PasswordForm({ minLength }: { minLength: number | null }): ReactElement
     setError((shown) => (shown && (shown.field === null || shown.field === field) ? null : shown));
   };
 
-  const errorOn = (field: PasswordField): string | null =>
-    error?.field === field ? error.message : null;
+  const errorOn = (field: PasswordField): string | null => (error?.field === field ? error.message : null);
   const currentError = errorOn('current');
   const nextError = errorOn('next');
   const formError = error?.field === null ? error.message : null;
 
+  const close = () => {
+    setOpen(false);
+    // Neither password outlives the form it was typed into.
+    setCurrent('');
+    setNext('');
+    setRepeat('');
+    setError(null);
+  };
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!ready) return;
     setError(null);
-    setNotice('');
     setBusy(true);
     try {
       await changePassword({ currentPassword: current, newPassword: next });
-      setCurrent('');
-      setNext('');
-      setRepeat('');
+      close();
       // The engine ended every session issued before the change and gave this
       // browser a new one, which is worth saying: it is why a phone signed in
       // to the same account has just been signed out.
@@ -138,203 +146,214 @@ function PasswordForm({ minLength }: { minLength: number | null }): ReactElement
   };
 
   return (
-    <form onSubmit={submit} noValidate>
-      <Card id="password" className="scroll-mt-6">
-        <SectionHeader title="Password" description="Changing it signs this account out everywhere else." />
-        <CardContent className="pt-6">
-          <FieldGroup className="grid gap-6 sm:grid-cols-2">
-            <Field className="sm:col-span-2" data-invalid={currentError ? true : undefined}>
-              <FieldLabel htmlFor="account-current-password">Current password</FieldLabel>
-              <Input
-                id="account-current-password"
-                type="password"
-                autoComplete="current-password"
-                aria-invalid={currentError ? true : undefined}
-                data-testid="account-current-password"
-                value={current}
-                onChange={(event) => edit('current', setCurrent)(event.target.value)}
-              />
-              {currentError && <FieldError data-testid="account-error">{currentError}</FieldError>}
-            </Field>
-            <Field data-invalid={nextError ? true : undefined}>
-              <FieldLabel htmlFor="account-new-password">New password</FieldLabel>
-              <Input
-                id="account-new-password"
-                type="password"
-                autoComplete="new-password"
-                aria-invalid={nextError ? true : undefined}
-                aria-describedby={hint ? 'account-new-password-hint' : undefined}
-                data-testid="account-new-password"
-                value={next}
-                onChange={(event) => edit('next', setNext)(event.target.value)}
-              />
-              {hint && (
-                <FieldDescription id="account-new-password-hint">{hint}</FieldDescription>
-              )}
-              {nextError && <FieldError data-testid="account-error">{nextError}</FieldError>}
-            </Field>
-            <Field data-invalid={mismatch ? true : undefined}>
-              <FieldLabel htmlFor="account-repeat-password">Again</FieldLabel>
-              <Input
-                id="account-repeat-password"
-                type="password"
-                autoComplete="new-password"
-                aria-invalid={mismatch ? true : undefined}
-                data-testid="account-repeat-password"
-                value={repeat}
-                onChange={(event) => edit('repeat', setRepeat)(event.target.value)}
-              />
-              {/* Typed twice because a mistyped one is not recoverable from here:
-                  there is no reset link to fall back on. */}
-              {mismatch && (
-                <FieldError data-testid="account-mismatch">Those two do not match.</FieldError>
-              )}
-            </Field>
-          </FieldGroup>
-        </CardContent>
-        <CardFooter className="flex-col items-stretch gap-3 border-t sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0 flex-1">
-            {formError && (
-              <p
-                role="alert"
-                className="text-sm font-medium text-destructive"
-                data-testid="account-error"
-              >
-                {formError}
-              </p>
-            )}
-            {notice && (
-              <p
-                role="status"
-                className="flex items-center gap-2 text-sm text-success"
-                data-testid="account-notice"
-              >
-                <CircleCheckIcon aria-hidden="true" className="size-4 shrink-0" />
-                {notice}
-              </p>
-            )}
-          </div>
-          <div className="flex justify-end">
-            <Button type="submit" disabled={busy || !ready} data-testid="account-save-password">
-              {busy && <Spinner data-icon="inline-start" />}
-              {busy ? 'Changing…' : 'Change the password'}
-            </Button>
-          </div>
-        </CardFooter>
-      </Card>
-    </form>
-  );
-}
-
-/**
- * Ending every session of the account, wherever it is held.
- *
- * Signing out forgets this browser's cookie. This is for the other case —
- * a laptop left somewhere, an application connected and regretted — and for
- * somebody with no password to change, who has no other way to do it. The
- * engine moves forward the moment the account's sessions are valid from, so
- * every browser and every connected application has to sign in again; this
- * browser goes with them, which is why it ends on the sign-in screen.
- */
-function SignOutEverywhere(): ReactElement {
-  const auth = useAuth();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  const end = async () => {
-    setError('');
-    setBusy(true);
-    try {
-      await signOutEverywhere();
-      // The engine has already ended this session; leave the way signing out
-      // always leaves, so whatever the shell cached goes with it.
-      auth.signOut();
-    } catch (cause: unknown) {
-      setError(explainFailure(cause, HERE));
-      setBusy(false);
-    }
-  };
-
-  return (
-    <SessionRow
-      icon={MonitorSmartphoneIcon}
-      title="Sign out everywhere"
-      description="Ends every session of this account: other browsers, every application you allowed to act as you, and every access key. Each has to sign in, be allowed or be issued again."
-      error={
-        error ? (
-          <p role="alert" className="text-sm font-medium text-destructive" data-testid="account-everywhere-error">
-            {error}
-          </p>
-        ) : null
+    <SectionCard
+      id="password"
+      title="Password"
+      flush={open}
+      description={
+        notice ? (
+          <span role="status" className="flex items-center gap-2 text-success" data-testid="account-notice">
+            <CircleCheckIcon aria-hidden="true" className="size-4 shrink-0" />
+            {notice}
+          </span>
+        ) : (
+          'Changing it signs this account out everywhere else.'
+        )
       }
       action={
-        <Button
-          variant="destructive"
-          disabled={busy}
-          data-testid="account-sign-out-everywhere"
-          onClick={end}
-          className="max-sm:w-full"
-        >
-          {busy && <Spinner data-icon="inline-start" />}
-          {busy ? 'Signing out…' : 'Sign out everywhere'}
-        </Button>
+        open ? undefined : (
+          <Button
+            variant="outline"
+            data-testid="account-change-password"
+            onClick={() => {
+              setNotice('');
+              setOpen(true);
+            }}
+          >
+            Change password
+          </Button>
+        )
       }
-    />
+    >
+      {open ? (
+        <>
+          <CardContent className="pt-4">
+            <form id={PASSWORD_FORM} onSubmit={(event) => void submit(event)} noValidate>
+              {email ? <UsernameField id="account-username" value={email} visible={false} /> : null}
+              <FieldGroup className="max-w-md">
+                <Field data-invalid={currentError ? true : undefined}>
+                  <FieldLabel htmlFor="account-current-password">Current password</FieldLabel>
+                  <PasswordInput
+                    id="account-current-password"
+                    autoComplete="current-password"
+                    autoFocus
+                    aria-invalid={currentError ? true : undefined}
+                    aria-describedby={currentError ? 'account-current-password-error' : undefined}
+                    data-testid="account-current-password"
+                    value={current}
+                    onChange={(event) => edit('current', setCurrent)(event.target.value)}
+                  />
+                  {currentError ? (
+                    <FieldError id="account-current-password-error" data-testid="account-current-password-error">
+                      {currentError}
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <Field data-invalid={nextError ? true : undefined}>
+                  <FieldLabel htmlFor="account-new-password">New password</FieldLabel>
+                  <PasswordInput
+                    id="account-new-password"
+                    autoComplete="new-password"
+                    aria-invalid={nextError ? true : undefined}
+                    aria-describedby={
+                      [hint ? 'account-new-password-hint' : '', nextError ? 'account-new-password-error' : '']
+                        .filter(Boolean)
+                        .join(' ') || undefined
+                    }
+                    data-testid="account-new-password"
+                    value={next}
+                    onChange={(event) => edit('next', setNext)(event.target.value)}
+                  />
+                  {hint ? <FieldDescription id="account-new-password-hint">{hint}</FieldDescription> : null}
+                  {nextError ? (
+                    <FieldError id="account-new-password-error" data-testid="account-new-password-error">
+                      {nextError}
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <Field data-invalid={mismatch ? true : undefined}>
+                  <FieldLabel htmlFor="account-repeat-password">Confirm new password</FieldLabel>
+                  <PasswordInput
+                    id="account-repeat-password"
+                    autoComplete="new-password"
+                    aria-invalid={mismatch ? true : undefined}
+                    aria-describedby={mismatch ? 'account-mismatch' : undefined}
+                    data-testid="account-repeat-password"
+                    value={repeat}
+                    onChange={(event) => edit('repeat', setRepeat)(event.target.value)}
+                  />
+                  {mismatch ? (
+                    <FieldError id="account-mismatch" data-testid="account-mismatch">
+                      The passwords do not match.
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <FormError testId="account-password-error">{formError}</FormError>
+              </FieldGroup>
+            </form>
+          </CardContent>
+          <CardFooter className="mt-4 justify-end gap-2">
+            <Button type="button" variant="ghost" onClick={close} disabled={busy} data-testid="account-cancel-password">
+              Cancel
+            </Button>
+            <Button type="submit" form={PASSWORD_FORM} disabled={busy || !ready} data-testid="account-save-password">
+              {busy && <Spinner data-icon="inline-start" />}
+              {busy ? 'Changing…' : 'Change password'}
+            </Button>
+          </CardFooter>
+        </>
+      ) : undefined}
+    </SectionCard>
   );
+}
+
+/** "2 connected applications"; `null` (not known) is said without a number. */
+function counted(count: number | null, one: string, many: string, unknown: string): string | null {
+  if (count === null) return unknown;
+  if (count === 0) return null;
+  return count === 1 ? `1 ${one}` : `${count} ${many}`;
+}
+
+/** "a, b and c". */
+function listed(parts: string[]): string {
+  return parts.length <= 1 ? (parts[0] ?? '') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
 }
 
 /**
- * The head of a section card, as the "Donat" account block (account-1) draws it: the
- * title and a muted line above a rule, an optional action to the right.
+ * settings-9's Sessions card: this browser, and ending every session of the
+ * account wherever it is held.
+ *
+ * Signing out forgets this browser's cookie. Signing out everywhere is for the
+ * other case — a laptop left somewhere, an application connected and
+ * regretted — and for somebody with no password to change, who has no other
+ * way to do it. The engine moves forward the moment the account's sessions are
+ * valid from, so every browser, every connected application and every access
+ * key has to sign in, be allowed or be issued again; this browser goes with
+ * them, which is why it ends on the sign-in screen. It cannot be taken back,
+ * so it is asked first, naming what ends with the counts the cards above have
+ * already read.
  */
-function SectionHeader({
-  title,
-  description,
-  action,
-  className,
+function SessionsCard({
+  email,
+  applications,
+  keys,
 }: {
-  title: string;
-  description: string;
-  action?: ReactElement;
-  className?: string;
+  email: string | null;
+  applications: number | null;
+  keys: number | null;
 }): ReactElement {
-  return (
-    <CardHeader className={cn('border-b', className)}>
-      <CardTitle>
-        <h2>{title}</h2>
-      </CardTitle>
-      <CardDescription>{description}</CardDescription>
-      {action ? <CardAction>{action}</CardAction> : null}
-    </CardHeader>
-  );
-}
+  const auth = useAuth();
+  const [confirming, setConfirming] = useState(false);
 
-/** One row of the sessions list: what it ends, and the button that ends it. */
-function SessionRow({
-  icon: Icon,
-  title,
-  description,
-  action,
-  error,
-}: {
-  icon: LucideIcon;
-  title: string;
-  description: string;
-  action: ReactElement;
-  error?: ReactElement | null;
-}): ReactElement {
+  const ends = listed(
+    [
+      'this browser',
+      'every other browser',
+      counted(applications, 'connected application', 'connected applications', 'every application you allowed to act as you'),
+      counted(keys, 'access key', 'access keys', 'every access key'),
+    ].filter((part): part is string => part !== null),
+  );
+
+  const end = async () => {
+    try {
+      await signOutEverywhere();
+    } catch (cause: unknown) {
+      throw new Error(explainFailure(cause, HERE));
+    }
+    // The engine has already ended this session; leave the way signing out
+    // always leaves, so whatever the shell cached goes with it.
+    auth.signOut();
+  };
+
+  const open = () => setConfirming(true);
+
   return (
-    <li className="flex flex-wrap items-center gap-4 px-6 py-4 sm:flex-nowrap">
-      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
-        <Icon className="size-4" />
-      </span>
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <p className="text-sm font-medium text-foreground">{title}</p>
-        <p className="text-sm text-pretty text-muted-foreground">{description}</p>
-        {error}
-      </div>
-      {action}
-    </li>
+    <SectionCard
+      id="sessions"
+      flush
+      title="Sessions"
+      description="Where this account is signed in, and how to end it everywhere at once."
+      action={
+        <Button variant="outline" size="sm" className="max-sm:hidden" onClick={open} data-testid="account-sign-out-everywhere">
+          Sign out everywhere
+        </Button>
+      }
+    >
+      <ul className="divide-y">
+        <ListRow
+          icon={MonitorIcon}
+          title="This browser"
+          badge={<Badge variant="secondary">Signed in now</Badge>}
+          meta={email ? `As ${email}. Signing out ends this session and nothing else.` : 'Signing out ends this session and nothing else.'}
+        />
+        <li className="px-4 py-3 sm:hidden">
+          <Button variant="outline" className="w-full" onClick={open} data-testid="account-sign-out-everywhere-phone">
+            Sign out everywhere
+          </Button>
+        </li>
+      </ul>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        icon={LogOutIcon}
+        title="Sign out everywhere?"
+        description={`This ends every session of this account: ${ends}. Each has to sign in, be allowed or be issued again.`}
+        actionLabel="Sign out everywhere"
+        pendingLabel="Signing out…"
+        onConfirm={end}
+        testId="account-everywhere"
+      />
+    </SectionCard>
   );
 }
 
@@ -347,25 +366,82 @@ const SECTIONS = [
 ] as const;
 
 /** Sections only an account this deployment keeps has. */
-const OWN_ACCOUNT_ONLY = new Set(['password', 'applications', 'keys']);
+const OWN_ACCOUNT_ONLY = new Set<string>(['password', 'applications', 'keys', 'sessions']);
 
-/** The account block's section navigation, on a wide screen. */
-function AccountNav({ hasPassword }: { hasPassword: boolean }): ReactElement {
+/**
+ * The section in view: the one the address names (`#keys`), then — where the
+ * browser can say — the first one on screen as the page scrolls.
+ */
+function useSectionInView(ids: readonly string[]): [string, (id: string) => void] {
+  const key = ids.join(' ');
+  const fromHash = (): string => {
+    const named = window.location.hash.slice(1);
+    return ids.includes(named) ? named : (ids[0] ?? '');
+  };
+  const [picked, setActive] = useState<string>(fromHash);
+  // The sections arrive with the session; until one is picked, the address or the first one is.
+  const active = ids.includes(picked) ? picked : fromHash();
+
+  useEffect(() => {
+    const list = key.split(' ');
+    const onHash = () => {
+      const named = window.location.hash.slice(1);
+      if (list.includes(named)) setActive(named);
+    };
+    window.addEventListener('hashchange', onHash);
+    let observer: IntersectionObserver | undefined;
+    if (typeof IntersectionObserver !== 'undefined') {
+      const visible = new Map<string, boolean>();
+      observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) visible.set(entry.target.id, entry.isIntersecting);
+          const first = list.find((id) => visible.get(id));
+          if (first) setActive(first);
+        },
+        // The top of the window is where a section is read; the rest is still to come.
+        { rootMargin: '0px 0px -60% 0px' },
+      );
+      for (const id of list) {
+        const element = document.getElementById(id);
+        if (element) observer.observe(element);
+      }
+    }
+    return () => {
+      window.removeEventListener('hashchange', onHash);
+      observer?.disconnect();
+    };
+  }, [key]);
+
+  return [active, setActive];
+}
+
+/** account-1's section navigation, on a wide screen. */
+function AccountNav({
+  sections,
+  active,
+  onPick,
+}: {
+  sections: (typeof SECTIONS)[number][];
+  active: string;
+  onPick: (id: string) => void;
+}): ReactElement {
   return (
     <nav aria-label="Account sections" className="max-lg:hidden">
-      <ul className="flex flex-col gap-0.5">
-        {SECTIONS.filter((s) => !OWN_ACCOUNT_ONLY.has(s.id) || hasPassword).map(({ id, label, icon: Icon }, index) => (
+      <ul className="sticky top-6 flex flex-col gap-0.5">
+        {sections.map(({ id, label, icon: Icon }) => (
           <li key={id}>
             <a
               href={`#${id}`}
+              aria-current={id === active ? 'location' : undefined}
+              onClick={() => onPick(id)}
               className={cn(
                 'flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-sm transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
-                index === 0
+                id === active
                   ? 'bg-muted font-medium text-foreground'
                   : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
               )}
             >
-              <Icon className="size-4 shrink-0" />
+              <Icon className="size-4 shrink-0" aria-hidden="true" />
               {label}
             </a>
           </li>
@@ -375,10 +451,65 @@ function AccountNav({ hasPassword }: { hasPassword: boolean }): ReactElement {
   );
 }
 
+/**
+ * account-1's list of the sections below `lg`, where the side navigation is
+ * hidden: a bordered list ending with Sign out — the page's one Sign out on a
+ * screen that narrow.
+ */
+function AccountPhoneNav({
+  sections,
+  active,
+  onPick,
+  onSignOut,
+}: {
+  sections: (typeof SECTIONS)[number][];
+  active: string;
+  onPick: (id: string) => void;
+  onSignOut: () => void;
+}): ReactElement {
+  return (
+    <nav aria-labelledby="account-phone-nav" className="flex flex-col gap-3 lg:hidden">
+      <h2 id="account-phone-nav" className="mb-0 heading-xs">
+        Account
+      </h2>
+      <ul className="divide-y overflow-hidden rounded-xl border bg-card">
+        {sections.map(({ id, label, icon: Icon }) => (
+          <li key={id}>
+            <a
+              href={`#${id}`}
+              aria-current={id === active ? 'location' : undefined}
+              onClick={() => onPick(id)}
+              className="flex h-12 items-center gap-3 px-4 text-sm text-foreground outline-none focus-visible:bg-muted aria-[current=location]:font-medium"
+            >
+              <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span className="flex-1">{label}</span>
+              <ChevronRightIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+            </a>
+          </li>
+        ))}
+        <li>
+          <button
+            type="button"
+            onClick={onSignOut}
+            data-testid="account-sign-out-phone"
+            className="flex h-12 w-full items-center gap-3 px-4 text-sm text-foreground outline-none focus-visible:bg-muted"
+          >
+            <LogOutIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            Sign out
+          </button>
+        </li>
+      </ul>
+    </nav>
+  );
+}
+
 export function AccountScreen(): ReactElement {
   const auth = useAuth();
   const [session, setSession] = useState<SessionState | undefined>();
   const [minLength, setMinLength] = useState<number | null>(null);
+  // What the cards below have read, for the sentence before signing out everywhere.
+  const [applications, setApplications] = useState<number | null>(null);
+  const [keys, setKeys] = useState<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -397,13 +528,18 @@ export function AccountScreen(): ReactElement {
     };
   }, [auth]);
 
+  const user = session?.user;
+  // Only an account this deployment keeps has a password, connections, keys and sessions to end.
+  const ownAccount = Boolean(user);
+  const sections = SECTIONS.filter((s) => !OWN_ACCOUNT_ONLY.has(s.id) || ownAccount);
+  const [active, setActive] = useSectionInView(session ? sections.map((s) => s.id) : []);
+
   if (!session) {
     return <LoadingState />;
   }
 
-  const { user } = session;
-
   const method = !user ? 'Another issuer' : user.password ? 'Password' : 'Single sign-on';
+  const signOut = () => auth.signOut();
 
   return (
     <Page className="gap-8 md:gap-10" testId="account">
@@ -411,7 +547,7 @@ export function AccountScreen(): ReactElement {
         title="Your account"
         description="Who you are signed in as, your password, and where you are signed in."
         actions={
-          <Button variant="outline" data-testid="account-sign-out" onClick={() => auth.signOut()}>
+          <Button variant="outline" className="max-lg:hidden" data-testid="account-sign-out" onClick={signOut}>
             <LogOutIcon data-icon="inline-start" />
             Sign out
           </Button>
@@ -419,7 +555,7 @@ export function AccountScreen(): ReactElement {
       />
 
       <div className="grid gap-8 lg:grid-cols-[13rem_minmax(0,1fr)] lg:gap-10">
-        <AccountNav hasPassword={Boolean(user)} />
+        <AccountNav sections={sections} active={active} onPick={setActive} />
 
         <div className="flex min-w-0 flex-col gap-6">
           <div id="profile" className="grid scroll-mt-6 gap-4 md:grid-cols-3">
@@ -481,49 +617,28 @@ export function AccountScreen(): ReactElement {
 
           {user ? (
             user.password ? (
-              <PasswordForm minLength={minLength} />
+              <PasswordCard minLength={minLength} email={user.email} />
             ) : (
-              <Card id="password" className="scroll-mt-6">
-                <SectionHeader
-                  title="Password"
-                  description="This account signs in through a provider and has no password here."
-                />
-                <CardContent className="pt-6">
-                  <p className="text-sm text-muted-foreground" data-testid="account-no-password">
-                    To change how you sign in, change it at the provider you sign in with.
-                  </p>
-                </CardContent>
-              </Card>
+              <SectionCard
+                id="password"
+                title="Password"
+                description={
+                  <span data-testid="account-no-password">
+                    This account signs in through a provider and has no password here. To change how
+                    you sign in, change it at the provider.
+                  </span>
+                }
+              />
             )
           ) : null}
 
-          {/* Only an account this deployment keeps connects applications and issues keys. */}
-          {user ? <ConnectedApplicationsCard /> : null}
-          {user ? <AccessKeysCard /> : null}
-
-          <Card id="sessions" className="scroll-mt-6 gap-0 py-0">
-            <SectionHeader
-              className="py-4 [.border-b]:pb-4"
-              title="Sessions"
-              description="Where this account is signed in, and how to end it."
-            />
-            <ul className="divide-y">
-              <SessionRow
-                icon={LogOutIcon}
-                title="This browser"
-                description="Signed in now. Signing out ends this session and nothing else."
-                action={
-                  <Button variant="outline" onClick={() => auth.signOut()} className="max-sm:w-full">
-                    Sign out
-                  </Button>
-                }
-              />
-              {/* Only an account this deployment keeps has sessions it can end. */}
-              {user ? <SignOutEverywhere /> : null}
-            </ul>
-          </Card>
+          {user ? <ConnectedApplicationsCard onLoaded={(rows) => setApplications(rows ? rows.length : null)} /> : null}
+          {user ? <AccessKeysCard onLoaded={(rows) => setKeys(rows ? keyCounts(rows).active : null)} /> : null}
+          {user ? <SessionsCard email={user.email} applications={applications} keys={keys} /> : null}
         </div>
       </div>
+
+      <AccountPhoneNav sections={sections} active={active} onPick={setActive} onSignOut={signOut} />
     </Page>
   );
 }

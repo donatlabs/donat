@@ -69,7 +69,7 @@ describe('SectionCard', () => {
     const heading = screen.getByRole('heading', { level: 2, name: 'SCIM endpoint' });
     expect(heading.className).toContain('heading-xs');
     const header = screen.getByTestId('card').querySelector('[data-slot="card-header"]');
-    expect(header?.className).toContain('border-b');
+    expect(header?.classList.contains('border-b')).toBe(true);
     expect(header?.className).toContain('max-sm:grid-cols-1!');
     expect(header?.textContent).toContain('On');
     expect(screen.getByText('body').closest('[data-slot="card-content"]')).not.toBeNull();
@@ -82,5 +82,12 @@ describe('SectionCard', () => {
       </SectionCard>,
     );
     expect(screen.getByTestId('list').parentElement).toBe(screen.getByTestId('card'));
+  });
+
+  it('draws a head with no body without the rule (settings-9’s collapsed card)', () => {
+    render(<SectionCard title="Password" description="Last changed in March." testId="card" />);
+    const header = screen.getByTestId('card').querySelector('[data-slot="card-header"]');
+    expect(header?.classList.contains('border-b')).toBe(false);
+    expect(header?.className).toContain('max-sm:grid-cols-1!');
   });
 });

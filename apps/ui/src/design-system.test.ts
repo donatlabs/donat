@@ -139,8 +139,6 @@ describe('every screen uses the shared primitives', () => {
     // `role="alert"` is FormError's (components/auth-card.tsx) and
     // ErrorState's (panel/states.tsx); every other refusal is one of them.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'pages/account-connections.tsx': 2,
-      'pages/account.tsx': 2,
       'panel/agent-knowledge.tsx': 4,
       'panel/resource-form.tsx': 1,
     };
@@ -153,7 +151,6 @@ describe('every screen uses the shared primitives', () => {
     // settings-11's right-hand card head is `SectionCard` (panel/page.tsx); a
     // hand-ruled `<h2 border-b>` strip or `CardHeader border-b` is a copy of it.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'pages/account.tsx': 1,
       'panel/agent-connections.tsx': 1,
       'panel/agent-servers.tsx': 1,
       'panel/provisioning.tsx': 3,

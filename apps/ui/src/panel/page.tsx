@@ -130,6 +130,7 @@ export function Section({
  * drops under the text on a phone (account-1's `max-sm:grid-cols-1!`).
  *
  * `flush` is for a body that runs to the card's edges — a list, a table.
+ * A card with no `children` is a head alone, and is drawn without the rule.
  */
 export function SectionCard({
   id,
@@ -154,7 +155,9 @@ export function SectionCard({
 }): ReactElement {
   return (
     <Card id={id} className={cn('scroll-mt-6 gap-0', flush && 'pb-0', className)} data-testid={testId}>
-      <CardHeader className="border-b max-sm:grid-cols-1!">
+      {/* The rule separates a head from a body: a card that is only a head (a
+          collapsed form, settings-9's Password card) is not ruled. */}
+      <CardHeader className={cn('max-sm:grid-cols-1!', children !== undefined && 'border-b')}>
         <CardTitle className="flex flex-wrap items-center gap-2">
           <h2 className="mb-0 heading-xs">{title}</h2>
           {badge}
