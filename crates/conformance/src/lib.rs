@@ -4024,6 +4024,7 @@ mod tests {
             "security",
             "sso_login",
             "subscriptions",
+            "support_notes_yaml",
             "tenancy",
         ];
 
