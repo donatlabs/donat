@@ -312,6 +312,14 @@ describe('the panel', () => {
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
         }
+        if (query.includes('query SameAddress')) {
+          const { variables } = JSON.parse((init?.body as string) ?? '{}') as { variables: { email: string } };
+          const taken = variables.email.toLowerCase() === 'ada@example.test';
+          return new Response(JSON.stringify({ data: { people: taken ? [{ user_id: 'u-ada' }] : [] } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
         if (query.includes('mutation Invite(')) {
           return new Response(
             JSON.stringify({
@@ -373,6 +381,25 @@ describe('the panel', () => {
 
       // The row leads to the record by `user_id`: the table has no `id`.
       expect(document.querySelector('a[href="/users/u-ada"]')).not.toBeNull();
+    });
+
+    /**
+     * The table holds an address once only among people with a password, so
+     * the engine would make a second Ada. The dialog asks first, and sends
+     * nothing.
+     */
+    it('does not invite an address somebody here already has', async () => {
+      const fetchStub = mount('/users/create');
+
+      await waitFor(() => expect(screen.getByTestId('invite-dialog')).toBeDefined(), { timeout: 5000 });
+      fireEvent.change(screen.getByTestId('invite-email'), { target: { value: 'ADA@example.test' } });
+      fireEvent.click(screen.getByTestId('invite-role'));
+      fireEvent.click((await screen.findAllByRole('option'))[0]);
+      fireEvent.click(screen.getByTestId('invite-submit'));
+
+      expect(await screen.findByTestId('invite-existing')).toBeDefined();
+      const sent = fetchStub.mock.calls.map((call) => String(call[1]?.body ?? ''));
+      expect(sent.some((body) => body.includes('mutation Invite('))).toBe(false);
     });
 
     it('shows who is still invited and when everybody else last signed in', async () => {

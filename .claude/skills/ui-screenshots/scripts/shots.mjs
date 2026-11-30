@@ -59,6 +59,7 @@ const SCREENS = [
   ['59-new-sign-in-link', 'A new sign-in link', 'For somebody already here: said before it is made.', 'data'],
   ['60-new-sign-in-link-made', 'The new link', 'The link and how long it works.', 'data'],
   ['61-block', 'Blocking a person', 'Said before it is done: what stops working and that it can be undone.', 'data'],
+  ['62-invite-existing', 'Inviting an address that is here', 'Asked before anything is made: the person already here, and the way to their page.', 'data'],
   ['25-knowledge', 'Knowledge (staff)', 'The knowledge-sources block (workspace-1): counts, filter tabs, worked examples with their source; the rules and the data in the project page’s side cards (workspace-4).', 'agent'],
   ['26-knowledge-call', 'The call behind an example', 'The question, the tool, its arguments as code, and the author’s notes (dialog-1).', 'agent'],
   ['27-knowledge-rules', 'Every rule, whole', 'get_instructions as an agent of the role is handed it, drawn from its Markdown.', 'agent'],
@@ -372,6 +373,12 @@ for (const theme of ['light', 'dark']) {
   await p.getByTestId('invite-email').fill('dawdaw');
   await p.getByTestId('invite-submit').click();
   await shot(p, `${theme}-11-user-create-invalid`);
+  await p.getByTestId('invite-email').fill('Ada@example.test');
+  await p.getByTestId('invite-role').click();
+  await p.getByRole('option', { name: 'support', exact: true }).click();
+  await p.getByTestId('invite-submit').click();
+  await p.getByTestId('invite-existing').waitFor();
+  await shot(p, `${theme}-62-invite-existing`);
   await p.getByTestId('invite-email').fill(`${theme}.newcomer@example.test`);
   await p.getByTestId('invite-name').fill(theme === 'light' ? 'Margaret Hamilton' : 'Katherine Johnson');
   await p.getByTestId('invite-role').click();

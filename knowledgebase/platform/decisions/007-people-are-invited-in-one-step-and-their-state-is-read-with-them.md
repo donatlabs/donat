@@ -36,6 +36,15 @@ as one transaction — a refused invitation leaves nobody half-made
 `user_id` is a fresh UUID chosen by the panel, which the operator's insert
 permission already allows, in the same shape the table's default produces.
 
+The table holds an address once only among people with a password, so the
+engine does not refuse a second invitation for an address that is already
+here — it would make a second person, and a later single sign-on could land
+on either. The dialog looks the address up first (case-insensitively, as the
+table's own index compares) and offers that person's page instead. That
+lookup and the insert are two requests, so two operators inviting one
+address in the same second can still make two rows; closing that is a
+constraint over every row, which the table deliberately does not have.
+
 **The roles offered are the roles people here already have.** The panel
 cannot read which roles a deployment declares; a roles surface would be new
 engine API. So the dialog offers the existing roles, most common first, with
@@ -49,7 +58,16 @@ deleted) — give each row its newest open invitation and its newest sign-in.
 A relationship grants nothing: the provisioner, which may read people but
 neither far table, is offered neither field. From those the list says
 Invited, Invitation expired, Active or Blocked, and shows the last sign-in.
-Accepting an invitation counts as getting in.
+Accepting an invitation counts as getting in. Only an operator's links
+(`purpose: invitation`) make somebody Invited, and the newest one that still
+works is the one shown.
+
+The people screens now **require** these relationships: the panel selects
+them on every read, and the engine refuses a document naming a field the
+role is not offered. The panel ships in the same image as the default
+deployment's metadata, so the two move together; a stand whose role reads
+people but neither far table, or metadata older than these relationships,
+gets a people screen that does not load.
 
 **A new sign-in link is an invitation, not a recovery link.** An operator
 makes invitations; a recovery link is one the person asks for themselves, and
@@ -83,7 +101,11 @@ names its sidebar group with `nav`; the engine's people are under Access.
 
 Inviting is one dialog; the list shows who is still waiting and who has
 never got in; a reset link and a block are in the row menu and on the
-person's page. The default deployment's metadata grows two relationships and
+person's page. The Invite dialog replaces the generic create form, so a role
+that may insert people but not invitations makes nobody from the panel, and
+a tenant is set on the person's edit form rather than when inviting. The last
+sign-in is the journal's: somebody who only uses access keys, or last signed
+in before the journal existed, shows none. The default deployment's metadata grows two relationships and
 three tests beside them. The role list is only as good as the people already
 there — a deployment's first person of a new role is typed — until the
 engine can say which roles it declares.

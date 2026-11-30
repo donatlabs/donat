@@ -41,16 +41,17 @@ const SIGN_INS = ['sign_in', 'sign_in_sso', 'invitation_accepted'];
  * their newest invitation that is still open, and their newest sign-in.
  */
 export function personFacts(row: Record<string, unknown>): Record<string, unknown> {
-  const invitation = (Array.isArray(row.invitations) ? row.invitations[0] : undefined) as
-    | { id?: string; expires_at?: string; purpose?: string }
-    | undefined;
+  type Link = { id?: string; expires_at?: string; purpose?: string };
+  const links = (Array.isArray(row.invitations) ? row.invitations : []) as Link[];
+  const works = (link: Link) => (link.expires_at ? new Date(link.expires_at).getTime() > Date.now() : false);
+  // The newest link that still works; failing that, the newest that ran out.
+  const invitation = links.find(works) ?? links[0];
   const signIn = (Array.isArray(row.events) ? row.events[0] : undefined) as { at?: string } | undefined;
-  const expires = invitation?.expires_at ? new Date(invitation.expires_at).getTime() : NaN;
   return {
     last_sign_in: signIn?.at ?? null,
     open_invitation: invitation?.id ?? null,
     open_invitation_expires: invitation?.expires_at ?? null,
-    open_invitation_expired: invitation ? !(expires > Date.now()) : false,
+    open_invitation_expired: invitation ? !works(invitation) : false,
   };
 }
 
@@ -119,7 +120,10 @@ function usersResource(): StandResource {
         'created_at',
         // Through the relationships: the newest open invitation, the newest
         // sign-in. One request for the whole page of people.
-        `invitations(where: { accepted_at: { _is_null: true } }, order_by: { created_at: desc }, limit: 1) { id purpose expires_at }`,
+        // An operator's links only (`invitation`): a recovery link is one the
+        // person asked for, and does not make them Invited. A few, newest
+        // first, so a newer link that ran out does not hide one that works.
+        `invitations(where: { accepted_at: { _is_null: true }, purpose: { _eq: invitation } }, order_by: { created_at: desc }, limit: 5) { id purpose expires_at }`,
         `events(where: { kind: { _in: [${SIGN_INS.join(', ')}] } }, order_by: { at: desc }, limit: 1) { at }`,
       ],
       derive: personFacts,

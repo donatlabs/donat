@@ -3,12 +3,13 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
   type ComponentType,
   type ReactElement,
   type ReactNode,
 } from 'react';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
 import {
   createDispatcher,
   normalizeEntityRef,
@@ -117,6 +118,14 @@ export function DispatcherProvider({ children }: { children: ReactNode }): React
   const navigate = useNavigate();
   const runtime = useDataRuntime();
   const [modal, setModal] = useState<{ component: string; props?: Record<string, unknown> } | null>(null);
+  // A dialog belongs to the page it was opened on: leaving it (Back, a link)
+  // closes it rather than leaving it over the next page.
+  const { pathname } = useLocation();
+  const [openedOn, setOpenedOn] = useState(pathname);
+  const here = useRef(pathname);
+  here.current = pathname;
+  if (modal && openedOn !== pathname) setModal(null);
+  if (!modal && openedOn !== pathname) setOpenedOn(pathname);
   const dispatcher = useMemo(
     () =>
       createDispatcher({
@@ -168,6 +177,7 @@ export function DispatcherProvider({ children }: { children: ReactNode }): React
             notify.error('This action opens a dialog this panel does not have.');
             return;
           }
+          setOpenedOn(here.current);
           setModal(requested);
         },
       }),

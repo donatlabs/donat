@@ -93,7 +93,9 @@ describe('stands from configuration', () => {
     // And, through the relationships the deployment declares, the newest open
     // invitation and the newest sign-in — no other column of either table.
     expect(users.selectFields.slice(8)).toEqual([
-      expect.stringMatching(/^invitations\(where: \{ accepted_at: \{ _is_null: true \} \}.*limit: 1\) \{ id purpose expires_at \}$/),
+      expect.stringMatching(
+        /^invitations\(where: \{ accepted_at: \{ _is_null: true \}, purpose: \{ _eq: invitation \} \}.*limit: 5\) \{ id purpose expires_at \}$/,
+      ),
       expect.stringMatching(/^events\(where: \{ kind: \{ _in: \[sign_in, sign_in_sso, invitation_accepted\] \} \}.*limit: 1\) \{ at \}$/),
     ]);
     // The address is chosen when the row is made and not changed after: it

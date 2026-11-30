@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inviteFailure, rolesOf } from './people';
+import { exactly, inviteFailure, rolesOf } from './people';
 
 describe('the roles an invitation offers', () => {
   it('are the roles people here have, most common first, each once', () => {
@@ -21,12 +21,6 @@ describe('the roles an invitation offers', () => {
 });
 
 describe('a refused invitation, in words', () => {
-  it('says an address is taken instead of naming the constraint', () => {
-    expect(
-      inviteFailure('Uniqueness violation. duplicate key value violates unique constraint "auth_user_user_email_key"'),
-    ).toMatch(/already here/);
-  });
-
   it('says the role may not invite when the engine does not offer the insert', () => {
     expect(inviteFailure("field 'insert_donat_auth_invitation_one' not found in type: 'mutation_root'")).toBe(
       'Your role may not invite people here.',
@@ -41,5 +35,12 @@ describe('a refused invitation, in words', () => {
 
   it('passes anything else on as the engine said it', () => {
     expect(inviteFailure('check constraint violated')).toBe('check constraint violated');
+  });
+});
+
+describe('looking an address up before inviting it', () => {
+  it('matches the address itself and nothing a wildcard would', () => {
+    expect(exactly(' Ada_L%@Example.test ')).toBe('Ada\\_L\\%@Example.test');
+    expect(exactly('back\\slash@example.test')).toBe('back\\\\slash@example.test');
   });
 });

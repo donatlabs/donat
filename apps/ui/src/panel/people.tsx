@@ -72,13 +72,10 @@ function useGraphql(): <T>(query: string, variables?: Record<string, unknown>) =
 }
 
 /**
- * What a refused invitation means, in words. The engine names the constraint;
- * a person needs to hear that the address is taken.
+ * What a refused invitation means, in words: the role may not invite, or the
+ * engine's own sentence.
  */
 export function inviteFailure(message: string): string {
-  if (/unique|duplicate|already exists/i.test(message) && /email/i.test(message)) {
-    return 'Somebody with this address is already here. Open them from the list to send a new sign-in link.';
-  }
   if (/'insert_donat_auth_\w+' not found in type: 'mutation_root'/.test(message)) {
     return 'Your role may not invite people here.';
   }
@@ -177,6 +174,8 @@ const INSERT_INVITATION = `mutation NewSignInLink($user: String!) {
 }`;
 
 /**
+ * The dialog block (dialog-1): its icon, title and line, the copy-link row.
+ *
  * A new link for somebody already here — they forgot their password, or the
  * first link ran out. It is an invitation like the first: the operator makes
  * invitations, and a person asks for recovery themselves (ADR api-surfaces/014).
@@ -251,7 +250,10 @@ const SET_BLOCKED = `mutation SetBlocked($user: String!, $blocked: Boolean!) {
   person: update_donat_auth_user_by_pk(pk_columns: { user_id: $user }, _set: { blocked: $blocked }) { blocked }
 }`;
 
-/** Blocking or unblocking somebody, said before it is done. */
+/**
+ * Blocking or unblocking somebody, said before it is done: the dialog block's
+ * (dialog-1) confirmation, with the destructive action for a block.
+ */
 export function BlockDialog({
   userId,
   email,
@@ -307,6 +309,18 @@ export function BlockDialog({
 
 const KNOWN_ROLES = `query KnownRoles { people: donat_auth_user(limit: 1000) { user_role } }`;
 
+// The table holds an address once only among people with a password, so a
+// second invitation for one is not refused by the engine: it would make a
+// second person. The dialog asks first.
+const SAME_ADDRESS = `query SameAddress($email: String!) {
+  people: donat_auth_user(where: { user_email: { _ilike: $email } }, limit: 1) { user_id }
+}`;
+
+/** An address as an `_ilike` pattern that matches only itself, in any case. */
+export function exactly(address: string): string {
+  return address.trim().replace(/[\\%_]/g, (character) => `\\${character}`);
+}
+
 // Two inserts in one document, which the engine runs as one transaction: a
 // refused invitation leaves nobody half-made. The engine has no nested
 // inserts, so the person's key is chosen here — the operator's insert
@@ -358,6 +372,7 @@ export function InviteDialog({ open, onClose, onDone }: CreateDialogProps): Reac
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [made, setMade] = useState<{ id: string; expires_at?: string; user_id: string } | null>(null);
+  const [existing, setExisting] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -385,7 +400,13 @@ export function InviteDialog({ open, onClose, onDone }: CreateDialogProps): Reac
     if (!looksLikeAnAddress(email) || !chosenRole) return;
     setBusy(true);
     setError(null);
+    setExisting(null);
     try {
+      const same = await graphql<{ people: Array<{ user_id: string }> }>(SAME_ADDRESS, { email: exactly(email) });
+      if (same.people.length) {
+        setExisting(same.people[0].user_id);
+        return;
+      }
       const userId = crypto.randomUUID();
       const person: Record<string, unknown> = { user_id: userId, user_email: email.trim(), user_role: chosenRole };
       if (name.trim()) person.user_alias = name.trim();
@@ -483,7 +504,13 @@ export function InviteDialog({ open, onClose, onDone }: CreateDialogProps): Reac
                   value={role || null}
                   onValueChange={(next) => setRole(next ? String(next) : '')}
                 >
-                  <SelectTrigger id="invite-role" className="w-full" data-testid="invite-role">
+                  <SelectTrigger
+                    id="invite-role"
+                    className="w-full"
+                    aria-invalid={roleError ? true : undefined}
+                    aria-describedby={roleError ? 'invite-role-error' : undefined}
+                    data-testid="invite-role"
+                  >
                     <SelectValue placeholder="Choose a role" />
                   </SelectTrigger>
                   <SelectContent>
@@ -509,9 +536,21 @@ export function InviteDialog({ open, onClose, onDone }: CreateDialogProps): Reac
                     ? `${chosen.count} ${chosen.count === 1 ? 'person has' : 'people have'} this role. They see and do exactly what it is granted.`
                     : 'The role they act as. The engine signs them in only for a role this deployment declares.'}
                 </FieldDescription>
-                {roleError ? <FieldError>{roleError}</FieldError> : null}
+                {roleError ? <FieldError id="invite-role-error">{roleError}</FieldError> : null}
               </Field>
             </FieldGroup>
+            {existing ? (
+              <>
+                <Separator />
+                <p className="text-sm text-destructive" data-testid="invite-existing">
+                  Somebody with this address is already here.{' '}
+                  <Button variant="link" className="h-auto p-0 align-baseline" onClick={() => onDone({ id: existing })}>
+                    Open their page
+                  </Button>{' '}
+                  to send them a new sign-in link.
+                </p>
+              </>
+            ) : null}
             {error ? (
               <>
                 <Separator />

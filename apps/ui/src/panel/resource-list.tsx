@@ -75,6 +75,15 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
   const list = useResourceList(resource);
   const presentation = usePresentation(resource);
   const def = list.def;
+  // A sort by a derived column arrives only by URL — its header offers none —
+  // and the engine has no column to order by. It is dropped, not sent.
+  const unsortable = presentation.unsortable;
+  const sort = list.sorting.value;
+  useEffect(() => {
+    if (unsortable?.length && sort.some((entry) => unsortable.includes(entry.field))) {
+      list.sorting.set(sort.filter((entry) => !unsortable.includes(entry.field)));
+    }
+  }, [list.sorting, sort, unsortable]);
   const plural = pluralLabel(def, resource);
   const single = singularLabel(def, resource);
   const all = listColumns(def);

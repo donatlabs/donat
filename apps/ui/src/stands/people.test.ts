@@ -19,9 +19,20 @@ describe('what the people list knows about a person', () => {
     });
   });
 
+  it('prefers a link that still works over a newer one that ran out', () => {
+    expect(
+      personFacts({
+        invitations: [
+          { id: 'newer', expires_at: EARLIER },
+          { id: 'older', expires_at: LATER },
+        ],
+      }),
+    ).toMatchObject({ open_invitation: 'older', open_invitation_expired: false });
+  });
+
   it('says nothing it was not given', () => {
-    // A role that cannot read the far tables is not answered them; the row
-    // then carries neither field, and the person is simply not known to wait.
+    // A row read without the relationships (`derive` runs on every read path,
+    // including a mutation's answer) is not known to be waiting on anything.
     expect(personFacts({})).toEqual({
       last_sign_in: null,
       open_invitation: null,

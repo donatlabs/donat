@@ -447,7 +447,6 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
           <Separator orientation="vertical" className="mr-1 data-vertical:h-4 data-vertical:self-center" />
           <div className="min-w-0 flex-1">
             <AppBreadcrumbs />
-
           </div>
           <Badge variant="outline">role: {role || '—'}</Badge>
           <RefreshButton />
