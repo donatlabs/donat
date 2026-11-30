@@ -65,9 +65,12 @@ describe('ServersScreen', () => {
     await screen.findByTestId('server-connect');
     expect(screen.getByTestId('server-connection').textContent).toBe('Not connected');
     expect(within(screen.getByTestId('servers-list')).getByText(/Your account, not connected/)).toBeTruthy();
-    const link = screen.getByTestId('server-connect-link');
-    expect(link.getAttribute('href')).toBe('http://localhost:8080/connect/jira');
-    expect(link.textContent).toContain('Connect jira');
+    // Starting is a form posted to this origin, never a link another site could open.
+    const start = screen.getByTestId('server-connect-start');
+    expect(start.textContent).toContain('Connect jira');
+    const form = start.closest('form')!;
+    expect(form.getAttribute('method')).toBe('post');
+    expect(form.getAttribute('action')).toBe('/connect/jira');
     expect(screen.queryByTestId('server-account-note')).toBeNull();
     expect(screen.queryByTestId('server-disconnect')).toBeNull();
   });
@@ -83,11 +86,37 @@ describe('ServersScreen', () => {
     expect((await screen.findByTestId('server-detail')).textContent).toContain('It says it is Atlassian MCP');
   });
 
+  it('asks before connecting, naming the person, when the engine sends them here', async () => {
+    stubMcp({
+      tools: ['describe_upstreams'],
+      calls: {
+        describe_upstreams: () =>
+          ok({ upstreams: [GITHUB, { ...JIRA, connected: false, connect_url: 'http://localhost:8080/connect/jira' }] }),
+      },
+    });
+    renderAgent(<ServersScreen />, '/?confirm=jira');
+    const confirm = await screen.findByTestId('connect-confirm');
+    expect(confirm.textContent).toContain('Connect your account at jira?');
+    const form = screen.getByTestId('connect-confirm-continue').closest('form')!;
+    expect(form.getAttribute('method')).toBe('post');
+    expect(form.getAttribute('action')).toBe('/connect/jira');
+    expect(screen.getByTestId('server-detail').textContent).toContain('It says it is Atlassian MCP');
+  });
+
+  it('ignores an address that names a server this role does not reach, or no code at all', async () => {
+    stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [JIRA] }) } });
+    renderAgent(<ServersScreen />, '/?connected=evil&confirm=evil&connect_error=%3Cb%3Ehi%20there%3C%2Fb%3E');
+    await screen.findByTestId('server-detail');
+    expect(screen.queryByTestId('connect-outcome')).toBeNull();
+    expect(screen.queryByTestId('connect-confirm')).toBeNull();
+  });
+
   it('says when the connect route came back refused', async () => {
     stubMcp({ tools: ['describe_upstreams'], calls: { describe_upstreams: () => ok({ upstreams: [JIRA] }) } });
     renderAgent(<ServersScreen />, '/?connect_error=provider_access_denied');
     const outcome = await screen.findByTestId('connect-outcome');
     expect(outcome.textContent).toContain('Your account was not connected');
+    expect(outcome.textContent).toContain('The server turned the connection down');
     expect(outcome.textContent).toContain('provider_access_denied');
   });
 
@@ -97,7 +126,11 @@ describe('ServersScreen', () => {
       tools: ['describe_upstreams'],
       calls: {
         describe_upstreams: () =>
-          ok({ upstreams: [{ ...JIRA, connected: true, connect_url: 'http://localhost:8080/connect/jira' }] }),
+          ok({
+            upstreams: [
+              { ...JIRA, connected: true, connected_as: 'ana@acme.example', connect_url: 'http://localhost:8080/connect/jira' },
+            ],
+          }),
       },
     });
     const realFetch = globalThis.fetch;
@@ -111,8 +144,12 @@ describe('ServersScreen', () => {
     renderAgent(<ServersScreen />);
     await screen.findByTestId('server-connected');
     expect(screen.getByTestId('server-connection').textContent).toBe('Connected');
+    expect(screen.getByTestId('server-connected-as').textContent).toBe('ana@acme.example');
+    // Asks first; nothing is posted until confirmed.
     fireEvent.click(screen.getByTestId('server-disconnect'));
-    await vi.waitFor(() => expect(posted).toEqual(['POST http://localhost:8080/connect/jira/disconnect']));
+    expect(posted).toEqual([]);
+    fireEvent.click(await screen.findByTestId('server-disconnect-confirm'));
+    await vi.waitFor(() => expect(posted).toEqual(['POST /connect/jira/disconnect']));
   });
 
   it('without a connect address, says an operator connects it', async () => {

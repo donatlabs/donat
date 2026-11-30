@@ -1,14 +1,26 @@
-import { useState, type ReactElement } from 'react';
+import { useEffect, useState, type ReactElement } from 'react';
 import { useSearchParams } from 'react-router';
 import { AlertCircleIcon, CheckIcon, PencilIcon, PlugIcon, ServerIcon } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
-import { Button, buttonVariants } from '@/components/ui/button';
+import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
+import { useAuth } from '../auth/auth-context';
 import { AgentEmpty, AgentGate, AgentPage, ReadOnlyNote, ToolName, useToolCall } from './agent';
+import { ButtonLink } from './link';
 import { PageHeader } from './page';
 import { ErrorState, RetryButton } from './states';
 
@@ -22,15 +34,17 @@ import { ErrorState, RetryButton } from './states';
  *
  * Each server says whose account a call goes out as (`account`): the
  * person's own, the deployment's, or none. For the person's own, it says
- * whether theirs is connected; where the deployment lets each person connect
- * their own (`connect_url`), the block's connect and disconnect buttons are
- * drawn, and lead to the engine's `/connect/<server>` routes — the person
- * signs in at the server, never here.
+ * whether theirs is connected and as which account there; where the
+ * deployment lets each person connect their own (`connect_url`), the block's
+ * connect and disconnect buttons are drawn. Connecting is a form posted to
+ * the engine's `/connect/<server>`, from this page, after a question that
+ * names the person — so no other site can start it for them — and the person
+ * signs in at the server, never here. Disconnecting asks first, as every
+ * destructive action of the panel does.
  *
- * Read-only. Which servers are published, which of their tools, to which
- * roles, and with which credential is `mcp.yaml` and `donat mcp pin`: there
- * is nothing to connect or disconnect from a screen, so the block's connect
- * buttons and permission menus are not drawn.
+ * Which servers are published, which of their tools, to which roles, and
+ * with which credential is `mcp.yaml` and `donat mcp pin`; the block's
+ * permission menus are not drawn.
  */
 
 const TITLE = 'Servers';
@@ -60,6 +74,40 @@ export interface Upstream {
   pinned_at?: string | null;
   protocol_version?: string | null;
   tools: UpstreamTool[];
+  /** The account at the server the caller's own calls go out as. */
+  connected_as?: string | null;
+}
+
+/** The path of an engine URL, so the panel posts to the origin it is on. */
+function pathOf(url: string): string {
+  try {
+    return new URL(url, window.location.origin).pathname;
+  } catch {
+    return url;
+  }
+}
+
+/** What each refusal of the engine's connect routes means, for the person. */
+const CONNECT_ERRORS: Record<string, string> = {
+  signed_out: 'You were signed out before the server answered. Sign in and connect again.',
+  invalid_state: 'The connection was started too long ago, in another browser, or by somebody else. Start it again.',
+  not_a_person: 'This sign-in does not name you in a company, so there is no account to connect it to.',
+  missing_code: 'The server came back without an answer. Start again.',
+  scope_shortfall: 'The server granted less than this deployment needs. Connect again and allow everything it asks for.',
+  another_account: 'A different account at this server is already connected for you. Disconnect it first.',
+  foreign_token_origin: 'The server answered from somewhere this deployment does not expect. Nothing was stored.',
+  unknown_subject: 'The server did not say which account it is. Nothing was stored.',
+  connect_failed: 'The account could not be connected. Nothing was stored; try again.',
+  cross_origin: 'The request did not come from this panel, so it was refused.',
+};
+
+const ERROR_CODE = /^[a-z0-9_-]{1,72}$/;
+
+function connectErrorSentence(code: string): string {
+  const known = CONNECT_ERRORS[code];
+  if (known) return known;
+  if (code.startsWith('provider_')) return 'The server turned the connection down. Nothing was stored; you can try again.';
+  return 'The account could not be connected. Nothing was stored; try again.';
 }
 
 const CALLED_WITH: Record<UpstreamAccount, string> = {
@@ -82,12 +130,17 @@ export function ServersScreen(): ReactElement {
   );
 }
 
-/** What the engine's connect routes came back with, read off the address. */
-function ConnectOutcome(): ReactElement | null {
+/**
+ * What the engine's connect routes came back with, read off the address. A
+ * server name counts only when it is one this role reaches and is connected,
+ * and a refusal only when it looks like one of the engine's codes: the
+ * address is anybody's to write.
+ */
+function ConnectOutcome({ upstreams }: { upstreams: Upstream[] }): ReactElement | null {
   const [params] = useSearchParams();
   const connected = params.get('connected');
   const failed = params.get('connect_error');
-  if (connected) {
+  if (connected && upstreams.some((upstream) => upstream.name === connected && upstream.connected)) {
     return (
       <Alert data-testid="connect-outcome">
         <CheckIcon />
@@ -96,13 +149,13 @@ function ConnectOutcome(): ReactElement | null {
       </Alert>
     );
   }
-  if (failed) {
+  if (failed && ERROR_CODE.test(failed)) {
     return (
       <Alert variant="destructive" data-testid="connect-outcome">
         <AlertCircleIcon />
         <AlertTitle>Your account was not connected</AlertTitle>
         <AlertDescription>
-          The server answered <span className="font-mono">{failed}</span>. Nothing was stored; you can try again.
+          {connectErrorSentence(failed)} <span className="font-mono text-xs">({failed})</span>
         </AlertDescription>
       </Alert>
     );
@@ -110,17 +163,72 @@ function ConnectOutcome(): ReactElement | null {
   return null;
 }
 
+/** The signed-in person's address, to say whose account is being connected. */
+function useSignedInEmail(): string | null {
+  const auth = useAuth();
+  const [email, setEmail] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void auth.session().then((session) => {
+      if (!cancelled) setEmail(session.user?.email ?? session.user?.name ?? null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [auth]);
+  return email;
+}
+
+/**
+ * The question the engine's `/connect/<server>` sends a person to before
+ * anything starts: it names who is signed in, and only a form posted from
+ * here goes on to the server's sign-in.
+ */
+function ConfirmConnect({ upstream }: { upstream: Upstream }): ReactElement {
+  const email = useSignedInEmail();
+  return (
+    <Alert data-testid="connect-confirm">
+      <PlugIcon />
+      <AlertTitle>Connect your account at {upstream.name}?</AlertTitle>
+      <AlertDescription className="flex flex-col items-start gap-3">
+        <span>
+          It is connected for {email ? <span className="font-medium text-foreground">{email}</span> : 'you'}, the person
+          signed in here. You sign in at {upstream.name}; only a token for that account is kept, and only your own calls
+          use it. If you did not ask for this, cancel.
+        </span>
+        <span className="flex flex-wrap gap-2">
+          <form method="post" action={pathOf(upstream.connect_url ?? '')}>
+            <Button type="submit" data-testid="connect-confirm-continue">
+              <PlugIcon data-icon="inline-start" />
+              Continue to {upstream.name}
+            </Button>
+          </form>
+          <ButtonLink to="/agent/servers" variant="outline" data-testid="connect-confirm-cancel">
+            Cancel
+          </ButtonLink>
+        </span>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
 function Servers(): ReactElement {
   const described = useToolCall<{ upstreams: Upstream[] }>('describe_upstreams', {});
   const [params] = useSearchParams();
-  const [selectedName, setSelectedName] = useState<string | null>(params.get('connected'));
+  const [selectedName, setSelectedName] = useState<string | null>(params.get('connected') ?? params.get('confirm'));
   const upstreams = described.status === 'ready' ? described.data.upstreams : [];
   const selected = upstreams.find((upstream) => upstream.name === selectedName) ?? upstreams[0];
 
   return (
     <AgentPage testId="agent-servers">
       <PageHeader title={TITLE} description={DESCRIPTION} />
-      <ConnectOutcome />
+      <ConnectOutcome upstreams={upstreams} />
+      {(() => {
+        const asked = upstreams.find(
+          (upstream) => upstream.name === params.get('confirm') && upstream.account === 'yours' && upstream.connect_url,
+        );
+        return asked ? <ConfirmConnect upstream={asked} /> : null;
+      })()}
       <ReadOnlyNote title="Servers are added at deploy time">
         A server and its tools are declared in{' '}
         <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">mcp.yaml</code> and reviewed
@@ -207,6 +315,7 @@ function accountLine(upstream: Upstream): string {
  */
 function YourAccount({ upstream, onChanged }: { upstream: Upstream; onChanged: () => void }): ReactElement | null {
   const [state, setState] = useState<'idle' | 'busy' | 'failed'>('idle');
+  const [asking, setAsking] = useState(false);
   if (upstream.account !== 'yours') return null;
   if (!upstream.connected) {
     return (
@@ -219,10 +328,12 @@ function YourAccount({ upstream, onChanged }: { upstream: Upstream; onChanged: (
             : ' Whoever operates this deployment connects it.'}
         </p>
         {upstream.connect_url ? (
-          <a href={upstream.connect_url} className={cn(buttonVariants())} data-testid="server-connect-link">
-            <PlugIcon data-icon="inline-start" />
-            Connect {upstream.name}
-          </a>
+          <form method="post" action={pathOf(upstream.connect_url)}>
+            <Button type="submit" data-testid="server-connect-start">
+              <PlugIcon data-icon="inline-start" />
+              Connect {upstream.name}
+            </Button>
+          </form>
         ) : null}
       </div>
     );
@@ -233,29 +344,59 @@ function YourAccount({ upstream, onChanged }: { upstream: Upstream; onChanged: (
       data-testid="server-connected"
     >
       <p className="text-sm text-muted-foreground">
-        Your account is connected: your agent’s calls to {upstream.name} go out as you.
+        Your account is connected: your agent’s calls to {upstream.name} go out as{' '}
+        {upstream.connected_as ? (
+          <span className="font-medium text-foreground" data-testid="server-connected-as">
+            {upstream.connected_as}
+          </span>
+        ) : (
+          'you'
+        )}
+        .
         {state === 'failed' ? ' It could not be disconnected; try again.' : ''}
       </p>
       {upstream.connect_url ? (
-        <Button
-          variant="outline"
-          className="text-destructive hover:text-destructive"
-          disabled={state === 'busy'}
-          data-testid="server-disconnect"
-          onClick={() => {
-            setState('busy');
-            fetch(`${upstream.connect_url}/disconnect`, { method: 'POST', credentials: 'same-origin' })
-              .then((response) => {
-                if (!response.ok) throw new Error(String(response.status));
-                setState('idle');
-                onChanged();
-              })
-              .catch(() => setState('failed'));
-          }}
-        >
+        <Button variant="destructive" data-testid="server-disconnect" onClick={() => setAsking(true)}>
           Disconnect
         </Button>
       ) : null}
+      <AlertDialog open={asking} onOpenChange={(open) => !open && state !== 'busy' && setAsking(false)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Disconnect your account at {upstream.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {upstream.connected_as ? (
+                <span className="block font-medium text-foreground break-words">{upstream.connected_as}</span>
+              ) : null}
+              Your agent’s calls to {upstream.name} are refused until you connect an account again.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={state === 'busy'}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={state === 'busy'}
+              data-testid="server-disconnect-confirm"
+              onClick={() => {
+                setState('busy');
+                fetch(`${pathOf(upstream.connect_url ?? '')}/disconnect`, { method: 'POST', credentials: 'same-origin' })
+                  .then((response) => {
+                    if (!response.ok) throw new Error(String(response.status));
+                    setState('idle');
+                    setAsking(false);
+                    onChanged();
+                  })
+                  .catch(() => {
+                    setState('failed');
+                    setAsking(false);
+                  });
+              }}
+            >
+              {state === 'busy' ? 'Disconnecting…' : 'Disconnect'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
