@@ -129,6 +129,20 @@ describe('an invitation that is still open', () => {
     expect(posts).toEqual(['/auth/logout', ROUTE]);
   });
 
+  it('stops saying who is signed in once continuing signed them out, even if the password is refused', async () => {
+    show({
+      'GET /auth/session': json({ authenticated: true, role: 'operator', user: { id: 'u-op', email: 'operator@example.test' } }),
+      [`GET ${ROUTE}`]: open(),
+      'POST /auth/logout': json({}),
+      [`POST ${ROUTE}`]: refused(400, 'weak_password', 'Choose a longer password.'),
+    });
+
+    await screen.findByTestId('invitation-other-session');
+    await accept();
+    await waitFor(() => expect(screen.getByTestId('invitation-error').textContent).not.toBe(''));
+    expect(screen.queryByTestId('invitation-other-session')).toBeNull();
+  });
+
   it('says nothing to the person the link is for, whatever the case of their address', async () => {
     const { calls } = show({
       'GET /auth/session': json({ authenticated: true, role: 'support', user: { id: 'u-g', email: 'Grace@Example.test' } }),

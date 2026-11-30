@@ -177,7 +177,11 @@ export default function InvitationPage(): ReactElement {
     try {
       // Signed in as somebody else: their session here ends first, so
       // nothing they had open goes on as them after the link is used.
-      if (other) await endThisSession().catch(() => undefined);
+      if (other) {
+        await endThisSession().catch(() => undefined);
+        // Signed out here now, whatever the engine says to the password.
+        setCurrent(null);
+      }
       await acceptInvitation(id, {
         password,
         ...(!invitation.recovery && name.trim() ? { name: name.trim() } : {}),

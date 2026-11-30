@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import { hrefFor, type ResourceDef } from '@refinest/core';
@@ -285,7 +285,28 @@ function useListDefaults(resource: string, presentation: Presentation): boolean 
     if (wantSort && defaultSort) url.setSort([defaultSort], { historyMode: 'replace' });
     if (wantView && defaultView) url.setFilters(defaultView.filters(new Date()) as never, { historyMode: 'replace' });
   }, [wantSort, wantView, defaultSort, defaultView, url]);
+  // An address that holds the default view as it was opened some time ago
+  // (a reload, Back, a bookmark) is written again with now, once: "waiting"
+  // means still waiting, not waiting when the address was made.
+  const refreshed = useRef(false);
+  useEffect(() => {
+    if (refreshed.current || !defaultView || wantView) return;
+    refreshed.current = true;
+    if (url.search.trim() || !sameCondition(url.filters, defaultView.filters(EPOCH))) return;
+    const now = new Date();
+    if (staleMoments(url.filters, now)) {
+      url.setFilters(defaultView.filters(now) as never, { historyMode: 'replace' });
+    }
+  }, [defaultView, wantView, url]);
   return wantSort || wantView;
+}
+
+/** Whether any moment in `filters` is more than a minute away from `now`. */
+function staleMoments(filters: unknown, now: Date): boolean {
+  if (typeof filters === 'string') return isMoment(filters) && Math.abs(new Date(filters).getTime() - now.getTime()) > 60_000;
+  if (Array.isArray(filters)) return filters.some((item) => staleMoments(item, now));
+  if (filters && typeof filters === 'object') return Object.values(filters).some((item) => staleMoments(item, now));
+  return false;
 }
 
 /**
@@ -299,7 +320,23 @@ export function nextSort(current: readonly SortEntry[], field: string, preset?: 
   if (entry?.field !== field) return [{ field, direction: 'asc' }];
   if (entry.direction === 'asc') return [{ field, direction: 'desc' }];
   if (preset && preset.field === field && preset.direction === 'desc') return [{ field, direction: 'asc' }];
-  return [];
+  // Round again to the list's own order, said as it is rather than left for
+  // the address to be filled in again.
+  return preset ? [preset] : [];
+}
+
+/**
+ * Clearing a list's search and filters: every row. On a list that opens
+ * filtered that is "every row" on purpose, not its default view again.
+ */
+function clearFilters(list: ListController, presentation: Presentation): void {
+  list.pagination.setPage(1);
+  if (!presentation.defaultView) {
+    list.filters.clearAll();
+    return;
+  }
+  list.filters.setSearch('');
+  list.filters.set([ALL_ROWS] as never);
 }
 
 function isLeaf(node: unknown): node is Leaf {
@@ -738,6 +775,20 @@ export function periodStart(period: string, now: Date = new Date()): string | un
 }
 
 /**
+ * Whether a start pinned earlier is still `period`: within a twentieth of
+ * the period (and at least five minutes) of where it would start now — a
+ * link to "the last 7 days" opened next week is "Since <then>".
+ */
+export function periodHolds(period: string, start: unknown, now: Date = new Date()): boolean {
+  const expected = periodStart(period, now);
+  const at = typeof start === 'string' ? new Date(start).getTime() : Number.NaN;
+  if (!expected || Number.isNaN(at)) return false;
+  if (period === 'today') return expected === new Date(at).toISOString();
+  const hours = PERIODS.find((option) => option.value === period)?.hours ?? 0;
+  return Math.abs(new Date(expected).getTime() - at) <= Math.max(5 * 60_000, hours * 3_600_000 * 0.05);
+}
+
+/**
  * The period a list is narrowed to, from the toolbar: a condition `field >=
  * <start>` among its filters, and its name beside it in the address
  * (`?range=7d`). The start is pinned when it is picked, so a link shows the
@@ -758,8 +809,7 @@ function TimeRange({
   const [params] = useSearchParams();
   const leaf = filters.find((node): node is Leaf => isLeaf(node) && node.field === field && node.op === 'gte');
   const named = params.get('range');
-  const known = PERIODS.some((option) => option.value === named && option.value !== 'all');
-  const value = !leaf ? 'all' : known ? named! : 'since';
+  const value = !leaf ? 'all' : named && periodHolds(named, leaf.value) ? named : 'since';
   const options: RangeOption[] = [
     ...PERIODS,
     ...(value === 'since' ? [{ value: 'since', label: `Since ${formatWhen(leaf?.value)}`, hours: null }] : []),
@@ -1333,10 +1383,7 @@ function ListBody({
             action: (
               <Button
                 variant="outline"
-                onClick={() => {
-                  list.pagination.setPage(1);
-                  list.filters.clearAll();
-                }}
+                onClick={() => clearFilters(list, presentation)}
               >
                 <XIcon data-icon="inline-start" />
                 Clear filters
@@ -1531,10 +1578,7 @@ function ActivityBody({
             ? 'Nothing matches this search, filter or period. Try another, or clear them.'
             : 'Try another search or filter, or clear them.'
         }
-        onClear={() => {
-          list.pagination.setPage(1);
-          list.filters.clearAll();
-        }}
+        onClear={() => clearFilters(list, presentation)}
       />
     );
   }

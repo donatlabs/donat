@@ -6,7 +6,7 @@ import { AppRoutes } from '../app';
 import { Providers } from '../components/providers';
 import { standsFromEnv } from '../stands';
 import { forgetAgentTools } from './agent';
-import { nextSort, periodStart, facetSelection, withFacet } from './resource-list';
+import { facetSelection, nextSort, periodHolds, periodStart, withFacet } from './resource-list';
 import { expiryLabel, expiresWithinADay } from './field-value';
 import { perDay } from './subject-calls';
 
@@ -292,6 +292,8 @@ describe('the people list', () => {
     const { asked } = mount('/users', { rows: 'own' });
     const trigger = await screen.findAllByRole('button', { name: 'Actions for Ada Lovelace' }, { timeout: 5000 });
     await waitFor(() => expect(asked.some((call) => call.name === 'describe_journal')).toBe(true));
+    // Its answer read, not only asked for.
+    await new Promise((resolve) => setTimeout(resolve, 100));
     openMenu(trigger[0]!);
     await screen.findAllByRole('menuitem');
     expect(screen.queryByTestId('row-calls')).toBeNull();
@@ -351,6 +353,33 @@ describe('a person’s page', () => {
   });
 });
 
+describe('the invitations list', () => {
+  const encoded = (filters: unknown[]) =>
+    btoa(JSON.stringify({ v: 1, filters })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+  it('asks again about "waiting" now, when its address was made days ago', async () => {
+    const then = new Date(Date.now() - 3 * DAY).toISOString();
+    const old = [{ or: [{ and: [{ field: 'accepted_at', op: 'isNull' }, { field: 'expires_at', op: 'gte', value: then }] }] }];
+    const { sent } = mount(`/invitations?invitations.filters=${encoded(old)}`);
+    await waitFor(
+      () => {
+        const where = lastList(sent, 'donat_auth_invitation')?.variables.where as { _and: { expires_at?: { _gte: string } }[] };
+        const from = new Date(where._and[1]!.expires_at!._gte).getTime();
+        expect(Math.abs(Date.now() - from)).toBeLessThan(60_000);
+      },
+      { timeout: 5000 },
+    );
+  });
+
+  it('clears a search that matched nothing to every link, not back to the waiting ones', async () => {
+    const { sent } = mount('/invitations?invitations.q=nobody');
+    const clear = await screen.findAllByRole('button', { name: 'Clear filters' }, { timeout: 5000 });
+    fireEvent.click(clear[0]!);
+    await waitFor(() => expect(urlState('invitations').filters).toEqual([{ and: [] }]));
+    await waitFor(() => expect(lastList(sent, 'donat_auth_invitation')?.variables.where).toBeUndefined());
+  });
+});
+
 describe('the sign-in journal', () => {
   it('says why a sign-in was refused, on the entry', async () => {
     mount('/journal');
@@ -377,7 +406,8 @@ describe('the sign-in journal', () => {
       .replace(/\+/g, '-')
       .replace(/\//g, '_')
       .replace(/=+$/, '');
-    mount(`/journal?journal.filters=${filters}`);
+    // Even where the address still names the period it was picked as.
+    mount(`/journal?journal.filters=${filters}&range=7d`);
     const trigger = await screen.findByTestId('list-range', undefined, { timeout: 5000 });
     expect(trigger.textContent).toMatch(/^Since /);
   });
@@ -430,8 +460,21 @@ describe('the pieces, alone', () => {
     expect(nextSort([preset], 'created_at', preset)).toEqual([{ field: 'created_at', direction: 'asc' }]);
     expect(nextSort([{ field: 'created_at', direction: 'asc' }], 'created_at', preset)).toEqual([preset]);
     expect(nextSort([preset], 'user_alias', preset)).toEqual([{ field: 'user_alias', direction: 'asc' }]);
-    // Another column runs the usual round and lands on the default again.
-    expect(nextSort([{ field: 'user_alias', direction: 'desc' }], 'user_alias', preset)).toEqual([]);
+    // Another column runs the usual round and lands on the default again, said as it is.
+    expect(nextSort([{ field: 'user_alias', direction: 'desc' }], 'user_alias', preset)).toEqual([preset]);
+    expect(nextSort([{ field: 'user_alias', direction: 'desc' }], 'user_alias')).toEqual([]);
+  });
+
+  it('believes a period’s name only while its pinned start still fits it', () => {
+    const now = new Date('2026-11-30T15:42:10Z');
+    const start = periodStart('7d', now)!;
+    expect(periodHolds('7d', start, now)).toBe(true);
+    // An hour on, still the last seven days; three weeks on, it is not.
+    expect(periodHolds('7d', start, new Date(now.getTime() + 3_600_000))).toBe(true);
+    expect(periodHolds('7d', start, new Date(now.getTime() + 21 * DAY))).toBe(false);
+    expect(periodHolds('today', periodStart('today', now), now)).toBe(true);
+    expect(periodHolds('today', periodStart('today', new Date(now.getTime() - DAY)), now)).toBe(false);
+    expect(periodHolds('all', start, now)).toBe(false);
   });
 
   it('reads back what a facet wrote, values and none alike', () => {
