@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
 
 import { AccountScreen } from './account';
 import { AuthProvider } from '../auth/auth-context';
@@ -34,9 +35,12 @@ function show(session: SessionState, routes: Record<string, Answer> = {}) {
     recover: async () => false,
     signOut,
   };
+  // Inside the shell's router, as the panel draws it: an open key is in the address.
   render(
     <AuthProvider transport={transport}>
-      <AccountScreen />
+      <MemoryRouter>
+        <AccountScreen />
+      </MemoryRouter>
     </AuthProvider>,
   );
   return { ...engine, signOut };

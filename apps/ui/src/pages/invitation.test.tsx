@@ -60,8 +60,9 @@ describe('an invitation that is still open', () => {
     await waitFor(() =>
       expect((screen.getByTestId('invitation-email') as HTMLInputElement).value).toBe('grace@example.test'),
     );
-    // Asked for by the id in the address, and with nothing else.
-    expect(calls).toEqual([
+    // Asked for by the id in the address, and with nothing else. (Beside it,
+    // who this browser is already signed in as — a question with no body.)
+    expect(calls.filter((call) => call.path !== '/auth/session')).toEqual([
       { method: 'GET', path: ROUTE, body: undefined, credentials: 'include', contentType: undefined },
     ]);
     expect(screen.getByText('At least 12 characters.')).toBeTruthy();
@@ -103,6 +104,44 @@ describe('an invitation that is still open', () => {
       password: 'a long enough passphrase',
       name: 'Grace Hopper',
     });
+  });
+
+  /**
+   * An operator who copies a link they made and opens it to test it is
+   * signed in here as themselves: the page says whose the link is, and
+   * continuing ends their session first.
+   */
+  it('warns a browser signed in as somebody else, and signs them out before accepting', async () => {
+    const { calls } = show({
+      'GET /auth/session': json({ authenticated: true, role: 'operator', user: { id: 'u-op', email: 'operator@example.test' } }),
+      [`GET ${ROUTE}`]: open(),
+      'POST /auth/logout': json({}),
+      [`POST ${ROUTE}`]: signedInAs('grace@example.test'),
+    });
+
+    const warning = await screen.findByTestId('invitation-other-session');
+    expect(warning.textContent).toContain('You are signed in as operator@example.test');
+    expect(warning.textContent).toContain('This link is for grace@example.test. Continuing signs you out here.');
+    await accept();
+
+    await waitFor(() => expect(navigation.assign).toHaveBeenCalledWith('/'));
+    const posts = calls.filter((call) => call.method === 'POST').map((call) => call.path);
+    expect(posts).toEqual(['/auth/logout', ROUTE]);
+  });
+
+  it('says nothing to the person the link is for, whatever the case of their address', async () => {
+    const { calls } = show({
+      'GET /auth/session': json({ authenticated: true, role: 'support', user: { id: 'u-g', email: 'Grace@Example.test' } }),
+      [`GET ${ROUTE}`]: open(),
+      [`POST ${ROUTE}`]: signedInAs('grace@example.test'),
+    });
+
+    await waitFor(() => expect(calls.some((call) => call.path === '/auth/session')).toBe(true));
+    await screen.findByTestId('invitation-submit');
+    expect(screen.queryByTestId('invitation-other-session')).toBeNull();
+    await accept();
+    await waitFor(() => expect(navigation.assign).toHaveBeenCalledWith('/'));
+    expect(calls.filter((call) => call.method === 'POST').map((call) => call.path)).toEqual([ROUTE]);
   });
 
   it('reads as choosing a new password when the person asked for the link themselves', async () => {
