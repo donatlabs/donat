@@ -93,9 +93,22 @@ approver's inbox (table and phone list) and in the requester's own timeline.
 
 ## 5. Later slices
 
-- **Clarification.** A published tool called without a required scalar
-  argument asks the person for it in a form built from the tool's schema,
-  instead of refusing (roadmap item 5, WrenAI idea 6).
+- **Clarification — implemented (slice 2).** A published saved query called
+  without a required variable (non-null, no default) asks the person for it,
+  under the key `arguments`, in a form built from the variable's type
+  (`string`, `integer`, `number`, `boolean`) and the tool's own argument
+  description. Accepted, the call is made with the person's values; a value of
+  the wrong type, or none, is asked again with the reason; declined, nothing
+  is called and the agent is told not to retry unasked. Two limits, both
+  decided here:
+  - **No supervised tool is asked.** A call that needs approval may also ask
+    its person to confirm. Two questions in a row would need the first answer
+    carried into the second round, and the engine issues no `requestState`;
+    a client is not obliged to resend an earlier answer. So a supervised
+    tool's missing argument stays GraphQL's refusal, as it was.
+  - **Only what a form holds is asked.** A list or an input object is never
+    asked for; a call missing one is refused as before, and so is a call
+    missing several variables when any of them is one a form cannot hold.
 - **URL mode** for a connector credential, per person. This needs per-person
   OAuth in the gateway first.
 - Asking the approver: deciding stays a tool call or the panel.

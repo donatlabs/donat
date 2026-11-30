@@ -4795,6 +4795,24 @@ fn a_client_that_can_ask_has_the_person_confirm_before_a_request_is_kept() {
 }
 
 #[test]
+fn a_supervised_tool_is_never_asked_for_a_missing_argument() {
+    // Two questions in a row would need state the engine does not issue: a
+    // supervised call missing an argument is refused as it always was.
+    let s = served("mcp_supervision_no_clarify");
+    let result = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2 }),
+        json!({ "elicitation": { "form": {} } }),
+        None,
+    );
+    assert!(result.get("inputRequests").is_none(), "{result}");
+    assert_eq!(result["isError"], json!(true), "{result}");
+}
+
+#[test]
 fn a_client_that_cannot_ask_is_answered_as_before() {
     let s = served("mcp_supervision_no_elicit");
     let sale = json!({ "id": 2, "price": 420 });

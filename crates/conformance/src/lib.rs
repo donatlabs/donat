@@ -3997,6 +3997,7 @@ mod tests {
             "jwk",
             "jwt",
             "jwt_claims_map",
+            "mcp_clarify",
             "mcp_context",
             "mcp_gateway",
             "mcp_journal",
