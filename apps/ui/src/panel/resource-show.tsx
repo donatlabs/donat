@@ -45,7 +45,8 @@ import {
   type FieldMeta,
 } from './resource-meta';
 import { ErrorState, RetryButton } from './states';
-import { SubjectCalls, SubjectCallsTile, useSharedJournal } from './subject-calls';
+import { useSharedJournal } from './call-outcomes';
+import { SubjectCalls, SubjectCallsTile } from './subject-calls';
 import { When } from './when';
 
 /**

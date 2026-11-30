@@ -352,13 +352,19 @@ describe('a person’s page', () => {
     const totals = asked.find((call) => call.name === 'call_totals');
     expect(totals?.arguments).toMatchObject({ by: ['status'], subject: 'u-ada' });
     fireEvent.click(tile);
+    // Every day of the window, not the engine's default of the 100 busiest.
+    await waitFor(() =>
+      expect(asked.find((call) => call.name === 'call_totals' && (call.arguments.by as string[])[0] === 'day')?.arguments.limit).toBe(1000),
+    );
+    fireEvent.click(tile);
     const tab = await screen.findByTestId('subject-calls');
     await waitFor(() => expect(within(tab).getByTestId('subject-calls-tiles').textContent).toContain('42'));
     await waitFor(() => expect(within(tab).getByTestId('subject-calls-tools').textContent).toContain('products_lookup'));
     expect(within(tab).getByRole('link', { name: 'Calls of products_lookup' }).getAttribute('href')).toBe(
-      '/agent/calls?subject=u-ada&tool=products_lookup',
+      '/agent/calls?subject=u-ada&tool=products_lookup&range=7d',
     );
-    expect(within(tab).getByTestId('subject-calls-all').getAttribute('href')).toBe('/agent/calls?subject=u-ada');
+    // Each way out keeps the tab's window, so Calls counts what the tab counted.
+    expect(within(tab).getByTestId('subject-calls-all').getAttribute('href')).toBe('/agent/calls?subject=u-ada&range=7d');
     await waitFor(() => expect(within(tab).getByTestId('subject-calls-newest').textContent).toContain('products_lookup'));
     for (const call of asked.filter((entry) => entry.name === 'call_totals' || entry.name === 'list_calls')) {
       expect(call.arguments.subject).toBe('u-ada');
@@ -374,7 +380,7 @@ describe('a person’s page', () => {
     await waitFor(() =>
       expect(asked.filter((call) => call.name === 'list_calls').at(-1)?.arguments).toMatchObject({ subject: 'u-ada', tool: 'products_lookup' }),
     );
-    await waitFor(() => expect(location()).toBe('/agent/calls?subject=u-ada&tool=products_lookup'));
+    await waitFor(() => expect(location()).toBe('/agent/calls?subject=u-ada&tool=products_lookup&range=7d'));
   });
 
   it('shows neither the tile nor the tab to a role that reads only its own calls', async () => {

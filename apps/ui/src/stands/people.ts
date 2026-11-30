@@ -723,8 +723,9 @@ function keysResource(): StandResource {
         created_at: f.dateTime({ system: true, label: 'Created' }),
         expires_at: f.dateTime({ system: true, label: 'Works until' }),
         last_used_at: f.dateTime({ system: true, label: 'Last used' }),
-        // Null while it works; a time to come is a replaced key's grace.
-        revoke_at: f.dateTime({ system: true, label: 'Revoked' }),
+        // Null while it works; a time to come is a replaced key's grace, so
+        // the label says when it stops, past or to come — the badge says which.
+        revoke_at: f.dateTime({ system: true, label: 'Stops working' }),
         key_id: f.string({ system: true, label: 'Key ID', meta: { kind: 'id' } }),
       }),
       views: {

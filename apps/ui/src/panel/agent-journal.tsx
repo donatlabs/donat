@@ -19,7 +19,14 @@ import {
   type StatTile,
   type ToolCall,
 } from './agent';
-import { CALL_STATUS as STATUS, OUTCOME_SERIES } from './call-outcomes';
+import {
+  CALL_STATUS as STATUS,
+  OUTCOME_SERIES,
+  averageTime as formatDuration,
+  shareOfCalls,
+  sumTotals as overall,
+  utcDay,
+} from './call-outcomes';
 import { FilterChips, FilterLink, FiltersSheet, searchWith, useUrlFilters, type FilterField } from './filters';
 import { formatNumber, formatRelative, toDate } from './format';
 import { IdValue } from './ids';
@@ -107,42 +114,9 @@ interface Journal {
   tenanted: boolean;
 }
 
-
 function CallStatus({ status }: { status: Call['status'] }): ReactElement {
   const entry = STATUS[status] ?? STATUS.error;
   return <StatusBadge label={entry.label} tone={entry.tone} icon={entry.icon} />;
-}
-
-/** A duration as a person reads one. */
-export function formatDuration(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined) return '–';
-  if (ms < 1000) return `${formatNumber(Math.round(ms))} ms`;
-  const digits = ms < 10_000 ? 2 : 1;
-  return `${formatNumber(ms / 1000, { minimumFractionDigits: digits, maximumFractionDigits: digits })} s`;
-}
-
-/** Overall counts from totals grouped by status: the tiles' numbers. */
-export function overall(groups: Total[]): { calls: number; ok: number; refused: number; error: number; average_ms: number | null } {
-  const sum = (key: 'calls' | 'ok' | 'refused' | 'error') => groups.reduce((acc, group) => acc + (group[key] ?? 0), 0);
-  const calls = sum('calls');
-  const weighted = groups.reduce((acc, group) => acc + (group.average_ms ?? 0) * group.calls, 0);
-  return { calls, ok: sum('ok'), refused: sum('refused'), error: sum('error'), average_ms: calls ? weighted / calls : null };
-}
-
-/**
- * A day the engine counted in UTC, as that UTC day: printing it in the
- * reader's zone would move a western reader's "Nov 30" to "Nov 29".
- */
-export function utcDay(value: unknown): string {
-  const at = toDate(value);
-  if (!at) return String(value ?? '');
-  const sameYear = at.getUTCFullYear() === new Date().getUTCFullYear();
-  return new Intl.DateTimeFormat(undefined, {
-    timeZone: 'UTC',
-    month: 'short',
-    day: 'numeric',
-    ...(sameYear ? {} : { year: 'numeric' }),
-  }).format(at);
 }
 
 export function JournalScreen(): ReactElement {
@@ -608,11 +582,6 @@ const GROUPINGS = [
 /** The `list_calls` filter a group of each fixed grouping narrows the list to. */
 const GROUP_FILTER: Record<string, string> = { tool: 'tool', person: 'subject', role: 'role', surface: 'surface' };
 
-
-function share(part: number, whole: number): string {
-  return whole ? `${Math.round((part / whole) * 100)}% of calls` : '–';
-}
-
 function GroupKey({ by, value }: { by: string; value: unknown }): ReactElement {
   if (value === null || value === undefined || value === '') return <span className="text-muted-foreground">none</span>;
   if (by === 'day') return <span className="tabular-nums">{utcDay(value)}</span>;
@@ -691,13 +660,13 @@ function Totals({ journal, journalLoading }: { journal: Journal | null; journalL
       value: all ? formatNumber(all.calls) : null,
       note: all ? `${formatDuration(all.average_ms)} on average` : undefined,
     },
-    { key: 'ok', label: 'Answered', value: all ? formatNumber(all.ok) : null, note: all ? share(all.ok, all.calls) : undefined },
-    { key: 'refused', label: 'Refused', value: all ? formatNumber(all.refused) : null, note: all ? share(all.refused, all.calls) : undefined },
+    { key: 'ok', label: 'Answered', value: all ? formatNumber(all.ok) : null, note: all ? shareOfCalls(all.ok, all.calls) : undefined },
+    { key: 'refused', label: 'Refused', value: all ? formatNumber(all.refused) : null, note: all ? shareOfCalls(all.refused, all.calls) : undefined },
     {
       key: 'error',
       label: 'Failed',
       value: all ? formatNumber(all.error) : null,
-      note: all ? share(all.error, all.calls) : undefined,
+      note: all ? shareOfCalls(all.error, all.calls) : undefined,
       alert: Boolean(all && all.error > 0),
     },
   ];

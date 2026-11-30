@@ -818,7 +818,7 @@ export function CopyLinkButton({ link, label = 'Copy link' }: { link: string; la
 }
 
 /** What the Calls screen can be narrowed to from its address: the engine's `list_calls` filters, and a window. */
-export type CallsFilter = Partial<Record<'tool' | 'subject' | 'role' | 'surface' | 'status' | 'range' | 'from' | 'to', string>>;
+export type CallsFilter = Partial<Record<'view' | 'tool' | 'subject' | 'role' | 'surface' | 'status' | 'range' | 'from' | 'to', string>>;
 
 /**
  * The address of the Calls screen narrowed by `filter` — the one way every

@@ -317,7 +317,7 @@ describe('ProvisioningScreen', () => {
       'Change who is in a groupPATCH /Groups/{id}',
       'Remove a personDELETE /Users/{id}',
     ]);
-    expect(within(rows[1]!).getByRole('link', { name: 'Calls' }).getAttribute('href')).toBe('/agent/calls?tool=scim+POST+%2FUsers');
+    expect(within(rows[1]!).getByRole('link', { name: 'Calls' }).getAttribute('href')).toBe('/agent/calls?tool=scim+POST+%2FUsers&surface=rest&range=30d');
     const asked = toolCalls(calls, 'call_totals');
     expect(asked).toHaveLength(1);
     expect(asked[0]!.body!.params!.arguments).toMatchObject({ by: ['tool'], surface: 'rest' });

@@ -31,7 +31,7 @@ import {
   type WorkedExample,
 } from './agent';
 import { OUTCOME_SERIES } from './call-outcomes';
-import { formatNumber, toDate } from './format';
+import { formatCount, formatNumber, toDate } from './format';
 import { ButtonLink, TextLink } from './link';
 import { PageHeader, Page } from './page';
 import { StatusBadge } from './presentation';
@@ -80,6 +80,8 @@ const TOP_TOOLS = 8;
 const LATEST = 5;
 /** `list_my_calls` returns at most this many; the overview counts them. */
 const MINE_LIMIT = 100;
+/** `recall_facts` answers at most this many (the engine's own ceiling). */
+const FACTS_LIMIT = 100;
 /** The most groups one count is asked for: the engine's own ceiling. */
 const MAX_GROUPS = 1000;
 
@@ -218,7 +220,7 @@ function Overview({ tools }: { tools: ReadonlySet<string> }): ReactElement {
             label: 'Your requests',
             value:
               mine.status === 'ready'
-                ? `${formatNumber(mine.data.calls.length)}${mine.data.calls.length >= MINE_LIMIT ? '+' : ''}`
+                ? formatCount(mine.data.calls.length, MINE_LIMIT)
                 : mine.status === 'failed'
                   ? '–'
                   : null,
@@ -237,7 +239,7 @@ function Overview({ tools }: { tools: ReadonlySet<string> }): ReactElement {
             note: calls ? `${formatNumber(calls.refused)} refused · ${formatNumber(calls.error)} failed` : undefined,
             alert: Boolean(calls && calls.error > 0),
             icon: ScrollTextIcon,
-            to: `/agent/calls?view=totals&${range}`,
+            to: callsLink({ view: 'totals', range: time.range }),
           },
         ]
       : []),
@@ -335,7 +337,7 @@ function CallsChart({
     <ChartCard
       title="Calls per day"
       description={`${label}, as the engine counted them: answered, refused and failed.`}
-      action={<ButtonLink to="/agent/calls?view=totals" variant="ghost" size="sm">See totals</ButtonLink>}
+      action={<ButtonLink to={callsLink({ view: 'totals' })} variant="ghost" size="sm">See totals</ButtonLink>}
       testId="overview-chart"
     >
       {state.status === 'failed' ? (
@@ -413,7 +415,7 @@ function FirstRun({ knowledge }: { knowledge: boolean }): ReactElement {
           icon: ScrollTextIcon,
           title: 'Read the calls',
           description: 'Every call made into the deployment, who made it and how it ended.',
-          to: '/agent/calls',
+          to: callsLink({}),
         },
       ]}
     />
@@ -530,6 +532,8 @@ interface Figure {
   key: string;
   label: string;
   value: number | null | undefined;
+  /** The read's cap: at it the figure is "100+", not a total. */
+  limit?: number;
   to?: string;
 }
 
@@ -549,7 +553,7 @@ function KnowledgeCard({
   const instructions = useToolCall<{ instructions: string }>('get_instructions', tools.has('get_instructions') ? {} : null);
   const examples = useToolCall<{ queries: WorkedExample[] }>('list_stored_queries', tools.has('list_stored_queries') ? {} : null);
   const skills = useToolCall<{ skills: unknown[] }>('list_skills', tools.has('list_skills') ? {} : null);
-  const facts = useToolCall<{ facts: unknown[] }>('recall_facts', tools.has('recall_facts') ? { limit: 100 } : null);
+  const facts = useToolCall<{ facts: unknown[] }>('recall_facts', tools.has('recall_facts') ? { limit: FACTS_LIMIT } : null);
   const count = <T,>(state: ToolCall<T>, of: (data: T) => number): number | null | undefined =>
     state.status === 'idle' ? undefined : state.status === 'ready' ? of(state.data) : null;
   const queries = examples.status === 'ready' ? examples.data.queries : [];
@@ -587,6 +591,8 @@ function KnowledgeCard({
       key: 'facts',
       label: 'Facts',
       value: count(facts, (data) => data.facts.length),
+      // `recall_facts` answers at most this many: more may be kept.
+      limit: FACTS_LIMIT,
       to: memory ? '/agent/memory?view=facts' : undefined,
     },
   ].filter((figure) => figure.value !== undefined);
@@ -611,12 +617,12 @@ function KnowledgeCard({
                   <TextLink
                     to={figure.to}
                     className="no-underline hover:underline"
-                    aria-label={`${formatNumber(figure.value)} ${figure.label.toLowerCase()}`}
+                    aria-label={`${formatCount(figure.value, figure.limit)} ${figure.label.toLowerCase()}`}
                   >
-                    {formatNumber(figure.value)}
+                    {formatCount(figure.value, figure.limit)}
                   </TextLink>
                 ) : (
-                  formatNumber(figure.value)
+                  formatCount(figure.value, figure.limit)
                 )}
               </dd>
             </div>

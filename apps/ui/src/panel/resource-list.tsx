@@ -87,7 +87,7 @@ import {
 import { filteredListHref } from './resource-show';
 import { EmptyState, ErrorState, RetryButton } from './states';
 import { callsLink } from './agent';
-import { useSharedJournal } from './subject-calls';
+import { useSharedJournal } from './call-outcomes';
 import { DataTable, type Column } from './table';
 import { RangeSelect, type RangeOption } from './time-window';
 import { When } from './when';

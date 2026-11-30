@@ -220,6 +220,15 @@ describe('every screen uses the shared primitives', () => {
     expect(imports).toEqual(ALLOWED_UNTIL_PHASE_2);
   });
 
+  it('mounts an agent screen only from the routes: no module but app.tsx imports one', () => {
+    // A primitive that borrowed a helper from a screen (a person's calls
+    // reading the Calls screen's formatting) pulled the whole screen into the
+    // generic list and record; what is shared lives in a module that is not a
+    // screen (`call-outcomes.ts`, `unanswered-reasons.ts`, `agent.tsx`).
+    const imports = countByFile(/from '(?:\.\/|\.\.\/panel\/|\.\/panel\/)agent-[a-z]+'/, ['app.tsx']);
+    expect(imports).toEqual({});
+  });
+
   it('fills the window only in the frame outside the shell (`min-h-svh` in auth-card.tsx)', () => {
     // WrongRole, the last screen outside the shell with a frame of its own, is drawn through AuthCard.
     expect(countByFile(/\bmin-h-svh\b/, ['components/auth-card.tsx'])).toEqual({});

@@ -408,7 +408,7 @@ function Activity(): ReactElement | null {
                     </TableCell>
                     {canListCalls ? (
                       <TableCell className="pr-4 text-right">
-                        <TextLink to={callsLink({ tool })} className="text-xs" data-testid="provisioning-activity-calls">
+                        <TextLink to={callsLink({ tool, surface: 'rest', range: '30d' })} className="text-xs" data-testid="provisioning-activity-calls">
                           Calls
                         </TextLink>
                       </TableCell>

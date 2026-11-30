@@ -78,3 +78,12 @@ export function formatNumber(value: number | null | undefined, options?: Intl.Nu
   if (value === null || value === undefined || Number.isNaN(value)) return '–';
   return new Intl.NumberFormat(undefined, options).format(value);
 }
+
+/**
+ * How many rows came back from a read capped at `limit`: at the cap there may
+ * be more, said "100+" — never a capped length passed off as the total.
+ */
+export function formatCount(count: number | null | undefined, limit?: number): string {
+  const text = formatNumber(count);
+  return limit !== undefined && count !== null && count !== undefined && count >= limit ? `${text}+` : text;
+}

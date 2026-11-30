@@ -38,7 +38,7 @@ import {
   type ToolCall,
   type WorkedExample,
 } from './agent';
-import { formatNumber } from './format';
+import { formatCount, formatNumber } from './format';
 import { IdValue } from './ids';
 import { FactList, Inspector, InspectorLayout, useInspectorItem } from './inspector';
 import { ButtonLink } from './link';
@@ -133,7 +133,7 @@ function Memory({ tools }: { tools: ReadonlySet<string> }): ReactElement {
   const views: { value: View; label: string; count?: string }[] = [
     { value: 'questions', label: 'Questions', count: stored.status === 'ready' ? formatNumber(pairs.length) : undefined },
     ...(offered
-      ? [{ value: 'facts' as const, label: 'Facts', count: recalled.status === 'ready' ? formatNumber(facts.length) : undefined }]
+      ? [{ value: 'facts' as const, label: 'Facts', count: recalled.status === 'ready' ? formatCount(facts.length, FACTS_LIMIT) : undefined }]
       : []),
   ];
   const [view, setView] = useScreenView(
@@ -647,7 +647,7 @@ function HowItIsKept({
             Facts
           </span>
           <span className="text-muted-foreground tabular-nums" data-testid={aside ? 'memory-fact-count' : undefined}>
-            {facts === null ? '–' : formatNumber(facts)}
+            {facts === null ? '–' : formatCount(facts, FACTS_LIMIT)}
           </span>
         </div>
       ) : null}

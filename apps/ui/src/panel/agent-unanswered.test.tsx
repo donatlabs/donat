@@ -375,7 +375,10 @@ describe('unanswered questions, over time and by who asked', () => {
   });
 
   it('leads from a question to the person’s calls around then, and to Knowledge to try it', async () => {
-    stubMcp({ tools: [...TOOLS, 'list_calls', 'recall_queries'], calls: answers });
+    stubMcp({
+      tools: [...TOOLS, 'list_calls', 'describe_journal', 'recall_queries'],
+      calls: { ...answers, describe_journal: () => ok({ your_rows: 'shared' }) },
+    });
     renderAgent(<UnansweredScreen />, '/?question=q1');
     const inspector = await screen.findByTestId('unanswered-inspector');
     await waitFor(() => expect(inspector.textContent).toContain('rabbits'));
@@ -389,6 +392,23 @@ describe('unanswered questions, over time and by who asked', () => {
     );
     const knowledge = within(inspector).getByRole('link', { name: /Try this question in Knowledge/ });
     expect(knowledge.getAttribute('href')).toBe('/agent/knowledge?try=Which+supplier+do+we+buy+rabbits+from%3F');
+  });
+
+  it('offers no link to somebody’s calls to a role that reads only its own: it would land on an empty list', async () => {
+    const { sent } = stubMcp({
+      tools: [...TOOLS, 'list_calls', 'describe_journal', 'recall_queries'],
+      calls: { ...answers, describe_journal: () => ok({ your_rows: 'own' }) },
+    });
+    renderAgent(<UnansweredScreen />, '/?question=q1');
+    const inspector = await screen.findByTestId('unanswered-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('rabbits'));
+    await waitFor(() => expect(callsOf(sent, 'describe_journal')).toHaveLength(1));
+    // Its answer read, not only asked for.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(within(inspector).queryByTestId('unanswered-calls-link')).toBeNull();
+    expect(within(inspector).queryByRole('link', { name: /Calls of inventory_lookup/ })).toBeNull();
+    // Knowledge is still a link away.
+    expect(within(inspector).getByRole('link', { name: /Try this question in Knowledge/ })).toBeTruthy();
   });
 
   it('offers no link to a screen the role is not given', async () => {

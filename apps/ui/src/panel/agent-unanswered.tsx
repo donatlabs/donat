@@ -5,8 +5,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { AGENT_SCREENS, AgentGate, ScopeBadge, StatTiles, ToolName, useSessionTenanted, useToolCall, type StatTile } from './agent';
-import { FilterChips, filteredHref, useUrlFilters } from './filters';
+import { AgentGate, ScopeBadge, StatTiles, ToolName, callsLink, tryLink, useSessionTenanted, useToolCall, type StatTile } from './agent';
+import { useSharedJournal } from './call-outcomes';
+import { FilterChips, useUrlFilters } from './filters';
 import { formatNumber, formatRelative, toDate } from './format';
 import { IdValue } from './ids';
 import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen } from './inspector';
@@ -188,8 +189,6 @@ function utcDayLabel(day: string): string {
   return new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', month: 'short', day: 'numeric' }).format(at);
 }
 
-const CALLS_PATH = AGENT_SCREENS.find((screen) => screen.key === 'journal')!.path;
-const KNOWLEDGE_PATH = AGENT_SCREENS.find((screen) => screen.key === 'knowledge')!.path;
 
 /**
  * The window of a person's calls around a question: ten minutes before it
@@ -204,7 +203,11 @@ export function aroundThen(askedAt: string): { from: string; to: string } | null
 
 /** Where a reader may go from a question: what the role is given decides it. */
 interface Onward {
-  /** `list_calls`: the person's calls around then, and each tried tool's. */
+  /**
+   * The role reads every call (`useSharedJournal`): the person's calls around
+   * then, and each tried tool's. Reading its own calls only, it would be shown
+   * an empty list for somebody else.
+   */
   calls: boolean;
   /** `recall_queries` or `get_context`: the question tried in Knowledge. */
   knowledge: boolean;
@@ -213,17 +216,14 @@ interface Onward {
 export function UnansweredScreen(): ReactElement {
   return (
     <AgentGate screen="unanswered" title={TITLE} description={DESCRIPTION} testId="agent-unanswered">
-      {(tools) => (
-        <UnansweredPage
-          counts={tools.has('unanswered_totals')}
-          onward={{ calls: tools.has('list_calls'), knowledge: tools.has('recall_queries') || tools.has('get_context') }}
-        />
-      )}
+      {(tools) => <UnansweredPage counts={tools.has('unanswered_totals')} knowledge={tools.has('recall_queries') || tools.has('get_context')} />}
     </AgentGate>
   );
 }
 
-function UnansweredPage({ counts, onward }: { counts: boolean; onward: Onward }): ReactElement {
+function UnansweredPage({ counts, knowledge }: { counts: boolean; knowledge: boolean }): ReactElement {
+  const journal = useSharedJournal(true);
+  const onward: Onward = { calls: journal.calls, knowledge };
   // The tiles and the table are asked of the same pinned window: a report
   // that arrives between the two would otherwise be counted and not listed.
   const time = useTimeWindow({ defaultRange: '30d' });
@@ -399,7 +399,7 @@ function QuestionInspector({
   const at = toDate(question.asked_at);
   const reason = REASONS[question.reason];
   const around = aroundThen(question.asked_at);
-  const callsOf = (tool?: string) => filteredHref(CALLS_PATH, { subject: question.subject, tool, from: around?.from, to: around?.to });
+  const callsOf = (tool?: string) => callsLink({ subject: question.subject, tool, from: around?.from, to: around?.to });
   return (
     <Inspector
       open
@@ -459,7 +459,7 @@ function QuestionInspector({
           ) : null}
           {onward.knowledge ? (
             <ButtonLink
-              to={filteredHref(KNOWLEDGE_PATH, { try: question.question })}
+              to={tryLink(question.question)}
               variant="outline"
               className="justify-start"
               data-testid="unanswered-knowledge-link"

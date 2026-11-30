@@ -53,6 +53,7 @@ import { ConfirmDialog } from './confirm';
 import { TextLink } from './link';
 import { formatNumber, formatRelative, formatWhen, toDate } from './format';
 import { IdValue } from './ids';
+import { useSharedJournal } from './call-outcomes';
 import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen, useStepThrough } from './inspector';
 import { notify } from './notify';
 import { Page, PageHeader, Section } from './page';
@@ -175,6 +176,9 @@ function Approvals({ tools }: { tools: ReadonlySet<string> }): ReactElement {
   // sidebar's badge asks for, so asking it here costs nothing while that is
   // in flight.
   const pending = usePendingCount(decides);
+  // A requester's calls are a link away only where the role reads everybody's:
+  // reading its own only, the link would land on a list that says they made none.
+  const journal = useSharedJournal(decides);
   const views: { value: View; label: string; count?: string }[] = [
     ...(decides
       ? [
@@ -201,7 +205,7 @@ function Approvals({ tools }: { tools: ReadonlySet<string> }): ReactElement {
         <Inbox
           canApprove={tools.has('approve_call')}
           canReject={tools.has('reject_call')}
-          readsCalls={tools.has('list_calls')}
+          readsCalls={journal.calls}
           pending={pending}
         />
       ) : null}

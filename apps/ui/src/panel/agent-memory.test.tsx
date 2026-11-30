@@ -146,6 +146,16 @@ describe('MemoryScreen', () => {
     expect(callsOf(sent, 'recall_facts')[0]?.arguments).toEqual({ limit: 100 });
   });
 
+  it('says "100+" facts when recall_facts answered as many as it may, not that there are 100', async () => {
+    const facts = Array.from({ length: 100 }, (_, index) => ({ about: `customer ${index}`, topic: 't', fact: 'f', since: null }));
+    stubMcp({
+      tools: [...STORING, 'remember_fact', 'recall_facts'],
+      calls: { list_stored_queries: () => ok({ queries: [PAIR] }), recall_facts: () => ok({ facts }) },
+    });
+    renderAgent(<MemoryScreen />);
+    expect(await screen.findByRole('tab', { name: /^Facts\s*100\+$/ })).toBeTruthy();
+  });
+
   it('asks for no facts when the role is not given them', async () => {
     const { sent } = stubMcp({ tools: STORING, calls: { list_stored_queries: () => ok({ queries: [PAIR] }) } });
     renderAgent(<MemoryScreen />);

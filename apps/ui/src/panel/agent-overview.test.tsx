@@ -191,6 +191,14 @@ describe('OverviewScreen', () => {
     expect(callsOf(sent, 'list_my_calls')[0]?.arguments).toEqual({ status: 'pending', limit: 100 });
   });
 
+  it('says "100+" facts at the cap of what recall_facts answers, never the cap as a total', async () => {
+    const facts = Array.from({ length: 100 }, (_, index) => ({ about: `customer ${index}`, topic: 't', fact: 'f', since: null }));
+    stubMcp({ tools: ['recall_facts', 'remember_fact'], calls: { recall_facts: () => ok({ facts }) } });
+    overview();
+    const card = await screen.findByTestId('overview-knowledge');
+    await waitFor(() => expect(within(card).getByTestId('overview-figure-facts').textContent).toBe('100+'));
+  });
+
   it('shows an analyst what the agent is given and has kept, and a question to try', async () => {
     stubMcp({
       tools: ['get_instructions', 'list_stored_queries', 'store_query', 'list_skills', 'recall_facts', 'recall_queries'],

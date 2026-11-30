@@ -3,9 +3,14 @@ import { ChevronRightIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
-import { OperationName, StatTiles, ToolName, callsLink, useAgentTools, useToolCall, type StatTile } from './agent';
-import { formatDuration, overall, utcDay } from './agent-journal';
-import { CALL_STATUS as STATUS } from './call-outcomes';
+import { OperationName, StatTiles, ToolName, callsLink, useToolCall, type StatTile } from './agent';
+import {
+  CALL_STATUS as STATUS,
+  averageTime as formatDuration,
+  shareOfCalls as share,
+  sumTotals as overall,
+  utcDay,
+} from './call-outcomes';
 import { formatNumber } from './format';
 import { ButtonLink } from './link';
 import { StatusBadge } from './presentation';
@@ -48,21 +53,6 @@ interface Total {
 }
 
 /**
- * What the role may read of the journal about other people: `calls` — every
- * call, not only its own, so the Calls screen filtered to a person shows
- * theirs; `totals` — and it may count them. Both false while that is being
- * asked, and for a role given no journal at all.
- */
-export function useSharedJournal(enabled: boolean): { calls: boolean; totals: boolean } {
-  const tools = useAgentTools();
-  const offered = enabled && tools.status === 'ready' ? tools.tools : null;
-  const asks = Boolean(offered?.has('describe_journal') && offered.has('list_calls'));
-  const journal = useToolCall<{ your_rows?: string }>('describe_journal', asks ? {} : null);
-  const shared = asks && journal.status === 'ready' && journal.data.your_rows === 'shared';
-  return { calls: shared, totals: shared && Boolean(offered?.has('call_totals')) };
-}
-
-/**
  * Calls per UTC day for the chart: every day of the window, a day with none
  * at zero, so a quiet day is a gap and not a day left out. With no start
  * (everything kept), the days the engine counted, oldest first.
@@ -76,16 +66,13 @@ export function perDay(totals: Total[], from: string | undefined, to: string): {
 /** One series, the calls: drawn as every other daily chart of calls is. */
 const CALLS_SERIES: BarSeries[] = [{ key: 'calls', label: 'Calls', color: 'var(--chart-1)' }];
 
-function share(part: number, whole: number): string {
-  return whole ? `${Math.round((part / whole) * 100)}% of calls` : '–';
-}
-
 /** The tab: a person's calls over the chosen window. */
 export function SubjectCalls({ subject }: { subject: string }): ReactElement {
   const time = useTimeWindow({ defaultRange: '7d' });
   const scope = { subject, ...time.args };
   const status = useToolCall<{ totals: Total[] }>('call_totals', { by: ['status'], ...scope });
-  const days = useToolCall<{ totals: Total[] }>('call_totals', { by: ['day'], ...scope });
+  // Every day of the window: the engine's ceiling, not its default of the 100 busiest.
+  const days = useToolCall<{ totals: Total[] }>('call_totals', { by: ['day'], limit: 1000, ...scope });
   const tools = useToolCall<{ totals: Total[] }>('call_totals', { by: ['tool'], limit: 10, ...scope });
   const newest = useToolCall<{ calls: Call[] }>('list_calls', { limit: 5, ...scope });
   const all = status.status === 'ready' ? overall(status.data.totals) : null;
@@ -115,7 +102,7 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
             variant="ghost"
             size="sm"
             className="-ml-2 max-w-full justify-start"
-            to={callsLink({ subject, tool: String(row.tool) })}
+            to={callsLink({ subject, tool: String(row.tool), range: time.range })}
             aria-label={`Calls of ${String(row.tool)}`}
           >
             <span className="min-w-0 truncate font-mono">{String(row.tool)}</span>
@@ -186,7 +173,7 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
         </p>
         <div className="flex shrink-0 gap-2">
           <RangeSelect value={time.range} onChange={time.setRange} testId="subject-calls-range" />
-          <ButtonLink variant="outline" to={callsLink({ subject })} data-testid="subject-calls-all">
+          <ButtonLink variant="outline" to={callsLink({ subject, range: time.range })} data-testid="subject-calls-all">
             View all
             <ChevronRightIcon data-icon="inline-end" />
           </ButtonLink>
@@ -240,7 +227,7 @@ export function SubjectCalls({ subject }: { subject: string }): ReactElement {
               <h2 id="subject-calls-newest" className="mb-0 heading-sm">
                 Newest calls
               </h2>
-              <ButtonLink variant="ghost" size="sm" to={callsLink({ subject })}>
+              <ButtonLink variant="ghost" size="sm" to={callsLink({ subject, range: time.range })}>
                 View all
               </ButtonLink>
             </div>

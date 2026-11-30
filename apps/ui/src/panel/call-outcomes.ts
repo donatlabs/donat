@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { CheckIcon, CircleAlertIcon, ShieldXIcon, type LucideIcon } from 'lucide-react';
 import type { StatusTone } from '../stands/types';
-import { useToolCall } from './agent';
-import { formatNumber } from './format';
+import { useAgentTools, useToolCall } from './agent';
+import { formatNumber, toDate } from './format';
 import type { BarSeries } from './stacked-bars';
 
 /**
@@ -96,12 +96,51 @@ export function sumTotals(rows: readonly (CallTotal | undefined)[]): CallTotal {
   return { calls, ok: sum('ok'), refused: sum('refused'), error: sum('error'), average_ms: calls ? weighted / calls : null };
 }
 
-/** An average time as a person reads one: "240 ms", "1.25 s". */
+/** A duration or an average time as a person reads one: "240 ms", "1.25 s". */
 export function averageTime(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return '–';
   if (ms < 1000) return `${formatNumber(Math.round(ms))} ms`;
-  const digits = ms < 10_000 ? 2 : 1;
-  return `${formatNumber(ms / 1000, { minimumFractionDigits: digits, maximumFractionDigits: digits })} s`;
+  const places = ms < 10_000 ? 2 : 1;
+  return `${formatNumber(ms / 1000, { minimumFractionDigits: places, maximumFractionDigits: places })} s`;
+}
+
+/** A part of the calls as a share of them, for a tile's note: "5% of calls". */
+export function shareOfCalls(part: number, whole: number): string {
+  return whole ? `${Math.round((part / whole) * 100)}% of calls` : '–';
+}
+
+/**
+ * A day the engine counted in UTC, as that UTC day: printing it in the
+ * reader's zone would move a western reader's "Nov 30" to "Nov 29".
+ */
+export function utcDay(value: unknown): string {
+  const at = toDate(value);
+  if (!at) return String(value ?? '');
+  const sameYear = at.getUTCFullYear() === new Date().getUTCFullYear();
+  return new Intl.DateTimeFormat(undefined, {
+    timeZone: 'UTC',
+    month: 'short',
+    day: 'numeric',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  }).format(at);
+}
+
+/**
+ * What the role may read of the journal about other people: `calls` — every
+ * call, not only its own (`describe_journal` answers `your_rows: shared`), so
+ * the Calls screen narrowed to somebody else shows theirs; `totals` — and it
+ * may count them. Both false while that is being asked, and for a role given
+ * no journal at all. A link to "this person's calls" is drawn only where
+ * `calls` is true: for a role reading its own calls only, it would land on an
+ * empty list that says the person made none.
+ */
+export function useSharedJournal(enabled: boolean): { calls: boolean; totals: boolean } {
+  const tools = useAgentTools();
+  const offered = enabled && tools.status === 'ready' ? tools.tools : null;
+  const asks = Boolean(offered?.has('describe_journal') && offered.has('list_calls'));
+  const journal = useToolCall<{ your_rows?: string }>('describe_journal', asks ? {} : null);
+  const shared = asks && journal.status === 'ready' && journal.data.your_rows === 'shared';
+  return { calls: shared, totals: shared && Boolean(offered?.has('call_totals')) };
 }
 
 /** What a gateway failure's journal code means, for the person reading it. */

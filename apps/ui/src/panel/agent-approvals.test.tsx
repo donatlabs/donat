@@ -460,8 +460,11 @@ describe('ApprovalsScreen, as an approver', () => {
 
   it('reads a call in the inspector summary first: who, when, why, then the reason and the arguments', async () => {
     stubMcp({
-      tools: [...APPROVER, 'list_calls'],
-      calls: { list_pending_calls: () => ok({ calls: [{ ...WAITING, reason: 'The buyer pays cash today' }], next: null }) },
+      tools: [...APPROVER, 'list_calls', 'describe_journal'],
+      calls: {
+        list_pending_calls: () => ok({ calls: [{ ...WAITING, reason: 'The buyer pays cash today' }], next: null }),
+        describe_journal: () => ok({ your_rows: 'shared' }),
+      },
     });
     largeScreen();
     renderAgent(<ApprovalsScreen />, `/?request=${WAITING.id}`);
@@ -474,9 +477,27 @@ describe('ApprovalsScreen, as an approver', () => {
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     // The requester's recent calls are a link away, for a role that reads them.
-    expect(within(inspector).getByTestId('approvals-requester-calls').getAttribute('href')).toBe(
+    // Once the journal said the role reads everybody's calls.
+    expect((await within(inspector).findByTestId('approvals-requester-calls')).getAttribute('href')).toBe(
       `/agent/calls?subject=${WAITING.requested_by.subject}&range=24h`,
     );
+  });
+
+  it('offers no link to the requester’s calls to a role that reads only its own calls', async () => {
+    const { sent } = stubMcp({
+      tools: [...APPROVER, 'list_calls', 'describe_journal'],
+      calls: {
+        list_pending_calls: () => ok({ calls: [WAITING], next: null }),
+        describe_journal: () => ok({ your_rows: 'own' }),
+      },
+    });
+    largeScreen();
+    renderAgent(<ApprovalsScreen />, `/?request=${WAITING.id}`);
+    const inspector = await screen.findByTestId('approvals-inspector');
+    await waitFor(() => expect(inspector.textContent).toContain('"price": 420'));
+    await waitFor(() => expect(callsOf(sent, 'describe_journal')).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(within(inspector).queryByTestId('approvals-requester-calls')).toBeNull();
   });
 
   it('offers no link to the requester’s calls to a role that does not read the journal', async () => {
