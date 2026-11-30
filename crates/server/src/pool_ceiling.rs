@@ -45,11 +45,17 @@ fn timeout_ceiling(read: &dyn Fn(&str) -> Option<String>) -> u64 {
 /// Postgres source that declares no size gets the default pool, and every
 /// source gets a pool of its own, so the sum across sources is what the
 /// database role must hold.
+///
+/// A source whose address is a variable under the declaration's own prefix
+/// (`own_prefix`, `DONAT_METADATA_ENV_PREFIX`) is a database the
+/// declaration's owner connected — another server, another role — and is
+/// left out of that sum; its own size and timeout are still bounded.
 pub fn problems(
     metadata: &Metadata,
     ceiling: u64,
     timeout_ceiling: u64,
     default_pool: u64,
+    own_prefix: Option<&str>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let mut total = 0u64;
@@ -70,8 +76,20 @@ pub fn problems(
             .and_then(serde_json::Value::as_u64)
             .filter(|asked| *asked > 0)
             .unwrap_or(default_pool);
-        total = total.saturating_add(asked);
-        pools += 1;
+        let their_own = own_prefix.is_some_and(|prefix| {
+            source
+                .configuration
+                .connection_info
+                .as_ref()
+                .is_some_and(|connection| {
+                    matches!(&connection.database_url,
+                        donat_metadata::DatabaseUrl::FromEnv { from_env } if from_env.starts_with(prefix))
+                })
+        });
+        if !their_own {
+            total = total.saturating_add(asked);
+            pools += 1;
+        }
         if asked > ceiling {
             problems.push(format!(
                 "{path}.max_connections is {asked}, above {VARIABLE}={ceiling}: a declaration \
@@ -112,7 +130,14 @@ pub fn problems_from_env(metadata: &Metadata) -> Vec<String> {
         Ok(Some(ceiling)) => {
             let read = |name: &str| std::env::var(name).ok();
             let default_pool = crate::state::default_max_connections() as u64;
-            problems(metadata, ceiling, timeout_ceiling(&read), default_pool)
+            let scope = crate::metadata_env::Scope::from_env(&read).ok().flatten();
+            problems(
+                metadata,
+                ceiling,
+                timeout_ceiling(&read),
+                default_pool,
+                scope.as_ref().map(|scope| scope.prefix()),
+            )
         }
     }
 }
@@ -157,17 +182,19 @@ mod tests {
                 &metadata(json!({ "max_connections": 20, "statement_timeout": 30 })),
                 20,
                 30,
-                16
+                16,
+                None
             )
             .is_empty()
         );
-        assert!(problems(&metadata(json!({})), 20, 30, 16).is_empty());
+        assert!(problems(&metadata(json!({})), 20, 30, 16, None).is_empty());
         assert_eq!(
             problems(
                 &metadata(json!({ "max_connections": 5000, "statement_timeout": 0 })),
                 20,
                 30,
-                16
+                16,
+                None
             ),
             vec![
                 "sources[0].configuration.connection_info.pool_settings.max_connections is 5000, \
@@ -184,7 +211,7 @@ mod tests {
     #[test]
     fn an_undeclared_pool_counts_as_the_default_and_a_long_timeout_is_refused() {
         // No size declared: the default pool, which here exceeds the ceiling.
-        let problems_found = problems(&metadata(json!({})), 8, 30, 16);
+        let problems_found = problems(&metadata(json!({})), 8, 30, 16, None);
         assert_eq!(problems_found.len(), 1, "{problems_found:?}");
         assert!(
             problems_found[0].contains("max_connections is 16, above"),
@@ -196,6 +223,7 @@ mod tests {
             20,
             30,
             16,
+            None,
         );
         assert!(
             long[0].contains("4000000 seconds, above the deployment's 30"),
@@ -215,11 +243,43 @@ mod tests {
             ]
         }))
         .expect("metadata parses");
-        let found = problems(&two, 12, 30, 12);
+        let found = problems(&two, 12, 30, 12, None);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
             found[0].starts_with("2 Postgres sources open 16 connections"),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn a_source_reached_through_the_declarations_own_variable_is_not_counted_against_the_role() {
+        // A company's own database, connected as a second source: its address
+        // is an `APP_` secret the organization set, on another server, under
+        // the company's role. It spends none of the connections the host
+        // gave the organization's role, so only its own size is bounded.
+        let two: Metadata = serde_json::from_value(json!({
+            "version": 3,
+            "sources": [
+                { "name": "default", "kind": "postgres", "configuration": { "connection_info": {
+                    "database_url": { "from_env": "DONAT_GRAPHQL_DATABASE_URL" }, "pool_settings": { "max_connections": 12 } } }, "tables": [] },
+                { "name": "shop", "kind": "postgres", "configuration": { "connection_info": {
+                    "database_url": { "from_env": "APP_SHOP_DATABASE_URL" }, "pool_settings": { "max_connections": 12 } } }, "tables": [] }
+            ]
+        }))
+        .expect("metadata parses");
+        assert!(problems(&two, 12, 30, 12, Some("APP_")).is_empty());
+        // Without a prefix, the same two are counted together, as before.
+        assert_eq!(problems(&two, 12, 30, 12, None).len(), 1);
+        // Its own size is still bounded, and so is its timeout.
+        let greedy: Metadata = serde_json::from_value(json!({
+            "version": 3,
+            "sources": [
+                { "name": "shop", "kind": "postgres", "configuration": { "connection_info": {
+                    "database_url": { "from_env": "APP_SHOP_DATABASE_URL" },
+                    "pool_settings": { "max_connections": 500, "statement_timeout": 0 } } }, "tables": [] }
+            ]
+        }))
+        .expect("metadata parses");
+        assert_eq!(problems(&greedy, 12, 30, 12, Some("APP_")).len(), 2);
     }
 }
