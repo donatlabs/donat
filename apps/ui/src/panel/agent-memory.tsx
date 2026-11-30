@@ -77,10 +77,13 @@ function Memory({ facts: offered }: { facts: boolean }): ReactElement {
   // this screen's to show, whatever an engine answers.
   const pairs = stored.status === 'ready' ? stored.data.queries.filter((pair) => pair.source === AGENT_SOURCE) : [];
   const tools = [...new Set(pairs.map((pair) => pair.tool))].sort();
+  // A tool no stored pair has any more (after a refresh) shows them all, never
+  // an empty list with no tab chosen — the way Approvals keeps its filter.
+  const shown = tool === 'all' || tools.includes(tool) ? tool : 'all';
   const needle = query.trim().toLowerCase();
   const visible = pairs.filter(
     (pair) =>
-      (tool === 'all' || pair.tool === tool) &&
+      (shown === 'all' || pair.tool === shown) &&
       (!needle || `${pair.nl_query} ${pair.tags}`.toLowerCase().includes(needle)),
   );
   const settings = (id: string) => (
@@ -153,7 +156,7 @@ function Memory({ facts: offered }: { facts: boolean }): ReactElement {
             ) : (
               <>
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <Tabs value={tool} onValueChange={(value) => setTool(String(value))}>
+                  <Tabs value={shown} onValueChange={(value) => setTool(String(value))}>
                     <TabsList
                       aria-label="Filter by tool"
                       className="scrollbar-none max-w-full scroll-fade-x justify-start overflow-x-auto max-sm:w-full"

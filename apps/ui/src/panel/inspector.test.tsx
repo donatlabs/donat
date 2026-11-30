@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
-import type { ReactNode } from 'react';
+import { act, fireEvent, render, renderHook, screen, within } from '@testing-library/react';
+import { useState, type ReactNode } from 'react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { ScrollTextIcon } from 'lucide-react';
 import { FactList, Inspector, InspectorLayout, useInspectorItem } from './inspector';
@@ -86,6 +86,118 @@ describe('Inspector', () => {
     expect(screen.getByRole('heading', { level: 2, name: 'query_orders' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  /**
+   * Regression: with a call open the Calls page grew to 1408 px at 1280 —
+   * the list's `min-w-0` in a flex row still handed its table's whole width
+   * up as the row's minimum. A `minmax(0, 1fr)` grid track asks for none.
+   */
+  it('on a large screen gives the list a track that asks the page for no width of its own', () => {
+    screenWidth(true);
+    render(
+      <InspectorLayout
+        inspector={
+          <Inspector open onClose={() => {}} title="query_orders" testId="inspector">
+            {body}
+          </Inspector>
+        }
+      >
+        <p>the list</p>
+      </InspectorLayout>,
+    );
+    const layout = screen.getByTestId('inspector-layout');
+    expect(layout.className).toContain('grid');
+    expect(layout.className).toContain('grid-cols-[minmax(0,1fr)_20rem]');
+    expect(layout.className).not.toMatch(/(^|\s)flex(\s|$)/);
+    expect((layout.firstElementChild as HTMLElement).className).toContain('min-w-0');
+    expect(screen.getByTestId('inspector').className).toContain('w-80');
+  });
+
+  it('keeps one track for the list while nothing is open, or on a small screen', () => {
+    screenWidth(false);
+    render(
+      <InspectorLayout
+        inspector={
+          <Inspector open onClose={() => {}} title="query_orders">
+            {body}
+          </Inspector>
+        }
+      >
+        <p>the list</p>
+      </InspectorLayout>,
+    );
+    expect(screen.getByTestId('inspector-layout').className).toContain('grid-cols-[minmax(0,1fr)]');
+    expect(screen.getByTestId('inspector-layout').className).not.toContain('20rem');
+  });
+
+  it('on a large screen takes focus when it opens, closes on Escape, and gives focus back to the row', () => {
+    screenWidth(true);
+    function Screen() {
+      const [open, setOpen] = useState(false);
+      return (
+        <InspectorLayout
+          inspector={
+            open ? (
+              <Inspector open onClose={() => setOpen(false)} title="query_orders" testId="inspector">
+                {body}
+              </Inspector>
+            ) : null
+          }
+        >
+          <button type="button" onClick={() => setOpen(true)}>
+            the row
+          </button>
+          <button type="button">elsewhere</button>
+        </InspectorLayout>
+      );
+    }
+    render(<Screen />);
+    const row = screen.getByRole('button', { name: 'the row' });
+    row.focus();
+    fireEvent.click(row);
+
+    const panel = screen.getByTestId('inspector');
+    expect(document.activeElement).toBe(panel);
+    // Named by its title, for whoever lands in it.
+    expect(screen.getByRole('complementary', { name: 'query_orders' })).toBe(panel);
+
+    fireEvent.keyDown(panel, { key: 'Escape' });
+    expect(screen.queryByTestId('inspector')).toBeNull();
+    expect(document.activeElement).toBe(row);
+
+    // Closed with its own button, focus goes back to the row too.
+    fireEvent.click(row);
+    fireEvent.click(within(screen.getByTestId('inspector')).getByRole('button', { name: 'Close' }));
+    expect(document.activeElement).toBe(row);
+  });
+
+  it('leaves focus where the person moved it when the panel closes', () => {
+    screenWidth(true);
+    function Screen() {
+      const [open, setOpen] = useState(true);
+      return (
+        <InspectorLayout
+          inspector={
+            open ? (
+              <Inspector open onClose={() => setOpen(false)} title="query_orders" testId="inspector">
+                {body}
+              </Inspector>
+            ) : null
+          }
+        >
+          <button type="button" onClick={() => setOpen(false)}>
+            elsewhere
+          </button>
+        </InspectorLayout>
+      );
+    }
+    render(<Screen />);
+    const elsewhere = screen.getByRole('button', { name: 'elsewhere' });
+    elsewhere.focus();
+    fireEvent.click(elsewhere);
+    expect(screen.queryByTestId('inspector')).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
   });
 
   it('on a small screen is a bottom sheet', () => {

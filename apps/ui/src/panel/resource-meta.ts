@@ -142,12 +142,20 @@ export function pluralLabel(def: ResourceDef | undefined, fallback: string): str
   return def?.label?.plural ?? humanizeKey(fallback);
 }
 
-/** What a record is called: its display field, else its id. */
+/**
+ * What a record is called: its display field, else its id — never a field
+ * declared `secret`. An invitation's id is the secret that sets a password;
+ * a name ends up in labels, tooltips and dialogs, so a secret one is no
+ * name at all (`''`), and the caller says what the record is instead.
+ */
 export function recordName(record: Record<string, unknown> | undefined, def: ResourceDef | undefined): string {
   if (!record) return '';
+  const fields = fieldsOf(def);
+  const secret = (name: string) => fields.some((meta) => meta.name === name && meta.kind === 'secret');
   const field = def?.displayField;
-  const value = field ? record[field] : undefined;
+  const value = field && !secret(field) ? record[field] : undefined;
   if (value !== undefined && value !== null && value !== '') return String(value);
+  if (secret(keyField(def)?.name ?? 'id') || secret('id')) return '';
   return record.id === undefined || record.id === null ? '' : String(record.id);
 }
 

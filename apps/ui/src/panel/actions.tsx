@@ -24,7 +24,7 @@ import { Button } from '@/components/ui/button';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { ConfirmDialog } from './confirm';
 import { failureMessage, notify } from './notify';
-import { usePresentation } from './presentation';
+import { usePresentation, useRelatedName } from './presentation';
 import { pluralLabel, singularLabel } from './resource-meta';
 
 /**
@@ -262,6 +262,18 @@ export function DeleteMenuItem({ single, onSelect }: { single: string; onSelect:
 export interface Doomed {
   id: string;
   name: string;
+  /**
+   * The record it is named by, when that is another one (an invitation, by
+   * the person it is for): the dialog says that record's name before `name`,
+   * so a list of invitations says whose each one is.
+   */
+  relatedTo?: { to: string; id: string };
+}
+
+/** A doomed record as the dialog lists it: "Ada Lovelace, Password recovery". */
+function DoomedName({ record }: { record: Doomed }): ReactElement {
+  const related = useRelatedName(record.relatedTo?.to, record.relatedTo?.id);
+  return <>{related ? [related, record.name].filter(Boolean).join(', ') : record.name}</>;
 }
 
 /**
@@ -342,7 +354,7 @@ export function DeleteRecordsDialog({
       >
         {remaining.map((record) => (
           <li key={record.id} className="min-w-0 truncate font-medium">
-            {record.name}
+            <DoomedName record={record} />
           </li>
         ))}
       </ul>

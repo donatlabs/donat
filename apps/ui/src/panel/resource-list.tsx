@@ -51,7 +51,7 @@ import { formatNumber, formatWhen, toDate } from './format';
 import { ButtonLink } from './link';
 import { Page, PageHeader } from './page';
 import { Pager } from './pager';
-import { RecordAvatar, StatusBadge, recordTitles, usePresentation } from './presentation';
+import { RecordAvatar, StatusBadge, recordTitles, titleRelation, useRecordLabel, usePresentation } from './presentation';
 import { RelationName } from './relation';
 import {
   canDo,
@@ -529,6 +529,7 @@ function BulkBar({
               list.selection.records.map((row) => ({
                 id: String(row.id),
                 name: recordTitles(row as Record<string, unknown>, list.def, presentation).title,
+                relatedTo: titleRelation(row as Record<string, unknown>, list.def, presentation),
               })),
             )
           }
@@ -597,7 +598,18 @@ function SelectPage({ list }: { list: ListController }): ReactElement {
   );
 }
 
-function SelectRow({ list, id, title }: { list: ListController; id: string; title: string }): ReactElement {
+/** A row's checkbox, named by the row the way a person knows it (`useRecordLabel`). */
+function SelectRow({
+  list,
+  row,
+  presentation,
+}: {
+  list: ListController;
+  row: RowRecord;
+  presentation: Presentation;
+}): ReactElement {
+  const id = String(row.id);
+  const title = useRecordLabel(row as Record<string, unknown>, list.def, presentation);
   const isSelected = list.selection.ids.includes(id);
   return (
     <Checkbox
@@ -670,7 +682,7 @@ function RowMenu({
   const record = row as Record<string, unknown>;
   const id = String(row.id);
   const href = list.routing.rowHref(row);
-  const { title } = recordTitles(record, list.def, presentation);
+  const title = useRecordLabel(record, list.def, presentation);
   const actions = itemActions(list.def, record, 'row', visibility);
   const editHref = canDo(list.def, 'edit') ? hrefFor(app.registry, resource, { action: 'edit', id }) : undefined;
   const copyId = keyField(list.def)?.kind === 'id';
@@ -693,7 +705,18 @@ function RowMenu({
         {remove ? (
           <>
             <DropdownMenuSeparator />
-            <DeleteMenuItem single={single} onSelect={() => onDelete([{ id, name: title }])} />
+            <DeleteMenuItem
+              single={single}
+              onSelect={() =>
+                onDelete([
+                  {
+                    id,
+                    name: recordTitles(record, list.def, presentation).title,
+                    relatedTo: titleRelation(record, list.def, presentation),
+                  },
+                ])
+              }
+            />
           </>
         ) : null}
       </DropdownMenuContent>
@@ -754,11 +777,7 @@ function ListBody({
       header: <SelectPage list={list} />,
       className: 'w-10',
       cell: (row) => (
-        <SelectRow
-          list={list}
-          id={String(row.id)}
-          title={recordTitles(row as Record<string, unknown>, list.def, presentation).title}
-        />
+        <SelectRow list={list} row={row} presentation={presentation} />
       ),
     });
   }
@@ -819,7 +838,7 @@ function ListBody({
         <div className="flex items-start gap-3">
           {bulk ? (
             <span className="pt-0.5">
-              <SelectRow list={list} id={String(row.id)} title={recordTitles(record, list.def, presentation).title} />
+              <SelectRow list={list} row={row} presentation={presentation} />
             </span>
           ) : null}
           <div className="min-w-0 flex-1">

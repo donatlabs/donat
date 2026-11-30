@@ -336,12 +336,12 @@ function Calls(): ReactElement {
             onRowClick={(call) => open.open(call.id)}
             selectedKey={open.item}
           />
-          {rows ? (
-            <Pager
-              label={`${formatNumber(rows.length)} ${rows.length === 1 ? 'call' : 'calls'} on page ${pages.page}`}
-              {...cursorPager(pages, page.status === 'ready' ? page.data.next : null)}
-            />
-          ) : null}
+          {/* Drawn while a page is read too, both ways shut: nothing of a
+              window being replaced can be paged from. */}
+          <Pager
+            label={rows ? `${formatNumber(rows.length)} ${rows.length === 1 ? 'call' : 'calls'} on page ${pages.page}` : 'Reading calls…'}
+            {...(rows ? cursorPager(pages, page.status === 'ready' ? page.data.next : null) : { onPrevious: null, onNext: null })}
+          />
         </InspectorLayout>
       )}
     </Section>

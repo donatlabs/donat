@@ -267,12 +267,15 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
               onRowClick={(question) => open.open(question.id)}
               selectedKey={open.item}
             />
-            {rows ? (
-              <Pager
-                label={`${formatNumber(rows.length)} ${rows.length === 1 ? 'question' : 'questions'} on page ${pages.page}`}
-                {...cursorPager(pages, page.status === 'ready' ? page.data.next : null)}
-              />
-            ) : null}
+            {/* Drawn while a page is read too, both ways shut, as on Calls. */}
+            <Pager
+              label={
+                rows
+                  ? `${formatNumber(rows.length)} ${rows.length === 1 ? 'question' : 'questions'} on page ${pages.page}`
+                  : 'Reading questions…'
+              }
+              {...(rows ? cursorPager(pages, page.status === 'ready' ? page.data.next : null) : { onPrevious: null, onNext: null })}
+            />
           </InspectorLayout>
         )}
       </Section>

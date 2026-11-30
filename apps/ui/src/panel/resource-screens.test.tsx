@@ -9,7 +9,7 @@ import { EVENTS as JOURNAL_EVENTS } from '../stands/people';
 import type { StatusOption } from '../stands/types';
 import { MASK } from './ids';
 import { dayLabel, sameCondition, statusSelection, withStatus } from './resource-list';
-import { fieldMeta } from './resource-meta';
+import { fieldMeta, recordName } from './resource-meta';
 
 /**
  * The data screens — a resource's list, its record, the create and edit
@@ -83,6 +83,10 @@ function mount(
     const body = JSON.parse((init?.body as string) ?? '{}') as Sent;
     sent.push(body);
     const { query = '', variables = {} } = body;
+    if (query.includes('PanelReadableRoots')) {
+      const tables = ['donat_auth_user', 'donat_auth_invitation', 'donat_auth_event'];
+      return json({ data: { __type: { fields: tables.flatMap((table) => [table, `${table}_by_pk`]).map((name) => ({ name })) } } });
+    }
     if (query.includes('_aggregate')) return json({ data: { meta: { aggregate: { count: events.length } } } });
     if (query.includes('delete_donat_auth_user_by_pk(') && refuse.includes(String(variables.id))) {
       return json({ errors: [{ message: 'permission denied', extensions: { code: 'permission-error', path: '$' } }] });
@@ -277,6 +281,31 @@ describe('a list on a phone (invitations)', () => {
     expect(screen.queryByText('recovery')).toBeNull();
   });
 
+  /**
+   * Regression: every invitation's checkbox, menu and delete dialog said its
+   * purpose ("Select Password recovery"), so nobody could tell whose went.
+   */
+  it('names each row by its person and its purpose, in its checkbox, its menu and the delete dialog', async () => {
+    mount('/invitations');
+    const frame = await table();
+    const checkbox = await within(frame).findByRole(
+      'checkbox',
+      { name: 'Select Ada Lovelace, Password recovery' },
+      { timeout: 5000 },
+    );
+    const menu = within(frame).getByRole('button', { name: 'Actions for Ada Lovelace, Password recovery' });
+    expect(menu).toBeDefined();
+    fireEvent.click(checkbox);
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByTestId('delete-dialog');
+    const doomed = within(dialog).getByRole('list', { name: 'The invitation to delete' });
+    await waitFor(() =>
+      expect(within(doomed).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['Ada Lovelace, Password recovery']),
+    );
+    // Nowhere in what names it is the invitation's id, which is its secret.
+    expect(dialog.textContent).not.toContain(INVITATION.id);
+  });
+
   it('filters by a declared status, as the condition that state is', async () => {
     const sent = mount('/invitations');
     openMenu(await screen.findByRole('button', { name: /^status$/i }, { timeout: 5000 }));
@@ -454,6 +483,25 @@ describe('the declarations the screens read', () => {
     expect(fieldMeta('purpose', { kind: 'string', meta: { options: { recovery: 'Password recovery', n: 1 } } }).options).toEqual({
       recovery: 'Password recovery',
     });
+  });
+
+  /** An invitation's id is the secret that sets a password: never a name, which ends up in labels. */
+  it('never names a record by a secret field, display field or key', () => {
+    const secretKeyed = {
+      name: 'tokens',
+      displayField: 'token',
+      fields: {
+        id: { kind: 'string', meta: { kind: 'secret' } },
+        token: { kind: 'string', meta: { kind: 'secret' } },
+        label: { kind: 'string' },
+      },
+    } as unknown as Parameters<typeof recordName>[1];
+    expect(recordName({ id: 's3cr3t-id', token: 's3cr3t-token', label: 'x' }, secretKeyed)).toBe('');
+    const plain = { name: 'pets', displayField: 'name', fields: { id: { kind: 'string' }, name: { kind: 'string' } } } as unknown as Parameters<
+      typeof recordName
+    >[1];
+    expect(recordName({ id: 'p-1', name: '' }, plain)).toBe('p-1');
+    expect(recordName({ id: 'p-1', name: 'Luna' }, plain)).toBe('Luna');
   });
 
   it('reads a routine journal event as information, never as a failure', () => {
