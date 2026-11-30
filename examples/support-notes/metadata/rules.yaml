@@ -1,0 +1,9 @@
+types:
+  # One piece of personal data Presidio's analyzer found in a text: what kind
+  # it is, where it starts and ends, and how sure the analyzer is.
+  - name: PresidioFinding
+    object:
+      entity_type: string!
+      start: int!
+      end: int!
+      score: decimal!

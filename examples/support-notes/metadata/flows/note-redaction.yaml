@@ -1,0 +1,88 @@
+# Redacting one version of a ticket's note: ask Presidio's analyzer where the
+# personal data is, ask its anonymizer to replace each finding with its kind,
+# and store the result as the ticket's redacted note. If Presidio cannot be
+# reached or refuses, nothing is stored: the redacted note stays empty, and
+# the raw note is never copied into it.
+name: note_redaction
+kind: process
+version: 1
+source: default
+permissions:
+  - role: redaction_worker
+input:
+  - { name: ticket_id, type: uuid! }
+  - { name: note_revision, type: uuid! }
+  - { name: note, type: string! }
+output:
+  - { name: ticket_id, type: uuid! }
+idempotency:
+  key: { input: note_revision }
+  scope:
+    - { input: ticket_id }
+start_at: analyze_note
+states:
+  - id: analyze_note
+    request:
+      connector: presidio_analyzer
+      operation: analyze
+      input:
+        text: { input: note }
+        language: { literal: en }
+      timeout:
+        schedule_to_start: 30s
+        start_to_close: 6s
+      retry:
+        retry_on: [transport, timeout, http_429, http_5xx]
+        max_attempts: 3
+        initial_interval: 200ms
+        max_interval: 2s
+        jitter: deterministic_full
+      next: anonymize_note
+      on_error:
+        routes:
+          - { kinds: [authentication, validation], next: presidio_failed }
+          - { kinds: [permanent, invariant, timeout, retry_exhausted], next: presidio_failed }
+        fallback: { next: presidio_failed }
+
+  - id: anonymize_note
+    request:
+      connector: presidio_anonymizer
+      operation: anonymize
+      input:
+        text: { input: note }
+        analyzer_results: { state: analyze_note, field: findings }
+      timeout:
+        schedule_to_start: 30s
+        start_to_close: 6s
+      retry:
+        retry_on: [transport, timeout, http_429, http_5xx]
+        max_attempts: 3
+        initial_interval: 200ms
+        max_interval: 2s
+        jitter: deterministic_full
+      next: store_redacted_note
+      on_error:
+        routes:
+          - { kinds: [authentication, validation], next: presidio_failed }
+          - { kinds: [permanent, invariant, timeout, retry_exhausted], next: presidio_failed }
+        fallback: { next: presidio_failed }
+
+  - id: store_redacted_note
+    command:
+      name: record_redacted_note
+      run_as: redaction_worker
+      arguments:
+        ticket_id: { input: ticket_id }
+        note_revision: { input: note_revision }
+        note_redacted: { state: anonymize_note, field: text }
+      next: redacted
+
+  - id: redacted
+    output:
+      values:
+        ticket_id: { input: ticket_id }
+
+  - id: presidio_failed
+    fail:
+      code: presidio_unavailable
+      message: Presidio could not redact the note; the redacted note stays empty

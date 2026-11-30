@@ -1,0 +1,31 @@
+# Stores the redacted copy of a note. It writes only when the ticket still
+# holds the version of the note that was redacted: a copy of an older note
+# never lands on a newer one.
+name: record_redacted_note
+source: default
+permissions:
+  - role: redaction_worker
+arguments:
+  - name: ticket_id
+    type: uuid!
+  - name: note_revision
+    type: uuid!
+  - name: note_redacted
+    type: string!
+steps:
+  - name: redacted_ticket
+    update:
+      table: public.support_ticket
+      where:
+        id: { arg: ticket_id }
+        note_revision: { arg: note_revision }
+      set:
+        note_redacted: { arg: note_redacted }
+      returning: [id]
+result:
+  ticket_id: { arg: ticket_id }
+idempotency:
+  key: { argument: note_revision }
+  scope:
+    - { argument: ticket_id }
+  retention: 30d
