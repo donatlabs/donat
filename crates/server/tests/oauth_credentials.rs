@@ -1355,6 +1355,12 @@ async fn oauth_engine_accepts_no_credential_over_http() {
         "/api/rest/oauth/callback",
         "/v1/query",
         "/v1/metadata",
+        // A person connecting their own upstream account (ADR
+        // api-surfaces/033) exists only where `connect: person` is declared;
+        // this deployment declares none.
+        "/connect/acme-main",
+        "/connect/acme-main/callback?code=abc&state=xyz",
+        "/connect/acme-main/disconnect",
     ] {
         for method in ["GET", "POST"] {
             let request = match method {

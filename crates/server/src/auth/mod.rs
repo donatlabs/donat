@@ -493,7 +493,7 @@ pub(crate) async fn person(
 /// Whether a session is one the person signed in for themselves: neither
 /// handed to an application nor an access key, each of which says so in a
 /// claim this engine signed.
-fn signed_in_for_themselves(own: &OwnSession) -> bool {
+pub(crate) fn signed_in_for_themselves(own: &OwnSession) -> bool {
     own.client.is_none() && own.key.is_none()
 }
 

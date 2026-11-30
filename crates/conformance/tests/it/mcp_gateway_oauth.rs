@@ -23,7 +23,7 @@ use donat_metadata::McpMetadata;
 use serde_json::{Value as Json, json};
 
 /// A sealing key for this suite only (32 bytes of base64).
-const CREDENTIAL_KEY: &str = "dGhpcyBpcyBhIGNvbmZvcm1hbmNlIHRlc3Qga2V5ISE=";
+pub(crate) const CREDENTIAL_KEY: &str = "dGhpcyBpcyBhIGNvbmZvcm1hbmNlIHRlc3Qga2V5ISE=";
 
 /// One HTTP request: request line, lower-cased headers, body.
 type Request = (String, Vec<(String, String)>, Vec<u8>);
@@ -67,12 +67,12 @@ fn respond(mut stream: std::net::TcpStream, status: &str, extra: &str, body: &st
 /// A token endpoint: the code `C` buys `tok-C-1` with refresh token `ref-C`
 /// and account `acct-C`; each refresh with `ref-C` buys the next `tok-C-n`.
 /// Every grant it answered, as `(grant_type, code or refresh token)`.
-struct TokenEndpoint {
-    url: String,
-    grants: Arc<Mutex<Vec<(String, String)>>>,
+pub(crate) struct TokenEndpoint {
+    pub(crate) url: String,
+    pub(crate) grants: Arc<Mutex<Vec<(String, String)>>>,
 }
 
-fn token_endpoint() -> TokenEndpoint {
+pub(crate) fn token_endpoint() -> TokenEndpoint {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the token endpoint");
     let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
     let grants: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
@@ -139,7 +139,7 @@ fn token_endpoint() -> TokenEndpoint {
     TokenEndpoint { url, grants }
 }
 
-fn url_form(body: &str) -> Vec<(String, String)> {
+pub(crate) fn url_form(body: &str) -> Vec<(String, String)> {
     body.split('&')
         .filter_map(|pair| pair.split_once('='))
         .map(|(key, value)| (decode(key), decode(value)))
@@ -166,12 +166,12 @@ fn decode(text: &str) -> String {
 }
 
 /// Every request the MCP stub saw: path, JSON-RPC method, `Authorization`.
-type Seen = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+pub(crate) type Seen = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
 
 /// An MCP server at `/jira/mcp` and `/wiki/mcp` that answers only the bearer
 /// tokens in `valid`, and whose `search` tool says which token it was called
 /// with.
-fn mcp_stub(valid: Arc<Mutex<HashSet<String>>>) -> (String, Seen) {
+pub(crate) fn mcp_stub(valid: Arc<Mutex<HashSet<String>>>) -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the MCP stub");
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen: Seen = Arc::default();
@@ -287,7 +287,7 @@ upstreams:
     )
 }
 
-fn pin(upstream: &str, base: &str) -> String {
+pub(crate) fn pin(upstream: &str, base: &str) -> String {
     format!(
         "upstream: {upstream}\nurl: {base}/{upstream}/mcp\npinned_at: 2026-11-30T00:00:00Z\nprotocol_version: 2025-06-18\ntools:\n  - name: search\n    description: Search.\n    input_schema: {{ type: object }}\n"
     )
@@ -441,7 +441,7 @@ fn counts(seen: &Seen, tokens: &TokenEndpoint) -> (usize, usize) {
 }
 
 /// What the upstream answered: the token it was called with.
-fn searched_as(result: &Json) -> String {
+pub(crate) fn searched_as(result: &Json) -> String {
     assert_eq!(result["isError"], json!(false), "{result}");
     result["content"][1]["text"]
         .as_str()

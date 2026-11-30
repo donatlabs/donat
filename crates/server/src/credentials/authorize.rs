@@ -186,6 +186,23 @@ pub struct RedirectedCode {
     verifier: String,
 }
 
+impl RedirectedCode {
+    /// A code returned to the engine's own callback, with the verifier kept
+    /// for the `state` it came back with (ADR api-surfaces/033). The route
+    /// has already matched the state; this only pairs the two.
+    pub(crate) fn returned(code: String, verifier: String) -> Self {
+        Self { code, verifier }
+    }
+}
+
+impl AuthorizationRequest {
+    /// The PKCE verifier, for a flow that finishes in another request and so
+    /// keeps it — sealed — until the provider redirects back.
+    pub(crate) fn verifier(&self) -> &str {
+        &self.verifier
+    }
+}
+
 /// What an operator is told after a successful authorization. No token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedCredential {
@@ -292,7 +309,7 @@ pub fn parse_redirect(
 /// RFC 6749 §4.1.2.1 restricts an error code to printable ASCII minus quote and
 /// backslash. Anything else in the parameter is a page trying to write the
 /// operator's terminal, so it is dropped rather than escaped.
-fn sanitize_error_code(raw: &str) -> String {
+pub(crate) fn sanitize_error_code(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))

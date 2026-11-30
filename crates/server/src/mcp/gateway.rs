@@ -353,6 +353,9 @@ pub enum Fault {
     /// The OAuth2 credential could not be read or renewed — the token
     /// endpoint or the credential store did not answer. The call was not made.
     CredentialUnavailable(&'static str),
+    /// As [`Fault::NotConnected`], at an upstream the person connects
+    /// themselves: the address they do it at. Nothing was sent.
+    ConnectAt(String),
 }
 
 /// The sentence and journal code of `fault`, for the published `tool` of
@@ -450,6 +453,12 @@ pub fn answer(upstream: &McpUpstream, tool: &str, fault: Fault) -> (String, &'st
         Fault::NotConnected => (
             format!(
                 "your account at `{name}` is not connected, or it was refused; ask whoever operates this deployment to connect it (`donat connector authorize --instance {name} --holder <your id>`). Nothing was sent to `{name}`."
+            ),
+            "upstream-not-connected",
+        ),
+        Fault::ConnectAt(url) => (
+            format!(
+                "your account at `{name}` is not connected; connect it at {url}, then call `{tool}` again. Nothing was sent to `{name}`."
             ),
             "upstream-not-connected",
         ),
@@ -744,7 +753,10 @@ pub(crate) async fn call(
         if let Err(message) = super::tool_arguments(params, &[]) {
             return Some(tool_err(message, None));
         }
-        let result = describe(&engine.metadata, &session.role);
+        let mut result = describe(&engine.metadata, &session.role);
+        let metadata = engine.metadata.clone();
+        drop(engine);
+        own_accounts(state, session, &metadata, &mut result).await;
         // As data only: a server's name and version are its own words.
         return Some(super::tool_ok(result));
     }
@@ -800,8 +812,124 @@ pub(crate) async fn call(
                 result
             }
         }
+        // A person who may connect their own account is asked to, when their
+        // client can send them to a URL; told where, when it cannot.
+        Err(Fault::NotConnected) => match crate::connect::connect_url(state, &upstream) {
+            Some(url) => connect_or_refuse(&upstream, &tool, url),
+            None => fail(&upstream, &tool, Fault::NotConnected),
+        },
         Err(fault) => fail(&upstream, &tool, fault),
     })
+}
+
+/// The key a URL-mode request to connect an account is asked and answered
+/// under.
+pub(crate) const CONNECT_INPUT: &str = "connect";
+
+/// A call refused because the person's account at a `connect: person`
+/// upstream is not connected (ADR api-surfaces/033): asked, in URL mode, to
+/// connect it at `url` and come back, when the client can be asked and has
+/// not answered yet; otherwise refused with a sentence naming `url`. Nothing
+/// was sent either way. A retried call whose person has connected by then
+/// never reaches here: it is made.
+fn connect_or_refuse(upstream: &McpUpstream, tool: &McpUpstreamTool, url: String) -> Json {
+    if let Some(elicitation) = super::protocol::url_elicitation()
+        && super::protocol::answer(&elicitation.responses, CONNECT_INPUT)
+            == super::protocol::Answer::Unanswered
+    {
+        return super::protocol::ask_url(
+            CONNECT_INPUT,
+            &format!(
+                "Connect your account at `{}`, then I will try again.",
+                upstream.name
+            ),
+            &url,
+            &uuid::Uuid::new_v4().to_string(),
+        );
+    }
+    fail(upstream, tool, Fault::ConnectAt(url))
+}
+
+/// One holder `describe_upstreams` asks about: `(source, tenant, person)`,
+/// the store it is read through, and the upstreams asked of it.
+type AskedHolder = (
+    (String, String, String),
+    Arc<CredentialRuntime>,
+    Vec<String>,
+);
+
+/// `describe_upstreams`, completed for the caller's own accounts: for each
+/// upstream held per person, whether this person's is connected — one
+/// statement per credential store and person — and, where they connect it
+/// themselves, where.
+async fn own_accounts(
+    state: &SharedState,
+    session: &Session,
+    metadata: &donat_metadata::Metadata,
+    result: &mut Json,
+) {
+    let Some(entries) = result.get_mut("upstreams").and_then(Json::as_array_mut) else {
+        return;
+    };
+    // (source, tenant, person) → the upstreams asked about for that holder.
+    let mut asked: Vec<AskedHolder> = Vec::new();
+    for entry in entries.iter_mut() {
+        let Some(upstream) = entry
+            .get("name")
+            .and_then(Json::as_str)
+            .and_then(|name| metadata.mcp.upstreams.iter().find(|u| u.name == name))
+        else {
+            continue;
+        };
+        if !per_person(upstream) {
+            continue;
+        }
+        entry["connected"] = json!(false);
+        if let Some(url) = crate::connect::connect_url(state, upstream) {
+            entry["connect_url"] = json!(url);
+        }
+        let Some(runtime) = state.connectors.upstream_credentials(&upstream.name) else {
+            continue;
+        };
+        let budget = Duration::from_secs(u64::from(upstream.timeout_seconds));
+        let Ok(Holder::Person { tenant, person }) =
+            holder_of(state, session, runtime, &upstream.name, budget).await
+        else {
+            continue;
+        };
+        let key = (runtime.source().to_string(), tenant, person);
+        match asked.iter_mut().find(|(known, ..)| *known == key) {
+            Some((_, _, names)) => names.push(upstream.name.clone()),
+            None => asked.push((key, Arc::clone(runtime), vec![upstream.name.clone()])),
+        }
+    }
+    let mut connected = Vec::new();
+    for ((source, tenant, person), runtime, names) in asked {
+        let Ok(client) = runtime.pool().get().await else {
+            continue;
+        };
+        if let Ok(found) = crate::credentials::store::connected_instances(
+            &**client,
+            &source,
+            donat_metadata::upstreams::CREDENTIAL_CONNECTOR,
+            &names,
+            &tenant,
+            &person,
+        )
+        .await
+        {
+            connected.extend(found);
+        }
+    }
+    for entry in entries.iter_mut() {
+        if entry
+            .get("name")
+            .and_then(Json::as_str)
+            .is_some_and(|name| connected.iter().any(|found| found == name))
+        {
+            entry["connected"] = json!(true);
+        }
+    }
 }
 
 fn find<'a>(
@@ -881,15 +1009,34 @@ async fn holder_of(
     upstream: &str,
     budget: Duration,
 ) -> Result<Holder, Fault> {
-    let Some(variable) = runtime.person_variable(upstream) else {
+    if runtime.person_variable(upstream).is_none() {
         return Ok(Holder::Deployment);
+    }
+    person_holder(
+        state,
+        runtime,
+        upstream,
+        &|name| session.var(name).map(str::to_owned),
+        budget,
+    )
+    .await
+}
+
+/// The person and tenant `var` names, for the per-person `upstream`: the
+/// person by the upstream's `person` variable, the tenant by `tenancy.yaml`'s,
+/// spelled as the registry spells its key. Shared by a call and by the route a
+/// person connects their account through, so both find one row.
+pub(crate) async fn person_holder(
+    state: &SharedState,
+    runtime: &CredentialRuntime,
+    upstream: &str,
+    var: &(dyn Fn(&str) -> Option<String> + Sync),
+    budget: Duration,
+) -> Result<Holder, Fault> {
+    let Some(variable) = runtime.person_variable(upstream) else {
+        return Err(Fault::NotConnected);
     };
-    let claim = |name: &str| {
-        session
-            .var(name)
-            .filter(|value| !value.is_empty() && *value != NULL_CLAIM)
-            .map(str::to_owned)
-    };
+    let claim = |name: &str| var(name).filter(|value| !value.is_empty() && value != NULL_CLAIM);
     let person = claim(variable).ok_or(Fault::NotConnected)?;
     let engine = state.engine.read().await.clone();
     let tenant = match &engine.metadata.tenancy {

@@ -138,6 +138,10 @@ path, with one replay after a `401`.
   migrate`. In a tenanted deployment a session that names no tenant is
   nobody's account at a per-person upstream.
 
-Still open: `describe_upstreams` says whose account a tool uses (`account:
-yours | deployment | none`) but not yet whether the caller has connected;
-a self-service "connect my account" page stays out, as ADR 041 decided.
+~~Still open: `describe_upstreams` says whose account a tool uses but not yet
+whether the caller has connected; a self-service "connect my account" page
+stays out, as ADR 041 decided.~~ — **amended by**
+[[033-a-person-connects-their-own-account-at-a-company-mcp-server-and-nobody-elses]]
+(2026-11-30): `connect: person` lets each person connect their own account
+at `/connect/<upstream>`, an agent's client is asked to send them there in URL
+mode, and `describe_upstreams` says `connected` and `connect_url`.

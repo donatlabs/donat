@@ -1,0 +1,119 @@
+---
+type: decision
+status: accepted
+date: 2026-11-30
+features:
+  - "[[api-surfaces]]"
+---
+
+# A person connects their own account at a company MCP server, and nobody else's
+
+## Context
+
+[[028-a-companys-mcp-server-is-published-tool-by-tool-and-called-with-a-credential-that-is-never-the-session]]
+lets an upstream be called with each person's own OAuth2 account
+(`holder: person`). Its first token is still obtained by an operator, one
+person at a time, with `donat connector authorize --holder` — the rule of
+[[../../declarative-saas/decisions/041-a-credential-the-engine-writes-is-still-not-an-admin-api]],
+which refused any route that accepts a `code`, because such a route takes a
+credential over the request path.
+
+For a deployment-held credential that refusal is right: the account is the
+deployment's, and a route that could replace it would change what the
+deployment acts as. For a person-held one it costs the feature its point. A
+company of two hundred people does not have an operator sit with each of them
+in turn, and MCP 2026-07-28 gives a client a way to send its person to a URL
+for exactly this (URL-mode elicitation): "connect your Jira account, then I
+will try again."
+
+## Decision
+
+An upstream may declare `credential.oauth2.connect: person`. It is allowed
+only with `holder: person` and the default `person` (`X-Donat-User-Id`), and
+boot refuses it unless the engine signs people in itself
+(`DONAT_AUTH_PUBLIC_URL`) and the declared `redirect_uri` is the engine's own
+`<public URL>/connect/<upstream>/callback`. Without `connect: person` nothing
+below exists, and 041's refusal holds as before.
+
+With it, the engine serves three routes, and only for those upstreams (any
+other `/connect/<name>` is a 404):
+
+- `GET /connect/<upstream>` starts a connection **for whoever is signed in to
+  the engine in that browser**. Nobody signed in is sent to sign in first. The
+  person and tenant are read from that session, the way a call reads them;
+  nothing in the URL names them, so a forwarded link connects the account of
+  whoever opens it, to themselves.
+- `GET /connect/<upstream>/callback` finishes it: the `state` must be one the
+  engine issued, unused, not older than ten minutes, for this upstream, and
+  for the person signed in now. The code is exchanged with the PKCE verifier
+  kept, sealed, beside the state, and the token is stored for that person in
+  that tenant — the row `donat connector authorize --holder` would write,
+  through the same function. The browser lands on the panel's
+  `/agent/servers?connected=<upstream>`, or `?connect_error=<code>` with a
+  code from a closed set (or the provider's own error code, sanitized).
+- `POST /connect/<upstream>/disconnect` removes the signed-in person's own
+  row, and only from a request whose `Origin` is the engine's public URL.
+
+Between start and callback the engine keeps one row in
+`donat.upstream_connect`: the state's SHA-256 (never the state), the holder,
+the upstream, and the verifier sealed under `DONAT_CREDENTIAL_KEY` with an AAD
+binding the state's hash and the holder. The callback reads and spends it in
+one `DELETE … RETURNING` that matches the signed-in person, so somebody else
+presenting the state reads nothing and spends nothing. Expired rows are
+removed whenever a connection starts or finishes. Each step journals one
+`donat.auth_event` row (`upstream_connect_started`, `upstream_connected`,
+`upstream_connect_refused` with the reason, `upstream_disconnected`), with no
+code, state or token in it. `/connect/…` is the engine's path, while the
+panel keeps `/connect` itself for an MCP client's sign-in page.
+
+What the route can write is bounded the way 041 bounds the refresh: one row,
+whose holder is the signed-in person, at the provider, client, scopes and
+redirect the deployment declared. It cannot choose a holder, a provider or a
+scope, cannot touch a deployment-held row or a connector's, and never shows a
+token. A person can likewise disconnect their own row
+(`POST /connect/<upstream>/disconnect`), and only theirs.
+
+When a call is refused because the person's account is not connected and the
+client declared URL-mode elicitation, the engine answers `input_required`
+with one URL-mode request under `connect` (`mode: "url"`, a fresh
+`elicitationId`, `url: <public URL>/connect/<upstream>`, "Connect your
+account at `jira`, then I will try again."), and no `requestState`. The client
+calls the tool again once the person is done; if they connected, the call is
+made. A retry that declined, or accepted and is still not connected, and a
+client that cannot be asked, are refused with a sentence naming the same URL.
+`describe_upstreams` says, for each of the person's own accounts, whether it
+is `connected` (one statement per credential store), and gives `connect_url`
+where they connect it themselves; the panel's Servers screen offers the same
+actions.
+
+## Why this is not the management API 041 refused
+
+041's line is authority over the deployment reached through the request path.
+A person's own token at a third party gives the engine no authority it did
+not have: the person already holds that account, the role's `permissions:`
+still decide which tools may be called, and the account only decides *who* the
+call is made as there. What a stolen engine session could do through these
+routes is bind the thief's account to the victim's calls — no more than the
+stolen session already allows, and the state binding (issued to and returned
+by the same signed-in person) keeps a third party from completing a flow
+someone else started.
+
+## Alternatives
+
+| Option | Why Not |
+|--------|---------|
+| Keep connecting per person as an operator task | The feature does not scale past a handful of people; it is why URL mode exists |
+| A route for every OAuth2 credential, connectors included | A deployment-held or connector credential is the deployment's identity; 041's reasoning stands for it |
+| Name the person in the link (`?holder=…`) | A forwarded or guessed link would connect someone's account to someone else's calls |
+| Accept the code over MCP (form-mode elicitation) | The token would pass through the client; MCP forbids sensitive data in form mode for this reason |
+| A route that works without the engine's own login | The browser has no verified identity to bind the account to |
+
+## Consequences
+
+`connect: person` is the analyst's sentence "each person connects their own
+Jira account" written down; without it, connecting stays an operator's task.
+The engine gains two routes and a table of pending connections (state, sealed
+verifier, holder, expiry), swept as they expire. The acceptance test that no
+route accepts a credential keeps holding for every deployment that does not
+declare `connect: person`, and a new one proves the two routes write only the
+signed-in person's row.

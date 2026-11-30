@@ -1,0 +1,650 @@
+//! A person connects their own account at a company MCP server
+//! (ADR api-surfaces/033).
+//!
+//! An upstream whose `credential.oauth2` says `connect: person` is connected
+//! by each person, signed in to the engine in their browser, instead of by an
+//! operator running `donat connector authorize --holder` for them:
+//!
+//! - `GET /connect/<upstream>` starts an authorization **for whoever is signed
+//!   in** — person and tenant read from the engine's own session, the way a
+//!   call reads them; nothing in the URL names either — and sends the browser
+//!   to the provider with PKCE (S256) and a fresh `state`.
+//! - `GET /connect/<upstream>/callback` finishes it: the `state` must be one
+//!   issued to the person signed in now, for this upstream, unused and under
+//!   ten minutes old. The code is exchanged with the verifier kept for it, and
+//!   the token is stored for that person — the row the operator's command
+//!   would write, through the same function.
+//! - `POST /connect/<upstream>/disconnect` removes the signed-in person's own
+//!   row, from a page on this origin only.
+//!
+//! What these routes can write is one row whose holder is the signed-in
+//! person, at the provider, client, scopes and redirect the deployment
+//! declared. They cannot name a holder, a provider or a scope, never touch a
+//! deployment's row or a connector's, and never show a token or a code. A
+//! deployment that declares no `connect: person` mounts none of them, and
+//! ADR declarative-saas/041's refusal of a route that accepts a code holds
+//! for it unchanged.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use donat_metadata::Metadata;
+use donat_metadata::upstreams::{CREDENTIAL_CONNECTOR, McpUpstream, connect_path};
+use ring::digest::{SHA256, digest};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::auth::journal::{self, Event, Kind};
+use crate::credentials::authorize::{self, AuthorizeError, RedirectedCode};
+use crate::credentials::declaration::Holder;
+use crate::credentials::keys::CredentialIdentity;
+use crate::credentials::runtime::CredentialRuntime;
+use crate::credentials::store;
+use crate::state::SharedState;
+
+/// How long a started connection waits for the provider to send the person
+/// back.
+pub const PENDING_MINUTES: i64 = 10;
+
+/// How long a token exchange or a database checkout of these routes gets.
+const BUDGET: Duration = Duration::from_secs(30);
+
+/// The panel screen a finished or refused connection lands on.
+const SERVERS_SCREEN: &str = "/agent/servers";
+
+/// Whether any upstream lets a person connect their own account — and so
+/// whether the routes are mounted at all.
+pub fn declared(metadata: &Metadata) -> bool {
+    metadata.mcp.upstreams.iter().any(connected_by_person)
+}
+
+fn connected_by_person(upstream: &McpUpstream) -> bool {
+    upstream
+        .credential
+        .oauth2()
+        .is_some_and(|oauth2| oauth2.connected_by_person())
+}
+
+/// Why the deployment may not start as configured: a `connect: person`
+/// upstream needs the engine's own sign-in — the browser session the routes
+/// read the person from — and must have registered the engine's own callback
+/// with the provider as its redirect.
+pub fn boot_problem(metadata: &Metadata, auth: Option<&crate::auth::AuthConfig>) -> Option<String> {
+    for upstream in metadata.mcp.upstreams.iter() {
+        let Some(oauth2) = upstream
+            .credential
+            .oauth2()
+            .filter(|oauth2| oauth2.connected_by_person())
+        else {
+            continue;
+        };
+        let Some(auth) = auth else {
+            return Some(format!(
+                "upstreams[{}] lets each person connect their own account (connect: person), which needs the engine's own sign-in: set DONAT_AUTH_PUBLIC_URL and DONAT_AUTH_SESSION_KEY",
+                upstream.name
+            ));
+        };
+        let expected = format!(
+            "{}{}/callback",
+            auth.public_url,
+            connect_path(&upstream.name)
+        );
+        if oauth2.redirect_uri != expected {
+            return Some(format!(
+                "upstreams[{}].credential.oauth2.redirect_uri must be `{expected}` with connect: person: the provider sends the person back to the engine's own callback",
+                upstream.name
+            ));
+        }
+    }
+    None
+}
+
+/// The upstream `name`, when a person may connect their own account at it,
+/// and the runtime its credential is read through.
+async fn target(state: &SharedState, name: &str) -> Option<Arc<CredentialRuntime>> {
+    let engine = state.engine_snapshot().await;
+    engine
+        .metadata
+        .mcp
+        .upstreams
+        .iter()
+        .find(|upstream| upstream.name == name && connected_by_person(upstream))?;
+    state.connectors.upstream_credentials(name).cloned()
+}
+
+/// The person signed in to the engine in this browser, when somebody is: a
+/// session the person signed in for themselves, presented as the cookie —
+/// never an application's or a key's, and never a bearer header.
+async fn signed_in(state: &SharedState, headers: &HeaderMap) -> Option<crate::auth::OwnSession> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return None;
+    }
+    match crate::auth::resolve(state, headers, None, false).await {
+        Some(Ok(own)) if crate::auth::signed_in_for_themselves(&own) => Some(own),
+        _ => None,
+    }
+}
+
+/// The holder the signed-in person is at `upstream`: their id and tenant, read
+/// from their session exactly as a call reads them.
+async fn holder(
+    state: &SharedState,
+    runtime: &CredentialRuntime,
+    upstream: &str,
+    own: &crate::auth::OwnSession,
+) -> Option<Holder> {
+    let var = |name: &str| own.vars.get(&name.to_ascii_lowercase()).cloned();
+    match crate::mcp::gateway::person_holder(state, runtime, upstream, &var, BUDGET).await {
+        Ok(holder @ Holder::Person { .. }) => Some(holder),
+        _ => None,
+    }
+}
+
+/// A `303 See Other` to `location`, never cached and carrying no referrer: the
+/// callback's address holds a code.
+fn see_other(location: &str) -> Response {
+    (
+        StatusCode::SEE_OTHER,
+        [
+            (header::LOCATION, location.to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::REFERRER_POLICY, "no-referrer".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+/// The panel's Servers screen, saying how a connection ended.
+fn to_servers(key: &str, value: &str) -> Response {
+    let value: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+    see_other(&format!("{SERVERS_SCREEN}?{key}={value}"))
+}
+
+fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({ "error": error, "message": message })),
+    )
+        .into_response()
+}
+
+/// One journal row, with no token, code or state in it.
+fn record(
+    state: &SharedState,
+    kind: Kind,
+    own: Option<&crate::auth::OwnSession>,
+    address: Option<String>,
+    detail: serde_json::Value,
+) {
+    let mut event = Event::new(kind).detail(detail);
+    if let Some(own) = own {
+        event = event.user(&own.user_id);
+    }
+    if let Some(address) = address {
+        event = event.address(address);
+    }
+    journal::record(state, event);
+}
+
+fn address(state: &SharedState, headers: &HeaderMap, peer: SocketAddr) -> Option<String> {
+    let auth = state.auth.as_ref()?;
+    Some(crate::auth::client_address(&auth.config, headers, peer))
+}
+
+/// What a pending connection's verifier is sealed under: the upstream, the
+/// state's hash and the holder, so a sealed verifier lifted into another row
+/// does not open.
+fn pending_identity(
+    source: &str,
+    upstream: &str,
+    state_hash: &[u8],
+    holder: &Holder,
+) -> CredentialIdentity {
+    let (holder_tenant, person) = holder.columns();
+    CredentialIdentity {
+        source: source.to_owned(),
+        connector: CREDENTIAL_CONNECTOR.to_owned(),
+        instance: upstream.to_owned(),
+        subject: "upstream_connect".to_owned(),
+        token_origin: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(state_hash),
+        holder_tenant: holder_tenant.to_owned(),
+        holder: person.to_owned(),
+    }
+}
+
+fn state_hash(state: &str) -> Vec<u8> {
+    digest(&SHA256, state.as_bytes()).as_ref().to_vec()
+}
+
+async fn checkout(runtime: &CredentialRuntime) -> Option<deadpool_postgres::Client> {
+    tokio::time::timeout(BUDGET, runtime.pool().get())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Remove the pending connections that can no longer finish.
+async fn sweep(client: &deadpool_postgres::Client) -> Result<u64, tokio_postgres::Error> {
+    client
+        .execute(
+            "DELETE FROM donat.upstream_connect WHERE expires_at <= now()",
+            &[],
+        )
+        .await
+}
+
+/// `GET /connect/{upstream}`.
+pub async fn start(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(upstream): Path<String>,
+) -> Response {
+    let Some(runtime) = target(&state, &upstream).await else {
+        return not_found();
+    };
+    let address = address(&state, &headers, peer);
+    let Some(own) = signed_in(&state, &headers).await else {
+        record(
+            &state,
+            Kind::UpstreamConnectRefused,
+            None,
+            address,
+            json!({ "upstream": upstream, "step": "start", "reason": "signed_out" }),
+        );
+        let back: String =
+            url::form_urlencoded::byte_serialize(connect_path(&upstream).as_bytes()).collect();
+        return see_other(&format!("/login?redirect={back}"));
+    };
+    let refused = |reason: &str| {
+        record(
+            &state,
+            Kind::UpstreamConnectRefused,
+            Some(&own),
+            address.clone(),
+            json!({ "upstream": upstream, "step": "start", "reason": reason }),
+        );
+        to_servers("connect_error", reason)
+    };
+    let Some(holder) = holder(&state, &runtime, &upstream, &own).await else {
+        return refused("not_a_person");
+    };
+    let Some(declaration) = runtime.declaration(&upstream) else {
+        return not_found();
+    };
+    let Some(client) = checkout(&runtime).await else {
+        return refused("unavailable");
+    };
+    let request = authorize::begin(declaration);
+    let hash = state_hash(&request.state);
+    let sealed = runtime.key().seal(
+        &pending_identity(runtime.source(), &upstream, &hash, &holder),
+        request.verifier().as_bytes(),
+    );
+    let (holder_tenant, person) = holder.columns();
+    let written = async {
+        sweep(&client).await?;
+        client
+            .execute(
+                "INSERT INTO donat.upstream_connect
+                   (state_hash, source, upstream, holder, holder_tenant, verifier, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7::int))",
+                &[
+                    &hash,
+                    &runtime.source(),
+                    &upstream,
+                    &person,
+                    &holder_tenant,
+                    &sealed,
+                    &(PENDING_MINUTES as i32),
+                ],
+            )
+            .await
+    }
+    .await;
+    if written.is_err() {
+        return refused("unavailable");
+    }
+    record(
+        &state,
+        Kind::UpstreamConnectStarted,
+        Some(&own),
+        address,
+        json!({ "upstream": upstream }),
+    );
+    see_other(&request.url)
+}
+
+/// What the provider sent the person back with.
+#[derive(Debug, Deserialize)]
+pub struct Returned {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+/// `GET /connect/{upstream}/callback`.
+pub async fn callback(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(upstream): Path<String>,
+    Query(returned): Query<Returned>,
+) -> Response {
+    let Some(runtime) = target(&state, &upstream).await else {
+        return not_found();
+    };
+    let address = address(&state, &headers, peer);
+    let own = signed_in(&state, &headers).await;
+    let refused = |reason: &str| {
+        record(
+            &state,
+            Kind::UpstreamConnectRefused,
+            own.as_ref(),
+            address.clone(),
+            json!({ "upstream": upstream, "step": "callback", "reason": reason }),
+        );
+        to_servers("connect_error", reason)
+    };
+    let Some(signed) = own.as_ref() else {
+        return refused("signed_out");
+    };
+    let Some(holder) = holder(&state, &runtime, &upstream, signed).await else {
+        return refused("not_a_person");
+    };
+    let Some(declaration) = runtime.declaration(&upstream) else {
+        return not_found();
+    };
+    let Some(mut client) = checkout(&runtime).await else {
+        return refused("unavailable");
+    };
+    let Some(state_value) = returned.state.as_deref().filter(|value| !value.is_empty()) else {
+        return refused("invalid_state");
+    };
+    let hash = state_hash(state_value);
+    let (holder_tenant, person) = holder.columns();
+    // Spent by the statement that reads it, and only by the person it was
+    // issued to, for this upstream, in time: another person presenting it
+    // reads nothing and spends nothing.
+    let pending = async {
+        sweep(&client).await?;
+        client
+            .query_opt(
+                "DELETE FROM donat.upstream_connect
+                 WHERE state_hash = $1 AND source = $2 AND upstream = $3
+                   AND holder = $4 AND holder_tenant = $5 AND expires_at > now()
+                 RETURNING verifier",
+                &[&hash, &runtime.source(), &upstream, &person, &holder_tenant],
+            )
+            .await
+    }
+    .await;
+    let sealed: Vec<u8> = match pending {
+        Ok(Some(row)) => row.get(0),
+        Ok(None) => return refused("invalid_state"),
+        Err(_) => return refused("unavailable"),
+    };
+    // The state is checked before what the redirect says, so a page that is
+    // not this flow cannot choose the words the panel shows.
+    if let Some(error) = &returned.error {
+        return refused(&format!(
+            "provider_{}",
+            authorize::sanitize_error_code(error)
+        ));
+    }
+    let Some(code) = returned.code.filter(|code| !code.is_empty()) else {
+        return refused("missing_code");
+    };
+    let verifier = match runtime
+        .key()
+        .open(
+            &pending_identity(runtime.source(), &upstream, &hash, &holder),
+            &sealed,
+        )
+        .ok()
+        .and_then(|opened| opened.expose_str().ok().map(str::to_owned))
+    {
+        Some(verifier) => verifier,
+        None => return refused("invalid_state"),
+    };
+    let written = authorize::complete_for(
+        &mut client,
+        runtime.key(),
+        declaration,
+        runtime.exchange(),
+        &RedirectedCode::returned(code, verifier),
+        None,
+        &holder,
+        BUDGET,
+    )
+    .await;
+    match written {
+        Ok(_) => {
+            record(
+                &state,
+                Kind::UpstreamConnected,
+                own.as_ref(),
+                address,
+                json!({ "upstream": upstream }),
+            );
+            to_servers("connected", &upstream)
+        }
+        Err(error) => refused(match &error {
+            AuthorizeError::ScopeShortfall { .. } => "scope_shortfall",
+            AuthorizeError::AnotherAccountAuthorized { .. } => "another_account",
+            AuthorizeError::ForeignTokenOrigin { .. } => "foreign_token_origin",
+            AuthorizeError::UnknownSubject => "unknown_subject",
+            AuthorizeError::Exchange(failure) => failure.code,
+            _ => "connect_failed",
+        }),
+    }
+}
+
+/// `POST /connect/{upstream}/disconnect`.
+pub async fn disconnect(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(upstream): Path<String>,
+) -> Response {
+    let Some(runtime) = target(&state, &upstream).await else {
+        return not_found();
+    };
+    let Some(auth) = state.auth.as_ref() else {
+        return not_found();
+    };
+    let address = address(&state, &headers, peer);
+    // A page on this origin, and saying so: a request that names no origin,
+    // or another, is not the person's own screen.
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    if origin != Some(auth.config.public_url.as_str()) {
+        record(
+            &state,
+            Kind::UpstreamConnectRefused,
+            None,
+            address,
+            json!({ "upstream": upstream, "step": "disconnect", "reason": "cross_origin" }),
+        );
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "cross_origin",
+            "disconnect from a page on this deployment",
+        );
+    }
+    let Some(own) = signed_in(&state, &headers).await else {
+        record(
+            &state,
+            Kind::UpstreamConnectRefused,
+            None,
+            address,
+            json!({ "upstream": upstream, "step": "disconnect", "reason": "signed_out" }),
+        );
+        return refusal(
+            StatusCode::UNAUTHORIZED,
+            "not_signed_in",
+            "sign in to disconnect your account",
+        );
+    };
+    let Some(holder) = holder(&state, &runtime, &upstream, &own).await else {
+        record(
+            &state,
+            Kind::UpstreamConnectRefused,
+            Some(&own),
+            address,
+            json!({ "upstream": upstream, "step": "disconnect", "reason": "not_a_person" }),
+        );
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "not_a_person",
+            "this session names no person who could hold an account",
+        );
+    };
+    let Some(client) = checkout(&runtime).await else {
+        return refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the credential store could not be reached",
+        );
+    };
+    let (holder_tenant, person) = holder.columns();
+    match store::delete_holder(
+        &**client,
+        runtime.source(),
+        CREDENTIAL_CONNECTOR,
+        &upstream,
+        holder_tenant,
+        person,
+    )
+    .await
+    {
+        Ok(removed) => {
+            record(
+                &state,
+                Kind::UpstreamDisconnected,
+                Some(&own),
+                address,
+                json!({ "upstream": upstream, "removed": removed }),
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(_) => refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the credential store could not be reached",
+        ),
+    }
+}
+
+/// Where a person connects their own account at `upstream`, when they may:
+/// the engine's public URL plus [`connect_path`].
+pub fn connect_url(state: &crate::state::AppState, upstream: &McpUpstream) -> Option<String> {
+    if !connected_by_person(upstream) {
+        return None;
+    }
+    let auth = state.auth.as_ref()?;
+    Some(format!(
+        "{}{}",
+        auth.config.public_url,
+        connect_path(&upstream.name)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(oauth2_extra: &str, redirect: &str) -> Metadata {
+        let mut metadata: Metadata = serde_yaml::from_str("version: 3\n").unwrap();
+        metadata.mcp = serde_yaml::from_str(&format!(
+            "upstreams:\n  - name: jira\n    url: https://mcp.example.com/mcp\n    transport: streamable_http\n    credential:\n      oauth2:\n        holder: person\n{oauth2_extra}        authorization_endpoint: https://a.example/authorize\n        token_endpoint: https://a.example/token\n        redirect_uri: {redirect}\n        client_id: {{ value_from_env: X }}\n        scopes: [read]\n    tools: []\n"
+        ))
+        .unwrap();
+        metadata
+    }
+
+    fn auth() -> crate::auth::AuthConfig {
+        crate::auth::AuthConfig::from_lookup(|name| match name {
+            "DONAT_AUTH_PUBLIC_URL" => Some("https://ops.example.com".to_owned()),
+            "DONAT_AUTH_SESSION_KEY" => {
+                Some("a-session-signing-key-of-enough-length-0123456789".to_owned())
+            }
+            _ => None,
+        })
+        .expect("the login configures")
+        .expect("the login is configured")
+    }
+
+    #[test]
+    fn connecting_by_person_needs_the_engines_login_and_its_own_callback() {
+        let good = metadata(
+            "        connect: person\n",
+            "https://ops.example.com/connect/jira/callback",
+        );
+        assert!(declared(&good));
+        assert_eq!(boot_problem(&good, Some(&auth())), None);
+        assert_eq!(
+            boot_problem(&good, None).as_deref(),
+            Some(
+                "upstreams[jira] lets each person connect their own account (connect: person), which needs the engine's own sign-in: set DONAT_AUTH_PUBLIC_URL and DONAT_AUTH_SESSION_KEY"
+            )
+        );
+        let elsewhere = metadata(
+            "        connect: person\n",
+            "https://ops.example.com/oauth/jira",
+        );
+        assert_eq!(
+            boot_problem(&elsewhere, Some(&auth())).as_deref(),
+            Some(
+                "upstreams[jira].credential.oauth2.redirect_uri must be `https://ops.example.com/connect/jira/callback` with connect: person: the provider sends the person back to the engine's own callback"
+            )
+        );
+        // An operator-connected upstream asks nothing of the login.
+        let operator = metadata("", "https://ops.example.com/oauth/jira");
+        assert!(!declared(&operator));
+        assert_eq!(boot_problem(&operator, None), None);
+    }
+
+    #[test]
+    fn a_pending_verifier_is_bound_to_its_state_and_its_holder() {
+        let key = crate::credentials::keys::SealingKey::from_base64(
+            &crate::credentials::keys::SealingKey::generate_base64_for_tests(),
+        )
+        .unwrap();
+        let alice = Holder::Person {
+            tenant: String::new(),
+            person: "alice".to_owned(),
+        };
+        let bob = Holder::Person {
+            tenant: String::new(),
+            person: "bob".to_owned(),
+        };
+        let hash = state_hash("state-1");
+        let sealed = key.seal(
+            &pending_identity("default", "jira", &hash, &alice),
+            b"verifier",
+        );
+        assert!(
+            key.open(&pending_identity("default", "jira", &hash, &alice), &sealed)
+                .is_ok()
+        );
+        for foreign in [
+            pending_identity("default", "jira", &hash, &bob),
+            pending_identity("default", "wiki", &hash, &alice),
+            pending_identity("default", "jira", &state_hash("state-2"), &alice),
+        ] {
+            assert!(key.open(&foreign, &sealed).is_err());
+        }
+    }
+}

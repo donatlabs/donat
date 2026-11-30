@@ -56,10 +56,18 @@ pub enum Kind {
     KeyRotated,
     /// The person revoked a key.
     KeyRevoked,
+    /// The person started connecting their own account at an upstream.
+    UpstreamConnectStarted,
+    /// The person's account at an upstream was connected.
+    UpstreamConnected,
+    /// A step of connecting an upstream account was refused, and why.
+    UpstreamConnectRefused,
+    /// The person disconnected their own account at an upstream.
+    UpstreamDisconnected,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 20] = [
         Kind::SignIn,
         Kind::SignInSso,
         Kind::SignInFailed,
@@ -76,6 +84,10 @@ impl Kind {
         Kind::KeyIssued,
         Kind::KeyRotated,
         Kind::KeyRevoked,
+        Kind::UpstreamConnectStarted,
+        Kind::UpstreamConnected,
+        Kind::UpstreamConnectRefused,
+        Kind::UpstreamDisconnected,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -96,6 +108,10 @@ impl Kind {
             Kind::KeyIssued => "key_issued",
             Kind::KeyRotated => "key_rotated",
             Kind::KeyRevoked => "key_revoked",
+            Kind::UpstreamConnectStarted => "upstream_connect_started",
+            Kind::UpstreamConnected => "upstream_connected",
+            Kind::UpstreamConnectRefused => "upstream_connect_refused",
+            Kind::UpstreamDisconnected => "upstream_disconnected",
         }
     }
 }
@@ -248,8 +264,9 @@ pub fn record(state: &SharedState, event: Event) {
 mod tests {
     use super::*;
 
+    /// The migration that last wrote the kind check constraint.
     const MIGRATION: &str =
-        include_str!("../../../../migrations/V20261129170000__donat_auth_event.sql");
+        include_str!("../../../../migrations/V20261130160000__donat_upstream_connect.sql");
 
     #[test]
     fn every_kind_is_one_the_table_accepts_and_the_table_accepts_no_other() {

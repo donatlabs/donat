@@ -385,6 +385,8 @@ pub fn discover_result(instructions: Option<&str>, skills: bool) -> Json {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Elicitation {
     pub form: bool,
+    /// The client can send its user to a URL and come back (URL mode).
+    pub url: bool,
     pub responses: JsonMap<String, Json>,
 }
 
@@ -411,6 +413,37 @@ pub fn form_elicitation() -> Option<Elicitation> {
         .try_with(Clone::clone)
         .ok()
         .filter(|elicitation| elicitation.form)
+}
+
+/// The elicitation of the call being answered, when its client may be sent
+/// to a URL (URL mode): what connecting an account needs, since its secret
+/// must never pass through the client (ADR api-surfaces/033).
+pub fn url_elicitation() -> Option<Elicitation> {
+    ELICITATION
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|elicitation| elicitation.url)
+}
+
+/// An `InputRequiredResult` asking the user, in URL mode, to visit `url` and
+/// come back, under the key `key`. `elicitation_id` names this request; the
+/// retried call carries the user's answer under `key`, and the engine issues
+/// no `requestState`.
+pub fn ask_url(key: &str, message: &str, url: &str, elicitation_id: &str) -> Json {
+    json!({
+        "resultType": "input_required",
+        "inputRequests": {
+            key: {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "url",
+                    "message": message,
+                    "url": url,
+                    "elicitationId": elicitation_id
+                }
+            }
+        }
+    })
 }
 
 /// The `inputResponses` of a modern `tools/call`, shape already checked by
@@ -723,10 +756,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_url_capable_call_is_sent_to_a_url() {
+        let url_only = Elicitation {
+            form: false,
+            url: true,
+            responses: JsonMap::new(),
+        };
+        assert_eq!(
+            eliciting(Some(url_only.clone()), async { url_elicitation() }).await,
+            Some(url_only.clone())
+        );
+        assert_eq!(
+            eliciting(Some(url_only), async { form_elicitation() }).await,
+            None
+        );
+        let form_only = Elicitation {
+            form: true,
+            url: false,
+            responses: JsonMap::new(),
+        };
+        assert_eq!(
+            eliciting(Some(form_only), async { url_elicitation() }).await,
+            None
+        );
+        let asked = ask_url(
+            "connect",
+            "Connect.",
+            "https://ops.example/connect/jira",
+            "e-1",
+        );
+        assert_eq!(asked["resultType"], json!("input_required"));
+        assert_eq!(
+            asked["inputRequests"]["connect"],
+            json!({
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "url",
+                    "message": "Connect.",
+                    "url": "https://ops.example/connect/jira",
+                    "elicitationId": "e-1"
+                }
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn only_a_form_capable_call_may_be_asked() {
         assert_eq!(form_elicitation(), None);
         let form = Elicitation {
             form: true,
+            url: false,
             responses: JsonMap::new(),
         };
         assert_eq!(
@@ -735,6 +814,7 @@ mod tests {
         );
         let none = Elicitation {
             form: false,
+            url: false,
             responses: JsonMap::new(),
         };
         assert_eq!(

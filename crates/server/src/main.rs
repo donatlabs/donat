@@ -1533,6 +1533,15 @@ async fn run() -> anyhow::Result<()> {
         unauthorized_role,
     } = sessions;
 
+    // A person connecting their own upstream account signs in to the engine
+    // first, and comes back to the engine's own callback (ADR
+    // api-surfaces/033).
+    if let Some(problem) =
+        donat_server::connect::boot_problem(&metadata, auth.as_ref().map(|auth| &auth.config))
+    {
+        anyhow::bail!("{problem}");
+    }
+
     ensure_default_source(&mut metadata);
 
     // Connector configuration is fully validated before this process opens a
@@ -1771,6 +1780,25 @@ async fn run() -> anyhow::Result<()> {
                     small(get(auth::device::describe).post(auth::device::decide)),
                 );
         }
+    }
+    // A person connecting their own account at a company MCP server (ADR
+    // api-surfaces/033). Only where an upstream declares `connect: person`,
+    // which the boot has already held to the engine's own login: elsewhere
+    // these paths are a plain 404, and no route accepts a code.
+    if state.auth.is_some()
+        && donat_server::connect::declared(&state.engine_snapshot().await.metadata)
+    {
+        use donat_server::connect;
+        app = app
+            .route("/connect/{upstream}", bounded(get(connect::start)))
+            .route(
+                "/connect/{upstream}/callback",
+                bounded(get(connect::callback)),
+            )
+            .route(
+                "/connect/{upstream}/disconnect",
+                small(post(connect::disconnect)),
+            );
     }
     // Data APIs are mounted only when enabled (deploy-time flag); a disabled
     // surface's routes are simply absent => plain 404.

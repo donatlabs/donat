@@ -374,3 +374,48 @@ pub async fn delete<C: GenericClient>(
         .await?;
     Ok(deleted > 0)
 }
+
+/// Delete every row one holder has for one instance — a person disconnecting
+/// their own account at an upstream (ADR api-surfaces/033). The holder is never
+/// empty here: a deployment's row is not a person's to remove.
+pub async fn delete_holder<C: GenericClient>(
+    client: &C,
+    source: &str,
+    connector: &str,
+    instance: &str,
+    holder_tenant: &str,
+    holder: &str,
+) -> Result<u64, tokio_postgres::Error> {
+    if holder.is_empty() {
+        return Ok(0);
+    }
+    client
+        .execute(
+            "DELETE FROM donat.connector_credential
+             WHERE source = $1 AND connector = $2 AND instance = $3
+               AND holder_tenant = $4 AND holder = $5",
+            &[&source, &connector, &instance, &holder_tenant, &holder],
+        )
+        .await
+}
+
+/// The instances among `instances` one holder has a usable credential for —
+/// what `describe_upstreams` says of a person's own accounts, in one statement.
+pub async fn connected_instances<C: GenericClient>(
+    client: &C,
+    source: &str,
+    connector: &str,
+    instances: &[String],
+    holder_tenant: &str,
+    holder: &str,
+) -> Result<Vec<String>, tokio_postgres::Error> {
+    let rows = client
+        .query(
+            "SELECT DISTINCT instance FROM donat.connector_credential
+             WHERE source = $1 AND connector = $2 AND instance = ANY($3)
+               AND holder_tenant = $4 AND holder = $5 AND unusable_reason IS NULL",
+            &[&source, &connector, &instances, &holder_tenant, &holder],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
