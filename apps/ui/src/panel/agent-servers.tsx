@@ -148,7 +148,7 @@ function Servers(): ReactElement {
       ) : (
         <div className="grid items-start gap-6 lg:grid-cols-[20rem_minmax(0,1fr)]">
           <Card className="gap-0 py-0">
-            <h2 className="mb-0 border-b px-4 py-3 text-sm heading-xs">Connected</h2>
+            <h2 className="mb-0 border-b px-4 py-3 text-sm heading-xs">Servers you reach</h2>
             <ul className="flex flex-col gap-1 p-1.5" data-testid="servers-list">
               {upstreams.map((upstream) => {
                 const active = upstream.name === selected.name;
@@ -169,7 +169,11 @@ function Servers(): ReactElement {
                       <span className="flex min-w-0 flex-1 flex-col">
                         <span className="truncate text-sm font-medium">{upstream.name}</span>
                         <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-                          <CheckIcon className="size-3.5 shrink-0" />
+                          {upstream.account === 'yours' && upstream.connected === false ? (
+                            <PlugIcon className="size-3.5 shrink-0" />
+                          ) : (
+                            <CheckIcon className="size-3.5 shrink-0" />
+                          )}
                           <span className="truncate">
                             {upstream.tools.length} {upstream.tools.length === 1 ? 'tool' : 'tools'}
                             {upstream.account ? ` · ${accountLine(upstream)}` : ''}
