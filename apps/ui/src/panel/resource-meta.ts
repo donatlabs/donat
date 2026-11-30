@@ -41,6 +41,12 @@ export interface FieldMeta {
    * the list offers a facet for it and every screen shows the words.
    */
   options?: Record<string, string>;
+  /**
+   * A moment something stops working (an invitation's expiry), declared as
+   * `meta: { expiry: true }` on a date-time field: said in words — "Expires
+   * in 3 days", "Expired yesterday" — with the moment itself in its tooltip.
+   */
+  expiry?: boolean;
   /** Hides the field for a record or a form state it does not apply to. */
   isVisible: (values: Record<string, unknown> | undefined) => boolean;
   /** The field's own rule: a sentence when the value is refused, else null. */
@@ -52,7 +58,7 @@ interface RawField {
   label?: string;
   system?: boolean;
   visible?: unknown;
-  meta?: { to?: unknown; kind?: unknown; options?: unknown };
+  meta?: { to?: unknown; kind?: unknown; options?: unknown; expiry?: unknown };
   opts?: {
     description?: unknown;
     required?: unknown;
@@ -103,6 +109,7 @@ export function fieldMeta(name: string, raw: RawField): FieldMeta {
     write: writeOf(raw),
     to,
     options: optionsOf(raw),
+    ...(raw.meta?.expiry === true ? { expiry: true } : {}),
     isVisible: (values) =>
       raw.visible === undefined
         ? true

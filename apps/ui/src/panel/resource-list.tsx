@@ -1,7 +1,16 @@
 import { useEffect, useState, type ReactElement } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
+import { useQuery } from '@tanstack/react-query';
 import { hrefFor, type ResourceDef } from '@refinest/core';
-import { useApp, useRelatedRecord, useResourceList, useVisibilityCtx, type RowRecord } from '@refinest/react';
+import {
+  serializeResourceState,
+  useApp,
+  useRelatedRecord,
+  useResourceList,
+  useResourceUrlState,
+  useVisibilityCtx,
+  type RowRecord,
+} from '@refinest/react';
 import {
   ArrowDownIcon,
   ArrowUpDownIcon,
@@ -14,6 +23,7 @@ import {
   MinusIcon,
   PlusCircleIcon,
   PlusIcon,
+  ScrollTextIcon,
   SearchIcon,
   Settings2Icon,
   Trash2Icon,
@@ -37,6 +47,8 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/in
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
+import { useAuth } from '../auth/auth-context';
+import { useStand } from '../stands/stand-context';
 import type { ListFilter, Presentation, StatusOption, StatusTone } from '../stands/types';
 import {
   ActionMenuItem,
@@ -49,7 +61,8 @@ import {
 } from './actions';
 import { FieldValue } from './field-value';
 import { formatNumber, formatWhen, toDate } from './format';
-import { ButtonLink } from './link';
+import { FactList, Inspector, InspectorLayout, useInspectorItem, type Fact } from './inspector';
+import { ButtonLink, TextLink } from './link';
 import { Page, PageHeader } from './page';
 import { Pager } from './pager';
 import {
@@ -71,8 +84,11 @@ import {
   singularLabel,
   type FieldMeta,
 } from './resource-meta';
+import { filteredListHref } from './resource-show';
 import { EmptyState, ErrorState, RetryButton } from './states';
+import { callsHref, useSharedJournal } from './subject-calls';
 import { DataTable, type Column } from './table';
+import { RangeSelect, type RangeOption } from './time-window';
 import { When } from './when';
 
 /**
@@ -94,10 +110,36 @@ import { When } from './when';
  * card links to the list filtered by it) and survives a reload. The
  * framework drops a selection whenever the page, the filters or the sort
  * change, so a selection is always of rows on the screen.
+ *
+ * A stand may declare the order and the filters a list opens with
+ * (`presentation.defaultSort`, `defaultView`): written into the address when
+ * it names none, so the header and the facets say them like any other.
  */
 export function ResourceList({ resource }: { resource: string }): ReactElement {
-  const list = useResourceList(resource);
+  const app = useApp();
   const presentation = usePresentation(resource);
+  // The list is not read until the order and filters it opens with are in
+  // the address: rows read without them would be shown, then replaced.
+  const pending = useListDefaults(resource, presentation);
+  if (pending) {
+    const def = app.registry.get(resource);
+    return (
+      <Page className="gap-4">
+        <PageHeader title={pluralLabel(def, resource)} description={presentation.description} />
+        <DataTable label={pluralLabel(def, resource)} columns={PENDING_COLUMNS} rows={undefined} rowKey={() => ''} testId="resource-table-pending" />
+      </Page>
+    );
+  }
+  return <ListScreen resource={resource} presentation={presentation} />;
+}
+
+const PENDING_COLUMNS: Column<never>[] = ['name', 'state', 'when'].map((key) => ({ key, header: '', cell: () => null }));
+
+function ListScreen({ resource, presentation }: { resource: string; presentation: Presentation }): ReactElement {
+  const list = useResourceList(resource);
+  // People a session names may have their calls opened from their row, where
+  // the role reads everybody's calls.
+  const journal = useSharedJournal(Boolean(presentation.subjects));
   const def = list.def;
   // A sort by a derived column arrives only by URL — its header offers none —
   // and the engine has no column to order by. It is dropped, not sent.
@@ -127,7 +169,7 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
   const [doomed, setDoomed] = useState<Doomed[] | null>(null);
 
   const body = activity ? (
-    <ActivityBody list={list} presentation={presentation} plural={plural} />
+    <ActivityBody list={list} presentation={presentation} plural={plural} resource={resource} />
   ) : (
     <ListBody
       resource={resource}
@@ -139,6 +181,7 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
       plural={plural}
       single={single}
       onDelete={setDoomed}
+      calls={journal.calls}
     />
   );
 
@@ -156,7 +199,14 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
           ) : null
         }
       />
-      <Toolbar list={list} all={all} named={named} presentation={presentation} columnsMenu={!activity} />
+      <Toolbar
+        resource={resource}
+        list={list}
+        all={all}
+        named={named}
+        presentation={presentation}
+        columnsMenu={!activity}
+      />
       {bulk ? <BulkBar list={list} presentation={presentation} onDelete={setDoomed} /> : null}
       {body}
       {!activity && (list.rows.length > 0 || list.pagination.page > 1) ? <ListPager list={list} bulk={bulk} /> : null}
@@ -178,6 +228,7 @@ export function ResourceList({ resource }: { resource: string }): ReactElement {
 
 type ListController = ReturnType<typeof useResourceList>;
 type Leaf = { field: string; op: string; value?: unknown };
+type SortEntry = { field: string; direction: 'asc' | 'desc' };
 
 /**
  * Whether the list has no answer to show yet: loading, or not yet asked (the
@@ -186,6 +237,69 @@ type Leaf = { field: string; op: string; value?: unknown };
  */
 function waiting(list: ListController): boolean {
   return list.query.isLoading || (!list.query.isCurrentData && !list.query.error && list.rows.length === 0);
+}
+
+/**
+ * "Every row", said on purpose: the filter a list holds once somebody chose
+ * "Show all" over the filters it opens with, so they are not written back.
+ * An empty `and`, which asks the engine for nothing.
+ */
+export const ALL_ROWS: ListFilter = { and: [] };
+
+export function isAllRows(node: unknown): boolean {
+  return (
+    typeof node === 'object' &&
+    node !== null &&
+    Object.keys(node).length === 1 &&
+    Array.isArray((node as { and?: unknown }).and) &&
+    (node as { and: unknown[] }).and.length === 0
+  );
+}
+
+/** Whether a list is narrowed by anything — a search, a filter — beyond "every row". */
+export function narrowed(list: ListController): boolean {
+  return Boolean(list.filters.search.trim()) || (list.filters.value as readonly unknown[]).some((node) => !isAllRows(node));
+}
+
+/** Whether the list shows exactly what it opens with. */
+export function atDefaultView(list: ListController, presentation: Presentation): boolean {
+  const view = presentation.defaultView;
+  if (!view || list.filters.search.trim()) return false;
+  return sameCondition(list.filters.value, view.filters(EPOCH));
+}
+
+/**
+ * The order and filters a stand declared the list opens with, written into
+ * the address — replacing the entry, so Back does not land on the list
+ * without them — whenever it names none. `true` until they are there: the
+ * rows read before that are not the ones the list is about to show.
+ */
+function useListDefaults(resource: string, presentation: Presentation): boolean {
+  const url = useResourceUrlState(resource, { defaults: { pageSize: 10 } });
+  const [params] = useSearchParams();
+  const wantSort = Boolean(presentation.defaultSort) && !params.has(`${resource}.sort`);
+  const wantView =
+    Boolean(presentation.defaultView) && !params.has(`${resource}.filters`) && !params.get(`${resource}.q`);
+  const { defaultSort, defaultView } = presentation;
+  useEffect(() => {
+    if (wantSort && defaultSort) url.setSort([defaultSort], { historyMode: 'replace' });
+    if (wantView && defaultView) url.setFilters(defaultView.filters(new Date()) as never, { historyMode: 'replace' });
+  }, [wantSort, wantView, defaultSort, defaultView, url]);
+  return wantSort || wantView;
+}
+
+/**
+ * The sort after a click on `field`'s header: ascending, descending, then
+ * none — and where none is the list's default order on this same column,
+ * back to ascending instead, so the click is never swallowed by the default
+ * being written back.
+ */
+export function nextSort(current: readonly SortEntry[], field: string, preset?: SortEntry): SortEntry[] {
+  const entry = current[0];
+  if (entry?.field !== field) return [{ field, direction: 'asc' }];
+  if (entry.direction === 'asc') return [{ field, direction: 'desc' }];
+  if (preset && preset.field === field && preset.direction === 'desc') return [{ field, direction: 'asc' }];
+  return [];
 }
 
 function isLeaf(node: unknown): node is Leaf {
@@ -257,12 +371,14 @@ export function withStatus(
 /* ------------------------------------------------------------------ toolbar */
 
 function Toolbar({
+  resource,
   list,
   all,
   named,
   presentation,
   columnsMenu,
 }: {
+  resource: string;
   list: ListController;
   all: FieldMeta[];
   named: boolean;
@@ -272,7 +388,8 @@ function Toolbar({
   const fields = fieldsOf(list.def);
   const searchField = list.def?.views?.list?.searchField as string | undefined;
   const searchLabel = searchField
-    ? `Search by ${(fields.find((c) => c.name === searchField)?.label ?? searchField).toLowerCase()}`
+    ? (presentation.searchLabel ??
+      `Search by ${(fields.find((c) => c.name === searchField)?.label ?? searchField).toLowerCase()}`)
     : undefined;
   const covered = new Set(presentation.status?.covers ?? []);
   const statusOptions = presentation.status?.options ?? [];
@@ -280,8 +397,12 @@ function Toolbar({
   const set = (next: readonly unknown[]) => {
     // A new filter is a new list: its matches start on page one.
     list.pagination.setPage(1);
-    list.filters.set(next as never);
+    const real = next.filter((node) => !isAllRows(node));
+    // Nothing left, on a list that opens filtered, is "every row" on
+    // purpose — not an address with no filters, which would open filtered.
+    list.filters.set((real.length || !presentation.defaultView ? real : [ALL_ROWS]) as never);
   };
+  const atDefault = atDefaultView(list, presentation);
   // A yes/no field the declared status already filters by ("Blocked" is the
   // status "Blocked") is not offered twice.
   const booleans = fields.filter(
@@ -337,6 +458,22 @@ function Toolbar({
           onChange={(next) => set(withStatus(filters, statusOptions, next.map(Number)))}
         />
       ) : null}
+      {(presentation.facets ?? []).map((facet) => {
+        const field = fields.find((meta) => meta.name === facet.field);
+        return field ? (
+          <DistinctFacet
+            key={facet.field}
+            resource={resource}
+            field={field}
+            none={facet.none}
+            filters={filters}
+            onChange={set}
+          />
+        ) : null;
+      })}
+      {presentation.timeRange ? (
+        <TimeRange resource={resource} field={presentation.timeRange} filters={filters} />
+      ) : null}
       {booleans.map((field) => {
         const current = filters.find((node): node is Leaf => isLeaf(node) && node.field === field.name && node.op === 'eq');
         const others = filters.filter((node) => node !== current);
@@ -369,16 +506,27 @@ function Toolbar({
           />
         );
       })}
-      {list.filters.isFiltered ? (
+      {list.filters.isFiltered && !atDefault ? (
         <Button
           variant="ghost"
           onClick={() => {
+            // Back to how the list opens: no filters, or the stand's default ones.
             list.pagination.setPage(1);
-            list.filters.clearAll();
+            if (presentation.defaultView) {
+              list.filters.setSearch('');
+              list.filters.set(presentation.defaultView.filters(new Date()) as never);
+            } else {
+              list.filters.clearAll();
+            }
           }}
         >
           Reset
           <XIcon data-icon="inline-end" />
+        </Button>
+      ) : null}
+      {atDefault ? (
+        <Button variant="ghost" onClick={() => set([ALL_ROWS])} data-testid="list-show-all">
+          Show all
         </Button>
       ) : null}
       {columnsMenu && optional.length ? (
@@ -447,6 +595,194 @@ function SearchField({
       />
     </InputGroup>
   );
+}
+
+/** The facet option standing for rows with no value. */
+const NONE = '__none__';
+
+/**
+ * Which values of `field` a list is filtered to: the node a distinct facet
+ * wrote — `in` the values, `isNull`, or both under an `or` — and where it sits.
+ */
+export function facetSelection(
+  filters: readonly unknown[],
+  field: string,
+): { at: number; picked: string[] } | undefined {
+  const leafOf = (node: unknown): string[] | undefined => {
+    if (!isLeaf(node) || node.field !== field) return undefined;
+    if (node.op === 'in' && Array.isArray(node.value)) return node.value.map(String);
+    if (node.op === 'isNull') return [NONE];
+    return undefined;
+  };
+  for (const [at, node] of filters.entries()) {
+    const leaf = leafOf(node);
+    if (leaf) return { at, picked: leaf };
+    const either = (node as { or?: unknown[] } | null)?.or;
+    if (Array.isArray(either) && either.length > 0 && Object.keys(node as object).length === 1) {
+      const parts = either.map(leafOf);
+      if (parts.every((part): part is string[] => part !== undefined)) return { at, picked: parts.flat() };
+    }
+  }
+  return undefined;
+}
+
+/** The filters with `field`'s facet condition replaced by one for `picked` (none: removed). */
+export function withFacet(filters: readonly unknown[], field: string, picked: string[]): ListFilter[] {
+  const current = facetSelection(filters, field);
+  const others = filters.filter((_, index) => index !== current?.at) as ListFilter[];
+  const values = picked.filter((value) => value !== NONE);
+  const parts: ListFilter[] = [
+    ...(values.length ? [{ field, op: 'in', value: values }] : []),
+    ...(picked.includes(NONE) ? [{ field, op: 'isNull' }] : []),
+  ];
+  if (!parts.length) return others;
+  return [...others, parts.length === 1 ? parts[0]! : { or: parts }];
+}
+
+/** A GraphQL name: what a table root or a column may be spelt as here, and nothing else. */
+const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * The values a column already holds, each once (`distinct_on`): a facet's
+ * options, read once and kept for a minute. `null` when they cannot be read
+ * — the facet is then not offered; `undefined` while they are being read.
+ */
+function useDistinctValues(resource: string, field: string): { values: string[]; none: boolean } | null | undefined {
+  const auth = useAuth();
+  const { stand } = useStand();
+  const mapping = stand.resources.find((entry) => entry.name === resource)?.mapping;
+  const root = mapping && !mapping.fields && NAME.test(mapping.table) && NAME.test(field) ? mapping.table : null;
+  const query = useQuery({
+    queryKey: ['donat-panel', 'distinct', stand.id, stand.role, root, field],
+    enabled: root !== null,
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async () => {
+      const request = auth.authorize(stand.role);
+      const response = await fetch(stand.graphqlUrl, {
+        method: 'POST',
+        credentials: request.credentials,
+        headers: { 'content-type': 'application/json', ...request.headers },
+        body: JSON.stringify({
+          query: `query PanelDistinct { items: ${root}(distinct_on: ${field}, order_by: { ${field}: asc }) { ${field} } }`,
+        }),
+      });
+      const body = (await response.json().catch(() => null)) as { data?: { items?: Record<string, unknown>[] } } | null;
+      const rows = body?.data?.items;
+      if (!response.ok || !Array.isArray(rows)) throw new Error('The values could not be read.');
+      const held = rows.map((row) => row[field]).filter((value) => value !== null && value !== undefined && value !== '');
+      return {
+        values: [...new Set(held.map(String))].sort((a, b) => a.localeCompare(b)),
+        none: rows.some((row) => row[field] === null || row[field] === undefined),
+      };
+    },
+  });
+  if (root === null || query.isError) return null;
+  return query.data;
+}
+
+/** A facet over the values a column already holds — a person's role — with "No role" for none. */
+function DistinctFacet({
+  resource,
+  field,
+  none,
+  filters,
+  onChange,
+}: {
+  resource: string;
+  field: FieldMeta;
+  none?: string;
+  filters: readonly unknown[];
+  onChange: (next: readonly unknown[]) => void;
+}): ReactElement | null {
+  const known = useDistinctValues(resource, field.name);
+  const picked = facetSelection(filters, field.name)?.picked ?? [];
+  if (known === null) return null;
+  // A value picked from a link that no row holds any more is still shown picked.
+  const values = [...new Set([...(known?.values ?? []), ...picked.filter((value) => value !== NONE)])];
+  const options = [
+    ...values.map((value) => ({ value, label: value })),
+    ...(none && (known?.none || picked.includes(NONE)) ? [{ value: NONE, label: none }] : []),
+  ];
+  return (
+    <Facet
+      label={field.label}
+      options={options}
+      selected={picked}
+      onChange={(next) => onChange(withFacet(filters, field.name, next))}
+    />
+  );
+}
+
+/** The periods a list can be narrowed to (workspace-2's period select). */
+const PERIODS: readonly RangeOption[] = [
+  { value: 'today', label: 'Today', hours: null },
+  { value: '24h', label: 'Last 24 hours', hours: 24 },
+  { value: '7d', label: 'Last 7 days', hours: 24 * 7 },
+  { value: '30d', label: 'Last 30 days', hours: 24 * 30 },
+  { value: 'all', label: 'All time', hours: null },
+];
+
+/** Where `period` starts, picked at `now`: today's midnight in the reader's zone, or so many hours back. */
+export function periodStart(period: string, now: Date = new Date()): string | undefined {
+  if (period === 'today') {
+    const midnight = new Date(now);
+    midnight.setHours(0, 0, 0, 0);
+    return midnight.toISOString();
+  }
+  const hours = PERIODS.find((option) => option.value === period)?.hours;
+  if (!hours) return undefined;
+  const minute = 60_000;
+  return new Date(Math.floor((now.getTime() - hours * 3_600_000) / minute) * minute).toISOString();
+}
+
+/**
+ * The period a list is narrowed to, from the toolbar: a condition `field >=
+ * <start>` among its filters, and its name beside it in the address
+ * (`?range=7d`). The start is pinned when it is picked, so a link shows the
+ * same rows tomorrow — and says "Since <then>" once that is no longer the
+ * last seven days.
+ */
+function TimeRange({
+  resource,
+  field,
+  filters,
+}: {
+  resource: string;
+  field: string;
+  filters: readonly unknown[];
+}): ReactElement {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [params] = useSearchParams();
+  const leaf = filters.find((node): node is Leaf => isLeaf(node) && node.field === field && node.op === 'gte');
+  const named = params.get('range');
+  const known = PERIODS.some((option) => option.value === named && option.value !== 'all');
+  const value = !leaf ? 'all' : known ? named! : 'since';
+  const options: RangeOption[] = [
+    ...PERIODS,
+    ...(value === 'since' ? [{ value: 'since', label: `Since ${formatWhen(leaf?.value)}`, hours: null }] : []),
+  ];
+  const pick = (period: string) => {
+    if (period === 'since') return;
+    const start = periodStart(period);
+    const others = filters.filter((node) => node !== leaf && !isAllRows(node)) as ListFilter[];
+    const next = start ? [...others, { field, op: 'gte', value: start }] : others;
+    // One navigation for both — the list's filters, from page one, and the
+    // period's name. Two would race, and the second would undo the first.
+    const search = new URLSearchParams(location.search);
+    search.delete(`${resource}.filters`);
+    search.delete(`${resource}.page`);
+    const empty = { filters: [], sort: [], page: 1, pageSize: 10, search: '', visibleColumns: null };
+    for (const [key, item] of serializeResourceState({ ...empty, filters: next as never }, { resource, defaults: empty })) {
+      search.set(key, item);
+    }
+    if (start) search.set('range', period);
+    else search.delete('range');
+    navigate({ pathname: location.pathname, search: `?${search.toString()}` }, { replace: true });
+  };
+  return <RangeSelect value={value} onChange={pick} ranges={options} testId="list-range" />;
 }
 
 /**
@@ -572,7 +908,18 @@ function ariaSort(list: ListController, field: string): 'ascending' | 'descendin
   return entry ? (entry.direction === 'asc' ? 'ascending' : 'descending') : undefined;
 }
 
-function SortHeader({ field, label, list }: { field: string; label: string; list: ListController }): ReactElement {
+function SortHeader({
+  field,
+  label,
+  list,
+  preset,
+}: {
+  field: string;
+  label: string;
+  list: ListController;
+  /** The list's default order (`presentation.defaultSort`), which a click never lands back on silently. */
+  preset?: SortEntry;
+}): ReactElement {
   const entry = list.sorting.value.find((s) => s.field === field);
   const Icon = entry ? (entry.direction === 'asc' ? ArrowUpIcon : ArrowDownIcon) : ArrowUpDownIcon;
   return (
@@ -581,7 +928,10 @@ function SortHeader({ field, label, list }: { field: string; label: string; list
       size="sm"
       className="-ml-2.5 text-sm font-medium"
       aria-label={`Sort by ${label.toLowerCase()}`}
-      onClick={() => list.sorting.toggle(field)}
+      onClick={() => {
+        list.pagination.setPage(1);
+        list.sorting.set(nextSort(list.sorting.value as SortEntry[], field, preset));
+      }}
     >
       {label}
       <Icon data-icon="inline-end" className={cn(!entry && 'text-muted-foreground')} aria-hidden="true" />
@@ -701,12 +1051,15 @@ function RowMenu({
   row,
   presentation,
   onDelete,
+  calls = false,
 }: {
   resource: string;
   list: ListController;
   row: RowRecord;
   presentation: Presentation;
   onDelete: (records: Doomed[]) => void;
+  /** The row is a person whose calls the role may read: "Calls" opens them. */
+  calls?: boolean;
 }): ReactElement | null {
   const app = useApp();
   const visibility = useVisibilityCtx();
@@ -718,7 +1071,7 @@ function RowMenu({
   const editHref = canDo(list.def, 'edit') ? hrefFor(app.registry, resource, { action: 'edit', id }) : undefined;
   const copyId = keyField(list.def)?.kind === 'id';
   const remove = canDo(list.def, 'delete');
-  if (!editHref && !copyId && !actions.length && !remove) return null;
+  if (!editHref && !copyId && !actions.length && !remove && !calls) return null;
   const single = singularLabel(list.def, resource);
   return (
     <DropdownMenu>
@@ -729,6 +1082,12 @@ function RowMenu({
         {href ? <DropdownMenuItem render={<Link to={href} />}>Open</DropdownMenuItem> : null}
         {editHref ? <DropdownMenuItem render={<Link to={editHref} />}>Edit</DropdownMenuItem> : null}
         {copyId ? <CopyIdMenuItem value={id} label={copyIdLabel(keyField(list.def)?.label)} /> : null}
+        {calls ? (
+          <DropdownMenuItem render={<Link to={callsHref(id)} />} data-testid="row-calls">
+            <ScrollTextIcon />
+            Calls
+          </DropdownMenuItem>
+        ) : null}
         {actions.length ? <DropdownMenuSeparator /> : null}
         {actions.map((action) => (
           <ActionMenuItem key={action.name} resource={resource} action={action} record={record} />
@@ -778,6 +1137,7 @@ function ListBody({
   plural,
   single,
   onDelete,
+  calls,
 }: {
   resource: string;
   list: ListController;
@@ -788,12 +1148,15 @@ function ListBody({
   plural: string;
   single: string;
   onDelete: (records: Doomed[]) => void;
+  /** Each row is a person whose calls the role may read. */
+  calls: boolean;
 }): ReactElement {
   const navigate = useNavigate();
   const empty = emptyList(list, plural, single, presentation);
   if (empty) return empty;
 
-  const menu = hasRowMenu(list.def);
+  const menu = hasRowMenu(list.def) || calls;
+  const preset = presentation.defaultSort;
   const nameLabel =
     (presentation.title ? listColumns(list.def).find((f) => f.name === presentation.title)?.label : undefined) ??
     'Name';
@@ -815,7 +1178,11 @@ function ListBody({
   if (named) {
     table.push({
       key: '__name',
-      header: presentation.title ? <SortHeader field={presentation.title} label={nameLabel} list={list} /> : nameLabel,
+      header: presentation.title ? (
+        <SortHeader field={presentation.title} label={nameLabel} list={list} preset={preset} />
+      ) : (
+        nameLabel
+      ),
       sort: presentation.title ? ariaSort(list, presentation.title) : undefined,
       cell: (row) => <NameCell list={list} row={row} presentation={presentation} />,
     });
@@ -836,7 +1203,7 @@ function ListBody({
       header: presentation.unsortable?.includes(field.name) ? (
         field.label
       ) : (
-        <SortHeader field={field.name} label={field.label} list={list} />
+        <SortHeader field={field.name} label={field.label} list={list} preset={preset} />
       ),
       sort: presentation.unsortable?.includes(field.name) ? undefined : ariaSort(list, field.name),
       from: lead ? undefined : shownFrom(field, named ? index + 1 : index, required),
@@ -861,7 +1228,14 @@ function ListBody({
       align: 'end',
       className: 'w-12',
       cell: (row) => (
-        <RowMenu resource={resource} list={list} row={row} presentation={presentation} onDelete={onDelete} />
+        <RowMenu
+          resource={resource}
+          list={list}
+          row={row}
+          presentation={presentation}
+          onDelete={onDelete}
+          calls={calls}
+        />
       ),
     });
   }
@@ -890,7 +1264,14 @@ function ListBody({
           <div className="flex shrink-0 items-center gap-1">
             {state ? <StatusBadge {...state} /> : null}
             {menu ? (
-              <RowMenu resource={resource} list={list} row={row} presentation={presentation} onDelete={onDelete} />
+              <RowMenu
+                resource={resource}
+                list={list}
+                row={row}
+                presentation={presentation}
+                onDelete={onDelete}
+                calls={calls}
+              />
             ) : null}
           </div>
         </div>
@@ -928,22 +1309,42 @@ function ListBody({
         navigate(href);
       }}
       phoneRow={phoneRow}
-      empty={{
-        title: 'Nothing matches',
-        description: 'Try another search or filter, or clear them.',
-        action: (
-          <Button
-            variant="outline"
-            onClick={() => {
-              list.pagination.setPage(1);
-              list.filters.clearAll();
-            }}
-          >
-            <XIcon data-icon="inline-start" />
-            Clear filters
-          </Button>
-        ),
-      }}
+      empty={
+        atDefaultView(list, presentation) ? (
+          {
+            title: 'Nothing here right now',
+            description: presentation.defaultView!.empty,
+            action: (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  list.pagination.setPage(1);
+                  list.filters.set([ALL_ROWS] as never);
+                }}
+              >
+                Show all
+              </Button>
+            ),
+          }
+        ) : (
+          {
+            title: 'Nothing matches',
+            description: 'Try another search or filter, or clear them.',
+            action: (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  list.pagination.setPage(1);
+                  list.filters.clearAll();
+                }}
+              >
+                <XIcon data-icon="inline-start" />
+                Clear filters
+              </Button>
+            ),
+          }
+        )
+      }
       testId="resource-table"
     />
   );
@@ -985,7 +1386,8 @@ function emptyList(
       />
     );
   }
-  if (list.filters.isFiltered) return null;
+  // A search or a filter that matched nothing is said inside the table's frame.
+  if (narrowed(list)) return null;
   const creates = canDo(list.def, 'create');
   return (
     <EmptyState
@@ -1067,14 +1469,40 @@ const ACTIVITY_MOST = 500;
  * opens its record.
  */
 function ActivityBody({
+  resource,
   list,
   presentation,
   plural,
 }: {
+  resource: string;
   list: ListController;
   presentation: Presentation;
   plural: string;
 }): ReactElement {
+  // An entry opened beside the feed (`presentation.inspect`), by its id in
+  // the address; j and k move to the next and the previous one.
+  const inspecting = Boolean(presentation.inspect);
+  const inspected = useInspectorItem(presentation.inspect ?? 'item');
+  const openId = inspecting ? inspected.item : null;
+  const rows = list.rows;
+  const { open: openEntry } = inspected;
+  useEffect(() => {
+    if (!openId) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key !== 'j' && event.key !== 'k') return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.('input, textarea, select, [contenteditable="true"], [role="listbox"], [role="menu"]')) return;
+      const index = rows.findIndex((row) => String(row.id) === openId);
+      const next = index < 0 ? undefined : rows[index + (event.key === 'j' ? 1 : -1)];
+      if (!next) return;
+      event.preventDefault();
+      openEntry(String(next.id));
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openId, rows, openEntry]);
+
   const empty = emptyList(list, plural, plural, presentation);
   if (empty) return empty;
   const at = presentation.at!;
@@ -1098,7 +1526,11 @@ function ActivityBody({
       <EmptyState
         filtered
         title="Nothing matches"
-        description="Try another search or filter, or clear them."
+        description={
+          presentation.timeRange
+            ? 'Nothing matches this search, filter or period. Try another, or clear them.'
+            : 'Try another search or filter, or clear them.'
+        }
         onClear={() => {
           list.pagination.setPage(1);
           list.filters.clearAll();
@@ -1122,8 +1554,9 @@ function ActivityBody({
   }
   const { pageSize, setPageSize } = list.pagination;
   const older = list.rows.length >= pageSize && pageSize < ACTIVITY_MOST;
+  const opened = openId ? (list.rows.find((row) => String(row.id) === openId) ?? null) : null;
 
-  return (
+  const feed = (
     <div className="flex flex-col gap-6" data-testid="activity">
       {groups.map((group) => (
         <section key={group.key} aria-label={group.label} className="flex flex-col gap-1">
@@ -1137,6 +1570,8 @@ function ActivityBody({
                 presentation={presentation}
                 facts={facts}
                 last={index === group.rows.length - 1}
+                onOpen={inspecting ? () => inspected.open(String(row.id)) : undefined}
+                selected={openId === String(row.id)}
               />
             ))}
           </ol>
@@ -1153,6 +1588,112 @@ function ActivityBody({
       ) : null}
     </div>
   );
+  // Nothing open: the feed alone, the same element the skeleton was.
+  if (!inspecting || !openId) return feed;
+  return (
+    <InspectorLayout
+      inspector={
+        <EntryInspector
+          resource={resource}
+          list={list}
+          record={opened as Record<string, unknown> | null}
+          presentation={presentation}
+          onClose={inspected.close}
+        />
+      }
+    >
+      {feed}
+    </InspectorLayout>
+  );
+}
+
+/**
+ * One entry, whole, beside the feed: agent-8's inspector. Its state and the
+ * moment in the head; every fact it has, ids copyable and the person leading
+ * to their page; and for each record it points at, the feed narrowed to it
+ * ("Every event for this person").
+ */
+function EntryInspector({
+  resource,
+  list,
+  record,
+  presentation,
+  onClose,
+}: {
+  resource: string;
+  list: ListController;
+  record: Record<string, unknown> | null;
+  presentation: Presentation;
+  onClose: () => void;
+}): ReactElement {
+  const app = useApp();
+  const single = singularLabel(list.def, resource);
+  if (!record) {
+    return (
+      <Inspector open onClose={onClose} title={single} icon={ScrollTextIcon} testId="entry-inspector">
+        {waiting(list) ? (
+          <Skeleton className="h-24 w-full" />
+        ) : (
+          <p className="text-sm text-pretty text-muted-foreground">
+            This entry is not among those shown. Load older activity, change the search or period, or close this.
+          </p>
+        )}
+      </Inspector>
+    );
+  }
+  const state = presentation.status?.of(record);
+  const covered = new Set(presentation.status?.covers ?? []);
+  const fields = fieldsOf(list.def).filter(
+    (field) => field.isVisible(record) && !covered.has(field.name) && !isEmptyValue(record[field.name]),
+  );
+  const facts: Fact[] = [
+    ...(state ? [{ label: presentation.status!.label, value: <StatusBadge {...state} /> }] : []),
+    ...fields.map((field) => ({
+      label: field.label,
+      value:
+        field.name === presentation.at ? (
+          <span className="flex flex-col">
+            <When value={record[field.name]} />
+            <When value={record[field.name]} style="relative" className="text-xs text-muted-foreground" />
+          </span>
+        ) : (
+          <FieldValue field={field} value={record[field.name]} />
+        ),
+    })),
+  ];
+  const listHref = hrefFor(app.registry, resource, { action: 'list' });
+  const narrowTo = fields.filter((field) => field.kind === 'relation');
+  return (
+    <Inspector
+      open
+      onClose={onClose}
+      title={state?.label ?? recordTitles(record, list.def, presentation).title}
+      description={presentation.at ? formatWhen(record[presentation.at]) : undefined}
+      icon={TONE_ICON[state?.tone ?? 'info']}
+      testId="entry-inspector"
+    >
+      <FactList facts={facts} />
+      {narrowTo.length ? (
+        <div className="flex flex-col gap-2 border-t pt-4 text-sm">
+          {narrowTo.map((field) => (
+            <TextLink
+              key={field.name}
+              to={filteredListHref(listHref, resource, { field: field.name, op: 'eq', value: record[field.name] })}
+              data-testid="entry-inspector-narrow"
+            >
+              Every {single.toLowerCase()} for this {field.label.toLowerCase()}
+            </TextLink>
+          ))}
+        </div>
+      ) : null}
+      <p className="text-xs text-muted-foreground">j and k move to the next and the previous entry.</p>
+    </Inspector>
+  );
+}
+
+function isEmptyValue(value: unknown): boolean {
+  if (value === null || value === undefined || value === '') return true;
+  return typeof value === 'object' && !Array.isArray(value) && Object.keys(value as object).length === 0;
 }
 
 function ActivityItem({
@@ -1161,12 +1702,17 @@ function ActivityItem({
   presentation,
   facts,
   last,
+  onOpen,
+  selected = false,
 }: {
   list: ListController;
   row: RowRecord;
   presentation: Presentation;
   facts: FieldMeta[];
   last: boolean;
+  /** Opens the entry beside the feed, instead of on its own page. */
+  onOpen?: () => void;
+  selected?: boolean;
 }): ReactElement {
   const record = row as Record<string, unknown>;
   const href = list.routing.rowHref(row);
@@ -1174,7 +1720,11 @@ function ActivityItem({
   const Icon = TONE_ICON[state?.tone ?? 'info'];
   const shown = facts.filter((field) => record[field.name] !== null && record[field.name] !== undefined && record[field.name] !== '');
   return (
-    <li className="relative flex gap-3 pb-6 last:pb-2">
+    <li
+      className={cn('relative flex gap-3 pb-6 last:pb-2', selected && 'rounded-lg bg-muted/50')}
+      aria-current={selected ? 'true' : undefined}
+      data-testid="activity-entry"
+    >
       {!last ? (
         <span aria-hidden="true" className="absolute top-10 bottom-1 left-4 w-px -translate-x-1/2 bg-border" />
       ) : null}
@@ -1189,7 +1739,15 @@ function ActivityItem({
       <div className="flex min-w-0 flex-1 flex-col gap-1 pt-1.5">
         <div className="flex flex-col gap-x-3 gap-y-0.5 sm:flex-row sm:items-baseline sm:justify-between">
           <p className="text-sm text-pretty">
-            {href ? (
+            {onOpen ? (
+              <button
+                type="button"
+                onClick={onOpen}
+                className="rounded-sm text-left font-medium outline-none hover:underline hover:underline-offset-4 focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                {state?.label ?? recordTitles(record, list.def, presentation).title}
+              </button>
+            ) : href ? (
               <Link to={href} className="font-medium hover:underline hover:underline-offset-4">
                 {state?.label ?? recordTitles(record, list.def, presentation).title}
               </Link>
