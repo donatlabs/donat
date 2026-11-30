@@ -1,0 +1,16 @@
+{{- /*
+What the namespace may hold in all, from the plan. Off by default; `hard` is
+written as Kubernetes reads it (`pods`, `requests.cpu`, `limits.memory`, …).
+One release per namespace is what makes a namespace quota a customer's.
+*/ -}}
+{{- if .Values.resourceQuota.enabled }}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "donat.fullname" . }}
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml .Values.resourceQuota.hard | nindent 4 }}
+{{- end }}

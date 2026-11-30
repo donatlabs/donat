@@ -63,6 +63,10 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if eq .Values.metadata.source "bundle" }}
+      initContainers:
+        {{- include "donat.bundleInitContainer" . | nindent 8 }}
+      {{- end }}
       containers:
         - name: migrate
           image: {{ include "donat.image" . | quote }}

@@ -15,6 +15,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 /// cookie: it is short-lived, and it is cleared the moment the callback
 /// consumes it.
 const FLOW_COOKIE: &str = "donat_auth_flow";
+/// And over HTTPS. The `__Host-` prefix makes a browser refuse the cookie
+/// unless it is `Secure`, host-only and set for `/`, so a page on a sibling
+/// host — another customer's application under the same registrable domain
+/// — cannot plant a run of its own choosing and have this host's callback
+/// complete it into the attacker's account.
+const SECURE_FLOW_COOKIE: &str = "__Host-donat_auth_flow";
 
 /// The longest return path a run remembers. It travels in the flow cookie,
 /// and a cookie a browser refuses for its size is a sign-in that fails as
@@ -133,7 +139,8 @@ pub fn flow_cookie(
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(serde_json::to_vec(&flow).expect("a flow serializes"));
     format!(
-        "{FLOW_COOKIE}={encoded}; Path=/; Max-Age={FLOW_TTL_SECONDS}; HttpOnly; SameSite=Lax{}",
+        "{}={encoded}; Path=/; Max-Age={FLOW_TTL_SECONDS}; HttpOnly; SameSite=Lax{}",
+        flow_cookie_name(secure),
         if secure { "; Secure" } else { "" }
     )
 }
@@ -314,11 +321,17 @@ pub fn clearing_cookie(name: &str, secure: bool) -> String {
 /// The cookie clearing a run, used once the callback consumed it and again
 /// when it is refused.
 pub fn clearing_flow_cookie(secure: bool) -> String {
-    clearing_cookie(FLOW_COOKIE, secure)
+    clearing_cookie(flow_cookie_name(secure), secure)
 }
 
-pub fn flow_cookie_name() -> &'static str {
-    FLOW_COOKIE
+/// The flow cookie's name on this deployment: host-locked over HTTPS, plain
+/// on a stand.
+pub fn flow_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        SECURE_FLOW_COOKIE
+    } else {
+        FLOW_COOKIE
+    }
 }
 
 #[cfg(test)]
@@ -414,7 +427,7 @@ mod tests {
     #[test]
     fn a_callback_is_accepted_only_for_the_run_this_browser_started() {
         let cookie = flow_cookie("STATE", "VERIFIER", "/product", "google", 1_000, false);
-        let value = cookie_value(&cookie, flow_cookie_name()).expect("the flow cookie parses");
+        let value = cookie_value(&cookie, flow_cookie_name(false)).expect("the flow cookie parses");
 
         let ok = verify_callback(
             &query(&[("code", "CODE"), ("state", "STATE")]),
@@ -482,6 +495,12 @@ mod tests {
         // The verifier is the secret half of PKCE; it must never be readable
         // by a script in the page that started the run.
         assert!(!flow_cookie("s", "v", "/", "generic", 0, false).contains("Secure"));
+        // Over HTTPS the name itself locks the cookie to this host: a browser
+        // refuses a `__Host-` cookie set with a Domain, or by another host.
+        assert!(cookie.starts_with("__Host-donat_auth_flow="), "{cookie}");
+        assert!(clearing_flow_cookie(true).starts_with("__Host-donat_auth_flow="));
+        assert!(flow_cookie("s", "v", "/", "generic", 0, false).starts_with("donat_auth_flow="));
+        assert!(clearing_flow_cookie(false).starts_with("donat_auth_flow="));
     }
 
     #[test]

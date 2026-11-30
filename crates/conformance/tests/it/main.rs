@@ -68,6 +68,7 @@ mod mcp_stored_queries;
 mod mcp_supervision;
 mod mcp_tools;
 mod mcp_unanswered;
+mod metadata_env;
 mod metrics_endpoint;
 mod migrate;
 mod otlp_export;

@@ -69,15 +69,16 @@ today lets a declaration reach what the pod was given. Each item below is an
 engine change, made here with its own test, useful to any deployment that
 serves metadata it did not write:
 
-| Change | Why |
-|---|---|
-| `DONAT_METADATA_ENV_PREFIX`: `validate` refuses `from_env` / `value_from_env` outside the prefix, and a literal connection URL in `databases.yaml` | a declaration must not read `DONAT_AUTH_SESSION_KEY` or the serving database URL into a request |
-| A deploy-time ceiling on `pool_settings`: `statement_timeout: 0` and `max_connections` above it are refusals | a declaration cannot exceed the budget its Postgres role was given |
-| `extends:` and `!include` resolved outside the metadata root are refused | a metadata directory is a boundary |
-| `donat migrate` sets `lock_timeout` | an `ALTER` queued behind a long read must not stall a table for the Job's whole deadline |
-| `__Host-` prefix on the sign-in flow cookie | a page on a sibling host must not complete somebody else's sign-in |
-| `donat auth invite` idempotent on an open invitation, with a settable expiry | a retried first invitation must not mint a second live link |
-| Chart: `metadata.source: bundle` — an init container fetches a digest-pinned set of regular files into the metadata and migrations volumes; NetworkPolicy, ResourceQuota and LimitRange templates, off by default | a release larger than a ConfigMap, pinned; a namespace isolated by policy, not by name |
+| Change | Why | Where it is proved |
+|---|---|---|
+| `DONAT_METADATA_ENV_PREFIX`: `validate` and `serve` refuse, in the same words and naming the path, a `from_env` / `value_from_env` / `url_from_env` / `webhook_from_env` or a `{{VAR}}` template outside the prefix, and a literal connection string in `databases.yaml`; the deployment's own database stays reachable | a declaration must not read `DONAT_AUTH_SESSION_KEY` or the serving database URL into a request | `crates/server/src/metadata_env.rs`, conformance `metadata_env::` |
+| `DONAT_POOL_MAX_CONNECTIONS_CEILING`: `pool_settings.max_connections` above it and `statement_timeout: 0` are refusals | a declaration cannot exceed the budget its Postgres role was given | `crates/server/src/pool_ceiling.rs`, conformance `metadata_env::` |
+| An `!include` that resolves outside the metadata directory being loaded is refused, symbolic links included; `extends:` stays a composition an operator writes | a metadata directory is a boundary; a bundle includes only its own files | `crates/metadata/src/loader.rs` |
+| `donat migrate` sets `lock_timeout` per migration (`DONAT_MIGRATE_LOCK_TIMEOUT_SECONDS`, default 5, `0` for none) | an `ALTER` queued behind a long read must not stall a table for the Job's whole deadline | `crates/server/src/migrate.rs` |
+| `__Host-` prefix on the sign-in flow cookie over HTTPS, as the session cookie already has | a page on a sibling host must not complete somebody else's sign-in | `crates/server/src/auth/flow.rs` |
+| `donat auth invite` hands back the open invitation rather than minting a second, and takes `--expires-in` | a retried first invitation must not mint a second live link | conformance `auth_login::` |
+| A command permission `check` over a relational `insert_many` reads the row that was written, not the step's narrowed `returning` | found by the first application that seeded rows for a caller: a deploy-time mistake surfacing as sqlstate 42703 at request time | `crates/sqlgen`, conformance `commands::` |
+| Chart: `metadata.source: bundle` — an init container fetches an archive by URL (plain, or from a Secret when presigned), verifies `sha256:` and unpacks it into an emptyDir the engine and the Job read; NetworkPolicy, ResourceQuota and LimitRange templates, off by default | a release larger than a ConfigMap, pinned by digest; a namespace isolated by policy, not by name | `scripts/check_helm_chart.py` |
 
 ## Alternatives
 

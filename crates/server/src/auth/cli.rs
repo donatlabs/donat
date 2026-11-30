@@ -87,12 +87,21 @@ pub async fn invite(
     user_id: Option<&str>,
     tenant: Option<&str>,
     public_url: Option<&str>,
+    expires_in: Option<&str>,
 ) -> Result<Invited> {
     let email = normalized(email)?;
+    let expires_in_seconds = expires_in.map(parse_expires_in).transpose()?;
     let mut client = connect(database_url).await?;
-    let (user_id, invitation) = super::users::invite(&mut client, &email, role, user_id, tenant)
-        .await
-        .with_context(|| format!("creating the invitation ({SCHEMA_HINT})"))?;
+    let (user_id, invitation) = super::users::invite(
+        &mut client,
+        &email,
+        role,
+        user_id,
+        tenant,
+        expires_in_seconds,
+    )
+    .await
+    .with_context(|| format!("creating the invitation ({SCHEMA_HINT})"))?;
     let invitation = invitation.to_string();
     Ok(Invited {
         link: public_url.map(|url| invitation_link(url, &invitation)),
@@ -318,5 +327,47 @@ mod tests {
             "ada@example.test"
         );
         assert!(normalized("ada").is_err());
+    }
+}
+
+/// `--expires-in`: `"1h"`, `"30m"`, `"45s"`, `"7d"`, or a bare number of
+/// seconds — at least a minute, at most ninety days.
+fn parse_expires_in(raw: &str) -> Result<u64> {
+    let raw = raw.trim();
+    let (digits, unit) = match raw.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((index, _)) => raw.split_at(index),
+        None => (raw, "s"),
+    };
+    let amount: u64 = digits.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "--expires-in {raw:?}: expected a number and a unit, such as `1h`, `30m` or `7d`"
+        )
+    })?;
+    let seconds = match unit {
+        "s" => amount,
+        "m" => amount * 60,
+        "h" => amount * 60 * 60,
+        "d" => amount * 24 * 60 * 60,
+        other => anyhow::bail!("--expires-in {raw:?}: unknown unit `{other}`; use s, m, h or d"),
+    };
+    if !(60..=90 * 24 * 60 * 60).contains(&seconds) {
+        anyhow::bail!("--expires-in {raw:?}: a link lasts between a minute and ninety days");
+    }
+    Ok(seconds)
+}
+
+#[cfg(test)]
+mod expires_in_tests {
+    use super::parse_expires_in;
+
+    #[test]
+    fn a_life_is_a_number_and_a_unit_within_bounds() {
+        assert_eq!(parse_expires_in("1h").unwrap(), 3_600);
+        assert_eq!(parse_expires_in(" 30m ").unwrap(), 1_800);
+        assert_eq!(parse_expires_in("90d").unwrap(), 90 * 86_400);
+        assert_eq!(parse_expires_in("120").unwrap(), 120);
+        for bad in ["", "1w", "h", "30", "91d", "-1h"] {
+            assert!(parse_expires_in(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 }

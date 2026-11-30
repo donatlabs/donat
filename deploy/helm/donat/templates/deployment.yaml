@@ -62,8 +62,11 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or (contains "init" $validate) .Values.extraInitContainers }}
+      {{- if or (contains "init" $validate) .Values.extraInitContainers (eq .Values.metadata.source "bundle") }}
       initContainers:
+        {{- if eq .Values.metadata.source "bundle" }}
+        {{- include "donat.bundleInitContainer" . | nindent 8 }}
+        {{- end }}
         {{- if contains "init" $validate }}
         {{- /* The deploy gate, per pod: the metadata against the schema as it
                is, and every credential the metadata names resolved from this

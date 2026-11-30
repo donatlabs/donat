@@ -1,0 +1,68 @@
+# donat: donat-owned case. A relational insert_many narrows its step to the
+# declared `returning`; the permission check still reads the row that was
+# written. Here the check names `owner`, which the step does not return.
+- description: A permission check over a column the step does not return still sees the written row.
+  url: /v1/graphql
+  status: 200
+  headers:
+    X-Donat-Role: customer
+    X-Donat-User-Id: alice
+  query:
+    query: |
+      mutation SeedLines {
+        seed_lines(kind: "default") {
+          lines {
+            sku
+          }
+        }
+      }
+  response:
+    data:
+      seed_lines:
+        lines:
+          - sku: sku-1
+          - sku: sku-2
+
+- description: The same check refuses a row written for somebody else, and nothing is kept.
+  url: /v1/graphql
+  status: 200
+  headers:
+    X-Donat-Role: customer
+    X-Donat-User-Id: alice
+  query:
+    query: |
+      mutation SeedLinesForMallory {
+        seed_lines_for_mallory(kind: "default") {
+          lines {
+            sku
+          }
+        }
+      }
+  response:
+    errors:
+      - extensions:
+          path: $.selectionSet.seed_lines_for_mallory
+          code: permission-error
+        message: check constraint of an insert/update permission has failed
+
+- description: Only the rows the check admitted exist afterwards.
+  url: /v1/graphql
+  status: 200
+  headers:
+    X-Donat-Role: customer
+    X-Donat-User-Id: alice
+  query:
+    query: |
+      query OwnedLines {
+        owned_lines(order_by: {sku: asc}) {
+          sku
+          owner
+        }
+      }
+  response:
+    data:
+      owned_lines:
+        - sku: sku-1
+          owner: alice
+        - sku: sku-2
+          owner: alice

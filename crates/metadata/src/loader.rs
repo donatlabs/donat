@@ -37,6 +37,15 @@ pub enum LoadError {
     BadInclude { path: PathBuf },
     #[error("!include cycle detected at {path}")]
     IncludeCycle { path: PathBuf },
+    #[error(
+        "`!include {include}` in {path} resolves outside the metadata directory {root}; a \
+         metadata directory includes only its own files"
+    )]
+    IncludeOutsideDirectory {
+        path: PathBuf,
+        include: String,
+        root: PathBuf,
+    },
     #[error("unsupported metadata version {0} (only version 3 is supported)")]
     UnsupportedVersion(u32),
     #[error("invalid MCP metadata in {path}: {message}")]
@@ -206,7 +215,7 @@ fn load_one_metadata_dir(
     }
 
     let databases_path = dir.join("databases").join("databases.yaml");
-    let sources_value = load_yaml_resolved(&databases_path)?;
+    let sources_value = load_yaml_resolved(dir, &databases_path)?;
     let sources = serde_yaml::from_value(sources_value).map_err(|source| LoadError::Yaml {
         path: databases_path,
         source,
@@ -716,7 +725,7 @@ fn load_mcp(dir: &Path) -> Result<crate::types::McpMetadata, LoadError> {
     if !path.exists() {
         return Ok(Default::default());
     }
-    let value = load_yaml_resolved(&path)?;
+    let value = load_yaml_resolved(dir, &path)?;
     let mut mcp: crate::types::McpMetadata = if value.is_null() {
         Default::default()
     } else {
@@ -748,7 +757,7 @@ pub fn load_upstreams(dir: &Path) -> Result<Vec<crate::upstreams::McpUpstream>, 
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let value = load_yaml_resolved(&path)?;
+    let value = load_yaml_resolved(dir, &path)?;
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -984,7 +993,7 @@ fn load_actions(
     if !path.exists() {
         return Ok(Default::default());
     }
-    let value = load_yaml_resolved(&path)?;
+    let value = load_yaml_resolved(dir, &path)?;
     if value.is_null() {
         return Ok(Default::default());
     }
@@ -1011,7 +1020,7 @@ fn load_templates(dir: &Path) -> Result<Vec<crate::documents::DocumentTemplate>,
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let value = load_yaml_resolved(&path)?;
+    let value = load_yaml_resolved(dir, &path)?;
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -1265,7 +1274,7 @@ fn load_ingest_schemas(dir: &Path) -> Result<Vec<crate::ingest::IngestSchema>, L
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let value = load_yaml_resolved(&path)?;
+    let value = load_yaml_resolved(dir, &path)?;
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -1335,7 +1344,7 @@ fn load_section<T: serde::de::DeserializeOwned + Default>(
     if !path.exists() {
         return Ok(T::default());
     }
-    let value = load_yaml_resolved(&path)?;
+    let value = load_yaml_resolved(dir, &path)?;
     if value.is_null() {
         return Ok(T::default());
     }
@@ -1354,14 +1363,24 @@ fn parse_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, LoadErro
 }
 
 /// Parse a YAML file and recursively splice every `!include`.
-fn load_yaml_resolved(path: &Path) -> Result<Value, LoadError> {
-    load_yaml_tracked(path, &mut HashSet::new())
+///
+/// `root` is the metadata directory being loaded: an include that resolves
+/// outside it is refused, whatever `..` or absolute path spelled it. A
+/// directory somebody else wrote must not be able to read the host's files
+/// into a description, and a directory that includes only its own files is
+/// the only kind a bundle can carry anyway.
+fn load_yaml_resolved(root: &Path, path: &Path) -> Result<Value, LoadError> {
+    load_yaml_tracked(root, path, &mut HashSet::new())
 }
 
 /// `seen` holds the include chain currently being resolved (canonicalized
 /// paths) so a file that transitively includes itself errors instead of
 /// recursing until the stack overflows.
-fn load_yaml_tracked(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<Value, LoadError> {
+fn load_yaml_tracked(
+    root: &Path,
+    path: &Path,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<Value, LoadError> {
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if !seen.insert(key.clone()) {
         return Err(LoadError::IncludeCycle {
@@ -1370,12 +1389,35 @@ fn load_yaml_tracked(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<Value, 
     }
     let value: Value = parse_file(path)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
-    let resolved = resolve_includes(value, base, path, seen);
+    let resolved = resolve_includes(root, value, base, path, seen);
     seen.remove(&key);
     resolved
 }
 
+/// The file an `!include` names, once it is known to lie inside `root`.
+///
+/// Both sides are canonicalized, so a symbolic link out of the directory is
+/// caught where it points, not where it sits. A target that does not exist
+/// is handed on unchecked: the read that follows reports it.
+fn include_inside(root: &Path, base: &Path, rel: &str, file: &Path) -> Result<PathBuf, LoadError> {
+    let target = base.join(rel);
+    let (Ok(root_canonical), Ok(target_canonical)) = (root.canonicalize(), target.canonicalize())
+    else {
+        return Ok(target);
+    };
+    if target_canonical.starts_with(&root_canonical) {
+        Ok(target)
+    } else {
+        Err(LoadError::IncludeOutsideDirectory {
+            path: file.to_path_buf(),
+            include: rel.to_owned(),
+            root: root.to_path_buf(),
+        })
+    }
+}
+
 fn resolve_includes(
+    root: &Path,
     value: Value,
     base: &Path,
     file: &Path,
@@ -1385,25 +1427,25 @@ fn resolve_includes(
         // donat-cli writes includes as plain quoted strings: "!include foo.yaml"
         Value::String(s) if s.starts_with("!include ") => {
             let rel = s["!include ".len()..].trim();
-            load_yaml_tracked(&base.join(rel), seen)
+            load_yaml_tracked(root, &include_inside(root, base, rel, file)?, seen)
         }
         // ...but accept the genuine YAML-tag form too: !include foo.yaml
         Value::Tagged(tagged) if is_include_tag(&tagged.tag) => {
             let rel = tagged.value.as_str().ok_or_else(|| LoadError::BadInclude {
                 path: file.to_path_buf(),
             })?;
-            load_yaml_tracked(&base.join(rel), seen)
+            load_yaml_tracked(root, &include_inside(root, base, rel, file)?, seen)
         }
         Value::Mapping(map) => {
             let mut out = serde_yaml::Mapping::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k, resolve_includes(v, base, file, seen)?);
+                out.insert(k, resolve_includes(root, v, base, file, seen)?);
             }
             Ok(Value::Mapping(out))
         }
         Value::Sequence(seq) => seq
             .into_iter()
-            .map(|v| resolve_includes(v, base, file, seen))
+            .map(|v| resolve_includes(root, v, base, file, seen))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Sequence),
         other => Ok(other),
@@ -1762,6 +1804,83 @@ mod tests {
         let path = root.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
+    }
+
+    const OWN_DATABASE: &str = "- name: default\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url:\n        from_env: DONAT_DATABASE_URL\n  tables: \"!include default/tables/tables.yaml\"\n";
+
+    /// An `!include` reads the metadata directory's own files and nothing
+    /// else: not a sibling directory through `..`, not an absolute path, and
+    /// not a file a symbolic link inside the directory points out to.
+    #[test]
+    fn an_include_outside_the_metadata_directory_is_refused() {
+        let outside = tempdir("include_outside");
+        write(
+            &outside,
+            "secret.yaml",
+            "- table: { schema: public, name: leaked }\n",
+        );
+        let dir = outside.join("metadata");
+        write(&dir, "version.yaml", "version: 3\n");
+        write(&dir, "databases/databases.yaml", OWN_DATABASE);
+
+        for include in [
+            "../../../../secret.yaml",
+            outside.join("secret.yaml").to_str().unwrap(),
+        ] {
+            write(
+                &dir,
+                "databases/default/tables/tables.yaml",
+                &format!("- \"!include {include}\"\n"),
+            );
+            let error = load_metadata_dir(&dir).expect_err("an include that leaves the directory");
+            match &error {
+                LoadError::IncludeOutsideDirectory {
+                    include: named,
+                    root,
+                    ..
+                } => {
+                    assert_eq!(named, include);
+                    assert_eq!(root, &dir);
+                }
+                other => panic!("expected IncludeOutsideDirectory, got {other}"),
+            }
+            assert!(
+                error
+                    .to_string()
+                    .contains("resolves outside the metadata directory"),
+                "{error}"
+            );
+        }
+
+        // Inside the directory, the same spelling with `..` is fine.
+        write(
+            &dir,
+            "databases/default/tables/public_pet.yaml",
+            "table: { schema: public, name: pet }\n",
+        );
+        write(
+            &dir,
+            "databases/default/tables/tables.yaml",
+            "- \"!include ../tables/public_pet.yaml\"\n",
+        );
+        load_metadata_dir(&dir).expect("an include that stays inside the directory");
+
+        // A symbolic link inside that points outside is caught where it points.
+        #[cfg(unix)]
+        {
+            let link = dir.join("databases/default/tables/linked.yaml");
+            std::os::unix::fs::symlink(outside.join("secret.yaml"), &link).unwrap();
+            write(
+                &dir,
+                "databases/default/tables/tables.yaml",
+                "- \"!include linked.yaml\"\n",
+            );
+            let error = load_metadata_dir(&dir).expect_err("a link out of the directory");
+            assert!(
+                matches!(error, LoadError::IncludeOutsideDirectory { .. }),
+                "{error}"
+            );
+        }
     }
 
     const RULE: &str = "\

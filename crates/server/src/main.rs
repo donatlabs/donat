@@ -243,6 +243,12 @@ struct AuthInviteArgs {
     /// The tenant they belong to, on a deployment that declares tenancy.
     #[arg(long)]
     tenant: Option<String>,
+    /// How long a new invitation link is good for: `1h`, `30m`, `7d`, or
+    /// seconds (a minute to ninety days; seven days without it). Running
+    /// the command again while a link is still good prints that link. Only
+    /// `invite` reads it.
+    #[arg(long)]
+    expires_in: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1331,6 +1337,11 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
                 &selected.source_name,
             )
             .await?;
+            // What the metadata names in the environment, against the prefix
+            // this deployment allows it (`DONAT_METADATA_ENV_PREFIX`); the
+            // same walk `serve` refuses on. Embedded too: a host that gives
+            // its metadata a prefix means it for every way it is served.
+            problems.extend(metadata_env_problems(&selected.metadata_dir));
             // Whatever `serve` would refuse about how sessions are resolved,
             // through the call `serve` makes. Reported beside the metadata's
             // own problems, so one run names everything.
@@ -1579,6 +1590,18 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
             knowledge: Default::default(),
         },
     };
+
+    // What the metadata names in the environment, against the prefix this
+    // deployment allows it. A host serving declarations it did not write
+    // sets `DONAT_METADATA_ENV_PREFIX`; a declaration that reaches past it
+    // stops the boot here, naming the path, before anything is resolved.
+    let mut outside_scope = donat_server::metadata_env::problems_from_env(&metadata);
+    // And what it asks of its connection, against the ceiling the host set
+    // (`DONAT_POOL_MAX_CONNECTIONS_CEILING`).
+    outside_scope.extend(donat_server::pool_ceiling::problems_from_env(&metadata));
+    if !outside_scope.is_empty() {
+        anyhow::bail!("{}", outside_scope.join("\n"));
+    }
 
     // What the metadata asks of a session that this configuration cannot
     // give: a tenant no token can carry, a role every unauthenticated request
@@ -2470,6 +2493,22 @@ async fn run_approvals_command(args: &Args, command: &ApprovalsCommand) -> anyho
 /// configuration, a key shared by two issuers, or having no way to resolve a
 /// session at all. The metadata is read again only for the checks that need
 /// both; a directory that does not load is already a consistency problem.
+/// What the metadata names in the environment outside the prefix the
+/// deployment allows it, and what it asks of its connection past the ceiling
+/// the deployment set, in the words `serve` refuses with. Nothing without
+/// `DONAT_METADATA_ENV_PREFIX` / `DONAT_POOL_MAX_CONNECTIONS_CEILING`; a
+/// directory that does not load is already a consistency problem.
+fn metadata_env_problems(metadata_dir: &Path) -> Vec<String> {
+    let Ok(metadata) = donat_metadata::load_metadata_dir(metadata_dir) else {
+        return Vec::new();
+    };
+    donat_server::metadata_env::problems_from_env(&metadata)
+        .into_iter()
+        .chain(donat_server::pool_ceiling::problems_from_env(&metadata))
+        .map(|problem| format!("serve would refuse to start: {problem}"))
+        .collect()
+}
+
 fn serve_session_problems(metadata_dir: &Path) -> Vec<String> {
     let prefix = "serve would refuse to start";
     match donat_server::session_resolution::SessionResolution::from_env() {
@@ -2698,6 +2737,7 @@ async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<
                 invite.user_id.as_deref(),
                 invite.tenant.as_deref(),
                 public_url.as_deref(),
+                invite.expires_in.as_deref(),
             )
             .await?;
             println!("user: {}", invited.user_id);

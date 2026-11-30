@@ -1,0 +1,72 @@
+{{- /*
+A namespace isolated by policy, not by name. Off by default. On, the
+release's pods — the engine's and the migration Job's, which share the
+selector — accept only the ingress peers listed and reach only DNS, the
+egress rules listed, and the Internet less the ranges that are somebody
+else's: private, link-local, loopback, and whatever `except` adds (the
+cluster's own pod and service ranges belong there). Nothing is implied by
+the namespace's name.
+*/ -}}
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "donat.fullname" . }}
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "donat.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    {{- if $np.ingress.from }}
+    - from:
+        {{- toYaml $np.ingress.from | nindent 8 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+        {{- if .Values.metrics.enabled }}
+        - port: {{ .Values.metrics.port }}
+          protocol: TCP
+        {{- end }}
+    {{- else }}
+    []
+    {{- end }}
+  egress:
+    {{- if $np.egress.dns }}
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- end }}
+    {{- with $np.egress.rules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if $np.egress.internet.enabled }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              {{- range $np.egress.internet.except }}
+              - {{ . }}
+              {{- end }}
+    {{- end }}
+    {{- if and (not $np.egress.dns) (not $np.egress.rules) (not $np.egress.internet.enabled) }}
+    []
+    {{- end }}
+{{- end }}

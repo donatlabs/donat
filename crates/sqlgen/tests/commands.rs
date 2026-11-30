@@ -2802,6 +2802,97 @@ fn command_renderer_snapshots_insert_many_and_assert() {
     insta::assert_snapshot!(sql);
 }
 
+/// A relational `insert_many` narrows its step CTE to the declared
+/// `returning`; the permission check still reads the row that was written.
+/// Here the check names `owner`, which the step does not return, and the
+/// rendered gate must look at the `RETURNING *` CTE behind the step rather
+/// than the narrowed one.
+#[test]
+fn command_renderer_insert_rows_permission_check_reads_the_written_row() {
+    let sql = donat_sqlgen::mutation_to_sql(&root(CommandMutation {
+        authorization: None,
+        identity: command_identity("seed_lines"),
+        name: "seed_lines".to_owned(),
+        steps: vec![
+            CommandExecutionStep::SelectMany {
+                name: "template".to_owned(),
+                cte: "_cmd_step_0".to_owned(),
+                table: table("template_lines"),
+                equality: vec![assignment("kind", "text", json!("default"))],
+                order_by: vec![column("sku", "text")],
+                returning: vec![column("sku", "text"), column("quantity", "int4")],
+                require_non_empty: true,
+                filter: None,
+                error_path: "$.selectionSet.seed_lines".to_owned(),
+            },
+            CommandExecutionStep::InsertRows {
+                name: "seed".to_owned(),
+                cte: "_cmd_step_1".to_owned(),
+                table: table("order_lines"),
+                input_cte: "_cmd_step_0".to_owned(),
+                where_nonzero: None,
+                item_fields: vec![column("sku", "text"), column("quantity", "int4")],
+                object: vec![
+                    CommandAssignment {
+                        column: column("sku", "text"),
+                        value: CommandExecutionValue::Item {
+                            field: "sku".to_owned(),
+                            pg_type: "text".to_owned(),
+                        },
+                    },
+                    CommandAssignment {
+                        column: column("quantity", "int4"),
+                        value: CommandExecutionValue::Item {
+                            field: "quantity".to_owned(),
+                            pg_type: "int4".to_owned(),
+                        },
+                    },
+                    assignment("owner", "text", json!("alice")),
+                ],
+                returning: vec![column("sku", "text")],
+                allow_empty: false,
+                check: Some(BoolExp::Compare {
+                    column: "owner".to_owned(),
+                    pg_type: "text".to_owned(),
+                    op: CompareOp::Eq(Scalar::Json(json!("alice"))),
+                }),
+                error_path: "$.selectionSet.seed_lines".to_owned(),
+            },
+        ],
+        guards: vec![],
+        result: vec![CommandResultField {
+            name: "lines".to_owned(),
+            value: CommandResultValue::StepRow {
+                cte: "_cmd_step_1".to_owned(),
+                many: true,
+                columns: vec![column("sku", "text")],
+            },
+        }],
+        idempotency: None,
+        effects: vec![],
+        selection: vec![CommandResultSelection::List {
+            alias: "lines".to_owned(),
+            field: "lines".to_owned(),
+            selections: vec![CommandResultSelection::Scalar {
+                alias: "sku".to_owned(),
+                field: "sku".to_owned(),
+            }],
+        }],
+    }));
+
+    // The gate reads the inserted rows, where `owner` exists...
+    assert!(
+        sql.contains("FROM \"_cmd_step_1_inserted\" WHERE (\"_cmd_step_1_inserted\".\"owner\""),
+        "{sql}"
+    );
+    // ...and never the narrowed step CTE, which has no such column.
+    assert!(
+        !sql.contains("FROM \"_cmd_step_1\" WHERE (\"_cmd_step_1\".\"owner\""),
+        "{sql}"
+    );
+    insta::assert_snapshot!(sql);
+}
+
 #[test]
 fn relational_batch_renderer_snapshots_ordered_aggregate_guarded_update_and_replay() {
     let sql = donat_sqlgen::mutation_to_sql(&relational_batch_root(

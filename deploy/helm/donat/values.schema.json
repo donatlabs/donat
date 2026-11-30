@@ -6,7 +6,7 @@
   "definitions": {
     "source": {
       "type": "string",
-      "enum": ["none", "configMap", "image"]
+      "enum": ["none", "configMap", "image", "bundle"]
     },
     "files": {
       "type": "object",
@@ -113,7 +113,69 @@
         "sources": {
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+$" }
+        },
+        "bundle": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string" },
+            "urlSecretKeyRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "key": { "type": "string" }
+              }
+            },
+            "digest": { "type": "string" },
+            "image": { "type": "string", "minLength": 1 },
+            "sizeLimit": { "type": "string", "minLength": 1 }
+          }
         }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "from": { "type": "array" } }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dns": { "type": "boolean" },
+            "rules": { "type": "array" },
+            "internet": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "except": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "resourceQuota": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "hard": { "type": "object" }
+      }
+    },
+    "limitRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "limits": { "type": "array" }
       }
     },
     "migrations": {

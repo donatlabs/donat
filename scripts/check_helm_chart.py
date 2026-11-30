@@ -31,6 +31,13 @@ EXTRA_SOURCE_BASE = [
     "--set", "metadata.sources[1]=billing",
 ]
 
+# A release served from a bundle: the digest and the URL that go with it.
+BUNDLE = [
+    "--set", "metadata.source=bundle",
+    "--set", "metadata.path=/etc/donat/bundle/metadata",
+    "--set", "metadata.bundle.url=https://b.example/r1.tgz",
+    "--set", "metadata.bundle.digest=sha256:" + "0" * 64,
+]
 # (arguments, words the failure message must contain)
 REFUSALS: list[tuple[list[str], str]] = [
     (["--set", "env.DONAT_AUTH_SESSION_KEY=x"], "looks like a credential"),
@@ -104,6 +111,20 @@ REFUSALS: list[tuple[list[str], str]] = [
     (["--set", "podLabels.app\\.kubernetes\\.io/component=x"], "immutable selector"),
     (["--set", "secrets.existingSecret="], "no Secret is referenced"),
     (["--set", "metadata.source=bogus"], "configMap"),
+    # A bundle is pinned by digest, told where it is exactly once, and read
+    # only from the directory it is unpacked into.
+    (["--set", "metadata.source=bundle", "--set", "metadata.path=/etc/donat/bundle/metadata",
+      "--set", "metadata.bundle.url=https://b.example/r1.tgz"], "metadata.bundle.digest must be sha256"),
+    (["--set", "metadata.source=bundle", "--set", "metadata.path=/etc/donat/bundle/metadata",
+      "--set", "metadata.bundle.url=https://b.example/r1.tgz", "--set", "metadata.bundle.digest=latest"],
+     "metadata.bundle.digest must be sha256"),
+    ([*BUNDLE, "--set", "metadata.bundle.urlSecretKeyRef.name=release", "--set", "metadata.bundle.urlSecretKeyRef.key=url"],
+     "two answers to one question"),
+    ([*BUNDLE, "--set", "metadata.bundle.url="], "neither metadata.bundle.url nor"),
+    ([*BUNDLE, "--set", "metadata.path=/etc/donat/metadata"], "must be under /etc/donat/bundle/"),
+    ([*BUNDLE, "--set", "migrations.application.source=bundle"], "migrations.application.path must be under /etc/donat/bundle/"),
+    (["--set", "migrations.application.source=bundle", "--set", "migrations.application.path=/etc/donat/bundle/migrations"],
+     "the migrations travel in the metadata bundle"),
     (["--set", "validate.where=sometimes"], "validate"),
     (["--set", "ingress.enabled=true"], "ingress.enabled needs at least one entry"),
     # A second source's schema: the engine finds its database in the metadata,
@@ -219,10 +240,44 @@ RENDERS: list[tuple[list[str], str]] = [
     # immutable and a changed image must be a new Job.
     (["--set", "migrations.hooks.helm.enabled=false", "--show-only", "templates/migrations-job.yaml"],
      "name: donat-migrate-"),
+    # A bundle: fetched and verified by an init container in the Deployment
+    # and in the Job, read from the emptyDir it is unpacked into, never from
+    # a ConfigMap.
+    ([*BUNDLE, "--show-only", "templates/deployment.yaml"],
+     'sha256sum -c -'),
+    ([*BUNDLE, "--show-only", "templates/deployment.yaml"],
+     'mountPath: /etc/donat/bundle\n              readOnly: true'),
+    ([*BUNDLE, "--show-only", "templates/migrations-job.yaml"], "- name: bundle"),
+    ([*BUNDLE, "--set", "migrations.application.source=bundle",
+      "--set", "migrations.application.path=/etc/donat/bundle/migrations",
+      "--show-only", "templates/migrations-job.yaml"],
+     "donat migrate --migrations-dir '/etc/donat/bundle/migrations'"),
+    # A presigned URL is a credential: from a Secret, never a value in the pod spec.
+    (["--set", "metadata.source=bundle", "--set", "metadata.path=/etc/donat/bundle/metadata",
+      "--set", "metadata.bundle.digest=sha256:" + "0" * 64,
+      "--set", "metadata.bundle.urlSecretKeyRef.name=release", "--set", "metadata.bundle.urlSecretKeyRef.key=url",
+      "--show-only", "templates/deployment.yaml"],
+     'secretKeyRef:\n                  name: "release"\n                  key: "url"'),
+    # A namespace isolated by policy: default deny, what is listed, DNS, the
+    # Internet less private ranges.
+    (["--set", "networkPolicy.enabled=true", "--show-only", "templates/networkpolicy.yaml"], "kind: NetworkPolicy"),
+    (["--set", "networkPolicy.enabled=true", "--show-only", "templates/networkpolicy.yaml"], "cidr: 0.0.0.0/0"),
+    (["--set", "networkPolicy.enabled=true", "--show-only", "templates/networkpolicy.yaml"], "- 10.0.0.0/8"),
+    (["--set", "networkPolicy.enabled=true", "--set", "networkPolicy.egress.internet.except[0]=100.64.0.0/10",
+      "--show-only", "templates/networkpolicy.yaml"], "- 100.64.0.0/10"),
+    (["--set", "resourceQuota.enabled=true", "--set", "resourceQuota.hard.pods=4",
+      "--show-only", "templates/resourcequota.yaml"], 'pods: 4'),
+    (["--set", "limitRange.enabled=true", "--set-json", 'limitRange.limits=[{{"type":"Container","default":{{"cpu":"500m"}}}}]',
+      "--show-only", "templates/limitrange.yaml"], "kind: LimitRange"),
 ]
-
 # Text a render must NOT contain.
 ABSENT: list[tuple[list[str], str]] = [
+    # No policy, quota or limit range unless asked for: a self-hosted network is its own.
+    ([], "kind: NetworkPolicy"),
+    ([], "kind: ResourceQuota"),
+    ([], "kind: LimitRange"),
+    # A bundle is not a ConfigMap, and its URL is not in the pod spec when it came from a Secret.
+    ([*BUNDLE], "kind: ConfigMap"),
     # Off unless asked for: no metrics port by default.
     ([], "DONAT_METRICS_PORT"),
     # And no push.

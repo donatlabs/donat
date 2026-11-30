@@ -4250,11 +4250,23 @@ fn command_rejection_checks(ctx: &mut Ctx, command: &CommandMutation) -> Vec<Com
                 if let Some(check) = check {
                     let overrides =
                         command_relationship_ctes(check, &command_written_tables(command, index));
+                    // The check reads the row that was written, not the
+                    // columns the author chose to hand on. A relational
+                    // insert's step CTE is narrowed to its `returning`, so
+                    // the check is evaluated over the `RETURNING *` CTE
+                    // behind it; every other write step's CTE is the row.
+                    let inserted_cte = format!("{cte}_inserted");
+                    let checked = match step {
+                        CommandExecutionStep::InsertRows { .. } => inserted_cte.as_str(),
+                        _ => cte.as_str(),
+                    };
                     checks.push(CommandRejection::Permission {
                         condition: format!(
                             "(SELECT count(*) FROM {} WHERE ({}) IS NOT TRUE) > 0",
-                            quote_ident(cte),
-                            ctx.bool_exp_with_relationship_ctes(check, cte, cte, &overrides),
+                            quote_ident(checked),
+                            ctx.bool_exp_with_relationship_ctes(
+                                check, checked, checked, &overrides
+                            ),
                         ),
                         path: error_path.clone(),
                     });

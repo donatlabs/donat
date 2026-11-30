@@ -1,0 +1,17 @@
+{{- /*
+What one container gets when it asks for nothing, and the most it may ask
+for. Off by default; `limits` is written as Kubernetes reads it. A pod with
+no request of its own would otherwise be scheduled as if it cost nothing,
+and a quota on the namespace refuses it.
+*/ -}}
+{{- if .Values.limitRange.enabled }}
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: {{ include "donat.fullname" . }}
+  labels:
+    {{- include "donat.commonLabels" . | nindent 4 }}
+spec:
+  limits:
+    {{- toYaml .Values.limitRange.limits | nindent 4 }}
+{{- end }}
