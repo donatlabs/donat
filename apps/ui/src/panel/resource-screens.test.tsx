@@ -366,12 +366,53 @@ describe('a list on a phone (invitations)', () => {
 
   it('filters by a declared status, as the condition that state is', async () => {
     const sent = mount('/invitations');
-    openMenu(await screen.findByRole('button', { name: /^status$/i }, { timeout: 5000 }));
+    openMenu(await screen.findByRole('button', { name: /^status/i }, { timeout: 5000 }));
+    // It opens on Waiting (the list's default); Accepted instead of it.
+    const waiting = await screen.findByRole('menuitemcheckbox', { name: 'Waiting' });
+    await waitFor(() => expect(waiting.getAttribute('aria-checked')).toBe('true'));
+    fireEvent.click(waiting);
+    await waitFor(() => expect(waiting.getAttribute('aria-checked')).toBe('false'));
     fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: 'Accepted' }));
     await waitFor(() => {
       const asked = sent.filter((body) => (body.query ?? '').includes('donat_auth_invitation(')).at(-1);
       expect(asked?.variables.where).toEqual({ accepted_at: { _is_null: false } });
     });
+  });
+
+  it('opens on the links still waiting, and shows every one on request', async () => {
+    const sent = mount('/invitations');
+    const facet = await screen.findByRole('button', { name: /^status/i }, { timeout: 5000 });
+    await waitFor(() => expect(facet.textContent).toContain('Waiting'));
+    await waitFor(() => {
+      const asked = sent.filter((body) => (body.query ?? '').includes('List_donat_auth_invitation')).at(-1);
+      expect(JSON.stringify(asked?.variables.where)).toMatch(
+        /^\{"_and":\[\{"accepted_at":\{"_is_null":true\}\},\{"expires_at":\{"_gte":"[^"]+"\}\}\]\}$/,
+      );
+    });
+    // No list was read before the default was in place: none asked for every invitation.
+    expect(
+      sent.filter((body) => (body.query ?? '').includes('List_donat_auth_invitation') && !body.variables.where),
+    ).toEqual([]);
+    // At the default there is nothing to reset, and every link is one click away.
+    expect(screen.queryByRole('button', { name: /^reset/i })).toBeNull();
+    fireEvent.click(screen.getByTestId('list-show-all'));
+    await waitFor(() => {
+      const asked = sent.filter((body) => (body.query ?? '').includes('List_donat_auth_invitation')).at(-1);
+      expect(asked?.variables.where).toBeUndefined();
+    });
+    expect(facet.textContent).not.toContain('Waiting');
+    // Reset goes back to how the list opens.
+    fireEvent.click(await screen.findByRole('button', { name: /^reset/i }));
+    await waitFor(() => expect(facet.textContent).toContain('Waiting'));
+  });
+
+  it('says an expiry in words, the moment in its tooltip', async () => {
+    // Every invitation, on purpose: the empty `and` "Show all" writes.
+    mount('/invitations?invitations.filters=eyJ2IjoxLCJmaWx0ZXJzIjpbeyJhbmQiOltdfV19');
+    const frame = await table();
+    const expiry = await within(frame).findByTestId('expiry', undefined, { timeout: 5000 });
+    expect(expiry.textContent).toMatch(/^Expires in \d+ days$/);
+    expect(expiry.getAttribute('datetime')).toBe(new Date(INVITATION.expires_at).toISOString());
   });
 
   it('filters people by a state worked out from related rows, through the relationships', async () => {
@@ -405,7 +446,17 @@ describe('a list on a phone (invitations)', () => {
       expect(asked?.variables.where).toEqual({ user_id: { _eq: 'u-ada' } });
     });
     fireEvent.click(chip);
-    await waitFor(() => expect(location()).toBe('/invitations'));
+    // Let go, on a list that opens on the waiting links, it is every link —
+    // "every row" on purpose, so the default is not written back over it.
+    await waitFor(() => {
+      const asked = sent.filter((body) => (body.query ?? '').includes('List_donat_auth_invitation')).at(-1);
+      expect(asked?.variables.where).toBeUndefined();
+    });
+    const state = deserializeResourceState(new URL(location(), 'http://panel').searchParams, {
+      resource: 'invitations',
+      defaults: { filters: [], sort: [], page: 1, pageSize: 10, search: '', visibleColumns: null },
+    });
+    expect(state.filters).toEqual([{ and: [] }]);
   });
 });
 

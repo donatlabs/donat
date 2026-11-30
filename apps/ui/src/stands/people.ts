@@ -1,4 +1,6 @@
 import { defineResource } from '@refinest/field-types';
+import { expiresInLabel, keyEnded, keyStatus } from '../auth/key-status';
+import { formatWhen } from '../panel/format';
 import type { ListFilter, StandResource, StatusOption, StatusTone } from './types';
 
 /**
@@ -154,6 +156,12 @@ function usersResource(): StandResource {
       unsortable: ['last_sign_in'],
       // `panel/people.tsx` registers it.
       create: { label: 'Invite', dialog: 'invite-person' },
+      // The roles people here already have, read once with `distinct_on`
+      // rather than from whichever page is loaded.
+      facets: [{ field: 'user_role', options: 'distinct', none: 'No role' }],
+      // Newest first: somebody just invited is where the person who invited
+      // them looks.
+      defaultSort: { field: 'created_at', direction: 'desc' },
     },
     mapping: {
       table: USERS_TABLE,
@@ -320,6 +328,18 @@ function usersResource(): StandResource {
   };
 }
 
+/** A link not yet used that still works: the Status facet's Waiting, and the list's default. */
+const WAITING: StatusOption = {
+  label: 'Waiting',
+  tone: 'waiting',
+  where: (now) => ({
+    and: [
+      { field: 'accepted_at', op: 'isNull' },
+      { field: 'expires_at', op: 'gte', value: now.toISOString() },
+    ],
+  }),
+};
+
 function invitationsResource(): StandResource {
   return {
     name: 'invitations',
@@ -351,16 +371,7 @@ function invitationsResource(): StandResource {
         },
         // The same three states as conditions the engine can answer.
         options: [
-          {
-            label: 'Waiting',
-            tone: 'waiting',
-            where: (now) => ({
-              and: [
-                { field: 'accepted_at', op: 'isNull' },
-                { field: 'expires_at', op: 'gte', value: now.toISOString() },
-              ],
-            }),
-          },
+          WAITING,
           { label: 'Accepted', tone: 'positive', where: () => ({ field: 'accepted_at', op: 'isNotNull' }) },
           {
             label: 'Expired',
@@ -375,6 +386,13 @@ function invitationsResource(): StandResource {
         ],
       },
       highlights: ['expires_at', 'accepted_at', 'created_at'],
+      // The question this screen is asked is who still has a link out; an
+      // accepted one is history. Written as the Status facet writes Waiting,
+      // so the facet shows it picked.
+      defaultView: {
+        filters: (now) => [{ or: [WAITING.where(now)] }],
+        empty: 'No invitation links are waiting to be used.',
+      },
     },
     mapping: {
       table: INVITATIONS_TABLE,
@@ -411,7 +429,8 @@ function invitationsResource(): StandResource {
         }),
         // Seven days from creation unless the deployment's permission presets
         // otherwise; the engine decides, so the form does not ask.
-        expires_at: f.dateTime({ system: true, label: 'Expires' }),
+        // Said in words ("Expires in 3 days"), the moment in its tooltip.
+        expires_at: f.dateTime({ system: true, label: 'Expires', meta: { expiry: true } }),
         accepted_at: f.dateTime({ system: true, label: 'Accepted' }),
         created_at: f.dateTime({ system: true, label: 'Created' }),
       }),
@@ -484,6 +503,52 @@ export const EVENTS: Record<string, { label: string; tone: StatusTone }> = {
 };
 
 /**
+ * Why a sign-in was refused, from the fixed shape the engine writes into a
+ * refused sign-in's `detail` (`{"reason": …}`), said for a person.
+ */
+export const REFUSALS: Record<string, string> = {
+  credentials: 'wrong password',
+  blocked: 'account blocked',
+  no_role: 'no role on this deployment',
+  throttled: 'too many attempts',
+};
+
+/** A refused sign-in's reason in words, or nothing for any other event. */
+export function refusalOf(record: Record<string, unknown>): string | null {
+  const detail = record.detail;
+  const reason = detail && typeof detail === 'object' ? (detail as Record<string, unknown>).reason : undefined;
+  if (typeof reason !== 'string' || !reason) return null;
+  return REFUSALS[reason] ?? reason.replace(/_/g, ' ');
+}
+
+/** What happened, said as the journal's badge and its entry: the refusal's reason after it. */
+export function eventState(record: Record<string, unknown>): { label: string; tone: StatusTone } {
+  const kind = String(record.kind);
+  const event = EVENTS[kind] ?? { label: kind, tone: 'info' as const };
+  const why = kind === 'sign_in_failed' ? refusalOf(record) : null;
+  return why ? { label: `${event.label} · ${why}`, tone: event.tone } : event;
+}
+
+/**
+ * The journal's search: the address that was typed (only a refused sign-in
+ * carries one), or the person the event is about, by address or name —
+ * through the `user` relationship `donat_auth_event.yaml` declares.
+ */
+export function searchEvents(query: string): ListFilter[] {
+  const text = query.trim();
+  if (!text) return [];
+  const like = (field: string): ListFilter => ({ field, op: 'contains', value: text });
+  return [
+    {
+      or: [
+        like('email'),
+        { field: 'user', op: 'some', value: { or: [like('user_email'), like('user_alias')] } },
+      ],
+    },
+  ];
+}
+
+/**
  * The sign-in journal (`donat.auth_event`, ADR api-surfaces/024): what happened
  * to whose account, and when. The engine writes it and nothing else does, so
  * the panel only reads it — no create, edit or delete, as the table grants
@@ -511,13 +576,22 @@ function journalResource(): StandResource {
       status: {
         label: 'What happened',
         covers: ['kind'],
-        of: (record) => EVENTS[String(record.kind)] ?? { label: String(record.kind), tone: 'info' },
+        // A refused sign-in says why: "Sign-in refused · wrong password".
+        of: eventState,
       },
       highlights: ['at', 'address', 'email'],
+      // Found by the person or by the address typed, through `user`.
+      searchLabel: 'Search by person or address',
+      // "What happened last night" is one pick.
+      timeRange: 'at',
+      // An entry is read and the next one after it: beside the feed, not on a
+      // page of its own (`?event=<id>`).
+      inspect: 'event',
     },
     mapping: {
       table: JOURNAL_TABLE,
       selectFields: ['id: event_id', 'event_id', 'at', 'kind', 'user_id', 'email', 'client_id', 'key_id', 'address', 'detail'],
+      derive: (row) => ({ reason: refusalOf(row) }),
       updatableFields: [],
       pkType: 'bigint',
       pkField: 'event_id',
@@ -544,6 +618,8 @@ function journalResource(): StandResource {
         address: f.string({ system: true, label: 'From' }),
         client_id: f.string({ system: true, label: 'Application', meta: { kind: 'id' } }),
         key_id: f.string({ system: true, label: 'Access key', meta: { kind: 'id' } }),
+        // A refused sign-in's reason in words, from `detail`.
+        reason: f.string({ system: true, label: 'Why' }),
         detail: f.string({ system: true, label: 'Details' }),
       }),
       views: {
@@ -551,6 +627,109 @@ function journalResource(): StandResource {
           columns: ['user_id', 'kind', 'email', 'address', 'at'],
           requiredColumns: ['user_id', 'at'],
           searchField: 'email',
+          search: (query: string) => searchEvents(query),
+        },
+      },
+    }),
+  };
+}
+
+const KEYS_TABLE = 'donat_auth_key';
+
+/** A key row as `keyStatus` reads one (the account page's own list is camel-cased). */
+function asKey(record: Record<string, unknown>) {
+  const text = (value: unknown) => (typeof value === 'string' && value !== '' ? value : null);
+  return {
+    id: String(record.key_id ?? record.id ?? ''),
+    name: String(record.name ?? ''),
+    createdAt: text(record.created_at),
+    expiresAt: text(record.expires_at),
+    lastUsedAt: text(record.last_used_at),
+    revokeAt: text(record.revoke_at),
+  };
+}
+
+/**
+ * A key's state as the account page says it (`keyStatus`): Active, Expires in
+ * N days, Stops <when> (a replaced key's grace), Expired, Revoked.
+ */
+export function keyState(record: Record<string, unknown>, now: number = Date.now()): { label: string; tone: StatusTone } {
+  const status = keyStatus(asKey(record), now);
+  switch (status.kind) {
+    case 'revoked':
+      return { label: 'Revoked', tone: 'neutral' };
+    case 'expired':
+      return { label: 'Expired', tone: 'negative' };
+    case 'ending':
+      return { label: `Stops ${formatWhen(status.at)}`, tone: 'waiting' };
+    case 'expiring':
+      return { label: expiresInLabel(status.days), tone: 'waiting' };
+    default:
+      return { label: 'Active', tone: 'positive' };
+  }
+}
+
+/**
+ * The access keys each person issued (`donat.auth_key`, ADR api-surfaces/023),
+ * as the operator reads them (deploy/metadata's donat_auth_key.yaml): which
+ * programs act as whom, until when, and when each was last used. Read-only —
+ * the table grants the operator nothing else. A person issues, replaces and
+ * revokes their own keys on their account page; a service account's key comes
+ * from `donat auth key` at deploy time. Whether an operator may end someone
+ * else's key is an open decision, and is not offered here.
+ *
+ * `user_id` is a relation to the people, so a person's page lists their keys.
+ */
+function keysResource(): StandResource {
+  return {
+    name: 'keys',
+    nav: 'Access',
+    presentation: {
+      description:
+        'The access keys people issued for programs that act as them: until when each works, and when it was last used. A key itself is never stored.',
+      emptyDescription:
+        'A person issues a key on their account page; a service account’s key is made with `donat auth key` at deploy time.',
+      title: 'name',
+      status: { label: 'Status', of: (record) => keyState(record) },
+      highlights: ['expires_at', 'last_used_at', 'created_at'],
+      related: {
+        columns: ['name', 'created_at', 'expires_at', 'last_used_at'],
+        note: 'Keys are issued by the person on their account page, or for a service account with `donat auth key` at deploy time.',
+      },
+      ended: (record) => keyEnded(keyStatus(asKey(record))),
+    },
+    mapping: {
+      table: KEYS_TABLE,
+      selectFields: ['id: key_id', 'key_id', 'user_id', 'name', 'user_role', 'created_at', 'expires_at', 'last_used_at', 'revoke_at'],
+      updatableFields: [],
+      pkType: 'uuid',
+      pkField: 'key_id',
+      aggregate: false,
+      orderByField: 'created_at',
+    },
+    definition: defineResource('keys', {
+      basePath: '/keys',
+      label: { single: 'Access key', plural: 'Access keys' },
+      data: { idField: 'key_id' },
+      displayField: 'name',
+      operations: { create: false, edit: false, delete: false },
+      fields: (f) => ({
+        name: f.string({ system: true, label: 'Name' }),
+        user_id: f.relation({ to: 'users', system: true, label: 'Person' }),
+        user_role: f.string({ system: true, label: 'Acts as' }),
+        created_at: f.dateTime({ system: true, label: 'Created' }),
+        expires_at: f.dateTime({ system: true, label: 'Works until' }),
+        last_used_at: f.dateTime({ system: true, label: 'Last used' }),
+        // Null while it works; a time to come is a replaced key's grace.
+        revoke_at: f.dateTime({ system: true, label: 'Revoked' }),
+        key_id: f.string({ system: true, label: 'Key ID', meta: { kind: 'id' } }),
+      }),
+      views: {
+        list: {
+          columns: ['name', 'user_id', 'user_role', 'created_at', 'expires_at', 'last_used_at'],
+          requiredColumns: ['name', 'expires_at'],
+          searchField: 'name',
+          sortTiebreaker: 'key_id',
         },
       },
     }),
@@ -558,12 +737,12 @@ function journalResource(): StandResource {
 }
 
 /**
- * The three screens, in the order somebody uses them: the person first, then
- * the invitation that lets them choose a password, then what happened since.
- * Users comes first for a second reason — an invitation's and an event's
- * `user_id` is a relation to it, and a relation resolves against a resource
- * that is already registered.
+ * The four screens, in the order somebody uses them: the person first, then
+ * the invitation that lets them choose a password, then what happened since,
+ * then the keys that act as them. Users comes first for a second reason — an
+ * invitation's, an event's and a key's `user_id` is a relation to it, and a
+ * relation resolves against a resource that is already registered.
  */
 export function peopleResources(): StandResource[] {
-  return [usersResource(), invitationsResource(), journalResource()];
+  return [usersResource(), invitationsResource(), journalResource(), keysResource()];
 }

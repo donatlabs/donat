@@ -1,0 +1,33 @@
+# Access keys: which keys each person issued, and whether they still work.
+#
+# A key's value is a signed session and is never stored (the migration that
+# made this table says so): a row is a name, an owner, the role it acts as and
+# four moments — made, expires, last used, revoked. There is nothing in it that
+# could be presented as a key, so reading it hands out nothing.
+#
+# `operator` reads every row for the same reason it sees every person: a key
+# acts as its person, and whoever answers for who can get in answers for what
+# acts as them. It reads and nothing more. A person issues, replaces and
+# revokes their own keys at `/auth/keys`, and a service account's key comes
+# from `donat auth key` at deploy time (ADR api-surfaces/023). Revoking there
+# also forgets the key on every replica and journals `key_revoked`; a write
+# granted here would do neither, so none is.
+#
+# `filter: {}` means every key. An application with tenants bounds it to the
+# operator's own tenant's people, as it does every other table.
+table:
+  name: auth_key
+  schema: donat
+select_permissions:
+  - role: operator
+    permission:
+      columns:
+        - key_id
+        - user_id
+        - name
+        - user_role
+        - created_at
+        - expires_at
+        - last_used_at
+        - revoke_at
+      filter: {}

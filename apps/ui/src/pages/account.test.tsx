@@ -42,7 +42,8 @@ function show(session: SessionState, routes: Record<string, Answer> = {}) {
     signOut,
   };
   // Inside the shell the account page has a stand and a router: its
-  // connected-accounts card asks `/mcp` which tools the role is given.
+  // connected-accounts card asks `/mcp` which tools the role is given, and
+  // an open key is in the address.
   forgetAgentTools();
   render(
     <AuthProvider transport={transport}>

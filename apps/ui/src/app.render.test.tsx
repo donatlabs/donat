@@ -526,7 +526,7 @@ describe('the panel', () => {
       const documents = fetchStub.mock.calls
         .filter((call) => String(call[0]) === '/v1/graphql')
         .map((call) => (JSON.parse(call[1]?.body as string) as { query: string }).query);
-      const list = documents.find((document) => document.includes('donat_auth_user('));
+      const list = documents.find((document) => document.includes('List_donat_auth_user'));
       expect(list).toContain(
         'id: user_id user_id user_email user_alias user_role tenant_id blocked created_at',
       );
