@@ -1,4 +1,5 @@
 import { evaluateVisible, humanizeKey, resourceKey, type ResourceDef } from '@refinest/core';
+import { formatWhen } from './format';
 
 /**
  * Reading a resource definition the way the screens need it.
@@ -9,8 +10,16 @@ import { evaluateVisible, humanizeKey, resourceKey, type ResourceDef } from '@re
  * declares another table gets the same list, record and form for free.
  */
 
-/** The value kinds a stand can declare, and so the kinds a screen renders. */
-export type FieldKind = 'string' | 'email' | 'number' | 'boolean' | 'dateTime' | 'relation';
+/**
+ * The value kinds a stand can declare, and so the kinds a screen renders.
+ *
+ * `id` and `secret` are text a person copies rather than reads, declared on a
+ * string field as `meta: { kind: 'id' }` / `meta: { kind: 'secret' }`: an id
+ * is drawn as an `IdValue` (monospace, cut by CSS, copied whole), a secret as
+ * a `SecretValue` (masked until revealed). An invitation's id is a secret —
+ * whoever holds it may set the account's password.
+ */
+export type FieldKind = 'string' | 'email' | 'number' | 'boolean' | 'dateTime' | 'relation' | 'id' | 'secret';
 
 /** Who may write a field: from a create form, an edit form, both, or neither. */
 export type WriteMode = 'both' | 'create' | 'update' | 'never';
@@ -26,6 +35,12 @@ export interface FieldMeta {
   write: WriteMode;
   /** The resource a relation points at. */
   to?: string;
+  /**
+   * A text field whose values are a known set, each put into words — an
+   * event's kind, an invitation's purpose. Declared as `meta: { options }`;
+   * the list offers a facet for it and every screen shows the words.
+   */
+  options?: Record<string, string>;
   /** Hides the field for a record or a form state it does not apply to. */
   isVisible: (values: Record<string, unknown> | undefined) => boolean;
   /** The field's own rule: a sentence when the value is refused, else null. */
@@ -37,7 +52,7 @@ interface RawField {
   label?: string;
   system?: boolean;
   visible?: unknown;
-  meta?: { to?: unknown };
+  meta?: { to?: unknown; kind?: unknown; options?: unknown };
   opts?: {
     description?: unknown;
     required?: unknown;
@@ -50,7 +65,24 @@ interface RawField {
 const KINDS: readonly FieldKind[] = ['string', 'email', 'number', 'boolean', 'dateTime', 'relation'];
 
 function kindOf(raw: RawField): FieldKind {
+  // A string declared to be an identifier or a secret.
+  if (raw.kind === 'string' && (raw.meta?.kind === 'id' || raw.meta?.kind === 'secret')) return raw.meta.kind;
   return (KINDS as readonly string[]).includes(raw.kind ?? '') ? (raw.kind as FieldKind) : 'string';
+}
+
+function optionsOf(raw: RawField): Record<string, string> | undefined {
+  const options = raw.meta?.options;
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return undefined;
+  const entries = Object.entries(options as Record<string, unknown>).filter(
+    (entry): entry is [string, string] => typeof entry[1] === 'string',
+  );
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+/** A value of a field with declared options, in words; the value itself when it is not one of them. */
+export function optionLabel(field: Pick<FieldMeta, 'options'>, value: unknown): string {
+  const text = value === undefined || value === null ? '' : String(value);
+  return field.options?.[text] ?? text;
 }
 
 function writeOf(raw: RawField): WriteMode {
@@ -70,6 +102,7 @@ export function fieldMeta(name: string, raw: RawField): FieldMeta {
     system: raw.system === true,
     write: writeOf(raw),
     to,
+    options: optionsOf(raw),
     isVisible: (values) =>
       raw.visible === undefined
         ? true
@@ -109,12 +142,20 @@ export function pluralLabel(def: ResourceDef | undefined, fallback: string): str
   return def?.label?.plural ?? humanizeKey(fallback);
 }
 
-/** What a record is called: its display field, else its id. */
+/**
+ * What a record is called: its display field, else its id — never a field
+ * declared `secret`. An invitation's id is the secret that sets a password;
+ * a name ends up in labels, tooltips and dialogs, so a secret one is no
+ * name at all (`''`), and the caller says what the record is instead.
+ */
 export function recordName(record: Record<string, unknown> | undefined, def: ResourceDef | undefined): string {
   if (!record) return '';
+  const fields = fieldsOf(def);
+  const secret = (name: string) => fields.some((meta) => meta.name === name && meta.kind === 'secret');
   const field = def?.displayField;
-  const value = field ? record[field] : undefined;
+  const value = field && !secret(field) ? record[field] : undefined;
   if (value !== undefined && value !== null && value !== '') return String(value);
+  if (secret(keyField(def)?.name ?? 'id') || secret('id')) return '';
   return record.id === undefined || record.id === null ? '' : String(record.id);
 }
 
@@ -129,21 +170,22 @@ export function isEmpty(value: unknown): boolean {
   return value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
 }
 
-const dateTimeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-
-/** A timestamp as a person reads it, or the raw text when it does not parse. */
+/**
+ * A timestamp as a person reads it, or the raw text when it does not parse:
+ * the panel's one policy (`format.ts`).
+ */
 export function formatDateTime(value: unknown): string {
   if (isEmpty(value)) return '';
-  const date = new Date(String(value));
-  return Number.isNaN(date.getTime()) ? String(value) : dateTimeFormat.format(date);
+  return formatWhen(value, 'datetime');
 }
 
-const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
-const timeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
-
-/** A timestamp split for a tile: the date large, the time under it. */
-export function splitDateTime(value: unknown): { date: string; time: string } | undefined {
-  if (isEmpty(value)) return undefined;
-  const at = new Date(String(value));
-  return Number.isNaN(at.getTime()) ? undefined : { date: dateFormat.format(at), time: timeFormat.format(at) };
+/**
+ * The field a record's key is read from — the definition's `data.idField`,
+ * else `id` — when the resource declares it. Its kind says whether the key
+ * may be offered to copy (`id`) or must stay masked (`secret`).
+ */
+export function keyField(def: ResourceDef | undefined): FieldMeta | undefined {
+  const name = (def as { data?: { idField?: unknown } } | undefined)?.data?.idField;
+  const key = typeof name === 'string' ? name : 'id';
+  return fieldsOf(def).find((field) => field.name === key);
 }

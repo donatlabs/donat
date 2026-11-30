@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
+import { FormError } from '@/components/auth-card';
 import { RelationPicker } from './relation';
 import { FieldValue } from './field-value';
 import { failureMessage } from './notify';
@@ -177,11 +178,8 @@ export function ResourceForm({
       )}
     </FieldGroup>
   );
-  const error = (
-    <p role="alert" className="text-sm font-medium text-destructive empty:hidden" data-testid="form-error">
-      {formError}
-    </p>
-  );
+  // A refusal is said the one way the panel says one (FormError).
+  const error = <FormError testId="form-error">{formError}</FormError>;
   const buttons = (
     <>
       <Button type="button" variant="outline" onClick={onCancel} disabled={submitting}>
@@ -326,9 +324,18 @@ function FieldInput({
       <Input
         id={id}
         name={field.name}
-        type={field.kind === 'email' ? 'email' : field.kind === 'number' ? 'number' : 'text'}
+        type={
+          field.kind === 'email'
+            ? 'email'
+            : field.kind === 'number'
+              ? 'number'
+              : field.kind === 'secret'
+                ? 'password'
+                : 'text'
+        }
         inputMode={field.kind === 'number' ? 'decimal' : undefined}
-        autoComplete={field.kind === 'email' ? 'off' : undefined}
+        autoComplete={field.kind === 'email' || field.kind === 'secret' ? 'off' : undefined}
+        spellCheck={field.kind === 'id' || field.kind === 'secret' ? false : undefined}
         value={value === undefined || value === null ? '' : String(value)}
         onChange={(event) =>
           onChange(

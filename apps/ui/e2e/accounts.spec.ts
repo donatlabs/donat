@@ -40,7 +40,7 @@ test('somebody made and invited from the panel chooses a password at the link an
     const theirs = await other.newPage();
     await theirs.goto(invitation.path);
     // Whose account it is, before anything is asked for.
-    await expect(theirs.getByTestId('invitation-email')).toHaveText(email, { timeout: 30_000 });
+    await expect(theirs.getByTestId('invitation-email')).toHaveValue(email, { timeout: 30_000 });
     await theirs.getByTestId('invitation-name').fill('E2E Invited');
     await theirs.getByTestId('invitation-password').fill(SCRATCH_PASSWORD);
     await theirs.getByTestId('invitation-submit').click();
@@ -156,7 +156,8 @@ test('blocking somebody ends the session they hold, and keeps them out', async (
     await page.goto(`/users/${encodeURIComponent(person.id)}/edit`);
     await page.getByLabel(/^blocked/i).first().check();
     await page.getByRole('button', { name: /^save$/i }).first().click();
-    await expect(page).toHaveURL(/\/users$/, { timeout: 30_000 });
+    // Saving returns to the record that was changed.
+    await expect(page).toHaveURL(new RegExp(`/users/${encodeURIComponent(person.id)}$`), { timeout: 30_000 });
 
     // The engine checks a session against its row, and remembers the answer
     // for a few seconds — so this is waited for, not slept through.
@@ -189,11 +190,13 @@ test('a password changed on the account screen is the only one that signs in aft
     await expect(person.theirs.getByTestId('account-email')).toHaveText(person.email);
 
     // The wrong current password changes nothing, and says which one was wrong.
+    // settings-9: the card opens on asking.
+    await person.theirs.getByTestId('account-change-password').click();
     await person.theirs.getByTestId('account-current-password').fill('not the current one');
     await person.theirs.getByTestId('account-new-password').fill(next);
     await person.theirs.getByTestId('account-repeat-password').fill(next);
     await person.theirs.getByTestId('account-save-password').click();
-    await expect(person.theirs.getByTestId('account-error')).toHaveText(
+    await expect(person.theirs.getByTestId('account-current-password-error')).toHaveText(
       'The current password is wrong.',
     );
 
@@ -216,7 +219,7 @@ test('a password changed on the account screen is the only one that signs in aft
     await fresh.getByTestId('login-email').fill(person.email);
     await fresh.getByTestId('login-password').fill(SCRATCH_PASSWORD);
     await fresh.getByTestId('login-submit').click();
-    await expect(fresh.getByTestId('login-error')).toContainText(
+    await expect(fresh.getByTestId('login-password-error')).toContainText(
       /email address or the password is wrong/i,
     );
     await signIn(fresh, person.email, next);
@@ -275,7 +278,7 @@ test('a forgotten password is replaced at a link asked for from the sign-in scre
     expect(found.links).toHaveLength(1);
 
     await forgot.goto(`/invitation/${found.links[0].id}`);
-    await expect(forgot.getByTestId('invitation-email')).toHaveText(person.email, {
+    await expect(forgot.getByTestId('invitation-email')).toHaveValue(person.email, {
       timeout: 30_000,
     });
     await expect(forgot.getByText('Choose a new password')).toBeVisible();
@@ -291,7 +294,7 @@ test('a forgotten password is replaced at a link asked for from the sign-in scre
     await person.theirs.getByTestId('login-email').fill(person.email);
     await person.theirs.getByTestId('login-password').fill(SCRATCH_PASSWORD);
     await person.theirs.getByTestId('login-submit').click();
-    await expect(person.theirs.getByTestId('login-error')).toContainText(
+    await expect(person.theirs.getByTestId('login-password-error')).toContainText(
       /email address or the password is wrong/i,
     );
     await signIn(person.theirs, person.email, next);
@@ -338,6 +341,8 @@ test('signing out everywhere signs the other browser out too', async ({ page, br
 
     await person.theirs.goto('/account');
     await person.theirs.getByTestId('account-sign-out-everywhere').click();
+    // It asks first, naming what ends.
+    await person.theirs.getByRole('alertdialog').getByRole('button', { name: 'Sign out everywhere' }).click();
     await person.theirs.waitForURL(/\/login/, { timeout: 30_000 });
 
     await elsewhere.goto('/users');

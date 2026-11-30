@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useState, type ReactElement } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { Link, useLocation } from 'react-router';
-import { UsersRoundIcon } from 'lucide-react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { UsersRoundIcon, type LucideIcon } from 'lucide-react';
 import {
   CodeBlock,
   CodeBlockActions,
@@ -23,16 +22,21 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { useAuth } from '@/auth/auth-context';
 import { GRAPHQL_URL } from '@/env';
 import { USERS_TABLE } from '@/stands/people';
-import { Page, PageHeader } from './page';
-import { StatusBadge } from './presentation';
+import { formatNumber } from './format';
+import { CopyableValue } from './ids';
+import { Page, PageHeader, SectionCard } from './page';
+import { StatusBadge, YesNoBadge } from './presentation';
+import { useRefreshable } from './refresh';
 import { ErrorState, RetryButton } from './states';
 
 /**
  * Provisioning: whether an identity provider may create, change and remove
  * this deployment's people over SCIM 2.0 (ADR api-surfaces/032), where it
  * sends them, and what it may do. Built from the webhooks settings block
- * (settings-11): the header, the endpoint card with its URL to copy and its
- * status, the table of what is served, and the code blocks that set it up.
+ * (settings-11), its right-hand column: the endpoint card (a ruled head with
+ * an On badge, the URL to copy, a description list of facts), the card
+ * tables of what is served and of the groups, and the code blocks that set
+ * it up — every card head through `SectionCard`.
  *
  * Read-only. Whether SCIM is served is `scim.yaml`, a deploy-time file; the
  * provider's key is issued by `donat auth key`. The screen reads the
@@ -142,11 +146,17 @@ type Counts =
 function useGroupCounts(groups: DeclaredGroup[]): Counts {
   const auth = useAuth();
   const [counts, setCounts] = useState<Counts>({ status: 'loading' });
+  const [attempt, setAttempt] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const quiet = useRef(false);
   const key = groups.map((group) => group.role).join('\n');
   useEffect(() => {
+    const keep = quiet.current;
+    quiet.current = false;
     if (groups.length === 0) return;
     let live = true;
-    setCounts({ status: 'loading' });
+    setRefreshing(keep);
+    if (!keep) setCounts({ status: 'loading' });
     const request = auth.authorize();
     fetch(GRAPHQL_URL, {
       method: 'POST',
@@ -157,20 +167,28 @@ function useGroupCounts(groups: DeclaredGroup[]): Counts {
       .then(async (response) => {
         const body = (await response.json()) as { data?: Record<string, unknown[]>; errors?: unknown[] };
         if (!live) return;
+        setRefreshing(false);
         if (!response.ok || body.errors?.length || !body.data) {
           return setCounts({ status: 'unreadable', reason: unreadableReason(body.errors) });
         }
         setCounts({ status: 'counted', counts: countsOf(body.data, groups.length) });
       })
       .catch(() => {
-        if (live) setCounts({ status: 'unreadable', reason: 'other' });
+        if (!live) return;
+        setRefreshing(false);
+        setCounts({ status: 'unreadable', reason: 'other' });
       });
     return () => {
       live = false;
     };
     // `key` stands for the groups: a new array of the same groups is no change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [auth, key]);
+  }, [auth, key, attempt]);
+  const refresh = useCallback(() => {
+    quiet.current = true;
+    setAttempt((n) => n + 1);
+  }, []);
+  useRefreshable(refresh, (groups.length > 0 && counts.status === 'loading') || refreshing);
   return counts;
 }
 
@@ -189,27 +207,44 @@ role: provisioner        # the role the provider's access key is issued for
 export const KEY_COMMAND =
   'donat auth user --email scim@example.com --role provisioner\ndonat auth key --email scim@example.com --name identity-provider';
 
+async function readConfig(): Promise<Config> {
+  try {
+    const response = await fetch('/scim/v2/ServiceProviderConfig', { headers: { accept: 'application/scim+json' } });
+    if (response.status === 404) return { status: 'off' };
+    if (!response.ok) return { status: 'failed', message: `The engine answered ${response.status}.` };
+    return { status: 'on', config: (await response.json()) as ServiceProviderConfig };
+  } catch (error: unknown) {
+    return { status: 'failed', message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 function useServiceProviderConfig(): Config & { reload: () => void } {
   const [state, setState] = useState<Config>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const quiet = useRef(false);
   useEffect(() => {
     let live = true;
-    setState({ status: 'loading' });
-    fetch('/scim/v2/ServiceProviderConfig', { headers: { accept: 'application/scim+json' } })
-      .then(async (response) => {
-        if (!live) return;
-        if (response.status === 404) return setState({ status: 'off' });
-        if (!response.ok) return setState({ status: 'failed', message: `The engine answered ${response.status}.` });
-        setState({ status: 'on', config: (await response.json()) as ServiceProviderConfig });
-      })
-      .catch((error: unknown) => {
-        if (live) setState({ status: 'failed', message: error instanceof Error ? error.message : String(error) });
-      });
+    const keep = quiet.current;
+    quiet.current = false;
+    setRefreshing(keep);
+    if (!keep) setState({ status: 'loading' });
+    void readConfig().then((next) => {
+      if (!live) return;
+      setState(next);
+      setRefreshing(false);
+    });
     return () => {
       live = false;
     };
   }, [attempt]);
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  // The header's Refresh reads it again, keeping the screen until it has.
+  const refresh = useCallback(() => {
+    quiet.current = true;
+    setAttempt((n) => n + 1);
+  }, []);
+  useRefreshable(refresh, state.status === 'loading' || refreshing);
   return { ...state, reload };
 }
 
@@ -217,7 +252,7 @@ export function ProvisioningScreen(): ReactElement {
   const config = useServiceProviderConfig();
   const endpoint = `${window.location.origin}/scim/v2`;
   return (
-    <Page className="mx-auto w-full max-w-6xl" testId="provisioning">
+    <Page testId="provisioning">
       <PageHeader title={TITLE} description={DESCRIPTION} />
       {config.status === 'failed' ? (
         <ErrorState
@@ -228,82 +263,108 @@ export function ProvisioningScreen(): ReactElement {
       ) : config.status === 'loading' ? (
         <div className="flex flex-col gap-3 rounded-xl border p-4" aria-busy="true">
           <Skeleton className="h-6 w-48" />
-          <Skeleton className="h-10 w-full" />
+          <Skeleton className="h-4 w-72" />
+          <Skeleton className="h-16 w-full" />
         </div>
       ) : (
-        <div className="grid items-start gap-6 lg:grid-cols-[20rem_minmax(0,1fr)]">
-          <Card className="gap-0 py-0" data-testid="provisioning-endpoint">
-            <h2 className="mb-0 flex items-center justify-between gap-2 border-b px-4 py-3 text-sm heading-xs">
-              SCIM endpoint
-              {config.status === 'on' ? (
-                <StatusBadge label="On" tone="positive" />
-              ) : (
-                <StatusBadge label="Off" tone="neutral" />
-              )}
-            </h2>
-            <div className="flex flex-col gap-3 p-4">
-              {config.status === 'on' ? (
-                <>
-                  <CodeBlock size="sm">
-                    <CodeBlockHeader>
-                      <CodeBlockTitle>Tenant URL</CodeBlockTitle>
-                      <CodeBlockActions>
-                        <CodeBlockCopyButton value={endpoint} />
-                      </CodeBlockActions>
-                    </CodeBlockHeader>
-                    <CodeBlockContent data-testid="provisioning-url">{endpoint}</CodeBlockContent>
-                  </CodeBlock>
-                  <p className="text-xs text-pretty text-muted-foreground">
-                    Give your provider this URL and an access key issued for the provisioning role. Its people
-                    appear under Users; one it deactivates is blocked and signed out at once.
-                  </p>
-                </>
-              ) : (
-                <p className="text-sm text-pretty text-muted-foreground" data-testid="provisioning-off">
-                  This deployment declares no <code className="font-mono text-xs">scim.yaml</code>, so no provider
-                  can reach its people. Add the file and a key, as shown here, and deploy.
-                </p>
-              )}
-            </div>
-          </Card>
-
-          <div className="flex min-w-0 flex-col gap-6">
-            {config.status === 'on' ? <Served config={config.config} /> : null}
-            {config.status === 'on' ? <Groups groups={declaredGroups(config.config)} /> : null}
-            <Card>
-              <CardHeader>
-                <CardTitle>Set it up</CardTitle>
-                <CardDescription>
-                  Both steps are made at deploy time: the declaration with the metadata, the key by whoever runs the
-                  deployment. Grant the role its permissions on the users table like any other table’s, and
-                  bound them to the people it manages: never an operator’s row.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="flex flex-col gap-4">
-                <CodeBlock>
-                  <CodeBlockHeader>
-                    <CodeBlockTitle>scim.yaml</CodeBlockTitle>
-                    <CodeBlockActions>
-                      <CodeBlockCopyButton value={SCIM_YAML} />
-                    </CodeBlockActions>
-                  </CodeBlockHeader>
-                  <CodeBlockContent>{SCIM_YAML}</CodeBlockContent>
-                </CodeBlock>
-                <CodeBlock>
-                  <CodeBlockHeader>
-                    <CodeBlockTitle>The provider’s access key</CodeBlockTitle>
-                    <CodeBlockActions>
-                      <CodeBlockCopyButton value={KEY_COMMAND} />
-                    </CodeBlockActions>
-                  </CodeBlockHeader>
-                  <CodeBlockContent>{KEY_COMMAND}</CodeBlockContent>
-                </CodeBlock>
-              </CardContent>
-            </Card>
-          </div>
+        <div className="flex flex-col gap-6">
+          <Endpoint config={config.status === 'on' ? config.config : undefined} endpoint={endpoint} />
+          {config.status === 'on' ? <Served config={config.config} /> : null}
+          {config.status === 'on' ? <Groups groups={declaredGroups(config.config)} /> : null}
+          <SetUp />
         </div>
       )}
     </Page>
+  );
+}
+
+/**
+ * Where the provider sends people, and whether it may: settings-11's
+ * endpoint card — a ruled head with the title and an On badge, the URL on one
+ * monospace line to copy, then the endpoint's facts as a description list.
+ */
+function Endpoint({ config, endpoint }: { config?: ServiceProviderConfig; endpoint: string }): ReactElement {
+  if (!config) {
+    return (
+      <SectionCard
+        title="SCIM endpoint"
+        badge={<StatusBadge label="Off" tone="neutral" />}
+        description={
+          <span data-testid="provisioning-off">
+            This deployment declares no <code className="font-mono text-xs">scim.yaml</code>, so no provider can reach
+            its people. Add the file and a key, as shown below, and deploy.
+          </span>
+        }
+        testId="provisioning-endpoint"
+      />
+    );
+  }
+  const groups = config[GROUPS_EXTENSION]?.groups;
+  const facts: { label: string; value: string }[] = [
+    { label: 'Signs in with', value: 'An access key issued for the provisioning role' },
+    {
+      label: 'Finds people',
+      value: config.filter?.supported
+        ? `By address or id, up to ${formatNumber(config.filter.maxResults ?? 0)} a page`
+        : 'Not served',
+    },
+    {
+      label: 'Groups',
+      value: groups?.supported ? `${formatNumber(declaredGroups(config).length)} declared` : 'Not served',
+    },
+    { label: 'Deactivating', value: 'Blocks the person and ends their sessions at once' },
+  ];
+  return (
+    <SectionCard
+      title="SCIM endpoint"
+      badge={<StatusBadge label="On" tone="positive" />}
+      description={<CopyableValue value={endpoint} label="tenant URL" testId="provisioning-url" />}
+      testId="provisioning-endpoint"
+    >
+      <dl className="grid gap-x-6 gap-y-4 text-sm sm:grid-cols-[9rem_minmax(0,1fr)]">
+        {facts.map((fact) => (
+          <Fragment key={fact.label}>
+            <dt className="text-muted-foreground">{fact.label}</dt>
+            <dd className="-mt-3 min-w-0 sm:mt-0">{fact.value}</dd>
+          </Fragment>
+        ))}
+      </dl>
+      <p className="mt-4 text-xs text-pretty text-muted-foreground">
+        Give your provider this URL and an access key issued for the provisioning role. Its people appear under Users;
+        one it deactivates is blocked and signed out at once.
+      </p>
+    </SectionCard>
+  );
+}
+
+/** How it is set up: the declaration and the key, both made at deploy time. */
+function SetUp(): ReactElement {
+  return (
+    <SectionCard
+      title="Set it up"
+      description="Both steps are made at deploy time: the declaration with the metadata, the key by whoever runs the deployment. Grant the role its permissions on the users table like any other table’s, and bound them to the people it manages: never an operator’s row."
+    >
+      <div className="flex flex-col gap-4">
+        <CodeBlock>
+          <CodeBlockHeader>
+            <CodeBlockTitle>scim.yaml</CodeBlockTitle>
+            <CodeBlockActions>
+              <CodeBlockCopyButton value={SCIM_YAML} />
+            </CodeBlockActions>
+          </CodeBlockHeader>
+          <CodeBlockContent>{SCIM_YAML}</CodeBlockContent>
+        </CodeBlock>
+        <CodeBlock>
+          <CodeBlockHeader>
+            <CodeBlockTitle>The provider’s access key</CodeBlockTitle>
+            <CodeBlockActions>
+              <CodeBlockCopyButton value={KEY_COMMAND} />
+            </CodeBlockActions>
+          </CodeBlockHeader>
+          <CodeBlockContent>{KEY_COMMAND}</CodeBlockContent>
+        </CodeBlock>
+      </div>
+    </SectionCard>
   );
 }
 
@@ -320,7 +381,7 @@ function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
     { what: 'Remove', detail: 'Under the role’s delete permission.', served: true },
     {
       what: 'Find by address',
-      detail: `userName eq and id eq, up to ${config.filter?.maxResults ?? 0} a page.`,
+      detail: `userName eq and id eq, up to ${formatNumber(config.filter?.maxResults ?? 0)} a page.`,
       served: config.filter?.supported ?? false,
     },
     { what: 'Set passwords', detail: 'People sign in by single sign-on or an invitation.', served: config.changePassword?.supported ?? false },
@@ -332,44 +393,46 @@ function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
     { what: 'Bulk', detail: 'Not served.', served: config.bulk?.supported ?? false },
   ];
   return (
-    <Card className="gap-0 py-0">
-      <h2 className="mb-0 border-b px-4 py-3 text-sm heading-xs">What your provider can do</h2>
+    <SectionCard title="What your provider can do" flush>
       <Table data-testid="provisioning-served">
         <TableHeader>
           <TableRow className="hover:bg-transparent">
-            <TableHead className="pl-4">Operation</TableHead>
-            <TableHead className="hidden sm:table-cell">How</TableHead>
-            <TableHead className="pr-4 text-right">Served</TableHead>
+            <TableHead className="pl-4 text-muted-foreground">Operation</TableHead>
+            <TableHead className="hidden text-muted-foreground sm:table-cell">How</TableHead>
+            <TableHead className="pr-4 text-right text-muted-foreground">Served</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {rows.map((row) => (
             <TableRow key={row.what}>
-              <TableCell className="pl-4 font-medium whitespace-normal">{row.what}</TableCell>
+              <TableCell className="pl-4 whitespace-normal">
+                <span className="font-medium">{row.what}</span>
+                {/* On a phone the "How" column is gone; its sentence sits under the name. */}
+                <span className="block text-xs text-muted-foreground sm:hidden">{row.detail}</span>
+              </TableCell>
               <TableCell className="hidden whitespace-normal text-muted-foreground sm:table-cell">{row.detail}</TableCell>
               <TableCell className="pr-4 text-right">
-                <StatusBadge label={row.served ? 'Yes' : 'No'} tone={row.served ? 'positive' : 'neutral'} />
+                <YesNoBadge value={row.served} />
               </TableCell>
             </TableRow>
           ))}
         </TableBody>
       </Table>
-    </Card>
+    </SectionCard>
   );
 }
 
 /**
  * The groups `scim.yaml` declares, each the role it gives and how many people
- * have that role — the same titled table section of the settings-11 block as
- * what the provider may do.
+ * have that role — the same settings-11 card table as what the provider may do.
  */
 function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
   const counts = useGroupCounts(groups);
   const count = (index: number): string => {
     if (counts.status !== 'counted') return '—';
     const { n, capped } = counts.counts[index] ?? { n: 0, capped: false };
-    if (n > COUNT_LIMIT) return `${COUNT_LIMIT.toLocaleString()}+`;
-    return capped ? `at least ${n.toLocaleString()}` : String(n);
+    if (n > COUNT_LIMIT) return `${formatNumber(COUNT_LIMIT)}+`;
+    return capped ? `at least ${formatNumber(n)}` : formatNumber(n);
   };
   const note =
     counts.status !== 'unreadable'
@@ -379,46 +442,49 @@ function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
         : counts.reason === 'table'
           ? 'Your role cannot read the users table, so how many people each group has is not shown.'
           : 'How many people each group has could not be read.';
-  return (
-    <Card className="gap-0 py-0" data-testid="provisioning-groups">
-      <h2 className="mb-0 border-b px-4 py-3 text-sm heading-xs">Groups</h2>
-      {groups.length === 0 ? (
-        <p className="p-4 text-sm text-pretty text-muted-foreground" data-testid="provisioning-no-groups">
+  if (groups.length === 0) {
+    return (
+      <SectionCard title="Groups" testId="provisioning-groups">
+        <p className="text-sm text-pretty text-muted-foreground" data-testid="provisioning-no-groups">
           No groups are declared, so your provider cannot give anybody a role. Map the directory’s groups to roles under{' '}
           <code className="font-mono text-xs">groups:</code> in <code className="font-mono text-xs">scim.yaml</code>.
         </p>
-      ) : (
-        <>
-          <Table data-testid="provisioning-groups-table">
-            <TableHeader>
-              <TableRow className="hover:bg-transparent">
-                <TableHead className="pl-4">Group</TableHead>
-                <TableHead>Role</TableHead>
-                <TableHead className="pr-4 text-right">People</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {groups.map((group, index) => (
-                <TableRow key={group.role}>
-                  <TableCell className="pl-4 font-medium whitespace-normal">{group.displayName}</TableCell>
-                  <TableCell>
-                    <code className="font-mono text-xs">{group.role}</code>
-                  </TableCell>
-                  <TableCell className="pr-4 text-right tabular-nums">
-                    {counts.status === 'loading' ? <Skeleton className="ml-auto h-4 w-8" /> : count(index)}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          <p className="border-t px-4 py-3 text-xs text-pretty text-muted-foreground">
-            {note}
-          </p>
-        </>
-      )}
-    </Card>
+      </SectionCard>
+    );
+  }
+  return (
+    <SectionCard title="Groups" flush testId="provisioning-groups">
+      <Table data-testid="provisioning-groups-table">
+        <TableHeader>
+          <TableRow className="hover:bg-transparent">
+            <TableHead className="pl-4 text-muted-foreground">Group</TableHead>
+            <TableHead className="text-muted-foreground">Role</TableHead>
+            <TableHead className="pr-4 text-right text-muted-foreground">People</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {groups.map((group, index) => (
+            <TableRow key={group.role}>
+              <TableCell className="pl-4 font-medium whitespace-normal">{group.displayName}</TableCell>
+              <TableCell>
+                <code className="font-mono text-xs">{group.role}</code>
+              </TableCell>
+              <TableCell className="pr-4 text-right tabular-nums">
+                {counts.status === 'loading' ? <Skeleton className="ml-auto h-4 w-8" /> : count(index)}
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+      <p className="border-t px-4 py-3 text-xs text-pretty text-muted-foreground">{note}</p>
+    </SectionCard>
   );
 }
+
+/** The settings screens, as the sidebar and the breadcrumbs name them. */
+export const SETTINGS_SCREENS: { path: string; label: string; icon: LucideIcon }[] = [
+  { path: '/settings/provisioning', label: TITLE, icon: UsersRoundIcon },
+];
 
 /** The sidebar's Settings group: the deployment-wide screens anyone signed in may read. */
 export function SettingsNav(): ReactElement {
@@ -428,16 +494,22 @@ export function SettingsNav(): ReactElement {
       <SidebarGroupLabel>Settings</SidebarGroupLabel>
       <SidebarGroupContent>
         <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              isActive={pathname === '/settings/provisioning'}
-              tooltip={TITLE}
-              render={<Link to="/settings/provisioning" />}
-            >
-              <UsersRoundIcon />
-              <span>{TITLE}</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
+          {SETTINGS_SCREENS.map((screen) => {
+            const Icon = screen.icon;
+            return (
+              <SidebarMenuItem key={screen.path}>
+                <SidebarMenuButton
+                  isActive={pathname === screen.path}
+                  aria-current={pathname === screen.path ? 'page' : undefined}
+                  tooltip={screen.label}
+                  render={<Link to={screen.path} />}
+                >
+                  <Icon />
+                  <span>{screen.label}</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            );
+          })}
         </SidebarMenu>
       </SidebarGroupContent>
     </SidebarGroup>

@@ -1,56 +1,58 @@
-import { useState, type ReactElement } from 'react';
+import { useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
-import { useApp, useDeleteOne, useList, useOne, useVisibilityCtx } from '@refinest/react';
-import { DatabaseIcon, EllipsisIcon, PencilIcon, PlusIcon, Trash2Icon } from 'lucide-react';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { serializeResourceState, useApp, useList, useOne, useVisibilityCtx } from '@refinest/react';
+import { ChevronRightIcon, DatabaseIcon, EllipsisIcon, FileQuestionIcon, InboxIcon, PencilIcon, PlusIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card';
 import {
-  Card,
-  CardAction,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { ActionButton, ActionMenuItem, itemActions } from './actions';
+import type { ListFilter } from '../stands/types';
+import {
+  ActionButton,
+  ActionMenuItem,
+  CopyIdMenuItem,
+  DeleteMenuItem,
+  DeleteRecordsDialog,
+  copyIdLabel,
+  itemActions,
+} from './actions';
 import { FieldValue } from './field-value';
+import { IdValue, Unbroken } from './ids';
 import { ButtonLink } from './link';
-import { failureMessage, notify } from './notify';
-import { Page } from './page';
+import { failureMessage } from './notify';
+import { Page, SectionCard } from './page';
 import { RecordFormDialog } from './record-dialog';
-import { RecordAvatar, StatusBadge, recordTitles, usePresentation } from './presentation';
+import { RecordAvatar, StatusBadge, recordTitles, titleRelation, usePresentation } from './presentation';
 import {
   canDo,
   fieldsOf,
-  formatDateTime,
+  keyField,
   listColumns,
   pluralLabel,
   singularLabel,
-  splitDateTime,
   type FieldMeta,
 } from './resource-meta';
-import { ErrorState, LoadingState, RetryButton } from './states';
+import { ErrorState, RetryButton } from './states';
+import { When } from './when';
 
 /**
  * One record, on the "Donat" record view block (view-4): a header with the
- * record's mark, name, state and actions; line tabs — an overview and one per
- * resource that points at this one; summary cards; and the record's details
- * in a column on the right (a tab of their own on a narrow screen).
+ * record's mark, name, state and actions — the main ones as buttons that
+ * share a phone's width, the rest (Copy ID, Delete) under a More menu; line
+ * tabs — an overview and one per resource that points at this one; summary
+ * cards; and the record's details in a column on the right, which is a tab
+ * of its own on a narrow screen.
  *
  * The page never names a resource: which fields are tiles, what names a
  * record and what its state is come from the stand's presentation; which
@@ -65,11 +67,15 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const def = app.registry.get(resource);
   const query = useOne(resource, { id });
   const single = singularLabel(def, resource);
-  const listHref = `/${resource}`;
+  const listHref = hrefFor(app.registry, resource, { action: 'list' });
   const [tab, setTab] = useState('overview');
+  const [deleting, setDeleting] = useState(false);
 
-  if (query.isLoading) return <LoadingState />;
-  if (query.isError) {
+  if (query.isLoading) return <RecordSkeleton />;
+  // The data provider answers a key nothing has with `record-not-found`:
+  // that is "no such user", with a way back, not a failure to retry.
+  const missing = query.isError && (query.error as { code?: unknown } | null)?.code === 'record-not-found';
+  if (query.isError && !missing) {
     return (
       <Page>
         <ErrorState
@@ -84,14 +90,10 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   if (!record) {
     return (
       <Page>
-        <ErrorState
+        <NotFound
           title={`No such ${single.toLowerCase()}`}
-          description="It may have been deleted, or the link is wrong."
-          action={
-            <Button variant="outline" onClick={() => navigate(listHref)}>
-              Back to the list
-            </Button>
-          }
+          description="It may have been deleted, or the link is wrong — or your role may not see it."
+          back={{ to: listHref, label: `Back to ${pluralLabel(def, resource).toLowerCase()}` }}
         />
       </Page>
     );
@@ -101,40 +103,49 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const byName = new Map(fields.map((field) => [field.name, field]));
   const { title, subtitle } = recordTitles(record, def, presentation);
   const titleField = presentation.title ? byName.get(presentation.title) : undefined;
-  // A record named only by its id is titled by what it is; a UUID is not a
-  // heading anybody reads.
-  const titledById = title === String(record.id) && titleField?.kind !== 'relation';
+  const key = keyField(def);
+  // A record named only by its key is titled by what it is; a UUID is not a
+  // heading anybody reads — and a secret one is not printed at all.
+  const titledById = (title === '' || title === String(record.id)) && titleField?.kind !== 'relation';
   const heading = titledById ? single : title;
   const status = presentation.status?.of(record);
   const actions = itemActions(def, record, 'show', visibility);
+  // A record's header keeps the stand's pinned actions as buttons and the
+  // rest behind "…", so its title is not squeezed.
+  const unpinned = actions.filter((action) => !action.pinned);
   const highlights = (presentation.highlights ?? [])
     .map((name) => byName.get(name))
     .filter((field): field is FieldMeta => Boolean(field));
   const related = relatedResources(app.registry.list(), resource);
-  const editHref = hrefFor(app.registry, resource, { action: 'edit', id });
+  const editHref = canDo(def, 'edit') ? hrefFor(app.registry, resource, { action: 'edit', id }) : undefined;
+  const copyId = key?.kind === 'id';
+  const remove = canDo(def, 'delete');
+  const createdAt = byName.get('created_at')?.kind === 'dateTime' ? record.created_at : undefined;
+  // What the status badge in the header already says (a person's Blocked, an
+  // event's kind) is not a row of its own as well: `status.covers` names
+  // those fields for the list and the record alike. They stay in the form.
+  const covered = new Set(status ? (presentation.status?.covers ?? []) : []);
+  const detailFields = fields.filter((field) => !covered.has(field.name));
 
   const details = (
     <div className="flex flex-col gap-6">
       <div className="flex items-center justify-between gap-2">
         <h2 className="mb-0 text-sm text-foreground heading-xs">Details</h2>
-        {canDo(def, 'edit') ? (
-          <ButtonLink variant="ghost" size="sm" className="-mr-2.5" to={editHref}>
-            <PencilIcon data-icon="inline-start" />
-            Change
-          </ButtonLink>
+        {editHref ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={<ButtonLink variant="ghost" size="icon-sm" className="-mr-1.5" to={editHref} aria-label="Edit" />}
+            >
+              <PencilIcon />
+            </TooltipTrigger>
+            <TooltipContent>Edit</TooltipContent>
+          </Tooltip>
         ) : null}
       </div>
       <dl className="grid grid-cols-[6.5rem_1fr] gap-x-4 gap-y-3 text-sm">
-        {fields.map((field) =>
-          // A code the status puts into words (an event's kind); a yes/no
-          // field it covers (Blocked) still reads Yes or No.
-          status && field.kind === 'string' && presentation.status?.covers?.includes(field.name) ? (
-            // The field the status already says, said the same way.
-            <PropertyRow key={field.name} field={field} value={record[field.name]} said={status.label} />
-          ) : (
-            <PropertyRow key={field.name} field={field} value={record[field.name]} />
-          ),
-        )}
+        {detailFields.map((field) => (
+          <PropertyRow key={field.name} field={field} value={record[field.name]} />
+        ))}
       </dl>
     </div>
   );
@@ -155,56 +166,83 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="mb-0 heading-md break-words">
                   {titleField?.kind === 'relation' && record[titleField.name] != null && record[titleField.name] !== '' ? (
-                    <FieldValue field={titleField} value={record[titleField.name]} link={false} />
+                    <FieldValue field={titleField} value={record[titleField.name]} link={false} person={false} />
                   ) : (
                     heading
                   )}
                 </h1>
                 {status ? <StatusBadge {...status} /> : null}
               </div>
-              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-sm text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm text-muted-foreground">
                 <span>{single}</span>
-                {subtitle ? <span className="break-all">{subtitle}</span> : null}
-                {titledById ? <span className="font-mono text-xs leading-5">{title}</span> : null}
-                {record.created_at ? <span>Created {formatDateTime(record.created_at)}</span> : null}
+                {subtitle ? <Unbroken value={subtitle} /> : null}
+                {titledById && key?.kind !== 'secret' ? (
+                  <IdValue value={String(record.id)} label={key?.label.toLowerCase() ?? 'id'} />
+                ) : null}
+                {createdAt ? (
+                  <span>
+                    Created <When value={createdAt} />
+                  </span>
+                ) : null}
               </div>
             </div>
           </div>
-          <div className="flex flex-wrap gap-2 sm:shrink-0 sm:flex-nowrap">
+          <div className="flex gap-2 sm:shrink-0">
             {actions
               .filter((action) => action.pinned)
               .map((action) => (
-                <ActionButton key={action.name} resource={resource} action={action} record={record} />
+                <ActionButton
+                  key={action.name}
+                  resource={resource}
+                  action={action}
+                  record={record}
+                  className="flex-1 sm:flex-none"
+                />
               ))}
-            {actions.some((action) => !action.pinned) ? (
-              // What a record offers but does not put first (blocking a
-              // person) waits behind the header's "…", as on a list row.
-              <DropdownMenu>
-                <DropdownMenuTrigger
-                  render={<Button variant="outline" size="icon" aria-label={`More for ${heading}`} data-testid="record-more" />}
-                >
-                  <EllipsisIcon />
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-48">
-                  {actions
-                    .filter((action) => !action.pinned)
-                    .map((action) => (
-                      <ActionMenuItem key={action.name} resource={resource} action={action} record={record} />
-                    ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : null}
-            {canDo(def, 'delete') ? (
-              <DeleteButton resource={resource} id={id} name={heading} single={single} listHref={listHref} />
-            ) : null}
-            {canDo(def, 'edit') ? (
-              <ButtonLink to={editHref}>
+            {editHref ? (
+              <ButtonLink to={editHref} className="flex-1 sm:flex-none">
                 <PencilIcon data-icon="inline-start" />
                 Edit
               </ButtonLink>
             ) : null}
+            {copyId || remove || unpinned.length ? (
+              // One "…" for everything a record offers but does not put
+              // first: the stand's unpinned actions (blocking a person), the
+              // key to copy, and Delete after a separator — as on a list row.
+              <DropdownMenu>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <DropdownMenuTrigger
+                        render={<Button variant="outline" size="icon" aria-label="More actions" data-testid="record-more" />}
+                      />
+                    }
+                  >
+                    <EllipsisIcon />
+                  </TooltipTrigger>
+                  <TooltipContent>More actions</TooltipContent>
+                </Tooltip>
+                <DropdownMenuContent align="end" className="w-48">
+                  {unpinned.map((action) => (
+                    <ActionMenuItem key={action.name} resource={resource} action={action} record={record} />
+                  ))}
+                  {copyId ? <CopyIdMenuItem value={String(record.id)} label={copyIdLabel(key?.label)} /> : null}
+                  {(copyId || unpinned.length > 0) && remove ? <DropdownMenuSeparator /> : null}
+                  {remove ? <DeleteMenuItem single={single} onSelect={() => setDeleting(true)} /> : null}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
           </div>
         </div>
+        {deleting ? (
+          <DeleteRecordsDialog
+            resource={resource}
+            records={[{ id, name: heading, relatedTo: titleRelation(record, def, presentation) }]}
+            open
+            onOpenChange={(open) => !open && setDeleting(false)}
+            onDeleted={() => navigate(listHref)}
+          />
+        ) : null}
 
         <Tabs value={tab} onValueChange={(value) => setTab(String(value))} className="mt-5 gap-0">
           <div className="overflow-x-auto border-b px-4 sm:px-6">
@@ -231,43 +269,37 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
                   highlights.length >= 4 ? 'xl:grid-cols-4' : 'md:grid-cols-3',
                 )}
               >
-                {highlights.map((field) => {
-                  const when = field.kind === 'dateTime' ? splitDateTime(record[field.name]) : undefined;
-                  return (
-                    <Card key={field.name} size="sm" className="gap-1">
-                      <CardHeader>
-                        <CardDescription>{field.label}</CardDescription>
-                      </CardHeader>
-                      <CardContent className="flex min-w-0 flex-col gap-0.5">
-                        <span className="truncate font-heading text-xl font-semibold tracking-tight tabular-nums">
-                          {when ? when.date : <FieldValue field={field} value={record[field.name]} />}
-                        </span>
-                        {when ? <span className="text-xs text-muted-foreground tabular-nums">{when.time}</span> : null}
-                      </CardContent>
-                    </Card>
-                  );
-                })}
+                {highlights.map((field) => (
+                  <Card key={field.name} size="sm" className="gap-1">
+                    <CardHeader>
+                      <CardDescription>{field.label}</CardDescription>
+                    </CardHeader>
+                    <CardContent className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-heading text-xl font-semibold tracking-tight tabular-nums">
+                        {field.kind === 'dateTime' && record[field.name] ? (
+                          <When value={record[field.name]} style="date" />
+                        ) : (
+                          <FieldValue field={field} value={record[field.name]} />
+                        )}
+                      </span>
+                      {field.kind === 'dateTime' && record[field.name] ? (
+                        <When value={record[field.name]} style="time" className="text-xs text-muted-foreground" />
+                      ) : null}
+                    </CardContent>
+                  </Card>
+                ))}
               </div>
             ) : null}
             {related.map((entry) => (
-              <RelatedCard
-                key={entry.def.name}
-                entry={entry}
-                id={id}
-                limit={5}
-                onViewAll={() => setTab(entry.def.name)}
-              />
+              <RelatedCard key={entry.def.name} entry={entry} id={id} limit={5} />
             ))}
-            {/* On a narrow screen the details column is gone; the overview still says them. */}
-            <Card className="lg:hidden">
-              <CardContent>{details}</CardContent>
-            </Card>
           </TabsContent>
           {related.map((entry) => (
             <TabsContent key={entry.def.name} value={entry.def.name} className="flex flex-col gap-4 p-4 sm:p-6">
               <RelatedCard entry={entry} id={id} limit={25} />
             </TabsContent>
           ))}
+          {/* On a narrow screen the details column is gone; its tab says them, once. */}
           <TabsContent value="details" className="p-4 sm:p-6 lg:hidden">
             {details}
           </TabsContent>
@@ -278,21 +310,76 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   );
 }
 
-/** One property in the details column: a muted label, the value beside it. */
-function PropertyRow({
-  field,
-  value,
-  said,
+/** While the record loads: the page's own shape — header, tabs, tiles, details — in skeletons. */
+export function RecordSkeleton(): ReactElement {
+  return (
+    <div className="flex min-h-full" aria-busy="true" data-testid="record-loading">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-4 px-4 pt-6 sm:px-6">
+          <Skeleton className="size-14 rounded-xl" />
+          <div className="flex flex-col gap-2">
+            <Skeleton className="h-6 w-48" />
+            <Skeleton className="h-4 w-64" />
+          </div>
+        </div>
+        <div className="mt-5 flex gap-5 border-b px-4 pb-2 sm:px-6">
+          <Skeleton className="h-5 w-16" />
+          <Skeleton className="h-5 w-20" />
+        </div>
+        <div className="grid grid-cols-2 gap-3 p-4 sm:p-6 md:grid-cols-3">
+          {Array.from({ length: 3 }, (_, index) => (
+            <Skeleton key={index} className="h-20 rounded-xl" />
+          ))}
+        </div>
+      </div>
+      <aside className="hidden w-80 shrink-0 flex-col gap-3 border-l p-6 lg:flex">
+        {Array.from({ length: 5 }, (_, index) => (
+          <Skeleton key={index} className="h-4 w-full" />
+        ))}
+      </aside>
+    </div>
+  );
+}
+
+/**
+ * Nothing at this address: the empty block (empty-section-1) with a way back.
+ * Also the panel's 404, for an address no screen answers.
+ */
+export function NotFound({
+  title,
+  description,
+  back,
 }: {
-  field: FieldMeta;
-  value: unknown;
-  /** Words to show instead of the raw value (a status the presentation names). */
-  said?: string;
+  title: string;
+  description: string;
+  back: { to: string; label: string };
 }): ReactElement {
+  return (
+    <Empty className="border border-dashed" data-testid="not-found">
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <FileQuestionIcon />
+        </EmptyMedia>
+        <EmptyTitle>{title}</EmptyTitle>
+        <EmptyDescription>{description}</EmptyDescription>
+      </EmptyHeader>
+      <EmptyContent>
+        <ButtonLink variant="outline" to={back.to}>
+          {back.label}
+        </ButtonLink>
+      </EmptyContent>
+    </Empty>
+  );
+}
+
+/** One property in the details column: a muted label, the value beside it. */
+function PropertyRow({ field, value }: { field: FieldMeta; value: unknown }): ReactElement {
   return (
     <>
       <dt className="text-muted-foreground">{field.label}</dt>
-      <dd className="min-w-0 break-words">{said ?? <FieldValue field={field} value={value} />}</dd>
+      <dd className="min-w-0 break-words">
+        <FieldValue field={field} value={value} />
+      </dd>
     </>
   );
 }
@@ -314,26 +401,40 @@ function relatedResources(defs: readonly ResourceDef[], resource: string): Relat
 }
 
 /**
- * The records of another resource that point at this one, as the record
- * view block's card with a table inside: state, the first few columns, open.
+ * The address of `resource`'s list showing only the rows `filter` keeps: the
+ * list's own URL state, so the list opens filtered, says so in its toolbar,
+ * and pages through all of them.
  */
-function RelatedCard({
-  entry,
-  id,
-  limit,
-  onViewAll,
-}: {
-  entry: Related;
-  id: string;
-  limit: number;
-  onViewAll?: () => void;
-}): ReactElement {
+export function filteredListHref(base: string, resource: string, filter: ListFilter): string {
+  const defaults = { filters: [], sort: [], page: 1, pageSize: 10, search: '', visibleColumns: null };
+  const params = serializeResourceState({ ...defaults, filters: [filter as never] }, { resource, defaults });
+  return `${base}?${params.toString()}`;
+}
+
+/** A click on a link or button inside the row is that control's, not the row's. */
+function fromInside(event: MouseEvent | KeyboardEvent): boolean {
+  const target = event.target as HTMLElement | null;
+  // Out of a portal (a dialog opened from the card): never the row's.
+  if (target && !event.currentTarget.contains(target)) return true;
+  const control = target?.closest('a, button');
+  return Boolean(control && event.currentTarget.contains(control));
+}
+
+/**
+ * The records of another resource that point at this one: the record view
+ * block's card with a table inside, through `SectionCard` — state, the first
+ * few columns; a row opens its record, and "View all" opens that resource's
+ * list filtered to this record.
+ */
+function RelatedCard({ entry, id, limit }: { entry: Related; id: string; limit: number }): ReactElement {
   const app = useApp();
+  const navigate = useNavigate();
   const { def, via } = entry;
   const presentation = usePresentation(def.name);
   const plural = pluralLabel(def, def.name);
+  const filter = { field: via, op: 'eq', value: id };
   const list = useList(def.name, {
-    filter: { field: via, op: 'eq', value: id },
+    filter,
     pagination: { kind: 'offset', page: 1, pageSize: limit },
   });
   const rows = (list.data?.data ?? []) as Array<Record<string, unknown>>;
@@ -346,23 +447,26 @@ function RelatedCard({
   const summary = list.isLoading
     ? 'Loading…'
     : list.isError
-      ? failureMessage(list.error, 'They could not be loaded.')
+      ? `The ${plural.toLowerCase()} could not be loaded.`
       : rows.length
         ? `${rows.length}${rows.length === limit ? '+' : ''} linked to this record`
-        : 'None linked to this record yet.';
+        : undefined;
+  const viewAll = filteredListHref(hrefFor(app.registry, def.name, { action: 'list' }), def.name, filter);
+  const open = (row: Record<string, unknown>) =>
+    navigate(hrefFor(app.registry, def.name, { action: 'show', id: String(row.id) }));
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>
-          <h2 className="mb-0 heading-xs">{plural}</h2>
-        </CardTitle>
-        <CardDescription className="tabular-nums">{summary}</CardDescription>
-        <CardAction className="flex gap-1">
-          {onViewAll && rows.length ? (
-            <Button variant="ghost" size="sm" onClick={onViewAll}>
+    <SectionCard
+      title={plural}
+      description={summary}
+      flush={rows.length > 0}
+      testId={`related-${def.name}`}
+      action={
+        <>
+          {rows.length ? (
+            <ButtonLink variant="ghost" size="sm" to={viewAll}>
               View all
-            </Button>
+            </ButtonLink>
           ) : null}
           {canDo(def, 'create') ? (
             <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
@@ -370,8 +474,9 @@ function RelatedCard({
               New {relatedSingle.toLowerCase()}
             </Button>
           ) : null}
-        </CardAction>
-      </CardHeader>
+        </>
+      }
+    >
       {/* Made from here, it is for this record: the relation is filled in and not offered. */}
       <RecordFormDialog
         resource={def.name}
@@ -385,113 +490,87 @@ function RelatedCard({
         }}
       />
       {list.isLoading ? (
-        <CardContent>
-          <Skeleton className="h-16 w-full" />
-        </CardContent>
+        <div className="flex flex-col gap-2" aria-busy="true">
+          <Skeleton className="h-4 w-full" />
+          <Skeleton className="h-4 w-2/3" />
+        </div>
+      ) : list.isError ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+          <span>{failureMessage(list.error, 'The engine did not answer.')}</span>
+          <RetryButton onRetry={() => void list.refetch()} />
+        </div>
       ) : rows.length ? (
-        <CardContent className="px-0">
-          <Table>
-            <TableHeader>
-              <TableRow className="hover:bg-transparent">
-                {presentation.status ? <TableHead className="pl-6">{presentation.status.label}</TableHead> : null}
-                {columns.map((field, index) => (
-                  <TableHead key={field.name} className={cn(!presentation.status && index === 0 && 'pl-6')}>
-                    {field.label}
-                  </TableHead>
-                ))}
-                <TableHead className="w-0 pr-6">
-                  <span className="sr-only">Open</span>
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              {presentation.status ? (
+                <TableHead className="pl-4 text-muted-foreground">{presentation.status.label}</TableHead>
+              ) : null}
+              {columns.map((field, index) => (
+                <TableHead
+                  key={field.name}
+                  className={cn('text-muted-foreground', !presentation.status && index === 0 && 'pl-4')}
+                >
+                  {field.label}
                 </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((row) => {
-                const href = hrefFor(app.registry, def.name, { action: 'show', id: String(row.id) });
-                const state = presentation.status?.of(row);
-                return (
-                  <TableRow key={String(row.id)}>
-                    {state ? (
-                      <TableCell className="pl-6">
-                        <StatusBadge {...state} />
-                      </TableCell>
-                    ) : null}
-                    {columns.map((field, index) => (
-                      <TableCell
-                        key={field.name}
-                        className={cn('text-muted-foreground', !state && index === 0 && 'pl-6')}
-                      >
-                        <FieldValue field={field} value={row[field.name]} link={false} />
-                      </TableCell>
-                    ))}
-                    <TableCell className="pr-6 text-right">
-                      <Link to={href} className="text-sm font-medium hover:underline hover:underline-offset-4">
-                        Open
-                      </Link>
+              ))}
+              <TableHead className="w-0 pr-4">
+                <span className="sr-only">Open</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((row) => {
+              const state = presentation.status?.of(row);
+              return (
+                <TableRow
+                  key={String(row.id)}
+                  tabIndex={0}
+                  className="cursor-pointer focus-visible:bg-muted/50 focus-visible:outline-none"
+                  onClick={(event) => {
+                    if (!fromInside(event)) open(row);
+                  }}
+                  onKeyDown={(event) => {
+                    if ((event.key === 'Enter' || event.key === ' ') && !fromInside(event)) {
+                      event.preventDefault();
+                      open(row);
+                    }
+                  }}
+                >
+                  {state ? (
+                    <TableCell className="pl-4">
+                      <StatusBadge {...state} />
                     </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </CardContent>
-      ) : null}
-    </Card>
-  );
-}
-
-function DeleteButton({
-  resource,
-  id,
-  name,
-  single,
-  listHref,
-}: {
-  resource: string;
-  id: string;
-  name: string;
-  single: string;
-  listHref: string;
-}): ReactElement {
-  const navigate = useNavigate();
-  const { mutateAsync: deleteOne } = useDeleteOne(resource);
-  const [open, setOpen] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-
-  async function confirm(): Promise<void> {
-    setDeleting(true);
-    try {
-      await deleteOne({ id });
-      notify.success(`${single} deleted`);
-      setOpen(false);
-      navigate(listHref);
-    } catch (error) {
-      notify.error(failureMessage(error, `The ${single.toLowerCase()} was not deleted.`));
-    } finally {
-      setDeleting(false);
-    }
-  }
-
-  return (
-    <AlertDialog open={open} onOpenChange={(next) => !deleting && setOpen(next)}>
-      <Button variant="destructive" onClick={() => setOpen(true)}>
-        <Trash2Icon data-icon="inline-start" />
-        Delete
-      </Button>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle className="break-words">Delete {single.toLowerCase()}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            <span className="block font-medium text-foreground break-words">{name}</span>
-            This cannot be undone.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" disabled={deleting} onClick={() => void confirm()}>
-            {deleting ? 'Deleting…' : 'Delete'}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+                  ) : null}
+                  {columns.map((field, index) => (
+                    <TableCell
+                      key={field.name}
+                      className={cn('text-muted-foreground', !state && index === 0 && 'pl-4')}
+                    >
+                      <FieldValue field={field} value={row[field.name]} link={false} />
+                    </TableCell>
+                  ))}
+                  <TableCell className="pr-4 text-right">
+                    <Link
+                      to={hrefFor(app.registry, def.name, { action: 'show', id: String(row.id) })}
+                      aria-label={`Open ${relatedSingle.toLowerCase()}`}
+                      className="inline-flex text-muted-foreground hover:text-foreground"
+                    >
+                      <ChevronRightIcon className="size-4" />
+                    </Link>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      ) : (
+        // Nothing linked yet: a line, not a block — the card is one of several.
+        <p className="flex items-center gap-2 text-sm text-muted-foreground" data-testid="related-empty">
+          <InboxIcon className="size-4 shrink-0" aria-hidden="true" />
+          None linked to this record yet.
+        </p>
+      )}
+    </SectionCard>
   );
 }

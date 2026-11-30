@@ -11,7 +11,10 @@ import { ResourceList } from '../../panel/resource-list';
  *
  * It keeps its own address (`/users/create`), so a link, a reload and the
  * Back button all work: the address opens the list with the dialog on top,
- * closing it goes back to the list, and creating goes to the new record.
+ * closing it goes back to the list, and creating goes to the new record —
+ * unless the dialog has just shown the one thing the record was made for
+ * (an invitation's link, settings-8), in which case Done goes back to the
+ * list it was opened over.
  *
  * A stand may put a dialog of its own here (`presentation.create`) where
  * making a record is more than one row — inviting a person makes them and
@@ -21,8 +24,10 @@ export function ResourceCreateBody({ resource }: { resource: string }): React.Re
   const navigate = useNavigate();
   const app = useApp();
   const presentation = usePresentation(resource);
-  const onClose = () => navigate(`/${resource}`);
-  const onDone = ({ id }: { id: string }) => navigate(hrefFor(app.registry, resource, { action: 'show', id }));
+  const listHref = hrefFor(app.registry, resource, { action: 'list' });
+  const onClose = () => navigate(listHref);
+  const onDone = ({ id, shown }: { id: string; shown?: boolean }) =>
+    navigate(shown ? listHref : hrefFor(app.registry, resource, { action: 'show', id }));
   const Own = createDialog(presentation.create?.dialog);
   return (
     <>

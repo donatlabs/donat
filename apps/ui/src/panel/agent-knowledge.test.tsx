@@ -45,6 +45,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** The examples table once the engine has answered; the phone list repeats every row. */
+async function examplesTable(): Promise<HTMLElement> {
+  const root = await screen.findByTestId('knowledge-examples');
+  await waitFor(() => expect(root).not.toHaveAttribute('aria-busy'));
+  return within(root).getByRole('table');
+}
+
 describe('KnowledgeScreen', () => {
   it('waits for tools/list before it asks for anything', () => {
     const { sent } = stubMcp({ tools: 'pending' });
@@ -70,7 +77,7 @@ describe('KnowledgeScreen', () => {
     expect(within(screen.getByTestId('knowledge-schema')).getByText('pet')).toBeTruthy();
     expect(within(screen.getByTestId('knowledge-schema')).getByText('order_lines')).toBeTruthy();
 
-    const table = screen.getByTestId('knowledge-examples');
+    const table = await examplesTable();
     expect(within(table).getByText('Which pets have we sold?')).toBeTruthy();
     expect(within(table).getByText('Written')).toBeTruthy();
     expect(within(table).getByText('Your agent')).toBeTruthy();
@@ -84,7 +91,7 @@ describe('KnowledgeScreen', () => {
   it('narrows the examples to what the caller’s own agent stored', async () => {
     stubMcp({ tools: [...CONTEXT, 'store_query'], calls: answers });
     renderAgent(<KnowledgeScreen />);
-    const table = await screen.findByTestId('knowledge-examples');
+    const table = await examplesTable();
 
     fireEvent.click(screen.getByRole('tab', { name: /your agent/i }));
 
@@ -95,7 +102,7 @@ describe('KnowledgeScreen', () => {
   it('offers no "your agent" filter to a role whose agent cannot store', async () => {
     stubMcp({ tools: CONTEXT, calls: { ...answers, list_stored_queries: () => ok({ queries: [EXAMPLES[0]] }) } });
     renderAgent(<KnowledgeScreen />);
-    await screen.findByTestId('knowledge-examples');
+    await examplesTable();
     expect(screen.queryByRole('tab', { name: /your agent/i })).toBeNull();
     expect(screen.queryByTestId('knowledge-stat-Stored by your agent')).toBeNull();
   });
@@ -103,7 +110,7 @@ describe('KnowledgeScreen', () => {
   it('shows the call behind an example', async () => {
     stubMcp({ tools: CONTEXT, calls: answers });
     renderAgent(<KnowledgeScreen />);
-    await screen.findByTestId('knowledge-examples');
+    await examplesTable();
 
     fireEvent.click(screen.getAllByRole('button', { name: /show the call for: which pets have we sold/i })[0]!);
 
@@ -122,6 +129,57 @@ describe('KnowledgeScreen', () => {
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('tool is not available for this role');
     expect(await screen.findByTestId('knowledge-rules')).toBeTruthy();
+  });
+
+  it('says, once under its header, that knowledge is written in files, and draws no drop zone', async () => {
+    stubMcp({ tools: CONTEXT, calls: answers });
+    renderAgent(<KnowledgeScreen />);
+    await examplesTable();
+    const notes = screen.getAllByRole('note');
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.textContent).toContain('Knowledge is written in files');
+    expect(screen.queryByText(/reviewed like the rest of the deployment$/)).toBeNull();
+  });
+
+  it('draws no card for a tool the role is not given, and names no tool to its reader', async () => {
+    const { sent } = stubMcp({ tools: ['describe_schema'], calls: answers });
+    renderAgent(<KnowledgeScreen />);
+    await screen.findByTestId('knowledge-schema');
+    expect(screen.queryByTestId('knowledge-examples')).toBeNull();
+    expect(screen.queryByText('Instructions')).toBeNull();
+    expect(screen.queryByTestId('knowledge-stat-Rules')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/get_instructions|list_stored_queries|describe_schema/);
+    expect(callsOf(sent, 'get_instructions')).toEqual([]);
+  });
+
+  it('offers a way out when the search matches nothing', async () => {
+    stubMcp({ tools: CONTEXT, calls: answers });
+    renderAgent(<KnowledgeScreen />);
+    await examplesTable();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search examples' }), { target: { value: 'zebra' } });
+    const table = within(screen.getByTestId('knowledge-examples')).getByRole('table');
+    expect(within(table).getByText('No examples match')).toBeTruthy();
+    fireEvent.click(within(table).getByRole('button', { name: 'Clear filters' }));
+    await waitFor(() => expect(within(table).getByText('Which pets have we sold?')).toBeTruthy());
+  });
+
+  it('opens an example’s call from its row too, with its tags as one tag list', async () => {
+    stubMcp({ tools: CONTEXT, calls: answers });
+    renderAgent(<KnowledgeScreen />);
+    const table = await examplesTable();
+    expect(within(table).getAllByTestId('tag-list')[0]!.textContent).toBe('inventorysales');
+    fireEvent.click(table.querySelector('tbody tr')!);
+    expect((await screen.findByTestId('call-dialog')).textContent).toContain('Which pets have we sold?');
+  });
+
+  it('lets the description of the data be copied', async () => {
+    stubMcp({ tools: CONTEXT, calls: answers });
+    renderAgent(<KnowledgeScreen />);
+    await screen.findByTestId('knowledge-schema');
+    fireEvent.click(within(document.getElementById('knowledge-schema')!).getByRole('button', { name: /read all/i }));
+    const dialog = await screen.findByTestId('schema-dialog');
+    expect(within(dialog).getByRole('button', { name: 'Copy the description' })).toBeTruthy();
+    expect(dialog.textContent).not.toContain('describe_schema');
   });
 
   it('says there is nothing when no example is written', async () => {
@@ -160,11 +218,14 @@ describe('skills on the Knowledge screen', () => {
     const dialog = await screen.findByTestId('skill-dialog');
     await waitFor(() => expect(dialog.textContent).toContain('Selling a pet'));
     expect(dialog.textContent).not.toContain('donat-roles');
+    // Regression: opening a skill read its own file twice.
+    expect(callsOf(sent, 'read_skill_file').map((call) => call.arguments?.uri)).toEqual(['skill://sell-a-pet/SKILL.md']);
     fireEvent.click(within(dialog).getByRole('button', { name: 'references/what-a-sale-needs.md' }));
     await waitFor(() => expect(screen.getByTestId('skill-dialog').textContent).toContain('What a sale needs'));
-    expect(callsOf(sent, 'read_skill_file').map((call) => call.arguments?.uri)).toContain(
+    expect(callsOf(sent, 'read_skill_file').map((call) => call.arguments?.uri)).toEqual([
+      'skill://sell-a-pet/SKILL.md',
       'skill://sell-a-pet/references/what-a-sale-needs.md',
-    );
+    ]);
   });
 
   it('shows no skills card to a role not listed list_skills', async () => {

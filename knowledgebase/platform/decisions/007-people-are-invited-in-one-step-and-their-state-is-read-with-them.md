@@ -109,3 +109,23 @@ in before the journal existed, shows none. The default deployment's metadata gro
 three tests beside them. The role list is only as good as the people already
 there — a deployment's first person of a new role is typed — until the
 engine can say which roles it declares.
+
+## Drawn with the panel's shared pieces
+
+Merged with the screen-consistency pass (ADR platform/005), the people
+screens keep this behaviour and draw it with the panel's primitives:
+
+- A link made once — the Invite dialog's, a new sign-in link's, a new
+  invitation's from the generic form (`presentation.created`) — is one
+  `CopyField`: dialog-1's copy-link row with `CopyButton`, and how long it
+  works through `When`.
+- Blocking and unblocking are `ConfirmDialog`; a refusal is said inside it.
+- The four states are also the list's Status facet. Each is a condition over
+  the same two relationships (`op: some` in a list filter, a relationship in
+  the engine's bool expression), and a test runs the conditions and the badge
+  over the same people so they cannot drift apart.
+- "Copy user ID" is every list's and record's own menu item, named by the key
+  field's label, so the stand does not declare it a second time; a record's
+  header has one "…" holding the unpinned actions, Copy ID and Delete.
+- The Access group obeys what the role may read like every other sidebar
+  group: a role that reads none of its tables sees no Access group.

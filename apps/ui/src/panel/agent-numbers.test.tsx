@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen, within } from '@testing-library/react';
-import { NumbersScreen, formatNumber, formatPeriod, inOrder, queryArguments, addsUp } from './agent-numbers';
+import { fireEvent, waitFor } from '@testing-library/react';
+import { NumbersScreen, chartOf, formatMeasure, formatPeriod, inOrder, queryArguments, addsUp } from './agent-numbers';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -73,7 +74,7 @@ describe('NumbersScreen', () => {
     expect(within(tiles).getByText('What the lines earned, in US dollars.')).toBeTruthy();
 
     const table = await screen.findByTestId('numbers-table');
-    expect(within(table).getByText('delivered')).toBeTruthy();
+    expect(await within(table).findByText('delivered')).toBeTruthy();
     expect(within(table).getByText('1,510.5')).toBeTruthy();
     // The total row is the engine's grand total, not a sum made here.
     expect(within(table).getByText('Total')).toBeTruthy();
@@ -85,7 +86,51 @@ describe('NumbersScreen', () => {
       ]),
     );
     expect(callsOf(sent, 'describe_cube')[0]?.arguments).toEqual({ name: 'order_lines' });
-    expect(within(screen.getByTestId('numbers-about')).getByText('Shared')).toBeTruthy();
+    // Whose rows the cube counts is the header's badge, in the words Calls and Unanswered use.
+    expect(screen.getByTestId('numbers-whose').textContent).toBe('Everyone’s');
+    const total = table.querySelector('tfoot tr') as HTMLElement;
+    expect(within(total).getAllByRole('cell').map((cell) => cell.textContent)).toEqual(['Total', '', '2,280.5', '5']);
+  });
+
+  it('waits for the cubes with the list skeleton, not a spinner', async () => {
+    stubMcp({ tools: METRICS, calls: { list_cubes: () => 'pending' } });
+    renderAgent(<NumbersScreen />);
+    expect(await screen.findByTestId('screen-skeleton')).toBeTruthy();
+    expect(document.querySelector('[data-slot="spinner"]')).toBeNull();
+  });
+
+  it('says a cube counts only the person’s own rows in the badge every screen uses', async () => {
+    stubMcp({ tools: METRICS, calls: { ...answers, describe_cube: () => ok({ ...DESCRIBED, rows: 'own' }) } });
+    renderAgent(<NumbersScreen />);
+    expect((await screen.findByTestId('numbers-whose')).textContent).toBe('Only yours');
+    expect(within(screen.getByTestId('numbers-about')).getByText(/your own rows only/)).toBeTruthy();
+  });
+
+  it('never describes a newly chosen cube with the one before it', async () => {
+    const OTHER = { ...CUBE, name: 'pets', base_object: 'pet', measures: ['pet_count'], dimensions: [], time_dimensions: [] };
+    stubMcp({
+      tools: METRICS,
+      calls: {
+        ...answers,
+        list_cubes: () => ok({ cubes: [CUBE, OTHER] }),
+        describe_cube: (args) => (args.name === 'pets' ? 'pending' : ok(DESCRIBED)),
+      },
+    });
+    renderAgent(<NumbersScreen />);
+    await within(await screen.findByTestId('numbers-about')).findByText(DESCRIBED.description);
+    const trigger = screen.getByTestId('numbers-cube');
+    fireEvent.pointerDown(trigger, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(trigger, { button: 0 });
+    fireEvent.click(trigger);
+    const option = await screen.findByRole('option', { name: 'pets' });
+    fireEvent.pointerDown(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(option, { button: 0 });
+    fireEvent.pointerUp(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseUp(option, { button: 0 });
+    fireEvent.click(option);
+    await waitFor(() => expect(screen.getByTestId('numbers-about').textContent).toContain('pet'));
+    expect(screen.getByTestId('numbers-about').textContent).not.toContain(DESCRIBED.description);
+    expect(screen.queryByTestId('numbers-whose')).toBeNull();
   });
 
   it('says what the engine said when it refuses the question', async () => {
@@ -155,10 +200,28 @@ describe('a cube question', () => {
   });
 
   it('prints numbers and periods the way the tiles and the axis do', () => {
-    expect(formatNumber(11520)).toBe('11,520');
-    expect(formatNumber(null)).toBe('–');
+    expect(formatMeasure(11520)).toBe('11,520');
+    expect(formatMeasure('1510.456')).toBe('1,510.46');
+    expect(formatMeasure(null)).toBe('–');
     expect(formatPeriod('2026-11-09T00:00:00', 'day')).toBe('Nov 9');
     expect(formatPeriod('2026-11-01T00:00:00', 'month')).toBe('Nov 2026');
+  });
+});
+
+describe('the chart’s series', () => {
+  it('keeps a value literally "Other" or "None" apart from the folded rest and from nulls', () => {
+    const values = ['a', 'b', 'c', 'd', 'Other', 'None', null, 'e'];
+    const result = {
+      columns: ['ordered_at__day', 'status', 'revenue'],
+      rows: values.map((status, index) => ({ ordered_at__day: '2026-11-09T00:00:00', status, revenue: 100 - index })),
+      row_count: values.length,
+      truncated: false,
+    };
+    const chart = chartOf(result, CUBE, { cube: 'order_lines', measures: ['revenue'], dimension: 'status', grain: 'day' }, 'revenue')!;
+    expect(chart.series.map((entry) => entry.label)).toEqual(['a', 'b', 'c', 'd', 'Other', 'Other']);
+    expect(new Set(chart.series.map((entry) => entry.id)).size).toBe(6);
+    // The value "Other" keeps its own figure; the folded rest is "None", null and "e".
+    expect(chart.sums).toEqual([100, 99, 98, 97, 96, 95 + 94 + 93]);
   });
 });
 

@@ -58,6 +58,24 @@ describe('what the sign-in screen offers', () => {
     expect(screen.queryByTestId('login-signup')).toBeNull();
   });
 
+  it('starts in the email field, with the frame’s larger targets', async () => {
+    show({ 'GET /auth/providers': offers() });
+
+    const email = await screen.findByTestId('login-email');
+    expect(document.activeElement).toBe(email);
+    expect(email.className).toContain('h-10');
+    expect(screen.getByTestId('login-submit')).toHaveAttribute('data-slot', 'button');
+    expect(screen.getByTestId('login-submit').className).toContain('h-9');
+  });
+
+  it('waits under the title it will have, and says it is waiting', async () => {
+    show({ 'GET /auth/providers': () => new Promise<Response>(() => {}) as unknown as Response });
+
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Sign in');
+    expect(screen.getByTestId('auth-loading')).toHaveAttribute('aria-live', 'polite');
+    expect(screen.getByTestId('auth-loading').textContent).toBe('Loading…');
+  });
+
   it('shows one button per provider, and no password form where there is none', async () => {
     show({
       'GET /auth/providers': offers({
@@ -198,12 +216,34 @@ describe('signing in with a password', () => {
     });
   }
 
+  /**
+   * A wrong address or password is the password field's refusal: said under
+   * it, with `aria-invalid`, where the person retypes — not above the button.
+   */
+  it('says under the password that the address or the password is wrong', async () => {
+    show({
+      'GET /auth/providers': offers(),
+      'POST /auth/login': refused(401, 'invalid_credentials', 'the email address or the password is wrong'),
+    });
+
+    await signInWith();
+
+    await waitFor(() =>
+      expect(screen.getByTestId('login-password-error').textContent).toMatch(
+        /email address or the password is wrong/i,
+      ),
+    );
+    expect(screen.getByTestId('login-password')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByTestId('login-password')).toHaveAttribute('aria-describedby', 'login-password-error');
+    expect(screen.queryByTestId('login-error')).toBeNull();
+    expect(navigation.assign).not.toHaveBeenCalled();
+
+    type('login-password', 'another guess');
+    expect(screen.queryByTestId('login-password-error')).toBeNull();
+    expect(screen.getByTestId('login-password')).not.toHaveAttribute('aria-invalid');
+  });
+
   const refusals: Array<[string, Response, RegExp]> = [
-    [
-      'a wrong address or password',
-      refused(401, 'invalid_credentials', 'the email address or the password is wrong'),
-      /email address or the password is wrong/i,
-    ],
     ['a blocked account', refused(403, 'blocked', 'this account has been blocked'), /blocked/i],
     [
       'an account nobody gave a role',
@@ -258,7 +298,7 @@ describe('signing in with a password', () => {
 
     await signInWith('ada@example.test', 'not the password');
 
-    await waitFor(() => expect(screen.getByTestId('login-error')).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('login-password-error')).toBeTruthy());
     expect((screen.getByTestId('login-password') as HTMLInputElement).value).toBe('');
     // The address stays: it is the half somebody is unlikely to have got wrong.
     expect((screen.getByTestId('login-email') as HTMLInputElement).value).toBe('ada@example.test');

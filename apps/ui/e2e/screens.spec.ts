@@ -68,13 +68,39 @@ test('a person can be made, opened and removed again', async ({ page }) => {
     await expect(page.getByText(/failed to load/i)).toHaveCount(0);
     await expect(page.getByText(email).first()).toBeVisible({ timeout: 30_000 });
 
+    // The Status facet asks the engine through the relationships the list
+    // reads a person's state with: somebody just invited is among the
+    // Invited, and not among the Active.
+    for (const [state, found] of [
+      ['Invited', true],
+      ['Active', false],
+    ] as const) {
+      await page.goto('/users');
+      await page.getByRole('button', { name: /^status$/i }).click();
+      await page.getByRole('menuitemcheckbox', { name: state }).click();
+      await page.keyboard.press('Escape');
+      await expect(page.getByText(/could not be loaded/i)).toHaveCount(0);
+      if (found) await expect(page.getByText(email).first()).toBeVisible({ timeout: 30_000 });
+      else {
+        // The operator signed in to run this, so the list has rows: the
+        // invited person is missing from it, not everybody.
+        await expect(page.getByText('operator@example.com').first()).toBeVisible({ timeout: 30_000 });
+        await expect(page.getByText(email)).toHaveCount(0);
+      }
+    }
+
     await page.goto('/users');
     await expect(page.getByText(email).first()).toBeVisible({ timeout: 30_000 });
 
     await page.getByText(email).first().click();
-    await page.getByRole('button', { name: /^delete$/i }).first().click();
-    const confirm = page.getByRole('button', { name: /^(delete|confirm|yes)$/i }).last();
-    if (await confirm.count()) await confirm.click();
+    // Delete is under the record's More menu (view-4), and a person's
+    // account asks for their name typed before it goes.
+    await page.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Delete user' }).click();
+    const dialog = page.getByTestId('delete-dialog');
+    await dialog.getByRole('textbox').fill('E2E Lifecycle');
+    await dialog.getByRole('button', { name: 'Delete user' }).click();
+    await page.waitForURL(/\/users$/, { timeout: 30_000 });
 
     await page.goto('/users');
     await expect(page.getByText(email)).toHaveCount(0, { timeout: 30_000 });

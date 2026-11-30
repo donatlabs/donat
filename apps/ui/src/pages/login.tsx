@@ -1,14 +1,15 @@
 import { useState, type FormEvent, type ReactElement } from 'react';
 import { Link, useLocation } from 'react-router';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import { DoorClosedIcon } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { Field, FieldGroup, FieldLabel, FieldSeparator } from '@/components/ui/field';
+import { Field, FieldError, FieldGroup, FieldLabel, FieldSeparator } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { TextLink } from '@/panel/link';
-import { AuthCard, FormError } from '../components/auth-card';
+import { AuthCard, AuthOutcome, FormError } from '../components/auth-card';
 import {
+  LoginRefusal,
   explain,
   explainFailure,
   passwordLogin,
@@ -16,8 +17,9 @@ import {
   ssoLoginUrl,
 } from '../auth/login-api';
 import { OfferFallback, useLoginOptions } from '../auth/login-options';
+import { PasswordInput } from '../auth/password-input';
 
-// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-in block (sign-in-1), through AuthCard.
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): sign-in-1's form column, through AuthCard; sign-in-11's field-level refusal and touch targets (Input h-10, Button lg).
 
 /**
  * Sign-in.
@@ -50,16 +52,32 @@ export default function LoginPage(): ReactElement {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(refused ? explain(refused) : '');
+  // A wrong address or password is said under the password, beside
+  // `aria-invalid`: it is the field somebody retypes.
+  const [passwordError, setPasswordError] = useState('');
 
-  if (offer.kind !== 'ready') return <OfferFallback offer={offer} retry={retry} />;
+  if (offer.kind !== 'ready') return <OfferFallback offer={offer} retry={retry} title="Sign in" />;
   const { options } = offer;
   // Registering needs a password to register with; an engine that takes none
   // has no route for it, whatever else it says.
   const signup = options.signup && options.password;
 
+  if (!options.password && options.sso.length === 0) {
+    // Nowhere to send anybody: the deployment has to name a way in first.
+    return (
+      <AuthOutcome
+        icon={DoorClosedIcon}
+        title="No way to sign in yet"
+        testId="login-nothing"
+        description="This deployment has switched the password login off and names no single sign-on provider, so there is no way to sign in to it yet."
+      />
+    );
+  }
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setError('');
+    setPasswordError('');
     setBusy(true);
     try {
       const signed = await passwordLogin({ email, password });
@@ -71,16 +89,35 @@ export default function LoginPage(): ReactElement {
       );
     } catch (cause: unknown) {
       setPassword('');
-      setError(explainFailure(cause));
+      if (cause instanceof LoginRefusal && cause.code === 'invalid_credentials') {
+        setPasswordError(explainFailure(cause));
+      } else {
+        setError(explainFailure(cause));
+      }
       setBusy(false);
     }
   };
 
   return (
-    <AuthCard title="Sign in" description="Continue to this deployment's panel." testId="login">
-      <FormError testId="login-error">{error}</FormError>
-
-      {options.password && (
+    <AuthCard
+      title="Sign in"
+      description="Continue to this deployment's panel."
+      testId="login"
+      footer={
+        signup ? (
+          <p>
+            No account yet?{' '}
+            <TextLink
+              data-testid="login-signup"
+              to={from === '/' ? '/signup' : `/signup?redirect=${encodeURIComponent(from)}`}
+            >
+              Create one
+            </TextLink>
+          </p>
+        ) : null
+      }
+    >
+      {options.password ? (
         <form onSubmit={submit} noValidate className="flex flex-col gap-4">
           <FieldGroup className="gap-4">
             <Field>
@@ -89,13 +126,15 @@ export default function LoginPage(): ReactElement {
                 id="login-email"
                 type="email"
                 autoComplete="email"
+                autoFocus
                 required
+                className="h-10"
                 data-testid="login-email"
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
               />
             </Field>
-            <Field>
+            <Field data-invalid={passwordError ? true : undefined}>
               <div className="flex items-center justify-between">
                 <FieldLabel htmlFor="login-password">Password</FieldLabel>
                 {options.recovery && (
@@ -108,19 +147,31 @@ export default function LoginPage(): ReactElement {
                   </Link>
                 )}
               </div>
-              <Input
+              <PasswordInput
                 id="login-password"
-                type="password"
                 autoComplete="current-password"
                 required
+                className="h-10"
+                aria-invalid={passwordError ? true : undefined}
+                aria-describedby={passwordError ? 'login-password-error' : undefined}
                 data-testid="login-password"
                 value={password}
-                onChange={(event) => setPassword(event.target.value)}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setPasswordError('');
+                }}
               />
+              {passwordError ? (
+                <FieldError id="login-password-error" data-testid="login-password-error">
+                  {passwordError}
+                </FieldError>
+              ) : null}
             </Field>
           </FieldGroup>
+          <FormError testId="login-error">{error}</FormError>
           <Button
             type="submit"
+            size="lg"
             className="w-full"
             data-testid="login-submit"
             disabled={busy || email === '' || password === ''}
@@ -129,45 +180,27 @@ export default function LoginPage(): ReactElement {
             {busy ? 'Signing in…' : 'Sign in'}
           </Button>
         </form>
+      ) : (
+        // No form to put it above: a refused single sign-on is said above its buttons.
+        <FormError testId="login-error">{error}</FormError>
       )}
 
       {options.password && options.sso.length > 0 && <FieldSeparator>or</FieldSeparator>}
 
       {options.sso.map((provider) => (
         // A link, because single sign-on is the browser's journey: the engine
-        // answers this address by sending it to the provider. A plain `<a>`
-        // styled as the outline button, not Base UI's Button rendered as one,
-        // which would announce it as a button.
+        // answers this address by sending it to the provider. A plain `<a>` —
+        // not the router's link, not Base UI's Button rendered as one — so it
+        // is announced as a link and followed as a whole navigation.
         <a
           key={provider.id}
           href={ssoLoginUrl(provider.id, from)}
-          className={cn(buttonVariants({ variant: 'outline' }), 'w-full')}
+          className={cn(buttonVariants({ variant: 'outline', size: 'lg' }), 'w-full')}
           data-testid={`login-sso-${provider.id}`}
         >
           Continue with {provider.name}
         </a>
       ))}
-
-      {!options.password && options.sso.length === 0 && (
-        <Alert data-testid="login-nothing">
-          <AlertDescription>
-            This deployment has switched the password login off and names no single sign-on
-            provider, so there is no way to sign in to it yet.
-          </AlertDescription>
-        </Alert>
-      )}
-
-      {signup && (
-        <p className="text-center text-sm text-muted-foreground">
-          No account yet?{' '}
-          <TextLink
-            data-testid="login-signup"
-            to={from === '/' ? '/signup' : `/signup?redirect=${encodeURIComponent(from)}`}
-          >
-            Create one
-          </TextLink>
-        </p>
-      )}
     </AuthCard>
   );
 }

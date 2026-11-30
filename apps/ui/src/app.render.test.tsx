@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppRoutes } from './app';
-import { BrowserRouter, MemoryRouter } from 'react-router';
+import { BrowserRouter, MemoryRouter, useLocation } from 'react-router';
 import { Providers } from './components/providers';
+import { forgetAgentTools } from './panel/agent';
 import { standFromConfig, standsFromEnv } from './stands';
 
 /**
@@ -58,6 +59,14 @@ function App(): React.ReactElement {
 const PEOPLE = [{ id: 1, name: 'Alice', email: 'alice@example.com' }];
 const OTHER_PEOPLE = [{ id: 9, full_name: 'Morgan', login: 'morgan@example.com' }];
 
+/** The engine's per-role schema, as `__type(name: "query_root")` answers it. */
+function schemaOf(roots: string[]): Response {
+  return new Response(JSON.stringify({ data: { __type: { fields: roots.map((name) => ({ name })) } } }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
 /**
  * Answers whichever collection the document asked for, and answers
  * `/auth/session` the way a deployment with an unauthorized role does:
@@ -80,6 +89,8 @@ function engineStub(status = 200, authenticated = true, roles?: string[]) {
     }
     if (status !== 200) return new Response('', { status });
     const body = JSON.parse((init?.body as string) ?? '{}') as { query: string };
+    // Both stands' people tables are readable to the roles that run them.
+    if (body.query?.includes('PanelReadableRoots')) return schemaOf(['customer', 'account']);
     const data = body.query.includes('aggregate')
       ? { meta: { aggregate: { count: 1 } } }
       : { items: body.query.includes('customer(') ? PEOPLE : OTHER_PEOPLE };
@@ -122,7 +133,7 @@ describe('the panel', () => {
 
     await waitFor(
       () => {
-        expect(screen.getByText('Alice')).toBeDefined();
+        expect(screen.getAllByText('Alice').length).toBeGreaterThan(0);
       },
       { timeout: 5000 },
     );
@@ -148,11 +159,40 @@ describe('the panel', () => {
     expect(dataCalls[0]?.[1]?.credentials).toBe('include');
   });
 
+  it('says where a settings screen is, and its Refresh reads the screen again', async () => {
+    window.history.pushState({}, '', '/settings/provisioning');
+    vi.stubGlobal('fetch', engineStub());
+    render(<App />);
+
+    const crumbs = await screen.findByTestId('header-breadcrumbs', undefined, { timeout: 5000 });
+    // app-shell-4: the group, then the screen; the group is hidden on a phone.
+    expect(crumbs.textContent).toBe('SettingsProvisioning');
+    expect(screen.getByText('Settings', { selector: '[data-testid="header-breadcrumbs"] span' }).closest('li')?.className).toContain(
+      'hidden md:inline-flex',
+    );
+    expect(screen.getByRole('heading', { level: 1, name: 'Provisioning' })).toBeDefined();
+
+    const reads = () =>
+      (globalThis.fetch as ReturnType<typeof engineStub>).mock.calls.filter((call) =>
+        String(call[0]).includes('/scim/v2/ServiceProviderConfig'),
+      ).length;
+    await waitFor(() => expect(reads()).toBe(1));
+    fireEvent.click(screen.getByTestId('refresh'));
+    await waitFor(() => expect(reads()).toBe(2));
+
+    // The sidebar says which screen is this one, to assistive technology too
+    // (`isActive` alone only styles it), and says it of that one only.
+    const current = document.querySelectorAll('[data-sidebar="menu-button"][aria-current="page"]');
+    expect([...current].map((link) => link.textContent)).toEqual(['Provisioning']);
+    expect(current[0]?.tagName).toBe('A');
+    expect(current[0]?.getAttribute('href')).toBe('/settings/provisioning');
+  });
+
   it('switches stands, and the role switches with it', async () => {
     vi.stubGlobal('fetch', engineStub());
     const { getAllByText } = render(<App />);
 
-    await waitFor(() => expect(screen.getByText('Alice')).toBeDefined(), { timeout: 5000 });
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0), { timeout: 5000 });
 
     getAllByText(/Back office/i)[0].click();
 
@@ -163,7 +203,7 @@ describe('the panel', () => {
       { timeout: 5000 },
     );
     // The other deployment's people are what the screen shows now.
-    await waitFor(() => expect(screen.getByText('Morgan')).toBeDefined());
+    await waitFor(() => expect(screen.getAllByText('Morgan').length).toBeGreaterThan(0));
 
     // Requests from the stand that was replaced may still be settling, so the
     // claim is about what the new stand asked as, not about which call landed
@@ -217,6 +257,11 @@ describe('the panel', () => {
     expect(screen.getByTestId('wrong-role').textContent).toMatch(/support/);
     expect(screen.getByTestId('wrong-role').textContent).toMatch(/reader/);
     expect(screen.getByTestId('wrong-role-sign-out')).toBeTruthy();
+    // In the one frame every screen outside the shell shares: the mark, the
+    // column's width, and a full-width way out.
+    expect(screen.getByTestId('wrong-role').className).toContain('max-w-sm');
+    expect(screen.getByRole('link', { name: 'donat' }).getAttribute('href')).toBe('/');
+    expect(screen.getByTestId('wrong-role-sign-out').className).toContain('w-full');
     // Nothing was asked of the data plane: the answer was already known.
     const calls = (globalThis.fetch as ReturnType<typeof engineStub>).mock.calls;
     expect(calls.every((call) => String(call[0]).startsWith('/auth/'))).toBe(true);
@@ -227,13 +272,14 @@ describe('the panel', () => {
     // be read as "this account holds none".
     vi.stubGlobal(
       'fetch',
-      vi.fn<typeof fetch>(async (input) => {
+      vi.fn<typeof fetch>(async (input, init) => {
         if (String(input).includes('/auth/session')) {
           return new Response(JSON.stringify({ authenticated: true, role: 'support' }), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           });
         }
+        if (String(init?.body ?? '').includes('PanelReadableRoots')) return schemaOf(['customer', 'account']);
         return new Response(JSON.stringify({ data: { items: [], total: { aggregate: { count: 0 } } } }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
@@ -283,10 +329,31 @@ describe('the panel', () => {
      * replaces `window.location` to watch a navigation, and a route chosen
      * here should not depend on what that left behind.
      */
+    const PEOPLE_ROOTS = ['donat_auth_user', 'donat_auth_user_by_pk', 'donat_auth_invitation', 'donat_auth_invitation_by_pk', 'donat_auth_event'];
+
+    function Where(): React.ReactElement {
+      const at = useLocation();
+      return <output data-testid="where">{at.pathname}</output>;
+    }
+
     function mount(
       path = '/users',
-      { user = ADA as Record<string, unknown>, users }: { user?: Record<string, unknown>; users?: Record<string, unknown>[] } = {},
+      {
+        user = ADA as Record<string, unknown>,
+        users,
+        roots = PEOPLE_ROOTS,
+        tools = [],
+      }: {
+        user?: Record<string, unknown>;
+        users?: Record<string, unknown>[];
+        /** The query roots the role's schema has. */
+        roots?: string[];
+        /** The MCP tools the role is published. */
+        tools?: string[];
+      } = {},
     ) {
+      // `tools/list` is kept per stand for the page's life; each case is a new page.
+      forgetAgentTools();
       const fetchStub = vi.fn<typeof fetch>(async (input, init) => {
         if (String(input).includes('/auth/session')) {
           return new Response(
@@ -305,7 +372,19 @@ describe('the panel', () => {
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
         }
+        if (String(input) === '/mcp') {
+          const rpc = JSON.parse(String(init?.body)) as { id: unknown; method: string; params?: { name?: string } };
+          const result =
+            rpc.method === 'tools/list'
+              ? { tools: tools.map((name) => ({ name })) }
+              : { content: [{ type: 'text', text: '{}' }], structuredContent: { calls: [], totals: [], next: null }, isError: false };
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
         const { query } = JSON.parse((init?.body as string) ?? '{}') as { query: string };
+        if (query.includes('PanelReadableRoots')) return schemaOf(roots);
         if (query.includes('query KnownRoles')) {
           return new Response(
             JSON.stringify({ data: { people: [{ user_role: 'support' }, { user_role: 'support' }, { user_role: 'auditor' }] } }),
@@ -346,16 +425,79 @@ describe('the panel', () => {
         <MemoryRouter initialEntries={[path]}>
           <Providers stands={platform}>
             <AppRoutes />
+            <Where />
           </Providers>
         </MemoryRouter>,
       );
       return fetchStub;
     }
 
+    const documents = (fetchStub: ReturnType<typeof mount>) =>
+      fetchStub.mock.calls
+        .filter((call) => String(call[0]) === '/v1/graphql')
+        .map((call) => String(call[1]?.body ?? ''));
+    const peopleAsked = (fetchStub: ReturnType<typeof mount>) =>
+      documents(fetchStub).filter((body) => body.includes('donat_auth_user'));
+
+    /**
+     * Regression: a manager, who may read no people, was sent to the Users
+     * list, which the engine refused (and journalled) every time.
+     */
+    it('lands a role that reads no table on the first agent screen it is offered, asking nothing of the people', async () => {
+      const fetchStub = mount('/', { roots: ['pet', 'pet_by_pk'], tools: ['list_calls'] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/agent/calls'), { timeout: 5000 });
+      await screen.findByRole('heading', { level: 1, name: 'Calls' });
+      // No Data group and no Access group (#116's people): nothing in them would open.
+      expect(screen.queryByTestId('nav-data')).toBeNull();
+      expect(screen.queryByTestId('nav-access')).toBeNull();
+      expect(screen.queryByTestId('data-nav-loading')).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Users' })).toBeNull();
+      expect(peopleAsked(fetchStub)).toEqual([]);
+    });
+
+    it('lands a role offered nothing at all on its own account', async () => {
+      mount('/', { roots: [], tools: [] });
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/account'), { timeout: 5000 });
+    });
+
+    it('still lands a role that reads people on Users, with them in the sidebar under Access', async () => {
+      mount('/');
+      await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/users'), { timeout: 5000 });
+      const nav = await screen.findByTestId('nav-access');
+      expect(nav.textContent).toContain('Access');
+      // The engine's people are the stand's only tables: no empty Data group.
+      expect(screen.queryByTestId('nav-data')).toBeNull();
+      expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Users', 'Invitations', 'Sign-in journal']);
+    });
+
+    it('lists in the sidebar only the tables the role may read', async () => {
+      mount('/invitations', { roots: ['donat_auth_invitation', 'donat_auth_invitation_by_pk'] });
+      const nav = await screen.findByTestId('nav-access', undefined, { timeout: 5000 });
+      expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Invitations']);
+    });
+
+    it('says a role cannot read a table it is sent to directly, and asks the engine nothing about it', async () => {
+      const fetchStub = mount('/users', { roots: ['pet', 'pet_by_pk'], tools: ['list_calls'] });
+      const state = await screen.findByTestId('resource-unreadable-state', undefined, { timeout: 5000 });
+      expect(state.textContent).toContain('Your role cannot read Users');
+      expect(screen.getByRole('link', { name: 'Go to the start' }).getAttribute('href')).toBe('/');
+      expect(screen.getByTestId('where').textContent).toBe('/users');
+      // A record's address too: nothing mounts that would read it.
+      expect(peopleAsked(fetchStub)).toEqual([]);
+    });
+
+    it('asks nothing of a record a role cannot read, at its own address', async () => {
+      const fetchStub = mount('/users/u-ada/edit', { roots: ['pet'] });
+      expect((await screen.findByTestId('resource-unreadable-state', undefined, { timeout: 5000 })).textContent).toContain(
+        'Your role cannot read Users',
+      );
+      expect(peopleAsked(fetchStub)).toEqual([]);
+    });
+
     it('lists the engine’s own users, keyed by the id a session carries', async () => {
       const fetchStub = mount();
 
-      await waitFor(() => expect(screen.getByText('ada@example.test')).toBeDefined(), {
+      await waitFor(() => expect(screen.getAllByText('ada@example.test').length).toBeGreaterThan(0), {
         timeout: 5000,
       });
       for (const label of ['Users', 'Invitations']) {
@@ -375,9 +517,12 @@ describe('the panel', () => {
       // Whatever a deployment's permission allows, the panel never asks.
       expect(documents.every((document) => !document.includes('password_hash'))).toBe(true);
 
-      // Whether somebody is blocked is a column here, though it is not a
-      // field of the form that makes a new person.
-      expect(screen.getAllByText('Blocked').length).toBeGreaterThan(0);
+      // Whether somebody is blocked is said here, as their status, though it
+      // is not a field of the form that makes a new person — and the list is
+      // filtered by it through the Status facet, not a second "Blocked" one.
+      expect(screen.getAllByText('Active').length).toBeGreaterThan(0);
+      expect(screen.getByRole('button', { name: /^status$/i })).toBeDefined();
+      expect(screen.queryByRole('button', { name: /^blocked$/i })).toBeNull();
 
       // The row leads to the record by `user_id`: the table has no `id`.
       expect(document.querySelector('a[href="/users/u-ada"]')).not.toBeNull();
@@ -392,6 +537,8 @@ describe('the panel', () => {
       const fetchStub = mount('/users/create');
 
       await waitFor(() => expect(screen.getByTestId('invite-dialog')).toBeDefined(), { timeout: 5000 });
+      // The address says the dialog's own word, not the generic "New".
+      expect(screen.getByTestId('header-breadcrumbs').textContent).toContain('Invite');
       fireEvent.change(screen.getByTestId('invite-email'), { target: { value: 'ADA@example.test' } });
       fireEvent.click(screen.getByTestId('invite-role'));
       fireEvent.click((await screen.findAllByRole('option'))[0]);
@@ -419,9 +566,12 @@ describe('the panel', () => {
         ],
       });
 
-      await waitFor(() => expect(screen.getByText('grace@example.test')).toBeDefined(), { timeout: 5000 });
-      expect(screen.getByText('Invited')).toBeDefined();
-      expect(screen.getByText('Last sign-in')).toBeDefined();
+      // An address is drawn unbroken (`Unbroken`, in pieces), and the table
+      // and its phone list both carry each row: read the badge, not the text.
+      await waitFor(() => expect(screen.getAllByText('Invited').length).toBeGreaterThan(0), { timeout: 4000 });
+      expect(screen.getAllByText('Last sign-in').length).toBeGreaterThan(0);
+      // The last sign-in is a moment, drawn through `When` like every other.
+      expect(document.querySelector('time[datetime="2026-11-29T09:30:00.000Z"]')).not.toBeNull();
       // A column worked out from related rows is not offered for sorting: the
       // engine has no column to order the people by it.
       expect(screen.queryByRole('button', { name: /last sign-in/i })).toBeNull();
@@ -437,7 +587,9 @@ describe('the panel', () => {
       fireEvent.click(screen.getByTestId('record-more'));
       fireEvent.click(await screen.findByRole('menuitem', { name: /^block$/i }));
       expect(await screen.findByText(/every session they hold is refused/)).toBeDefined();
-      fireEvent.click(screen.getByTestId('block-confirm'));
+      // Asked through ConfirmDialog, dialog-1's destructive panel: its action says what it does.
+      const dialog = screen.getByTestId('block-dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: /^block$/i }));
 
       await waitFor(() => expect(written(fetchStub, 'mutation SetBlocked(')).toEqual({ user: 'u-ada', blocked: true }));
     });
@@ -651,7 +803,7 @@ describe('the panel', () => {
       );
       // The shell is around it: the sidebar is there, and so is the role.
       expect(screen.getByText('role: support')).toBeDefined();
-      expect(screen.getByTestId('account-save-password')).toBeDefined();
+      expect(screen.getByTestId('account-change-password')).toBeDefined();
     });
   });
 });

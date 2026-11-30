@@ -1,16 +1,30 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactElement } from 'react';
-import { AppWindowIcon, CopyIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon } from 'lucide-react';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+  Fragment,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactElement,
+  type ReactNode,
+  type Ref,
+} from 'react';
+import {
+  AppWindowIcon,
+  CheckIcon,
+  ClockIcon,
+  CopyIcon,
+  KeyRoundIcon,
+  MoreHorizontalIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  TriangleAlertIcon,
+  XIcon,
+  type LucideIcon,
+} from 'lucide-react';
+import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -20,11 +34,23 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/spinner';
+import { cn } from '@/lib/utils';
+import { FormError } from '../components/auth-card';
+import { MCP_PATH } from '../data/mcp-client';
+import { GRAPHQL_URL } from '../env';
 import {
   DEFAULT_KEY_DAYS,
   KEY_LIFETIMES,
@@ -39,59 +65,126 @@ import {
   type ConnectedApplication,
   type IssuedKey,
 } from '../auth/account-api';
+import { expiresInLabel, keyCounts, keyEnded, keyStatus, type KeyStatus } from '../auth/key-status';
 import { LoginRefusal, explainFailure } from '../auth/login-api';
+import { ConfirmDialog } from '../panel/confirm';
+import { formatWhen } from '../panel/format';
 import { notify } from '../panel/notify';
-import { SectionCard, StatusBadge } from '../panel/presentation';
-import { formatDateTime } from '../panel/resource-meta';
+import { SectionCard } from '../panel/page';
+import { StatusBadge } from '../panel/presentation';
+import { When } from '../panel/when';
+
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): account-1's section cards and list rows; settings-9's "…" row menu (DropdownMenu, a destructive item after a separator); settings-8's access keys — counts in the card description, "Expires in N days" / "Expired" badges, ended rows muted, the new key in a bordered copy field with a check; dialog-1's destructive panel (ConfirmDialog) for ending and revoking.
 
 /**
  * The account's connections beyond this browser, as two section cards of the
- * account block (account-1): the applications the person let act as them, and
- * the access keys they issued for programs. Each row says what it is and when
- * it was last used, with the one button that ends it.
+ * account page: the applications the person let act as them, and the access
+ * keys they issued for programs. Each row says what it is and when it was
+ * last used; ending one always asks first.
  */
 
-/** A row of a section card's list: the account block's list row. */
-function Row({
+/* -------------------------------------------------------------- shared rows */
+
+/**
+ * One row of a section card's list — account-1's list row: an icon tile, a
+ * title with its badge, a muted line, and the row's actions on the right. An
+ * `ended` row is drawn muted (settings-8's revoked key).
+ */
+export function ListRow({
   icon: Icon,
   title,
-  meta,
   badge,
+  meta,
   actions,
+  ended = false,
+  children,
   testId,
 }: {
-  icon: typeof KeyRoundIcon;
-  title: string;
-  meta: string;
-  badge?: ReactElement | null;
-  actions: ReactElement;
+  icon: LucideIcon;
+  title: ReactNode;
+  badge?: ReactNode;
+  meta?: ReactNode;
+  actions?: ReactNode;
+  ended?: boolean;
+  children?: ReactNode;
   testId?: string;
 }): ReactElement {
   return (
-    <li className="flex flex-wrap items-center gap-4 px-6 py-4 sm:flex-nowrap" data-testid={testId}>
+    <li className={cn('flex items-center gap-3 px-4 py-3.5', ended && 'bg-muted/30')} data-testid={testId}>
       <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
-        <Icon className="size-4" />
+        <Icon className="size-4" aria-hidden="true" />
       </span>
       <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-foreground">
-          <span className="break-all">{title}</span>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <h3 className={cn('mb-0 text-sm heading-xs break-all', ended && 'text-muted-foreground')}>{title}</h3>
           {badge}
-        </p>
-        <p className="text-sm text-pretty text-muted-foreground">{meta}</p>
+        </div>
+        {meta ? <p className="text-sm text-pretty text-muted-foreground">{meta}</p> : null}
+        {children}
       </div>
-      <div className="flex gap-2 max-sm:w-full">{actions}</div>
+      {actions ? <div className="flex shrink-0 items-center gap-1">{actions}</div> : null}
     </li>
   );
 }
 
+/** A row's menu: settings-9's ghost "…" with its items, a destructive one last. */
+function RowActions({
+  label,
+  items,
+  testId,
+}: {
+  label: string;
+  items: { label: string; onSelect: () => void; destructive?: boolean; testId?: string }[];
+  testId?: string;
+}): ReactElement {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={label} data-testid={testId} />}>
+        <MoreHorizontalIcon />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-40">
+        {items.map((item, index) => (
+          <Fragment key={item.label}>
+            {item.destructive && index > 0 ? <DropdownMenuSeparator /> : null}
+            <DropdownMenuItem
+              variant={item.destructive ? 'destructive' : 'default'}
+              onClick={item.onSelect}
+              data-testid={item.testId}
+            >
+              {item.label}
+            </DropdownMenuItem>
+          </Fragment>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** A list that could not be read: said in the card, with the way to read it again. */
+function ListError({ message, onRetry, testId }: { message: string; onRetry: () => void; testId: string }): ReactElement {
+  return (
+    <div className="px-4 py-4">
+      <Alert variant="destructive">
+        <AlertDescription data-testid={testId}>{message}</AlertDescription>
+        <AlertAction>
+          <Button variant="outline" size="sm" onClick={onRetry}>
+            Try again
+          </Button>
+        </AlertAction>
+      </Alert>
+    </div>
+  );
+}
+
 function Empty({ children }: { children: string }): ReactElement {
-  return <p className="px-6 py-5 text-sm text-muted-foreground">{children}</p>;
+  return <p className="px-4 py-5 text-sm text-muted-foreground">{children}</p>;
 }
 
 function Loading(): ReactElement {
   return (
-    <div className="px-6 py-5">
-      <Skeleton className="h-10 w-full" />
+    <div className="flex flex-col gap-3 px-4 py-4" aria-busy="true">
+      <Skeleton className="h-9 w-full" />
+      <Skeleton className="h-9 w-2/3" />
     </div>
   );
 }
@@ -108,25 +201,52 @@ function alreadyGone(cause: unknown, code: string): boolean {
   return cause instanceof LoginRefusal && cause.code === code;
 }
 
-function lastUsed(at: string | null): string {
-  return at ? `last used ${formatDateTime(at)}` : 'never used yet';
+function lastUsed(at: string | null): ReactNode {
+  return at ? (
+    <>
+      last used <When value={at} style="relative" />
+    </>
+  ) : (
+    'never used yet'
+  );
+}
+
+/** A row's muted line: its parts, the empty ones left out, between middots. */
+function metaLine(parts: ReactNode[]): ReactNode {
+  return parts
+    .filter((part) => part !== null && part !== undefined && part !== false && part !== '')
+    .map((part, index) => (
+      <Fragment key={index}>
+        {index > 0 ? ' · ' : null}
+        {part}
+      </Fragment>
+    ));
 }
 
 /* -------------------------------------------------------------- applications */
 
-export function ConnectedApplicationsCard(): ReactElement {
+export function ConnectedApplicationsCard({
+  onLoaded,
+}: {
+  /** The rows each time they are read: the account page counts them. */
+  onLoaded?: (rows: ConnectedApplication[] | null) => void;
+} = {}): ReactElement {
   const [rows, setRows] = useState<ConnectedApplication[] | null>(null);
   const [error, setError] = useState('');
   const [ending, setEnding] = useState<ConnectedApplication | null>(null);
-  const [busy, setBusy] = useState(false);
+  const loaded = useRef(onLoaded);
+  loaded.current = onLoaded;
 
   const load = useCallback(async () => {
+    setError('');
     try {
-      setRows(await listApplications());
-      setError('');
+      const answer = await listApplications();
+      setRows(answer);
+      loaded.current?.(answer);
     } catch (cause: unknown) {
       setError(explainFailure(cause));
       setRows([]);
+      loaded.current?.(null);
     }
   }, []);
   useEffect(() => {
@@ -135,22 +255,15 @@ export function ConnectedApplicationsCard(): ReactElement {
 
   const end = async () => {
     if (!ending) return;
-    setBusy(true);
     try {
       await endApplication(ending.id);
       notify.success(`${ending.clientName} is no longer connected`);
-      setEnding(null);
-      await load();
     } catch (cause: unknown) {
-      notify.error(explainFailure(cause));
       // Ended elsewhere already: the row on screen is what is out of date.
-      if (alreadyGone(cause, 'application_not_found')) {
-        setEnding(null);
-        await load();
-      }
-    } finally {
-      setBusy(false);
+      if (!alreadyGone(cause, 'application_not_found')) throw new Error(explainFailure(cause));
+      notify.info(explainFailure(cause));
     }
+    await load();
   };
 
   return (
@@ -161,11 +274,7 @@ export function ConnectedApplicationsCard(): ReactElement {
       description="Applications you let act as you, such as an AI assistant. Ending one signs it out on its next request."
     >
       {error ? (
-        <div className="px-6 py-4">
-          <Alert variant="destructive">
-            <AlertDescription data-testid="applications-error">{error}</AlertDescription>
-          </Alert>
-        </div>
+        <ListError message={error} onRetry={() => void load()} testId="applications-error" />
       ) : rows === null ? (
         <Loading />
       ) : rows.length === 0 ? (
@@ -173,21 +282,29 @@ export function ConnectedApplicationsCard(): ReactElement {
       ) : (
         <ul className="divide-y" data-testid="applications">
           {rows.map((app) => (
-            <Row
+            <ListRow
               key={app.id}
               testId="application"
               icon={AppWindowIcon}
               title={app.clientName}
-              meta={[
+              meta={metaLine([
                 app.redirectAddress ? `answers go to ${app.redirectAddress}` : null,
-                app.connectedAt ? `connected ${formatDateTime(app.connectedAt)}` : null,
+                app.connectedAt ? (
+                  <>
+                    connected <When value={app.connectedAt} />
+                  </>
+                ) : null,
                 // The engine starts `last_used_at` at the connection's own time.
                 usedSince(app.connectedAt, app.lastUsedAt) ? lastUsed(app.lastUsedAt) : 'not used since',
-              ]
-                .filter(Boolean)
-                .join(' · ')}
+              ])}
               actions={
-                <Button variant="outline" className="max-sm:w-full" onClick={() => setEnding(app)}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="-mr-2 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  aria-label={`End ${app.clientName}`}
+                  onClick={() => setEnding(app)}
+                >
                   End
                 </Button>
               }
@@ -195,75 +312,323 @@ export function ConnectedApplicationsCard(): ReactElement {
           ))}
         </ul>
       )}
-      <AlertDialog open={ending !== null} onOpenChange={(open) => !open && !busy && setEnding(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>End the connection?</AlertDialogTitle>
-            <AlertDialogDescription>
-              <span className="block font-medium text-foreground break-words">{ending?.clientName}</span>
-              It stops acting as you on its next request. To use it again you allow it again.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" disabled={busy} onClick={() => void end()} data-testid="application-end-confirm">
-              {busy ? 'Ending…' : 'End it'}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={ending !== null}
+        onOpenChange={(open) => !open && setEnding(null)}
+        title="End the connection?"
+        description={
+          <>
+            <span className="font-medium break-words text-foreground">{ending?.clientName}</span> stops acting as
+            you on its next request. To use it again you allow it again.
+          </>
+        }
+        actionLabel="End connection"
+        pendingLabel="Ending…"
+        onConfirm={end}
+        testId="application-end"
+      />
     </SectionCard>
   );
 }
 
 /* ------------------------------------------------------------------ keys */
 
-/** The value of a key just issued, said once, with the way to keep it. */
-function IssuedValue({ issued, onDone }: { issued: IssuedKey; onDone: () => void }): ReactElement {
+/**
+ * A value to copy whole, in settings-8's bordered field: read-only, selected
+ * on focus, and a copy button inside it that turns into a check. The copy is
+ * also announced (`aria-live`), for whoever cannot see the icon change.
+ */
+function CopyField({
+  label,
+  value,
+  testId,
+  copyTestId,
+  buttonRef,
+  onCopied,
+}: {
+  label: string;
+  value: string;
+  testId?: string;
+  copyTestId?: string;
+  buttonRef?: Ref<HTMLButtonElement>;
+  onCopied?: () => void;
+}): ReactElement {
+  const id = useId();
   const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <InputGroup>
+        <InputGroupInput
+          id={id}
+          readOnly
+          value={value}
+          spellCheck={false}
+          className="font-mono text-xs"
+          data-testid={testId}
+          onFocus={(event) => event.currentTarget.select()}
+        />
+        <InputGroupAddon align="inline-end">
+          <InputGroupButton
+            ref={buttonRef}
+            size="icon-xs"
+            aria-label={copied ? `${label} copied` : `Copy ${label.toLowerCase()}`}
+            data-testid={copyTestId}
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(value);
+                setCopied(true);
+                onCopied?.();
+                clearTimeout(timer.current);
+                timer.current = setTimeout(() => setCopied(false), 2000);
+              } catch {
+                notify.info(`Select the ${label.toLowerCase()} and copy it`);
+              }
+            }}
+          >
+            {copied ? <CheckIcon /> : <CopyIcon />}
+          </InputGroupButton>
+        </InputGroupAddon>
+      </InputGroup>
+      <span className="sr-only" aria-live="polite">
+        {copied ? `${label} copied.` : ''}
+      </span>
+    </Field>
+  );
+}
+
+/** This deployment's own addresses, as a program outside the browser reaches them. */
+function addresses(): { graphql: string; mcp: string } {
+  const origin = window.location.origin;
+  return { graphql: new URL(GRAPHQL_URL, origin).href, mcp: new URL(MCP_PATH, origin).href };
+}
+
+/**
+ * The value of a key just issued, said once, with what a program does with
+ * it: the header it sends, and the two addresses it sends it to.
+ *
+ * Nothing closes this but Done, and Done asks first when nothing was copied:
+ * the key goes on working whether or not anybody kept it, and nobody can show
+ * it again.
+ */
+function IssuedValue({
+  issued,
+  copied,
+  onCopied,
+  asking,
+  onAsk,
+  onDone,
+}: {
+  issued: IssuedKey;
+  copied: boolean;
+  onCopied: () => void;
+  asking: boolean;
+  onAsk: (asking: boolean) => void;
+  onDone: () => void;
+}): ReactElement {
+  const copyRef = useRef<HTMLButtonElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
+  const { graphql, mcp } = addresses();
+  // Focus starts where the one thing to do is: copying the key.
+  useEffect(() => {
+    copyRef.current?.focus();
+  }, []);
+  useEffect(() => {
+    if (asking) backRef.current?.focus();
+  }, [asking]);
   return (
     <>
-      <Alert>
-        <KeyRoundIcon />
-        <AlertTitle>Copy it now</AlertTitle>
-        <AlertDescription>
-          This is the only time the key is shown. Store it where the program reads its secrets; if it
-          is lost, issue a new one.
-        </AlertDescription>
-      </Alert>
-      <div className="flex items-stretch gap-2">
-        <code
-          className="min-w-0 flex-1 rounded-lg border bg-muted/50 px-3 py-2 font-mono text-xs break-all select-all"
-          data-testid="key-value"
+      <CopyField
+        label="Key"
+        value={issued.key}
+        testId="key-value"
+        copyTestId="key-copy"
+        buttonRef={copyRef}
+        onCopied={onCopied}
+      />
+      <FieldGroup className="gap-3 rounded-lg border bg-muted/40 p-3">
+        <p className="text-sm font-medium text-foreground">How a program uses it</p>
+        <CopyField label="Request header" value={`Authorization: Bearer ${issued.key}`} testId="key-header" onCopied={onCopied} />
+        <CopyField label="GraphQL address" value={graphql} testId="key-graphql" />
+        <CopyField label="MCP address" value={mcp} testId="key-mcp" />
+      </FieldGroup>
+      {asking ? (
+        <div
+          role="group"
+          aria-labelledby="key-close-question"
+          className="flex gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-3"
+          data-testid="key-close-question"
         >
-          {issued.key}
-        </code>
-        <Button
-          type="button"
-          variant="outline"
-          size="icon"
-          aria-label="Copy the key"
-          data-testid="key-copy"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(issued.key);
-              setCopied(true);
-            } catch {
-              notify.info('Select the key and copy it');
-            }
-          }}
-        >
-          <CopyIcon />
-        </Button>
-      </div>
-      {copied ? <p className="text-sm text-muted-foreground">Copied.</p> : null}
+          <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+          <div className="flex flex-col gap-0.5">
+            <p id="key-close-question" className="text-sm font-medium text-foreground">
+              Close without copying?
+            </p>
+            <p className="text-sm text-pretty text-muted-foreground">
+              The key keeps working until you revoke it, and nobody can show it again.
+            </p>
+          </div>
+        </div>
+      ) : null}
       <DialogFooter>
-        <Button type="button" onClick={onDone} data-testid="key-done">
-          Done
-        </Button>
+        {asking ? (
+          <>
+            <Button ref={backRef} type="button" variant="outline" onClick={() => onAsk(false)} data-testid="key-keep-open">
+              Go back
+            </Button>
+            <Button type="button" variant="destructive" onClick={onDone} data-testid="key-close-anyway">
+              Close without copying
+            </Button>
+          </>
+        ) : (
+          <Button type="button" onClick={() => (copied ? onDone() : onAsk(true))} data-testid="key-done">
+            Done
+          </Button>
+        )}
       </DialogFooter>
     </>
   );
+}
+
+/** Marks the history entry `useLeaveGuard` pushes in front of the page's own. */
+const LEAVE_GUARD = 'donatLeaveGuard';
+
+function guarded(state: unknown): boolean {
+  return typeof state === 'object' && state !== null && (state as Record<string, unknown>)[LEAVE_GUARD] === true;
+}
+
+/**
+ * While `active`, leaving the page asks first: closing the tab or reloading
+ * gets the browser's own question (`beforeunload`), and the browser's Back
+ * calls `onLeave` instead of leaving.
+ *
+ * The panel runs on `<BrowserRouter>`, which has no `useBlocker`, so Back is
+ * held the old way: an entry for the same address is pushed in front of the
+ * page's own, and when Back pops it the router sees the address it already
+ * shows (nothing unmounts), `onLeave` asks, and the entry goes back in front
+ * so the next Back is held too. A pop that lands on another such entry (one
+ * left behind by StrictMode's mount, unmount, mount) is not a leave. When the
+ * guard ends while its entry is still the current one, the entry is popped,
+ * so it leaves nothing behind in the history to step through.
+ */
+function useLeaveGuard(active: boolean, onLeave: () => void): void {
+  const leave = useRef(onLeave);
+  leave.current = onLeave;
+  useEffect(() => {
+    if (!active) return;
+    const hold = () => {
+      const state = window.history.state as Record<string, unknown> | null;
+      window.history.pushState({ ...(state ?? {}), [LEAVE_GUARD]: true }, '');
+    };
+    const onPop = (event: PopStateEvent) => {
+      if (guarded(event.state)) return;
+      hold();
+      leave.current();
+    };
+    const onUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // Older browsers ask only when a return value is set.
+      event.returnValue = '';
+    };
+    hold();
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('beforeunload', onUnload);
+      if (guarded(window.history.state)) window.history.back();
+    };
+  }, [active]);
+}
+
+/**
+ * The dialog a key is issued in, new or replacing another. While a value is on
+ * screen it has no close button, a click outside does nothing, and Escape asks
+ * the same question Done asks before anything was copied. Until it is copied,
+ * the browser's Back asks that question too, and reloading or closing the tab
+ * gets the browser's own.
+ */
+function KeyDialog({
+  open,
+  issued,
+  busy,
+  onClose,
+  icon: Icon,
+  title,
+  description,
+  testId,
+  children,
+}: {
+  open: boolean;
+  issued: IssuedKey | null;
+  busy: boolean;
+  onClose: () => void;
+  icon: LucideIcon;
+  title: string;
+  description: ReactNode;
+  testId: string;
+  /** The form, while nothing is issued yet. */
+  children: ReactNode;
+}): ReactElement {
+  const [copied, setCopied] = useState(false);
+  const [asking, setAsking] = useState(false);
+
+  const close = () => {
+    setCopied(false);
+    setAsking(false);
+    onClose();
+  };
+
+  useLeaveGuard(open && issued !== null && !copied, () => setAsking(true));
+
+  return (
+    <Dialog
+      open={open}
+      disablePointerDismissal={issued !== null}
+      onOpenChange={(next) => {
+        if (next || busy) return;
+        if (issued === null) close();
+        // The value is on screen: only Done closes it, and only once it was kept.
+        else if (!copied) setAsking(true);
+      }}
+    >
+      <DialogContent
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg"
+        showCloseButton={issued === null}
+        data-testid={testId}
+      >
+        <DialogHeader className="gap-2">
+          <span className="mb-2 flex size-10 items-center justify-center rounded-full bg-muted text-foreground">
+            <Icon className="size-5" aria-hidden="true" />
+          </span>
+          <DialogTitle className={cn('mb-0 leading-none heading-xs', issued === null && 'pr-8')}>{title}</DialogTitle>
+          <DialogDescription className="text-pretty">{description}</DialogDescription>
+        </DialogHeader>
+        {issued ? (
+          <IssuedValue
+            issued={issued}
+            copied={copied}
+            onCopied={() => {
+              setCopied(true);
+              setAsking(false);
+            }}
+            asking={asking}
+            onAsk={setAsking}
+            onDone={close}
+          />
+        ) : (
+          children
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** "Works until Mar 1" — the moment `days` from now, as the key list will show it. */
+function worksUntil(days: number, now: number = Date.now()): string {
+  return formatWhen(new Date(now + days * 86_400_000), 'date');
 }
 
 function NewKeyDialog({
@@ -304,83 +669,75 @@ function NewKeyDialog({
   };
 
   return (
-    <Dialog
+    <KeyDialog
       open={open}
-      // While the value is on screen only Done closes it: a stray click must
-      // not throw away the one time it is shown.
-      disablePointerDismissal={issued !== null}
-      onOpenChange={(next) => !next && !busy && close()}
+      issued={issued}
+      busy={busy}
+      onClose={close}
+      icon={KeyRoundIcon}
+      testId="key-dialog"
+      title={issued ? 'Copy your new key now' : 'New access key'}
+      description={
+        issued
+          ? `“${issued.name}” works until ${formatWhen(issued.expiresAt)}. This is the only time it is shown; if it is lost, issue a new one.`
+          : 'A key lets a program with no browser act as you: a script, a scheduled job, a server. It can do what you can do here.'
+      }
     >
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md" data-testid="key-dialog">
-        <DialogHeader className="gap-2">
-          <span className="mb-2 flex size-10 items-center justify-center rounded-full bg-muted text-foreground">
-            <KeyRoundIcon className="size-5" aria-hidden />
-          </span>
-          <DialogTitle className="mb-0 pr-8 leading-none heading-xs">{issued ? 'Your new key' : 'New access key'}</DialogTitle>
-          <DialogDescription className="text-pretty">
-            {issued
-              ? `“${issued.name}” works until ${formatDateTime(issued.expiresAt)}.`
-              : 'A key lets a program with no browser act as you: a script, a scheduled job, a server. It can do what you can do here.'}
-          </DialogDescription>
-        </DialogHeader>
-        {issued ? (
-          <IssuedValue issued={issued} onDone={close} />
-        ) : (
-          <form onSubmit={(event) => void submit(event)} noValidate className="grid gap-4">
-            <FieldGroup className="gap-4">
-              <Field>
-                <FieldLabel htmlFor="key-name">Name</FieldLabel>
-                <Input
-                  id="key-name"
-                  data-testid="key-name"
-                  placeholder="Nightly report"
-                  value={name}
-                  onChange={(event) => {
-                    setName(event.target.value);
-                    setError('');
-                  }}
-                />
-                <FieldDescription>What uses it, so you know which one to end.</FieldDescription>
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="key-lifetime">Works for</FieldLabel>
-                <Select
-                  value={days}
-                  onValueChange={(value) => setDays(String(value))}
-                  items={KEY_LIFETIMES.map((d) => ({ value: String(d), label: `${d} days` }))}
-                >
-                  <SelectTrigger id="key-lifetime" className="w-full" data-testid="key-lifetime">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {KEY_LIFETIMES.map((d) => (
-                      <SelectItem key={d} value={String(d)}>
-                        {d} days
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </Field>
-            </FieldGroup>
-            {error ? (
-              <p role="alert" className="text-sm font-medium text-destructive" data-testid="key-error">
-                {error}
-              </p>
-            ) : null}
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={close} disabled={busy}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={busy || !name.trim()} data-testid="key-create">
-                {busy ? <Spinner data-icon="inline-start" /> : null}
-                Create
-              </Button>
-            </DialogFooter>
-          </form>
-        )}
-      </DialogContent>
-    </Dialog>
+      <form onSubmit={(event) => void submit(event)} noValidate className="grid gap-4">
+        <FieldGroup className="gap-4">
+          <Field>
+            <FieldLabel htmlFor="key-name">Name</FieldLabel>
+            <Input
+              id="key-name"
+              data-testid="key-name"
+              placeholder="Nightly report"
+              value={name}
+              onChange={(event) => {
+                setName(event.target.value);
+                setError('');
+              }}
+            />
+            <FieldDescription>What uses it, so you know which one to end.</FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="key-lifetime">Works for</FieldLabel>
+            <Select
+              value={days}
+              onValueChange={(value) => setDays(String(value))}
+              items={KEY_LIFETIMES.map((d) => ({ value: String(d), label: `${d} days` }))}
+            >
+              <SelectTrigger id="key-lifetime" className="w-full" data-testid="key-lifetime">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {KEY_LIFETIMES.map((d) => (
+                  <SelectItem key={d} value={String(d)}>
+                    {d} days
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <FieldDescription data-testid="key-works-until">Works until {worksUntil(Number(days))}.</FieldDescription>
+          </Field>
+        </FieldGroup>
+        <FormError testId="key-error">{error}</FormError>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={close} disabled={busy}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={busy || !name.trim()} data-testid="key-create">
+            {busy ? <Spinner data-icon="inline-start" /> : null}
+            {busy ? 'Creating…' : 'Create key'}
+          </Button>
+        </DialogFooter>
+      </form>
+    </KeyDialog>
   );
+}
+
+/** When a key replaced now with `seconds` of grace stops: "now", or the moment. */
+function stopsAt(seconds: number, now: number = Date.now()): string {
+  return seconds === 0 ? 'as soon as the new one is made' : formatWhen(new Date(now + seconds * 1000));
 }
 
 function RotateKeyDialog({
@@ -396,6 +753,8 @@ function RotateKeyDialog({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [issued, setIssued] = useState<IssuedKey | null>(null);
+  // Said after the replacement is made, from the moment it was made.
+  const [oldStops, setOldStops] = useState('');
 
   const close = () => {
     setGrace(String(ROTATION_GRACE[2].seconds));
@@ -410,7 +769,10 @@ function RotateKeyDialog({
     setError('');
     setBusy(true);
     try {
-      setIssued(await rotateKey(target.id, Number(grace)));
+      const seconds = Number(grace);
+      const replacement = await rotateKey(target.id, seconds);
+      setOldStops(seconds === 0 ? 'has stopped working' : `stops working ${stopsAt(seconds)}`);
+      setIssued(replacement);
       onRotated();
     } catch (cause: unknown) {
       setError(explainFailure(cause));
@@ -420,84 +782,113 @@ function RotateKeyDialog({
   };
 
   return (
-    <Dialog
+    <KeyDialog
       open={target !== null}
-      disablePointerDismissal={issued !== null}
-      onOpenChange={(next) => !next && !busy && close()}
+      issued={issued}
+      busy={busy}
+      onClose={close}
+      icon={RefreshCwIcon}
+      testId="key-rotate-dialog"
+      title={issued ? 'Copy the replacement now' : 'Replace this key'}
+      description={
+        issued
+          ? `Give this one to the program; it works until ${formatWhen(issued.expiresAt)}. The old one ${oldStops}.`
+          : `A new key for “${target?.name ?? ''}”. The old one can go on working for a while, so the program can switch without a gap.`
+      }
     >
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md" data-testid="key-rotate-dialog">
-        <DialogHeader className="gap-2">
-          <span className="mb-2 flex size-10 items-center justify-center rounded-full bg-muted text-foreground">
-            <RefreshCwIcon className="size-5" aria-hidden />
-          </span>
-          <DialogTitle className="mb-0 pr-8 leading-none heading-xs">
-            {issued ? 'The replacement key' : 'Replace this key'}
-          </DialogTitle>
-          <DialogDescription className="text-pretty">
-            {issued
-              ? 'Give this one to the program; the old one stops when you said.'
-              : `A new key for “${target?.name ?? ''}”. The old one can go on working for a while, so the program can switch without a gap.`}
-          </DialogDescription>
-        </DialogHeader>
-        {issued ? (
-          <IssuedValue issued={issued} onDone={close} />
-        ) : (
-          <form onSubmit={(event) => void submit(event)} noValidate className="grid gap-4">
-            <Field>
-              <FieldLabel htmlFor="key-grace">The old key keeps working</FieldLabel>
-              <Select
-                value={grace}
-                onValueChange={(value) => setGrace(String(value))}
-                items={ROTATION_GRACE.map((g) => ({ value: String(g.seconds), label: g.label }))}
-              >
-                <SelectTrigger id="key-grace" className="w-full" data-testid="key-grace">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {ROTATION_GRACE.map((g) => (
-                    <SelectItem key={g.seconds} value={String(g.seconds)}>
-                      {g.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-            {error ? (
-              <p role="alert" className="text-sm font-medium text-destructive">
-                {error}
-              </p>
-            ) : null}
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={close} disabled={busy}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={busy} data-testid="key-rotate-confirm">
-                {busy ? <Spinner data-icon="inline-start" /> : null}
-                Replace
-              </Button>
-            </DialogFooter>
-          </form>
-        )}
-      </DialogContent>
-    </Dialog>
+      <form onSubmit={(event) => void submit(event)} noValidate className="grid gap-4">
+        <Field>
+          <FieldLabel htmlFor="key-grace">The old key keeps working</FieldLabel>
+          <Select
+            value={grace}
+            onValueChange={(value) => setGrace(String(value))}
+            items={ROTATION_GRACE.map((g) => ({ value: String(g.seconds), label: g.label }))}
+          >
+            <SelectTrigger id="key-grace" className="w-full" data-testid="key-grace">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {ROTATION_GRACE.map((g) => (
+                <SelectItem key={g.seconds} value={String(g.seconds)}>
+                  {g.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <FieldDescription data-testid="key-grace-until">
+            The old key stops {stopsAt(Number(grace))}.
+          </FieldDescription>
+        </Field>
+        <FormError testId="key-rotate-error">{error}</FormError>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={close} disabled={busy}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={busy} data-testid="key-rotate-confirm">
+            {busy ? <Spinner data-icon="inline-start" /> : null}
+            {busy ? 'Replacing…' : 'Replace key'}
+          </Button>
+        </DialogFooter>
+      </form>
+    </KeyDialog>
   );
 }
 
-export function AccessKeysCard(): ReactElement {
+/** settings-8's expiry column, as a badge beside the key's name. */
+function KeyBadge({ status, expiresAt }: { status: KeyStatus; expiresAt: string | null }): ReactElement {
+  switch (status.kind) {
+    case 'revoked':
+      return (
+        <Badge variant="outline" className="text-muted-foreground">
+          <XIcon />
+          Revoked
+        </Badge>
+      );
+    case 'expired':
+      return (
+        <Badge variant="destructive">
+          <ClockIcon />
+          Expired
+        </Badge>
+      );
+    case 'ending':
+      return <StatusBadge label={`Stops ${formatWhen(status.at)}`} tone="waiting" />;
+    case 'expiring':
+      return (
+        <Badge variant="outline" className="tabular-nums" title={formatWhen(expiresAt)}>
+          <ClockIcon />
+          {expiresInLabel(status.days)}
+        </Badge>
+      );
+    default:
+      return <StatusBadge label="Active" tone="positive" />;
+  }
+}
+
+export function AccessKeysCard({
+  onLoaded,
+}: {
+  /** The rows each time they are read: the account page counts the live ones. */
+  onLoaded?: (rows: AccessKey[] | null) => void;
+} = {}): ReactElement {
   const [rows, setRows] = useState<AccessKey[] | null>(null);
   const [error, setError] = useState('');
   const [creating, setCreating] = useState(false);
   const [rotating, setRotating] = useState<AccessKey | null>(null);
   const [revoking, setRevoking] = useState<AccessKey | null>(null);
-  const [busy, setBusy] = useState(false);
+  const loaded = useRef(onLoaded);
+  loaded.current = onLoaded;
 
   const load = useCallback(async () => {
+    setError('');
     try {
-      setRows(await listKeys());
-      setError('');
+      const answer = await listKeys();
+      setRows(answer);
+      loaded.current?.(answer);
     } catch (cause: unknown) {
       setError(explainFailure(cause));
       setRows([]);
+      loaded.current?.(null);
     }
   }, []);
   useEffect(() => {
@@ -506,29 +897,29 @@ export function AccessKeysCard(): ReactElement {
 
   const revoke = async () => {
     if (!revoking) return;
-    setBusy(true);
     try {
       await revokeKey(revoking.id);
       notify.success(`“${revoking.name}” no longer works`);
-      setRevoking(null);
-      await load();
     } catch (cause: unknown) {
-      notify.error(explainFailure(cause));
-      if (alreadyGone(cause, 'key_not_found')) {
-        setRevoking(null);
-        await load();
-      }
-    } finally {
-      setBusy(false);
+      if (!alreadyGone(cause, 'key_not_found')) throw new Error(explainFailure(cause));
+      notify.info(explainFailure(cause));
     }
+    await load();
   };
+
+  const now = Date.now();
+  const counts = rows && !error ? keyCounts(rows, now) : null;
 
   return (
     <SectionCard
       id="keys"
       flush
       title="Access keys"
-      description="Keys you issued for programs that act as you. A key is shown once, when it is made."
+      description={
+        counts && rows && rows.length > 0
+          ? `${counts.active} active${counts.ended ? `, ${counts.ended} ended in the last 30 days` : ''}. A key is shown once, when it is made.`
+          : 'Keys you issued for programs that act as you. A key is shown once, when it is made.'
+      }
       action={
         <Button variant="outline" size="sm" onClick={() => setCreating(true)} data-testid="key-new">
           <PlusIcon data-icon="inline-start" />
@@ -537,11 +928,7 @@ export function AccessKeysCard(): ReactElement {
       }
     >
       {error ? (
-        <div className="px-6 py-4">
-          <Alert variant="destructive">
-            <AlertDescription data-testid="keys-error">{error}</AlertDescription>
-          </Alert>
-        </div>
+        <ListError message={error} onRetry={() => void load()} testId="keys-error" />
       ) : rows === null ? (
         <Loading />
       ) : rows.length === 0 ? (
@@ -549,56 +936,42 @@ export function AccessKeysCard(): ReactElement {
       ) : (
         <ul className="divide-y" data-testid="keys">
           {rows.map((key) => {
-            // A few seconds of slack: the browser's clock is not the database's,
-            // and a key revoked a moment ago must not still look live here.
-            const now = Date.now() + 5_000;
-            const at = (value: string | null) => (value ? new Date(value).getTime() : NaN);
-            // The engine lists keys that ended in the last thirty days too, so
-            // a key is one of: working, working until its rotation's grace
-            // runs out, revoked, or expired.
-            const revoked = at(key.revokeAt) <= now;
-            const expired = !revoked && at(key.expiresAt) <= now;
-            const ended = revoked || expired;
-            const ending = !ended && key.revokeAt !== null;
+            const status = keyStatus(key, now);
+            const ended = keyEnded(status);
+            const items = [
+              ...(status.kind === 'ending' ? [] : [{ label: 'Replace', onSelect: () => setRotating(key), testId: 'key-menu-replace' }]),
+              { label: 'Revoke', onSelect: () => setRevoking(key), destructive: true, testId: 'key-menu-revoke' },
+            ];
             return (
-              <Row
+              <ListRow
                 key={key.id}
                 testId="key"
                 icon={KeyRoundIcon}
                 title={key.name}
-                badge={
-                  revoked ? (
-                    <StatusBadge label="Revoked" tone="neutral" />
-                  ) : expired ? (
-                    <StatusBadge label="Expired" tone="neutral" />
-                  ) : ending ? (
-                    <StatusBadge label={`Stops ${formatDateTime(key.revokeAt)}`} tone="waiting" />
-                  ) : (
-                    <StatusBadge label="Active" tone="positive" />
-                  )
-                }
-                meta={[
-                  ended ? null : key.expiresAt ? `works until ${formatDateTime(key.expiresAt)}` : null,
+                ended={ended}
+                badge={<KeyBadge status={status} expiresAt={key.expiresAt} />}
+                meta={metaLine([
+                  key.createdAt ? (
+                    <>
+                      created <When value={key.createdAt} style="date" />
+                    </>
+                  ) : null,
+                  status.kind === 'revoked' && key.revokeAt ? (
+                    <>
+                      revoked <When value={key.revokeAt} style="date" />
+                    </>
+                  ) : status.kind === 'expired' && key.expiresAt ? (
+                    <>
+                      expired <When value={key.expiresAt} style="date" />
+                    </>
+                  ) : status.kind !== 'ending' && key.expiresAt ? (
+                    <>
+                      works until <When value={key.expiresAt} style="date" />
+                    </>
+                  ) : null,
                   lastUsed(key.lastUsedAt),
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
-                actions={
-                  ended ? (
-                    <></>
-                  ) : (
-                  <>
-                    {!ending ? (
-                      <Button variant="outline" className="max-sm:flex-1" onClick={() => setRotating(key)}>
-                        Replace
-                      </Button>
-                    ) : null}
-                    <Button variant="destructive" className="max-sm:flex-1" onClick={() => setRevoking(key)}>
-                      Revoke
-                    </Button>
-                  </>
-                  )
-                }
+                ])}
+                actions={ended ? null : <RowActions label={`Actions for ${key.name}`} items={items} testId="key-actions" />}
               />
             );
           })}
@@ -606,23 +979,21 @@ export function AccessKeysCard(): ReactElement {
       )}
       <NewKeyDialog open={creating} onClose={() => setCreating(false)} onIssued={() => void load()} />
       <RotateKeyDialog target={rotating} onClose={() => setRotating(null)} onRotated={() => void load()} />
-      <AlertDialog open={revoking !== null} onOpenChange={(open) => !open && !busy && setRevoking(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Revoke this key?</AlertDialogTitle>
-            <AlertDialogDescription>
-              <span className="block font-medium text-foreground break-words">{revoking?.name}</span>
-              Whatever uses it is refused from its next request. This cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" disabled={busy} onClick={() => void revoke()} data-testid="key-revoke-confirm">
-              {busy ? 'Revoking…' : 'Revoke'}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={revoking !== null}
+        onOpenChange={(open) => !open && setRevoking(null)}
+        title="Revoke this key?"
+        description={
+          <>
+            <span className="font-medium break-words text-foreground">“{revoking?.name}”</span>: whatever uses it is
+            refused from its next request. This cannot be undone.
+          </>
+        }
+        actionLabel="Revoke key"
+        pendingLabel="Revoking…"
+        onConfirm={revoke}
+        testId="key-revoke-dialog"
+      />
     </SectionCard>
   );
 }

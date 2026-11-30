@@ -80,6 +80,11 @@ describe('ProvisioningScreen', () => {
     const endpoint = await screen.findByTestId('provisioning-endpoint');
     expect(within(endpoint).getByText('On')).toBeTruthy();
     expect(screen.getByTestId('provisioning-url').textContent).toBe(`${window.location.origin}/scim/v2`);
+    // settings-11's endpoint card: a ruled head, the URL on one line to copy, then its facts.
+    expect(within(endpoint).getByRole('heading', { level: 2, name: 'SCIM endpoint' }).closest('[data-slot="card-header"]')?.className).toContain('border-b');
+    expect(within(endpoint).getByRole('button', { name: 'Copy tenant URL' })).toBeTruthy();
+    const facts = endpoint.querySelector('dl')!;
+    expect(within(facts).getByText('Finds people').nextElementSibling?.textContent).toBe('By address or id, up to 200 a page');
     const served = screen.getByTestId('provisioning-served');
     const row = (name: string) => within(served).getByText(name).closest('tr')!;
     expect(within(row('Rename and change address')).getByText('Yes')).toBeTruthy();

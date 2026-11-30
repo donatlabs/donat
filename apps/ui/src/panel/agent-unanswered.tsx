@@ -1,16 +1,20 @@
 import { useState, type ReactElement } from 'react';
-import { BookXIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CircleHelpIcon, DatabaseIcon, MessageCircleQuestionIcon, ShieldXIcon, type LucideIcon } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card';
+import { BookXIcon, CircleHelpIcon, DatabaseIcon, MessageCircleQuestionIcon, ShieldXIcon, type LucideIcon } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import type { StatusTone } from '../stands/types';
-import { AgentEmpty, AgentGate, AgentPage, ToolName, formatWhen, useToolCall } from './agent';
-import { minuteNow, rangeStart } from './agent-journal';
-import { PageHeader } from './page';
+import { AgentGate, ScopeBadge, StatTiles, ToolName, useSessionTenanted, useToolCall, type StatTile } from './agent';
+import { formatNumber, formatRelative, toDate } from './format';
+import { IdValue } from './ids';
+import { FactList, Inspector, InspectorLayout, useInspectorItem, useLargeScreen } from './inspector';
+import { Page, PageHeader, Section } from './page';
+import { Pager, cursorPager, useCursorPages, useStepBackWhenEmpty } from './pager';
+import { PersonCell } from './person';
 import { StatusBadge } from './presentation';
-import { ErrorState, RetryButton } from './states';
+import { EmptyState, ErrorState, RetryButton } from './states';
+import { DataTable, type Column } from './table';
+import { ALL_KEPT, RangeSelect, useTimeWindow } from './time-window';
+import { When } from './when';
 
 /**
  * The questions people asked their AI assistant that it could not answer, as
@@ -19,13 +23,20 @@ import { ErrorState, RetryButton } from './states';
  *
  * It is built the way the Calls screen is:
  *
+ * - the section-header block's badge (section-header-3) beside the title: the
+ *   readers read every question of their tenant, said in Calls' words —
+ *   "in your tenant" only where the session says the deployment has tenants;
  * - a row of stat tiles, one per reason, as the dashboard workspace block
  *   (workspace-2) draws its tiles — each the engine's count from
- *   `unanswered_totals`, never the panel's sum of a page;
+ *   `unanswered_totals`, never the panel's sum of a page — and each a button
+ *   that filters the list by its reason, as workspace-1's attention banner
+ *   shows the sources that need it;
  * - the table-header block (table-header-2) — a title and its description on
  *   the left, the filters by reason and by time on the right — over the table
  *   block (table-1): when, the question, why, who and what the assistant
- *   tried, with a pager that follows the engine's cursor;
+ *   tried, with a pager that follows the engine's cursor. A row opens the
+ *   agent workflow block's inspector (agent-8) with the whole question; the
+ *   open question is in the URL (`?question=<id>`);
  * - the empty-section block (empty-section-2) when nothing was reported.
  *
  * Everything comes from the engine's `list_unanswered` and
@@ -35,7 +46,7 @@ import { ErrorState, RetryButton } from './states';
  * person's own words and is shown as text, nothing more.
  */
 
-const TITLE = 'Unanswered questions';
+const TITLE = 'Unanswered';
 const DESCRIPTION =
   'Questions people asked their AI assistant that it could not answer from what this deployment gives it. Add the missing knowledge, data or permission, and the next person gets an answer.';
 const PAGE = 25;
@@ -58,24 +69,28 @@ interface ReasonTotal {
   questions: number;
 }
 
-/** Each reason as a person reads it, with what the owner can do about it. */
+/**
+ * Each reason as a person reads it, with what the owner can do about it: the
+ * one map the tiles, the filter, the row badges and the inspector are drawn
+ * from. A reason is a fact, not a state: an outline badge with its own icon,
+ * and only a missing permission in the destructive tone.
+ */
 export const REASONS: Record<Reason, { label: string; note: string; tone: StatusTone; icon: LucideIcon }> = {
-  no_knowledge: { label: 'No knowledge', note: 'add a rule or a worked example', tone: 'waiting', icon: BookXIcon },
-  no_data: { label: 'No data', note: 'publish a tool or a number', tone: 'neutral', icon: DatabaseIcon },
+  no_knowledge: { label: 'No knowledge', note: 'add a rule or a worked example', tone: 'info', icon: BookXIcon },
+  no_data: { label: 'No data', note: 'publish a tool or a number', tone: 'info', icon: DatabaseIcon },
   not_permitted: { label: 'Not permitted', note: 'review the role’s permissions', tone: 'negative', icon: ShieldXIcon },
-  unclear: { label: 'Unclear', note: 'the question could not be understood', tone: 'neutral', icon: CircleHelpIcon },
+  unclear: { label: 'Unclear', note: 'the question could not be understood', tone: 'info', icon: CircleHelpIcon },
 };
 
 const REASON_ORDER: Reason[] = ['no_knowledge', 'no_data', 'not_permitted', 'unclear'];
 
 const REASON_FILTER = [{ value: ALL, label: 'Any reason' }, ...REASON_ORDER.map((reason) => ({ value: reason, label: REASONS[reason].label }))];
 
-const RANGES = [
-  { value: '7', label: 'Last 7 days' },
-  { value: '30', label: 'Last 30 days' },
-  { value: '90', label: 'Last 90 days' },
-  { value: ALL, label: 'Everything kept' },
-];
+function ReasonBadge({ reason }: { reason: Reason }): ReactElement {
+  const entry = REASONS[reason];
+  if (!entry) return <StatusBadge label={String(reason)} tone="info" />;
+  return <StatusBadge label={entry.label} tone={entry.tone} icon={entry.icon} />;
+}
 
 /** The engine's count for every reason, zero where it reported none. */
 export function countsByReason(totals: ReasonTotal[]): Record<Reason, number> {
@@ -86,9 +101,76 @@ export function countsByReason(totals: ReasonTotal[]): Record<Reason, number> {
   return counts;
 }
 
-/** Who asked, as the journal shows people: the role, and the start of the person's id. */
-export function askedBy(question: Pick<Question, 'role' | 'subject'>): string {
-  return [question.role, question.subject.slice(0, 8)].filter(Boolean).join(' · ');
+function Tried({ tools }: { tools: string[] }): ReactElement | null {
+  if (!tools.length) return null;
+  return (
+    <span className="flex flex-wrap items-center gap-1.5" data-testid="unanswered-tried">
+      <span className="text-xs text-muted-foreground">Tried</span>
+      {tools.map((tool, index) => (
+        // A tool tried twice is listed twice: the key is its place, not its name.
+        <ToolName key={index} name={tool} />
+      ))}
+    </span>
+  );
+}
+
+const COLUMNS: Column<Question>[] = [
+  {
+    key: 'when',
+    header: 'When',
+    cell: (question) => <When value={question.asked_at} />,
+    className: 'w-36 align-top text-muted-foreground',
+    phone: 'meta',
+  },
+  {
+    key: 'question',
+    header: 'Question',
+    // What was tried stays under the question at every width, a phone's too.
+    cell: (question) => (
+      <span className="flex min-w-0 flex-col gap-1.5">
+        <span className="line-clamp-3 text-sm font-normal text-pretty">{question.question}</span>
+        <Tried tools={question.tried} />
+      </span>
+    ),
+    className: 'whitespace-normal',
+    phone: 'title',
+  },
+  {
+    key: 'why',
+    header: 'Why',
+    cell: (question) => <ReasonBadge reason={question.reason} />,
+    className: 'w-40 align-top',
+    phone: 'trailing',
+  },
+  {
+    key: 'who',
+    header: 'Who',
+    cell: (question) => <PersonCell subject={question.subject} role={question.role} />,
+    className: 'w-48 align-top whitespace-normal',
+    phone: 'meta',
+  },
+];
+
+/**
+ * The columns, all of them or — while a question is open in the inspector
+ * beside the list, on a large screen — the ones that still fit: When, the
+ * question cut at two lines, and why. Who asked and what was tried are in
+ * the inspector.
+ */
+function questionColumns(besideInspector: boolean): Column<Question>[] {
+  if (!besideInspector) return COLUMNS;
+  return COLUMNS.filter((column) => column.key !== 'who').map((column) =>
+    column.key === 'question'
+      ? {
+          ...column,
+          cell: (question: Question) => (
+            <span className="line-clamp-2 text-sm font-normal text-pretty" data-testid="question-text">
+              {question.question}
+            </span>
+          ),
+        }
+      : column,
+  );
 }
 
 export function UnansweredScreen(): ReactElement {
@@ -100,71 +182,72 @@ export function UnansweredScreen(): ReactElement {
 }
 
 function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
-  const [days, setDays] = useState('30');
-  const [reason, setReason] = useState(ALL);
-  const [cursors, setCursors] = useState<string[]>([]);
-  // The tiles and the table are asked of the same closed window: a report
+  // The tiles and the table are asked of the same pinned window: a report
   // that arrives between the two would otherwise be counted and not listed.
-  const [asOf, setAsOf] = useState(() => minuteNow());
-  const from = rangeStart(days, new Date(asOf));
-  const window = { ...(from ? { from } : {}), to: asOf };
-  const after = cursors[cursors.length - 1];
-  const totals = useToolCall<{ totals: ReasonTotal[] }>('unanswered_totals', counts ? { by: ['reason'], ...window } : null);
+  const time = useTimeWindow({ defaultRange: '30d' });
+  const [reason, setReason] = useState(ALL);
+  const pages = useCursorPages(`${reason}|${time.range}|${time.to}`);
+  const open = useInspectorItem('question');
+  const totals = useToolCall<{ totals: ReasonTotal[] }>('unanswered_totals', counts ? { by: ['reason'], ...time.args } : null);
   const page = useToolCall<{ questions: Question[]; next: string | null }>('list_unanswered', {
     limit: PAGE,
-    ...window,
+    ...time.args,
     ...(reason !== ALL ? { reason } : {}),
-    ...(after ? { after } : {}),
+    ...(pages.after ? { after: pages.after } : {}),
   });
-  const refilter = (apply: () => void) => {
-    apply();
-    setCursors([]);
-    setAsOf(minuteNow());
-  };
+  const rows = page.status === 'ready' ? page.data.questions : undefined;
+  useStepBackWhenEmpty(pages, page.status === 'ready' ? { rows: page.data.questions.length, next: page.data.next } : undefined);
   const tally = totals.status === 'ready' ? countsByReason(totals.data.totals) : null;
+  const filtered = reason !== ALL || time.range !== ALL_KEPT;
+  const clear = () => {
+    setReason(ALL);
+    time.setRange(ALL_KEPT);
+  };
+  const selected = open.item && rows ? (rows.find((question) => question.id === open.item) ?? null) : null;
+  const large = useLargeScreen();
+  const beside = large && Boolean(open.item);
+  // Every question of the tenant, in a deployment that has tenants: said as
+  // the deployment is, the way Calls says it.
+  const tenanted = useSessionTenanted();
+  const tiles: StatTile[] = REASON_ORDER.map((key) => ({
+    key,
+    label: REASONS[key].label,
+    icon: REASONS[key].icon,
+    value: tally ? formatNumber(tally[key]) : null,
+    note: REASONS[key].note,
+    alert: key === 'not_permitted' && Boolean(tally && tally[key] > 0),
+  }));
 
   return (
-    <AgentPage testId="agent-unanswered">
-      <PageHeader title={TITLE} description={DESCRIPTION} />
+    <Page testId="agent-unanswered">
+      <PageHeader
+        title={TITLE}
+        description={DESCRIPTION}
+        badge={tenanted === undefined ? null : <ScopeBadge rows="shared" tenanted={tenanted} testId="unanswered-whose" />}
+      />
 
       {counts ? (
         totals.status === 'failed' ? (
           <ErrorState title="The questions could not be counted" description={totals.message} action={<RetryButton onRetry={totals.reload} />} />
         ) : (
-          <div className="grid grid-cols-2 gap-4 lg:grid-cols-4" data-testid="unanswered-tiles">
-            {REASON_ORDER.map((key) => {
-              const Icon = REASONS[key].icon;
-              return (
-                <Card key={key} className="gap-1.5" data-testid="unanswered-tile">
-                  <CardHeader>
-                    <CardDescription className="flex items-center gap-1.5">
-                      <Icon className="size-4" aria-hidden="true" />
-                      {REASONS[key].label}
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="flex flex-col gap-1.5">
-                    <span className="font-heading text-xl font-semibold tracking-tight tabular-nums sm:text-2xl">
-                      {tally ? tally[key].toLocaleString('en-US') : <Skeleton className="h-7 w-12" />}
-                    </span>
-                    <span className="text-xs text-muted-foreground">{REASONS[key].note}</span>
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
+          <StatTiles
+            tiles={tiles}
+            label="Questions by reason"
+            selected={reason === ALL ? null : reason}
+            onSelect={(key) => setReason((current) => (current === key ? ALL : key))}
+            testId="unanswered-tiles"
+            tileTestId="unanswered-tile"
+          />
         )
       ) : null}
 
-      <section className="flex flex-col gap-4" aria-labelledby="unanswered-list">
-        <div className="flex w-full flex-col justify-between gap-4 lg:flex-row lg:items-end">
-          <div className="flex flex-col gap-1">
-            <h2 id="unanswered-list" className="mb-0 heading-sm">
-              Questions
-            </h2>
-            <p className="text-sm text-pretty text-muted-foreground">Newest first, in the words of the person who asked.</p>
-          </div>
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <Select value={reason} onValueChange={(next) => next && refilter(() => setReason(String(next)))} items={REASON_FILTER}>
+      <Section
+        id="unanswered-list"
+        title="Questions"
+        description="Newest first, in the words of the person who asked. Open one to read it whole."
+        actions={
+          <>
+            <Select value={reason} onValueChange={(next) => next && setReason(String(next))} items={REASON_FILTER}>
               <SelectTrigger aria-label="Reason" className="w-full sm:w-44" data-testid="unanswered-reason">
                 <SelectValue className="flex-1" />
               </SelectTrigger>
@@ -176,135 +259,128 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
                 ))}
               </SelectContent>
             </Select>
-            <Select value={days} onValueChange={(next) => next && refilter(() => setDays(String(next)))} items={RANGES}>
-              <SelectTrigger aria-label="Time" className="w-full sm:w-44" data-testid="unanswered-range">
-                <ClockIcon className="text-muted-foreground" />
-                <SelectValue className="flex-1" />
-              </SelectTrigger>
-              <SelectContent>
-                {RANGES.map((range) => (
-                  <SelectItem key={range.value} value={range.value}>
-                    {range.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
-
+            <RangeSelect value={time.range} onChange={time.setRange} testId="unanswered-range" />
+          </>
+        }
+      >
         {page.status === 'failed' ? (
           <ErrorState title="The questions could not be read" description={page.message} action={<RetryButton onRetry={page.reload} />} />
-        ) : page.status !== 'ready' ? (
-          <div className="flex flex-col gap-2 rounded-lg border p-4" aria-busy="true">
-            {Array.from({ length: 5 }, (_, index) => (
-              <Skeleton key={index} className="h-10 w-full" />
-            ))}
-          </div>
-        ) : page.data.questions.length === 0 && cursors.length === 0 ? (
-          <AgentEmpty
-            testId="unanswered-empty"
-            title={reason === ALL ? 'Nothing went unanswered in this window' : `No “${REASONS[reason as Reason].label}” questions in this window`}
-            description="When an assistant cannot answer a question from what this deployment gives it, it reports the question here, with why and what it tried."
-            items={[
-              { icon: MessageCircleQuestionIcon, title: 'The question, as it was asked', description: 'In the person’s own words, with who asked and when.' },
-              { icon: BookXIcon, title: 'Why it went unanswered', description: 'Missing knowledge, missing data, a permission, or an unclear question.' },
-            ]}
-          />
+        ) : rows && rows.length === 0 && !pages.hasPrevious ? (
+          filtered ? (
+            <EmptyState
+              testId="unanswered-empty"
+              filtered
+              title={reason === ALL ? 'Nothing went unanswered in this window' : `No “${REASONS[reason as Reason].label}” questions in this window`}
+              description={`Nothing was reported in ${time.label.toLowerCase()}${reason === ALL ? '' : ' for this reason'}.`}
+              onClear={clear}
+              clearLabel="Show everything kept"
+            />
+          ) : (
+            <EmptyState
+              testId="unanswered-empty"
+              title="Nothing went unanswered yet"
+              description="When an assistant cannot answer a question from what this deployment gives it, it reports the question here, with why and what it tried."
+              items={[
+                { icon: MessageCircleQuestionIcon, title: 'The question, as it was asked', description: 'In the person’s own words, with who asked and when.' },
+                { icon: BookXIcon, title: 'Why it went unanswered', description: 'Missing knowledge, missing data, a permission, or an unclear question.' },
+              ]}
+            />
+          )
         ) : (
-          <>
-            <div className="hidden overflow-hidden rounded-lg border md:block">
-              <Table data-testid="unanswered-table">
-                <TableHeader className="bg-muted/40">
-                  <TableRow className="hover:bg-transparent">
-                    <TableHead className="w-36 pl-3">When</TableHead>
-                    <TableHead>Question</TableHead>
-                    <TableHead className="w-40">Why</TableHead>
-                    <TableHead className="w-40 pr-3">Who</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {page.data.questions.map((question) => (
-                    <TableRow key={question.id} data-testid="unanswered-row">
-                      <TableCell className="pl-3 align-top text-muted-foreground tabular-nums">{formatWhen(question.asked_at)}</TableCell>
-                      <TableCell className="whitespace-normal">
-                        <div className="flex min-w-0 flex-col gap-1.5">
-                          <span className="text-sm text-pretty">{question.question}</span>
-                          {question.tried.length ? (
-                            <span className="flex flex-wrap items-center gap-1.5" data-testid="unanswered-tried">
-                              <span className="text-xs text-muted-foreground">Tried</span>
-                              {question.tried.map((tool) => (
-                                <ToolName key={tool} name={tool} />
-                              ))}
-                            </span>
-                          ) : null}
-                        </div>
-                      </TableCell>
-                      <TableCell className="align-top">
-                        <StatusBadge label={REASONS[question.reason]?.label ?? question.reason} tone={REASONS[question.reason]?.tone ?? 'neutral'} />
-                      </TableCell>
-                      <TableCell className="pr-3 align-top whitespace-normal">
-                        <div className="flex min-w-0 flex-col gap-0.5">
-                          <span className="text-sm font-medium">{question.role}</span>
-                          <span className="truncate font-mono text-xs text-muted-foreground" title={question.subject}>
-                            {question.subject.slice(0, 8)}
-                          </span>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                  {page.data.questions.length === 0 ? (
-                    <TableRow className="hover:bg-transparent">
-                      <TableCell colSpan={4} className="h-24 text-center text-muted-foreground">
-                        Nothing more in this window.
-                      </TableCell>
-                    </TableRow>
-                  ) : null}
-                </TableBody>
-              </Table>
-            </div>
-            {/* At phone width a question is a list row, as the Calls screen does. */}
-            <ul className="divide-y rounded-lg border md:hidden" data-testid="unanswered-list-items">
-              {page.data.questions.map((question) => (
-                <li key={question.id} className="flex flex-col gap-2 p-3" data-testid="unanswered-item">
-                  <span className="text-sm text-pretty">{question.question}</span>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="min-w-0 truncate text-xs text-muted-foreground">
-                      {askedBy(question)} · {formatWhen(question.asked_at)}
-                    </span>
-                    <StatusBadge label={REASONS[question.reason]?.label ?? question.reason} tone={REASONS[question.reason]?.tone ?? 'neutral'} />
-                  </div>
-                </li>
-              ))}
-              {page.data.questions.length === 0 ? <li className="p-6 text-center text-sm text-muted-foreground">Nothing more in this window.</li> : null}
-            </ul>
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-sm text-muted-foreground">
-                {`${page.data.questions.length} ${page.data.questions.length === 1 ? 'question' : 'questions'} ${cursors.length ? `on page ${cursors.length + 1}` : 'on this page'}`}
-              </span>
-              <div className="flex gap-2">
-                <Button
-                  variant="outline"
-                  size="icon-sm"
-                  aria-label="Previous page"
-                  disabled={cursors.length === 0}
-                  onClick={() => setCursors((list) => list.slice(0, -1))}
-                >
-                  <ChevronLeftIcon />
-                </Button>
-                <Button
-                  variant="outline"
-                  size="icon-sm"
-                  aria-label="Next page"
-                  disabled={!page.data.next}
-                  onClick={() => page.data.next && setCursors((list) => [...list, page.data.next!])}
-                >
-                  <ChevronRightIcon />
-                </Button>
-              </div>
-            </div>
-          </>
+          <InspectorLayout
+            inspector={open.item ? <QuestionInspector question={selected} loading={!rows} onClose={open.close} /> : null}
+          >
+            <DataTable
+              testId="unanswered-table"
+              label="Questions"
+              columns={questionColumns(beside)}
+              rows={rows}
+              rowKey={(question) => question.id}
+              onRowClick={(question) => open.open(question.id)}
+              selectedKey={open.item}
+            />
+            {/* Drawn while a page is read too, both ways shut, as on Calls. */}
+            <Pager
+              label={
+                rows
+                  ? `${formatNumber(rows.length)} ${rows.length === 1 ? 'question' : 'questions'} on page ${pages.page}`
+                  : 'Reading questions…'
+              }
+              {...(rows ? cursorPager(pages, page.status === 'ready' ? page.data.next : null) : { onPrevious: null, onNext: null })}
+            />
+          </InspectorLayout>
         )}
-      </section>
-    </AgentPage>
+      </Section>
+    </Page>
+  );
+}
+
+/** One question, whole: agent-8's inspector. */
+function QuestionInspector({
+  question,
+  loading,
+  onClose,
+}: {
+  question: Question | null;
+  loading: boolean;
+  onClose: () => void;
+}): ReactElement {
+  if (!question) {
+    return (
+      <Inspector open onClose={onClose} title="Question" icon={MessageCircleQuestionIcon} testId="unanswered-inspector">
+        {loading ? (
+          <Skeleton className="h-24 w-full" />
+        ) : (
+          <p className="text-sm text-pretty text-muted-foreground">
+            This question is not on the page shown. Choose another window or page, or close this.
+          </p>
+        )}
+      </Inspector>
+    );
+  }
+  const at = toDate(question.asked_at);
+  const reason = REASONS[question.reason];
+  return (
+    <Inspector
+      open
+      onClose={onClose}
+      title="Question"
+      description={reason?.label ?? question.reason}
+      icon={MessageCircleQuestionIcon}
+      testId="unanswered-inspector"
+    >
+      <p className="text-sm text-pretty whitespace-pre-line" data-testid="unanswered-question">
+        {question.question}
+      </p>
+      <FactList
+        facts={[
+          {
+            label: 'Why it went unanswered',
+            value: (
+              <span className="flex flex-col items-start gap-1">
+                <ReasonBadge reason={question.reason} />
+                {reason ? <span className="text-xs text-muted-foreground">To answer it next time: {reason.note}.</span> : null}
+              </span>
+            ),
+          },
+          {
+            label: 'What the assistant tried',
+            value: question.tried.length ? <Tried tools={question.tried} /> : <span className="text-muted-foreground">Nothing</span>,
+          },
+          {
+            label: 'Asked',
+            value: (
+              <span className="flex flex-col">
+                <When value={question.asked_at} />
+                {at ? <span className="text-xs text-muted-foreground">{formatRelative(at)}</span> : null}
+              </span>
+            ),
+          },
+          { label: 'Role', value: question.role },
+          { label: 'Person', value: <PersonCell subject={question.subject} /> },
+          { label: 'Report id', value: <IdValue value={question.id} label="report id" max={32} /> },
+        ]}
+      />
+    </Inspector>
   );
 }

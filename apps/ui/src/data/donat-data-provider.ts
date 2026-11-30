@@ -257,6 +257,15 @@ export function filtersToWhere(
     return undefined;
 
   const { field, op } = filter;
+  // A condition on related rows: some row of the relationship `field`
+  // matches the nested condition (a person holding an invitation that still
+  // works). The engine reads a relationship in a bool expression as exactly
+  // that; under `not`, as "none".
+  if (op === 'some') {
+    const value = (filter as { value?: unknown }).value;
+    if (!value || typeof value !== 'object') return undefined;
+    return { [field]: filtersToWhere(value as FilterExpression<ErasedResourceHandle>) ?? {} };
+  }
   if (op === 'isNull') return { [field]: { _is_null: true } };
   if (op === 'isNotNull') return { [field]: { _is_null: false } };
   if (!('value' in filter) || filter.value === undefined || filter.value === '') return undefined;

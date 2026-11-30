@@ -1,29 +1,29 @@
 import { useState, type ReactElement } from 'react';
-import { BookOpenIcon, BotIcon, CodeIcon, LightbulbIcon, MessageSquareIcon, SearchIcon, XIcon } from 'lucide-react';
+import { BookOpenIcon, BotIcon, LightbulbIcon, MessageSquareIcon, SearchIcon, Settings2Icon, XIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Separator } from '@/components/ui/separator';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   AGENT_SOURCE,
-  AgentEmpty,
   AgentGate,
-  AgentPage,
   ArgumentChips,
   CallDialog,
   ReadOnlyNote,
+  ShowCallButton,
+  TagList,
   ToolName,
-  tagsOf,
   useToolCall,
   type ToolCall,
   type WorkedExample,
 } from './agent';
-import { PageHeader } from './page';
-import { ErrorState, RetryButton } from './states';
+import { formatNumber } from './format';
+import { Page, PageHeader, Section } from './page';
+import { EmptyState, ErrorState, RetryButton } from './states';
+import { When } from './when';
 
 /**
  * What the signed-in person's own agent stored, and nothing anybody else's
@@ -31,7 +31,8 @@ import { ErrorState, RetryButton } from './states';
  * header, a muted note for the state the memory is in, tabs with counts beside
  * a search, the saved memories as a bordered list, and the settings column —
  * here what the engine holds a stored pair to, since none of it is a setting a
- * person can change.
+ * person can change. Below `lg` the column is not stacked under the lists: as
+ * in the block, it opens from a header button in a bottom Sheet.
  *
  * Below the pairs, the facts the agent remembered for the person through
  * `remember_fact` and reads back through `recall_facts` (ADR api-surfaces/030)
@@ -76,16 +77,39 @@ function Memory({ facts: offered }: { facts: boolean }): ReactElement {
   // this screen's to show, whatever an engine answers.
   const pairs = stored.status === 'ready' ? stored.data.queries.filter((pair) => pair.source === AGENT_SOURCE) : [];
   const tools = [...new Set(pairs.map((pair) => pair.tool))].sort();
+  // A tool no stored pair has any more (after a refresh) shows them all, never
+  // an empty list with no tab chosen — the way Approvals keeps its filter.
+  const shown = tool === 'all' || tools.includes(tool) ? tool : 'all';
   const needle = query.trim().toLowerCase();
   const visible = pairs.filter(
     (pair) =>
-      (tool === 'all' || pair.tool === tool) &&
+      (shown === 'all' || pair.tool === shown) &&
       (!needle || `${pair.nl_query} ${pair.tags}`.toLowerCase().includes(needle)),
+  );
+  const settings = (id: string) => (
+    <HowItIsKept id={id} stored={stored.status === 'ready' ? pairs.length : null} facts={offered ? (recalled.status === 'ready' ? facts.length : null) : undefined} />
   );
 
   return (
-    <AgentPage testId="agent-memory">
-      <PageHeader title={TITLE} description={DESCRIPTION} />
+    <Page testId="agent-memory">
+      <PageHeader
+        title={TITLE}
+        description={DESCRIPTION}
+        actions={
+          <Sheet>
+            <SheetTrigger render={<Button variant="outline" className="lg:hidden" data-testid="memory-settings-open" />}>
+              <Settings2Icon data-icon="inline-start" />
+              How it is kept
+            </SheetTrigger>
+            <SheetContent side="bottom" className="max-h-[85%] overflow-y-auto" data-testid="memory-settings-sheet">
+              <SheetHeader>
+                <SheetTitle>How your memory is kept</SheetTitle>
+              </SheetHeader>
+              <div className="flex flex-col gap-4 px-4 pb-6">{settings('memory-sheet')}</div>
+            </SheetContent>
+          </Sheet>
+        }
+      />
 
       <ReadOnlyNote title="Forgetting is done from the command line">
         This screen only reads. A stored pair is removed by whoever operates this deployment, with{' '}
@@ -94,202 +118,210 @@ function Memory({ facts: offered }: { facts: boolean }): ReactElement {
       </ReadOnlyNote>
 
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_300px] lg:gap-8">
-        <div className="flex min-w-0 flex-col gap-4">
-          {stored.status === 'failed' ? (
-            <ErrorState
-              title="Your memory could not be loaded"
-              description={stored.message}
-              action={<RetryButton onRetry={stored.reload} />}
-            />
-          ) : stored.status !== 'ready' ? (
-            <div className="flex flex-col gap-2 rounded-xl border p-4" aria-busy="true">
-              {Array.from({ length: 3 }, (_, index) => (
-                <Skeleton key={index} className="h-12 w-full" />
-              ))}
-            </div>
-          ) : pairs.length === 0 && facts.length > 0 ? (
-            <Empty className="rounded-xl border py-8" data-testid="memory-no-pairs">
-              <EmptyHeader>
-                <EmptyTitle>No question stored yet</EmptyTitle>
-                <EmptyDescription>
-                  Once a call has answered a question of yours, your agent may store the two together.
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          ) : pairs.length === 0 ? (
-            <AgentEmpty
-              testId="memory-empty"
-              title="Your agent has stored nothing yet"
-              description="Once a call has answered a question of yours, your agent may store the two together, so it can answer the same question the same way next time."
-              items={[
-                {
-                  icon: MessageSquareIcon,
-                  title: 'Ask your agent a question',
-                  description: 'Through any MCP client connected to this deployment as you.',
-                },
-                {
-                  icon: BookOpenIcon,
-                  title: 'See what it is given first',
-                  description: 'The rules and worked examples every agent of your role reads.',
-                  to: '/agent/knowledge',
-                },
-              ]}
-            />
-          ) : (
-            <>
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <Tabs value={tool} onValueChange={(value) => setTool(String(value))}>
-                  <TabsList
-                    aria-label="Filter by tool"
-                    className="scrollbar-none max-w-full scroll-fade-x justify-start overflow-x-auto max-sm:w-full"
-                  >
-                    <TabsTrigger value="all" className="h-full flex-none gap-1.5">
-                      All
-                      <span className="text-xs text-muted-foreground tabular-nums">{pairs.length}</span>
-                    </TabsTrigger>
-                    {tools.map((name) => (
-                      <TabsTrigger key={name} value={name} className="h-full flex-none gap-1.5 font-mono">
-                        {name}
-                        <span className="font-sans text-xs text-muted-foreground tabular-nums">
-                          {pairs.filter((pair) => pair.tool === name).length}
-                        </span>
+        <div className="flex min-w-0 flex-col gap-8">
+          <Section id="memory-pairs" title="Stored questions" description="Newest first: your words, and the call your agent will make for them.">
+            {stored.status === 'failed' ? (
+              <ErrorState
+                title="Your memory could not be loaded"
+                description={stored.message}
+                action={<RetryButton onRetry={stored.reload} />}
+              />
+            ) : stored.status !== 'ready' ? (
+              <ListSkeleton rows={3} />
+            ) : pairs.length === 0 && facts.length > 0 ? (
+              <EmptyState
+                testId="memory-no-pairs"
+                title="No question stored yet"
+                description="Once a call has answered a question of yours, your agent may store the two together."
+              />
+            ) : pairs.length === 0 ? (
+              <EmptyState
+                testId="memory-empty"
+                title="Your agent has stored nothing yet"
+                description="Once a call has answered a question of yours, your agent may store the two together, so it can answer the same question the same way next time."
+                items={[
+                  {
+                    icon: MessageSquareIcon,
+                    title: 'Ask your agent a question',
+                    description: 'Through any MCP client connected to this deployment as you.',
+                  },
+                  {
+                    icon: BookOpenIcon,
+                    title: 'See what it is given first',
+                    description: 'The rules and worked examples every agent of your role reads.',
+                    to: '/agent/knowledge',
+                  },
+                ]}
+              />
+            ) : (
+              <>
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <Tabs value={shown} onValueChange={(value) => setTool(String(value))}>
+                    <TabsList
+                      aria-label="Filter by tool"
+                      className="scrollbar-none max-w-full scroll-fade-x justify-start overflow-x-auto max-sm:w-full"
+                    >
+                      <TabsTrigger value="all" className="h-full flex-none gap-1.5">
+                        All
+                        <span className="text-xs text-muted-foreground tabular-nums">{pairs.length}</span>
                       </TabsTrigger>
-                    ))}
-                  </TabsList>
-                </Tabs>
-                <InputGroup className="sm:max-w-56">
-                  <InputGroupAddon>
-                    <SearchIcon />
-                  </InputGroupAddon>
-                  <InputGroupInput
-                    type="search"
-                    className="[&::-webkit-search-cancel-button]:appearance-none"
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    placeholder="Search memory"
-                    aria-label="Search memory"
-                  />
-                  {query ? (
-                    <InputGroupAddon align="inline-end">
-                      <InputGroupButton size="icon-xs" aria-label="Clear search" onClick={() => setQuery('')}>
-                        <XIcon />
-                      </InputGroupButton>
+                      {tools.map((name) => (
+                        <TabsTrigger key={name} value={name} className="h-full flex-none gap-1.5 font-mono">
+                          {name}
+                          <span className="font-sans text-xs text-muted-foreground tabular-nums">
+                            {pairs.filter((pair) => pair.tool === name).length}
+                          </span>
+                        </TabsTrigger>
+                      ))}
+                    </TabsList>
+                  </Tabs>
+                  <InputGroup className="sm:w-64">
+                    <InputGroupAddon>
+                      <SearchIcon />
                     </InputGroupAddon>
-                  ) : null}
-                </InputGroup>
-              </div>
+                    <InputGroupInput
+                      type="search"
+                      className="[&::-webkit-search-cancel-button]:appearance-none"
+                      value={query}
+                      onChange={(event) => setQuery(event.target.value)}
+                      placeholder="Search memory"
+                      aria-label="Search memory"
+                    />
+                    {query ? (
+                      <InputGroupAddon align="inline-end">
+                        <InputGroupButton size="icon-xs" aria-label="Clear search" onClick={() => setQuery('')}>
+                          <XIcon />
+                        </InputGroupButton>
+                      </InputGroupAddon>
+                    ) : null}
+                  </InputGroup>
+                </div>
 
-              {visible.length === 0 ? (
-                <Empty className="rounded-xl border py-12">
-                  <EmptyHeader>
-                    <EmptyTitle>Nothing stored matches</EmptyTitle>
-                    <EmptyDescription>Try another word or clear the search.</EmptyDescription>
-                  </EmptyHeader>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
+                {visible.length === 0 ? (
+                  <EmptyState
+                    testId="memory-no-match"
+                    filtered
+                    title="Nothing stored matches"
+                    description="Try another word, or clear the search and the filter."
+                    onClear={() => {
                       setQuery('');
                       setTool('all');
                     }}
-                  >
-                    Clear search
-                  </Button>
-                </Empty>
-              ) : (
-                <ul className="divide-y rounded-xl border" data-testid="memory-list">
-                  {visible.map((pair) => (
-                    <li key={pair.path} className="flex flex-col gap-2 p-4">
-                      <div className="flex items-start gap-3">
-                        <p className="min-w-0 flex-1 pt-1 text-sm text-pretty">{pair.nl_query}</p>
-                        <div className="-mt-0.5 -mr-1.5 flex shrink-0">
-                          <Tooltip>
-                            <TooltipTrigger
-                              render={
-                                <Button
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={`Show the call for: ${pair.nl_query}`}
-                                  onClick={() => setOpen(pair)}
-                                />
-                              }
-                            >
-                              <CodeIcon />
-                            </TooltipTrigger>
-                            <TooltipContent>Show the call</TooltipContent>
-                          </Tooltip>
+                  />
+                ) : (
+                  <ul className="divide-y rounded-xl border" data-testid="memory-list">
+                    {visible.map((pair) => (
+                      <li key={pair.path} className="flex flex-col gap-2 p-4">
+                        <div className="flex items-start gap-3">
+                          <p className="min-w-0 flex-1 pt-1 text-sm text-pretty">{pair.nl_query}</p>
+                          <div className="-mt-0.5 -mr-1.5 flex shrink-0">
+                            <ShowCallButton question={pair.nl_query} onOpen={() => setOpen(pair)} />
+                          </div>
                         </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-muted-foreground">
-                        <ToolName name={pair.tool} />
-                        {tagsOf(pair.tags).map((tag) => (
-                          <Badge key={tag} variant="secondary" className="font-normal">
-                            {tag}
-                          </Badge>
-                        ))}
-                      </div>
-                      <ArgumentChips args={pair.arguments} />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </>
-          )}
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-muted-foreground">
+                          <ToolName name={pair.tool} />
+                          <TagList tags={pair.tags} />
+                        </div>
+                        <ArgumentChips args={pair.arguments} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+          </Section>
 
           {offered ? <FactList state={recalled} facts={facts} /> : null}
         </div>
 
-        <aside className="flex flex-col gap-4">
+        <aside className="flex flex-col gap-4 max-lg:hidden" data-testid="memory-settings">
           <section aria-labelledby="memory-rules" className="flex flex-col gap-4 rounded-xl border p-4">
             <h2 id="memory-rules" className="mb-0 text-sm font-medium">
               How your memory is kept
             </h2>
-            <Fact label="Yours alone" hint="No other person, role or tenant is shown what your agent stored." />
-            <Fact
-              label="Proven on every read"
-              hint="A pair whose tool or arguments your role could no longer use is left out until it could again."
-            />
-            <Fact label="Only calls that read" hint="A call that inserts, updates or deletes is never stored." />
-            <Separator />
-            <div className="flex items-baseline justify-between gap-2 text-sm">
-              <span className="flex items-center gap-1.5 font-medium">
-                <BotIcon className="size-4 text-muted-foreground" aria-hidden="true" />
-                Stored
-              </span>
-              <span className="text-muted-foreground tabular-nums" data-testid="memory-count">
-                {stored.status === 'ready' ? pairs.length : '–'}
-              </span>
-            </div>
-            {offered ? (
-              <div className="flex items-baseline justify-between gap-2 text-sm">
-                <span className="flex items-center gap-1.5 font-medium">
-                  <LightbulbIcon className="size-4 text-muted-foreground" aria-hidden="true" />
-                  Facts
-                </span>
-                <span className="text-muted-foreground tabular-nums" data-testid="memory-fact-count">
-                  {recalled.status === 'ready' ? facts.length : '–'}
-                </span>
-              </div>
-            ) : null}
-            <p className="text-xs text-pretty text-muted-foreground">
-              Each is forgotten 90 days after it was last stored. Storing the same question again replaces its call; a
-              newer fact on the same topic replaces the older one.
-            </p>
+            {settings('memory-aside')}
           </section>
         </aside>
       </div>
 
       <CallDialog example={open} onClose={() => setOpen(null)} />
-    </AgentPage>
+    </Page>
   );
 }
 
-function Fact({ label, hint }: { label: string; hint: string }): ReactElement {
+/**
+ * What the engine holds a stored pair to: workspace-3's settings column,
+ * read-only. Drawn beside the lists from `lg` up, and in the header's Sheet
+ * below it; the counts carry their test ids only in the column.
+ */
+function HowItIsKept({
+  id,
+  stored,
+  facts,
+}: {
+  id: string;
+  stored: number | null;
+  /** `undefined` when the role is not given facts. */
+  facts: number | null | undefined;
+}): ReactElement {
+  const aside = id === 'memory-aside';
+  return (
+    <>
+      <Rule label="Yours alone" hint="No other person, role or tenant is shown what your agent stored." />
+      <Rule
+        label="Proven on every read"
+        hint="A pair whose tool or arguments your role could no longer use is left out until it could again."
+      />
+      <Rule label="Only calls that read" hint="A call that inserts, updates or deletes is never stored." />
+      <Separator />
+      <div className="flex items-baseline justify-between gap-2 text-sm">
+        <span className="flex items-center gap-1.5 font-medium">
+          <BotIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+          Stored
+        </span>
+        <span className="text-muted-foreground tabular-nums" data-testid={aside ? 'memory-count' : undefined}>
+          {stored === null ? '–' : formatNumber(stored)}
+        </span>
+      </div>
+      {facts !== undefined ? (
+        <div className="flex items-baseline justify-between gap-2 text-sm">
+          <span className="flex items-center gap-1.5 font-medium">
+            <LightbulbIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+            Facts
+          </span>
+          <span className="text-muted-foreground tabular-nums" data-testid={aside ? 'memory-fact-count' : undefined}>
+            {facts === null ? '–' : formatNumber(facts)}
+          </span>
+        </div>
+      ) : null}
+      <p className="text-xs text-pretty text-muted-foreground">
+        Each is forgotten 90 days after it was last stored. Storing the same question again replaces its call; a newer
+        fact on the same topic replaces the older one.
+      </p>
+    </>
+  );
+}
+
+function Rule({ label, hint }: { label: string; hint: string }): ReactElement {
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <span className="text-sm font-medium">{label}</span>
       <span className="text-xs text-pretty text-muted-foreground">{hint}</span>
     </div>
+  );
+}
+
+/** workspace-3's saved-memories list while it loads: rows of the list's own shape. */
+function ListSkeleton({ rows }: { rows: number }): ReactElement {
+  return (
+    <ul className="divide-y rounded-xl border" aria-busy="true">
+      {Array.from({ length: rows }, (_, index) => (
+        <li key={index} className="flex flex-col gap-2 p-4">
+          <Skeleton className="h-4 w-2/3" />
+          <Skeleton className="h-3 w-1/3" />
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -302,13 +334,7 @@ function FactList({
   facts: RememberedFact[];
 }): ReactElement {
   return (
-    <section aria-labelledby="memory-facts" className="flex flex-col gap-3">
-      <div className="flex items-baseline justify-between gap-2">
-        <h2 id="memory-facts" className="mb-0 text-sm font-medium">
-          Facts your agent remembers
-        </h2>
-        <span className="text-xs text-muted-foreground max-sm:hidden">What is true now, newest first</span>
-      </div>
+    <Section id="memory-facts-section" title="Facts your agent remembers" description="What is true now, newest first.">
       {state.status === 'failed' ? (
         <ErrorState
           title="The facts could not be loaded"
@@ -316,18 +342,13 @@ function FactList({
           action={<RetryButton onRetry={state.reload} />}
         />
       ) : state.status !== 'ready' ? (
-        <div className="flex flex-col gap-2 rounded-xl border p-4" aria-busy="true">
-          <Skeleton className="h-10 w-full" />
-        </div>
+        <ListSkeleton rows={1} />
       ) : facts.length === 0 ? (
-        <Empty className="rounded-xl border py-8" data-testid="memory-facts-empty">
-          <EmptyHeader>
-            <EmptyTitle>No fact remembered yet</EmptyTitle>
-            <EmptyDescription>
-              Tell your agent something to keep — “customer 42 pays by bank transfer” — and it will remember it for you.
-            </EmptyDescription>
-          </EmptyHeader>
-        </Empty>
+        <EmptyState
+          testId="memory-facts-empty"
+          title="No fact remembered yet"
+          description="Tell your agent something to keep — “customer 42 pays by bank transfer” — and it will remember it for you."
+        />
       ) : (
         <ul className="divide-y rounded-xl border" data-testid="memory-facts">
           {facts.map((fact) => (
@@ -335,15 +356,17 @@ function FactList({
               <p className="text-sm text-pretty">{fact.fact}</p>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
                 <span className="font-medium text-foreground">{fact.about}</span>
-                <Badge variant="secondary" className="font-normal">
+                <Badge variant="outline" className="font-normal">
                   {fact.topic}
                 </Badge>
-                <time dateTime={fact.since}>since {fact.since.slice(0, 10)}</time>
+                <span>
+                  since <When value={fact.since} style="date" />
+                </span>
               </div>
             </li>
           ))}
         </ul>
       )}
-    </section>
+    </Section>
   );
 }

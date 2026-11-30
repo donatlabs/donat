@@ -31,12 +31,10 @@ test('a password somebody else knows is changed before anything else, then the p
   // The same password again is refused, and said so.
   await page.getByTestId('password-current').fill(FIRSTDAY.password);
   await page.getByTestId('password-new').fill(FIRSTDAY.password);
-  await page.getByTestId('password-repeat').fill(FIRSTDAY.password);
   await page.getByTestId('password-submit').click();
   await expect(page.getByTestId('password-new-error')).toContainText(/one you have now/);
 
   await page.getByTestId('password-new').fill(FIRSTDAY_OWN);
-  await page.getByTestId('password-repeat').fill(FIRSTDAY_OWN);
   await page.getByTestId('password-submit').click();
 
   // Where it was going, and the panel answers now.
@@ -87,8 +85,8 @@ test('a device without a browser is connected with its code, listed, and ended',
   await page.goto('/account');
   const row = page.getByTestId('application').filter({ hasText: 'E2E Device Agent' });
   await expect(row).toBeVisible({ timeout: 30_000 });
-  await row.getByRole('button', { name: /^end$/i }).click();
-  await page.getByTestId('application-end-confirm').click();
+  await row.getByRole('button', { name: /^end /i }).click();
+  await page.getByRole('alertdialog').getByRole('button', { name: 'End connection' }).click();
   await expect(row).toHaveCount(0, { timeout: 30_000 });
 });
 
@@ -101,9 +99,11 @@ test('an access key is shown once, works as its person, and stops when revoked',
   await page.getByTestId('key-new').click();
   await page.getByTestId('key-name').fill(`e2e key ${Date.now()}`);
   await page.getByTestId('key-create').click();
-  const value = (await page.getByTestId('key-value').textContent())?.trim() ?? '';
+  const value = (await page.getByTestId('key-value').inputValue()).trim();
   expect(value.length).toBeGreaterThan(20);
+  // Nothing was copied to a clipboard here, so Done asks before letting it go.
   await page.getByTestId('key-done').click();
+  await page.getByTestId('key-close-anyway').click();
 
   // Listed by name; the value itself is never shown again.
   const name = (await page.getByTestId('key').first().textContent()) ?? '';
@@ -121,8 +121,9 @@ test('an access key is shown once, works as its person, and stops when revoked',
   expect((await asProgram()).status()).toBe(200);
   expect(JSON.stringify(await (await asProgram()).json())).not.toContain('errors');
 
-  await row.getByRole('button', { name: /^revoke$/i }).click();
-  await page.getByTestId('key-revoke-confirm').click();
+  await row.getByRole('button', { name: /^actions for/i }).click();
+  await page.getByRole('menuitem', { name: 'Revoke' }).click();
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Revoke key' }).click();
   // Still listed for a while, as what it is now, with nothing left to press.
   await expect(row).toContainText(/revoked/i, { timeout: 30_000 });
   await expect(row.getByRole('button')).toHaveCount(0);
@@ -147,16 +148,19 @@ test('the journal shows a refused sign-in, with the address that was typed, to t
   await stranger.getByTestId('login-email').fill(guessed);
   await stranger.getByTestId('login-password').fill('a guess at a password');
   await stranger.getByTestId('login-submit').click();
-  await expect(stranger.getByTestId('login-error')).toBeVisible();
+  // A refused address and password is said under the password field.
+  await expect(stranger.getByTestId('login-password-error')).toBeVisible();
   await stranger.close();
 
   await signIn(page);
   await page.goto('/journal');
   await expect(page.getByRole('heading', { name: /sign-in journal/i })).toBeVisible();
-  const row = page.getByRole('row').filter({ hasText: guessed });
-  await expect(row).toContainText(/sign-in refused/i, { timeout: 30_000 });
+  // The journal is an activity feed (list-2): an entry per event, by day.
+  const feed = page.getByTestId('activity');
+  const entry = feed.getByRole('listitem').filter({ hasText: guessed });
+  await expect(entry).toContainText(/sign-in refused/i, { timeout: 30_000 });
   // The operator's own sign-in is there too.
-  await expect(page.getByRole('row').filter({ hasText: /signed in/i }).first()).toBeVisible();
+  await expect(feed.getByRole('listitem').filter({ hasText: /signed in/i }).first()).toBeVisible();
   // Read-only: the engine writes it, nobody changes it.
   await expect(page.getByRole('link', { name: /new event/i })).toHaveCount(0);
 });

@@ -104,3 +104,36 @@ from a resource's name in a screen. A status may `cover` a field (a person's
 Not taken from the blocks: facet counts (the engine's users table has
 aggregates off, so a count would be a second query per facet), and bulk
 actions beyond delete (no stand declares one yet).
+
+## Amendment, 2026-11-30: one primitive per pattern, and gates that only shrink
+
+Three reviews of the screens found the same thing drawn several ways: three
+pagers, two table frames, five date formats, five empty states, four card
+heads, ids cut to eight characters in code, and a header Refresh that reached
+none of the agent or settings screens. Each pattern now has one primitive in
+`src/panel/`, built from the block it names, and the screens are rebuilt on
+them:
+
+| Pattern | Primitive | Block |
+|---|---|---|
+| Page frame and header (centred `max-w-6xl`, badge beside the title) | `Page`, `PageHeader`, `Section` (`page.tsx`) | section-header-3, table-header-2 |
+| Card head | `SectionCard` (`page.tsx`) | settings-11 |
+| List / breakdown | `DataTable`, `BreakdownTable`, `ShareBar` (`table.tsx`) | table-1, workspace-2 |
+| Paging, time window | `Pager`, `useCursorPages`, `useStepBackWhenEmpty` (`pager.tsx`); `RangeSelect`, `useTimeWindow` (`time-window.tsx`) | table-1, workspace-2 |
+| Moments and numbers | `formatWhen`, `formatNumber` (`format.ts`), `<When>` (`when.tsx`) | table-1 |
+| Ids, secrets, people | `IdValue`, `SecretValue`, `CopyableValue`, `CopyField` — a value made once, to copy (`ids.tsx`), `PersonCell` (`person.tsx`) | settings-11, table-1, dialog-1 |
+| States | `StatusBadge` (icon override, `info` tone), `YesNoBadge` (`presentation.tsx`); `EmptyState` with `items` / `filtered` (`states.tsx`) | table-1, empty-section-2 |
+| Confirming, detail | `ConfirmDialog` (`confirm.tsx`), `Inspector` (`inspector.tsx`) | dialog-1, agent-8 |
+| Refresh | `useRefreshable` (`refresh.tsx`): every loader registers, the shell's button calls them and spins while any loads | app-shell-4 |
+
+Whose records a session's subject names is declared, like the rest of a
+record's presentation (`presentation.subjects` on the people resource),
+never found by a resource's name.
+
+The rules that keep it so are in `src/design-system.test.ts`: no id or date
+cut in code, no fixed locale, no agent screen importing another, `min-h-svh`
+only in the frame outside the shell, `role="alert"` only in `FormError` and
+`ErrorState`, a ruled card head only through `SectionCard`, and each agent
+screen titled with its nav label. A rule written while screens still broke it
+lists them, with a count, as an allowlist the rebuild empties; the comparison
+is exact, so a fixed screen must leave the list in the same change.

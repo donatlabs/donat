@@ -61,7 +61,7 @@ test('a wrong password says so, and signs nobody in', async ({ page }) => {
   await page.getByTestId('login-password').fill('not the password');
   await page.getByTestId('login-submit').click();
 
-  await expect(page.getByTestId('login-error')).toContainText(
+  await expect(page.getByTestId('login-password-error')).toContainText(
     /email address or the password is wrong/i,
   );
   await expect(page).toHaveURL(/\/login/);
@@ -79,7 +79,7 @@ test('an address nobody has is answered with the same sentence as a wrong passwo
 
   // Deliberately the same: which of the two it was is not the caller's to
   // learn, and the engine answers both alike.
-  await expect(page.getByTestId('login-error')).toContainText(
+  await expect(page.getByTestId('login-password-error')).toContainText(
     /email address or the password is wrong/i,
   );
 });

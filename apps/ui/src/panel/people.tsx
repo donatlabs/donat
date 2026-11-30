@@ -1,15 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactElement } from 'react';
-import { CheckIcon, CopyIcon, LinkIcon, ShieldCheckIcon, UserPlusIcon } from 'lucide-react';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { BanIcon, LinkIcon, ShieldCheckIcon, UserPlusIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -21,9 +11,8 @@ import {
 } from '@/components/ui/dialog';
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Separator } from '@/components/ui/separator';
+import { FormError } from '@/components/auth-card';
 import { useAuth } from '@/auth/auth-context';
 import { invitationLink, looksLikeAnAddress } from '@/lib/people-links';
 import { useStand } from '../stands/stand-context';
@@ -34,7 +23,11 @@ import {
   type ActionModalProps,
   type CreateDialogProps,
 } from './actions';
+import { ConfirmDialog } from './confirm';
+import { CopyField, Unbroken } from './ids';
 import { failureMessage, notify } from './notify';
+import { toDate } from './format';
+import { When } from './when';
 
 /**
  * The people screens' own dialogs: inviting somebody in one step, the link
@@ -84,60 +77,31 @@ export function inviteFailure(message: string): string {
 
 /* --------------------------------------------------------------------- link */
 
-function formatUntil(value: string | undefined): string | null {
-  if (!value) return null;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-}
-
 /**
  * A sign-in link with its copy button and how long it works — the dialog
- * block's (dialog-1) copy-link row, shown as the link itself so it can also be
- * selected by hand where the page has no clipboard.
+ * block's (dialog-1) copy-link row, drawn through `CopyField` like every
+ * other value a dialog shows once.
  */
 export function SignInLink({ id, expiresAt }: { id: string; expiresAt?: string }): ReactElement {
-  const link = invitationLink(id);
-  const [copied, setCopied] = useState(false);
-  const until = formatUntil(expiresAt);
   return (
-    <Field>
-      <FieldLabel htmlFor="sign-in-link">Link</FieldLabel>
-      <InputGroup>
-        <InputGroupAddon>
-          <LinkIcon />
-        </InputGroupAddon>
-        <InputGroupInput
-          id="sign-in-link"
-          readOnly
-          value={link}
-          className="font-mono text-xs"
-          data-testid="sign-in-link"
-          onFocus={(event) => event.currentTarget.select()}
-        />
-        <InputGroupAddon align="inline-end">
-          <InputGroupButton
-            aria-label="Copy the link"
-            data-testid="sign-in-link-copy"
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(link);
-                setCopied(true);
-              } catch {
-                notify.info('Select the link and copy it');
-              }
-            }}
-          >
-            {copied ? <CheckIcon /> : <CopyIcon />}
-            {copied ? 'Copied' : 'Copy'}
-          </InputGroupButton>
-        </InputGroupAddon>
-      </InputGroup>
-      <FieldDescription>
-        {until ? <>Works until {until}. </> : null}
-        Whoever opens it chooses this account’s password, so send it to them and nobody else.
-      </FieldDescription>
-    </Field>
+    <CopyField
+      id="sign-in-link"
+      label="Link"
+      value={invitationLink(id)}
+      copyLabel="Copy the link"
+      icon={LinkIcon}
+      testId="sign-in-link"
+      description={
+        <>
+          {toDate(expiresAt) ? (
+            <>
+              Works until <When value={expiresAt} />.{' '}
+            </>
+          ) : null}
+          Whoever opens it chooses this account’s password, so send it to them and nobody else.
+        </>
+      }
+    />
   );
 }
 
@@ -157,7 +121,7 @@ export function SignInLinkDialog({
           </span>
           <DialogTitle className="mb-0 pr-8 leading-none heading-xs">Invitation link</DialogTitle>
           <DialogDescription className="text-pretty break-words">
-            Send it to {email}. They choose a password at it and are signed in.
+            Send it to <Unbroken value={email} />. They choose a password at it and are signed in.
           </DialogDescription>
         </DialogHeader>
         <SignInLink id={invitationId} expiresAt={expiresAt} />
@@ -218,13 +182,20 @@ export function NewSignInLinkDialog({
             {made ? 'Sign-in link ready' : 'New sign-in link'}
           </DialogTitle>
           <DialogDescription className="text-pretty break-words">
-            {made
-              ? `Send it to ${email}. They choose a new password at it and are signed in.`
-              : `For ${email}: a link to choose a new password. Their current password keeps working until the link is used.`}
+            {made ? (
+              <>
+                Send it to <Unbroken value={email} />. They choose a new password at it and are signed in.
+              </>
+            ) : (
+              <>
+                For <Unbroken value={email} />: a link to choose a new password. Their current password keeps
+                working until the link is used.
+              </>
+            )}
           </DialogDescription>
         </DialogHeader>
         {made ? <SignInLink id={made.id} expiresAt={made.expires_at} /> : null}
-        {error ? <FieldError>{error}</FieldError> : null}
+        <FormError testId="new-sign-in-link-error">{error}</FormError>
         <DialogFooter>
           {made ? (
             <Button onClick={onClose}>Done</Button>
@@ -251,8 +222,9 @@ const SET_BLOCKED = `mutation SetBlocked($user: String!, $blocked: Boolean!) {
 }`;
 
 /**
- * Blocking or unblocking somebody, said before it is done: the dialog block's
- * (dialog-1) confirmation, with the destructive action for a block.
+ * Blocking or unblocking somebody, said before it is done: `ConfirmDialog`,
+ * dialog-1's destructive panel for a block and its plain one for an unblock.
+ * A refusal is said inside the dialog, which stays open.
  */
 export function BlockDialog({
   userId,
@@ -262,46 +234,34 @@ export function BlockDialog({
 }: ActionModalProps<{ userId: string; email: string; block: boolean }>): ReactElement {
   const graphql = useGraphql();
   const refetch = useRefetchData();
-  const [busy, setBusy] = useState(false);
-
-  async function apply(): Promise<void> {
-    setBusy(true);
-    try {
-      await graphql(SET_BLOCKED, { user: userId, blocked: block });
-      notify.success(block ? `${email} is blocked` : `${email} can sign in again`);
-      await refetch();
-      onClose();
-    } catch (failure) {
-      notify.error(failureMessage(failure, block ? 'They were not blocked.' : 'They were not unblocked.'));
-      setBusy(false);
-    }
-  }
-
   return (
-    <AlertDialog open onOpenChange={(next) => !next && !busy && onClose()}>
-      <AlertDialogContent data-testid="block-dialog">
-        <AlertDialogHeader>
-          <AlertDialogTitle>{block ? 'Block this person?' : 'Let them sign in again?'}</AlertDialogTitle>
-          <AlertDialogDescription>
-            <span className="block font-medium break-words text-foreground">{email}</span>
-            {block
-              ? 'They cannot sign in, and every session they hold is refused from their next request. Their account and its history stay; you can unblock them.'
-              : 'They sign in with their password or single sign-on as before. Sessions ended by the block stay ended.'}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-          <AlertDialogAction
-            variant={block ? 'destructive' : 'default'}
-            disabled={busy}
-            onClick={() => void apply()}
-            data-testid="block-confirm"
-          >
-            {block ? (busy ? 'Blocking…' : 'Block') : busy ? 'Unblocking…' : 'Unblock'}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <ConfirmDialog
+      open
+      onOpenChange={(next) => !next && onClose()}
+      testId="block-dialog"
+      title={block ? 'Block this person?' : 'Let them sign in again?'}
+      icon={block ? BanIcon : ShieldCheckIcon}
+      destructive={block}
+      description={
+        <>
+          <Unbroken value={email} className="block font-medium text-foreground" />
+          {block
+            ? 'They cannot sign in, and every session they hold is refused from their next request. Their account and its history stay; you can unblock them.'
+            : 'They sign in with their password or single sign-on as before. Sessions ended by the block stay ended.'}
+        </>
+      }
+      actionLabel={block ? 'Block' : 'Unblock'}
+      pendingLabel={block ? 'Blocking…' : 'Unblocking…'}
+      onConfirm={async () => {
+        try {
+          await graphql(SET_BLOCKED, { user: userId, blocked: block });
+        } catch (failure) {
+          throw new Error(failureMessage(failure, block ? 'They were not blocked.' : 'They were not unblocked.'));
+        }
+        notify.success(block ? `${email} is blocked` : `${email} can sign in again`);
+        await refetch();
+      }}
+    />
   );
 }
 
@@ -446,9 +406,14 @@ export function InviteDialog({ open, onClose, onDone }: CreateDialogProps): Reac
             {made ? 'Invitation ready' : 'Invite a person'}
           </DialogTitle>
           <DialogDescription className="text-pretty break-words">
-            {made
-              ? `Send this link to ${email.trim()}. They choose a password at it and sign in as ${chosenRole}.`
-              : 'They get a link to choose a password. Nothing is sent from here: you copy the link and send it.'}
+            {made ? (
+              <>
+                Send this link to <Unbroken value={email.trim()} />. They choose a password at it and sign in as{' '}
+                {chosenRole}.
+              </>
+            ) : (
+              'They get a link to choose a password. Nothing is sent from here: you copy the link and send it.'
+            )}
           </DialogDescription>
         </DialogHeader>
         {made ? (
@@ -539,24 +504,26 @@ export function InviteDialog({ open, onClose, onDone }: CreateDialogProps): Reac
                 {roleError ? <FieldError id="invite-role-error">{roleError}</FieldError> : null}
               </Field>
             </FieldGroup>
-            {existing ? (
-              <>
-                <Separator />
-                <p className="text-sm text-destructive" data-testid="invite-existing">
+            {/* A refusal of the whole form, directly above its buttons. */}
+            <FormError testId="invite-existing">
+              {existing ? (
+                <>
                   Somebody with this address is already here.{' '}
-                  <Button variant="link" className="h-auto p-0 align-baseline" onClick={() => onDone({ id: existing })}>
+                  <Button
+                    type="button"
+                    variant="link"
+                    // Inside the refusal it reads as the refusal does,
+                    // underlined: the primary colour on it is unreadable.
+                    className="h-auto p-0 align-baseline text-destructive underline underline-offset-4"
+                    onClick={() => onDone({ id: existing })}
+                  >
                     Open their page
                   </Button>{' '}
                   to send them a new sign-in link.
-                </p>
-              </>
-            ) : null}
-            {error ? (
-              <>
-                <Separator />
-                <FieldError data-testid="invite-error">{error}</FieldError>
-              </>
-            ) : null}
+                </>
+              ) : null}
+            </FormError>
+            <FormError testId="invite-error">{error}</FormError>
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
                 Cancel

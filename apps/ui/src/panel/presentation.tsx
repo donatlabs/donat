@@ -1,29 +1,20 @@
 import type { ReactElement, ReactNode } from 'react';
 import type { ResourceDef } from '@refinest/core';
-import {
-  CalendarIcon,
-  CheckIcon,
-  ClockIcon,
-  HashIcon,
-  InfoIcon,
-  Link2Icon,
-  ToggleLeftIcon,
-  XIcon,
-  type LucideIcon,
-} from 'lucide-react';
+import { useApp, useRelatedRecord } from '@refinest/react';
+import { CheckIcon, ClockIcon, InfoIcon, MinusIcon, type LucideIcon } from 'lucide-react';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 import type { Presentation, StatusTone } from '../stands/types';
 import { useStand } from '../stands/stand-context';
-import { fieldsOf, recordName, type FieldKind } from './resource-meta';
+import { fieldsOf, optionLabel, recordName } from './resource-meta';
 
 /**
  * The pieces every record is drawn with, on the "Donat" blocks they come
  * from: the status badge and the avatar-and-two-lines name cell of the table
- * block (table-1), the summary tile and the section card of the account block
- * (account-1).
+ * block (table-1), the yes/no badge, and the summary tile of the account
+ * block (account-1). The section card is `SectionCard`, in `page.tsx`.
  */
 
 /** What the stand declared about presenting this resource; `{}` when nothing. */
@@ -38,21 +29,81 @@ export function recordTitles(
   def: ResourceDef | undefined,
   presentation: Presentation,
 ): { title: string; subtitle?: string } {
+  const fields = fieldsOf(def);
   const pick = (field?: string) => {
     const value = field ? record[field] : undefined;
-    return value === undefined || value === null || value === '' ? undefined : String(value);
+    if (value === undefined || value === null || value === '') return undefined;
+    // A field with declared options (an invitation's purpose) is said in its words.
+    return optionLabel(fields.find((meta) => meta.name === field) ?? {}, value);
   };
   // A relation names the record through the related row (shown by the
   // caller); as text — labels, a missing relation — it is the line under it
   // or the display field, never the related row's raw id.
   const byRelation =
     presentation.title !== undefined &&
-    fieldsOf(def).find((field) => field.name === presentation.title)?.kind === 'relation';
+    fields.find((field) => field.name === presentation.title)?.kind === 'relation';
   const title = byRelation
     ? (pick(presentation.subtitle) ?? recordName(record, def))
     : (pick(presentation.title) ?? recordName(record, def));
   const subtitle = pick(presentation.subtitle);
-  return { title, subtitle: subtitle && subtitle !== title ? subtitle : undefined };
+  // Named by a related row, the record's title on screen is that row's name,
+  // so the line under it is still worth saying even when it is also the
+  // textual fallback (an invitation's purpose under the person it is for).
+  const relationNames =
+    byRelation && record[presentation.title!] !== undefined && record[presentation.title!] !== null && record[presentation.title!] !== '';
+  return { title, subtitle: subtitle && (relationNames || subtitle !== title) ? subtitle : undefined };
+}
+
+/**
+ * The record a row is named by, when the presentation titles it by a relation
+ * that has a value (an invitation, by the person it is for).
+ */
+export function titleRelation(
+  record: Record<string, unknown>,
+  def: ResourceDef | undefined,
+  presentation: Presentation,
+): { to: string; id: string } | undefined {
+  const field = presentation.title ? fieldsOf(def).find((meta) => meta.name === presentation.title) : undefined;
+  const value = field ? record[field.name] : undefined;
+  if (field?.kind !== 'relation' || !field.to || value === undefined || value === null || value === '') return undefined;
+  return { to: field.to, id: String(value) };
+}
+
+/**
+ * A related record's name, read through the page's batched relation lookup
+ * (the same one its name cell already asked); `undefined` until it is read,
+ * or when it cannot be.
+ */
+export function useRelatedName(to: string | undefined, id: string | undefined): string | undefined {
+  const app = useApp();
+  // The hook is called either way (hooks are); with no key it asks nothing,
+  // but it still wants a resource that exists, so a row named by no relation
+  // passes the first one registered.
+  const resource = to ?? app.registry.list()[0]?.name ?? '';
+  const { record, error } = useRelatedRecord(resource, to && id ? id : null);
+  const { stand } = useStand();
+  if (!to || !id || error || !record) return undefined;
+  // Named as that resource's own list names it (a user by their name, not
+  // their address), else by its display field.
+  const presentation = stand.resources.find((entry) => entry.name === to)?.presentation ?? {};
+  return recordTitles(record as Record<string, unknown>, app.registry.get(to), presentation).title || undefined;
+}
+
+/**
+ * What a row is called aloud — a checkbox's and a menu's label, a delete
+ * dialog's list: its title, or, for a row named by a relation, that record's
+ * name with the row's own line ("Ada Lovelace, Password recovery"). A row
+ * named by its purpose alone does not say whose it is.
+ */
+export function useRecordLabel(
+  record: Record<string, unknown>,
+  def: ResourceDef | undefined,
+  presentation: Presentation,
+): string {
+  const relation = titleRelation(record, def, presentation);
+  const related = useRelatedName(relation?.to, relation?.id);
+  const { title } = recordTitles(record, def, presentation);
+  return related ? [related, title].filter(Boolean).join(', ') : title;
 }
 
 export function initials(name: string): string {
@@ -74,36 +125,73 @@ export function RecordAvatar({ name, size = 'sm' }: { name: string; size?: 'sm' 
   );
 }
 
-const TONES: Record<StatusTone, { icon: LucideIcon; variant: 'outline' | 'destructive'; className?: string }> = {
+const TONES: Record<StatusTone, { icon: LucideIcon | null; variant: 'outline' | 'destructive'; className?: string }> = {
   positive: { icon: CheckIcon, variant: 'outline' },
   waiting: { icon: ClockIcon, variant: 'outline', className: 'text-muted-foreground' },
   negative: { icon: InfoIcon, variant: 'destructive' },
-  neutral: { icon: XIcon, variant: 'outline', className: 'text-muted-foreground' },
+  // Ended, off, not served: a dash, never table-1's ✗ — an ended key or a
+  // routine sign-out is not a failure.
+  neutral: { icon: MinusIcon, variant: 'outline', className: 'text-muted-foreground' },
+  // An event worth naming, with no judgement on it: the word alone.
+  info: { icon: null, variant: 'outline' },
 };
 
-/** A record's state, as the table block draws a status: an icon and a word. */
-export function StatusBadge({ label, tone }: { label: string; tone: StatusTone }): ReactElement {
+/**
+ * A state, as the table block (table-1) draws a status: an icon and a word.
+ * The tone gives the look and a default icon; `icon` overrides it (a Send
+ * for "Sent", a shield for "Refused") and `null` draws none. A screen keeps
+ * one map from its states to label, tone and icon, and draws every one of
+ * them through here, so a tile, a row and a detail say it the same way.
+ */
+export function StatusBadge({
+  label,
+  tone,
+  icon,
+  className,
+  testId,
+}: {
+  label: string;
+  tone: StatusTone;
+  icon?: LucideIcon | null;
+  className?: string;
+  testId?: string;
+}): ReactElement {
   const style = TONES[tone];
-  const Icon = style.icon;
+  const Icon = icon === undefined ? style.icon : icon;
   return (
-    <Badge variant={style.variant} className={cn(style.className)}>
-      <Icon />
+    <Badge variant={style.variant} className={cn(style.className, className)} data-testid={testId}>
+      {Icon ? <Icon /> : null}
       {label}
     </Badge>
   );
 }
 
-const KIND_ICONS: Record<FieldKind, LucideIcon> = {
-  string: HashIcon,
-  email: HashIcon,
-  number: HashIcon,
-  boolean: ToggleLeftIcon,
-  dateTime: CalendarIcon,
-  relation: Link2Icon,
-};
-
-export function kindIcon(kind: FieldKind): LucideIcon {
-  return KIND_ICONS[kind];
+/**
+ * Yes or no, the one way: a filled badge with a check, or a muted outline
+ * with a dash. A boolean field, a served operation, a setting.
+ */
+export function YesNoBadge({
+  value,
+  yes = 'Yes',
+  no = 'No',
+  testId,
+}: {
+  value: boolean;
+  yes?: string;
+  no?: string;
+  testId?: string;
+}): ReactElement {
+  return value ? (
+    <Badge variant="secondary" data-testid={testId}>
+      <CheckIcon data-icon="inline-start" />
+      {yes}
+    </Badge>
+  ) : (
+    <Badge variant="outline" className="text-muted-foreground" data-testid={testId}>
+      <MinusIcon data-icon="inline-start" />
+      {no}
+    </Badge>
+  );
 }
 
 /** One fact at a glance: the account block's summary tile. */
@@ -131,49 +219,5 @@ export function SummaryTile({
         {detail ? <p className="text-xs text-pretty text-muted-foreground">{detail}</p> : null}
       </CardContent>
     </Card>
-  );
-}
-
-/**
- * A titled section card: the account block's card head (title and a muted
- * line above a rule, an action to the right) over its body.
- */
-export function SectionCard({
-  id,
-  title,
-  description,
-  action,
-  children,
-  flush = false,
-}: {
-  id?: string;
-  title: string;
-  description?: string;
-  action?: ReactNode;
-  children: ReactNode;
-  /** The body is a list that runs to the card's edges. */
-  flush?: boolean;
-}): ReactElement {
-  return (
-    <Card id={id} className={cn('scroll-mt-6', flush && 'gap-0 py-0')}>
-      <CardHeader className={cn('border-b', flush && 'py-4 [.border-b]:pb-4')}>
-        <CardTitle>
-          <h2>{title}</h2>
-        </CardTitle>
-        {description ? <CardDescription>{description}</CardDescription> : null}
-        {action ? <CardAction>{action}</CardAction> : null}
-      </CardHeader>
-      {flush ? children : <CardContent className="pt-6">{children}</CardContent>}
-    </Card>
-  );
-}
-
-/** One label/value row inside a flush section card: the description-list block (description-list-1). */
-export function DetailRow({ label, children }: { label: string; children: ReactNode }): ReactElement {
-  return (
-    <div className="grid grid-cols-1 gap-x-6 gap-y-1 px-6 py-4 md:grid-cols-12">
-      <dt className="col-span-4 text-sm font-medium text-foreground">{label}</dt>
-      <dd className="col-span-8 min-w-0 text-sm break-words text-muted-foreground">{children}</dd>
-    </div>
   );
 }

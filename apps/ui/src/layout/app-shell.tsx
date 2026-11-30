@@ -12,6 +12,7 @@ import {
   MoonIcon,
   RefreshCwIcon,
   ServerIcon,
+  ShieldXIcon,
   SunIcon,
   TableIcon,
   UserIcon,
@@ -45,15 +46,19 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
+  SidebarMenuSkeleton,
   SidebarProvider,
   SidebarRail,
   SidebarTrigger,
 } from '@/components/ui/sidebar';
 import { useAuth } from '../auth/auth-context';
+import { AuthOutcome } from '../components/auth-card';
 import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
 import { SettingsNav } from '../panel/provisioning';
+import { useReadableResources } from '../panel/readable';
 import { pluralLabel } from '../panel/resource-meta';
+import { RefreshProvider, useRefreshBus } from '../panel/refresh';
 import { LoadingState } from '../panel/states';
 import { useStand } from '../stands/stand-context';
 import { AppBreadcrumbs } from './app-breadcrumbs';
@@ -138,22 +143,58 @@ function StandSwitcher(): React.ReactElement | null {
  * gives this role, or nothing for a role it gives none.
  */
 function ResourceNav(): React.ReactElement {
+  return (
+    <>
+      <DataNav />
+      <AgentNav />
+      <SettingsNav />
+    </>
+  );
+}
+
+/**
+ * The stand's resources the role may read, and only those: a list it cannot
+ * read is a refused query and a failed screen, journalled each time it is
+ * opened. Grouped by the label each resource declares (`nav`), in the order
+ * the groups first appear — an application's own tables under Data, the
+ * engine's people under Access — and a group none of whose tables the role
+ * reads is not drawn at all. Skeleton rows while the schema is read.
+ */
+function DataNav(): React.ReactElement | null {
   const app = useApp();
   const { stand } = useStand();
   const { pathname } = useLocation();
-  // Grouped by the label each resource declares (`nav`), in the order the
-  // groups first appear: an application's own tables under Data, the engine's
-  // people under Access.
+  const readable = useReadableResources();
+  const groupOf = (name: string) => stand.resources.find((entry) => entry.name === name)?.nav ?? 'Data';
+  if (readable === undefined) {
+    const first = app.registry.list()[0];
+    return (
+      <SidebarGroup aria-busy="true" data-testid="data-nav-loading">
+        <SidebarGroupLabel>{first ? groupOf(first.name) : 'Data'}</SidebarGroupLabel>
+        <SidebarGroupContent>
+          <SidebarMenu>
+            {[0, 1, 2].map((index) => (
+              <SidebarMenuItem key={index}>
+                <SidebarMenuSkeleton showIcon />
+              </SidebarMenuItem>
+            ))}
+          </SidebarMenu>
+        </SidebarGroupContent>
+      </SidebarGroup>
+    );
+  }
   const groups = new Map<string, ReturnType<typeof app.registry.list>>();
   for (const def of app.registry.list()) {
-    const label = stand.resources.find((entry) => entry.name === def.name)?.nav ?? 'Data';
+    if (!readable.includes(def.name)) continue;
+    const label = groupOf(def.name);
     groups.set(label, [...(groups.get(label) ?? []), def]);
   }
+  if (groups.size === 0) return null;
   return (
     <>
-      {[...groups].map(([label, defs]) => (
-        <SidebarGroup key={label}>
-          <SidebarGroupLabel>{label}</SidebarGroupLabel>
+      {[...groups].map(([group, defs]) => (
+        <SidebarGroup key={group} data-testid={`nav-${group.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
+          <SidebarGroupLabel>{group}</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
               {defs.map((def) => {
@@ -163,7 +204,14 @@ function ResourceNav(): React.ReactElement {
                 const active = pathname === href || pathname.startsWith(`${href}/`);
                 return (
                   <SidebarMenuItem key={def.name}>
-                    <SidebarMenuButton isActive={active} tooltip={label} render={<Link to={href} />}>
+                    <SidebarMenuButton
+                      isActive={active}
+                      // `isActive` only styles it; the link it renders says
+                      // which screen is this one.
+                      aria-current={active ? 'page' : undefined}
+                      tooltip={label}
+                      render={<Link to={href} />}
+                    >
                       <Icon />
                       <span>{label}</span>
                     </SidebarMenuButton>
@@ -174,8 +222,6 @@ function ResourceNav(): React.ReactElement {
           </SidebarGroupContent>
         </SidebarGroup>
       ))}
-      <AgentNav />
-      <SettingsNav />
     </>
   );
 }
@@ -262,9 +308,14 @@ function UserMenu({
   );
 }
 
-/** Invalidates every live data-runtime query so the current view refetches. */
+/**
+ * Refreshes what the screen shows: every live data-runtime query (the record
+ * lists) and every loader registered with the refresh bus (the agent and
+ * settings screens). It spins while any of them is fetching.
+ */
 function RefreshButton(): React.ReactElement {
   const runtime = useDataRuntime();
+  const bus = useRefreshBus();
   const [refreshing, setRefreshing] = useState(false);
   return (
     <Button
@@ -273,10 +324,12 @@ function RefreshButton(): React.ReactElement {
       variant="ghost"
       aria-label="Refresh"
       data-testid="refresh"
+      aria-busy={refreshing || bus.busy || undefined}
       disabled={refreshing}
       onClick={async () => {
         setRefreshing(true);
         try {
+          bus.refreshAll();
           await runtime.queryClient.invalidateQueries({
             predicate: (q) => q.queryKey[0] === 'refinest-data' && q.queryKey[1] === 1,
           });
@@ -285,12 +338,17 @@ function RefreshButton(): React.ReactElement {
         }
       }}
     >
-      <RefreshCwIcon className={refreshing ? 'animate-spin' : undefined} />
+      <RefreshCwIcon className={refreshing || bus.busy ? 'animate-spin' : undefined} />
     </Button>
   );
 }
 
-/** A signed-in account this panel's role was not granted to. */
+/**
+ * A signed-in account this panel's role was not granted to: a refusal, drawn
+ * as every screen outside the shell is — AuthCard, through AuthOutcome (the
+ * sign-in block's frame with sign-in-11's icon chip) — with one way on, a
+ * full-width Sign out.
+ */
 function WrongRole({
   wanted,
   granted,
@@ -301,49 +359,46 @@ function WrongRole({
   onSignOut: () => void;
 }): React.ReactElement {
   return (
-    <div className="flex min-h-svh items-center justify-center bg-background p-6">
-      <div className="w-full max-w-md space-y-6" data-testid="wrong-role">
-        <div className="space-y-3">
-          <h1 className="mb-0 heading-md">This account cannot use the panel</h1>
-          <p className="text-sm text-muted-foreground">
-            It is signed in, but{' '}
-            {wanted ? (
-              <>
-                the panel acts as <code className="text-foreground">{wanted}</code> and this account
-                holds{' '}
-              </>
-            ) : (
-              <>this account holds </>
-            )}
-            {granted.length ? (
-              <>
-                only{' '}
-                {granted.map((role, index) => (
-                  <span key={role}>
-                    {index > 0 ? ', ' : ''}
-                    <code className="text-foreground">{role}</code>
-                  </span>
-                ))}
-              </>
-            ) : (
-              'no roles'
-            )}
-            . Somebody who manages this deployment's people can grant it.
-          </p>
-        </div>
-        <Button variant="outline" data-testid="wrong-role-sign-out" onClick={onSignOut}>
-          Sign out
-        </Button>
-      </div>
-    </div>
+    <AuthOutcome
+      icon={ShieldXIcon}
+      title="This account cannot use the panel"
+      testId="wrong-role"
+      description={
+        <>
+          It is signed in, but{' '}
+          {wanted ? (
+            <>
+              the panel acts as <code className="text-foreground">{wanted}</code> and this account
+              holds{' '}
+            </>
+          ) : (
+            <>this account holds </>
+          )}
+          {granted.length ? (
+            <>
+              only{' '}
+              {granted.map((role, index) => (
+                <span key={role}>
+                  {index > 0 ? ', ' : ''}
+                  <code className="text-foreground">{role}</code>
+                </span>
+              ))}
+            </>
+          ) : (
+            'no roles'
+          )}
+          . Somebody who manages this deployment's people can grant it.
+        </>
+      }
+      action={{ label: 'Sign out', onClick: onSignOut, testId: 'wrong-role-sign-out' }}
+    />
   );
 }
 
 /**
- * The shell: the "Donat" Sidebar component (the free app shell, app-shell-1, is
- * a top bar; the sidebar shells are Pro) — stand, resources, the signed-in
- * person — a header with breadcrumbs, the active role and refresh, and the
- * auth guard.
+ * The shell: app-shell-4 — the "Donat" Sidebar (stand, resources, the
+ * agent and settings screens, the signed-in person) and a header with
+ * breadcrumbs, the active role and Refresh — and the auth guard.
  *
  * The header shows the active role because it is the only thing that decides
  * what this panel can do. There is no admin role in this engine — the panel is
@@ -424,37 +479,39 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
     : 'engine session';
 
   return (
-    <SidebarProvider>
-      <Sidebar collapsible="icon" variant="inset">
-        <SidebarHeader>
-          <Brand />
-        </SidebarHeader>
-        <SidebarContent>
-          <StandSwitcher />
-          <ResourceNav />
-        </SidebarContent>
-        <SidebarFooter>
-          <UserMenu name={name} detail={detail} onSignOut={() => void auth.signOut()} />
-        </SidebarFooter>
-        <SidebarRail />
-      </Sidebar>
-      <SidebarInset>
-        <header
-          className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-4"
-          data-testid="app-header"
-        >
-          <SidebarTrigger className="-ml-1" data-testid="sidebar-trigger" />
-          <Separator orientation="vertical" className="mr-1 data-vertical:h-4 data-vertical:self-center" />
-          <div className="min-w-0 flex-1">
-            <AppBreadcrumbs />
-          </div>
-          <Badge variant="outline">role: {role || '—'}</Badge>
-          <RefreshButton />
-        </header>
-        <main id="content" className="flex-1">
-          {children}
-        </main>
-      </SidebarInset>
-    </SidebarProvider>
+    <RefreshProvider>
+      <SidebarProvider>
+        <Sidebar collapsible="icon" variant="inset">
+          <SidebarHeader>
+            <Brand />
+          </SidebarHeader>
+          <SidebarContent>
+            <StandSwitcher />
+            <ResourceNav />
+          </SidebarContent>
+          <SidebarFooter>
+            <UserMenu name={name} detail={detail} onSignOut={() => void auth.signOut()} />
+          </SidebarFooter>
+          <SidebarRail />
+        </Sidebar>
+        <SidebarInset>
+          <header
+            className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-4"
+            data-testid="app-header"
+          >
+            <SidebarTrigger className="-ml-1" data-testid="sidebar-trigger" />
+            <Separator orientation="vertical" className="mr-1 data-vertical:h-4 data-vertical:self-center" />
+            <div className="min-w-0 flex-1">
+              <AppBreadcrumbs />
+            </div>
+            <Badge variant="outline">role: {role || '—'}</Badge>
+            <RefreshButton />
+          </header>
+          <main id="content" className="flex-1">
+            {children}
+          </main>
+        </SidebarInset>
+      </SidebarProvider>
+    </RefreshProvider>
   );
 }

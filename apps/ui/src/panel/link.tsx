@@ -22,16 +22,13 @@ export function ButtonLink({
   return <Link to={to} className={cn(buttonVariants({ variant, size }), className)} {...props} />;
 }
 
+/**
+ * How prose links look in this panel. Exported for the one control that reads
+ * as a link and is a button — "Not you? Sign out" — so it looks the same.
+ */
+export const textLinkClass = 'font-medium text-foreground underline underline-offset-4 hover:text-foreground/80';
+
 /** An inline text link, the one way prose links look in this panel. */
 export function TextLink({ to, className, ...props }: ComponentProps<typeof Link>): ReactElement {
-  return (
-    <Link
-      to={to}
-      className={cn(
-        'font-medium text-foreground underline underline-offset-4 hover:text-foreground/80',
-        className,
-      )}
-      {...props}
-    />
-  );
+  return <Link to={to} className={cn(textLinkClass, className)} {...props} />;
 }

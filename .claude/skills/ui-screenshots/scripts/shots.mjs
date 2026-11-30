@@ -6,7 +6,11 @@
 //   OUT=<empty dir> node ../../.claude/skills/ui-screenshots/scripts/shots.mjs
 //
 // Env: BASE (http://localhost:5180), OUT (required), EMAIL, PASS — the
-// operator e2e/stack.sh creates. Expects a FRESH `e2e/stack.sh up open agent`
+// operator e2e/stack.sh creates; PG_CONTAINER and E2E_DATABASE, as given to
+// stack.sh, for the one state written to the database (approved, not sent).
+// Servers and Connections expect the stand to publish an MCP server `jira`
+// and a connector `salesforce` that each person connects (`connect: person`)
+// at an OAuth provider that answers, so the walk can connect and disconnect. Expects a FRESH `e2e/stack.sh up open agent`
 // stand: it seeds three users and one invitation through the screens
 // themselves. The agent screens
 // are walked as the people stack.sh also creates — staff@example.com (who
@@ -18,7 +22,8 @@
 // When a screen is added to the panel, add a step below AND an entry in
 // SCREENS — a screen that is not walked here is a screen nobody looked at.
 import { createRequire } from 'node:module';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 
 const { chromium } = createRequire(`${process.cwd()}/`)('playwright');
 const BASE = process.env.BASE ?? 'http://localhost:5180';
@@ -31,7 +36,7 @@ mkdirSync(OUT, { recursive: true });
 /** What each screenshot is, for the gallery. `group`: auth | data | shell | agent. */
 const SCREENS = [
   ['01-login', 'Sign in', 'The sign-in pattern: mark, heading, Field inputs, single sign-on as its own button.', 'auth'],
-  ['02-login-error', 'Sign in: wrong password', 'The refusal is announced; the password field is cleared.', 'auth'],
+  ['02-login-error', 'Sign in: wrong password', 'The refusal is said under the password field it is about.', 'auth'],
   ['03-signup', 'Registration', 'Same frame; the password hint is a FieldDescription.', 'auth'],
   ['04-recover', 'Password recovery', 'One step: an address and a button.', 'auth'],
   ['18-invitation-accept', 'Accepting an invitation', 'The person at the link chooses a password and gets in.', 'auth'],
@@ -40,7 +45,7 @@ const SCREENS = [
   ['06-users-row-menu', 'Row menu', 'Open, edit, and the actions a stand declares.', 'data'],
   ['07-users-no-match', 'Search with no match', 'Empty state with a way to clear the search.', 'data'],
   ['08-user', 'A user', 'The record view block (view-4): header, line tabs, summary cards, details column.', 'data'],
-  ['09-user-delete', 'Confirming a delete', 'AlertDialog with the destructive action.', 'data'],
+  ['09-user-delete', 'Confirming a delete', 'From the record’s More (⋯) menu: dialog-1’s destructive panel, asking for the person’s name before it deletes.', 'data'],
   ['10-user-edit', 'Editing', 'The dialog block (dialog-1) over the record; a create-only field is shown read-only.', 'data'],
   ['11-user-create-invalid', 'Inviting: refused value', 'The Invite dialog over the list: an address that is not one, and no role chosen, each said under its field.', 'data'],
   ['12-invitations', 'Invitations: list', 'A related record is shown by its name, not its id.', 'data'],
@@ -54,12 +59,13 @@ const SCREENS = [
   ['22-users-selected', 'Rows selected', 'The table block’s bulk bar: count, clear, delete.', 'data'],
   ['23-user-related', 'Related records', 'The record view block’s tab for the records that point at this one.', 'data'],
   ['24-user-invite', 'Inviting from the person', 'New invitation from a user’s page: the person is filled in and not offered.', 'data'],
-  ['57-invite', 'Inviting a person', 'The Invite dialog (dialog-1): address, name, a role from the ones people here have, and what that role means.', 'data'],
-  ['58-invite-link', 'The invitation link', 'Made in the same step: the link to send, a copy button, and until when it works.', 'data'],
-  ['59-new-sign-in-link', 'A new sign-in link', 'For somebody already here: said before it is made.', 'data'],
-  ['60-new-sign-in-link-made', 'The new link', 'The link and how long it works.', 'data'],
-  ['61-block', 'Blocking a person', 'Said before it is done: what stops working and that it can be undone.', 'data'],
-  ['62-invite-existing', 'Inviting an address that is here', 'Asked before anything is made: the person already here, and the way to their page.', 'data'],
+  ['79-invite', 'Inviting a person', 'The Invite dialog (dialog-1): address, name, a role from the ones people here have, and what that role means.', 'data'],
+  ['80-invite-link', 'The invitation link', 'Made in the same step: the link to send, a copy button, and until when it works.', 'data'],
+  ['81-new-sign-in-link', 'A new sign-in link', 'For somebody already here: said before it is made.', 'data'],
+  ['82-new-sign-in-link-made', 'The new link', 'The link and how long it works.', 'data'],
+  ['83-block', 'Blocking a person', 'Said before it is done: what stops working and that it can be undone.', 'data'],
+  ['85-users-invited', 'People still invited', 'table-1’s Status facet on a state worked out from related rows: Invited, Invitation expired, Active, Blocked, each a condition the engine answers.', 'data'],
+  ['84-invite-existing', 'Inviting an address that is here', 'Asked before anything is made: the person already here, and the way to their page.', 'data'],
   ['25-knowledge', 'Knowledge (staff)', 'The knowledge-sources block (workspace-1): counts, filter tabs, worked examples with their source; the rules and the data in the project page’s side cards (workspace-4).', 'agent'],
   ['26-knowledge-call', 'The call behind an example', 'The question, the tool, its arguments as code, and the author’s notes (dialog-1).', 'agent'],
   ['27-knowledge-rules', 'Every rule, whole', 'get_instructions as an agent of the role is handed it, drawn from its Markdown.', 'agent'],
@@ -94,6 +100,28 @@ const SCREENS = [
   ['54-mobile-calls', 'Phone: Call journal', 'At phone width each call is a list row: the call, how long, who and when, the outcome.', 'agent'],
   ['55-unanswered', 'Unanswered questions (manager)', 'Tiles per reason from the dashboard workspace block (workspace-2), then the table-header block (table-header-2) over the table block (table-1): each question staff’s assistant could not answer, why, who asked, what it tried.', 'agent'],
   ['56-mobile-unanswered', 'Phone: Unanswered questions', 'At phone width each question is a list row: the question, who and when, the reason.', 'agent'],
+  ['57-user-delete-typed', 'Confirming a delete: the name typed', 'dialog-1’s destructive panel (ConfirmDialog): a person’s account asks for their name typed before Delete user is offered.', 'data'],
+  ['58-users-bulk-delete', 'Deleting several', 'The same dialog from the table block’s bulk bar: what goes, listed, and how many typed.', 'data'],
+  ['59-invitation-link', 'The invitation link, shown once', 'The dialog block (dialog-1) right after creating: the link in a bordered copy field, said to be for one person.', 'data'],
+  ['45b-key-close-question', 'Closing before the key is copied', 'The issued-key dialog (dialog-1) asks “Close without copying?” with a destructive Close and Go back.', 'shell'],
+  ['61-calls-inspector', 'Call journal: one call opened (manager)', 'agent-8’s inspector beside the table block: the call whole, its arguments as code, who, how it ended, how long.', 'agent'],
+  ['62-unanswered-inspector', 'Unanswered: one question opened (manager)', 'agent-8’s inspector beside the table block: the question whole, why, who asked, what was tried.', 'agent'],
+  ['63-servers', 'Servers (staff)', 'The connectors block (agent-5): the servers in a column with a status line, the first one’s detail beside it.', 'agent'],
+  ['64-server-not-connected', 'A server, your account not connected (staff)', 'agent-5’s detail for jira: facts in a bordered list, the connect panel, the tools grouped Read / Write.', 'agent'],
+  ['65-server-connect-confirm', 'Connecting your account at a server', 'Where /connect/jira lands: an Alert naming who is signed in, Continue to jira or Cancel.', 'agent'],
+  ['66-server-connected', 'A server, connected (staff)', 'Back from the provider: the outcome Alert, the Connected badge, the account calls go out as, Disconnect in agent-5’s footer.', 'agent'],
+  ['67-server-disconnect', 'Disconnecting from a server', 'dialog-1’s destructive panel (ConfirmDialog): the account and what stops.', 'agent'],
+  ['68-mobile-servers', 'Phone: Servers', 'agent-5 at phone width: the list alone, a chevron on each row.', 'agent'],
+  ['69-mobile-server', 'Phone: a server', 'agent-5 at phone width: the detail alone, with Back to all servers.', 'agent'],
+  ['70-connections', 'Connections (staff)', 'The connectors block (agent-5): the apps processes use with the person’s own account, grouped by connected or not.', 'agent'],
+  ['71-connection-not-connected', 'A connection, not connected (staff)', 'agent-5’s detail for salesforce: which processes use it, and the connect panel.', 'agent'],
+  ['72-connection-connect-confirm', 'Connecting your account at an app', 'Where /connect/salesforce lands: an Alert naming who is signed in, Continue or Cancel.', 'agent'],
+  ['73-connection-connected', 'A connection, connected (staff)', 'Back from the provider: the outcome Alert, the Connected badge, the account, Disconnect in agent-5’s footer.', 'agent'],
+  ['74-connection-disconnect', 'Disconnecting an app', 'dialog-1’s destructive panel (ConfirmDialog): the account and what stops.', 'agent'],
+  ['75-mobile-connections', 'Phone: Connections', 'agent-5 at phone width: the list alone.', 'agent'],
+  ['76-mobile-connection', 'Phone: a connection', 'agent-5 at phone width: the detail alone, with Back.', 'agent'],
+  ['77-provisioning', 'Settings: Provisioning (operator)', 'The webhooks settings block (settings-11): the SCIM endpoint card, what the provider can do, the Groups card mapping directory groups to roles.', 'shell'],
+  ['78-approvals-not-sent', 'My requests: approved, and not sent (staff)', 'The activity block (list-2): a request approved but not sent, said in the destructive box with the engine’s reason.', 'agent'],
 ];
 
 const browser = await chromium.launch();
@@ -227,10 +255,12 @@ async function mcpConfirmed(page, name, args, reason) {
   await p.waitForTimeout(800);
   await p.locator('#field-user_id').click();
   await p.locator('#field-user_id').fill('grace');
-  await p.waitForTimeout(1200);
-  await p.getByRole('option').first().click();
+  await p.getByRole('option', { name: /grace/i }).first().click();
   await p.getByRole('button', { name: /^create$/i }).click();
-  await p.waitForURL(/\/invitations\/[^/]+$/);
+  // The link is shown once, in the dialog; Done goes back to the list.
+  await p.getByTestId('created-value').waitFor();
+  await p.getByRole('button', { name: /^done$/i }).click();
+  await p.waitForURL((u) => u.pathname === '/invitations');
   await ctx.close();
 }
 
@@ -319,7 +349,7 @@ for (const theme of ['light', 'dark']) {
   await p.getByTestId('login-email').fill(EMAIL);
   await p.getByTestId('login-password').fill('wrong-password-1234');
   await p.getByTestId('login-submit').click();
-  await p.getByTestId('login-error').waitFor();
+  await p.getByTestId('login-password-error').waitFor();
   await shot(p, `${theme}-02-login-error`);
   await p.goto(`${BASE}/signup`);
   await shot(p, `${theme}-03-signup`);
@@ -328,45 +358,74 @@ for (const theme of ['light', 'dark']) {
 
   await signIn(p);
   await p.goto(`${BASE}/users`);
-  await p.getByText('ada@example.test').waitFor();
+  await p.getByText('ada@example.test').filter({ visible: true }).first().waitFor();
   await shot(p, `${theme}-05-users`);
   await p.getByRole('button', { name: /actions for ada/i }).click();
   await shot(p, `${theme}-06-users-row-menu`);
   await p.keyboard.press('Escape');
-  await p.getByRole('button', { name: /^blocked/i }).click();
+  await p.getByRole('button', { name: /^status/i }).click();
+  await p.getByRole('menuitemcheckbox').first().waitFor();
   await shot(p, `${theme}-21-users-filter`);
+  // A state worked out from related rows is still a condition the engine
+  // answers: only the people still waiting on their first link.
+  await p.getByRole('menuitemcheckbox', { name: 'Invited', exact: true }).click();
   await p.keyboard.press('Escape');
+  await p.getByText('grace@example.test').filter({ visible: true }).first().waitFor();
+  await shot(p, `${theme}-85-users-invited`);
+  await p.goto(`${BASE}/users`);
+  await p.getByText('ada@example.test').filter({ visible: true }).first().waitFor();
   await p.getByRole('checkbox', { name: /select ada/i }).click();
   await p.getByRole('checkbox', { name: /select grace/i }).click();
   await shot(p, `${theme}-22-users-selected`);
+  // Several at once: the dialog asks for how many, typed.
+  await p.getByRole('region', { name: /bulk actions/i }).getByRole('button', { name: /^delete/i }).click();
+  await p.getByTestId('delete-dialog').waitFor();
+  await shot(p, `${theme}-58-users-bulk-delete`);
+  await p.keyboard.press('Escape');
+  await p.getByTestId('delete-dialog').waitFor({ state: 'detached' });
   await p.getByRole('button', { name: /^clear$/i }).click();
   await p.getByRole('searchbox').fill('zzz');
-  await p.waitForTimeout(1200);
+  await p.getByText('Nothing matches').filter({ visible: true }).first().waitFor();
   await shot(p, `${theme}-07-users-no-match`);
   await p.goto(`${BASE}/users`);
-  await p.getByText('ada@example.test').click();
+  await p.getByText('ada@example.test').filter({ visible: true }).first().click();
   await p.waitForURL(/\/users\/[^/]+$/);
   await shot(p, `${theme}-08-user`, { fullPage: true });
   await p.getByRole('tab', { name: /invitations/i }).click();
+  await p.getByTestId('related-invitations').waitFor();
   await shot(p, `${theme}-23-user-related`);
   await p.getByRole('tab', { name: /overview/i }).click();
   await p.getByRole('button', { name: /new invitation/i }).first().click();
+  await p.getByTestId('pageCreate').waitFor();
   await shot(p, `${theme}-24-user-invite`);
   await p.keyboard.press('Escape');
+  await p.getByTestId('pageCreate').waitFor({ state: 'detached' });
   await p.getByRole('button', { name: /^new sign-in link$/i }).click();
-  await shot(p, `${theme}-59-new-sign-in-link`);
+  await shot(p, `${theme}-81-new-sign-in-link`);
   await p.getByTestId('new-sign-in-link-make').click();
   await p.getByTestId('sign-in-link').waitFor();
-  await shot(p, `${theme}-60-new-sign-in-link-made`);
+  await shot(p, `${theme}-82-new-sign-in-link-made`);
   await p.keyboard.press('Escape');
+  await p.getByTestId('new-sign-in-link-dialog').waitFor({ state: 'detached' });
+  // Block and Delete wait under the record's one "…" menu.
   await p.getByTestId('record-more').click();
   await p.getByRole('menuitem', { name: /^block$/i }).click();
-  await shot(p, `${theme}-61-block`);
+  await p.getByTestId('block-dialog').waitFor();
+  await shot(p, `${theme}-83-block`);
   await p.keyboard.press('Escape');
-  await p.getByRole('button', { name: /^delete$/i }).click();
+  await p.getByTestId('block-dialog').waitFor({ state: 'detached' });
+  // A person's account asks for their name typed before it goes. Never
+  // confirmed: Ada stays for the next theme.
+  await p.getByTestId('record-more').click();
+  await p.getByRole('menuitem', { name: /^delete/i }).click();
+  const doomed = p.getByTestId('delete-dialog');
+  await doomed.waitFor();
   await shot(p, `${theme}-09-user-delete`);
+  await doomed.getByRole('textbox').fill('Ada Lovelace');
+  await shot(p, `${theme}-57-user-delete-typed`);
   await p.keyboard.press('Escape');
-  await p.getByRole('link', { name: /^edit$/i }).click();
+  await doomed.waitFor({ state: 'detached' });
+  await p.getByRole('link', { name: /^edit$/i }).first().click();
   await p.waitForURL(/edit$/);
   await shot(p, `${theme}-10-user-edit`);
   await p.goto(`${BASE}/users/create`);
@@ -378,25 +437,35 @@ for (const theme of ['light', 'dark']) {
   await p.getByRole('option', { name: 'support', exact: true }).click();
   await p.getByTestId('invite-submit').click();
   await p.getByTestId('invite-existing').waitFor();
-  await shot(p, `${theme}-62-invite-existing`);
+  await shot(p, `${theme}-84-invite-existing`);
   await p.getByTestId('invite-email').fill(`${theme}.newcomer@example.test`);
   await p.getByTestId('invite-name').fill(theme === 'light' ? 'Margaret Hamilton' : 'Katherine Johnson');
   await p.getByTestId('invite-role').click();
   await p.getByRole('option', { name: 'support', exact: true }).click();
-  await shot(p, `${theme}-57-invite`);
+  await shot(p, `${theme}-79-invite`);
   await p.getByTestId('invite-submit').click();
   await p.getByTestId('sign-in-link').waitFor();
-  await shot(p, `${theme}-58-invite-link`);
+  await shot(p, `${theme}-80-invite-link`);
   await p.getByTestId('invite-done').click();
   await p.goto(`${BASE}/invitations`);
-  await p.waitForTimeout(1200);
+  await p.locator('table tbody tr a').first().waitFor();
   await shot(p, `${theme}-12-invitations`);
   await p.locator('table tbody tr').first().locator('a').first().click();
   await p.waitForURL(/\/invitations\/[^/]+$/);
   const invitationId = p.url().split('/').pop();
   await shot(p, `${theme}-13-invitation`);
   await p.goto(`${BASE}/invitations/create`);
+  await p.getByTestId('pageCreate').waitFor();
   await shot(p, `${theme}-14-invitation-create`);
+  // Made, the link is shown once, to copy, before anything else.
+  await p.locator('#field-user_id').click();
+  await p.locator('#field-user_id').fill('grace');
+  await p.getByRole('option', { name: /grace/i }).first().click();
+  await p.getByRole('button', { name: /^create$/i }).click();
+  await p.getByTestId('created-value').waitFor();
+  await shot(p, `${theme}-59-invitation-link`);
+  await p.getByRole('button', { name: /^done$/i }).click();
+  await p.waitForURL((u) => u.pathname === '/invitations');
   await p.goto(`${BASE}/account`);
   await shot(p, `${theme}-15-account`, { fullPage: true });
   await p.locator('[data-sidebar="footer"] button').first().click();
@@ -443,7 +512,8 @@ for (const theme of ['light', 'dark']) {
     await p.request.post(`${BASE}/oauth/device_authorization`, { form: { client_id: deviceClient.client_id } })
   ).json();
   await p.goto(`${BASE}/device`);
-  await p.getByTestId('device-code').fill(pair.user_code);
+  // An InputOTP of letters and digits: the dash the device prints is not typed.
+  await p.getByTestId('device-code').fill(pair.user_code.replace(/[^A-Za-z0-9]/g, ''));
   await shot(p, `${theme}-42-device-enter`);
   await p.getByTestId('device-check').click();
   await p.getByTestId('device-client').waitFor();
@@ -467,21 +537,26 @@ for (const theme of ['light', 'dark']) {
   await p.getByTestId('key-create').click();
   await p.getByTestId('key-value').waitFor();
   await shot(p, `${theme}-45-key-issued`);
+  // Done before copying asks first: the key is never shown again.
   await p.getByTestId('key-done').click();
+  await p.getByTestId('key-close-question').waitFor();
+  await shot(p, `${theme}-45b-key-close-question`);
+  await p.getByTestId('key-close-anyway').click();
   await p.getByTestId('key').first().waitFor();
   await shot(p, `${theme}-46-account-connections`, { fullPage: true });
 
   // The sign-in journal: everything above left a row in it.
   await p.goto(`${BASE}/journal`);
-  await p.getByRole('heading', { name: /sign-in journal/i }).waitFor();
-  await p.waitForTimeout(800);
+  // An activity feed (list-2), grouped by day; each entry opens its event.
+  await p.getByTestId('activity').locator('li a').first().waitFor();
   await shot(p, `${theme}-47-journal`);
-  await p.locator('table tbody tr').first().locator('a').first().click();
+  await p.getByTestId('activity').locator('li a').first().click();
   await p.waitForURL(/\/journal\/[^/]+$/);
+  await p.getByTestId('pageShow').waitFor();
   await shot(p, `${theme}-48-journal-event`);
   await p.goto(`${BASE}/users`);
   // The row's link, not the same address in the sidebar's user menu.
-  await p.locator('table').getByRole('link', { name: 'operator@example.com' }).click();
+  await p.locator('table').getByRole('link', { name: /operator/i }).first().click();
   await p.waitForURL(/\/users\/[^/]+$/);
   await p.getByRole('tab', { name: /sign-in journal/i }).click();
   await shot(p, `${theme}-49-user-journal`);
@@ -500,7 +575,6 @@ for (const theme of ['light', 'dark']) {
   await shot(fp, `${theme}-40-password-change`);
   await fp.getByTestId('password-current').fill(PASS);
   await fp.getByTestId('password-new').fill(PASS);
-  await fp.getByTestId('password-repeat').fill(PASS);
   await fp.getByTestId('password-submit').click();
   await fp.getByTestId('password-new-error').waitFor();
   await shot(fp, `${theme}-41-password-same`);
@@ -510,7 +584,7 @@ for (const theme of ['light', 'dark']) {
   const mp = await phone.newPage();
   await signIn(mp);
   await mp.goto(`${BASE}/users`);
-  await mp.getByText('ada@example.test').first().waitFor();
+  await mp.getByText('ada@example.test').filter({ visible: true }).first().waitFor();
   await shot(mp, `${theme}-20-mobile-users`);
   await phone.close();
 
@@ -521,7 +595,7 @@ for (const theme of ['light', 'dark']) {
     await sp.getByTestId('knowledge-examples').waitFor();
     await sp.getByTestId('knowledge-schema').waitFor();
     await shot(sp, `${theme}-25-knowledge`, { fullPage: true });
-    await sp.getByRole('button', { name: /show the call for: which pets have we sold/i }).first().click();
+    await sp.getByTestId('knowledge-examples').locator('tbody tr', { hasText: /which pets have we sold/i }).first().click();
     await sp.getByTestId('call-dialog').waitFor();
     await shot(sp, `${theme}-26-knowledge-call`);
     await sp.keyboard.press('Escape');
@@ -561,12 +635,13 @@ for (const theme of ['light', 'dark']) {
   {
     const { ctx: mc, page: mg } = await as('manager@example.com', theme);
     await mg.goto(`${BASE}/agent/approvals`);
-    await mg.getByTestId('approvals-inbox').waitFor();
+    await mg.getByTestId('approvals-inbox').locator('tbody tr').first().waitFor();
     await shot(mg, `${theme}-31-approvals-inbox`);
     await mg.getByTestId('approvals-inbox').getByRole('button', { name: /^reject/i }).first().click();
     await mg.getByTestId('reject-reason').fill('Bella is reserved for Saturday’s show.');
     await shot(mg, `${theme}-32-approvals-reject`);
     await mg.keyboard.press('Escape');
+    await mg.getByTestId('reject-dialog').waitFor({ state: 'detached' });
     await mg.goto(`${BASE}/agent/knowledge`);
     await mg.getByText('Your role is not given this screen').waitFor();
     await shot(mg, `${theme}-36-agent-not-offered`);
@@ -575,7 +650,7 @@ for (const theme of ['light', 'dark']) {
   {
     const { ctx: pc, page: pp } = await as('staff@example.com', theme, 390, 844);
     await pp.goto(`${BASE}/agent/knowledge`);
-    await pp.getByTestId('knowledge-examples-list').waitFor();
+    await pp.getByTestId('knowledge-examples').locator('li:visible, tbody tr:visible').first().waitFor();
     await shot(pp, `${theme}-37-mobile-knowledge`, { fullPage: true });
     await pp.goto(`${BASE}/agent/numbers`);
     await pp.getByTestId('numbers-table').waitFor();
@@ -583,13 +658,13 @@ for (const theme of ['light', 'dark']) {
     await pc.close();
     const { ctx: qc, page: qp } = await as('manager@example.com', theme, 390, 844);
     await qp.goto(`${BASE}/agent/approvals`);
-    await qp.getByTestId('approvals-inbox-list').waitFor();
+    await qp.getByTestId('approvals-inbox').locator('li:visible, tbody tr:visible').first().waitFor();
     await shot(qp, `${theme}-38-mobile-approvals`, { fullPage: true });
     await qp.goto(`${BASE}/agent/calls`);
-    await qp.getByTestId('journal-call-item').first().waitFor();
+    await qp.getByTestId('journal-calls').locator('li:visible, tbody tr:visible').first().waitFor();
     await shot(qp, `${theme}-54-mobile-calls`, { fullPage: true });
     await qp.goto(`${BASE}/agent/unanswered`);
-    await qp.getByTestId('unanswered-item').first().waitFor();
+    await qp.getByTestId('unanswered-table').locator('li:visible, tbody tr:visible').first().waitFor();
     await shot(qp, `${theme}-56-mobile-unanswered`, { fullPage: true });
     await qc.close();
   }
@@ -597,29 +672,119 @@ for (const theme of ['light', 'dark']) {
     // The journal: every call above was journalled, a second or so after it.
     const { ctx: jc, page: jp } = await as('manager@example.com', theme);
     await jp.goto(`${BASE}/agent/calls`);
-    await jp.getByTestId('journal-call').first().waitFor();
+    await jp.getByTestId('journal-calls').locator('tbody tr').first().waitFor();
     await shot(jp, `${theme}-50-calls`, { fullPage: true });
+    // A row opens the call whole in the inspector beside the table.
+    await jp.getByTestId('journal-calls').locator('tbody tr').first().click();
+    await jp.getByTestId('journal-inspector').waitFor();
+    await shot(jp, `${theme}-61-calls-inspector`);
     await jp.getByRole('tab', { name: 'Totals' }).click();
-    await jp.getByTestId('journal-group').first().waitFor();
+    await jp.getByTestId('journal-groups').waitFor();
     await shot(jp, `${theme}-51-calls-totals`, { fullPage: true });
     await jp.getByRole('tab', { name: 'Settings' }).click();
     await jp.getByTestId('journal-settings').waitFor();
     await shot(jp, `${theme}-52-calls-settings`);
     await jp.goto(`${BASE}/agent/unanswered`);
-    await jp.getByTestId('unanswered-row').first().waitFor();
+    await jp.getByTestId('unanswered-table').locator('tbody tr').first().waitFor();
     await shot(jp, `${theme}-55-unanswered`, { fullPage: true });
+    await jp.getByTestId('unanswered-table').locator('tbody tr').first().click();
+    await jp.getByTestId('unanswered-inspector').waitFor();
+    await shot(jp, `${theme}-62-unanswered-inspector`);
     await jc.close();
     const { ctx: sc2, page: sp2 } = await as('staff@example.com', theme);
     await sp2.goto(`${BASE}/agent/calls`);
-    await sp2.getByTestId('journal-call').first().waitFor();
+    await sp2.getByTestId('journal-calls').locator('tbody tr').first().waitFor();
     await shot(sp2, `${theme}-53-calls-own`, { fullPage: true });
     await sc2.close();
   }
+  // Servers and Connections, as staff: not connected, the question the
+  // engine's /connect/<name> sends the person to, connected through the stub
+  // provider, and the disconnect question — confirmed, so the next theme
+  // starts from not connected again.
+  for (const kind of [
+    { screen: 'servers', name: 'jira', prefix: 'server', keys: ['63-servers', '64-server-not-connected', '65-server-connect-confirm', '66-server-connected', '67-server-disconnect'] },
+    { screen: 'connections', name: 'salesforce', prefix: 'connection', keys: ['70-connections', '71-connection-not-connected', '72-connection-connect-confirm', '73-connection-connected', '74-connection-disconnect'] },
+  ]) {
+    const { ctx: cc, page: cp } = await as('staff@example.com', theme);
+    const list = cp.getByTestId(`${kind.screen}-list`);
+    const row = list.getByRole('button', { name: new RegExp(`^${kind.name}`) });
+    await cp.goto(`${BASE}/agent/${kind.screen}`);
+    await row.waitFor();
+    await shot(cp, `${theme}-${kind.keys[0]}`);
+    await row.click();
+    await cp.getByTestId(`${kind.prefix}-connect`).waitFor();
+    await shot(cp, `${theme}-${kind.keys[1]}`, { fullPage: true });
+    await cp.goto(`${BASE}/connect/${kind.name}`);
+    await cp.getByTestId('connect-confirm').waitFor();
+    await cp.getByTestId('connect-confirm-person').waitFor();
+    await shot(cp, `${theme}-${kind.keys[2]}`);
+    await cp.getByTestId('connect-confirm-continue').click();
+    await cp.waitForURL(new RegExp(`connected=${kind.name}`));
+    await cp.getByTestId('connect-outcome').waitFor();
+    await cp.getByTestId(`${kind.prefix}-connected`).waitFor();
+    await shot(cp, `${theme}-${kind.keys[3]}`, { fullPage: true });
+    await cp.getByTestId(`${kind.prefix}-disconnect`).click();
+    const dialog = cp.getByTestId(`${kind.prefix}-disconnect-dialog`);
+    await dialog.waitFor();
+    await shot(cp, `${theme}-${kind.keys[4]}`);
+    await dialog.getByRole('button', { name: new RegExp(`^disconnect ${kind.name}`, 'i') }).click();
+    await dialog.waitFor({ state: 'detached' });
+    await cp.getByTestId(`${kind.prefix}-connect`).waitFor();
+    await cc.close();
+  }
+  {
+    const { ctx: mc2, page: mp2 } = await as('staff@example.com', theme, 390, 844);
+    for (const [screen, name, list, detail] of [
+      ['servers', 'jira', '68-mobile-servers', '69-mobile-server'],
+      ['connections', 'salesforce', '75-mobile-connections', '76-mobile-connection'],
+    ]) {
+      await mp2.goto(`${BASE}/agent/${screen}`);
+      const row = mp2.getByTestId(`${screen}-list`).getByRole('button', { name: new RegExp(`^${name}`) });
+      await row.waitFor();
+      await shot(mp2, `${theme}-${list}`, { fullPage: true });
+      await row.click();
+      await mp2.getByTestId(`${screen}-list-back`).waitFor();
+      await shot(mp2, `${theme}-${detail}`, { fullPage: true });
+    }
+    await mc2.close();
+  }
+  {
+    const { ctx: oc2, page: op2 } = await as(EMAIL, theme);
+    await op2.goto(`${BASE}/settings/provisioning`);
+    await op2.getByTestId('provisioning-groups').waitFor();
+    await shot(op2, `${theme}-77-provisioning`, { fullPage: true });
+    await oc2.close();
+  }
+}
+
+// Approved, and not sent: the engine records why on the request (an MCP
+// server the person who asked has not connected). Nothing a screen does makes
+// that state on this stand, so it is written to the request still waiting
+// (Bella's), in the stand's database — after every other screen that shows it
+// waiting. Needs PG_CONTAINER and E2E_DATABASE, as e2e/stack.sh names them.
+if (process.env.PG_CONTAINER) {
+  execFileSync('docker', [
+    'exec',
+    process.env.PG_CONTAINER,
+    'psql', '-U', 'postgres', '-d', process.env.E2E_DATABASE ?? 'e2e_donat', '-v', 'ON_ERROR_STOP=1', '-c',
+    `update donat.approval_request set not_made = '{"code":"upstream-not-connected","message":"The person who asked has not connected their account at jira, so nothing was sent. They can connect it and ask again."}'::jsonb where status = 'pending'`,
+  ]);
+  for (const theme of ['light', 'dark']) {
+    const { ctx, page } = await as('staff@example.com', theme);
+    await page.goto(`${BASE}/agent/approvals`);
+    await page.getByTestId('approval-not-made').waitFor();
+    await shot(page, `${theme}-78-approvals-not-sent`, { fullPage: true });
+    await ctx.close();
+  }
+} else {
+  console.warn('PG_CONTAINER is not set: the "approved, and not sent" state is not shot.');
 }
 await browser.close();
 
+// Only what was shot: a state this stand could not make is left out, not drawn broken.
+const taken = SCREENS.filter(([key]) => existsSync(`${OUT}/light-${key}.png`));
 writeFileSync(
   `${OUT}/manifest.json`,
-  JSON.stringify(SCREENS.map(([key, title, note, group]) => ({ key, title, note, group })), null, 2),
+  JSON.stringify(taken.map(([key, title, note, group]) => ({ key, title, note, group })), null, 2),
 );
-console.log(`${SCREENS.length * 2} screenshots in ${OUT}`);
+console.log(`${taken.length * 2} screenshots in ${OUT}`);

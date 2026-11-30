@@ -1,8 +1,7 @@
 import { useEffect, useState, type ReactElement } from 'react';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import { LogInIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Spinner } from '@/components/ui/spinner';
-import { AuthCard, FormError } from '../components/auth-card';
+import { AuthCard, AuthOutcome, FormError } from '../components/auth-card';
 import { explainFailure, loadLoginOptions, type LoginOptions } from './login-api';
 
 /**
@@ -44,45 +43,38 @@ export function useLoginOptions(): { offer: Offer; retry: () => void } {
   return { offer, retry: () => setAttempt((n) => n + 1) };
 }
 
-/** What every screen outside the shell shows while, or instead of, its form. */
+/**
+ * What every screen outside the shell shows while, or instead of, its form —
+ * under the title that screen will have (`title`), so the heading does not
+ * change from a placeholder to the real one once the answer arrives.
+ */
 export function OfferFallback({
   offer,
   retry,
+  title,
 }: {
   offer: Exclude<Offer, { kind: 'ready' }>;
   retry: () => void;
+  title: string;
 }): ReactElement {
   if (offer.kind === 'loading') {
-    return (
-      <AuthCard title="donat">
-        <p
-          className="flex items-center justify-center gap-2 text-sm text-muted-foreground"
-          role="status"
-          aria-live="polite"
-        >
-          <Spinner />
-          Loading…
-        </p>
-      </AuthCard>
-    );
+    return <AuthCard title={title} loading />;
   }
   if (offer.kind === 'off') {
+    // Nowhere to send anybody: signing in happens wherever the tokens come from.
     return (
-      <AuthCard title="No login here" testId="login-off">
-        <Alert role="status">
-          <AlertDescription>
-            The login is not configured on this deployment. Its engine accepts tokens that
-            something else issues, so signing in happens wherever those come from, not on this
-            page.
-          </AlertDescription>
-        </Alert>
-      </AuthCard>
+      <AuthOutcome
+        icon={LogInIcon}
+        title="No login here"
+        testId="login-off"
+        description="The login is not configured on this deployment. Its engine accepts tokens that something else issues, so signing in happens wherever those come from, not on this page."
+      />
     );
   }
   return (
-    <AuthCard title="donat">
+    <AuthCard title={title}>
       <FormError testId="login-unavailable">{offer.message}</FormError>
-      <Button type="button" variant="outline" className="w-full" onClick={retry}>
+      <Button type="button" variant="outline" size="lg" className="w-full" onClick={retry}>
         Try again
       </Button>
     </AuthCard>

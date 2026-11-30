@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import { useSearchParams } from 'react-router';
+import { KeyRoundIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field';
-import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { AuthCard, FormError } from '../components/auth-card';
 import { useAuth } from '../auth/auth-context';
@@ -14,8 +14,10 @@ import {
   passwordHint,
   safeRedirect,
 } from '../auth/login-api';
+import { NotYou } from '../auth/not-you';
+import { PasswordInput, UsernameField } from '../auth/password-input';
 
-// Design reference (CLAUDE.md, "The Design System Is the Reference"): the sign-in block (sign-in-1), through AuthCard.
+// Design reference (CLAUDE.md, "The Design System Is the Reference"): sign-in-1's form column, through AuthCard, with sign-in-11's icon chip and its "Not you? Sign out" line; settings-9's password labels.
 
 /** Which field a refusal is about; `null` is the whole form. */
 function fieldOf(cause: unknown): 'current' | 'next' | null {
@@ -29,6 +31,8 @@ const HERE: Record<string, string> = {
   invalid_credentials: 'That is not the password you signed in with.',
 };
 
+const TITLE = 'Choose your own password';
+
 /**
  * Choosing your own password before anything else: `/password`.
  *
@@ -41,17 +45,17 @@ const HERE: Record<string, string> = {
  *
  * It asks for the password they signed in with again rather than carrying it
  * over from the sign-in form: a password is not something to keep in a
- * browser's history between two pages.
+ * browser's history between two pages. The new one is asked for once, and can
+ * be shown — what typing it twice was for.
  */
 export function ChangePasswordPage(): ReactElement {
   const auth = useAuth();
   const [query] = useSearchParams();
   const to = safeRedirect(query.get('redirect'));
-  const [checked, setChecked] = useState(false);
+  const [email, setEmail] = useState<string | null | undefined>(undefined);
   const [minLength, setMinLength] = useState<number | null>(null);
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
-  const [repeat, setRepeat] = useState('');
   const [error, setError] = useState<{ message: string; field: 'current' | 'next' | null } | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -68,7 +72,7 @@ export function ChangePasswordPage(): ReactElement {
         window.location.assign(to);
         return;
       }
-      setChecked(true);
+      setEmail(session.user?.email ?? null);
     });
     loadLoginOptions()
       .then((options) => {
@@ -80,35 +84,25 @@ export function ChangePasswordPage(): ReactElement {
     };
   }, [auth, to]);
 
-  if (!checked) {
-    return (
-      <AuthCard title="Choose your own password">
-        <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
-          <Spinner />
-          Checking your session…
-        </div>
-      </AuthCard>
-    );
+  if (email === undefined) {
+    return <AuthCard title={TITLE} icon={KeyRoundIcon} loading="Checking your session…" />;
   }
 
-  const mismatch = repeat !== '' && next !== repeat;
   const hint = passwordHint(minLength);
   const currentError = error?.field === 'current' ? error.message : '';
   const nextError = error?.field === 'next' ? error.message : '';
   const formError = error && error.field === null ? error.message : '';
 
-  const edit = (field: 'current' | 'next' | 'repeat', set: (value: string) => void) => (value: string) => {
+  const edit = (field: 'current' | 'next', set: (value: string) => void) => (value: string) => {
     set(value);
     // A refusal is about the value that was refused; once it changes, the
     // sentence no longer describes anything on the screen.
-    if (error && (error.field === null || error.field === field || (field === 'repeat' && error.field === 'next'))) {
-      setError(null);
-    }
+    if (error && (error.field === null || error.field === field)) setError(null);
   };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (mismatch || !current || !next) return;
+    if (!current || !next) return;
     setError(null);
     setBusy(true);
     try {
@@ -124,76 +118,62 @@ export function ChangePasswordPage(): ReactElement {
 
   return (
     <AuthCard
-      title="Choose your own password"
-      description="The password you signed in with has to be replaced: somebody else set it, or it turned up in a list of leaked passwords. Choose one only you know before you go on."
+      title={TITLE}
+      icon={KeyRoundIcon}
+      description="Somebody else set the password you signed in with, or it turned up in a list of leaked passwords. Choose one only you know before you go on."
       testId="password-change"
+      footer={<NotYou returnTo={`/password?redirect=${encodeURIComponent(to)}`} testId="password-sign-out" />}
     >
       <form onSubmit={(event) => void submit(event)} noValidate className="flex flex-col gap-4">
         <FieldGroup className="gap-4">
+          {email ? <UsernameField id="password-username" value={email} className="h-10" /> : null}
           <Field data-invalid={currentError ? true : undefined}>
-            <FieldLabel htmlFor="password-current">The password you signed in with</FieldLabel>
-            <Input
+            <FieldLabel htmlFor="password-current">Current password</FieldLabel>
+            <PasswordInput
               id="password-current"
-              type="password"
               autoComplete="current-password"
               autoFocus
+              className="h-10"
               aria-invalid={currentError ? true : undefined}
+              aria-describedby={currentError ? 'password-current-error' : undefined}
               data-testid="password-current"
               value={current}
               onChange={(event) => edit('current', setCurrent)(event.target.value)}
             />
-            {currentError ? <FieldError data-testid="password-current-error">{currentError}</FieldError> : null}
+            {currentError ? (
+              <FieldError id="password-current-error" data-testid="password-current-error">
+                {currentError}
+              </FieldError>
+            ) : null}
           </Field>
           <Field data-invalid={nextError ? true : undefined}>
             <FieldLabel htmlFor="password-new">New password</FieldLabel>
-            <Input
+            <PasswordInput
               id="password-new"
-              type="password"
               autoComplete="new-password"
+              className="h-10"
               aria-invalid={nextError ? true : undefined}
-              aria-describedby={hint ? 'password-new-hint' : undefined}
+              aria-describedby={
+                [hint ? 'password-new-hint' : '', nextError ? 'password-new-error' : ''].filter(Boolean).join(' ') ||
+                undefined
+              }
               data-testid="password-new"
               value={next}
               onChange={(event) => edit('next', setNext)(event.target.value)}
             />
             {hint ? <FieldDescription id="password-new-hint">{hint}</FieldDescription> : null}
-            {nextError ? <FieldError data-testid="password-new-error">{nextError}</FieldError> : null}
-          </Field>
-          <Field data-invalid={mismatch ? true : undefined}>
-            <FieldLabel htmlFor="password-repeat">Again</FieldLabel>
-            <Input
-              id="password-repeat"
-              type="password"
-              autoComplete="new-password"
-              aria-invalid={mismatch ? true : undefined}
-              data-testid="password-repeat"
-              value={repeat}
-              onChange={(event) => edit('repeat', setRepeat)(event.target.value)}
-            />
-            {mismatch ? <FieldError data-testid="password-mismatch">Those two do not match.</FieldError> : null}
+            {nextError ? (
+              <FieldError id="password-new-error" data-testid="password-new-error">
+                {nextError}
+              </FieldError>
+            ) : null}
           </Field>
         </FieldGroup>
         <FormError testId="password-error">{formError}</FormError>
-        <Button
-          type="submit"
-          className="w-full"
-          disabled={busy || !current || !next || mismatch}
-          data-testid="password-submit"
-        >
+        <Button type="submit" size="lg" className="w-full" disabled={busy || !current || !next} data-testid="password-submit">
           {busy ? <Spinner data-icon="inline-start" /> : null}
           {busy ? 'Saving…' : 'Save and continue'}
         </Button>
-        <p className="text-center text-sm text-muted-foreground">
-          Not you?{' '}
-          <button
-            type="button"
-            className="text-foreground underline underline-offset-4"
-            data-testid="password-sign-out"
-            onClick={() => void auth.signOut()}
-          >
-            Sign out
-          </button>
-        </p>
       </form>
     </AuthCard>
   );
