@@ -471,7 +471,7 @@ def self_test() -> int:
     for path, crate in [
         ("knowledgebase/declarative-saas/decisions/012-canonical-catalog-projections-and-persisted-header-capabilities.md",
          "crates/connector-catalog"),
-        ("migrations/V20261129170000__donat_auth_event.sql", "crates/server"),
+        ("migrations/V20260613222215__donat_cron.sql", "crates/server"),
         ("migrations", "crates/conformance"),
         # Joined onto a root the test computed itself.
         ("scripts/check_connector_source_identity.py", "crates/connector-catalog"),
