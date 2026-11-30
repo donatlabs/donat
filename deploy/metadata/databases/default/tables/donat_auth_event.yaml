@@ -17,6 +17,18 @@
 table:
   name: auth_event
   schema: donat
+# Whose account an event is about, so the journal can be searched by the
+# person's address or name and not only by an address somebody typed (which
+# only a refused sign-in carries). The journal keeps an event after its person
+# is deleted, so `user_id` is not a foreign key; the relationship says which
+# column matches. It grants nothing: only a role that reads the people as well
+# reaches them through it.
+object_relationships:
+  - name: user
+    using:
+      manual_configuration:
+        remote_table: { schema: donat, name: auth_user }
+        column_mapping: { user_id: user_id }
 select_permissions:
   - role: operator
     permission:
