@@ -253,6 +253,26 @@ export function useAgentTools(): ToolsState & { retry: () => void } {
 
 /* -------------------------------------------------------------- one call */
 
+// Reads in flight, per sign-in (the auth provider's value) and per question:
+// a second asker of the same thing while the first waits gets its answer.
+// Only while it is in flight — a later ask, a Refresh, asks the engine again.
+const inFlight = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+function shared<T>(owner: object, key: string, ask: () => Promise<T>): Promise<T> {
+  let calls = inFlight.get(owner);
+  if (!calls) {
+    calls = new Map();
+    inFlight.set(owner, calls);
+  }
+  const running = calls.get(key);
+  if (running) return running as Promise<T>;
+  const asked = ask();
+  const settle = () => calls.delete(key);
+  asked.then(settle, settle);
+  calls.set(key, asked);
+  return asked;
+}
+
 export type CallState<T> =
   | { status: 'idle' }
   | { status: 'loading' }
@@ -278,12 +298,18 @@ export type ToolCall<T> = CallState<T> & {
  * new question (old rows read with a new grouping, an old cursor sent with a
  * new window). A refresh of the same arguments keeps what is shown until its
  * answer comes.
+ *
+ * Calls asking the same tool the same thing at the same time share one
+ * request (`shared`): the nav's pending badge, the Approvals tab's count and
+ * the inbox's first page are one `list_pending_calls`, not three.
  */
 export function useToolCall<T>(
   name: string,
   args: Record<string, unknown> | null,
 ): ToolCall<T> {
   const client = useMcpClient();
+  const auth = useAuth();
+  const { stand } = useStand();
   const [attempt, setAttempt] = useState(0);
   const wanted = args ? JSON.stringify(args) : null;
   // What was answered, and for which arguments.
@@ -305,7 +331,9 @@ export function useToolCall<T>(
     let cancelled = false;
     setRefreshing(keep);
     if (!keep) setAnswered({ wanted, state: { status: 'loading' } });
-    client.callTool<T>(name, JSON.parse(wanted) as Record<string, unknown>).then(
+    shared(auth, `${stand.id}\n${stand.role}\n${name}\n${wanted}`, () =>
+      client.callTool<T>(name, JSON.parse(wanted) as Record<string, unknown>),
+    ).then(
       (data) => {
         if (cancelled) return;
         setAnswered({ wanted, state: { status: 'ready', data } });
@@ -320,7 +348,7 @@ export function useToolCall<T>(
     return () => {
       cancelled = true;
     };
-  }, [client, name, wanted, attempt]);
+  }, [auth, stand.id, stand.role, client, name, wanted, attempt]);
 
   const state: CallState<T> =
     wanted === null ? { status: 'idle' } : answered.wanted === wanted ? answered.state : { status: 'loading' };
@@ -405,7 +433,12 @@ export function AgentNav(): ReactElement | null {
             const Icon = screen.icon;
             return (
               <SidebarMenuItem key={screen.key}>
-                <SidebarMenuButton isActive={active} tooltip={screen.label} render={<Link to={screen.path} />}>
+                <SidebarMenuButton
+                  isActive={active}
+                  aria-current={active ? 'page' : undefined}
+                  tooltip={screen.label}
+                  render={<Link to={screen.path} />}
+                >
                   <Icon />
                   <span>{screen.label}</span>
                 </SidebarMenuButton>
@@ -759,6 +792,30 @@ export function ScopeBadge({
       {tenanted ? 'Everyone’s in your tenant' : 'Everyone’s'}
     </Badge>
   );
+}
+
+/**
+ * Whether this deployment has tenants, as the session the engine issued
+ * says: in one that has them every session names its tenant, and the engine
+ * refuses a reader whose session does not. `undefined` until the session is
+ * read. For a screen whose tools do not say it themselves (Calls reads it
+ * from `describe_journal`), so its `ScopeBadge` says what the deployment
+ * does rather than what the panel assumes.
+ */
+export function useSessionTenanted(): boolean | undefined {
+  const auth = useAuth();
+  const [tenanted, setTenanted] = useState<boolean | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    void auth.session().then(
+      (session) => live && setTenanted(session.tenant !== null && session.tenant !== undefined),
+      () => live && setTenanted(false),
+    );
+    return () => {
+      live = false;
+    };
+  }, [auth]);
+  return tenanted;
 }
 
 /** One figure at a glance. */

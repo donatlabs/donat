@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactElement, type Re
 import {
   CheckIcon,
   CircleAlertIcon,
+  CircleDashedIcon,
   ClipboardCheckIcon,
   ClockIcon,
   HourglassIcon,
@@ -132,6 +133,18 @@ export const STATUS: Record<MyCall['status'], { label: string; tone: StatusTone;
   failed: { label: 'Failed', tone: 'negative', icon: CircleAlertIcon },
   expired: { label: 'Expired', tone: 'neutral', icon: TimerOffIcon },
 };
+
+/**
+ * A request's status as `STATUS` draws it, or — for a word this panel does
+ * not know yet (a newer engine's `cancelled`) — that word, neutral. Never
+ * another status's look: an unknown state read as "Waiting" or "Approved"
+ * says something the engine did not.
+ */
+export function statusOf(status: string): { label: string; tone: StatusTone; icon: LucideIcon } {
+  return Object.hasOwn(STATUS, status)
+    ? STATUS[status as MyCall['status']]
+    : { label: status, tone: 'neutral', icon: CircleDashedIcon };
+}
 
 /** Less than this left, and the inbox says so in the destructive colour. */
 const SOON_MS = 3_600_000;
@@ -602,7 +615,7 @@ function said(value: unknown): string {
 }
 
 function RequestStatus({ status }: { status: MyCall['status'] }): ReactElement {
-  const entry = STATUS[status] ?? STATUS.pending;
+  const entry = statusOf(status);
   return <StatusBadge label={entry.label} tone={entry.tone} icon={entry.icon} />;
 }
 
@@ -706,7 +719,7 @@ function MyRequests(): ReactElement {
             <h3 className="mb-3 text-xs text-muted-foreground heading-xs">{group.label}</h3>
             <ol className="flex flex-col">
               {group.items.map((call, index) => {
-                const status = STATUS[call.status] ?? STATUS.pending;
+                const status = statusOf(call.status);
                 const Icon = status.icon;
                 const last = index === group.items.length - 1;
                 return (
@@ -833,6 +846,8 @@ function Outcome({ call }: { call: MyCall }): ReactElement | null {
       </p>
     );
   }
+  // A status this panel does not know says nothing more than its badge.
+  if (call.status !== 'executed') return null;
   const returned = returnedOf(call.result);
   return (
     <div className="flex flex-col gap-2">

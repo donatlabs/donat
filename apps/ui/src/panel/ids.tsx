@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactElement } from 'react';
+import { Fragment, useEffect, useRef, useState, type MouseEvent, type ReactElement } from 'react';
 import { CheckIcon, CopyIcon, EyeIcon, EyeOffIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -28,17 +28,21 @@ function own(event: MouseEvent): void {
 /**
  * Copy `value`; the icon turns into a check for a moment and the change is
  * announced. A page with no clipboard (plain HTTP) shows the value in a toast
- * to copy by hand instead.
+ * to copy by hand instead — unless it is `secret`, which is never printed
+ * anywhere it was not asked to be shown: the toast then says how to copy it.
  */
 export function CopyButton({
   value,
   label = 'Copy',
+  secret,
   className,
   testId,
 }: {
   value: string;
   /** What is copied, for assistive technology: "Copy request id". */
   label?: string;
+  /** A secret's name ("invitation"): the fallback never shows the value. */
+  secret?: string;
   className?: string;
   testId?: string;
 }): ReactElement {
@@ -61,7 +65,8 @@ export function CopyButton({
           clearTimeout(timer.current);
           timer.current = setTimeout(() => setCopied(false), COPIED_FOR_MS);
         } catch {
-          notify.info('Copy this', value);
+          if (secret) notify.info(`This browser would not copy it. Show the ${secret}, then select it and copy it.`);
+          else notify.info('Copy this', value);
         }
       }}
     >
@@ -74,6 +79,28 @@ export function CopyButton({
 }
 
 const CHIP = 'min-w-0 truncate rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground';
+
+/**
+ * An address or an account name read whole, never split inside a word: it
+ * wraps only after an "@" and before a ".", and each piece between stays on
+ * one line — "operator@" / "example.com", never "operator@example.co" / "m",
+ * and "acct-staff" never "acct" / "-staff". `break-all` and `break-words`
+ * cut wherever the line ends; this is for text a person reads, where an id
+ * that may be cut is an `IdValue` instead.
+ */
+export function Unbroken({ value, className, testId }: { value: string; className?: string; testId?: string }): ReactElement {
+  const pieces = value.split(/(?<=@)|(?=\.)/);
+  return (
+    <span className={cn('break-normal', className)} data-testid={testId}>
+      {pieces.map((piece, index) => (
+        <Fragment key={index}>
+          {index > 0 ? <wbr /> : null}
+          <span className="whitespace-nowrap">{piece}</span>
+        </Fragment>
+      ))}
+    </span>
+  );
+}
 
 /**
  * An identifier: monospace, cut by CSS at about `max` characters, the whole
@@ -143,6 +170,11 @@ export const MASK = '••••••••••••';
 /**
  * A secret: masked until revealed (the eye toggle says which it is with
  * `aria-pressed`), and copyable either way — settings-11's signing secret.
+ *
+ * Copying while masked puts it on the clipboard and nowhere else; asking for
+ * Show first would draw it on screen every time it is copied. What it never
+ * does is print it where nobody asked to see it: with no clipboard, the
+ * fallback says to show it and copy it by hand, without the value.
  */
 export function SecretValue({
   value,
@@ -175,7 +207,7 @@ export function SecretValue({
       >
         {revealed ? <EyeOffIcon /> : <EyeIcon />}
       </Button>
-      <CopyButton value={value} label={`Copy ${label}`} />
+      <CopyButton value={value} label={`Copy ${label}`} secret={label} />
     </span>
   );
 }

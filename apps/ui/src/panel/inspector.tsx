@@ -1,4 +1,13 @@
-import { useCallback, useSyncExternalStore, type ReactElement, type ReactNode } from 'react';
+import {
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+  type KeyboardEvent,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import { useSearchParams } from 'react-router';
 import { XIcon, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -71,11 +80,26 @@ export function useInspectorItem(param = 'item'): {
  * The list and, beside it from `lg` up, the open item's inspector. Put the
  * {@link Inspector} in `inspector`; nothing is drawn beside the list while it
  * is `null`.
+ *
+ * A grid, not a flex row: the list's track is `minmax(0, 1fr)`, so however
+ * wide the table inside would like to be, the list asks the page for no
+ * width of its own and the table scrolls in its frame. In a flex row the
+ * list's `min-w-0` lets it shrink but still hands its table's whole width
+ * up as the row's minimum — with the `w-80` panel beside it, the page grew
+ * past the window (the Calls inspector at 1280 px).
  */
 export function InspectorLayout({ children, inspector }: { children: ReactNode; inspector: ReactNode }): ReactElement {
+  const large = useLargeScreen();
+  const beside = large && inspector !== null && inspector !== undefined && inspector !== false;
   return (
-    <div className="flex min-w-0 items-start gap-6">
-      <div className="flex min-w-0 flex-1 flex-col gap-4">{children}</div>
+    <div
+      className={cn(
+        'grid min-w-0 items-start gap-6',
+        beside ? 'grid-cols-[minmax(0,1fr)_20rem]' : 'grid-cols-[minmax(0,1fr)]',
+      )}
+      data-testid="inspector-layout"
+    >
+      <div className="flex min-w-0 flex-col gap-4">{children}</div>
       {inspector}
     </div>
   );
@@ -116,9 +140,69 @@ export function Inspector({
     );
   }
   return (
+    <SidePanel title={title} description={description} icon={Icon} onClose={onClose} testId={testId}>
+      {children}
+    </SidePanel>
+  );
+}
+
+/**
+ * The large-screen panel. Not a dialog — the list beside it stays usable —
+ * but it takes the keyboard the way one does: focus moves into it when it
+ * opens, Escape closes it, and closing gives focus back to what had it (the
+ * row that opened it), unless the person has moved on somewhere else.
+ */
+function SidePanel({
+  title,
+  description,
+  icon: Icon,
+  onClose,
+  testId,
+  children,
+}: {
+  title: ReactNode;
+  description?: ReactNode;
+  icon?: LucideIcon;
+  onClose: () => void;
+  testId?: string;
+  children: ReactNode;
+}): ReactElement {
+  const panel = useRef<HTMLElement>(null);
+  const headingId = useId();
+  // Layout effects: the panel is still in the document when the cleanup runs.
+  useLayoutEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // The last thing outside the panel that had focus: another row opened
+    // while the panel was up is where focus goes back to.
+    let last = opener;
+    const track = (event: FocusEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && !panel.current?.contains(target)) last = target;
+    };
+    document.addEventListener('focusin', track);
+    // Without scrolling: the panel is sticky and already in view; jumping
+    // to it would take the page header and the list's filters out of sight.
+    panel.current?.focus({ preventScroll: true });
+    const current = panel.current;
+    return () => {
+      document.removeEventListener('focusin', track);
+      const active = document.activeElement;
+      const lost = !active || active === document.body || Boolean(current?.contains(active));
+      if (lost && last?.isConnected) last.focus();
+    };
+  }, []);
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
+    event.preventDefault();
+    onClose();
+  };
+  return (
     <aside
-      className="sticky top-4 flex max-h-[calc(100svh-6rem)] w-80 shrink-0 flex-col overflow-hidden rounded-xl border bg-background"
-      aria-label={typeof title === 'string' ? title : undefined}
+      ref={panel}
+      tabIndex={-1}
+      className="sticky top-4 flex max-h-[calc(100svh-6rem)] w-80 min-w-0 flex-col overflow-hidden rounded-xl border bg-background outline-none"
+      aria-labelledby={headingId}
+      onKeyDown={onKeyDown}
       data-testid={testId}
     >
       <div className="flex items-center gap-3 border-b px-4 py-3">
@@ -128,7 +212,9 @@ export function Inspector({
           </span>
         ) : null}
         <div className="flex min-w-0 flex-1 flex-col">
-          <h2 className="mb-0 truncate text-sm font-medium">{title}</h2>
+          <h2 id={headingId} className="mb-0 truncate text-sm font-medium">
+            {title}
+          </h2>
           {description ? <span className="truncate text-xs text-muted-foreground">{description}</span> : null}
         </div>
         <Button variant="ghost" size="icon-sm" aria-label="Close" onClick={onClose}>

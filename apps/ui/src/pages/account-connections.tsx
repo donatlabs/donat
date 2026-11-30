@@ -72,6 +72,7 @@ import { formatWhen } from '../panel/format';
 import { notify } from '../panel/notify';
 import { SectionCard } from '../panel/page';
 import { StatusBadge } from '../panel/presentation';
+import { When } from '../panel/when';
 
 // Design reference (CLAUDE.md, "The Design System Is the Reference"): account-1's section cards and list rows; settings-9's "…" row menu (DropdownMenu, a destructive item after a separator); settings-8's access keys — counts in the card description, "Expires in N days" / "Expired" badges, ended rows muted, the new key in a bordered copy field with a check; dialog-1's destructive panel (ConfirmDialog) for ending and revoking.
 
@@ -200,8 +201,26 @@ function alreadyGone(cause: unknown, code: string): boolean {
   return cause instanceof LoginRefusal && cause.code === code;
 }
 
-function lastUsed(at: string | null): string {
-  return at ? `last used ${formatWhen(at, 'relative')}` : 'never used yet';
+function lastUsed(at: string | null): ReactNode {
+  return at ? (
+    <>
+      last used <When value={at} style="relative" />
+    </>
+  ) : (
+    'never used yet'
+  );
+}
+
+/** A row's muted line: its parts, the empty ones left out, between middots. */
+function metaLine(parts: ReactNode[]): ReactNode {
+  return parts
+    .filter((part) => part !== null && part !== undefined && part !== false && part !== '')
+    .map((part, index) => (
+      <Fragment key={index}>
+        {index > 0 ? ' · ' : null}
+        {part}
+      </Fragment>
+    ));
 }
 
 /* -------------------------------------------------------------- applications */
@@ -268,14 +287,16 @@ export function ConnectedApplicationsCard({
               testId="application"
               icon={AppWindowIcon}
               title={app.clientName}
-              meta={[
+              meta={metaLine([
                 app.redirectAddress ? `answers go to ${app.redirectAddress}` : null,
-                app.connectedAt ? `connected ${formatWhen(app.connectedAt)}` : null,
+                app.connectedAt ? (
+                  <>
+                    connected <When value={app.connectedAt} />
+                  </>
+                ) : null,
                 // The engine starts `last_used_at` at the connection's own time.
                 usedSince(app.connectedAt, app.lastUsedAt) ? lastUsed(app.lastUsedAt) : 'not used since',
-              ]
-                .filter(Boolean)
-                .join(' · ')}
+              ])}
               actions={
                 <Button
                   variant="ghost"
@@ -471,10 +492,63 @@ function IssuedValue({
   );
 }
 
+/** Marks the history entry `useLeaveGuard` pushes in front of the page's own. */
+const LEAVE_GUARD = 'donatLeaveGuard';
+
+function guarded(state: unknown): boolean {
+  return typeof state === 'object' && state !== null && (state as Record<string, unknown>)[LEAVE_GUARD] === true;
+}
+
+/**
+ * While `active`, leaving the page asks first: closing the tab or reloading
+ * gets the browser's own question (`beforeunload`), and the browser's Back
+ * calls `onLeave` instead of leaving.
+ *
+ * The panel runs on `<BrowserRouter>`, which has no `useBlocker`, so Back is
+ * held the old way: an entry for the same address is pushed in front of the
+ * page's own, and when Back pops it the router sees the address it already
+ * shows (nothing unmounts), `onLeave` asks, and the entry goes back in front
+ * so the next Back is held too. A pop that lands on another such entry (one
+ * left behind by StrictMode's mount, unmount, mount) is not a leave. When the
+ * guard ends while its entry is still the current one, the entry is popped,
+ * so it leaves nothing behind in the history to step through.
+ */
+function useLeaveGuard(active: boolean, onLeave: () => void): void {
+  const leave = useRef(onLeave);
+  leave.current = onLeave;
+  useEffect(() => {
+    if (!active) return;
+    const hold = () => {
+      const state = window.history.state as Record<string, unknown> | null;
+      window.history.pushState({ ...(state ?? {}), [LEAVE_GUARD]: true }, '');
+    };
+    const onPop = (event: PopStateEvent) => {
+      if (guarded(event.state)) return;
+      hold();
+      leave.current();
+    };
+    const onUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // Older browsers ask only when a return value is set.
+      event.returnValue = '';
+    };
+    hold();
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('beforeunload', onUnload);
+      if (guarded(window.history.state)) window.history.back();
+    };
+  }, [active]);
+}
+
 /**
  * The dialog a key is issued in, new or replacing another. While a value is on
  * screen it has no close button, a click outside does nothing, and Escape asks
- * the same question Done asks before anything was copied.
+ * the same question Done asks before anything was copied. Until it is copied,
+ * the browser's Back asks that question too, and reloading or closing the tab
+ * gets the browser's own.
  */
 function KeyDialog({
   open,
@@ -506,6 +580,8 @@ function KeyDialog({
     setAsking(false);
     onClose();
   };
+
+  useLeaveGuard(open && issued !== null && !copied, () => setAsking(true));
 
   return (
     <Dialog
@@ -874,19 +950,27 @@ export function AccessKeysCard({
                 title={key.name}
                 ended={ended}
                 badge={<KeyBadge status={status} expiresAt={key.expiresAt} />}
-                meta={[
-                  key.createdAt ? `created ${formatWhen(key.createdAt, 'date')}` : null,
-                  status.kind === 'revoked' && key.revokeAt
-                    ? `revoked ${formatWhen(key.revokeAt, 'date')}`
-                    : status.kind === 'expired' && key.expiresAt
-                      ? `expired ${formatWhen(key.expiresAt, 'date')}`
-                      : status.kind !== 'ending' && key.expiresAt
-                        ? `works until ${formatWhen(key.expiresAt, 'date')}`
-                        : null,
+                meta={metaLine([
+                  key.createdAt ? (
+                    <>
+                      created <When value={key.createdAt} style="date" />
+                    </>
+                  ) : null,
+                  status.kind === 'revoked' && key.revokeAt ? (
+                    <>
+                      revoked <When value={key.revokeAt} style="date" />
+                    </>
+                  ) : status.kind === 'expired' && key.expiresAt ? (
+                    <>
+                      expired <When value={key.expiresAt} style="date" />
+                    </>
+                  ) : status.kind !== 'ending' && key.expiresAt ? (
+                    <>
+                      works until <When value={key.expiresAt} style="date" />
+                    </>
+                  ) : null,
                   lastUsed(key.lastUsedAt),
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
+                ])}
                 actions={ended ? null : <RowActions label={`Actions for ${key.name}`} items={items} testId="key-actions" />}
               />
             );

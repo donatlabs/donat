@@ -3,7 +3,7 @@ import { BookXIcon, CircleHelpIcon, DatabaseIcon, MessageCircleQuestionIcon, Shi
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { StatusTone } from '../stands/types';
-import { AgentGate, ScopeBadge, StatTiles, ToolName, useToolCall, type StatTile } from './agent';
+import { AgentGate, ScopeBadge, StatTiles, ToolName, useSessionTenanted, useToolCall, type StatTile } from './agent';
 import { formatNumber, formatRelative, toDate } from './format';
 import { IdValue } from './ids';
 import { FactList, Inspector, InspectorLayout, useInspectorItem } from './inspector';
@@ -24,7 +24,8 @@ import { When } from './when';
  * It is built the way the Calls screen is:
  *
  * - the section-header block's badge (section-header-3) beside the title: the
- *   readers read every question of their tenant, said in Calls' words;
+ *   readers read every question of their tenant, said in Calls' words —
+ *   "in your tenant" only where the session says the deployment has tenants;
  * - a row of stat tiles, one per reason, as the dashboard workspace block
  *   (workspace-2) draws its tiles — each the engine's count from
  *   `unanswered_totals`, never the panel's sum of a page — and each a button
@@ -181,6 +182,9 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
     time.setRange(ALL_KEPT);
   };
   const selected = open.item && rows ? (rows.find((question) => question.id === open.item) ?? null) : null;
+  // Every question of the tenant, in a deployment that has tenants: said as
+  // the deployment is, the way Calls says it.
+  const tenanted = useSessionTenanted();
   const tiles: StatTile[] = REASON_ORDER.map((key) => ({
     key,
     label: REASONS[key].label,
@@ -192,7 +196,11 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
 
   return (
     <Page testId="agent-unanswered">
-      <PageHeader title={TITLE} description={DESCRIPTION} badge={<ScopeBadge rows="shared" testId="unanswered-whose" />} />
+      <PageHeader
+        title={TITLE}
+        description={DESCRIPTION}
+        badge={tenanted === undefined ? null : <ScopeBadge rows="shared" tenanted={tenanted} testId="unanswered-whose" />}
+      />
 
       {counts ? (
         totals.status === 'failed' ? (
@@ -267,12 +275,15 @@ function UnansweredPage({ counts }: { counts: boolean }): ReactElement {
               onRowClick={(question) => open.open(question.id)}
               selectedKey={open.item}
             />
-            {rows ? (
-              <Pager
-                label={`${formatNumber(rows.length)} ${rows.length === 1 ? 'question' : 'questions'} on page ${pages.page}`}
-                {...cursorPager(pages, page.status === 'ready' ? page.data.next : null)}
-              />
-            ) : null}
+            {/* Drawn while a page is read too, both ways shut, as on Calls. */}
+            <Pager
+              label={
+                rows
+                  ? `${formatNumber(rows.length)} ${rows.length === 1 ? 'question' : 'questions'} on page ${pages.page}`
+                  : 'Reading questions…'
+              }
+              {...(rows ? cursorPager(pages, page.status === 'ready' ? page.data.next : null) : { onPrevious: null, onNext: null })}
+            />
           </InspectorLayout>
         )}
       </Section>

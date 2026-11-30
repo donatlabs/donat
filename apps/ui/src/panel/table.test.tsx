@@ -87,6 +87,11 @@ describe('DataTable', () => {
     expect(open).not.toHaveBeenCalled();
     expect(rows[1]!.getAttribute('data-state')).toBe('selected');
     expect(rows[0]!.getAttribute('tabindex')).toBe('0');
+    // Said to assistive technology the way a plain table can: the open row is
+    // the current one. `aria-selected` belongs to a grid and is not used.
+    expect(rows[1]!.getAttribute('aria-current')).toBe('true');
+    expect(rows[0]!.hasAttribute('aria-current')).toBe(false);
+    expect(rows.some((row) => row.hasAttribute('aria-selected'))).toBe(false);
   });
 
   it('leaves a click in a popup a row opened (a menu, a dialog) to the popup', () => {

@@ -365,15 +365,21 @@ describe('ApprovalsScreen, as an approver', () => {
   });
 
   it('counts what waits beside its tab for a role that also asks', async () => {
-    stubMcp({
+    const stubbed = stubMcp({
       tools: [...APPROVER, 'list_my_calls'],
       calls: {
         list_pending_calls: () => ok({ calls: [WAITING, { ...WAITING, id: 'two' }], next: null }),
         list_my_calls: () => ok({ calls: [] }),
       },
     });
+    const { sent } = stubbed;
     renderAgent(<ApprovalsScreen />);
     expect(await screen.findByRole('tab', { name: /^Waiting for you\s*2$/ })).toBeTruthy();
+    await screen.findByTestId('approvals-inbox');
+    await waitFor(() => expect(within(screen.getByTestId('approvals-inbox')).getAllByRole('row').length).toBeGreaterThan(1));
+    // Regression: the tab's count and the inbox's first page asked the same
+    // question twice (and the nav's badge a third time): one request now.
+    expect(callsOf(sent, 'list_pending_calls')).toHaveLength(1);
     fireEvent.click(screen.getByRole('tab', { name: /my requests/i }));
     expect(await screen.findByTestId('approvals-mine-empty')).toBeTruthy();
   });
@@ -497,6 +503,21 @@ describe('ApprovalsScreen, as the person who asked', () => {
     const said = await screen.findByTestId('approval-not-made');
     expect(said.textContent).toContain('Approved, and not sent:');
     expect(said.textContent).toContain('your account at `jira` is not connected');
+  });
+
+  /**
+   * Regression: a status the panel did not know fell back to "Waiting", and
+   * its outcome to "Approved … made once, as you".
+   */
+  it('shows a status it does not know as that word, neutral, and claims no outcome for it', async () => {
+    const cancelled = { ...WAITING, id: 'x', status: 'cancelled', decided_at: '2026-11-29T14:00:00Z', result: null };
+    stubMcp({ tools: REQUESTER, calls: { list_my_calls: () => ok({ calls: [cancelled] }) } });
+    renderAgent(<ApprovalsScreen />);
+    const item = within(await screen.findByTestId('approvals-mine')).getByTestId('approvals-mine-item');
+    const badge = within(item).getByText('cancelled');
+    expect(badge.closest('[data-slot="badge"]')?.className ?? badge.className).toContain('text-muted-foreground');
+    expect(item.textContent).not.toMatch(/Waiting|Approved|made once/);
+    expect(item.textContent).not.toMatch(/Waits for a decision/);
   });
 
   it('says a result the engine did not keep was not kept', async () => {

@@ -15,6 +15,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { useAuth } from '../auth/auth-context';
 import { ConfirmDialog } from './confirm';
+import { Unbroken } from './ids';
 import { notify } from './notify';
 import { StatusBadge } from './presentation';
 
@@ -29,7 +30,11 @@ import { StatusBadge } from './presentation';
  *
  * - connecting is a form posted to the engine's `/connect/<name>` from this
  *   page, after a question that names the signed-in person (`ConfirmConnect`)
- *   — never a link another site could open for them;
+ *   — never a link another site could open for them. The panel's own
+ *   Connect button asks that question too: it only puts `?confirm=<name>` on
+ *   the address, which is where the engine's own `/connect/<name>` sends a
+ *   person, and the form is in the question, whose Continue waits until the
+ *   person is named;
  * - disconnecting asks first (dialog-1, `ConfirmDialog`) and is a POST to the
  *   same origin;
  * - what the connect routes send back on the address (`connected`,
@@ -147,15 +152,23 @@ export function ConnectOutcome({
   return null;
 }
 
-/** The signed-in person's address, to say whose account is being connected. */
-export function useSignedInEmail(): string | null {
+/**
+ * The signed-in person's address, to say whose account is being connected:
+ * `undefined` while the session is read, `null` when it names nobody.
+ */
+export function useSignedInEmail(): string | null | undefined {
   const auth = useAuth();
-  const [email, setEmail] = useState<string | null>(null);
+  const [email, setEmail] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     let cancelled = false;
-    void auth.session().then((session) => {
-      if (!cancelled) setEmail(session.user?.email ?? session.user?.name ?? null);
-    });
+    void auth.session().then(
+      (session) => {
+        if (!cancelled) setEmail(session.user?.email ?? session.user?.name ?? null);
+      },
+      () => {
+        if (!cancelled) setEmail(null);
+      },
+    );
     return () => {
       cancelled = true;
     };
@@ -164,9 +177,11 @@ export function useSignedInEmail(): string | null {
 }
 
 /**
- * The question the engine's `/connect/<name>` sends a person to before
- * anything starts: it names who is signed in, and only a form posted from
- * here goes on to the sign-in at `name`. `back` is where Cancel returns to.
+ * The question the engine's `/connect/<name>` — and the panel's own Connect
+ * button — sends a person to before anything starts: it names who is signed
+ * in, and only a form posted from here goes on to the sign-in at `name`.
+ * Continue waits until the session has been read, so the question is never
+ * answered before it names anybody. `back` is where Cancel returns to.
  */
 export function ConfirmConnect({
   name,
@@ -192,6 +207,8 @@ export function ConfirmConnect({
             <span className="font-medium text-foreground" data-testid="connect-confirm-person">
               {email}
             </span>
+          ) : email === undefined ? (
+            <Skeleton className="inline-block h-4 w-36 align-middle" aria-label="Reading who is signed in" />
           ) : (
             'you'
           )}
@@ -200,7 +217,7 @@ export function ConfirmConnect({
         </span>
         <span className="flex flex-wrap gap-2">
           <form method="post" action={pathOf(connectUrl)}>
-            <Button type="submit" data-testid="connect-confirm-continue">
+            <Button type="submit" disabled={email === undefined} data-testid="connect-confirm-continue">
               <PlugIcon data-icon="inline-start" />
               Continue to {name}
             </Button>
@@ -481,7 +498,9 @@ export function ConnectorsSkeleton(): ReactElement {
 /**
  * The person's own account at a connector, while it is not connected:
  * agent-5's connect panel — why it matters and, where the deployment lets
- * them, a Connect button that is a form posted to the engine, never a link.
+ * them, a Connect button. It starts nothing by itself: it asks the question
+ * that names the person (`?confirm=<name>`, `ConfirmConnect`), whose form is
+ * what posts to the engine.
  */
 export function YourAccountConnect({
   name,
@@ -496,6 +515,7 @@ export function YourAccountConnect({
   /** `server` or `connection`: prefixes the panel's test ids. */
   testId: string;
 }): ReactElement {
+  const [, setSearch] = useSearchParams();
   return (
     <div className="flex flex-col items-start gap-4 rounded-xl border p-5" data-testid={`${testId}-connect`}>
       <p className="text-sm text-pretty text-muted-foreground">
@@ -505,12 +525,22 @@ export function YourAccountConnect({
           : ' Whoever operates this deployment connects it.'}
       </p>
       {connectUrl ? (
-        <form method="post" action={pathOf(connectUrl)}>
-          <Button type="submit" data-testid={`${testId}-connect-start`}>
-            <PlugIcon data-icon="inline-start" />
-            Connect {name}
-          </Button>
-        </form>
+        <Button
+          type="button"
+          data-testid={`${testId}-connect-start`}
+          onClick={() =>
+            setSearch((current) => {
+              const next = new URLSearchParams(current);
+              next.delete('connected');
+              next.delete('connect_error');
+              next.set('confirm', name);
+              return next;
+            })
+          }
+        >
+          <PlugIcon data-icon="inline-start" />
+          Connect {name}
+        </Button>
       ) : null}
     </div>
   );
@@ -551,7 +581,7 @@ export function YourAccountConnected({
     >
       <p className="min-w-0 text-sm text-pretty text-muted-foreground">
         {line}{' '}
-        {connectedAs ? <span className="font-medium break-all text-foreground">{connectedAs}</span> : 'you'}.
+        {connectedAs ? <Unbroken value={connectedAs} className="font-medium text-foreground" testId={`${testId}-account-as`} /> : 'you'}.
       </p>
       {connectUrl ? (
         <Button
@@ -572,7 +602,7 @@ export function YourAccountConnected({
           title={`Disconnect your account at ${name}?`}
           description={
             <>
-              {connectedAs ? <span className="block font-medium break-all text-foreground">{connectedAs}</span> : null}
+              {connectedAs ? <Unbroken value={connectedAs} className="block font-medium text-foreground" /> : null}
               {consequence}
             </>
           }

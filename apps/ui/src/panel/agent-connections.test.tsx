@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { ConnectionsScreen } from './agent-connections';
 import { notify } from './notify';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
@@ -107,7 +107,11 @@ describe('ConnectionsScreen', () => {
     expect(list.className).not.toContain('max-lg:hidden');
   });
 
-  it('connects with a form posted to the engine, never a link', async () => {
+  /**
+   * Regression: the panel's own Connect posted at once, skipping the question
+   * that names the person, which the comments said it asked.
+   */
+  it('asks the question that names the person before anything is posted, and only then a form to the engine', async () => {
     stubMcp({
       tools: ['describe_my_connections'],
       calls: { describe_my_connections: () => ok({ connections: [CRM] }) },
@@ -116,10 +120,17 @@ describe('ConnectionsScreen', () => {
     const start = await screen.findByTestId('connection-connect-start');
     expect(start.textContent).toContain('Connect crm');
     expect(start.closest('a')).toBeNull();
-    const form = start.closest('form')!;
+    expect(start.closest('form')).toBeNull();
+    expect(screen.getByTestId('connection-connect').textContent).toContain('nothing is sent');
+
+    fireEvent.click(start);
+    const confirm = await screen.findByTestId('connect-confirm');
+    expect(confirm.textContent).toContain('the person signed in here');
+    const go = screen.getByTestId('connect-confirm-continue');
+    await waitFor(() => expect(go).toBeEnabled());
+    const form = go.closest('form')!;
     expect(form.getAttribute('method')).toBe('post');
     expect(form.getAttribute('action')).toBe('/connect/crm');
-    expect(screen.getByTestId('connection-connect').textContent).toContain('nothing is sent');
   });
 
   it('without a connect address, says an operator connects it', async () => {
@@ -259,6 +270,20 @@ describe('ConnectionsScreen', () => {
       'Your account at crm could not be disconnected: the engine could not be reached. Try again.',
     );
     expect(success).not.toHaveBeenCalled();
+  });
+
+  /** Regression: "…go out as acct-staff" wrapped as "acct" / "-staff" (break-all). */
+  it('says as which account calls go out without splitting its name', async () => {
+    stubMcp({
+      tools: ['describe_my_connections'],
+      calls: { describe_my_connections: () => ok({ connections: [CONNECTED_CRM] }) },
+    });
+    renderAgent(<ConnectionsScreen />);
+    const account = await screen.findByTestId('connection-account-as');
+    expect(account.textContent).toBe('acct-ana');
+    expect(account.className).not.toContain('break-all');
+    expect(account.querySelector('wbr')).toBeNull();
+    expect(account.querySelector('span')?.className).toContain('whitespace-nowrap');
   });
 
   it('says so when no process the role starts uses a person’s account', async () => {

@@ -168,6 +168,13 @@ describe('the panel', () => {
     await waitFor(() => expect(reads()).toBe(1));
     fireEvent.click(screen.getByTestId('refresh'));
     await waitFor(() => expect(reads()).toBe(2));
+
+    // The sidebar says which screen is this one, to assistive technology too
+    // (`isActive` alone only styles it), and says it of that one only.
+    const current = document.querySelectorAll('[data-sidebar="menu-button"][aria-current="page"]');
+    expect([...current].map((link) => link.textContent)).toEqual(['Provisioning']);
+    expect(current[0]?.tagName).toBe('A');
+    expect(current[0]?.getAttribute('href')).toBe('/settings/provisioning');
   });
 
   it('switches stands, and the role switches with it', async () => {

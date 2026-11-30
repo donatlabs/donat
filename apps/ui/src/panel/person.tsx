@@ -5,14 +5,21 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useStand } from '../stands/stand-context';
 import type { StandResource } from '../stands/types';
 import { IdValue } from './ids';
+import { useCanRead } from './readable';
 import { RecordAvatar } from './presentation';
 
 /**
  * Who did something, drawn the one way: the table block's (table-1) name cell
  * — an avatar, the name, the address under it — when the stand declares the
  * resource its sessions' subjects are records of (`presentation.subjects`)
- * and the role may read that record; otherwise the role and the subject as
+ * and the role may read that table; otherwise the role and the subject as
  * an {@link IdValue}. Never a subject cut to eight characters.
+ *
+ * Whether the role may read it is the engine's per-role schema's answer
+ * (`useCanRead`), asked once a session — never a lookup tried and refused,
+ * which the engine would journal as a refused query for every page. A role
+ * that may read it gets every person on a page in one batched request (the
+ * relation aggregator's `_in`), and a refusal is not asked again.
  *
  * A call with no subject (nobody signed in) says so.
  */
@@ -38,7 +45,21 @@ export function PersonCell({
     );
   }
   if (!people) return <RoleAndSubject subject={subject} role={role} testId={testId} />;
-  return <ResolvedPerson people={people} subject={subject} role={role} href={href} testId={testId} />;
+  return <ReadablePerson people={people} subject={subject} role={role} href={href} testId={testId} />;
+}
+
+/** The person looked up only when the role may read people at all. */
+function ReadablePerson(props: {
+  people: StandResource;
+  subject: string;
+  role?: string | null;
+  href?: string;
+  testId?: string;
+}): ReactElement {
+  const readable = useCanRead(props.people);
+  if (readable === undefined) return <Skeleton className="h-8 w-40" aria-busy="true" />;
+  if (!readable) return <RoleAndSubject subject={props.subject} role={props.role} testId={props.testId} />;
+  return <ResolvedPerson {...props} />;
 }
 
 function RoleAndSubject({

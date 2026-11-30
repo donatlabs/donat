@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { formatFullWhen, formatWhen } from './format';
 import { When } from './when';
@@ -28,6 +28,20 @@ describe('<When>', () => {
     fireEvent.mouseEnter(screen.getByTestId('when'));
     fireEvent.pointerEnter(screen.getByTestId('when'));
     fireEvent.focus(screen.getByTestId('when'));
+    expect(await screen.findByText(formatFullWhen(AT))).toBeTruthy();
+  });
+
+  /** Regression: the tooltip opened on hover only, so a keyboard never reached the full moment. */
+  it('can be reached with Tab, and gives the whole timestamp to the keyboard too', async () => {
+    render(
+      <TooltipProvider delay={0}>
+        <When value={AT} testId="when" />
+      </TooltipProvider>,
+    );
+    const time = screen.getByTestId('when');
+    expect(time.tabIndex).toBe(0);
+    act(() => time.focus());
+    fireEvent.focus(time);
     expect(await screen.findByText(formatFullWhen(AT))).toBeTruthy();
   });
 

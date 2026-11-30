@@ -1,5 +1,6 @@
 import type { ReactElement, ReactNode } from 'react';
 import type { ResourceDef } from '@refinest/core';
+import { useApp, useRelatedRecord } from '@refinest/react';
 import { CheckIcon, ClockIcon, InfoIcon, MinusIcon, type LucideIcon } from 'lucide-react';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -51,6 +52,58 @@ export function recordTitles(
   const relationNames =
     byRelation && record[presentation.title!] !== undefined && record[presentation.title!] !== null && record[presentation.title!] !== '';
   return { title, subtitle: subtitle && (relationNames || subtitle !== title) ? subtitle : undefined };
+}
+
+/**
+ * The record a row is named by, when the presentation titles it by a relation
+ * that has a value (an invitation, by the person it is for).
+ */
+export function titleRelation(
+  record: Record<string, unknown>,
+  def: ResourceDef | undefined,
+  presentation: Presentation,
+): { to: string; id: string } | undefined {
+  const field = presentation.title ? fieldsOf(def).find((meta) => meta.name === presentation.title) : undefined;
+  const value = field ? record[field.name] : undefined;
+  if (field?.kind !== 'relation' || !field.to || value === undefined || value === null || value === '') return undefined;
+  return { to: field.to, id: String(value) };
+}
+
+/**
+ * A related record's name, read through the page's batched relation lookup
+ * (the same one its name cell already asked); `undefined` until it is read,
+ * or when it cannot be.
+ */
+export function useRelatedName(to: string | undefined, id: string | undefined): string | undefined {
+  const app = useApp();
+  // The hook is called either way (hooks are); with no key it asks nothing,
+  // but it still wants a resource that exists, so a row named by no relation
+  // passes the first one registered.
+  const resource = to ?? app.registry.list()[0]?.name ?? '';
+  const { record, error } = useRelatedRecord(resource, to && id ? id : null);
+  const { stand } = useStand();
+  if (!to || !id || error || !record) return undefined;
+  // Named as that resource's own list names it (a user by their name, not
+  // their address), else by its display field.
+  const presentation = stand.resources.find((entry) => entry.name === to)?.presentation ?? {};
+  return recordTitles(record as Record<string, unknown>, app.registry.get(to), presentation).title || undefined;
+}
+
+/**
+ * What a row is called aloud — a checkbox's and a menu's label, a delete
+ * dialog's list: its title, or, for a row named by a relation, that record's
+ * name with the row's own line ("Ada Lovelace, Password recovery"). A row
+ * named by its purpose alone does not say whose it is.
+ */
+export function useRecordLabel(
+  record: Record<string, unknown>,
+  def: ResourceDef | undefined,
+  presentation: Presentation,
+): string {
+  const relation = titleRelation(record, def, presentation);
+  const related = useRelatedName(relation?.to, relation?.id);
+  const { title } = recordTitles(record, def, presentation);
+  return related ? [related, title].filter(Boolean).join(', ') : title;
 }
 
 export function initials(name: string): string {

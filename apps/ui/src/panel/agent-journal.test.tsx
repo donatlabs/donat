@@ -166,6 +166,42 @@ describe('JournalScreen', () => {
     expect(within(inspector).getByRole('button', { name: 'Copy call id' })).toBeTruthy();
   });
 
+  it('on a large screen opens a call beside the table, takes focus, and closes on Escape back to the row', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
+    renderAgent(
+      <>
+        <JournalScreen />
+        <Location />
+      </>,
+    );
+    const row = bodyRows(await callsTable())[1]!;
+    row.focus();
+    fireEvent.click(row);
+
+    // agent-8's side panel, not a sheet: an <aside> in the page, beside a list that asks for no width.
+    const inspector = await screen.findByTestId('journal-inspector');
+    expect(inspector.tagName).toBe('ASIDE');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByTestId('inspector-layout').className).toContain('grid-cols-[minmax(0,1fr)_20rem]');
+    await waitFor(() => expect(document.activeElement).toBe(inspector));
+    expect(at).toBe('/?call=c2');
+
+    fireEvent.keyDown(inspector, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('journal-inspector')).toBeNull());
+    expect(at).toBe('/');
+    expect(document.activeElement).toBe(row);
+  });
+
   it('opens the call a link names, and says so when it carries no request id', async () => {
     stubMcp({ tools: JOURNAL_TOOLS, calls: answers });
     renderAgent(<JournalScreen />, '/?call=c1');
@@ -262,7 +298,8 @@ describe('JournalScreen', () => {
       tools: JOURNAL_TOOLS,
       calls: {
         ...answers,
-        list_calls: (args) => (args.to === '2026-11-30T12:00:00.000Z' ? ok({ calls: [CALL], next: 'cursor-1' }) : 'pending'),
+        // The window ends at the minute after the screen opened (`windowEnd`).
+        list_calls: (args) => (args.to === '2026-11-30T12:01:00.000Z' ? ok({ calls: [CALL], next: 'cursor-1' }) : 'pending'),
       },
     });
     const bus = createRefreshBus();
@@ -275,12 +312,10 @@ describe('JournalScreen', () => {
     expect(screen.getByRole('button', { name: 'Next page' })).toBeEnabled();
     vi.setSystemTime(new Date('2026-11-30T12:05:30Z'));
     act(() => bus.refreshAll());
-    await waitFor(() => expect(callsOf(sent, 'list_calls').some((call) => call.arguments?.to === '2026-11-30T12:05:00.000Z')).toBe(true));
+    await waitFor(() => expect(callsOf(sent, 'list_calls').some((call) => call.arguments?.to === '2026-11-30T12:06:00.000Z')).toBe(true));
     // The new window has not answered: nothing of the old one can be paged from.
-    const next = screen.queryByRole('button', { name: 'Next page' });
-    if (next) {
-      expect(next).toBeDisabled();
-    }
+    expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled();
     expect(screen.getByTestId('journal-calls')).toHaveAttribute('aria-busy', 'true');
     expect(callsOf(sent, 'list_calls').filter((call) => call.arguments?.after)).toEqual([]);
   });

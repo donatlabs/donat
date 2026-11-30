@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { MemoryScreen } from './agent-memory';
 import { formatWhen } from './format';
+import { RefreshProvider, createRefreshBus } from './refresh';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -145,6 +146,28 @@ describe('MemoryScreen', () => {
     const empty = await screen.findByTestId('memory-no-match');
     fireEvent.click(within(empty).getByRole('button', { name: 'Clear filters' }));
     expect(await screen.findByTestId('memory-list')).toBeTruthy();
+  });
+
+  /** Regression: the screen said "Nothing stored matches" with no tab chosen. */
+  it('shows every pair again when a refresh leaves none of the tool it was filtered to', async () => {
+    const other = { ...PAIR, tool: 'order_lookup', nl_query: 'Which orders shipped today?', path: 'stored_queries/2' };
+    let queries = [PAIR, other];
+    stubMcp({ tools: STORING, calls: { list_stored_queries: () => ok({ queries }) } });
+    const bus = createRefreshBus();
+    renderAgent(
+      <RefreshProvider bus={bus}>
+        <MemoryScreen />
+      </RefreshProvider>,
+    );
+    fireEvent.click(await screen.findByRole('tab', { name: /^order_lookup/ }));
+    await waitFor(() => expect(within(screen.getByTestId('memory-list')).queryByText(PAIR.nl_query)).toBeNull());
+
+    queries = [PAIR];
+    act(() => bus.refreshAll());
+    await waitFor(() => expect(screen.queryByRole('tab', { name: /^order_lookup/ })).toBeNull());
+    expect(screen.queryByTestId('memory-no-match')).toBeNull();
+    expect(within(screen.getByTestId('memory-list')).getByText(PAIR.nl_query)).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /^All/ })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('says what the engine said when it refuses', async () => {

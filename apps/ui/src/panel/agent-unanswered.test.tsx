@@ -106,6 +106,13 @@ describe('UnansweredScreen', () => {
     expect(asked.reason).toBeUndefined();
   });
 
+  /** Regression: the badge was hard-coded to everyone's, whatever the deployment. */
+  it('says whose questions they are as the deployment has it: in the tenant where it has tenants', async () => {
+    stubMcp({ tools: TOOLS, calls: answers });
+    renderAgent(<UnansweredScreen />, '/', { tenant: 'acme' });
+    await waitFor(() => expect(screen.getByTestId('unanswered-whose').textContent).toBe('Everyone’s in your tenant'));
+  });
+
   it('draws one tile per reason from the engine’s totals, over the same window as the list', async () => {
     const { sent } = stubMcp({ tools: TOOLS, calls: answers });
     renderAgent(<UnansweredScreen />);

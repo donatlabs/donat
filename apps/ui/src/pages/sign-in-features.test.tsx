@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import type { ReactElement } from 'react';
 
 import { ChangePasswordPage } from './change-password';
@@ -227,8 +227,15 @@ describe('a device signing in with a code', () => {
   });
 
   it('offers to connect another device after turning one away', async () => {
+    function Where() {
+      const at = useLocation();
+      return <output data-testid="device-where">{`${at.pathname}${at.search}`}</output>;
+    }
     mount(
-      <DevicePage />,
+      <>
+        <DevicePage />
+        <Where />
+      </>,
       {
         'GET /oauth/device?user_code=ABCD-2345': json({ client_name: 'CI Agent', user_code: 'ABCD-2345' }),
         'POST /oauth/device': json({ status: 'denied' }),
@@ -242,6 +249,9 @@ describe('a device signing in with a code', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Connect another device' }));
 
     expect(((await screen.findByTestId('device-code')) as HTMLInputElement).value).toBe('');
+    // Regression: the answered code stayed in the address, so "Not you?"
+    // came back to it. It is gone, and signing out returns to the empty form.
+    expect(screen.getByTestId('device-where').textContent).toBe('/device');
   });
 
   it('signs in again when the session ended while the page was open, back to the same code', async () => {
@@ -344,6 +354,8 @@ describe('the account’s connections', () => {
     });
 
     expect(await screen.findByText('Claude Desktop')).toBeDefined();
+    const connected = screen.getByTestId('application').querySelector('time');
+    expect(connected?.getAttribute('datetime')).toBe('2026-11-29T10:00:00.000Z');
     // settings-8's quiet row action: ghost, small, destructive text.
     const end = screen.getByRole('button', { name: 'End Claude Desktop' });
     expect(end.textContent).toBe('End');
@@ -404,6 +416,14 @@ describe('the account’s connections', () => {
 
     expect(row('Live').textContent).toMatch(/Active/);
     expect(row('Live').textContent).toMatch(/created /);
+    // Every date is a <time> with its whole moment, reachable by keyboard.
+    const times = [...row('Live').querySelectorAll('time')];
+    expect(times.length).toBe(2);
+    for (const time of times) {
+      expect(time.getAttribute('datetime')).toMatch(/^\d{4}-\d\d-\d\dT/);
+      expect(time.tabIndex).toBe(0);
+    }
+    expect(row('Revoked').querySelectorAll('time').length).toBe(2);
     expect(await items('Live')).toEqual(['Replace', 'Revoke']);
     expect(row('Soon').textContent).toMatch(/Expires in 5 days/);
     expect(row('Rotating').textContent).toMatch(/Stops/);
@@ -536,6 +556,111 @@ describe('the account’s connections', () => {
     fireEvent.click(await screen.findByTestId('key-close-anyway'));
 
     await waitFor(() => expect(screen.queryByTestId('key-dialog')).toBeNull());
+  });
+
+  /** Issue a key named `name` and wait until its value is on screen. */
+  async function issueKey(name = 'Scratch') {
+    fireEvent.click(await screen.findByTestId('key-new'));
+    fireEvent.change(await screen.findByTestId('key-name'), { target: { value: name } });
+    fireEvent.click(screen.getByTestId('key-create'));
+    await screen.findByTestId('key-value');
+  }
+
+  const issuing = () => ({
+    'GET /auth/keys': json({ keys: [] }),
+    'POST /auth/keys': json({ id: 'k-1', name: 'Scratch', key: 'eyJ.scratch', expires_at: '2027-02-27T10:00:00Z' }, 201),
+  });
+
+  it('keeps the key on screen when somebody clicks outside the dialog', async () => {
+    mount(<AccessKeysCard />, issuing());
+    await issueKey();
+
+    const backdrop = document.querySelector('[data-slot="dialog-overlay"]');
+    expect(backdrop).not.toBeNull();
+    fireEvent.pointerDown(backdrop!);
+    fireEvent.mouseDown(backdrop!);
+    fireEvent.click(backdrop!);
+
+    expect(screen.getByTestId('key-value')).toBeDefined();
+    expect(screen.getByTestId('key-dialog')).toBeDefined();
+  });
+
+  /**
+   * Regression: the panel runs on `<BrowserRouter>`, and the browser's Back
+   * once left the page with the key on screen and nothing asked.
+   */
+  it('asks before the browser’s Back throws an uncopied key away, and stays on the page', async () => {
+    mount(<AccessKeysCard />, issuing());
+    await issueKey();
+    // An entry is held in front of the page's own while the key is uncopied.
+    expect(window.history.state).toMatchObject({ donatLeaveGuard: true });
+
+    // Back: the browser pops the held entry and says so.
+    window.history.replaceState(null, '');
+    act(() => window.dispatchEvent(new PopStateEvent('popstate', { state: null })));
+
+    expect(await screen.findByTestId('key-close-question')).toBeDefined();
+    expect(screen.getByTestId('key-value')).toBeDefined();
+    // Held again, so the next Back asks too.
+    expect(window.history.state).toMatchObject({ donatLeaveGuard: true });
+
+    // Once copied, leaving is the person's business: the held entry goes.
+    fireEvent.click(screen.getByTestId('key-copy'));
+    await waitFor(() => expect(window.history.state).not.toMatchObject({ donatLeaveGuard: true }));
+  });
+
+  it('asks the browser to confirm a reload or a closed tab while the key is uncopied, and only then', async () => {
+    mount(<AccessKeysCard />, issuing());
+    const leave = () => {
+      const event = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    fireEvent.click(await screen.findByTestId('key-new'));
+    await screen.findByTestId('key-name');
+    // Nothing issued yet: nothing to lose.
+    expect(leave()).toBe(false);
+
+    fireEvent.change(screen.getByTestId('key-name'), { target: { value: 'Scratch' } });
+    fireEvent.click(screen.getByTestId('key-create'));
+    await screen.findByTestId('key-value');
+    expect(leave()).toBe(true);
+
+    fireEvent.click(screen.getByTestId('key-copy'));
+    await waitFor(() => expect(screen.getByTestId('key-copy')).toHaveAttribute('aria-label', 'Key copied'));
+    expect(leave()).toBe(false);
+  });
+
+  it('keeps the replacement key on screen until it is copied, the same as a new one', async () => {
+    const engine = mount(<AccessKeysCard />, {
+      'GET /auth/keys': json({
+        keys: [{ id: 'k-1', name: 'Nightly', created_at: '2026-11-29T10:00:00Z', expires_at: '2099-01-01T00:00:00Z', last_used_at: null, revoke_at: null }],
+      }),
+      'POST /auth/keys/k-1/rotate': json({ id: 'k-2', name: 'Nightly', key: 'eyJ.replacement', expires_at: '2099-01-01T00:00:00Z' }, 201),
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Nightly' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Replace' }));
+    fireEvent.click(await screen.findByTestId('key-rotate-confirm'));
+
+    const value = (await screen.findByTestId('key-value')) as HTMLInputElement;
+    expect(value.value).toBe('eyJ.replacement');
+    expect(engine.calls.some((call) => call.method === 'POST' && call.path === '/auth/keys/k-1/rotate')).toBe(true);
+    const dialog = screen.getByTestId('key-rotate-dialog');
+    expect(within(dialog).queryByRole('button', { name: 'Close' })).toBeNull();
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(await screen.findByTestId('key-close-question')).toBeDefined();
+    fireEvent.click(screen.getByTestId('key-keep-open'));
+    fireEvent.click(screen.getByTestId('key-done'));
+    expect(await screen.findByTestId('key-close-question')).toBeDefined();
+    expect(screen.getByTestId('key-value')).toBeDefined();
+
+    fireEvent.click(screen.getByTestId('key-copy'));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('eyJ.replacement'));
+    fireEvent.click(screen.getByTestId('key-done'));
+    await waitFor(() => expect(screen.queryByTestId('key-rotate-dialog')).toBeNull());
   });
 
   it('says when the old key stops before a replacement is made', async () => {

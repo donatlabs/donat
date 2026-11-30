@@ -20,12 +20,12 @@ import { cn } from '@/lib/utils';
 import type { ListFilter } from '../stands/types';
 import { ActionButton, CopyIdMenuItem, DeleteMenuItem, DeleteRecordsDialog, itemActions } from './actions';
 import { FieldValue } from './field-value';
-import { IdValue } from './ids';
+import { IdValue, Unbroken } from './ids';
 import { ButtonLink } from './link';
 import { failureMessage } from './notify';
 import { Page, SectionCard } from './page';
 import { RecordFormDialog } from './record-dialog';
-import { RecordAvatar, StatusBadge, recordTitles, usePresentation } from './presentation';
+import { RecordAvatar, StatusBadge, recordTitles, titleRelation, usePresentation } from './presentation';
 import {
   canDo,
   fieldsOf,
@@ -95,7 +95,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const key = keyField(def);
   // A record named only by its key is titled by what it is; a UUID is not a
   // heading anybody reads — and a secret one is not printed at all.
-  const titledById = title === String(record.id) && titleField?.kind !== 'relation';
+  const titledById = (title === '' || title === String(record.id)) && titleField?.kind !== 'relation';
   const heading = titledById ? single : title;
   const status = presentation.status?.of(record);
   const actions = itemActions(def, record, 'show', visibility);
@@ -163,7 +163,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm text-muted-foreground">
                 <span>{single}</span>
-                {subtitle ? <span className="break-all">{subtitle}</span> : null}
+                {subtitle ? <Unbroken value={subtitle} /> : null}
                 {titledById && key?.kind !== 'secret' ? (
                   <IdValue value={String(record.id)} label={key?.label.toLowerCase() ?? 'id'} />
                 ) : null}
@@ -217,7 +217,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
         {deleting ? (
           <DeleteRecordsDialog
             resource={resource}
-            records={[{ id, name: heading }]}
+            records={[{ id, name: heading, relatedTo: titleRelation(record, def, presentation) }]}
             open
             onOpenChange={(open) => !open && setDeleting(false)}
             onDeleted={() => navigate(listHref)}

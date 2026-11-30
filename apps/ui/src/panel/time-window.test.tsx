@@ -3,7 +3,8 @@ import { act, render, renderHook, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { MemoryRouter, useLocation } from 'react-router';
 import { RefreshProvider, createRefreshBus, type RefreshBus } from './refresh';
-import { ALL_KEPT, RANGES, RangeSelect, minuteNow, useTimeWindow, windowStart } from './time-window';
+import { useCursorPages } from './pager';
+import { ALL_KEPT, RANGES, RangeSelect, useTimeWindow, windowEnd, windowStart } from './time-window';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -22,8 +23,24 @@ describe('windowStart', () => {
     expect(RANGES.map((range) => range.value)).toEqual(['24h', '7d', '30d', '90d', ALL_KEPT]);
   });
 
-  it('rounds now down to the minute', () => {
-    expect(minuteNow(new Date('2026-11-30T12:34:56.789Z'))).toBe('2026-11-30T12:34:00.000Z');
+  /**
+   * Regression: the end was rounded down, and the engine counts a call when
+   * `started_at < to`, so a call made at 12:34:10 was missing from a screen
+   * opened at 12:34:56, Refresh included.
+   */
+  it('holds a call made before the screen opened, in the same minute', () => {
+    const opened = new Date('2026-11-30T12:34:56.789Z');
+    const called = new Date('2026-11-30T12:34:10.000Z');
+    const to = windowEnd(opened);
+    expect(called.getTime()).toBeLessThan(new Date(to).getTime());
+    expect(opened.getTime()).toBeLessThan(new Date(to).getTime());
+    // A whole minute, so the same window is the same arguments within it.
+    expect(to).toBe('2026-11-30T12:35:00.000Z');
+    expect(windowEnd(new Date('2026-11-30T12:34:01Z'))).toBe(to);
+  });
+
+  it('ends strictly after a moment that falls on the minute', () => {
+    expect(windowEnd(new Date('2026-11-30T12:34:00.000Z'))).toBe('2026-11-30T12:35:00.000Z');
   });
 });
 
@@ -57,21 +74,21 @@ describe('useTimeWindow', () => {
     vi.setSystemTime(new Date('2026-11-30T12:00:30Z'));
     const { Wrapper, search } = wrapper('/agent/calls');
     const { result } = renderHook(() => useTimeWindow(), { wrapper: Wrapper });
-    expect(result.current.to).toBe('2026-11-30T12:00:00.000Z');
-    expect(result.current.args).toEqual({ from: '2026-11-23T12:00:00.000Z', to: '2026-11-30T12:00:00.000Z' });
+    expect(result.current.to).toBe('2026-11-30T12:01:00.000Z');
+    expect(result.current.args).toEqual({ from: '2026-11-23T12:01:00.000Z', to: '2026-11-30T12:01:00.000Z' });
 
     // Time passes; the window does not move under a person paging through it.
     vi.setSystemTime(new Date('2026-11-30T12:05:10Z'));
-    expect(result.current.to).toBe('2026-11-30T12:00:00.000Z');
+    expect(result.current.to).toBe('2026-11-30T12:01:00.000Z');
 
     act(() => result.current.setRange('24h'));
     expect(search()).toBe('?range=24h');
-    expect(result.current.to).toBe('2026-11-30T12:05:00.000Z');
+    expect(result.current.to).toBe('2026-11-30T12:06:00.000Z');
     expect(result.current.label).toBe('Last 24 hours');
 
     act(() => result.current.setRange(ALL_KEPT));
     expect(result.current.from).toBeUndefined();
-    expect(result.current.args).toEqual({ to: '2026-11-30T12:05:00.000Z' });
+    expect(result.current.args).toEqual({ to: '2026-11-30T12:06:00.000Z' });
 
     // The default range is not written into the URL.
     act(() => result.current.setRange('7d'));
@@ -86,7 +103,37 @@ describe('useTimeWindow', () => {
     const { result } = renderHook(() => useTimeWindow(), { wrapper: Wrapper });
     vi.setSystemTime(new Date('2026-11-30T13:00:00Z'));
     act(() => bus.refreshAll());
-    expect(result.current.to).toBe('2026-11-30T13:00:00.000Z');
+    expect(result.current.to).toBe('2026-11-30T13:01:00.000Z');
+  });
+
+  it('keeps the page within the minute, and starts the list again once the end moves', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-30T12:00:10Z'));
+    const bus = createRefreshBus();
+    const { Wrapper } = wrapper('/agent/calls', bus);
+    const { result } = renderHook(
+      () => {
+        const time = useTimeWindow();
+        // The key the Calls and Unanswered screens reset their cursor on.
+        return { time, pages: useCursorPages(`all|${time.range}|${time.to}`) };
+      },
+      { wrapper: Wrapper },
+    );
+    act(() => result.current.pages.next('cursor-2'));
+    expect(result.current.pages.after).toBe('cursor-2');
+
+    // Refresh in the same minute asks the same window, already holding what came since.
+    vi.setSystemTime(new Date('2026-11-30T12:00:50Z'));
+    act(() => bus.refreshAll());
+    expect(result.current.time.to).toBe('2026-11-30T12:01:00.000Z');
+    expect(result.current.pages.after).toBe('cursor-2');
+
+    // A later minute is another window: its first page, with no old cursor.
+    vi.setSystemTime(new Date('2026-11-30T12:02:05Z'));
+    act(() => bus.refreshAll());
+    expect(result.current.time.to).toBe('2026-11-30T12:03:00.000Z');
+    expect(result.current.pages.after).toBeUndefined();
+    expect(result.current.pages.page).toBe(1);
   });
 });
 

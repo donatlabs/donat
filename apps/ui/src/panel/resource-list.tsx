@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactElement } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
-import { useApp, useResourceList, useVisibilityCtx, type RowRecord } from '@refinest/react';
+import { useApp, useRelatedRecord, useResourceList, useVisibilityCtx, type RowRecord } from '@refinest/react';
 import {
   ArrowDownIcon,
   ArrowUpDownIcon,
@@ -51,7 +51,14 @@ import { formatNumber, formatWhen, toDate } from './format';
 import { ButtonLink } from './link';
 import { Page, PageHeader } from './page';
 import { Pager } from './pager';
-import { RecordAvatar, StatusBadge, recordTitles, usePresentation } from './presentation';
+import {
+  RecordAvatar,
+  StatusBadge,
+  recordTitles,
+  titleRelation,
+  useRecordLabel,
+  usePresentation,
+} from './presentation';
 import { RelationName } from './relation';
 import {
   canDo,
@@ -529,6 +536,7 @@ function BulkBar({
               list.selection.records.map((row) => ({
                 id: String(row.id),
                 name: recordTitles(row as Record<string, unknown>, list.def, presentation).title,
+                relatedTo: titleRelation(row as Record<string, unknown>, list.def, presentation),
               })),
             )
           }
@@ -597,7 +605,18 @@ function SelectPage({ list }: { list: ListController }): ReactElement {
   );
 }
 
-function SelectRow({ list, id, title }: { list: ListController; id: string; title: string }): ReactElement {
+/** A row's checkbox, named by the row the way a person knows it (`useRecordLabel`). */
+function SelectRow({
+  list,
+  row,
+  presentation,
+}: {
+  list: ListController;
+  row: RowRecord;
+  presentation: Presentation;
+}): ReactElement {
+  const id = String(row.id);
+  const title = useRecordLabel(row as Record<string, unknown>, list.def, presentation);
   const isSelected = list.selection.ids.includes(id);
   return (
     <Checkbox
@@ -670,7 +689,7 @@ function RowMenu({
   const record = row as Record<string, unknown>;
   const id = String(row.id);
   const href = list.routing.rowHref(row);
-  const { title } = recordTitles(record, list.def, presentation);
+  const title = useRecordLabel(record, list.def, presentation);
   const actions = itemActions(list.def, record, 'row', visibility);
   const editHref = canDo(list.def, 'edit') ? hrefFor(app.registry, resource, { action: 'edit', id }) : undefined;
   const copyId = keyField(list.def)?.kind === 'id';
@@ -693,7 +712,18 @@ function RowMenu({
         {remove ? (
           <>
             <DropdownMenuSeparator />
-            <DeleteMenuItem single={single} onSelect={() => onDelete([{ id, name: title }])} />
+            <DeleteMenuItem
+              single={single}
+              onSelect={() =>
+                onDelete([
+                  {
+                    id,
+                    name: recordTitles(record, list.def, presentation).title,
+                    relatedTo: titleRelation(record, list.def, presentation),
+                  },
+                ])
+              }
+            />
           </>
         ) : null}
       </DropdownMenuContent>
@@ -754,11 +784,7 @@ function ListBody({
       header: <SelectPage list={list} />,
       className: 'w-10',
       cell: (row) => (
-        <SelectRow
-          list={list}
-          id={String(row.id)}
-          title={recordTitles(row as Record<string, unknown>, list.def, presentation).title}
-        />
+        <SelectRow list={list} row={row} presentation={presentation} />
       ),
     });
   }
@@ -819,7 +845,7 @@ function ListBody({
         <div className="flex items-start gap-3">
           {bulk ? (
             <span className="pt-0.5">
-              <SelectRow list={list} id={String(row.id)} title={recordTitles(record, list.def, presentation).title} />
+              <SelectRow list={list} row={row} presentation={presentation} />
             </span>
           ) : null}
           <div className="min-w-0 flex-1">
@@ -1170,6 +1196,18 @@ function ActivityItem({
  * with nobody related (a refused sign-in for an address nobody has), what
  * names the entry instead — the address that was typed.
  */
+/**
+ * Whether `typed` is one of the related person's own values — their address
+ * or name — ignoring case: what the row already shows when it names them.
+ */
+export function sameAddress(typed: string, record: unknown): boolean {
+  const wanted = typed.trim().toLowerCase();
+  if (!record || typeof record !== 'object') return false;
+  return Object.values(record as Record<string, unknown>).some(
+    (value) => typeof value === 'string' && value.trim().toLowerCase() === wanted,
+  );
+}
+
 function ActivityWho({
   record,
   list,
@@ -1185,8 +1223,17 @@ function ActivityWho({
     titleField?.kind === 'relation' && titleField.to && record[titleField.name] != null && record[titleField.name] !== ''
       ? titleField
       : undefined;
+  // The person, read through the same batched lookup the name below uses,
+  // so this asks nothing more. (With no relation it asks nothing at all.)
+  const { record: relatedRecord } = useRelatedRecord(
+    related?.to ?? list.def?.name ?? '',
+    related ? (record[related.name] as string) : null,
+  );
   // A title that is only the record's key names nothing a person reads.
-  const named = related ? subtitle : title && title !== String(record.id) ? title : undefined;
+  const typed = related ? subtitle : title && title !== String(record.id) ? title : undefined;
+  // The address typed is said only when it is not the person's own: "Sign-in
+  // refused · operator@example.com · operator@example.com" says nothing twice.
+  const named = related && typed && sameAddress(typed, relatedRecord) ? undefined : typed;
   if (!related && !named) return null;
   return (
     <span className="text-muted-foreground">

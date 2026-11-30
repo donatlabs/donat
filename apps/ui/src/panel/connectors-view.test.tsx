@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { AuthProvider } from '../auth/auth-context';
-import type { AuthTransport } from '../auth/session';
+import type { AuthTransport, SessionState } from '../auth/session';
 import { ConfirmConnect, ERROR_CODE, connectErrorSentence, pathOf } from './connectors-view';
 
 /**
@@ -64,5 +64,24 @@ describe('the connect flow', () => {
     expect(form.getAttribute('action')).toBe('/connect/jira');
     fireEvent.click(screen.getByTestId('connect-confirm-cancel'));
     expect(await screen.findByText('Back where it was')).toBeTruthy();
+  });
+
+  /** Regression: Continue was offered while the question still said only "you". */
+  it('offers Continue only once it has said who is signed in', async () => {
+    let answer!: (session: SessionState) => void;
+    const slow: AuthTransport = { ...SIGNED_IN, session: () => new Promise<SessionState>((resolve) => (answer = resolve)) };
+    render(
+      <AuthProvider transport={slow}>
+        <MemoryRouter initialEntries={['/?confirm=jira']}>
+          <ConfirmConnect name="jira" connectUrl="/connect/jira" back="/" />
+        </MemoryRouter>
+      </AuthProvider>,
+    );
+    expect(screen.getByTestId('connect-confirm-continue')).toBeDisabled();
+    expect(screen.queryByTestId('connect-confirm-person')).toBeNull();
+    expect(screen.getByTestId('connect-confirm').textContent).not.toMatch(/connected for you/);
+    await act(async () => answer(await SIGNED_IN.session()));
+    expect(screen.getByTestId('connect-confirm-person').textContent).toBe('ana@acme.example');
+    expect(screen.getByTestId('connect-confirm-continue')).toBeEnabled();
   });
 });
