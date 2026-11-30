@@ -746,6 +746,12 @@ have written it. Older clients are answered as above. There is
 nothing to declare: do not add a "confirm" argument or a reason column of your
 own.
 
+The same client is also asked for a **required argument its agent left out**
+of a published saved query without `approval:` — a non-null variable with no
+default — instead of the call failing. So declare the arguments a person
+must choose as non-null variables with a one-line description under
+`arguments:`: the description is the form's label.
+
 Three rules decide whether the declaration supervises anything:
 
 - **The condition is only as good as the argument.** `when` reads the call's
