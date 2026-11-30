@@ -77,12 +77,18 @@ ceiling and tenancy, because the call is an ordinary `tools/call`.
   leaves it `dispatched`, never sent again. An answer too large to keep is
   recorded executed, its result omitted. Sending and recording run on a task
   of their own, so a request dropped mid-call still records the outcome. **Exactly once becomes at most once** for these tools.
-  The approver need not be published the tool: the call is the deployment's,
+  The approver need not be published the tool: the call is the requester's,
   never the approver's. Where only upstream tools are supervised, requests
-  are kept in the tenanted source or the only Postgres source;
-  an upstream called with an OAuth2 account takes no `approval` yet:
-  the approved call is sent by nobody's session, so there is no account to
-  send it with, and load says so;
+  are kept in the tenanted source or the only Postgres source.
+  ~~An upstream called with an OAuth2 account takes no `approval` yet~~ —
+  **amended by**
+  [[034-an-approved-call-to-a-company-mcp-server-is-sent-with-the-requesters-own-account]]
+  (2026-11-30): an approved call to an OAuth2 upstream is sent with the
+  requester's own account (`holder: person`), found from the session the
+  request was kept with, or the deployment's (`holder: deployment`). It is
+  never sent with the approver's account. A requester whose account is not
+  connected, or is refused with a 401 after a refresh, has nothing made, and
+  the request waits again, saying why;
 - ~~the engine tool `describe_upstreams`, and a panel screen built on it~~ —
   added 2026-11-29: listed to a role given an upstream tool, answered from the
   pinned catalogue with no call to any server, and shown on the panel's

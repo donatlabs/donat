@@ -139,6 +139,8 @@ struct Claimed {
     tool: String,
     arguments: JsonMap<String, Json>,
     requester_role: String,
+    /// The person who asked, as the approver's tools name them.
+    requester_subject: String,
     session: JsonMap<String, Json>,
     /// The row the session was issued for, and the connection or access key
     /// it is, when this engine issued it.
@@ -214,6 +216,7 @@ async fn approve(
         tool: row.get("tool"),
         arguments,
         requester_role,
+        requester_subject: row.get("requester_subject"),
         session: kept_session,
         issued,
     };
@@ -315,9 +318,11 @@ async fn approve(
 /// Approve a call of a company MCP server's tool (spec 021 §6). Two
 /// transactions, because an HTTP call cannot be undone: the claimed request
 /// is proven again and marked `dispatched`, and that commits; then the call is
-/// sent, once, with the deployment's credential, and what it came to is
-/// recorded. A call that was not sent waits again; a call sent with no answer
-/// stays `dispatched` and is never sent again. At most once.
+/// sent, once, as the requester's call — with the deployment's credential, or
+/// at an upstream held per person with the requester's own account, never the
+/// approver's — and what it came to is recorded. A call that was not sent, or
+/// whose requester's account is not connected, waits again; a call sent with no
+/// answer stays `dispatched` and is never sent again. At most once.
 async fn approve_upstream(
     state: &SharedState,
     engine: &Engine,
@@ -330,7 +335,7 @@ async fn approve_upstream(
     let inherited = &metadata.inherited_roles;
     // Proven again against what the engine serves now: still published to
     // the role that asked. The approver's role was proven by the claim; the
-    // call is made with the deployment's credential, not the approver's.
+    // call is the requester's, never made with the approver's credential.
     let Some(tool) = metadata
         .mcp
         .upstreams
@@ -394,12 +399,17 @@ async fn approve_upstream(
     // 2. Sent, once, and what it came to recorded — on a task of its own, so
     //    a request dropped while the call is in flight (a client that went
     //    away, a drain) still records what the call came to.
+    //    Sent as the requester's call: at an upstream held per person, with
+    //    their own account, found from the session the request was kept with
+    //    — never the approver's, who needs no account there.
     let metadata = engine.metadata.clone();
     let tool = claimed.tool.clone();
     let arguments = Json::Object(claimed.arguments);
+    let kept = claimed.session;
+    let state = state.clone();
     let task = tokio::spawn(async move {
-        let sent = crate::mcp::gateway::dispatch(&metadata, &tool, arguments).await;
-        let recorded = record_dispatch(&recorder, id, &sent).await;
+        let sent = crate::mcp::gateway::dispatch(&state, &metadata, &tool, arguments, &kept).await;
+        let recorded = record_dispatch(&recorder, id, &tool, &sent).await;
         if let Err(error) = &recorded {
             tracing::error!(target: "donat::mcp", %id, %error, outcome = sent.word(), "an approved upstream call was sent and its outcome could not be recorded");
         }
@@ -422,16 +432,62 @@ async fn approve_upstream(
         crate::mcp::gateway::Dispatch::Unknown(why) => Err(format!(
             "call `{id}` was sent and no answer came: {why} Whether it was made is unknown; it will not be sent again."
         )),
+        crate::mcp::gateway::Dispatch::NotConnected {
+            upstream, refused, ..
+        } => Err(not_connected_for_approver(
+            id,
+            &claimed.requester_subject,
+            &upstream,
+            refused,
+        )),
     }
 }
 
-/// Record what sending an approved upstream call came to.
+/// What the approver is told when an approved call made nothing because the
+/// requester's own account at `upstream` is not connected, or was refused
+/// even after it was renewed. Their own account has nothing to do with it.
+fn not_connected_for_approver(id: Uuid, requester: &str, upstream: &str, refused: bool) -> String {
+    if refused {
+        format!(
+            "call `{id}` was not made: `{upstream}` refused `{requester}`'s account, even after it was renewed; it waits again."
+        )
+    } else {
+        format!(
+            "call `{id}` was not sent: `{requester}`'s account at `{upstream}` is not connected; it waits again."
+        )
+    }
+}
+
+/// Record what sending an approved upstream call of `tool` came to.
 async fn record_dispatch(
     client: &deadpool_postgres::Object,
     id: Uuid,
+    tool: &str,
     sent: &crate::mcp::gateway::Dispatch,
 ) -> Result<(), String> {
     use crate::mcp::gateway::Dispatch;
+    // Why it waits again, for the person who asked: `list_my_calls` shows it
+    // beside the request until it is approved again.
+    let not_made = match sent {
+        Dispatch::NotSent(why) => Some(json!({
+            "code": "not-sent",
+            "message": format!("`{tool}` was approved and not sent: {why} It waits for approval again."),
+        })),
+        Dispatch::NotConnected {
+            upstream,
+            refused,
+            connect_url,
+        } => Some(json!({
+            "code": "upstream-not-connected",
+            "message": crate::mcp::gateway::not_connected_for_requester(
+                upstream,
+                tool,
+                *refused,
+                connect_url.as_deref(),
+            ),
+        })),
+        _ => None,
+    };
     let outcome = match sent {
         Dispatch::Answered(result) => {
             let kept = result.as_ref().filter(|result| {
@@ -443,16 +499,18 @@ async fn record_dispatch(
                 .await
         }
         Dispatch::Refused(error) => client.execute(MARK_SENT_FAILED, &[&id, error]).await,
-        Dispatch::NotSent(_) => match client.execute(MARK_NOT_SENT, &[&id]).await {
-            // The same call was asked for again while this one was being
-            // sent, and waits already: this one ends, the other waits.
-            Err(error)
-                if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) =>
-            {
-                client.execute(MARK_NOT_SENT_EXPIRED, &[&id]).await
+        Dispatch::NotSent(_) | Dispatch::NotConnected { .. } => {
+            match client.execute(MARK_NOT_SENT, &[&id, &not_made]).await {
+                // The same call was asked for again while this one was being
+                // sent, and waits already: this one ends, the other waits.
+                Err(error)
+                    if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) =>
+                {
+                    client.execute(MARK_NOT_SENT_EXPIRED, &[&id]).await
+                }
+                other => other,
             }
-            other => other,
-        },
+        }
         // Left as it is: dispatched, never sent again.
         Dispatch::Unknown(_) => return Ok(()),
     };
@@ -519,6 +577,7 @@ async fn reprove(
         tool,
         arguments,
         requester_role,
+        requester_subject: _,
         session,
         issued: _,
     } = claimed;
@@ -640,6 +699,21 @@ mod tests {
                 ("x-donat-user-id", "alice"),
                 ("x-hasura-role", "clerk"),
             ]
+        );
+    }
+
+    /// The approver is told whose account it was — the requester's, never
+    /// their own — and that the call waits again.
+    #[test]
+    fn the_approver_is_told_the_requesters_account_is_not_connected() {
+        let id = Uuid::nil();
+        assert_eq!(
+            not_connected_for_approver(id, "ana", "jira", false),
+            "call `00000000-0000-0000-0000-000000000000` was not sent: `ana`'s account at `jira` is not connected; it waits again."
+        );
+        assert_eq!(
+            not_connected_for_approver(id, "ana", "jira", true),
+            "call `00000000-0000-0000-0000-000000000000` was not made: `jira` refused `ana`'s account, even after it was renewed; it waits again."
         );
     }
 

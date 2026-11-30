@@ -14,12 +14,22 @@
 //! - `/echo-fail`               → 400 whose message repeats `input.token`,
 //!   the way an API that rejects a credential often does.
 //!
+//! [`spawn_dropping`] starts one that records each request and then closes
+//! the connection without answering: a receiver that is broken, for a case
+//! about what the engine does when its pushes fail. [`spawn_silent`] records
+//! each request and never answers, holding the connection open until the
+//! sender gives up: a receiver that hangs.
+//!
+//! A test waits for a delivery with [`CronWebhook::wait_until`], which wakes
+//! on each one rather than on a clock.
+//!
 //! Raw HTTP/1.1, one request per connection (`Connection: close`), matching
 //! the dependency-free style of the rest of the harness.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value as Json;
 
@@ -40,6 +50,8 @@ pub struct Received {
 pub struct CronWebhook {
     base: String,
     received: Arc<Mutex<Vec<Received>>>,
+    /// Notified after every delivery is recorded.
+    arrived: Arc<Condvar>,
 }
 
 impl CronWebhook {
@@ -50,6 +62,30 @@ impl CronWebhook {
     /// All deliveries recorded so far, in arrival order.
     pub fn received(&self) -> Vec<Received> {
         self.received.lock().unwrap().clone()
+    }
+
+    /// Wait until `check` finds what it looks for among the deliveries so
+    /// far, looking again as each new one arrives. Panics naming `what` once
+    /// `within` has passed: the deadline only bounds a delivery that never
+    /// comes.
+    #[track_caller]
+    pub fn wait_until<T>(
+        &self,
+        what: &str,
+        within: Duration,
+        mut check: impl FnMut(&[Received]) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + within;
+        let mut received = self.received.lock().unwrap();
+        loop {
+            if let Some(found) = check(&received) {
+                return found;
+            }
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("timed out after {within:?} waiting for {what}"));
+            received = self.arrived.wait_timeout(received, left).unwrap().0;
+        }
     }
 
     /// Number of deliveries recorded for a given request path.
@@ -63,18 +99,47 @@ impl CronWebhook {
     }
 }
 
+/// What the stub does once a request is recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// Answer by path, as the module describes.
+    ByPath,
+    /// Close the connection unanswered.
+    Drop,
+    /// Never answer; keep the connection until the sender closes it.
+    Never,
+}
+
 /// Start the stub on an ephemeral localhost port.
 pub fn spawn() -> CronWebhook {
+    spawn_answering(Answer::ByPath)
+}
+
+/// Start a stub that records each request and closes the connection without
+/// answering it.
+pub fn spawn_dropping() -> CronWebhook {
+    spawn_answering(Answer::Drop)
+}
+
+/// Start a stub that records each request and never answers it.
+pub fn spawn_silent() -> CronWebhook {
+    spawn_answering(Answer::Never)
+}
+
+fn spawn_answering(answer: Answer) -> CronWebhook {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind cron webhook stub");
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
     let received = Arc::new(Mutex::new(Vec::<Received>::new()));
+    let arrived = Arc::new(Condvar::new());
     let received_thread = received.clone();
+    let arrived_thread = arrived.clone();
 
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let received = received_thread.clone();
+            let arrived = arrived_thread.clone();
             std::thread::spawn(move || {
                 if let Some((method, path, body, headers)) = read_request(&mut stream) {
                     // Decide the status from the count BEFORE this request, so
@@ -96,6 +161,23 @@ pub fn spawn() -> CronWebhook {
                         body,
                         headers,
                     });
+                    arrived.notify_all();
+                    match answer {
+                        Answer::ByPath => {}
+                        Answer::Drop => {
+                            // Closed unanswered: the sender sees a broken
+                            // exchange, never a status.
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                        Answer::Never => {
+                            // Read until the sender closes: a read returns
+                            // 0 (or fails) only then.
+                            let mut sink = [0u8; 1024];
+                            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+                            return;
+                        }
+                    }
                     let list = || {
                         serde_json::json!([
                             { "identifier": "A-1", "title": "one" },
@@ -136,7 +218,11 @@ pub fn spawn() -> CronWebhook {
         }
     });
 
-    CronWebhook { base, received }
+    CronWebhook {
+        base,
+        received,
+        arrived,
+    }
 }
 
 /// Parse one HTTP request: returns (path, parsed-json-body, headers).

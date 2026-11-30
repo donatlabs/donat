@@ -106,6 +106,12 @@ separate branches and merge independently).
 - [[decisions/027-a-skill-is-a-reviewed-file-served-to-the-roles-it-names-and-every-tool-it-names-is-theirs]]
 - [[decisions/028-a-companys-mcp-server-is-published-tool-by-tool-and-called-with-a-credential-that-is-never-the-session]]
 - [[decisions/029-a-masked-column-is-computed-in-the-database-and-is-never-a-filter]]
+- [[decisions/033-a-person-connects-their-own-account-at-a-company-mcp-server-and-nobody-elses]]
+- [[decisions/034-an-approved-call-to-a-company-mcp-server-is-sent-with-the-requesters-own-account]]
+  — why an approved call to a company MCP server is sent with the
+  requester's own account and never the approver's, why the holder is read
+  from the kept session rather than a new column, and why a requester who has
+  not connected leaves the call waiting rather than failed
 - [[decisions/032-scim-is-a-protocol-over-the-users-table-answered-to-one-declared-role-under-its-permissions]]
   — why `journal:` in `mcp.yaml` keeps one row per GraphQL, REST and MCP call
   in `donat.call_log` and publishes `list_calls`, `call_totals` and

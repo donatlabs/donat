@@ -917,13 +917,47 @@ mod load_tests {
             "permissions: [staff], approval: { by: [] } }",
         );
         assert!(deployment(&empty, Some(PIN)).contains("approval.by must name at least one role"));
-        let oauth = oauth2("        holder: deployment\n").replace(
-            "permissions: [staff] }",
-            "permissions: [staff], approval: { by: [boss] } }",
+    }
+
+    /// An approved call to an upstream called with an OAuth2 account is sent
+    /// with the requester's own account, or the deployment's: either may wait
+    /// for approval, and the approver needs no account there (ADR
+    /// api-surfaces/034).
+    #[test]
+    fn an_oauth2_upstream_tool_may_wait_for_approval_whoever_holds_the_account() {
+        // `boss` decides: a role the deployment grants something.
+        let databases = (
+            "databases/databases.yaml",
+            "- name: default\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url:\n        from_env: DONAT_DATABASE_URL\n  tables:\n    - table: { schema: public, name: pet }\n      select_permissions:\n        - role: staff\n          permission: { columns: '*', filter: {} }\n        - role: boss\n          permission: { columns: '*', filter: {} }\n",
         );
-        let said = deployment(&oauth, Some(PIN));
+        for holder in ["person", "deployment"] {
+            let supervised = oauth2(&format!("        holder: {holder}\n")).replace(
+                "permissions: [staff] }",
+                "permissions: [staff], approval: { by: [boss] } }",
+            );
+            assert_eq!(
+                deployment_with(&supervised, Some(PIN), &[databases]),
+                "loaded",
+                "holder: {holder}"
+            );
+        }
+        // What held before still holds: no condition, and no second door.
+        let conditional = oauth2("        holder: person\n").replace(
+            "permissions: [staff] }",
+            "permissions: [staff], approval: { by: [boss], when: { rule: big, with: {} } } }",
+        );
+        let said = deployment_with(&conditional, Some(PIN), &[databases]);
         assert!(
-            said.contains("upstream tool `jira_search` waits for approval, and `jira` is called with an OAuth2 account"),
+            said.contains("upstream tool `jira_search`: approval.when is judged over a saved query's typed variables"),
+            "{said}"
+        );
+        let twice = oauth2("        holder: person\n").replace(
+            "      - { upstream: searchIssues, name: jira_search, permissions: [staff] }\n",
+            "      - { upstream: searchIssues, name: jira_search, permissions: [staff], approval: { by: [boss] } }\n      - { upstream: searchIssues, name: jira_search_free, permissions: [staff] }\n",
+        );
+        let said = deployment_with(&twice, Some(PIN), &[databases]);
+        assert!(
+            said.contains("a call could go round the approval"),
             "{said}"
         );
     }

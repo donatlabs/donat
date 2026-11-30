@@ -260,6 +260,12 @@ async fn list_my_calls(engine: &Engine, session: &Session, params: &Json) -> Res
             if let Some(reason) = row.get::<_, Option<String>>("reason") {
                 call.insert("reason".into(), json!(reason));
             }
+            // Present only while an approval made nothing and the call waits
+            // again: why, and what mends it — their account at a company MCP
+            // server not connected, say (ADR api-surfaces/034).
+            if let Some(not_made) = row.get::<_, Option<Json>>("not_made") {
+                call.insert("not_made".into(), not_made);
+            }
             Json::Object(call)
         })
         .collect::<Vec<_>>();

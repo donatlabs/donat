@@ -8,6 +8,10 @@ features:
 
 # What the engine counts is served on a port of its own
 
+> Amended by [[operations/decisions/013-what-the-engine-counts-and-traces-is-pushed-to-a-collector-it-is-told-of]]:
+> the same counts, and a span per request, are also pushed over OTLP/HTTP
+> JSON when `DONAT_OTLP_ENDPOINT` names a collector.
+
 ## Context
 
 The engine logged, and the call journal (API-surfaces ADR 025) keeps a row a
@@ -65,4 +69,5 @@ needs its own exporter in the engine.
 - Counts are per process. A scrape of each replica, summed by Prometheus, is
   the deployment's total.
 - No traces yet. An OTLP trace exporter is a later decision, if a team asks
-  for spans rather than counts.
+  for spans rather than counts. (Taken in
+  [[operations/decisions/013-what-the-engine-counts-and-traces-is-pushed-to-a-collector-it-is-told-of]].)

@@ -213,6 +213,19 @@ pub(crate) enum Dispatch {
     NotSent(String),
     /// Sent, and no answer came: whether it was made is unknown.
     Unknown(String),
+    /// Nothing was made, because the account of the person who asked, at an
+    /// upstream held per person, is not connected — no row, or one refused
+    /// before anything was sent — or, `refused`, the server did not accept it
+    /// even after it was renewed (an HTTP 401: not processed). The request
+    /// waits again, until that person connects their account.
+    NotConnected {
+        /// The upstream the account is at.
+        upstream: String,
+        /// The server refused the token with a 401 after a refresh.
+        refused: bool,
+        /// Where the person connects it themselves, when they may.
+        connect_url: Option<String>,
+    },
 }
 
 impl Dispatch {
@@ -223,8 +236,34 @@ impl Dispatch {
             Dispatch::Refused(_) => "refused",
             Dispatch::NotSent(_) => "not-sent",
             Dispatch::Unknown(_) => "unknown",
+            Dispatch::NotConnected { .. } => "not-connected",
         }
     }
+}
+
+/// What the person who asked is told, beside their request, when its approval
+/// made nothing because their own account at `upstream` is not connected or
+/// was refused: why, and what mends it. The request waits for approval again.
+pub(crate) fn not_connected_for_requester(
+    upstream: &str,
+    tool: &str,
+    refused: bool,
+    connect_url: Option<&str>,
+) -> String {
+    let what = if refused {
+        format!(
+            "`{tool}` was approved and not made: `{upstream}` refused your account's credential, even after it was renewed"
+        )
+    } else {
+        format!("`{tool}` was approved and not sent: your account at `{upstream}` is not connected")
+    };
+    let mend = match connect_url {
+        Some(url) => format!("connect it at {url}"),
+        None => format!(
+            "ask whoever operates this deployment to connect it (`donat connector authorize --instance {upstream} --holder <your id>`)"
+        ),
+    };
+    format!("{what}; {mend}. It waits for approval again.")
 }
 
 /// The first argument the pinned schema of the upstream tool `name` requires
@@ -246,30 +285,50 @@ pub(crate) fn missing_required(
         .map(str::to_string)
 }
 
-/// Send an approved call of the upstream tool `name` with `arguments`, with
-/// the deployment's credential, as a live call is sent.
+/// Send an approved call of the upstream tool `name` with `arguments`, as a
+/// live call of the person who asked is sent: with the deployment's
+/// credential, or — at an upstream held per person — with that person's own
+/// account, found from `kept`, the session their request was kept with, the
+/// way a live call finds it from the session it is asked under. Never with the
+/// approver's: the call is the requester's.
 pub(crate) async fn dispatch(
+    state: &SharedState,
     metadata: &donat_metadata::Metadata,
     name: &str,
     arguments: Json,
+    kept: &JsonMap<String, Json>,
 ) -> Dispatch {
     let Some((upstream, tool)) = find(&metadata.mcp.upstreams, name) else {
         return Dispatch::NotSent(format!("tool `{name}` is no longer published"));
     };
-    // Load refuses `approval` on an OAuth2 upstream; one reached here from an
-    // older request is not sent with no credential.
-    if upstream.credential.oauth2().is_some() {
-        return Dispatch::NotSent(format!(
-            "`{}` is called with an OAuth2 account, and an approved call to it is not sent",
-            upstream.name
-        ));
-    }
-    match make(upstream, tool, arguments).await {
+    let held_per_person = per_person(upstream);
+    let outcome = match upstream.credential.oauth2() {
+        None => make(upstream, tool, arguments).await,
+        Some(_) => {
+            let var = |variable: &str| kept_var(kept, variable);
+            make_as(state, upstream.clone(), tool, arguments, &var).await
+        }
+    };
+    match outcome {
         // Made, and too large to keep: made all the same.
         Ok(result) if json_encoded_len(&result) > upstream.max_result_bytes as usize => {
             Dispatch::Answered(None)
         }
         Ok(result) => Dispatch::Answered(Some(result)),
+        // The requester's own account is not connected: nothing was sent. Or
+        // the server did not accept it even after it was renewed — a 401, so
+        // nothing was processed. Either way it is theirs to connect, and the
+        // request waits again.
+        Err((_, Fault::NotConnected)) => Dispatch::NotConnected {
+            upstream: upstream.name.clone(),
+            refused: false,
+            connect_url: crate::connect::connect_url(state, upstream),
+        },
+        Err((_, Fault::Unauthorized)) if held_per_person => Dispatch::NotConnected {
+            upstream: upstream.name.clone(),
+            refused: true,
+            connect_url: crate::connect::connect_url(state, upstream),
+        },
         // Before the call — a permit, the credential, the handshake — or no
         // connection for it: nothing of the call was sent.
         Err((Phase::Before, fault)) | Err((Phase::Call, fault @ Fault::Unreachable)) => {
@@ -291,6 +350,18 @@ pub(crate) async fn dispatch(
         // Sent, and no answer that says what happened.
         Err((Phase::Call, fault)) => Dispatch::Unknown(answer(upstream, &tool.name, fault).0),
     }
+}
+
+/// The value of the session variable `variable` in a kept session, as a live
+/// session's [`Session::var`] reads it: by name, whatever its case.
+fn kept_var(kept: &JsonMap<String, Json>, variable: &str) -> Option<String> {
+    kept.iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(variable))
+        .and_then(|(_, value)| match value {
+            Json::String(text) => Some(text.clone()),
+            Json::Null => None,
+            other => Some(other.to_string()),
+        })
 }
 
 /// The semaphore of each upstream, per replica.
@@ -570,7 +641,17 @@ impl<'a> Client<'a> {
         if let Some(session) = &self.session {
             request = request.header("mcp-session-id", session.as_str());
         }
-        let response = request.json(&body).send().await.map_err(|error| {
+        // A client span of the request this call serves (ADR operations/013):
+        // the upstream's host, never the message or its arguments.
+        let mut span =
+            crate::otlp::trace::ChildSpan::outbound("mcp_upstream", "POST", &self.upstream.url);
+        let sent = request.json(&body).send().await;
+        match &sent {
+            Ok(response) => span.set_response_status(response.status().as_u16()),
+            Err(_) => span.set_error(),
+        }
+        drop(span);
+        let response = sent.map_err(|error| {
             if error.is_timeout() {
                 Fault::Timeout
             } else if error.is_connect() {
@@ -895,8 +976,9 @@ async fn own_accounts(
             continue;
         };
         let budget = Duration::from_secs(u64::from(upstream.timeout_seconds));
+        let var = |name: &str| session.var(name).map(str::to_owned);
         let Ok(Holder::Person { tenant, person }) =
-            holder_of(state, session, runtime, &upstream.name, budget).await
+            holder_of(state, &var, runtime, &upstream.name, budget).await
         else {
             continue;
         };
@@ -1010,9 +1092,12 @@ async fn session_call(
 /// deployment, or the person the session names in their tenant — the tenant
 /// as the registry spells its key, which is how `donat connector authorize`
 /// kept it. Nothing of a tool argument names either.
+///
+/// `var` reads the session: the live one a call is asked under, or the one an
+/// approved call's request was kept with.
 async fn holder_of(
     state: &SharedState,
-    session: &Session,
+    var: &(dyn Fn(&str) -> Option<String> + Sync),
     runtime: &CredentialRuntime,
     upstream: &str,
     budget: Duration,
@@ -1020,14 +1105,7 @@ async fn holder_of(
     if runtime.person_variable(upstream).is_none() {
         return Ok(Holder::Deployment);
     }
-    person_holder(
-        state,
-        runtime,
-        upstream,
-        &|name| session.var(name).map(str::to_owned),
-        budget,
-    )
-    .await
+    person_holder(state, runtime, upstream, var, budget).await
 }
 
 /// The person and tenant `var` names, for the per-person `upstream`: the
@@ -1090,6 +1168,23 @@ async fn make_with_token(
     tool: &McpUpstreamTool,
     arguments: Json,
 ) -> Result<Json, Fault> {
+    let var = |name: &str| session.var(name).map(str::to_owned);
+    make_as(state, upstream, tool, arguments, &var)
+        .await
+        .map_err(|(_, fault)| fault)
+}
+
+/// [`make_with_token`] for the session `var` reads — a live one, or the one an
+/// approved call's request was kept with — saying of a fault whether it came
+/// before the tool's call was sent or in it, as [`make`] does.
+async fn make_as(
+    state: &SharedState,
+    upstream: McpUpstream,
+    tool: &McpUpstreamTool,
+    arguments: Json,
+    var: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Result<Json, (Phase, Fault)> {
+    let before = |fault| (Phase::Before, fault);
     let per_person = per_person(&upstream);
     let runtime = state
         .connectors
@@ -1099,20 +1194,26 @@ async fn make_with_token(
             Fault::NotConnected
         } else {
             Fault::DeploymentNotConnected
-        })?;
+        })
+        .map_err(before)?;
     let budget = Duration::from_secs(u64::from(upstream.timeout_seconds));
-    let holder = holder_of(state, session, &runtime, &upstream.name, budget).await?;
+    let holder = holder_of(state, var, &runtime, &upstream.name, budget)
+        .await
+        .map_err(before)?;
     let permit = semaphore(&upstream)
         .try_acquire_owned()
-        .map_err(|_| Fault::Busy(upstream.max_concurrent))?;
+        .map_err(|_| before(Fault::Busy(upstream.max_concurrent)))?;
     let upstream = Arc::new(upstream);
     let name = upstream.name.clone();
     let upstream_tool = tool.upstream.clone();
     let passes = Arc::new(AtomicUsize::new(0));
+    // Whether any attempt got as far as sending the tool's call.
+    let called_tool = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let outcome = runtime
         .with_authorization_as(&name, &holder, budget, "Bearer", |header| {
             let upstream = Arc::clone(&upstream);
             let passes = Arc::clone(&passes);
+            let called_tool = Arc::clone(&called_tool);
             let tool = upstream_tool.clone();
             let arguments = arguments.clone();
             let authorization = header.expose();
@@ -1124,12 +1225,14 @@ async fn make_with_token(
                     &tool,
                     arguments,
                 )
-                .await
-                .map_err(|(_, fault)| fault);
+                .await;
+                if !matches!(called, Err((Phase::Before, _))) {
+                    called_tool.store(true, Ordering::SeqCst);
+                }
                 Ok(match called {
                     // The upstream did not accept the token (401, never a
                     // 403): refresh once, replay once.
-                    Err(Fault::Unauthorized) if pass == 0 => Attempt::Unauthorized,
+                    Err((_, Fault::Unauthorized)) if pass == 0 => Attempt::Unauthorized,
                     other => Attempt::Done(other),
                 })
             })
@@ -1142,15 +1245,23 @@ async fn make_with_token(
         // A credential failure after a request was refused with a 401 — the
         // refresh that followed it failed — is that refusal: something was
         // sent, so "nothing was sent" would be false.
+        // Where the 401 came — the handshake or the tool's call — is where the
+        // refusal is placed. A refresh that could not be made at all leaves a
+        // request the server refused unprocessed, as before any call.
         Err(failure) if passes.load(Ordering::SeqCst) > 0 => {
             return Err(match credential_fault(failure, per_person) {
-                Fault::NotConnected | Fault::DeploymentNotConnected => Fault::Unauthorized,
-                other => other,
+                Fault::NotConnected | Fault::DeploymentNotConnected
+                    if called_tool.load(Ordering::SeqCst) =>
+                {
+                    (Phase::Call, Fault::Unauthorized)
+                }
+                Fault::NotConnected | Fault::DeploymentNotConnected => before(Fault::Unauthorized),
+                other => before(other),
             });
         }
-        Err(failure) => return Err(credential_fault(failure, per_person)),
+        Err(failure) => return Err(before(credential_fault(failure, per_person))),
     };
-    relayed(&name, &result)
+    relayed(&name, &result).map_err(|fault| (Phase::Call, fault))
 }
 
 /// A fault, answered and journalled.
@@ -1326,6 +1437,41 @@ mod tests {
         assert_eq!(
             defs[0]["description"],
             json!("Search. (From `jira`.) Uses your own account at `jira`.")
+        );
+    }
+
+    /// An approved call is sent with the account the kept session names, read
+    /// as a live session reads it; the person who asked is told why it waits
+    /// again when that account is not connected, and what mends it.
+    #[test]
+    fn an_approved_call_finds_the_requesters_account_in_the_kept_session() {
+        let kept = json!({ "x-donat-user-id": "ana", "x-donat-tenant-id": "acme", "x-donat-n": 7, "x-donat-nothing": null });
+        let kept = kept.as_object().expect("an object");
+        assert_eq!(kept_var(kept, "X-Donat-User-Id"), Some("ana".to_string()));
+        assert_eq!(
+            kept_var(kept, "x-donat-tenant-id"),
+            Some("acme".to_string())
+        );
+        assert_eq!(kept_var(kept, "X-Donat-N"), Some("7".to_string()));
+        assert_eq!(kept_var(kept, "X-Donat-Nothing"), None);
+        assert_eq!(kept_var(kept, "X-Donat-Role"), None);
+
+        assert_eq!(
+            not_connected_for_requester("jira", "jira_create", false, None),
+            "`jira_create` was approved and not sent: your account at `jira` is not connected; ask whoever operates this deployment to connect it (`donat connector authorize --instance jira --holder <your id>`). It waits for approval again."
+        );
+        assert_eq!(
+            not_connected_for_requester(
+                "jira",
+                "jira_create",
+                false,
+                Some("https://donat.example.com/connect/jira")
+            ),
+            "`jira_create` was approved and not sent: your account at `jira` is not connected; connect it at https://donat.example.com/connect/jira. It waits for approval again."
+        );
+        assert_eq!(
+            not_connected_for_requester("jira", "jira_create", true, None),
+            "`jira_create` was approved and not made: `jira` refused your account's credential, even after it was renewed; ask whoever operates this deployment to connect it (`donat connector authorize --instance jira --holder <your id>`). It waits for approval again."
         );
     }
 
