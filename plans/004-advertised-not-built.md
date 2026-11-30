@@ -35,21 +35,17 @@ the address.
 |---|---|---|---|
 | Personal app connections | People connect their own Google, Microsoft or Slack account and the assistant acts with exactly their access. | One OAuth credential per connector instance, authorised by an operator at deploy time with `donat connector authorize` (ADR declarative-saas/041). | L |
 | App operations as direct tools | Implied by "65+ apps" next to published tools. | An agent reaches a connector only through a published command that starts a process whose `request` state calls it. No connector operation is an MCP tool on its own. | M |
-| Existing MCP servers behind Donat | The MCP servers teams already run sit behind Donat with one sign-in and one set of roles. | No MCP proxying or federation. | L |
 | Approvals from Slack, Teams or email | Approvers decide from Slack, Teams or email. | Decisions are made with `approve_call` / `reject_call` over MCP, or on the panel's Approvals screen (ADR api-surfaces/019). Nobody is notified. | M |
 
 ## Operate and secure
 
 | Feature | What the README says | What is true today | Effort |
 |---|---|---|---|
-| Audit log of every tool call | Every tool call lands in an audit log searchable in the panel. | Approvals record who asked and who decided; process instances keep a verifiable history. Plain tool calls are not journaled. | M |
-| Usage by person, team and tool | (Site, Rollout page) adoption and unanswered questions. | Nothing counts usage. | M |
-| Masking sensitive fields per role | Sensitive fields are masked per role. | A column permission hides a field from a role entirely; nothing masks part of a value. | M |
-| Secret managers | Credentials from Vault, AWS Secrets Manager or Azure Key Vault, with rotation. | Credentials are `value_from_env`; OAuth tokens are sealed in `donat.connector_credential` under `DONAT_CREDENTIAL_KEY`. | M |
-| SCIM | Users and groups provisioned from your directory with SCIM. | Users are created by sign-in, `donat auth user` and invitations (ADR api-surfaces/014). | M |
-| Helm chart and Terraform module | Larger fleets deploy with Helm and Terraform. | The official image `ghcr.io/donatlabs/donat` and Docker Compose. | S–M |
+| Unanswered questions | (Site, Rollout page) adoption and unanswered questions. | Every call is journalled and counted per person, team and tool (ADR api-surfaces/025), shown on the Numbers and Calls screens. Nothing marks a question an assistant could not answer. | S |
+| Secret rotation without a restart | Credentials from a secret manager, with rotation. | Vault, AWS Secrets Manager, Azure Key Vault and Google Secret Manager references are read at start-up (ADR operations/012); rotating a value is a rolling restart, by that decision. | S |
+| SCIM groups | Users and groups provisioned from your directory with SCIM. | Users are provisioned over SCIM as one declared role (ADR api-surfaces/032). Groups are not served. | M |
 | Multi-region | Self-hosted, multi-region or air-gapped. | Air-gapped holds (no telemetry, no outbound calls the deployment did not declare). Nothing specific to multi-region; rate limits are per replica (ADR operations/007). | M |
-| Observability export | Traces and metrics export to OpenTelemetry, Datadog and Prometheus. | Human or JSON logs with the request span. No OTLP, no `/metrics`. | M |
+| Traces export | Traces and metrics export to OpenTelemetry, Datadog and Prometheus. | Metrics are served on a port of their own in Prometheus format, which Datadog and an OpenTelemetry Collector scrape (ADR operations/011). No traces are exported, and nothing is pushed over OTLP. | M |
 
 ## Business
 
