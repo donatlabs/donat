@@ -74,3 +74,65 @@ tests:
               message: 'new row for relation "auth_user" violates check constraint "auth_user_email_is_an_address"'
       - sql: SELECT count(*)::int AS people FROM donat.auth_user
         expect: [{ people: 0 }]
+
+  - name: the identity provider creates and deactivates a person, and gives no role
+    steps:
+      - as: { role: provisioner, user: user-provider }
+      - graphql: 'mutation { insert_donat_auth_user_one(object: {user_id: "user-grace", user_email: "grace@example.test", user_alias: "Grace"}) { user_id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.insert_donat_auth_user_one
+                code: validation-failed
+              message: "field 'user_id' not found in type: 'donat_auth_user_insert_input'"
+      - graphql: 'mutation { insert_donat_auth_user_one(object: {user_email: "grace@example.test", user_alias: "Grace"}) { user_email user_role blocked } }'
+        expect:
+          data: { insert_donat_auth_user_one: { user_email: grace@example.test, user_role: null, blocked: false } }
+      - graphql: 'mutation { update_donat_auth_user(where: {user_email: {_eq: "grace@example.test"}}, _set: {blocked: true}) { affected_rows } }'
+        expect:
+          data: { update_donat_auth_user: { affected_rows: 1 } }
+
+  - name: the identity provider cannot make anybody an operator, or read a hash
+    steps:
+      - as: { role: provisioner, user: user-provider }
+      - graphql: 'mutation { insert_donat_auth_user_one(object: {user_email: "eve@example.test", user_role: "operator"}) { user_id } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.insert_donat_auth_user_one
+                code: validation-failed
+              message: "field 'user_role' not found in type: 'donat_auth_user_insert_input'"
+      - graphql: 'mutation { update_donat_auth_user(where: {}, _set: {user_role: "operator"}) { affected_rows } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.update_donat_auth_user
+                code: validation-failed
+              message: "field 'user_role' not found in type: 'donat_auth_user_set_input'"
+      - graphql: '{ donat_auth_user { password_hash } }'
+        expect:
+          errors:
+            - extensions:
+                path: $.selectionSet.donat_auth_user.selectionSet.password_hash
+                code: validation-failed
+              message: "field 'password_hash' not found in type: 'donat_auth_user'"
+      - sql: SELECT count(*)::int AS people FROM donat.auth_user
+        expect: [{ people: 0 }]
+
+  - name: the identity provider cannot reach an operator's account
+    steps:
+      - sql: >-
+          INSERT INTO donat.auth_user (user_id, user_email, user_role, password_hash)
+          VALUES ('user-op', 'op@example.test', 'operator', 'a-hash')
+      - as: { role: provisioner, user: user-provider }
+      - graphql: '{ donat_auth_user { user_email } }'
+        expect:
+          data: { donat_auth_user: [] }
+      - graphql: 'mutation { update_donat_auth_user(where: {user_id: {_eq: "user-op"}}, _set: {user_email: "attacker@example.test"}) { affected_rows } }'
+        expect:
+          data: { update_donat_auth_user: { affected_rows: 0 } }
+      - graphql: 'mutation { delete_donat_auth_user(where: {user_id: {_eq: "user-op"}}) { affected_rows } }'
+        expect:
+          data: { delete_donat_auth_user: { affected_rows: 0 } }
+      - sql: SELECT user_email, blocked FROM donat.auth_user WHERE user_id = 'user-op'
+        expect: [{ user_email: op@example.test, blocked: false }]

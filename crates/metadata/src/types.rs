@@ -123,6 +123,10 @@ pub struct Metadata {
     /// the ceilings, and which writes consume which.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quotas: Option<crate::quotas::QuotaMetadata>,
+    /// The optional `scim.yaml`: the role an identity provider provisions
+    /// people as (ADR api-surfaces/032). Absent, no `/scim` route is served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scim: Option<crate::scim::ScimMetadata>,
 
     /// Deployment-wide permission policy from the optional `permissions.yaml`.
     /// Absent means the default, which is what unconverted v2 metadata gets.
@@ -2106,6 +2110,10 @@ pub struct McpMetadata {
     /// means no call is journalled and no journal tool is listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<crate::journal::McpJournal>,
+    /// Existing MCP servers whose chosen tools are published under this
+    /// deployment's names and roles (spec 021).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<crate::upstreams::McpUpstream>,
 }
 
 /// The `context:` section of `mcp.yaml`: who is served what the deployment
@@ -2254,6 +2262,7 @@ impl McpMetadata {
             && self.preview.is_none()
             && self.approvals.is_none()
             && self.journal.is_none()
+            && self.upstreams.is_empty()
     }
 }
 
@@ -3491,6 +3500,26 @@ pub struct SelectPermission {
     /// and refused wherever the expression does bound one (see `bounds.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unbounded: Option<crate::bounds::UnboundedReason>,
+    /// Columns this role reads masked, by name: the value is shown as the
+    /// mask says, computed in the database, and the role can neither filter,
+    /// sort, group nor aggregate by it — any of those would let it recover
+    /// the value (ADR 029).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub masks: std::collections::BTreeMap<String, ColumnMask>,
+}
+
+/// How a masked column is shown to a role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnMask {
+    /// Every character but the last four replaced: `••••1234`.
+    Last4,
+    /// The domain of an e-mail address only: `•••@example.com`.
+    EmailDomain,
+    /// A stable SHA-256 hex digest: equal values look equal, nothing more.
+    Hash,
+    /// Nothing at all: `[redacted]`.
+    Redact,
 }
 
 /// One entry of a write permission's `validate` list.

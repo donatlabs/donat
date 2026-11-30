@@ -6,6 +6,8 @@ description: >
   kept — and storing the same pair twice leaves what storing it once does.
   When to store is said in its description, which only a role that has the
   tool is shown.
+  The same roles are listed `remember_fact` and `recall_facts` right after it
+  (ADR api-surfaces/030): the facts an agent keeps for its person.
 url: /mcp
 method: POST
 status: 200
@@ -295,6 +297,53 @@ response:
           path:
             type: string
         required: [path]
+        additionalProperties: false
+    - name: "remember_fact"
+      title: "Remember a fact"
+      description: "Remember one fact the user told you or confirmed, so that recall_facts returns it to you next time: what it is about (\"customer 42\"), its topic (\"payment\") and the fact in one sentence (\"pays by bank transfer\"). A newer fact on the same topic about the same thing replaces the older one, which is kept as history. Remember only what the user said or confirmed, never a guess. Spell `about` as recall_facts showed it, so the newer fact replaces the older. What you remember is yours alone: no other person, role or tenant is shown it, and it expires 90 days after you remembered it."
+      annotations:
+        title: "Remember a fact"
+        readOnlyHint: false
+        destructiveHint: false
+        idempotentHint: false
+        openWorldHint: false
+      inputSchema:
+        type: "object"
+        properties:
+          about:
+            type: "string"
+            maxLength: 128
+            description: "What the fact is about: \"customer 42\", \"the Berlin warehouse\"."
+          topic:
+            type: "string"
+            maxLength: 64
+            description: "One word or two for what the fact concerns: \"payment\", \"contact\"."
+          fact:
+            type: "string"
+            maxLength: 1024
+            description: "The fact, in one sentence."
+        required: [about, topic, fact]
+        additionalProperties: false
+    - name: "recall_facts"
+      title: "Recall facts"
+      description: "Recall the facts you remembered that are still true, newest first: all of them, or those about one thing. Use before answering about a customer, a supplier or a place you have worked on before. Returns {\"facts\": [{\"about\", \"topic\", \"fact\", \"since\"}]}."
+      annotations:
+        title: "Recall facts"
+        readOnlyHint: true
+        destructiveHint: false
+        idempotentHint: true
+        openWorldHint: false
+      inputSchema:
+        type: "object"
+        properties:
+          about:
+            type: "string"
+            maxLength: 128
+            description: "Only facts about this, as it was remembered."
+          limit:
+            type: "integer"
+            minimum: 1
+            maximum: 100
         additionalProperties: false
     - name: pets_available
       description: List available pets by id.

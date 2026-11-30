@@ -157,6 +157,22 @@ impl SessionResolution {
         {
             return Some(problem);
         }
+        // A call to an upstream held per person is made with the caller's own
+        // account: the role every unauthenticated request runs as is nobody
+        // who could have one.
+        if let Some(problem) = crate::mcp::gateway::unauthorized_upstream_role(
+            metadata,
+            self.unauthorized_role.as_deref(),
+        ) {
+            return Some(problem);
+        }
+        // The provider's role creates and removes people: the role every
+        // unauthenticated request runs as may not be it.
+        if let Some(problem) =
+            donat_metadata::scim::unauthorized_problem(metadata, self.unauthorized_role.as_deref())
+        {
+            return Some(problem);
+        }
         // The journal is read by a person: the role every unauthenticated
         // request runs as may not read it.
         crate::journal::unauthorized_journal_role(metadata, self.unauthorized_role.as_deref())

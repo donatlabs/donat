@@ -56,6 +56,25 @@ written again, because that is not safe once other threads exist.
 
 - AWS Secrets Manager, Azure Key Vault and Google Secret Manager are further
   schemes of the same reference. Each adds a sign-in and a read, never a
-  change to a declaration.
+  change to a declaration. **AWS was added 2026-11-30**: `awssm://`, signed
+  by the engine (SigV4, tested against AWS's published vectors), with static
+  credentials or the web identity IRSA provides, exchanged with STS. No SDK
+  and no code from elsewhere: the AWS documentation is the reference.
+  The connectors crate has its own SigV4 signer, bound to connector request
+  plans and credential fields; the engine's start-up signer is kept apart
+  because it runs before any of that exists, and both are pinned to AWS's
+  published vectors plus, here, the exact GetSecretValue request against an
+  independent implementation. Regions of China, the isolated partitions and
+  the European Sovereign Cloud are reached at their own domains. Instance profiles and `AWS_PROFILE` are not read yet; a deployment that
+  uses them is told it needs credentials. A store's
+  own credentials are never themselves references. **Azure Key Vault,
+  Google Secret Manager and AWS container credentials (EKS Pod Identity, ECS)
+  were added 2026-11-30** the same way: `azkv://` signs in to Entra ID with a
+  client secret or the AKS federated token; `gcpsm://` takes the metadata
+  server's token or signs the key file's RS256 assertion. Each reads only the
+  variables the cloud's own SDKs read, sends a credential only over https (or
+  to this host, for a stand) and, for Azure, signs in and reads in the cloud
+  the authority host names. Instance profiles and Azure managed identity
+  remain.
 - A secret is in the process environment for the life of the process, as one
   given directly would be.

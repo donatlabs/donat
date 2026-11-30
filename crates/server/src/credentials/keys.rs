@@ -25,7 +25,7 @@ pub const CREDENTIAL_KEY_ENV: &str = "DONAT_CREDENTIAL_KEY";
 
 /// Which row a sealed value belongs to. This is the AAD, and it is also the
 /// primary key of `donat.connector_credential` plus the token origin.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct CredentialIdentity {
     /// Metadata source the connector instance belongs to.
     pub source: String,
@@ -38,6 +38,12 @@ pub struct CredentialIdentity {
     pub subject: String,
     /// The token endpoint this credential was minted at.
     pub token_origin: String,
+    /// The tenant of the person a per-person upstream credential is used for,
+    /// as the tenant registry spells the key; empty for a deployment's.
+    pub holder_tenant: String,
+    /// The person a per-person upstream credential is used for; empty for a
+    /// deployment's. Never a role, never part of a permission decision.
+    pub holder: String,
 }
 
 impl CredentialIdentity {
@@ -47,7 +53,14 @@ impl CredentialIdentity {
     /// another AAD this workspace might one day construct, and so a version
     /// bump is a one-line change with a visible failure mode (nothing opens
     /// until it is re-sealed).
-    fn aad(&self) -> Vec<u8> {
+    ///
+    /// A deployment's row (no holder, no holder tenant) is bound exactly as
+    /// every row was before per-person credentials existed, byte for byte, so
+    /// those rows still open. A person's row binds the holder's tenant and
+    /// the holder after the token origin, framed the same way, so a sealed
+    /// token lifted into another person's row — or into the deployment's —
+    /// does not open.
+    pub(crate) fn aad(&self) -> Vec<u8> {
         const DOMAIN: &[u8] = b"donat.connector_credential.v1";
         let mut framed = Vec::with_capacity(
             DOMAIN.len()
@@ -58,18 +71,28 @@ impl CredentialIdentity {
                 + self.token_origin.len()
                 + 6 * 4,
         );
-        for field in [
+        let mut fields = vec![
             DOMAIN,
             self.source.as_bytes(),
             self.connector.as_bytes(),
             self.instance.as_bytes(),
             self.subject.as_bytes(),
             self.token_origin.as_bytes(),
-        ] {
+        ];
+        if self.is_held_by_a_person() {
+            fields.push(self.holder_tenant.as_bytes());
+            fields.push(self.holder.as_bytes());
+        }
+        for field in fields {
             framed.extend_from_slice(&(field.len() as u32).to_be_bytes());
             framed.extend_from_slice(field);
         }
         framed
+    }
+
+    /// Whether this row is a person's rather than the deployment's.
+    pub fn is_held_by_a_person(&self) -> bool {
+        !self.holder.is_empty() || !self.holder_tenant.is_empty()
     }
 }
 

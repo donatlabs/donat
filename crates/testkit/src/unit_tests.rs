@@ -576,3 +576,51 @@ fn a_captured_value_is_substituted_in_a_later_step() {
     assert_eq!(step["body"]["id"], json!("abc"));
     assert_eq!(step["response"]["result"]["id"], json!("${call_id}"));
 }
+
+// ---------------------------------------------------- held requests
+
+#[test]
+fn a_held_await_counts_one_request_unless_told_otherwise() {
+    use crate::model::{Await, Step};
+    let parsed = |raw| match Step::parse(raw).unwrap() {
+        Step::Await(step) => match step.what {
+            Await::Held { held, count } => (held, count),
+            other => panic!("not a held await: {other:?}"),
+        },
+        other => panic!("not an await: {other:?}"),
+    };
+    assert_eq!(
+        parsed(json!({"await": {"held": "/analyze"}})),
+        ("/analyze".to_string(), 1)
+    );
+    assert_eq!(
+        parsed(json!({"await": {"held": "/analyze", "count": 2}})),
+        ("/analyze".to_string(), 2)
+    );
+}
+
+#[test]
+fn a_held_await_waits_for_as_many_parked_requests_as_it_counts() {
+    let stub = crate::provider_stub::spawn();
+    stub.set_default(
+        "/analyze",
+        crate::provider_stub::ScriptedResponse::ok(json!([])),
+    );
+    stub.hold("/analyze");
+    let url = format!("{}/analyze", stub.base_url());
+    let first = {
+        let url = url.clone();
+        std::thread::spawn(move || reqwest::blocking::Client::new().post(url).send())
+    };
+    let wait = std::time::Duration::from_secs(5);
+    assert!(stub.await_held("/analyze", 1, wait));
+    assert!(
+        !stub.await_held("/analyze", 2, std::time::Duration::from_millis(200)),
+        "one parked request is not two"
+    );
+    let second = std::thread::spawn(move || reqwest::blocking::Client::new().post(url).send());
+    assert!(stub.await_held("/analyze", 2, wait));
+    stub.release("/analyze");
+    assert!(first.join().unwrap().unwrap().status().is_success());
+    assert!(second.join().unwrap().unwrap().status().is_success());
+}

@@ -486,6 +486,7 @@ fn identity(batch: &Batch, token_endpoint: &str) -> CredentialIdentity {
         instance: instance(batch),
         subject: "google-account-1".to_owned(),
         token_origin: token_endpoint.to_owned(),
+        ..Default::default()
     }
 }
 

@@ -12,6 +12,7 @@ pub mod approvals_cli;
 pub mod auth;
 pub mod codegen;
 pub mod commands;
+pub mod connect;
 pub mod connector_webhook;
 pub mod connectors;
 pub mod credentials;
@@ -34,6 +35,7 @@ pub mod processes;
 pub mod ratelimit;
 pub mod remote;
 pub mod rest;
+pub mod scim;
 pub mod secrets;
 pub mod session_resolution;
 pub mod shutdown;
@@ -44,3 +46,15 @@ pub mod transform;
 pub mod upstream;
 pub mod validate;
 pub mod ws;
+
+/// What `donat mcp pin` reads: an upstream's `initialize` answer and its
+/// tools, listed once with the deployment's credential.
+///
+/// `authorization` is the `Authorization` value an OAuth2 upstream is listed
+/// with, read from the credential store; `None` for any other credential.
+pub async fn mcp_gateway_list_tools(
+    upstream: &donat_metadata::upstreams::McpUpstream,
+    authorization: Option<&str>,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>), String> {
+    mcp::gateway::list_tools(upstream, authorization).await
+}

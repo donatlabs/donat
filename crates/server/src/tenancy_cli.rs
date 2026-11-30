@@ -279,10 +279,21 @@ const APPROVAL_REQUESTS: &str = "donat.approval_request";
 /// key — exactly as `donat.stored_query`.
 const CALL_LOG: &str = "donat.call_log";
 
+/// The facts the tenant's agents remembered (ADR api-surfaces/030), current
+/// and replaced: untracked, the tenant in a text column as the registry spells
+/// the key — exactly as `donat.stored_query`.
+const AGENT_FACTS: &str = "donat.agent_fact";
+
+/// The OAuth2 credentials the engine keeps (spec 011, spec 021 §3). A
+/// person's upstream credential carries their tenant in `holder_tenant`, as
+/// the registry spells the key; erasing the tenant removes those rows.
+const CONNECTOR_CREDENTIALS: &str = "donat.connector_credential";
+
 /// The engine's own tables a tenant's rows are kept in besides the tracked
 /// ones, each with the column its export is ordered by.
-const ENGINE_TABLES: [(&str, &str); 3] = [
+const ENGINE_TABLES: [(&str, &str); 4] = [
     (STORED_QUERIES, "t.stored_at, t.id"),
+    (AGENT_FACTS, "t.valid_at, t.id"),
     (APPROVAL_REQUESTS, "t.created_at, t.id"),
     (CALL_LOG, "t.started_at, t.id"),
 ];
@@ -468,6 +479,27 @@ pub async fn erase(
             .with_context(|| format!("removing from {table}"))?;
         if removed > 0 {
             println!("  {table:<40} {removed}");
+        }
+        total += removed;
+    }
+    // The tenant's people's own accounts at company MCP servers (spec 021
+    // §3): kept with the holder's tenant in `holder_tenant` rather than a
+    // `tenant` column, and only on a person's row — the deployment's own
+    // credentials are no tenant's. Not exported: a sealed token is useless
+    // outside this deployment, and the upstream account is the person's.
+    if holds_engine_table(&transaction, CONNECTOR_CREDENTIALS).await? {
+        let removed = transaction
+            .execute(
+                &format!(
+                    "DELETE FROM {CONNECTOR_CREDENTIALS} WHERE holder <> '' AND {}",
+                    stored_tenant_is("holder_tenant", key_type.as_deref())
+                ),
+                &[&tenant],
+            )
+            .await
+            .with_context(|| format!("removing from {CONNECTOR_CREDENTIALS}"))?;
+        if removed > 0 {
+            println!("  {CONNECTOR_CREDENTIALS:<40} {removed}");
         }
         total += removed;
     }

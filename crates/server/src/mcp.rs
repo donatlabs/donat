@@ -34,7 +34,9 @@ use donat_schema::Session;
 
 use crate::{gql, state::SharedState};
 
+mod clarify;
 mod context;
+pub(crate) mod gateway;
 mod journal;
 mod metrics;
 pub(crate) mod protocol;
@@ -42,7 +44,8 @@ mod supervision;
 pub(crate) mod tenant_gate;
 
 pub(crate) use context::{
-    ContextCatalog, compile as compile_context, remove_expired_stored_queries, store_problem,
+    ContextCatalog, compile as compile_context, remove_expired_facts,
+    remove_expired_stored_queries, store_problem,
 };
 pub use context::{spawn_stored_query_sweep, unauthorized_store_role};
 pub(crate) use supervision::{
@@ -766,18 +769,30 @@ pub async fn dispatch(
                 }
             };
             let mut params = req.get("params").cloned().unwrap_or(Json::Null);
-            if era.is_modern() {
+            let mut elicitation = None;
+            if let protocol::Era::Modern(capabilities) = &era {
+                let responses = protocol::input_responses(&params);
                 params = match protocol::modern_call_params(&params) {
                     Ok(params) => params,
                     Err(msg) => {
                         return mcp_json_response(StatusCode::OK, rpc_error(id, -32602, &msg));
                     }
                 };
+                // What this call may ask its user, and what the user answered
+                // when the call is a retry (spec 017).
+                elicitation = Some(protocol::Elicitation {
+                    form: capabilities.elicitation_form,
+                    url: capabilities.elicitation_url,
+                    responses,
+                });
             }
             // Every call is journalled once, here, under the session that made
             // it — whatever tool answers it, and whatever GraphQL it runs.
-            let (result, observed) =
-                crate::journal::observing(call_tool(&state, &session, &headers, &params)).await;
+            let (result, observed) = crate::journal::observing(protocol::eliciting(
+                elicitation,
+                call_tool(&state, &session, &headers, &params),
+            ))
+            .await;
             crate::journal::record_mcp(
                 &state,
                 &session,
@@ -2464,6 +2479,8 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     };
     if stores {
         tools.push(context::store_query_def());
+        // What the agent remembers about things, beside what it stored.
+        tools.extend(context::facts::tool_defs());
     }
     // Then the metric tools, for a role the `metrics:` section admits.
     if metrics::admits(metadata, &session.role) {
@@ -2528,6 +2545,13 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
             tools.push(definition);
         }
     }
+    // Then the tools of a company's MCP servers, as they were pinned.
+    for mut definition in gateway::tool_defs(metadata, &session.role) {
+        let name = definition["name"].as_str().unwrap_or_default().to_string();
+        supervised_description(&engine, &name, &mut definition);
+        tools.push(definition);
+    }
+    tools.extend(gateway::describe_def(metadata, &session.role));
     Json::Array(tools)
 }
 
@@ -2962,11 +2986,18 @@ async fn call_configured_tool(
     if let Some(result) = journal::call(state, session, name, params).await {
         return result;
     }
+    // A tool of a company's MCP server, called by the engine as a client.
+    if let Some(result) = gateway::call(state, session, headers, name, params).await {
+        return result;
+    }
     // What an agent stores is kept in the database. The context tool that
     // writes it, and — for a role whose agent may store — the two that read it
     // back, wait on a statement, so they take their own snapshot of the engine
     // and are answered before the lock below is.
     if let Some(result) = context::call_memory(state, session, name, params).await {
+        return result;
+    }
+    if let Some(result) = context::facts::call(state, session, name, params).await {
         return result;
     }
     let (saved, table_operation, inherited_roles) = {
@@ -3009,6 +3040,41 @@ async fn call_configured_tool(
             Err(msg) => return tool_err(msg, None),
         };
         if let Some(source) = tool.source.saved_query {
+            // A required argument the agent left out is asked of the person,
+            // when their client can ask and the tool is not supervised
+            // (spec 017 §5).
+            let (query, supervised) = {
+                let engine = state.engine.read().await;
+                (
+                    saved_query_text(&engine.metadata, &source).map(str::to_owned),
+                    engine
+                        .mcp_supervision
+                        .tool(&tool.name)
+                        .is_some_and(|supervised| supervised.approval.is_some()),
+                )
+            };
+            let args = match query {
+                Some(query) if !supervised => {
+                    match clarify::clarify(&tool.name, &query, &tool.arguments, args) {
+                        // The person's answers are held to the bound the
+                        // agent's arguments are.
+                        clarify::Clarification::Proceed(args)
+                            if json_encoded_len(&args) > MCP_MAX_ARGUMENT_BYTES =>
+                        {
+                            return tool_err(
+                                format!(
+                                    "'arguments' JSON must be at most {MCP_MAX_ARGUMENT_BYTES} bytes"
+                                ),
+                                None,
+                            );
+                        }
+                        clarify::Clarification::Proceed(args) => args,
+                        clarify::Clarification::Ask(result)
+                        | clarify::Clarification::Declined(result) => return result,
+                    }
+                }
+                _ => args,
+            };
             // A call `approval:` holds for a person is kept, not made.
             if let Some(result) =
                 supervision::hold(state, session, headers, &tool.name, params).await
@@ -7111,6 +7177,7 @@ mod tests {
     fn select_perm(cols: donat_metadata::Columns) -> donat_metadata::SelectPermission {
         donat_metadata::SelectPermission {
             unbounded: None,
+            masks: Default::default(),
             columns: cols,
             filter: json!({}),
             limit: None,

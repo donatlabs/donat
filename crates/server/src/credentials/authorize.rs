@@ -29,7 +29,7 @@ use chrono::Utc;
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use super::declaration::OauthDeclaration;
+use super::declaration::{Holder, OauthDeclaration};
 use super::keys::{KeyError, SealingKey};
 use super::oauth::{self, CredentialFailure, GrantRequest, TokenExchange, TokenRequest};
 use super::store;
@@ -80,6 +80,8 @@ pub enum AuthorizeError {
         instance: String,
         stored: Vec<String>,
         arrived: String,
+        /// The person, when the row is one person's upstream account.
+        holder: Option<String>,
     },
     Exchange(CredentialFailure),
     Key(KeyError),
@@ -124,6 +126,20 @@ impl fmt::Display for AuthorizeError {
                 instance,
                 stored,
                 arrived,
+                holder: Some(holder),
+            } => write!(
+                formatter,
+                "`{instance}` already holds a credential for `{holder}` at provider account \
+                 `{}`, and this authorization came back as `{arrived}`; one person holds one \
+                 account, so approve as the account they hold, or revoke that one first with \
+                 `donat connector credentials revoke --instance {instance} --holder {holder}`",
+                stored.join("`, `"),
+            ),
+            Self::AnotherAccountAuthorized {
+                instance,
+                stored,
+                arrived,
+                holder: None,
             } => write!(
                 formatter,
                 "connector instance `{instance}` already holds a credential for provider account \
@@ -168,6 +184,23 @@ impl fmt::Debug for AuthorizationRequest {
 pub struct RedirectedCode {
     code: String,
     verifier: String,
+}
+
+impl RedirectedCode {
+    /// A code returned to the engine's own callback, with the verifier kept
+    /// for the `state` it came back with (ADR api-surfaces/033). The route
+    /// has already matched the state; this only pairs the two.
+    pub(crate) fn returned(code: String, verifier: String) -> Self {
+        Self { code, verifier }
+    }
+}
+
+impl AuthorizationRequest {
+    /// The PKCE verifier, for a flow that finishes in another request and so
+    /// keeps it — sealed — until the provider redirects back.
+    pub(crate) fn verifier(&self) -> &str {
+        &self.verifier
+    }
 }
 
 /// What an operator is told after a successful authorization. No token.
@@ -276,7 +309,7 @@ pub fn parse_redirect(
 /// RFC 6749 §4.1.2.1 restricts an error code to printable ASCII minus quote and
 /// backslash. Anything else in the parameter is a page trying to write the
 /// operator's terminal, so it is dropped rather than escaped.
-fn sanitize_error_code(raw: &str) -> String {
+pub(crate) fn sanitize_error_code(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
@@ -300,6 +333,33 @@ pub async fn complete(
     exchange: &dyn TokenExchange,
     redirected: &RedirectedCode,
     subject_override: Option<&str>,
+    budget: Duration,
+) -> Result<AuthorizedCredential, AuthorizeError> {
+    complete_for(
+        client,
+        key,
+        declaration,
+        exchange,
+        redirected,
+        subject_override,
+        &Holder::Deployment,
+        budget,
+    )
+    .await
+}
+
+/// [`complete`] for the account of `holder`: the deployment's, or one
+/// person's in one tenant (spec 021 §3). One account per holder, as one per
+/// instance for the deployment.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_for(
+    client: &mut tokio_postgres::Client,
+    key: &SealingKey,
+    declaration: &OauthDeclaration,
+    exchange: &dyn TokenExchange,
+    redirected: &RedirectedCode,
+    subject_override: Option<&str>,
+    holder: &Holder,
     budget: Duration,
 ) -> Result<AuthorizedCredential, AuthorizeError> {
     let grant = exchange
@@ -334,7 +394,7 @@ pub async fn complete(
         .map(str::to_owned)
         .or_else(|| grant.subject.clone())
         .ok_or(AuthorizeError::UnknownSubject)?;
-    let identity = declaration.identity(&subject);
+    let identity = declaration.identity_for(&subject, holder);
 
     let scopes = grant
         .granted_scopes
@@ -354,20 +414,38 @@ pub async fn complete(
         .await
         .map_err(|error| AuthorizeError::Store(error.to_string()))?;
 
-    // The last check, and the only one that needs the database: this instance
-    // must not already belong to another provider account. `store::upsert`
-    // keys on the subject, so approving as a different account would insert
-    // rather than replace, print `authorized`, and leave every activity on the
-    // instance failing `credential_ambiguous` from then on. Nothing has been
-    // written at this point, so the refusal still leaves the database as it
-    // found it. (Two `authorize` runs racing each other would both read an
-    // empty table; this is a deploy-time command an operator runs at a
-    // terminal, and the request path refuses the outcome either way.)
-    let stored = store::subjects(
+    // The last check, and the only one that needs the database: this holder
+    // must not already hold another provider account at this instance.
+    // `store::upsert` keys on the subject, so approving as a different account
+    // would insert rather than replace, report success, and leave every call
+    // for the holder failing `credential_ambiguous` from then on. Nothing has
+    // been written at this point, so the refusal still leaves the database as
+    // it found it.
+    //
+    // Two completions for one holder can race — an operator's terminal, and
+    // since ADR api-surfaces/033 two browser tabs of one person finishing two
+    // flows at once. Under READ COMMITTED both would read an empty set and
+    // both insert, so the check and the write are serialized per holder by a
+    // transaction-scoped advisory lock on the row's key: the second waits,
+    // then reads the first one's row and is refused.
+    let (holder_tenant, holder_name) = holder.columns();
+    transaction
+        .execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&format!(
+                "donat.connector_credential\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{holder_tenant}\u{1f}{holder_name}",
+                declaration.source, declaration.connector, declaration.instance
+            )],
+        )
+        .await
+        .map_err(|error| AuthorizeError::Store(error.to_string()))?;
+    let stored = store::subjects_of(
         &transaction,
         &declaration.source,
         &declaration.connector,
         &declaration.instance,
+        holder_tenant,
+        holder_name,
     )
     .await
     .map_err(|error| AuthorizeError::Store(error.to_string()))?;
@@ -376,6 +454,7 @@ pub async fn complete(
             instance: declaration.instance.clone(),
             stored,
             arrived: subject,
+            holder: (!holder_name.is_empty()).then(|| holder_name.to_owned()),
         });
     }
 
@@ -643,6 +722,27 @@ connectors:
         .expect("a matching redirect parses");
         assert_eq!(redirected.code, "the-code");
         assert_eq!(redirected.verifier, request.verifier);
+    }
+
+    /// One account per holder: a person's second account is refused with a
+    /// way out that names the person, not the provider account.
+    #[test]
+    fn a_persons_second_account_is_refused_naming_the_person() {
+        let refused = AuthorizeError::AnotherAccountAuthorized {
+            instance: "jira".to_owned(),
+            stored: vec!["acct-1".to_owned()],
+            arrived: "acct-2".to_owned(),
+            holder: Some("alice".to_owned()),
+        }
+        .to_string();
+        assert!(
+            refused.contains("`jira` already holds a credential for `alice`"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("credentials revoke --instance jira --holder alice"),
+            "{refused}"
+        );
     }
 
     #[test]

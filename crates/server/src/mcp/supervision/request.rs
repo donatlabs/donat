@@ -26,6 +26,13 @@
 //! A session this engine issued is remembered by its row, issue time and
 //! tenant, and by the connection or access key it is, so that the approval
 //! can ask whether it still stands.
+//!
+//! A client that can ask its user a question (form elicitation, spec 017) is
+//! answered `input_required` before anything is kept: the person — not their
+//! agent — confirms that the call is to be sent for a decision and may say
+//! why. Declined, nothing is kept. Every refusal above comes first, so nobody
+//! is asked to confirm a call that could not have waited. The engine issues
+//! no `requestState`: the retried call carries the call and the answer.
 
 use donat_schema::Session;
 use serde_json::{Map as JsonMap, Value as Json, json};
@@ -33,8 +40,20 @@ use uuid::Uuid;
 
 use super::store::ApprovalStore;
 use super::{Approval, Unplanned, build_call, no_tenant, plan_write, tenant_of};
+use crate::mcp::protocol::{self, Answer};
 use crate::mcp::tool_err;
 use crate::state::{Engine, SharedState};
+
+/// The key the engine asks its question under, in `inputRequests`, and reads
+/// the person's answer from, in `inputResponses`.
+pub(crate) const APPROVAL_INPUT: &str = "approval";
+
+/// The most characters a reason may take: what the form advertises as
+/// `maxLength`, and what the column holds.
+const MAX_REASON_CHARS: usize = 500;
+
+/// The most of a call's arguments the question shows, encoded.
+const MAX_SHOWN_ARGUMENTS: usize = 600;
 
 /// How long a request waits for a decision, in days.
 pub(super) const EXPIRY_DAYS: i32 = 7;
@@ -147,8 +166,31 @@ pub(crate) async fn hold(
     // A snapshot, not the lock: nothing below holds the engine while the
     // database is waited on.
     let engine = state.engine_snapshot().await;
-    let approval = engine.mcp_supervision.tool(tool)?.approval.clone()?;
+    let supervised = engine.mcp_supervision.tool(tool)?;
+    let approval = supervised.approval.clone()?;
     let arguments = arguments_of(params);
+    let issued = crate::auth::issued_session(state, headers, &session.role);
+    // A company MCP server's tool: no GraphQL to build or plan, and no
+    // condition — every call waits (spec 021 §6).
+    if supervised.effect == super::Effect::Upstream {
+        return Some(
+            match keep(
+                state,
+                &engine,
+                session,
+                issued.as_ref(),
+                tool,
+                &approval,
+                &arguments,
+                None,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(refusal) => refusal,
+            },
+        );
+    }
     let call = match build_call(
         &engine,
         &session.role,
@@ -174,7 +216,6 @@ pub(crate) async fn hold(
     }
     // The session this engine issued, when it did: its row is read again
     // when the call is approved.
-    let issued = crate::auth::issued_session(state, headers, &session.role);
     Some(
         match keep(
             state,
@@ -184,7 +225,7 @@ pub(crate) async fn hold(
             tool,
             &approval,
             &arguments,
-            &call,
+            Some(&call),
         )
         .await
         {
@@ -204,7 +245,7 @@ async fn keep(
     tool: &str,
     approval: &Approval,
     arguments: &JsonMap<String, Json>,
-    call: &super::Call,
+    call: Option<&super::Call>,
 ) -> Result<Json, Json> {
     let refuse = |message: String| tool_err(message, None);
     let Some(store) = engine.mcp_supervision.store() else {
@@ -223,19 +264,46 @@ async fn keep(
 
     // Planned, never run: the approver is not asked about a call that could
     // not run, and a call the planner refuses is refused as it always was.
-    match plan_write(state, session, call).await {
-        Ok(planned) if planned.source == store.source => {}
-        Ok(_) | Err(Unplanned::NotAWrite) => {
-            return Err(refuse(format!(
-                "tool `{tool}` cannot wait for approval: a call of it is not one write of source `{}`. Nothing was done.",
-                store.source
-            )));
+    if let Some(call) = call {
+        match plan_write(state, session, call).await {
+            Ok(planned) if planned.source == store.source => {}
+            Ok(_) | Err(Unplanned::NotAWrite) => {
+                return Err(refuse(format!(
+                    "tool `{tool}` cannot wait for approval: a call of it is not one write of source `{}`. Nothing was done.",
+                    store.source
+                )));
+            }
+            Err(Unplanned::Refused(body)) => return Err(call.refused(body)),
         }
-        Err(Unplanned::Refused(body)) => return Err(call.refused(body)),
     }
 
     keepable_arguments(arguments).map_err(refuse)?;
     let captured = captured_session(session).map_err(refuse)?;
+    let reason = match confirmation(tool, approval, arguments) {
+        Confirmation::NotAsked => None,
+        // Asked only when the call would wait as a new request: not when the
+        // same call waits already, and not when keeping it would be refused
+        // — a tenant not served, a person at the ceiling. Either way the
+        // keep below answers as it always did.
+        Confirmation::Ask(question) => {
+            if would_wait_anew(
+                engine,
+                store,
+                &session.role,
+                subject,
+                &tenant,
+                tool,
+                arguments,
+            )
+            .await
+            {
+                return Ok(question);
+            }
+            None
+        }
+        Confirmation::Declined => return Ok(not_sent(approval)),
+        Confirmation::Confirmed(reason) => reason,
+    };
     let kept = keep_request(
         engine,
         store,
@@ -248,6 +316,7 @@ async fn keep(
         tool,
         arguments,
         &captured,
+        reason.as_deref(),
     )
     .await
     .map_err(|error| {
@@ -271,6 +340,166 @@ async fn keep(
             "this call needs approval, and you already have {MAX_WAITING_PER_PERSON} calls waiting for a decision; wait until one is decided. Nothing was done."
         ))),
     }
+}
+
+/// What the person said, when their client could be asked.
+#[derive(Debug, PartialEq)]
+enum Confirmation {
+    /// The client cannot ask: the request is kept as it always was.
+    NotAsked,
+    /// The `input_required` result that asks.
+    Ask(Json),
+    /// The person declined or dismissed the question.
+    Declined,
+    /// The person confirmed, with the reason they gave or none.
+    Confirmed(Option<String>),
+}
+
+fn confirmation(
+    tool: &str,
+    approval: &Approval,
+    arguments: &JsonMap<String, Json>,
+) -> Confirmation {
+    let Some(elicitation) = protocol::form_elicitation() else {
+        return Confirmation::NotAsked;
+    };
+    match protocol::answer(&elicitation.responses, APPROVAL_INPUT) {
+        Answer::Declined => Confirmation::Declined,
+        Answer::Accepted(content) => match reason_of(&content) {
+            Ok(reason) => Confirmation::Confirmed(reason),
+            // An answer the engine cannot keep is asked again, saying why:
+            // the revision's "respond with a new InputRequiredResult".
+            Err(problem) => Confirmation::Ask(question(tool, approval, arguments, Some(&problem))),
+        },
+        Answer::Unanswered => Confirmation::Ask(question(tool, approval, arguments, None)),
+    }
+}
+
+/// Whether a call of `tool` with `arguments` would be kept as a new request
+/// for this person now: their tenant is served, the same call does not wait
+/// already, and they are under the ceiling. A database that cannot say is
+/// not asked about; the keep that follows says what is wrong.
+#[allow(clippy::too_many_arguments)]
+async fn would_wait_anew(
+    engine: &Engine,
+    store: &ApprovalStore,
+    role: &str,
+    subject: &str,
+    tenant: &str,
+    tool: &str,
+    arguments: &JsonMap<String, Json>,
+) -> bool {
+    let Ok(pool) = store.pool(engine) else {
+        return false;
+    };
+    let Ok(client) = pool.get().await else {
+        return false;
+    };
+    let arguments = Json::Object(arguments.clone());
+    let mut call: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        vec![&role, &subject, &tenant, &tool, &arguments];
+    if let Some(serving) = &store.serving {
+        call.push(serving);
+    }
+    match client.query_one(store.waiting.as_str(), &call).await {
+        Ok(row) => {
+            row.get::<_, bool>("serving")
+                && row.get::<_, Option<Uuid>>("id").is_none()
+                && row.get::<_, i64>("waiting") < MAX_WAITING_PER_PERSON
+        }
+        Err(_) => false,
+    }
+}
+
+/// The reason in an accepted answer: none when blank, else text within
+/// [`MAX_REASON_CHARS`] characters with no control or hidden character but a
+/// line break or a tab. A Windows line break is a line break.
+fn reason_of(content: &JsonMap<String, Json>) -> Result<Option<String>, String> {
+    let reason = match content.get("reason") {
+        None | Some(Json::Null) => return Ok(None),
+        Some(Json::String(reason)) => reason.replace("\r\n", "\n"),
+        Some(_) => return Err("The reason must be text.".to_string()),
+    };
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Ok(None);
+    }
+    if reason.chars().count() > MAX_REASON_CHARS {
+        return Err(format!(
+            "The reason must be at most {MAX_REASON_CHARS} characters."
+        ));
+    }
+    if reason.chars().any(|ch| {
+        (ch.is_control() && ch != '\n' && ch != '\t')
+            || donat_metadata::knowledge::is_hidden_format_character(ch)
+    }) {
+        return Err("The reason must be plain text.".to_string());
+    }
+    Ok(Some(reason.to_string()))
+}
+
+/// The question: what would be done, who decides, and room for a reason.
+fn question(
+    tool: &str,
+    approval: &Approval,
+    arguments: &JsonMap<String, Json>,
+    problem: Option<&str>,
+) -> Json {
+    let mut shown = Json::Object(arguments.clone()).to_string();
+    if shown.len() > MAX_SHOWN_ARGUMENTS {
+        let mut end = MAX_SHOWN_ARGUMENTS;
+        while !shown.is_char_boundary(end) {
+            end -= 1;
+        }
+        shown.truncate(end);
+        // Cut, and said so: the person is told which arguments there are, so
+        // one the cut hid is at least named.
+        let names: Vec<&str> = arguments.keys().map(String::as_str).collect();
+        shown.push_str(&format!("… (cut; its arguments are {})", names.join(", ")));
+    }
+    let why = approval
+        .condition
+        .as_ref()
+        .and_then(|condition| condition.description.as_deref())
+        .map(|description| format!(", because {description}"))
+        .unwrap_or_default();
+    let message = format!(
+        "{}Your agent asks to call {tool} with {shown}. It needs approval by {}{why}. Send it to them for a decision?",
+        problem
+            .map(|problem| format!("{problem} "))
+            .unwrap_or_default(),
+        approvers(&approval.by),
+    );
+    protocol::ask_form(
+        APPROVAL_INPUT,
+        &message,
+        json!({
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "title": "Reason",
+                    "description": "Why you ask, shown to whoever decides. Optional.",
+                    "maxLength": MAX_REASON_CHARS
+                }
+            }
+        }),
+    )
+}
+
+/// The answer when the person declined: nothing was made and nothing waits.
+/// Not an error — an agent told "error" retries.
+fn not_sent(approval: &Approval) -> Json {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": "This call was not made, and nothing was sent for approval: the user declined. Do not ask again unless the user asks you to."
+        }],
+        "structuredContent": {
+            "approval": { "status": "not_sent", "by": approval.by }
+        },
+        "isError": false,
+    })
 }
 
 /// Who a request is kept for, as the verified session says.
@@ -303,6 +532,7 @@ async fn keep_request(
     tool: &str,
     arguments: &JsonMap<String, Json>,
     session: &JsonMap<String, Json>,
+    reason: Option<&str>,
 ) -> Result<Kept, String> {
     let Requester {
         role,
@@ -355,6 +585,7 @@ async fn keep_request(
     if let Some(serving) = &store.serving {
         kept.push(serving);
     }
+    kept.push(&reason);
     let outcome = match tx
         .query_opt(store.keep.as_str(), &kept)
         .await
@@ -423,6 +654,57 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn a_reason_is_plain_text_counted_in_characters() {
+        let reason = |value: Json| reason_of(json!({ "reason": value }).as_object().unwrap());
+        assert_eq!(reason(json!("  ")), Ok(None));
+        assert_eq!(reason(Json::Null), Ok(None));
+        assert_eq!(
+            reason(json!("one\r\ntwo\tthree")),
+            Ok(Some("one\ntwo\tthree".to_string()))
+        );
+        // Five hundred Cyrillic letters are a thousand bytes, and fit.
+        assert!(reason(json!("ж".repeat(500))).unwrap().is_some());
+        assert_eq!(
+            reason(json!("ж".repeat(501))),
+            Err("The reason must be at most 500 characters.".to_string())
+        );
+        assert_eq!(
+            reason(json!("a\u{0007}b")),
+            Err("The reason must be plain text.".to_string())
+        );
+        assert_eq!(
+            reason(json!("a\u{202e}b")),
+            Err("The reason must be plain text.".to_string())
+        );
+        assert_eq!(
+            reason(json!(42)),
+            Err("The reason must be text.".to_string())
+        );
+    }
+
+    #[test]
+    fn a_long_call_is_cut_and_its_arguments_named() {
+        let approval = Approval {
+            by: vec!["manager".to_string()],
+            condition: None,
+        };
+        let arguments = json!({ "note": "x".repeat(700), "price": 420 });
+        let asked = question("sell", &approval, arguments.as_object().unwrap(), None);
+        let message = asked["inputRequests"]["approval"]["params"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(
+            message.contains("… (cut; its arguments are note, price)"),
+            "{message}"
+        );
+        assert_eq!(
+            asked["inputRequests"]["approval"]["params"]["requestedSchema"]["properties"]["reason"]
+                ["maxLength"],
+            json!(500)
+        );
+    }
 
     fn session(vars: &[(&str, &str)]) -> Session {
         Session {

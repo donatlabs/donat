@@ -1304,6 +1304,7 @@ async fn oauth_engine_accepts_no_credential_over_http() {
         instance: "acme-main".to_owned(),
         subject: "acct_stub_1".to_owned(),
         token_origin: "https://provider.example/oauth/token".to_owned(),
+        ..Default::default()
     };
     seed(
         &seeded,
@@ -1354,6 +1355,12 @@ async fn oauth_engine_accepts_no_credential_over_http() {
         "/api/rest/oauth/callback",
         "/v1/query",
         "/v1/metadata",
+        // A person connecting their own upstream account (ADR
+        // api-surfaces/033) exists only where `connect: person` is declared;
+        // this deployment declares none.
+        "/connect/acme-main",
+        "/connect/acme-main/callback?code=abc&state=xyz",
+        "/connect/acme-main/disconnect",
     ] {
         for method in ["GET", "POST"] {
             let request = match method {
@@ -1508,6 +1515,7 @@ async fn connector_credentials_list_reports_a_missing_credential_and_revoke_remo
         instance: "acme-main".to_owned(),
         subject: "acct_stub_1".to_owned(),
         token_origin: stub.token_endpoint(),
+        ..Default::default()
     };
     seed(
         &client,
@@ -1641,6 +1649,7 @@ fn http_identity(token_endpoint: &str) -> CredentialIdentity {
         instance: "acme-main".to_owned(),
         subject: "acct_stub_1".to_owned(),
         token_origin: token_endpoint.to_owned(),
+        ..Default::default()
     }
 }
 
@@ -2288,5 +2297,324 @@ async fn authorizing_a_second_provider_account_on_one_instance_is_refused() {
     assert_eq!(again.subject, "acct_stub_1");
     assert_eq!(row_count(&client).await, 1);
 
+    database.drop_database().await;
+}
+
+// ---------------------------------------------------------------------------
+// a_credential_stored_before_holders_existed_still_opens
+// ---------------------------------------------------------------------------
+
+/// Spec 021 §3: the migration that adds `holder` and `holder_tenant` leaves
+/// every existing row the deployment's (both empty), and its sealed tokens
+/// still open — the AAD of a deployment's row is byte-identical to before.
+/// The row is written by the schema and statement the engine used before the
+/// migration existed, then the migration runs, then the current code reads
+/// and uses it.
+#[tokio::test]
+async fn a_credential_stored_before_holders_existed_still_opens() {
+    let admin_url = postgres_admin_url();
+    let name = format!("donat_oauth_before_holders_{}", std::process::id());
+    let (admin, connection) = tokio_postgres::connect(&admin_url, NoTls)
+        .await
+        .expect("Postgres admin database is available");
+    let connection = tokio::spawn(connection);
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        .await
+        .expect("a stale database drops");
+    admin
+        .batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("the database creates");
+    let url = format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0);
+
+    let before = std::env::temp_dir().join(format!(
+        "donat_migrations_before_holders_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&before);
+    std::fs::create_dir_all(&before).unwrap();
+    for entry in std::fs::read_dir(migrations_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if !file.contains("__connector_credential_holder") {
+            std::fs::copy(&path, before.join(file)).unwrap();
+        }
+    }
+    run_migrate(&url, &before)
+        .await
+        .expect("the migrations before holders apply");
+
+    let key = key();
+    let declaration = declaration_for("https://provider.example/oauth/token", "read, write");
+    let identity = declaration.identity("acct_old");
+    assert!(!identity.is_held_by_a_person());
+    let client = client_for(&url).await;
+    // The pre-migration statement: four key columns, no holder.
+    client
+        .execute(
+            "INSERT INTO donat.connector_credential (source, connector, instance, subject, \
+             access_token, access_expires_at, refresh_token, scopes, token_origin) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            &[
+                &identity.source,
+                &identity.connector,
+                &identity.instance,
+                &identity.subject,
+                &key.seal(&identity, SENTINEL_ACCESS.as_bytes()),
+                &(Utc::now() + chrono::Duration::hours(1)),
+                &key.seal(&identity, SENTINEL_REFRESH.as_bytes()),
+                &vec!["read".to_owned(), "write".to_owned()],
+                &identity.token_origin,
+            ],
+        )
+        .await
+        .expect("a credential stored the old way");
+
+    run_migrate(&url, &migrations_dir())
+        .await
+        .expect("the holder migration applies over a stored credential");
+
+    let row = store::read(&client, &identity)
+        .await
+        .expect("the store reads")
+        .expect("the old row is the deployment's row");
+    assert_eq!(row.identity, identity);
+    assert_eq!(
+        key.open(&identity, &row.access_token_sealed)
+            .expect("the old access token opens")
+            .expose(),
+        SENTINEL_ACCESS.as_bytes()
+    );
+    let token = refresh::access_token(
+        &mut client_for(&url).await,
+        &key,
+        &declaration,
+        "acct_old",
+        &StubExchange::real(),
+        RefreshOptions::default(),
+    )
+    .await
+    .expect("the request path uses the old row");
+    assert!(!token.refreshed);
+    let listed = store::list(&client, "default").await.unwrap();
+    assert_eq!(
+        (listed[0].holder.as_str(), listed[0].holder_tenant.as_str()),
+        ("", "")
+    );
+
+    drop(client);
+    admin
+        .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE);"))
+        .await
+        .expect("the database drops");
+    connection.abort();
+}
+
+async fn client_for(url: &str) -> tokio_postgres::Client {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+// ---------------------------------------------------------------------------
+// concurrent_refusals_of_one_token_refresh_it_once
+// ---------------------------------------------------------------------------
+
+/// Two attempts are refused with the same token at once (a provider that
+/// revoked it, say). Each refreshes with `force`, naming the rotation of the
+/// token it was refused with; the second, under the row lock, finds the row
+/// already rotated past it and uses that token instead of exchanging again.
+/// A refresh with no rotation named still exchanges, as before.
+#[tokio::test]
+async fn concurrent_refusals_of_one_token_refresh_it_once() {
+    let database = TestDatabase::create("oauth_refused_once").await;
+    let stub = TokenStub::start(
+        StubOptions {
+            rotate: true,
+            ..StubOptions::default()
+        },
+        SENTINEL_REFRESH,
+    )
+    .await;
+    let declaration = declaration_for(&stub.token_endpoint(), "read, write");
+    let key = key();
+    let identity = declaration.identity("acct_stub_1");
+    let seeder = database.client().await;
+    // Comfortably fresh: only a refusal makes anyone refresh it.
+    seed(
+        &seeder,
+        &key,
+        &identity,
+        SENTINEL_REFRESH,
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
+
+    let refused = RefreshOptions {
+        force: true,
+        refused_rotation: Some(0),
+        ..RefreshOptions::default()
+    };
+    let mut left = database.client().await;
+    let mut right = database.client().await;
+    let (left_exchange, right_exchange) = (StubExchange::real(), StubExchange::real());
+    let (first, second) = tokio::join!(
+        refresh::access_token(
+            &mut left,
+            &key,
+            &declaration,
+            "acct_stub_1",
+            &left_exchange,
+            refused
+        ),
+        refresh::access_token(
+            &mut right,
+            &key,
+            &declaration,
+            "acct_stub_1",
+            &right_exchange,
+            refused
+        ),
+    );
+    let (first, second) = (first.expect("a token"), second.expect("a token"));
+    assert_eq!(stub.exchanges(), 1, "one refused token, one exchange");
+    assert!(first.refreshed ^ second.refreshed);
+    assert_eq!((first.rotation_count, second.rotation_count), (1, 1));
+    assert_eq!(
+        first
+            .authorization_header(donat_connectors::sdk::BEARER_SCHEME)
+            .unwrap()
+            .expose(),
+        second
+            .authorization_header(donat_connectors::sdk::BEARER_SCHEME)
+            .unwrap()
+            .expose()
+    );
+
+    // A refusal of the token now stored is a refusal of something new: it
+    // exchanges again.
+    let again = refresh::access_token(
+        &mut left,
+        &key,
+        &declaration,
+        "acct_stub_1",
+        &left_exchange,
+        RefreshOptions {
+            force: true,
+            refused_rotation: Some(1),
+            ..RefreshOptions::default()
+        },
+    )
+    .await
+    .expect("a token");
+    assert!(again.refreshed);
+    assert_eq!(stub.exchanges(), 2);
+
+    database.drop_database().await;
+}
+
+// ---------------------------------------------------------------------------
+// concurrent_completions_for_one_holder_store_one_account
+// ---------------------------------------------------------------------------
+
+/// A token endpoint that answers two exchanges only once both have arrived,
+/// each as the provider account of its code — so two completions reach the
+/// "one account per holder" check at the same moment.
+struct TogetherExchange {
+    barrier: tokio::sync::Barrier,
+    origin: String,
+}
+
+impl TokenExchange for TogetherExchange {
+    fn exchange<'a>(
+        &'a self,
+        request: TokenRequest<'a>,
+    ) -> BoxFuture<'a, Result<TokenGrant, CredentialFailure>> {
+        Box::pin(async move {
+            let code = match request.grant {
+                donat_server::credentials::oauth::GrantRequest::AuthorizationCode {
+                    code, ..
+                } => code.to_owned(),
+                _ => String::new(),
+            };
+            self.barrier.wait().await;
+            Ok(TokenGrant {
+                access_token: donat_server::credentials::SecretBytes::new(
+                    format!("access-{code}").into_bytes(),
+                ),
+                refresh_token: None,
+                expires_in: Some(Duration::from_secs(3600)),
+                granted_scopes: None,
+                subject: Some(format!("acct-{code}")),
+                issued_by: self.origin.clone(),
+            })
+        })
+    }
+}
+
+/// Two flows of one person finishing at once, as two different provider
+/// accounts (ADR api-surfaces/033: two tabs, two callbacks). The check that a
+/// holder holds one account and the write are serialized per holder, so one
+/// completes and the other is refused — never two rows.
+#[tokio::test]
+async fn concurrent_completions_for_one_holder_store_one_account() {
+    let database = TestDatabase::create("oauth_concurrent_holder").await;
+    let key = key();
+    let declaration = declaration_for("https://provider.example/oauth/token", "read, write");
+    let exchange = TogetherExchange {
+        barrier: tokio::sync::Barrier::new(2),
+        origin: "https://provider.example/oauth/token".to_owned(),
+    };
+    let holder = donat_server::credentials::declaration::Holder::Person {
+        tenant: String::new(),
+        person: "alice".to_owned(),
+    };
+    let complete = async |code: &str| {
+        let mut client = database.client().await;
+        let request = authorize::begin(&declaration);
+        let redirected = authorize::parse_redirect(
+            &declaration,
+            &request,
+            &format!(
+                "https://deploy.example/callback?code={code}&state={}",
+                request.state
+            ),
+        )
+        .expect("a matching redirect parses");
+        authorize::complete_for(
+            &mut client,
+            &key,
+            &declaration,
+            &exchange,
+            &redirected,
+            None,
+            &holder,
+            Duration::from_secs(10),
+        )
+        .await
+    };
+    let (first, second) = tokio::join!(complete("one"), complete("two"));
+    let outcomes = [first.is_ok(), second.is_ok()];
+    assert_eq!(
+        outcomes.iter().filter(|ok| **ok).count(),
+        1,
+        "exactly one completion is stored: {first:?} {second:?}"
+    );
+    let refused = if first.is_err() { first } else { second };
+    assert!(matches!(
+        refused,
+        Err(AuthorizeError::AnotherAccountAuthorized { .. })
+    ));
+    let client = database.client().await;
+    assert_eq!(
+        store::subjects_of(&client, "default", "acme", "acme-main", "", "alice")
+            .await
+            .expect("the subjects read")
+            .len(),
+        1
+    );
     database.drop_database().await;
 }

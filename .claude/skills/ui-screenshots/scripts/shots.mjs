@@ -59,10 +59,10 @@ const SCREENS = [
   ['27-knowledge-rules', 'Every rule, whole', 'get_instructions as an agent of the role is handed it, drawn from its Markdown.', 'agent'],
   ['55-knowledge-skill', 'A skill, opened', 'The skills card’s playbook in the dialog block (dialog-1): SKILL.md without its front matter, and its files.', 'agent'],
   ['56-knowledge-skill-file', 'A skill’s supporting file', 'The same dialog on references/what-a-sale-needs.md.', 'agent'],
-  ['28-memory', 'Memory (staff)', 'The memory block (workspace-3): what staff’s agent stored over /mcp, read-only, with the command that forgets in a muted note.', 'agent'],
+  ['28-memory', 'Memory (staff)', 'The memory block (workspace-3): what staff’s agent stored over /mcp and the facts it remembered (the newer payment fact replaced the older), read-only, with the command that forgets in a muted note.', 'agent'],
   ['29-memory-empty', 'Memory, nothing stored (another member of staff)', 'Another person of the same role is shown none of it: the empty-section block (empty-section-2).', 'agent'],
   ['30-numbers', 'Numbers (staff)', 'The usage block (workspace-2): one tile per measure, the daily chart stacked by status, the cube card, the table with the engine’s total.', 'agent'],
-  ['31-approvals-inbox', 'Approvals inbox (manager)', 'The table block (table-1): the sale that still waits, who asked, why, until when, Approve and Reject.', 'agent'],
+  ['31-approvals-inbox', 'Approvals inbox (manager)', 'The table block (table-1): the sale that still waits, who asked and the reason they gave when their client asked them, why, until when, Approve and Reject.', 'agent'],
   ['32-approvals-reject', 'Rejecting, with a reason', 'The dialog block (dialog-1): the call in a box, the reason the person who asked will read.', 'agent'],
   ['33-approvals-mine', 'My requests (staff)', 'The activity block (list-2): waiting, approved with what it returned, rejected with the manager’s reason.', 'agent'],
   ['34-approvals-mine-empty', 'My requests, none (another member of staff)', 'Nothing asked yet: the empty-section block.', 'agent'],
@@ -135,6 +135,41 @@ async function mcp(page, name, args) {
   return body.result;
 }
 
+/**
+ * A call in revision 2026-07-28 from a client that can ask its user, answered
+ * the way a person confirming it would: the engine asks first
+ * (`input_required`), and the call is made again with the answer.
+ */
+async function mcpConfirmed(page, name, args, reason) {
+  const call = async (responses) => {
+    const params = {
+      name,
+      arguments: args,
+      _meta: {
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
+        'io.modelcontextprotocol/clientInfo': { name: 'screenshots', version: '0' },
+      },
+    };
+    if (responses) params.inputResponses = responses;
+    const response = await page.request.post(`${BASE}/mcp`, {
+      headers: {
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': 'tools/call',
+        'mcp-name': name,
+      },
+      data: { jsonrpc: '2.0', id: 1, method: 'tools/call', params },
+    });
+    return (await response.json()).result;
+  };
+  const asked = await call();
+  if (asked?.resultType !== 'input_required') throw new Error(`${name} was not asked about: ${JSON.stringify(asked)}`);
+  const kept = await call({ approval: { action: 'accept', content: { reason } } });
+  if (!kept || kept.isError) throw new Error(`${name} refused: ${JSON.stringify(kept)}`);
+  return kept;
+}
+
 // Seed: real rows, entered through the screens, so the lists are not empty.
 {
   const ctx = await context('light');
@@ -189,6 +224,14 @@ for (const theme of ['light', 'dark']) {
     arguments: { cube: 'order_lines', measures: ['revenue'], dimensions: ['status'] },
     tags: 'sales',
   });
+  // Three facts staff told the agent; the third replaces the first.
+  for (const [about, topic, fact] of [
+    ['customer 42', 'payment', 'Pays by card'],
+    ['the Berlin warehouse', 'delivery', 'Takes deliveries on weekdays between 8 and 14'],
+    ['customer 42', 'payment', 'Pays by bank transfer, invoice to accounts@example.test'],
+  ]) {
+    await mcp(staff.page, 'remember_fact', { about, topic, fact });
+  }
   const created = await mcp(staff.page, 'inventory_create', {
     objects: [
       { name: 'Luna', category_id: 2, price: 480, status: 'available' },
@@ -199,8 +242,10 @@ for (const theme of ['light', 'dark']) {
   for (const pet of created.structuredContent.returning) {
     await mcp(staff.page, 'mark_pet_sold', { pet_id: pet.id, price: pet.price });
   }
-  // Bella, listed at 420.00 by the shop's own seed: the sale left waiting.
-  await mcp(staff.page, 'mark_pet_sold', { pet_id: 2, price: 420 });
+  // Bella, listed at 420.00 by the shop's own seed: the sale left waiting,
+  // asked through a client that asks its user first (spec 017) — staff
+  // confirms it and says why, and the manager reads the reason.
+  await mcpConfirmed(staff.page, 'mark_pet_sold', { pet_id: 2, price: 420 }, 'The buyer collects on Saturday and pays cash.');
   await staff.ctx.close();
 
   const manager = await as('manager@example.com', 'light');
@@ -420,7 +465,8 @@ for (const theme of ['light', 'dark']) {
     await sp.keyboard.press('Escape');
     await sp.goto(`${BASE}/agent/memory`);
     await sp.getByTestId('memory-list').waitFor();
-    await shot(sp, `${theme}-28-memory`);
+    await sp.getByTestId('memory-facts').waitFor();
+    await shot(sp, `${theme}-28-memory`, { fullPage: true });
     await sp.goto(`${BASE}/agent/numbers`);
     await sp.getByTestId('numbers-table').waitFor();
     await shot(sp, `${theme}-30-numbers`, { fullPage: true });

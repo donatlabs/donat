@@ -14,6 +14,11 @@
 //! its Kubernetes service account (`DONAT_VAULT_KUBERNETES_ROLE`), at
 //! `VAULT_ADDR`, in `VAULT_NAMESPACE` when set.
 //!
+//! A reference may also be `awssm://<secret-id>[#<key>]` (AWS Secrets
+//! Manager, see [`aws`]), `azkv://<vault>/<secret>[#<key>]` (Azure Key Vault,
+//! see [`azure`]) or `gcpsm://projects/<p>/secrets/<s>[/versions/<v>][#<key>]`
+//! (Google Secret Manager, see [`gcp`]).
+//!
 //! No secret value is ever logged or put in an error: a refusal names the
 //! variable and the reference, which are configuration, not secrets.
 //!
@@ -27,6 +32,36 @@ use serde_json::{Value as Json, json};
 
 /// The scheme of a Vault reference.
 pub const VAULT_SCHEME: &str = "vault://";
+
+mod aws;
+mod azure;
+mod gcp;
+pub use aws::{AWS_SCHEME, AwsReference, parse_aws};
+pub use azure::{AZURE_SCHEME, AzureReference, parse_azure};
+pub use gcp::{GCP_SCHEME, GcpReference, parse_gcp};
+
+/// Whether `value` is a secret reference of any store.
+pub fn is_reference(value: &str) -> bool {
+    [VAULT_SCHEME, AWS_SCHEME, AZURE_SCHEME, GCP_SCHEME]
+        .iter()
+        .any(|scheme| value.starts_with(scheme))
+}
+
+/// A secret's value, or one key of it when the value is a JSON object.
+fn key_of(value: &str, key: Option<&str>) -> Result<String, String> {
+    let Some(key) = key else {
+        return Ok(value.to_string());
+    };
+    let object: serde_json::Value = serde_json::from_str(value)
+        .map_err(|_| format!("the secret is not a JSON object, so it has no key `{key}`"))?;
+    match object.get(key) {
+        Some(serde_json::Value::String(value)) => Ok(value.clone()),
+        Some(serde_json::Value::Number(number)) => Ok(number.to_string()),
+        Some(serde_json::Value::Bool(flag)) => Ok(flag.to_string()),
+        Some(_) => Err(format!("the key `{key}` is not a string")),
+        None => Err(format!("the secret has no key `{key}`")),
+    }
+}
 
 const VAULT_ADDR: &str = "VAULT_ADDR";
 const VAULT_TOKEN: &str = "VAULT_TOKEN";
@@ -116,7 +151,7 @@ pub fn references<'a>(
     vars: impl IntoIterator<Item = (String, String)> + 'a,
 ) -> BTreeMap<String, String> {
     vars.into_iter()
-        .filter(|(_, value)| value.starts_with(VAULT_SCHEME))
+        .filter(|(_, value)| is_reference(value))
         .collect()
 }
 
@@ -256,21 +291,115 @@ pub async fn resolve(
     if references.is_empty() {
         return Ok(BTreeMap::new());
     }
+    // Each reference parsed by its scheme; a store is signed in to only
+    // when a reference needs it.
+    enum Parsed {
+        Vault(VaultReference),
+        Aws(AwsReference),
+        Azure(AzureReference),
+        Gcp(GcpReference),
+    }
     let mut problems = Vec::new();
     let mut parsed = Vec::new();
     for (variable, reference) in references {
-        match parse_vault(reference) {
+        let read = if reference.starts_with(AWS_SCHEME) {
+            parse_aws(reference).map(Parsed::Aws)
+        } else if reference.starts_with(AZURE_SCHEME) {
+            parse_azure(reference).map(Parsed::Azure)
+        } else if reference.starts_with(GCP_SCHEME) {
+            parse_gcp(reference).map(Parsed::Gcp)
+        } else {
+            parse_vault(reference).map(Parsed::Vault)
+        };
+        match read {
             Ok(parsed_ref) => parsed.push((variable, reference, parsed_ref)),
             Err(reason) => problems.push(format!("{variable} ({reference}): {reason}")),
+        }
+    }
+    // A store's own credentials are given directly: one that is itself a
+    // reference would be sent to the store as its own text.
+    for name in [VAULT_TOKEN, APPROLE_ROLE_ID, APPROLE_SECRET_ID]
+        .into_iter()
+        .chain(aws::SIGN_IN_VARIABLES)
+        .chain(azure::SIGN_IN_VARIABLES)
+    {
+        if let Some(value) = env.get(name)
+            && is_reference(&value)
+        {
+            problems.push(format!(
+                "{name} is itself a secret reference: a secret store's own credentials are given directly"
+            ));
         }
     }
     if !problems.is_empty() {
         return Err(problems);
     }
-    let vault = Vault::sign_in(env).await.map_err(|reason| vec![reason])?;
+    let needs = |kind: fn(&Parsed) -> bool| parsed.iter().any(|(_, _, parsed)| kind(parsed));
+    let vault = if needs(|parsed| matches!(parsed, Parsed::Vault(_))) {
+        Some(Vault::sign_in(env).await.map_err(|reason| vec![reason])?)
+    } else {
+        None
+    };
+    let aws = if needs(|parsed| matches!(parsed, Parsed::Aws(_))) {
+        Some(
+            aws::SecretsManager::sign_in(env)
+                .await
+                .map_err(|reason| vec![reason])?,
+        )
+    } else {
+        None
+    };
+    let azure = if needs(|parsed| matches!(parsed, Parsed::Azure(_))) {
+        Some(
+            azure::KeyVault::sign_in(env)
+                .await
+                .map_err(|reason| vec![reason])?,
+        )
+    } else {
+        None
+    };
+    let gcp = if needs(|parsed| matches!(parsed, Parsed::Gcp(_))) {
+        Some(
+            gcp::SecretManager::sign_in(env)
+                .await
+                .map_err(|reason| vec![reason])?,
+        )
+    } else {
+        None
+    };
     let mut resolved = BTreeMap::new();
     for (variable, reference, parsed_ref) in parsed {
-        match vault.read(&parsed_ref).await {
+        let read = match &parsed_ref {
+            Parsed::Vault(reference) => match &vault {
+                Some(vault) => vault.read(reference).await,
+                None => Err("no store was signed in to".to_string()),
+            },
+            Parsed::Aws(reference) => match &aws {
+                Some(aws) => aws.read(reference).await,
+                None => Err("no store was signed in to".to_string()),
+            },
+            Parsed::Azure(reference) => match &azure {
+                Some(azure) => azure.read(reference).await,
+                None => Err("no store was signed in to".to_string()),
+            },
+            Parsed::Gcp(reference) => match &gcp {
+                Some(gcp) => gcp.read(reference).await,
+                None => Err("no store was signed in to".to_string()),
+            },
+        };
+        // An environment variable cannot hold a NUL, and writing one would
+        // print the value: refuse it here, naming only the variable.
+        let read = read.and_then(|value| {
+            if value.contains('\0') {
+                Err(
+                    "the secret holds a NUL character, which an environment variable cannot"
+                        .to_string(),
+                )
+            } else {
+                Ok(value)
+            }
+        });
+        match read {
             Ok(value) => {
                 resolved.insert(variable.clone(), value);
             }
@@ -319,6 +448,36 @@ mod tests {
         assert_eq!(
             vault_url("http://vault:8200/", &reference),
             "http://vault:8200/v1/kv/data/app/db"
+        );
+    }
+
+    struct Env(Vec<(&'static str, &'static str)>);
+    impl Environment for Env {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        }
+        fn file(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stores_own_credentials_are_never_references() {
+        let env = Env(vec![
+            ("VAULT_ADDR", "http://127.0.0.1:1"),
+            ("VAULT_TOKEN", "awssm://ops/vault#token"),
+        ]);
+        let references = BTreeMap::from([(
+            "DONAT_DATABASE_URL".to_string(),
+            "vault://secret/donat#url".to_string(),
+        )]);
+        let problems = resolve(&env, &references).await.unwrap_err();
+        assert_eq!(
+            problems,
+            vec!["VAULT_TOKEN is itself a secret reference: a secret store's own credentials are given directly".to_string()]
         );
     }
 

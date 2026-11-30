@@ -438,7 +438,12 @@ impl HttpOperationBuilder {
         if self
             .response_pointers
             .iter()
-            .any(|field| field.output_name.is_empty() || !field.pointer.starts_with('/'))
+            // `""` is the whole document (RFC 6901); any other pointer starts
+            // at the root.
+            .any(|field| {
+                field.output_name.is_empty()
+                    || !(field.pointer.is_empty() || field.pointer.starts_with('/'))
+            })
         {
             return Err(HttpConfigError::new(
                 "response JSON pointers must be static and valid",
@@ -2474,6 +2479,29 @@ mod tests {
                 "shipment_id": "ship_123",
                 "tracking_url": "https://tracking.example.test/123",
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn the_empty_pointer_takes_an_answer_that_is_an_array_at_its_top() {
+        async fn response() -> Json<JsonValue> {
+            Json(json!([{"entity_type": "PERSON", "start": 5, "end": 13}]))
+        }
+
+        let server = LocalServer::start(Router::new().route("/analyze", post(response))).await;
+        let operation = HttpOperation::builder("analyze", HttpMethod::Post, "/analyze")
+            .success_statuses([StatusCode::OK])
+            .response_pointer("findings", "", true)
+            .build()
+            .expect("the whole document is a valid pointer");
+        let result = local_connector(&server.base_url)
+            .execute(&operation, json!({}), context())
+            .await
+            .expect("the array is the field");
+
+        assert_eq!(
+            result.output,
+            json!({"findings": [{"entity_type": "PERSON", "start": 5, "end": 13}]})
         );
     }
 

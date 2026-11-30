@@ -414,6 +414,16 @@ same person next time, with `source: "agent"`. An example you wrote keeps its
 own `source` (`user` when its file names none) and comes first when the two
 score alike.
 
+The same roles are also listed `remember_fact` and `recall_facts`: a fact the
+user told the agent or confirmed — what it is about (`customer 42`), its topic
+(`payment`), one sentence (`pays by bank transfer`). A newer fact on the same
+topic about the same thing replaces the older one, which is kept closed as
+history, and `recall_facts` returns what is true now. Facts follow every rule
+below for pairs — the person's own, kept 90 days, removed by `donat memory
+forget --subject` and with the tenant — and need nothing declared beyond the
+block. "Remember that this customer pays by transfer" is this, never a notes
+column or a table of your own.
+
 What the block means, none of which you declare:
 
 - **A pair belongs to the person who stored it.** It is kept for the role, the
@@ -727,6 +737,21 @@ holding the approver's role, and an approver of another tenant sees nothing.
 `tools/list` adds one sentence to the tool's description saying which calls
 wait.
 
+When the person's MCP client can ask them a question (form elicitation,
+revision 2026-07-28), the engine asks the person, through their client,
+before anything waits. The question shows the call and who decides, and has room for
+a reason. Declined, nothing is sent. Confirmed, the reason is shown to the
+approver beside the call, as data — a client that answers for its user could
+have written it. Older clients are answered as above. There is
+nothing to declare: do not add a "confirm" argument or a reason column of your
+own.
+
+The same client is also asked for a **required argument its agent left out**
+of a published saved query without `approval:` — a non-null variable with no
+default — instead of the call failing. So declare the arguments a person
+must choose as non-null variables with a one-line description under
+`arguments:`: the description is the form's label.
+
 Three rules decide whether the declaration supervises anything:
 
 - **The condition is only as good as the argument.** `when` reads the call's
@@ -949,6 +974,85 @@ so wait for the first row before reading it, and filter what you list by
 a `shared` role counts it with `call_totals`; a role not named is refused
 `list_calls` and its refusal is journalled as `refused`; with `tenancy.yaml`,
 a `shared` reader of another tenant is listed nothing.
+
+### A company's own MCP servers: `upstreams:`
+
+When someone says "our agents should also reach Jira through donat", publish
+the server's chosen tools under your names and roles. Nothing is ever called
+with the person's donat session.
+
+```yaml
+# mcp.yaml
+upstreams:
+  - name: jira                              # a-z, digits, '_'
+    url: https://mcp.atlassian.example/mcp  # https (http only for localhost)
+    transport: streamable_http
+    credential:
+      header: { name: Authorization, scheme: Bearer, value_from_env: JIRA_MCP_TOKEN }
+    tools:
+      - { upstream: searchIssues, name: jira_search, title: Search Jira, reads_only: true, permissions: [staff] }
+```
+
+Then run `donat mcp pin --metadata-dir metadata --upstream jira`. It writes
+`metadata/mcp_upstreams/jira.yaml` with what each published tool says; review
+it and commit it. The engine serves exactly that, and refuses to start
+without it. `credential: none` is for a server that needs nothing.
+
+When the server signs people in with OAuth2 — "each employee should see Jira
+as themselves" — declare `credential.oauth2` with `holder: person`. When one
+service account is meant — "the bot account reads the wiki" — say
+`holder: deployment`.
+
+```yaml
+    credential:
+      oauth2:
+        holder: person                     # or deployment: one account for everyone
+        # person: X-Donat-User-Id          # the default; never a role or the tenant variable
+        authorization_endpoint: https://auth.atlassian.example/authorize
+        token_endpoint: https://auth.atlassian.example/oauth/token
+        redirect_uri: https://ops.example.com/oauth/jira
+        client_id: { value_from_env: JIRA_MCP_CLIENT_ID }
+        client_secret: { value_from_env: JIRA_MCP_CLIENT_SECRET }
+        scopes: [read:jira-work, offline_access]
+```
+
+The account decides only *who* the call is made as at Jira; *which roles*
+may call a tool is still `permissions:`. Tokens are obtained at deploy time,
+never by a request: `donat connector authorize --source default --instance
+jira` for the deployment's account, `... --holder <person id> [--tenant <t>]`
+for one person's (that person signs in at the printed URL). The engine needs
+`DONAT_CREDENTIAL_KEY` to keep them, refreshes them on use, and will not
+start while a `holder: deployment` upstream has no stored token. A person
+who has not connected is told so, and nothing is sent. `donat connector
+credentials list` shows each holder; `revoke --holder <person>` disconnects
+one; `donat tenancy erase` removes a tenant's people's tokens. Authorize
+before pinning: `donat mcp pin` lists an OAuth2 server with a stored token —
+the deployment's, or `--holder <person>`'s for `holder: person`.
+
+When the sentence is "each employee connects their own Jira account" — nobody
+should have to run a command per person — add `connect: person` beside
+`holder: person` (leave `person:` at its default). It needs the engine's own
+sign-in (`DONAT_AUTH_PUBLIC_URL`, `DONAT_AUTH_SESSION_KEY`), and the
+`redirect_uri` registered at the provider must be
+`<DONAT_AUTH_PUBLIC_URL>/connect/jira/callback`; `donat validate` and the
+engine refuse otherwise. A signed-in person then connects from
+`<public URL>/connect/jira`, which asks them to confirm on the panel's Servers
+screen before anything starts, an agent whose client supports URL
+elicitation is asked to send them there, and each person can disconnect only
+their own account. Leave `connect` out and connecting stays an operator's
+`--holder` command.
+
+An upstream tool that changes something in the company's system can wait for
+a second person, like any other: `approval: { by: [manager] }` on its line
+(never `when:` — it has no typed arguments a rule could read). The call is
+sent once, when approved, with the deployment's credential; a call the
+server never received waits again, and one sent with no answer is never sent
+twice. A server called with an OAuth2 account takes no `approval` yet;
+load refuses the pair.
+
+A role given any upstream tool is also listed `describe_upstreams`, which
+says which servers it reaches and what each was pinned as, without calling
+any of them. The panel's Servers screen is built on it. Nothing to declare.
 
 ## The publishing checklist
 

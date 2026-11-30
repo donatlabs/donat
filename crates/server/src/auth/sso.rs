@@ -201,7 +201,11 @@ pub async fn callback(
     // 3. The row, and the role. A role is only ever one the deployment's
     //    metadata declares, read from the snapshot serving right now.
     let declared = super::declared_roles(&state).await;
-    let is_role = |role: &str| declared.contains(role);
+    // The identity provider's SCIM role is issued only as its access key:
+    // no single sign-on, default or group mapping gives it (ADR
+    // api-surfaces/032).
+    let provisioning = super::scim_role(&state).await;
+    let is_role = |role: &str| declared.contains(role) && provisioning.as_deref() != Some(role);
     let from_provider = claims::provider_role(
         &answer,
         &provider.attributes,

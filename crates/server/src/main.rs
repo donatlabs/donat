@@ -21,7 +21,7 @@
 // with only the binary's reachability, so everything the integration tests
 // reach through the library facade was reported dead here.
 use donat_server::{
-    codegen, connector_webhook, connectors, cron, events, gql, mcp, migrate, processes, rest,
+    codegen, connector_webhook, connectors, cron, events, gql, mcp, migrate, processes, rest, scim,
     state, validate, ws,
 };
 
@@ -167,6 +167,9 @@ enum Command {
     /// Calls that waited for a person's approval: list, forget.
     #[command(subcommand)]
     Approvals(ApprovalsCommand),
+    /// A company's existing MCP servers: pin what a published tool says.
+    #[command(subcommand)]
+    Mcp(McpCommand),
     /// Run an application's `*_test.yaml` files against a fresh stand each.
     Test(TestArgs),
     /// Deploy-time side of the engine's own login: the first users.
@@ -638,6 +641,14 @@ struct ConnectorAuthorizeArgs {
     /// carry one.
     #[arg(long)]
     subject: Option<String>,
+    /// For an `mcp.yaml` upstream held per person: the person this account
+    /// is used for — the value of the upstream's `person` session variable
+    /// in their session. The person signs in at the printed URL themselves.
+    #[arg(long)]
+    holder: Option<String>,
+    /// With `--holder`, in a tenanted deployment: the person's tenant.
+    #[arg(long)]
+    tenant: Option<String>,
     /// Capture the redirect with a one-shot listener on `127.0.0.1:<port>`
     /// instead of pasting it. Never binds a public address.
     #[arg(long)]
@@ -662,9 +673,16 @@ struct CredentialsRevokeArgs {
     instance: String,
     #[arg(long)]
     connector: Option<String>,
-    /// Which provider account to revoke.
+    /// Which provider account to revoke. May be left out with `--holder`: one
+    /// person holds one account.
+    #[arg(long, required_unless_present = "holder")]
+    subject: Option<String>,
+    /// For an `mcp.yaml` upstream held per person: whose credential.
     #[arg(long)]
-    subject: String,
+    holder: Option<String>,
+    /// With `--holder`, in a tenanted deployment: the person's tenant.
+    #[arg(long)]
+    tenant: Option<String>,
     #[arg(long)]
     metadata_dir: Option<PathBuf>,
 }
@@ -988,6 +1006,172 @@ fn read_optional_env(
     }
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum McpCommand {
+    /// List an upstream's tools once, with the deployment's credential, and
+    /// write what each published tool says to `mcp_upstreams/<upstream>.yaml`
+    /// for review. `--check` writes nothing and exits non-zero on drift.
+    Pin {
+        /// The metadata directory whose `mcp.yaml` declares the upstream.
+        #[arg(long)]
+        metadata_dir: std::path::PathBuf,
+        /// The upstream, by its name in `mcp.yaml`.
+        #[arg(long)]
+        upstream: String,
+        #[arg(long)]
+        check: bool,
+        /// For an OAuth2 upstream: the source whose credential store holds
+        /// the token it is listed with. Derived as the engine derives it —
+        /// `credential.oauth2.source`, else the tenanted source, else
+        /// `default` — and checked when given.
+        #[arg(long)]
+        source: Option<String>,
+        /// For an upstream held per person: list it as this person, who has
+        /// connected with `donat connector authorize --holder`.
+        #[arg(long)]
+        holder: Option<String>,
+        /// With `--holder`, in a tenanted deployment: the person's tenant, as
+        /// the tenant registry spells its key.
+        #[arg(long)]
+        tenant: Option<String>,
+    },
+}
+
+async fn run_mcp_command(args: &Args, command: &McpCommand) -> anyhow::Result<()> {
+    let McpCommand::Pin {
+        metadata_dir,
+        upstream,
+        check,
+        source,
+        holder,
+        tenant,
+    } = command;
+    let upstreams = donat_metadata::load_upstreams(metadata_dir)?;
+    let Some(declared) = upstreams
+        .iter()
+        .find(|candidate| &candidate.name == upstream)
+    else {
+        anyhow::bail!("mcp.yaml declares no upstream `{upstream}`");
+    };
+    // An OAuth2 upstream is listed with a stored token, read from the
+    // credential store of `--source`: `mcp.yaml` alone is read here, since
+    // the full metadata needs the pinned catalog this command writes.
+    let authorization = match declared.credential.oauth2() {
+        None => None,
+        Some(_) => {
+            let database_url = resolve_global_database_url(args, &|name| std::env::var(name))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`{upstream}` is listed with a stored OAuth2 token: set DONAT_DATABASE_URL \
+                         to the database its credential is kept in"
+                    )
+                })?;
+            Some(
+                donat_server::credentials::cli::pin_authorization(
+                    &database_url,
+                    metadata_dir,
+                    declared,
+                    source.as_deref(),
+                    &donat_server::credentials::cli::HolderArgs {
+                        holder: holder.clone(),
+                        tenant: tenant.clone(),
+                    },
+                )
+                .await?,
+            )
+        }
+    };
+    let (initialized, listed) =
+        donat_server::mcp_gateway_list_tools(declared, authorization.as_deref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+    let mut tools = Vec::new();
+    for published in &declared.tools {
+        let Some(found) = listed.iter().find(|tool| {
+            tool.get("name").and_then(serde_json::Value::as_str)
+                == Some(published.upstream.as_str())
+        }) else {
+            anyhow::bail!("`{upstream}` has no tool `{}`", published.upstream);
+        };
+        tools.push(donat_metadata::upstreams::PinnedTool {
+            name: published.upstream.clone(),
+            description: found
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            input_schema: found
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "type": "object" })),
+        });
+    }
+    let path = metadata_dir
+        .join(donat_metadata::upstreams::PIN_DIR)
+        .join(format!("{upstream}.yaml"));
+    if *check {
+        let pinned: donat_metadata::upstreams::UpstreamPin =
+            serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+        let mut drift = Vec::new();
+        for tool in &tools {
+            match pinned.tools.iter().find(|old| old.name == tool.name) {
+                None => drift.push(format!("added: {}", tool.name)),
+                Some(old)
+                    if old.description != tool.description
+                        || old.input_schema != tool.input_schema =>
+                {
+                    drift.push(format!("changed: {}", tool.name))
+                }
+                Some(_) => {}
+            }
+        }
+        for old in &pinned.tools {
+            if !tools.iter().any(|tool| tool.name == old.name) {
+                drift.push(format!("removed: {}", old.name));
+            }
+        }
+        if drift.is_empty() {
+            println!("{upstream}: the pinned catalog matches");
+            return Ok(());
+        }
+        for line in &drift {
+            println!("{line}");
+        }
+        anyhow::bail!(
+            "{upstream}: the pinned catalog has drifted; pin it again and review the difference"
+        );
+    }
+    let pin = donat_metadata::upstreams::UpstreamPin {
+        upstream: upstream.clone(),
+        url: declared.url.clone(),
+        pinned_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        protocol_version: initialized
+            .get("protocolVersion")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        server: initialized.get("serverInfo").and_then(|info| {
+            Some(donat_metadata::upstreams::PinnedServer {
+                name: info.get("name")?.as_str()?.to_string(),
+                version: info
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            })
+        }),
+        tools,
+    };
+    std::fs::create_dir_all(path.parent().expect("the pin has a directory"))?;
+    let yaml = serde_yaml::to_string(&pin)?;
+    std::fs::write(
+        &path,
+        format!(
+            "# Written by `donat mcp pin --upstream {upstream}` — review it before committing.\n# A published tool is served with exactly this description and schema until\n# the file is written again.\n{yaml}"
+        ),
+    )?;
+    println!("{}: pinned {} tool(s)", path.display(), pin.tools.len());
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     // A credential whose variable holds a secret reference is read from the
     // store first, before the runtime starts any thread and before anything
@@ -1241,6 +1425,9 @@ async fn run() -> anyhow::Result<()> {
         Some(Command::Approvals(command)) => {
             return run_approvals_command(&args, command).await;
         }
+        Some(Command::Mcp(command)) => {
+            return run_mcp_command(&args, command).await;
+        }
         _ => {}
     }
 
@@ -1327,6 +1514,7 @@ async fn run() -> anyhow::Result<()> {
             tenancy: None,
             iam: None,
             quotas: None,
+            scim: None,
             cubes: Vec::new(),
             knowledge: Default::default(),
         },
@@ -1345,6 +1533,15 @@ async fn run() -> anyhow::Result<()> {
         unauthorized_role,
     } = sessions;
 
+    // A person connecting their own upstream account signs in to the engine
+    // first, and comes back to the engine's own callback (ADR
+    // api-surfaces/033).
+    if let Some(problem) =
+        donat_server::connect::boot_problem(&metadata, auth.as_ref().map(|auth| &auth.config))
+    {
+        anyhow::bail!("{problem}");
+    }
+
     ensure_default_source(&mut metadata);
 
     // Connector configuration is fully validated before this process opens a
@@ -1358,6 +1555,12 @@ async fn run() -> anyhow::Result<()> {
         // that declares `config.oauth2` and cannot use it must not serve.
         registry
             .attach_credentials(&metadata, &database_url)
+            .await?;
+        // And the OAuth2 credentials of `mcp.yaml`'s upstreams (spec 021 §3):
+        // a deployment-held one must be stored before serving; one held per
+        // person needs nobody to have connected yet.
+        registry
+            .attach_upstream_credentials(&metadata, &database_url)
             .await?;
         Arc::new(registry)
     };
@@ -1578,6 +1781,28 @@ async fn run() -> anyhow::Result<()> {
                 );
         }
     }
+    // A person connecting their own account at a company MCP server (ADR
+    // api-surfaces/033). Only where an upstream declares `connect: person`,
+    // which the boot has already held to the engine's own login: elsewhere
+    // these paths are a plain 404, and no route accepts a code.
+    if state.auth.is_some()
+        && donat_server::connect::declared(&state.engine_snapshot().await.metadata)
+    {
+        use donat_server::connect;
+        app = app
+            .route(
+                "/connect/{upstream}",
+                bounded(get(connect::ask)).merge(small(post(connect::start))),
+            )
+            .route(
+                "/connect/{upstream}/callback",
+                bounded(get(connect::callback)),
+            )
+            .route(
+                "/connect/{upstream}/disconnect",
+                small(post(connect::disconnect)),
+            );
+    }
     // Data APIs are mounted only when enabled (deploy-time flag); a disabled
     // surface's routes are simply absent => plain 404.
     // Every request-response surface carries a deadline; the websocket
@@ -1601,6 +1826,9 @@ async fn run() -> anyhow::Result<()> {
     if enabled_apis.rest {
         app = app.route("/api/rest/{*path}", bounded(any(rest::dispatch)));
     }
+    // An identity provider's provisioning (ADR api-surfaces/032). Answered
+    // only where `scim.yaml` is declared, and only to the role it names.
+    app = app.route("/scim/v2/{*path}", bounded(any(scim::dispatch)));
     if enabled_apis.mcp {
         app = app.route(
             "/mcp",
@@ -1818,7 +2046,7 @@ async fn run_tenancy_command(args: &Args, command: &TenancyCommand) -> anyhow::R
 }
 
 async fn run_connector_command(args: &Args, command: &ConnectorCommand) -> anyhow::Result<()> {
-    use donat_server::credentials::cli::{self, ConnectorTarget};
+    use donat_server::credentials::cli::{self, ConnectorTarget, HolderArgs};
 
     fn selection(
         args: &Args,
@@ -1846,6 +2074,10 @@ async fn run_connector_command(args: &Args, command: &ConnectorCommand) -> anyho
                     connector: authorize.connector.clone(),
                 },
                 authorize.subject.as_deref(),
+                &HolderArgs {
+                    holder: authorize.holder.clone(),
+                    tenant: authorize.tenant.clone(),
+                },
                 authorize.listen,
             )
             .await
@@ -1869,7 +2101,11 @@ async fn run_connector_command(args: &Args, command: &ConnectorCommand) -> anyho
                     instance: revoke.instance.clone(),
                     connector: revoke.connector.clone(),
                 },
-                &revoke.subject,
+                revoke.subject.as_deref(),
+                &HolderArgs {
+                    holder: revoke.holder.clone(),
+                    tenant: revoke.tenant.clone(),
+                },
             )
             .await
         }
@@ -2053,12 +2289,25 @@ fn serve_session_problems(metadata_dir: &Path) -> Vec<String> {
     let prefix = "serve would refuse to start";
     match donat_server::session_resolution::SessionResolution::from_env() {
         Err(error) => vec![format!("{prefix}: {error}")],
-        Ok(sessions) => donat_metadata::load_metadata_dir(metadata_dir)
-            .ok()
-            .and_then(|metadata| sessions.refusal_for(&metadata))
-            .map(|problem| format!("{prefix}: {problem}"))
-            .into_iter()
-            .collect(),
+        Ok(sessions) => {
+            let Ok(metadata) = donat_metadata::load_metadata_dir(metadata_dir) else {
+                return Vec::new();
+            };
+            sessions
+                .refusal_for(&metadata)
+                // A person connecting their own upstream account needs the
+                // engine's own login and its own callback (ADR
+                // api-surfaces/033); `serve` refuses without them.
+                .or_else(|| {
+                    donat_server::connect::boot_problem(
+                        &metadata,
+                        sessions.auth.as_ref().map(|auth| &auth.config),
+                    )
+                })
+                .map(|problem| format!("{prefix}: {problem}"))
+                .into_iter()
+                .collect()
+        }
     }
 }
 

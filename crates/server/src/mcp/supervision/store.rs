@@ -163,7 +163,10 @@ update donat.approval_request r
 /// the row, issue time and tenant of a session this engine issued (null for
 /// any other), `$11` `$12` the connection and the access key that session is
 /// (null for a session that is neither), `$13` the most calls one person may
-/// have waiting and, with a serving gate, `$14` the serving statuses.
+/// have waiting, with a serving gate `$14` the serving statuses, and last —
+/// `$14` without a gate, `$15` with one — the reason the person gave, or null.
+/// A request of the same call that waits already keeps the reason it was
+/// first asked with.
 ///
 /// Nothing is written for a tenant the registry does not serve: `c` is then
 /// empty. Nothing is written for a person who already has `$13` calls
@@ -183,10 +186,10 @@ with c as (
 insert into donat.approval_request
        (tool, arguments, call_hash, requester_role, requester_subject, tenant,
         session_json, expires_at, engine_user_id, engine_issued_at, engine_tenant,
-        engine_grant_id, engine_key_id)
+        engine_grant_id, engine_key_id, reason)
 select $4::text, $5::jsonb, sha256(convert_to($5::jsonb::text, 'UTF8')), $1::text, $2::text,
        c.tenant, $6::jsonb, now() + make_interval(days => $7::int),
-       $8::text, $9::bigint, $10::text, $11::text::uuid, $12::text::uuid
+       $8::text, $9::bigint, $10::text, $11::text::uuid, $12::text::uuid, ${reason}::text
   from c
  where {waiting_of_person} < $13::bigint
     or exists (select 1 from donat.approval_request r
@@ -211,6 +214,7 @@ returning id, {expires} as expires_at",
         caller = caller(gate, 3, 14, "    "),
         waiting_of_person = waiting_of_person("c.tenant"),
         expires = utc("expires_at"),
+        reason = if gate.is_some() { 15 } else { 14 },
     )
 }
 
@@ -265,7 +269,8 @@ fn list_mine_statement(gate: Option<&ServingGate>) -> String {
         "\
 select r.id, r.tool, r.arguments, {STATUS} as status,
        {created} as requested_at, {expires} as expires_at, {decided} as decided_at,
-       r.decider_role, r.decider_subject, r.rejection, r.result, r.result_omitted, r.error
+       r.decider_role, r.decider_subject, r.rejection, r.result, r.result_omitted, r.error,
+       r.reason
   from donat.approval_request r, ({caller}) c
  where r.requester_role = $1::text and r.requester_subject = $2::text and r.tenant = c.tenant
    and ($4::uuid is null or r.id = $4::uuid)
@@ -305,7 +310,7 @@ fn decidable(subject: u8, tools: u8, roles: u8) -> String {
 fn list_pending_statement(gate: Option<&ServingGate>) -> String {
     format!(
         "\
-select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject,
+select r.id, r.tool, r.arguments, r.requester_role, r.requester_subject, r.reason,
        {created} as requested_at, {expires} as expires_at,
        (extract(epoch from r.created_at) * 1000000)::bigint as created_us
   from donat.approval_request r, ({caller}) c
@@ -386,6 +391,40 @@ update donat.approval_request
    set status = 'failed', decided_at = now(), decider_role = $2::text,
        decider_subject = $3::text, error = $4::jsonb
  where id = $1::uuid and status = 'pending'";
+
+/// The first of an upstream call's two transactions (spec 021 §6): the claimed
+/// request is decided and marked sent before anything is sent. Parameters:
+/// `$1` id, `$2` the decider's role, `$3` the decider's subject.
+pub(super) const MARK_DISPATCHED: &str = "\
+update donat.approval_request
+   set status = 'dispatched', decided_at = now(), decider_role = $2::text,
+       decider_subject = $3::text
+ where id = $1::uuid and status = 'pending'";
+
+/// The second: what the server answered. `$1` id, `$2` result, `$3` omitted.
+pub(super) const MARK_SENT_EXECUTED: &str = "\
+update donat.approval_request
+   set status = 'executed', result = $2::jsonb, result_omitted = $3::bool
+ where id = $1::uuid and status = 'dispatched'";
+
+/// The second: the server refused. `$1` id, `$2` `{code, message}`.
+pub(super) const MARK_SENT_FAILED: &str = "\
+update donat.approval_request
+   set status = 'failed', error = $2::jsonb
+ where id = $1::uuid and status = 'dispatched'";
+
+/// The second, when nothing was sent: the request waits again. `$1` id.
+pub(super) const MARK_NOT_SENT: &str = "\
+update donat.approval_request
+   set status = 'pending', decided_at = null, decider_role = null, decider_subject = null
+ where id = $1::uuid and status = 'dispatched'";
+
+/// The second, when nothing was sent and the same call waits again already:
+/// this request ends instead. `$1` id.
+pub(super) const MARK_NOT_SENT_EXPIRED: &str = "\
+update donat.approval_request
+   set status = 'expired', decided_at = null, decider_role = null, decider_subject = null
+ where id = $1::uuid and status = 'dispatched'";
 
 #[cfg(test)]
 mod tests {

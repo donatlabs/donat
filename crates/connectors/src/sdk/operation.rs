@@ -1322,6 +1322,15 @@ impl OperationBuilder {
                 "an operation with a no-content success must not declare a required output pointer",
             ));
         }
+        // A no-content answer has no document, so the whole of it is nothing a
+        // field could hold.
+        if !self.no_content_statuses.is_empty()
+            && self.outputs.iter().any(|output| output.pointer.is_empty())
+        {
+            return Err(OperationError::new(
+                "an operation with a no-content success must not take the whole answer (pointer \"\") as an output",
+            ));
+        }
 
         // The effect gate: a class is admitted against the method it was
         // declared for, and the header a class binds its key to is the SDK's
@@ -1349,7 +1358,11 @@ impl OperationBuilder {
                     "an output name is declared more than once",
                 ));
             }
-            validate_json_pointer(&output.pointer)?;
+            // `""` is the whole document (RFC 6901): an answer that is an
+            // array at its top, as some providers give, is one field.
+            if !output.pointer.is_empty() {
+                validate_json_pointer(&output.pointer)?;
+            }
         }
 
         // The declared contracts. Both are derived from what is already above:
@@ -2462,7 +2475,7 @@ mod tests {
 
     #[test]
     fn an_output_pointer_must_be_a_valid_static_json_pointer() {
-        for pointer in ["id", "", "/id/"] {
+        for pointer in ["id", "/id/", "/{id}"] {
             assert!(
                 Operation::get("item.get", "/v1/items")
                     .version("1.0.0")
@@ -2473,6 +2486,29 @@ mod tests {
                 "pointer {pointer} does not build"
             );
         }
+    }
+
+    #[test]
+    fn the_empty_pointer_takes_the_whole_answer() {
+        assert!(
+            Operation::get("item.list", "/v1/items")
+                .version("1.0.0")
+                .success_statuses([StatusCode::OK])
+                .output_pointer("items", "", ValueScalar::String, Required::Yes)
+                .build()
+                .is_ok(),
+            "the empty pointer is the whole document"
+        );
+        assert!(
+            Operation::post("item.create", "/v1/items")
+                .version("1.0.0")
+                .success_statuses([StatusCode::OK, StatusCode::NO_CONTENT])
+                .no_content_statuses([StatusCode::NO_CONTENT])
+                .output_pointer("items", "", ValueScalar::String, Required::No)
+                .build()
+                .is_err(),
+            "a no-content answer has no whole document to take"
+        );
     }
 
     #[test]

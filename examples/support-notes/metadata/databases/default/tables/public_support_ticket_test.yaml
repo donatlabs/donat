@@ -1,0 +1,75 @@
+# Who may read and write a ticket's note. Staff write it and read it; the AI
+# agent reads only the redacted copy, and the raw note is not even a field it
+# can ask for.
+tests:
+  - name: staff write a note, change it, and read it back
+    steps:
+      # Presidio finds nothing in this note and gives it back unchanged.
+      - providers:
+          /analyze: [{ body: [] }, { body: [] }]
+          /anonymize: { text: "Printer on floor 3 is jammed.", items: [] }
+      - as: { role: staff, user: alice }
+      - graphql: |
+          mutation {
+            insert_support_ticket_one(object: { subject: "Printer", note: "Printer on floor 3 is jammed." }) {
+              id subject note created_by
+            }
+          }
+        capture: { ticket_id: /data/insert_support_ticket_one/id }
+        expect:
+          data:
+            insert_support_ticket_one:
+              subject: Printer
+              note: Printer on floor 3 is jammed.
+              created_by: alice
+      - graphql: |
+          mutation {
+            update_support_ticket_by_pk(pk_columns: { id: "${ticket_id}" }, _set: { subject: "Printer, floor 3" }) {
+              subject note
+            }
+          }
+        expect:
+          data:
+            update_support_ticket_by_pk: { subject: "Printer, floor 3", note: Printer on floor 3 is jammed. }
+
+  - name: the agent cannot read the note
+    steps:
+      - providers:
+          /analyze: [{ body: [] }]
+          /anonymize: { text: "Call me back.", items: [] }
+      - as: { role: staff, user: alice }
+      - graphql: |
+          mutation {
+            insert_support_ticket_one(object: { subject: "Callback", note: "Call me back." }) { id }
+          }
+      - as: { role: agent, user: assistant-1 }
+      - graphql: '{ support_ticket { subject note } }'
+        expect:
+          errors:
+            - message: "field 'note' not found in type: 'support_ticket'"
+      # Nor find a ticket by what its note says.
+      - graphql: '{ support_ticket(where: { note: { _like: "%Call%" } }) { subject } }'
+        expect:
+          errors:
+            - message: "field 'note' not found in type: 'support_ticket_bool_exp'"
+
+  - name: the agent cannot write a ticket
+    steps:
+      # The agent is granted no write anywhere, so it has no mutations at all.
+      - as: { role: agent, user: assistant-1 }
+      - graphql: 'mutation { update_support_ticket(where: {}, _set: { note_redacted: "x" }) { affected_rows } }'
+        expect:
+          errors:
+            - message: no mutations exist
+              extensions: { code: validation-failed }
+
+  - name: staff cannot write the redacted note
+    steps:
+      - as: { role: staff, user: alice }
+      - graphql: |
+          mutation {
+            insert_support_ticket_one(object: { subject: "x", note: "y", note_redacted: "z" }) { id }
+          }
+        expect:
+          errors:
+            - message: "@regex note_redacted"

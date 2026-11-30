@@ -39,33 +39,39 @@ pub enum DeclarationError {
     NoScopes {
         instance: String,
     },
+    /// One of the above, about an `mcp.yaml` upstream's `credential.oauth2`
+    /// rather than a connector instance's `config.oauth2`.
+    Upstream(Box<DeclarationError>),
+}
+
+impl DeclarationError {
+    /// The sentence, about `owner` (`connector instance`, `upstream`) and its
+    /// block `block` (`config.oauth2`, `credential.oauth2`).
+    fn render(&self, owner: &str, block: &str) -> String {
+        match self {
+            Self::UnknownInstance { instance } => format!("no {owner} named `{instance}`"),
+            Self::NotOauth2 { instance } => {
+                format!("{owner} `{instance}` declares no `{block}` block")
+            }
+            Self::BadEndpoint { instance, field } => format!(
+                "{owner} `{instance}`: `{block}.{field}` must be an https URL (http is accepted \
+                 only for a loopback host)"
+            ),
+            Self::MissingEnvironment { instance, variable } => {
+                format!("{owner} `{instance}` requires environment variable `{variable}`")
+            }
+            Self::NoScopes { instance } => format!(
+                "{owner} `{instance}`: `{block}.scopes` must not be empty; a credential with no \
+                 declared scopes cannot be verified against what was granted"
+            ),
+            Self::Upstream(inner) => inner.render("upstream", "credential.oauth2"),
+        }
+    }
 }
 
 impl fmt::Display for DeclarationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownInstance { instance } => {
-                write!(formatter, "no connector instance named `{instance}`")
-            }
-            Self::NotOauth2 { instance } => write!(
-                formatter,
-                "connector instance `{instance}` declares no `config.oauth2` block"
-            ),
-            Self::BadEndpoint { instance, field } => write!(
-                formatter,
-                "connector instance `{instance}`: `config.oauth2.{field}` must be an https URL \
-                 (http is accepted only for a loopback host)"
-            ),
-            Self::MissingEnvironment { instance, variable } => write!(
-                formatter,
-                "connector instance `{instance}` requires environment variable `{variable}`"
-            ),
-            Self::NoScopes { instance } => write!(
-                formatter,
-                "connector instance `{instance}`: `config.oauth2.scopes` must not be empty; a \
-                 credential with no declared scopes cannot be verified against what was granted"
-            ),
-        }
+        formatter.write_str(&self.render("connector instance", "config.oauth2"))
     }
 }
 
@@ -85,6 +91,10 @@ pub struct OauthDeclaration {
     pub redirect_uri: String,
     pub scopes: Vec<String>,
     pub refresh_skew: Duration,
+    /// For an upstream held per person (spec 021 §3): the session variable
+    /// that names the person a call is made for. `None` for a connector
+    /// instance and for a deployment-held upstream.
+    pub person: Option<String>,
     client_id: String,
     client_secret: Option<String>,
 }
@@ -113,15 +123,104 @@ impl OauthDeclaration {
         self.client_secret.as_deref()
     }
 
-    /// The row identity for one provider account under this instance.
+    /// The row identity for one provider account the deployment holds under
+    /// this instance.
     pub fn identity(&self, subject: &str) -> CredentialIdentity {
+        self.identity_for(subject, &Holder::Deployment)
+    }
+
+    /// The row identity for one provider account of `holder` under this
+    /// instance.
+    pub fn identity_for(&self, subject: &str, holder: &Holder) -> CredentialIdentity {
+        let (holder_tenant, holder) = holder.columns();
         CredentialIdentity {
             source: self.source.clone(),
             connector: self.connector.clone(),
             instance: self.instance.clone(),
             subject: subject.to_owned(),
             token_origin: self.token_endpoint.clone(),
+            holder_tenant: holder_tenant.to_owned(),
+            holder: holder.to_owned(),
         }
+    }
+
+    /// Whether each person's own account is used, rather than one the
+    /// deployment holds.
+    pub fn per_person(&self) -> bool {
+        self.person.is_some()
+    }
+
+    /// Resolve one `mcp.yaml` upstream's `credential.oauth2`, as connector
+    /// `mcp` and instance = the upstream's name. `source` is the source its
+    /// credential is kept in.
+    pub fn resolve_upstream(
+        metadata: &Metadata,
+        source: &str,
+        upstream: &str,
+        read_env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, DeclarationError> {
+        let declared = metadata
+            .mcp
+            .upstreams
+            .iter()
+            .find(|candidate| candidate.name == upstream)
+            .ok_or_else(|| {
+                DeclarationError::Upstream(Box::new(DeclarationError::UnknownInstance {
+                    instance: upstream.to_owned(),
+                }))
+            })?;
+        Self::for_upstream(source, declared, read_env)
+    }
+
+    /// [`OauthDeclaration::resolve_upstream`] for an upstream already in
+    /// hand — `donat mcp pin` reads `mcp.yaml` alone, before the pinned
+    /// catalog the full metadata needs exists.
+    pub fn for_upstream(
+        source: &str,
+        declared: &donat_metadata::upstreams::McpUpstream,
+        read_env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, DeclarationError> {
+        let upstream = declared.name.as_str();
+        let oauth2 = declared.credential.oauth2().ok_or_else(|| {
+            DeclarationError::Upstream(Box::new(DeclarationError::NotOauth2 {
+                instance: upstream.to_owned(),
+            }))
+        })?;
+        let mut declaration = Self::from_declared(
+            source,
+            upstream,
+            donat_metadata::upstreams::CREDENTIAL_CONNECTOR,
+            &oauth2.as_connector_oauth2(),
+            read_env,
+        )
+        .map_err(|error| DeclarationError::Upstream(Box::new(error)))?;
+        declaration.person = oauth2
+            .per_person()
+            .then(|| oauth2.person_variable().to_owned());
+        Ok(declaration)
+    }
+
+    /// Every OAuth2 upstream in the metadata, each with the source its
+    /// credential is kept in, in declaration order.
+    pub fn resolve_all_upstreams(
+        metadata: &Metadata,
+        read_env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<Self>, DeclarationError> {
+        metadata
+            .mcp
+            .upstreams
+            .iter()
+            .filter_map(|upstream| {
+                let oauth2 = upstream.credential.oauth2()?;
+                let source = donat_metadata::upstreams::credential_source(metadata, oauth2);
+                Some(Self::resolve_upstream(
+                    metadata,
+                    source,
+                    &upstream.name,
+                    read_env,
+                ))
+            })
+            .collect()
     }
 
     /// Resolve one named instance, reading its secrets through `read_env`.
@@ -174,7 +273,17 @@ impl OauthDeclaration {
         oauth2: &ConnectorOauth2,
         read_env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self, DeclarationError> {
-        let instance = declared.name.clone();
+        Self::from_declared(source, &declared.name, &declared.module, oauth2, read_env)
+    }
+
+    fn from_declared(
+        source: &str,
+        instance: &str,
+        connector: &str,
+        oauth2: &ConnectorOauth2,
+        read_env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, DeclarationError> {
+        let instance = instance.to_owned();
         for (field, raw) in [
             ("authorization_endpoint", &oauth2.authorization_endpoint),
             ("token_endpoint", &oauth2.token_endpoint),
@@ -209,7 +318,7 @@ impl OauthDeclaration {
 
         Ok(Self {
             source: source.to_owned(),
-            connector: declared.module.clone(),
+            connector: connector.to_owned(),
             instance,
             authorization_endpoint: oauth2.authorization_endpoint.clone(),
             token_endpoint: oauth2.token_endpoint.clone(),
@@ -220,9 +329,34 @@ impl OauthDeclaration {
                 .refresh_skew_seconds
                 .map(Duration::from_secs)
                 .unwrap_or(DEFAULT_REFRESH_SKEW),
+            person: None,
             client_id,
             client_secret,
         })
+    }
+}
+
+/// Whose account a credential row is: the deployment's, or one person's in
+/// one tenant (spec 021 §3). A holder grants nothing — which tools a role may
+/// call is `permissions:` — it only decides which upstream account a call is
+/// made as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holder {
+    Deployment,
+    Person {
+        /// As the tenant registry spells the key; empty without tenancy.
+        tenant: String,
+        person: String,
+    },
+}
+
+impl Holder {
+    /// `(holder_tenant, holder)` as the columns hold them.
+    pub fn columns(&self) -> (&str, &str) {
+        match self {
+            Holder::Deployment => ("", ""),
+            Holder::Person { tenant, person } => (tenant, person),
+        }
     }
 }
 
@@ -416,6 +550,84 @@ connectors:
             OauthDeclaration::resolve_all(&none, "default", &env)
                 .expect("metadata without OAuth resolves")
                 .is_empty()
+        );
+    }
+
+    fn upstream_metadata(holder: &str) -> Metadata {
+        let mut metadata: Metadata = serde_yaml::from_str("version: 3\n").expect("parses");
+        metadata.mcp = serde_yaml::from_str(&format!(
+            r#"
+upstreams:
+  - name: jira
+    url: https://mcp.example.com/mcp
+    transport: streamable_http
+    credential:
+      oauth2:
+        holder: {holder}
+        authorization_endpoint: https://provider.example/oauth/authorize
+        token_endpoint: https://provider.example/oauth/token
+        redirect_uri: https://deploy.example/callback
+        client_id: {{ value_from_env: ACME_CLIENT_ID }}
+        scopes: [read]
+    tools:
+      - {{ upstream: search, name: jira_search, permissions: [staff] }}
+"#
+        ))
+        .expect("mcp.yaml parses");
+        metadata
+    }
+
+    #[test]
+    fn an_upstream_resolves_as_connector_mcp_and_says_whose_account_it_uses() {
+        let person = upstream_metadata("person");
+        let declaration = OauthDeclaration::resolve_upstream(&person, "default", "jira", &env)
+            .expect("the upstream resolves");
+        assert_eq!(declaration.connector, "mcp");
+        assert_eq!(declaration.instance, "jira");
+        assert_eq!(declaration.person.as_deref(), Some("X-Donat-User-Id"));
+        let holder = Holder::Person {
+            tenant: "acme".to_owned(),
+            person: "alice".to_owned(),
+        };
+        let identity = declaration.identity_for("acct_1", &holder);
+        assert_eq!(
+            (identity.holder_tenant.as_str(), identity.holder.as_str()),
+            ("acme", "alice")
+        );
+        assert!(!declaration.identity("acct_1").is_held_by_a_person());
+
+        let deployment = upstream_metadata("deployment");
+        let all = OauthDeclaration::resolve_all_upstreams(&deployment, &env)
+            .expect("the upstreams resolve");
+        assert_eq!(all.len(), 1);
+        assert!(!all[0].per_person());
+        assert_eq!(all[0].source, "default");
+    }
+
+    #[test]
+    fn an_upstream_refusal_names_the_upstream_and_its_credential_block() {
+        let metadata = upstream_metadata("person");
+        let error = OauthDeclaration::resolve_upstream(&metadata, "default", "jira", &|_| None)
+            .expect_err("a missing client id must fail");
+        assert_eq!(
+            error.to_string(),
+            "upstream `jira` requires environment variable `ACME_CLIENT_ID`"
+        );
+        let error = OauthDeclaration::resolve_upstream(&metadata, "default", "wiki", &env)
+            .expect_err("an unknown upstream must fail");
+        assert_eq!(error.to_string(), "no upstream named `wiki`");
+        let mut plain = upstream_metadata("person");
+        if let donat_metadata::upstreams::UpstreamCredential::Oauth2(credential) =
+            &mut plain.mcp.upstreams[0].credential
+        {
+            credential.oauth2.token_endpoint = "http://provider.example/token".to_owned();
+        }
+        assert_eq!(
+            OauthDeclaration::resolve_upstream(&plain, "default", "jira", &env)
+                .expect_err("a cleartext endpoint must fail")
+                .to_string(),
+            "upstream `jira`: `credential.oauth2.token_endpoint` must be an https URL (http is \
+             accepted only for a loopback host)"
         );
     }
 }

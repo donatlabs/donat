@@ -7,6 +7,7 @@ import {
   ClockIcon,
   HourglassIcon,
   InboxIcon,
+  SendIcon,
   ShieldCheckIcon,
   TimerOffIcon,
   XIcon,
@@ -78,13 +79,15 @@ interface PendingCall {
   requested_at: string;
   expires_at: string;
   condition?: string | null;
+  /** Why the person asked, in their own words, when their client asked them. */
+  reason?: string;
 }
 
 interface MyCall {
   id: string;
   tool: string;
   arguments: Record<string, unknown>;
-  status: 'pending' | 'executed' | 'rejected' | 'failed' | 'expired';
+  status: 'pending' | 'dispatched' | 'executed' | 'rejected' | 'failed' | 'expired';
   requested_at: string;
   expires_at: string;
   decided_at?: string | null;
@@ -94,11 +97,14 @@ interface MyCall {
   /** The call ran, and what it returned was too large for the engine to keep. */
   result_omitted?: boolean;
   error?: unknown;
+  /** Why the person asked, when their client asked them. */
+  reason?: string;
 }
 
 /** What became of a request, as the person who asked reads it. */
 export const STATUS: Record<MyCall['status'], { label: string; tone: StatusTone; icon: LucideIcon }> = {
   pending: { label: 'Waiting', tone: 'waiting', icon: HourglassIcon },
+  dispatched: { label: 'Sent', tone: 'neutral', icon: SendIcon },
   executed: { label: 'Approved', tone: 'positive', icon: CheckIcon },
   rejected: { label: 'Rejected', tone: 'negative', icon: XIcon },
   failed: { label: 'Failed', tone: 'negative', icon: CircleAlertIcon },
@@ -286,6 +292,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
                         <ToolName name={call.tool} />
                       </span>
                       <ArgumentChips args={call.arguments} />
+                      <Reason reason={call.reason} />
                     </div>
                   </TableCell>
                   <TableCell>
@@ -311,6 +318,7 @@ function Inbox({ canApprove, canReject }: { canApprove: boolean; canReject: bool
               <span className="text-xs text-muted-foreground tabular-nums">until {formatWhen(call.expires_at)}</span>
             </div>
             <ArgumentChips args={call.arguments} />
+            <Reason reason={call.reason} />
             {call.condition ? <p className="text-sm text-pretty text-muted-foreground">{call.condition}</p> : null}
             <div className="flex items-center justify-between gap-3">
               <Requester who={call.requested_by} at={call.requested_at} />
@@ -615,6 +623,7 @@ function MyRequests(): ReactElement {
                       <time className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatWhen(call.requested_at)}</time>
                     </div>
                     <ArgumentChips args={call.arguments} />
+                    <Reason reason={call.reason} />
                     <Outcome call={call} />
                   </div>
                 </li>
@@ -627,10 +636,34 @@ function MyRequests(): ReactElement {
   );
 }
 
+/**
+ * Why the person asked, as they said it when their client asked them to
+ * confirm the call (spec 017). It is what their client sent, shown as data:
+ * a client that answers for its user could have written it.
+ */
+function Reason({ reason }: { reason?: string }): ReactElement | null {
+  if (!reason) return null;
+  return (
+    <p className="text-sm text-pretty whitespace-pre-line" data-testid="approval-reason">
+      <span className="text-muted-foreground">Reason: </span>
+      {reason}
+    </p>
+  );
+}
+
 function Outcome({ call }: { call: MyCall }): ReactElement | null {
   const by = call.decided_by?.role;
   if (call.status === 'pending') {
     return <p className="text-xs text-muted-foreground">Waits for a decision until {formatWhen(call.expires_at)}.</p>;
+  }
+  if (call.status === 'dispatched') {
+    // Approved and sent to a company MCP server, with no answer recorded: it
+    // will not be sent again (at most once).
+    return (
+      <p className="text-xs text-pretty text-muted-foreground" data-testid="approval-dispatched">
+        Approved{by ? ` by ${by}` : ''} and sent; no answer was recorded, and it will not be sent again.
+      </p>
+    );
   }
   if (call.status === 'rejected') {
     return (

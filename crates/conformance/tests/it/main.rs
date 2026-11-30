@@ -34,10 +34,12 @@
 //! pass by never running.
 
 mod actions;
+mod agent_facts;
 mod agg_relay_introspection;
 mod auth_env;
 mod auth_keys;
 mod auth_login;
+mod column_masks;
 mod commands;
 mod connectors;
 mod cron_triggers;
@@ -50,7 +52,11 @@ mod invoke_triggers;
 mod jwk;
 mod jwt;
 mod jwt_claims_map;
+mod mcp_clarify;
 mod mcp_context;
+mod mcp_gateway;
+mod mcp_gateway_connect;
+mod mcp_gateway_oauth;
 mod mcp_journal;
 mod mcp_metrics;
 mod mcp_oauth;
@@ -68,6 +74,7 @@ mod remote_schemas;
 mod rest_endpoints;
 mod roles_inheritance;
 mod rules;
+mod scim;
 mod secret_store;
 mod security;
 mod sso_login;

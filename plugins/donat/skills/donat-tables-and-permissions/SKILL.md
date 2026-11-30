@@ -278,6 +278,40 @@ runs as. If it is unset, such a request is rejected with
 8. A test that the *wrong* role sees nothing — a permission is only proven by
    the request it refuses.
 
+## Showing part of a value: `masks`
+
+When someone says "support may see the last four digits of the card, not the
+number", mask the column for that role instead of hiding it:
+
+```yaml
+select_permissions:
+  - role: support
+    permission:
+      columns: [id, customer_id, card_number, email]
+      filter: {}
+      masks:
+        card_number: last4      # ••••1234
+        email: email_domain     # •••@example.com
+```
+
+The masks are `last4`, `email_domain`, `hash` (equal values look equal) and
+`redact`. Each is computed by Postgres, so the raw value never leaves the
+database. The role then cannot filter, sort, `distinct_on` or aggregate by
+that column, because any of them would leak the value; the column disappears
+from its `where` and `order_by`. Mask only text columns, and only columns the
+permission's `columns` grant: anything else is refused at load.
+
+
+**Free text is not a column mask.** A note, a comment or a message may hold a
+name, a phone number or an address anywhere in it; no mask can find them.
+Redact it with Microsoft Presidio, an HTTP service the deployment runs,
+called by two declared connectors (`/analyze`, then `/anonymize` with what
+the analyzer found) in a process started when the text is written, which
+stores the redacted copy in its own column. Grant the agent's role the
+redacted column and never the original. `examples/support-notes` is the
+whole pattern, tests included — never a script and never a redaction in the
+client.
+
 ## Files to read
 
 - [`examples/petshop/metadata/databases/default/tables/public_cart_line.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/metadata/databases/default/tables/public_cart_line.yaml) —

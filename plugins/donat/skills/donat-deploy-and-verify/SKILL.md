@@ -95,7 +95,16 @@ The ones that shape behaviour rather than merely point at things:
 | `DONAT_LOG_FORMAT` | structured logging |
 
 Secrets referenced from metadata (`value_from_env:`) are read from the same
-environment. Never put a credential in a metadata file.
+environment. Never put a credential in a metadata file. Where the company
+keeps secrets in a store, the variable's **value** is a reference and the
+declaration does not change: `vault://<mount>/<path>#<key>` (HashiCorp
+Vault), `awssm://<secret-name-or-ARN>#<key>` (AWS Secrets Manager),
+`azkv://<vault>/<secret>#<key>` (Azure Key Vault) or
+`gcpsm://projects/<p>/secrets/<s>#<key>` (Google Secret Manager), each signed
+in with the credentials the cloud's own environment provides (IRSA or Pod
+Identity, AKS workload identity, GKE workload identity). The engine reads
+them once at start-up; one it cannot read stops the start, naming the
+variable.
 
 The first person of a deployment that uses the engine's login is created at
 deploy time, beside `migrate`, not over HTTP:
@@ -235,7 +244,10 @@ constraint, or, rarely, a Rust test in `crates/server/tests` that says why it
 could not be data.
 
 `await` polls the journal, never the clock; a failure prints the durable
-process state and names the engine log. One wire detail: a connector
+process state and names the engine log. `terminal` waits until no instance of
+the process is running — a record changed twice starts two — and `expect`
+matches one of them; `held` takes a `count` when more than one request must be
+parked before the test goes on. One wire detail: a connector
 percent-encodes every non-alphanumeric byte of a path slot, so a uuid's
 hyphens travel as `%2D` — a `calls` path built from a captured id needs
 `SELECT replace('${id}', '-', '%2D')` first. A whole-string `${name}` keeps the
@@ -266,7 +278,9 @@ For what an agent stores (`mcp_test.yaml`, beside an `mcp.yaml` that declares
   to a tool the role holds that writes (an insert, an update, a saved
   mutation, an action) — a `sql:` step on `donat.stored_query` after the
   refusals,
-- a role the block does not name cannot call `store_query`.
+- a role the block does not name cannot call `store_query`,
+- a fact `remember_fact` keeps is recalled by the same person and not by
+  another, and a newer one on the same topic replaces it.
 
 Store one accepted call first in each refusal case: without it the refusals
 pass on a deployment that never declared the block.
