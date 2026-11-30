@@ -401,14 +401,14 @@ fn every_provisioning_call_is_journalled() {
 
 /// The journal, woken by each statement that writes to it (the way the
 /// journal's own suite waits).
-struct Watch {
+pub(crate) struct Watch {
     db: postgres::Client,
 }
 
-type Row = (String, String, String, String);
+pub(crate) type Row = (String, String, String, String);
 
 impl Watch {
-    fn new(s: &Running) -> Self {
+    pub(crate) fn new(s: &Running) -> Self {
         let mut db = postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect");
         db.batch_execute(
             "CREATE OR REPLACE FUNCTION public.scim_call_log_changed() RETURNS trigger
@@ -428,7 +428,7 @@ impl Watch {
 
     /// Every journalled call, once there are at least `count`.
     #[track_caller]
-    fn journalled(&mut self, count: usize) -> Vec<Row> {
+    pub(crate) fn journalled(&mut self, count: usize) -> Vec<Row> {
         use postgres::fallible_iterator::FallibleIterator;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {

@@ -23,7 +23,7 @@ import type { StandResource } from './types';
  */
 
 /** GraphQL roots of the two tables, as the engine's default naming gives them. */
-const USERS_TABLE = 'donat_auth_user';
+export const USERS_TABLE = 'donat_auth_user';
 const INVITATIONS_TABLE = 'donat_auth_invitation';
 
 /**

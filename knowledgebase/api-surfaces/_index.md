@@ -113,6 +113,9 @@ separate branches and merge independently).
   no argument or result, why the writer is a bounded queue flushed by a
   drainable loop and not the call's own transaction, why `own` and `shared`
   are declared, and why totals are one statement with no rollups
+- [[decisions/035-a-scim-group-is-a-declared-role-and-the-group-a-person-joined-last-wins]]
+  — why a SCIM group is a role `scim.yaml` declares, why a person is in at
+  most one and the last change wins, and why leaving gives `default_role`
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 

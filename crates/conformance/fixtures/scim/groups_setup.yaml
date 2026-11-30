@@ -1,0 +1,80 @@
+# The deployment the SCIM Groups cases run against (ADR api-surfaces/035).
+# `provisioner` — the role `scim.yaml` names — may write `user_role`, and
+# every one of its permissions is bounded to the people it manages, the way
+# the default deployment bounds them: never an operator's row, never another
+# provider's, and never a role it may not give. `engineer` and `designer` are
+# the roles the declared groups give; `employee` is the default role a person
+# leaving a group goes back to. Each of them reads only their own row, which
+# is how a case sees whether a session still stands.
+type: bulk
+args:
+
+- type: track_table
+  args:
+    schema: donat
+    name: auth_user
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_id, user_email, user_alias, user_role, blocked, created_at, updated_at]
+      filter: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+      allow_aggregations: true
+
+- type: create_insert_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_email, user_alias, user_role, blocked]
+      check: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+
+- type: create_update_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      columns: [user_email, user_alias, user_role, blocked]
+      filter: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+      check: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+
+- type: create_delete_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: provisioner
+    permission:
+      filter: { _or: [ { user_role: { _is_null: true } }, { user_role: { _nin: [operator, provisioner] } } ] }
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: operator
+    permission:
+      columns: [user_id, user_email, user_alias, user_role, blocked, created_at, updated_at]
+      filter: {}
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: employee
+    permission:
+      columns: [user_id, user_alias]
+      filter: { user_id: { _eq: X-Donat-User-Id } }
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: engineer
+    permission:
+      columns: [user_id, user_alias]
+      filter: { user_id: { _eq: X-Donat-User-Id } }
+
+- type: create_select_permission
+  args:
+    table: { schema: donat, name: auth_user }
+    role: designer
+    permission:
+      columns: [user_id, user_alias]
+      filter: { user_id: { _eq: X-Donat-User-Id } }

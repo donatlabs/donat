@@ -40,7 +40,7 @@ left of it:
 | 8. Telemetry | #89: metrics on a port of their own, scraped by Prometheus, Datadog and an OpenTelemetry Collector | trace export |
 | 9. Helm and Terraform | #81 | — |
 | 10. Company MCP servers | #92: published tool by tool, pinned; #98: the Servers screen; #104: a call may wait for approval, sent at most once; #105: each person's own OAuth2 account (`holder: person`); a person connects their own account (`connect: person`, [[api-surfaces/decisions/033-a-person-connects-their-own-account-at-a-company-mcp-server-and-nobody-elses]]) | approval of a call made with a person's account |
-| 11. SCIM, signed images | #87: signed images and an SBOM; #97: SCIM users as one declared role | SCIM groups |
+| 11. SCIM, signed images | #87: signed images and an SBOM; #97: SCIM users as one declared role; SCIM groups as declared roles, the last change wins ([[api-surfaces/decisions/035-a-scim-group-is-a-declared-role-and-the-group-a-person-joined-last-wins]]) | — |
 | 12. Facts | #94: an agent remembers facts for its person, a newer one closes the older | — |
 
 `plans/004-advertised-not-built.md` keeps the features the README and the site
