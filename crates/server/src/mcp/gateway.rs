@@ -177,6 +177,96 @@ pub(crate) fn describe(metadata: &donat_metadata::Metadata, role: &str) -> Json 
     json!({ "upstreams": upstreams })
 }
 
+/// What sending an approved call came to (spec 021 §6).
+pub(crate) enum Dispatch {
+    /// The server answered; its result, relayed as a live call's is, or
+    /// nothing when it was larger than the deployment keeps.
+    Answered(Option<Json>),
+    /// The server answered with a refusal: `{code, message}`.
+    Refused(Json),
+    /// Nothing was sent; the sentence says why.
+    NotSent(String),
+    /// Sent, and no answer came: whether it was made is unknown.
+    Unknown(String),
+}
+
+impl Dispatch {
+    /// One word for a log line.
+    pub(crate) fn word(&self) -> &'static str {
+        match self {
+            Dispatch::Answered(_) => "answered",
+            Dispatch::Refused(_) => "refused",
+            Dispatch::NotSent(_) => "not-sent",
+            Dispatch::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// The first argument the pinned schema of the upstream tool `name` requires
+/// and `arguments` lacks.
+pub(crate) fn missing_required(
+    metadata: &donat_metadata::Metadata,
+    name: &str,
+    arguments: &JsonMap<String, Json>,
+) -> Option<String> {
+    let (upstream, tool) = find(&metadata.mcp.upstreams, name)?;
+    let pinned = upstream.pinned(&tool.upstream)?;
+    pinned
+        .input_schema
+        .get("required")
+        .and_then(Json::as_array)?
+        .iter()
+        .filter_map(Json::as_str)
+        .find(|key| !arguments.contains_key(*key))
+        .map(str::to_string)
+}
+
+/// Send an approved call of the upstream tool `name` with `arguments`, with
+/// the deployment's credential, as a live call is sent.
+pub(crate) async fn dispatch(
+    metadata: &donat_metadata::Metadata,
+    name: &str,
+    arguments: Json,
+) -> Dispatch {
+    let Some((upstream, tool)) = find(&metadata.mcp.upstreams, name) else {
+        return Dispatch::NotSent(format!("tool `{name}` is no longer published"));
+    };
+    // Load refuses `approval` on an OAuth2 upstream; one reached here from an
+    // older request is not sent with no credential.
+    if upstream.credential.oauth2().is_some() {
+        return Dispatch::NotSent(format!(
+            "`{}` is called with an OAuth2 account, and an approved call to it is not sent",
+            upstream.name
+        ));
+    }
+    match make(upstream, tool, arguments).await {
+        // Made, and too large to keep: made all the same.
+        Ok(result) if json_encoded_len(&result) > upstream.max_result_bytes as usize => {
+            Dispatch::Answered(None)
+        }
+        Ok(result) => Dispatch::Answered(Some(result)),
+        // Before the call — a permit, the credential, the handshake — or no
+        // connection for it: nothing of the call was sent.
+        Err((Phase::Before, fault)) | Err((Phase::Call, fault @ Fault::Unreachable)) => {
+            Dispatch::NotSent(answer(upstream, &tool.name, fault).0)
+        }
+        // The server said no: the call was not made.
+        Err((
+            Phase::Call,
+            fault @ (Fault::ToolError(_)
+            | Fault::Rpc(..)
+            | Fault::CredentialRefused
+            | Fault::Limited
+            | Fault::Redirect),
+        )) => {
+            let (message, code) = answer(upstream, &tool.name, fault);
+            Dispatch::Refused(json!({ "code": code, "message": message }))
+        }
+        // Sent, and no answer that says what happened.
+        Err((Phase::Call, fault)) => Dispatch::Unknown(answer(upstream, &tool.name, fault).0),
+    }
+}
+
 /// The semaphore of each upstream, per replica.
 fn semaphore(upstream: &McpUpstream) -> Arc<tokio::sync::Semaphore> {
     static SEMAPHORES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
@@ -205,6 +295,9 @@ pub enum Fault {
     Timeout,
     /// Nothing was sent: connect, DNS or TLS.
     Unreachable,
+    /// Connected, and the exchange broke off before an answer: the request
+    /// may have arrived.
+    Interrupted,
     /// HTTP 429.
     Limited,
     /// HTTP 5xx.
@@ -262,6 +355,12 @@ pub fn answer(upstream: &McpUpstream, tool: &str, fault: Fault) -> (String, &'st
         Fault::Unreachable => (
             format!("`{name}` could not be reached. Nothing was sent."),
             "unavailable",
+        ),
+        Fault::Interrupted => (
+            format!(
+                "`{name}` stopped answering before it said what happened; the call may have been made."
+            ),
+            "upstream-interrupted",
         ),
         Fault::Limited => (
             format!("`{name}` is limiting requests; try again later."),
@@ -415,8 +514,13 @@ impl<'a> Client<'a> {
         let response = request.json(&body).send().await.map_err(|error| {
             if error.is_timeout() {
                 Fault::Timeout
-            } else {
+            } else if error.is_connect() {
+                // No connection, so no request: nothing was sent.
                 Fault::Unreachable
+            } else {
+                // Connected, and the exchange broke off: the request may have
+                // arrived.
+                Fault::Interrupted
             }
         })?;
         let status = response.status();
@@ -575,6 +679,7 @@ pub fn relayed(upstream: &str, result: &Json) -> Result<Json, Fault> {
 pub(crate) async fn call(
     state: &SharedState,
     session: &Session,
+    headers: &axum::http::HeaderMap,
     name: &str,
     params: &Json,
 ) -> Option<Json> {
@@ -623,8 +728,15 @@ pub(crate) async fn call(
             None,
         ));
     }
+    // A call `approval:` holds for a second person is kept, not sent: it is
+    // sent once, when approved (spec 021 §6).
+    if let Some(result) = super::supervision::hold(state, session, headers, name, params).await {
+        return Some(result);
+    }
     let outcome = match upstream.credential.oauth2() {
-        None => make(&upstream, &tool, arguments).await,
+        None => make(&upstream, &tool, arguments)
+            .await
+            .map_err(|(_, fault)| fault),
         Some(_) => make_with_token(state, session, upstream.clone(), &tool, arguments).await,
     };
     Some(match outcome {
@@ -652,16 +764,25 @@ fn find<'a>(
     })
 }
 
+/// Where a call failed: before the tool's call was sent (a permit, the
+/// credential, the handshake), or in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Before,
+    Call,
+}
+
 async fn make(
     upstream: &McpUpstream,
     tool: &McpUpstreamTool,
     arguments: Json,
-) -> Result<Json, Fault> {
+) -> Result<Json, (Phase, Fault)> {
+    let before = |fault| (Phase::Before, fault);
     let permit = semaphore(upstream)
         .try_acquire_owned()
-        .map_err(|_| Fault::Busy(upstream.max_concurrent))?;
+        .map_err(|_| before(Fault::Busy(upstream.max_concurrent)))?;
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let auth = header_auth(upstream, &env)?;
+    let auth = header_auth(upstream, &env).map_err(before)?;
     let result = session_call(
         upstream,
         auth.as_ref()
@@ -671,19 +792,21 @@ async fn make(
     )
     .await?;
     drop(permit);
-    relayed(&upstream.name, &result)
+    relayed(&upstream.name, &result).map_err(|fault| (Phase::Call, fault))
 }
 
 /// `initialize`, `notifications/initialized` and `tools/call` in one fresh
-/// session, with `auth` the one credential header sent.
+/// session, with `auth` the one credential header sent. A fault says whether
+/// it came before the call was sent or in it.
 async fn session_call(
     upstream: &McpUpstream,
     auth: Option<(&str, &str)>,
     tool: &str,
     arguments: Json,
-) -> Result<Json, Fault> {
-    let mut client = Client::new(upstream, auth)?;
-    client.initialize().await?;
+) -> Result<Json, (Phase, Fault)> {
+    let before = |fault| (Phase::Before, fault);
+    let mut client = Client::new(upstream, auth).map_err(before)?;
+    client.initialize().await.map_err(before)?;
     client
         .send(
             "tools/call",
@@ -691,6 +814,7 @@ async fn session_call(
             false,
         )
         .await
+        .map_err(|fault| (Phase::Call, fault))
 }
 
 /// The holder of an OAuth2 upstream's credential for this call: the
@@ -790,7 +914,8 @@ async fn make_with_token(
                     &tool,
                     arguments,
                 )
-                .await;
+                .await
+                .map_err(|(_, fault)| fault);
                 Ok(match called {
                     // The upstream refused the token: refresh once, replay once.
                     Err(Fault::CredentialRefused) if pass == 0 => Attempt::Unauthorized,

@@ -571,8 +571,8 @@ fn migrations_before_approval_requests() -> &'static Path {
             std::fs::copy(&path, dir.join(name)).expect("copy a migration");
         }
         assert_eq!(
-            left_out, 4,
-            "one migration creates donat.approval_request and three extend it"
+            left_out, 5,
+            "one migration creates donat.approval_request and four extend it"
         );
         dir
     })
@@ -2167,7 +2167,7 @@ fn list_my_calls_refusals_say_why() {
     assert_eq!(message("clerk", json!({ "id": 7 })), "id must be a UUID");
     assert_eq!(
         message("clerk", json!({ "status": "done" })),
-        "status must be one of pending, executed, rejected, failed, expired"
+        "status must be one of pending, dispatched, executed, rejected, failed, expired"
     );
     for limit in [json!(0), json!(201), json!(1.5), json!("10")] {
         assert_eq!(
@@ -4830,6 +4830,24 @@ fn a_client_that_can_ask_has_the_person_confirm_before_a_request_is_kept() {
     );
     assert_eq!(made["resultType"], json!("complete"), "{made}");
     assert_eq!(made["isError"], json!(false), "{made}");
+}
+
+#[test]
+fn a_supervised_tool_is_never_asked_for_a_missing_argument() {
+    // Two questions in a row would need state the engine does not issue: a
+    // supervised call missing an argument is refused as it always was.
+    let s = served("mcp_supervision_no_clarify");
+    let result = call_modern(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2 }),
+        json!({ "elicitation": { "form": {} } }),
+        None,
+    );
+    assert!(result.get("inputRequests").is_none(), "{result}");
+    assert_eq!(result["isError"], json!(true), "{result}");
 }
 
 #[test]

@@ -28,7 +28,14 @@ const DEFAULT_LIMIT: i64 = 50;
 /// The most calls one list returns.
 const MAX_LIMIT: i64 = 200;
 /// What a request's status can be, in the order the tools name them.
-const STATUSES: [&str; 5] = ["pending", "executed", "rejected", "failed", "expired"];
+const STATUSES: [&str; 6] = [
+    "pending",
+    "dispatched",
+    "executed",
+    "rejected",
+    "failed",
+    "expired",
+];
 /// The longest reason a rejection gives, in bytes.
 const MAX_REASON_BYTES: usize = 512;
 /// What an approver tool tells a role no `approval.by` admits, and a
@@ -40,7 +47,7 @@ const NOT_AVAILABLE: &str = "tool is not available for this role";
 pub(crate) fn list_my_calls_def() -> Json {
     json!({
         "name": LIST_MY_CALLS,
-        "description": "List the calls you made that had to wait for a person's approval, newest first, with what became of each: pending (waiting), executed (approved and made; `result` is what it returned), rejected (`rejection` says why), failed (approved, and refused when it ran; `error` says why) or expired (nobody decided within 7 days; it was not made). Give `id` to see one call. Only your own calls are listed. Returns {\"calls\": [...]}.",
+        "description": "List the calls you made that had to wait for a person's approval, newest first, with what became of each: pending (waiting), executed (approved and made; `result` is what it returned), rejected (`rejection` says why), failed (approved, and refused when it ran; `error` says why), expired (nobody decided within 7 days; it was not made) or dispatched (approved and sent to a company's MCP server, with no answer recorded; it will not be sent again). Give `id` to see one call. Only your own calls are listed. Returns {\"calls\": [...]}.",
         "annotations": {
             "title": "List My Calls",
             "readOnlyHint": true,

@@ -46,5 +46,8 @@ only when present, so existing answers stay identical. Nothing is declared.
 People using a current client confirm what their agent sends for approval,
 and managers see why. A client that answers "accept" without showing the
 question gives no more assurance than before. That is the client's contract,
-and the request is still decided by a second person. Clarifying a missing
-argument and URL mode for credentials are later slices (spec 017 §5).
+and the request is still decided by a second person. **Slice 2 (2026-11-30):** a published saved query called without a
+required variable asks the person for it the same way, under `arguments`, for
+tools with no `approval:` only. Two questions in a row would need state the
+engine does not issue, so a supervised tool's missing argument stays a
+refusal (spec 017 §5). URL mode for credentials remains a later slice.

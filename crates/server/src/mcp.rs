@@ -34,6 +34,7 @@ use donat_schema::Session;
 
 use crate::{gql, state::SharedState};
 
+mod clarify;
 mod context;
 pub(crate) mod gateway;
 mod journal;
@@ -2544,7 +2545,11 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         }
     }
     // Then the tools of a company's MCP servers, as they were pinned.
-    tools.extend(gateway::tool_defs(metadata, &session.role));
+    for mut definition in gateway::tool_defs(metadata, &session.role) {
+        let name = definition["name"].as_str().unwrap_or_default().to_string();
+        supervised_description(&engine, &name, &mut definition);
+        tools.push(definition);
+    }
     tools.extend(gateway::describe_def(metadata, &session.role));
     Json::Array(tools)
 }
@@ -2981,7 +2986,7 @@ async fn call_configured_tool(
         return result;
     }
     // A tool of a company's MCP server, called by the engine as a client.
-    if let Some(result) = gateway::call(state, session, name, params).await {
+    if let Some(result) = gateway::call(state, session, headers, name, params).await {
         return result;
     }
     // What an agent stores is kept in the database. The context tool that
@@ -3034,6 +3039,41 @@ async fn call_configured_tool(
             Err(msg) => return tool_err(msg, None),
         };
         if let Some(source) = tool.source.saved_query {
+            // A required argument the agent left out is asked of the person,
+            // when their client can ask and the tool is not supervised
+            // (spec 017 §5).
+            let (query, supervised) = {
+                let engine = state.engine.read().await;
+                (
+                    saved_query_text(&engine.metadata, &source).map(str::to_owned),
+                    engine
+                        .mcp_supervision
+                        .tool(&tool.name)
+                        .is_some_and(|supervised| supervised.approval.is_some()),
+                )
+            };
+            let args = match query {
+                Some(query) if !supervised => {
+                    match clarify::clarify(&tool.name, &query, &tool.arguments, args) {
+                        // The person's answers are held to the bound the
+                        // agent's arguments are.
+                        clarify::Clarification::Proceed(args)
+                            if json_encoded_len(&args) > MCP_MAX_ARGUMENT_BYTES =>
+                        {
+                            return tool_err(
+                                format!(
+                                    "'arguments' JSON must be at most {MCP_MAX_ARGUMENT_BYTES} bytes"
+                                ),
+                                None,
+                            );
+                        }
+                        clarify::Clarification::Proceed(args) => args,
+                        clarify::Clarification::Ask(result)
+                        | clarify::Clarification::Declined(result) => return result,
+                    }
+                }
+                _ => args,
+            };
             // A call `approval:` holds for a person is kept, not made.
             if let Some(result) =
                 supervision::hold(state, session, headers, &tool.name, params).await
