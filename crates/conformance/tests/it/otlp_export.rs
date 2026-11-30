@@ -3,12 +3,13 @@
 //!
 //! The collector is a recording stub: every push the engine makes is kept
 //! with its path, headers and JSON body. The cases wait on the push itself —
-//! polling what the stub holds against a deadline — never on a fixed sleep.
+//! the stub wakes the test on each delivery, and a deadline bounds a push that
+//! never comes — or on the engine's exit, never on a clock.
 
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use donat_conformance::cron_webhook::{self, CronWebhook, Received};
+use donat_conformance::cron_webhook::{self, Received};
 use donat_conformance::{Suite, engine_binary};
 use serde_json::{Value as Json, json};
 
@@ -30,31 +31,16 @@ fn free_port() -> u16 {
         .expect("a free port")
 }
 
-/// Poll `check` until it answers, or fail after `within` naming `what`.
-#[track_caller]
-fn wait_for<T>(what: &str, within: Duration, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + within;
-    loop {
-        if let Some(found) = check() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+/// How long a push may take to arrive: a tick is one second.
+const WITHIN: Duration = Duration::from_secs(30);
+
+fn pushes<'a>(received: &'a [Received], path: &'a str) -> impl Iterator<Item = &'a Received> {
+    received.iter().filter(move |push| push.path == path)
 }
 
-fn pushes(collector: &CronWebhook, path: &str) -> Vec<Received> {
-    collector
-        .received()
-        .into_iter()
-        .filter(|push| push.path == path)
-        .collect()
-}
-
-/// Every span the collector has received so far.
-fn spans(collector: &CronWebhook) -> Vec<Json> {
-    pushes(collector, "/v1/traces")
-        .iter()
+/// Every span among `received`.
+fn spans(received: &[Received]) -> Vec<Json> {
+    pushes(received, "/v1/traces")
         .flat_map(|push| {
             push.body["resourceSpans"]
                 .as_array()
@@ -79,15 +65,15 @@ fn attribute<'a>(span: &'a Json, key: &str) -> Option<&'a Json> {
         .map(|attribute| &attribute["value"])
 }
 
-/// The data points of `name` in the latest metrics push.
-fn latest_points(collector: &CronWebhook, name: &str) -> Option<(Json, Json)> {
-    let push = pushes(collector, "/v1/metrics").pop()?;
+/// The latest metrics push among `received`, and its metric `name`.
+fn latest_points(received: &[Received], name: &str) -> Option<(Json, Json)> {
+    let push = pushes(received, "/v1/metrics").last()?;
     let metric = push.body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
         .as_array()?
         .iter()
         .find(|metric| metric["name"] == name)?
         .clone();
-    Some((push.body, metric))
+    Some((push.body.clone(), metric))
 }
 
 fn point_with<'a>(points: &'a Json, labels: &[(&str, &str)]) -> Option<&'a Json> {
@@ -147,11 +133,9 @@ fn metrics_and_request_spans_reach_the_collector() {
     );
 
     // The server span of the traced request, and its statement.
-    let (server, statement) = wait_for(
-        "the traced request's spans",
-        Duration::from_secs(30),
-        || {
-            let spans = spans(&collector);
+    let (server, statement) =
+        collector.wait_until("the traced request's spans", WITHIN, |received| {
+            let spans = spans(received);
             let server = spans
                 .iter()
                 .find(|span| span["traceId"] == TRACE_ID && span["kind"] == 2)?
@@ -161,8 +145,7 @@ fn metrics_and_request_spans_reach_the_collector() {
                 .find(|span| span["parentSpanId"] == server["spanId"])?
                 .clone();
             Some((server, statement))
-        },
-    );
+        });
     assert_eq!(server["name"], "POST /v1/graphql");
     assert_eq!(server["parentSpanId"], CALLER_SPAN);
     assert_eq!(server["spanId"].as_str().unwrap().len(), 16);
@@ -199,8 +182,8 @@ fn metrics_and_request_spans_reach_the_collector() {
 
     // The untraced request got a trace of its own, and the REST call its
     // template.
-    let all = wait_for("the REST call's span", Duration::from_secs(30), || {
-        let spans = spans(&collector);
+    let all = collector.wait_until("the REST call's span", WITHIN, |received| {
+        let spans = spans(received);
         spans
             .iter()
             .any(|span| span["name"] == "GET /api/rest/{*path}")
@@ -214,19 +197,16 @@ fn metrics_and_request_spans_reach_the_collector() {
     );
 
     // The metrics: the families `/metrics` serves, cumulative.
-    let (metrics_body, requests) = wait_for(
-        "both GraphQL calls counted in a push",
-        Duration::from_secs(30),
-        || {
-            let (body, metric) = latest_points(&collector, "donat_requests_total")?;
+    let (metrics_body, requests) =
+        collector.wait_until("both GraphQL calls counted in a push", WITHIN, |received| {
+            let (body, metric) = latest_points(received, "donat_requests_total")?;
             let point = point_with(
                 &metric["sum"]["dataPoints"],
                 &[("surface", "graphql"), ("role", "user"), ("status", "ok")],
             )?;
             let count: u64 = point["asInt"].as_str()?.parse().ok()?;
             (count >= 2).then_some((body, metric))
-        },
-    );
+        });
     assert_eq!(requests["sum"]["aggregationTemporality"], 2);
     assert_eq!(requests["sum"]["isMonotonic"], true);
     let point = &requests["sum"]["dataPoints"][0];
@@ -237,7 +217,8 @@ fn metrics_and_request_spans_reach_the_collector() {
         attribute(resource, "service.name"),
         Some(&json!({ "stringValue": "donat-conformance" }))
     );
-    let (_, duration) = latest_points(&collector, "donat_request_duration_seconds").unwrap();
+    let received = collector.received();
+    let (_, duration) = latest_points(&received, "donat_request_duration_seconds").unwrap();
     let histogram = point_with(
         &duration["histogram"]["dataPoints"],
         &[("surface", "graphql")],
@@ -247,7 +228,7 @@ fn metrics_and_request_spans_reach_the_collector() {
         histogram["bucketCounts"].as_array().unwrap().len(),
         histogram["explicitBounds"].as_array().unwrap().len() + 1
     );
-    assert!(latest_points(&collector, "donat_build_info").is_some());
+    assert!(latest_points(&received, "donat_build_info").is_some());
 
     // Every push carried the configured headers, as JSON.
     for push in collector.received() {
@@ -286,13 +267,14 @@ fn metrics_and_request_spans_reach_the_collector() {
     }
 }
 
+/// A collector that breaks every exchange: each push fails, is counted where
+/// the operator looks, and no request notices.
 #[test]
-fn a_collector_that_is_down_fails_no_request() {
+fn a_collector_that_fails_every_push_fails_no_request() {
+    let collector = cron_webhook::spawn_dropping();
     let metrics_port = free_port();
-    let s = Suite::new("otlp_export_down")
-        // Nothing listens there: port 1 is privileged and refuses at once.
-        // (A second free port could be handed to the engine's own listener.)
-        .env("DONAT_OTLP_ENDPOINT", "http://127.0.0.1:1")
+    let s = Suite::new("otlp_export_broken")
+        .env("DONAT_OTLP_ENDPOINT", collector.base_url())
         .env("DONAT_OTLP_INTERVAL_SECONDS", "1")
         .env("DONAT_METRICS_PORT", &metrics_port.to_string())
         .start();
@@ -300,19 +282,38 @@ fn a_collector_that_is_down_fails_no_request() {
     let (status, body) = graphql(&s, &[]);
     assert_eq!(status, 200, "{body}");
 
-    // The failure is counted where the operator looks.
-    let scrape = || {
-        reqwest::blocking::get(format!("http://127.0.0.1:{metrics_port}/metrics"))
-            .ok()?
-            .text()
-            .ok()
+    // A push carries the counts as they stood: once one says the pushes
+    // before it failed, the failures are counted.
+    let counted = |received: &[Received], name: &str, label: (&str, &str)| {
+        let (_, metric) = latest_points(received, name)?;
+        point_with(&metric["sum"]["dataPoints"], &[label]).cloned()
     };
-    let text = wait_for("a failed push counted", Duration::from_secs(30), || {
-        scrape().filter(|text| {
-            text.contains("donat_otlp_export_failures_total{signal=\"metrics\"}")
-                && text.contains("donat_otlp_export_failures_total{signal=\"traces\"}")
-        })
+    collector.wait_until("a push that reports failed pushes", WITHIN, |received| {
+        let metrics = counted(
+            received,
+            "donat_otlp_export_failures_total",
+            ("signal", "metrics"),
+        )?;
+        let traces = counted(
+            received,
+            "donat_otlp_export_failures_total",
+            ("signal", "traces"),
+        )?;
+        let dropped = counted(
+            received,
+            "donat_otlp_spans_dropped_total",
+            ("reason", "export_failed"),
+        )?;
+        Some((metrics, traces, dropped))
     });
+    let text = reqwest::blocking::get(format!("http://127.0.0.1:{metrics_port}/metrics"))
+        .expect("scrape")
+        .text()
+        .expect("text");
+    assert!(
+        text.contains("donat_otlp_export_failures_total{signal=\"metrics\"}"),
+        "{text}"
+    );
     assert!(
         text.contains("donat_otlp_spans_dropped_total{reason=\"export_failed\"}"),
         "{text}"
@@ -321,6 +322,26 @@ fn a_collector_that_is_down_fails_no_request() {
     let (status, body) = graphql(&s, &[]);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!({ "data": { "pet": [] } }));
+}
+
+/// A collector nobody runs: requests are answered, and a stop is not held up
+/// by the last push failing.
+#[test]
+fn a_collector_that_is_down_fails_no_request_and_holds_up_no_stop() {
+    let s = Suite::new("otlp_export_down")
+        // Nothing listens there: port 1 is privileged and refuses at once.
+        .env("DONAT_OTLP_ENDPOINT", "http://127.0.0.1:1")
+        .env("DONAT_OTLP_INTERVAL_SECONDS", "1")
+        .env("DONAT_SHUTDOWN_READINESS_DELAY_SECONDS", "0")
+        .start();
+    s.setup_v1q("mcp/setup.yaml");
+    for _ in 0..3 {
+        let (status, body) = graphql(&s, &[]);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, json!({ "data": { "pet": [] } }));
+    }
+    let exit = s.stop_engine(Duration::from_secs(60));
+    assert!(exit.success(), "{exit:?}");
 }
 
 #[test]
@@ -343,12 +364,13 @@ fn the_last_batch_is_sent_when_the_engine_stops() {
     let exit = s.stop_engine(Duration::from_secs(60));
     assert!(exit.success(), "{exit:?}");
     // The stop waited for the push; it is already here.
-    let spans = spans(&collector);
+    let received = collector.received();
+    let spans = spans(&received);
     assert!(
         spans.iter().any(|span| span["name"] == "POST /v1/graphql"),
         "{spans:#?}"
     );
-    let (_, requests) = latest_points(&collector, "donat_requests_total").expect("a metrics push");
+    let (_, requests) = latest_points(&received, "donat_requests_total").expect("a metrics push");
     assert!(
         point_with(
             &requests["sum"]["dataPoints"],
@@ -450,8 +472,8 @@ fn an_action_call_is_a_client_span_of_its_request() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["data"]["mirror"]["name"], VARIABLE, "{body}");
 
-    let (server, call) = wait_for("the action's client span", Duration::from_secs(30), || {
-        let spans = spans(&collector);
+    let (server, call) = collector.wait_until("the action's client span", WITHIN, |received| {
+        let spans = spans(received);
         let server = spans
             .iter()
             .find(|span| span["traceId"] == TRACE_ID && span["kind"] == 2)?

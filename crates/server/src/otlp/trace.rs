@@ -320,17 +320,15 @@ impl ChildSpan {
         if !enabled() {
             return Self(None);
         }
-        let name = match method {
-            "GET" => "GET",
-            "POST" => "POST",
-            "PUT" => "PUT",
-            "PATCH" => "PATCH",
-            "DELETE" => "DELETE",
-            _ => "HTTP",
+        let method = known_method(method);
+        let name = if method == OTHER_METHOD {
+            "HTTP"
+        } else {
+            method
         };
         let mut span = Self::start(name, SpanKind::Client);
         if span.is_recording() {
-            span.set_str("http.request.method", name);
+            span.set_str("http.request.method", method);
             if let Some(host) = host_of(url) {
                 span.set_str("server.address", host);
             }
@@ -368,6 +366,26 @@ impl Drop for ChildSpan {
     }
 }
 
+/// What the HTTP conventions record for a method outside the standard set.
+const OTHER_METHOD: &str = "_OTHER";
+
+/// A standard HTTP method, or `_OTHER`: a method is the caller's text, and a
+/// span attribute stays bounded.
+fn known_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        "CONNECT" => "CONNECT",
+        "TRACE" => "TRACE",
+        _ => OTHER_METHOD,
+    }
+}
+
 /// The host of an outbound URL, for a client span: never its path or query,
 /// which can carry an id or a key.
 pub fn host_of(url: &str) -> Option<String> {
@@ -398,7 +416,7 @@ pub async fn trace_request(
     if incoming.is_some_and(|parent| !parent.sampled) {
         return next.run(request).await;
     }
-    let method = request.method().as_str().to_string();
+    let method = known_method(request.method().as_str());
     let route = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
@@ -421,7 +439,7 @@ pub async fn trace_request(
     let elapsed = u64::try_from(clock.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     let status = response.status().as_u16();
-    let mut attributes = vec![("http.request.method", Value::Str(method.clone()))];
+    let mut attributes = vec![("http.request.method", Value::Str(method.to_string()))];
     if let Some(route) = &route {
         attributes.push(("http.route", Value::Str(route.clone())));
     }
@@ -440,9 +458,10 @@ pub async fn trace_request(
         parent_span_id: incoming.map(|parent| parent.parent_span_id),
         // The HTTP semantic conventions' server span name: the method and the
         // route, or the method alone when no route matched.
-        name: match &route {
-            Some(route) => format!("{method} {route}"),
-            None => method,
+        name: match (&route, method) {
+            (_, OTHER_METHOD) => "HTTP".to_string(),
+            (Some(route), _) => format!("{method} {route}"),
+            (None, _) => method.to_string(),
         },
         kind: SpanKind::Server,
         start_unix_nano,
@@ -551,6 +570,13 @@ mod tests {
         assert_eq!(span.parent_span_id, Some([9; 8]));
         assert!(span.error);
         assert!(span.end_unix_nano >= span.start_unix_nano);
+    }
+
+    #[test]
+    fn a_method_outside_the_standard_set_is_other() {
+        assert_eq!(known_method("PATCH"), "PATCH");
+        assert_eq!(known_method("BREW"), "_OTHER");
+        assert_eq!(known_method("get"), "_OTHER");
     }
 
     #[test]
