@@ -450,7 +450,7 @@ pub fn unauthorized_journal_role(
 }
 
 /// Every tool name a call may be journalled under, for `metadata`.
-fn known_tools(metadata: &Metadata) -> std::collections::HashSet<String> {
+pub(crate) fn known_tools(metadata: &Metadata) -> std::collections::HashSet<String> {
     let published = metadata
         .mcp
         .tools
@@ -472,7 +472,7 @@ fn known_tools(metadata: &Metadata) -> std::collections::HashSet<String> {
 
 /// The engine's own tools, whatever a deployment publishes.
 fn engine_tools() -> impl Iterator<Item = &'static str> {
-    use donat_metadata::{cubes, journal, knowledge, skills, supervision};
+    use donat_metadata::{cubes, journal, knowledge, skills, supervision, unanswered};
     knowledge::CONTEXT_TOOL_NAMES
         .iter()
         .chain([knowledge::STORE_QUERY_TOOL].iter())
@@ -481,6 +481,7 @@ fn engine_tools() -> impl Iterator<Item = &'static str> {
         .chain(cubes::METRIC_TOOL_NAMES.iter())
         .chain(supervision::SUPERVISION_TOOL_NAMES.iter())
         .chain(journal::JOURNAL_TOOL_NAMES.iter())
+        .chain(unanswered::UNANSWERED_TOOL_NAMES.iter())
         .chain([donat_metadata::upstreams::DESCRIBE_UPSTREAMS].iter())
         .chain([donat_metadata::upstreams::DESCRIBE_MY_CONNECTIONS].iter())
         .copied()

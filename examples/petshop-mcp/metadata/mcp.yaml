@@ -96,6 +96,21 @@ context:
   # request runs as may store.
   store_query:
     permissions: [staff]
+  # "Show the manager which questions the shop's assistants could not
+  # answer, so we can add what is missing." `staff` gets one more tool,
+  # report_unanswered: when the assistant cannot answer a question from what
+  # the shop gives it, it reports the question in the person's words, why
+  # (no_knowledge, no_data, not_permitted or unclear) and the tools it tried.
+  # The engine keeps it in its own table, donat.unanswered_question, under
+  # the person who asked, for 90 days.
+  #
+  # `manager` reads them with list_unanswered and counts them with
+  # unanswered_totals. A member of staff does not read anybody's, their own
+  # included; `customer` and `anonymous` neither report nor read.
+  unanswered:
+    roles: [staff]
+    readers: [manager]
+    retention_days: 90
 
 # The shop's numbers. This section publishes the engine's three read-only
 # metric tools — list_cubes, describe_cube, query_cube — to the roles it

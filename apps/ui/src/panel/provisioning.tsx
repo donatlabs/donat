@@ -20,6 +20,9 @@ import {
 } from '@/components/ui/sidebar';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { useAuth } from '@/auth/auth-context';
+import { GRAPHQL_URL } from '@/env';
+import { USERS_TABLE } from '@/stands/people';
 import { Page, PageHeader } from './page';
 import { StatusBadge } from './presentation';
 import { ErrorState, RetryButton } from './states';
@@ -32,14 +35,27 @@ import { ErrorState, RetryButton } from './states';
  * status, the table of what is served, and the code blocks that set it up.
  *
  * Read-only. Whether SCIM is served is `scim.yaml`, a deploy-time file; the
- * provider's key is issued by `donat auth key`. The screen reads only the
+ * provider's key is issued by `donat auth key`. The screen reads the
  * engine's public `/scim/v2/ServiceProviderConfig`, which says what is
- * served and holds nothing about anybody.
+ * served and which groups are declared (ADR api-surfaces/035) and holds
+ * nothing about anybody. How many people each group has is read through
+ * GraphQL, under the role viewing the screen: a role that cannot read the
+ * users table is shown no count.
  */
 
 const TITLE = 'Provisioning';
 const DESCRIPTION =
   'Your identity provider can create, rename, deactivate and remove the people of this deployment over SCIM 2.0, as one role and only within that role’s permissions.';
+
+/** Where `ServiceProviderConfig` says what it says about groups. */
+export const GROUPS_EXTENSION = 'urn:donat:params:scim:schemas:extension:2.0:ServiceProviderConfig';
+
+/** A group `scim.yaml` declares: what the provider calls it, and the role it gives. */
+export interface DeclaredGroup {
+  id: string;
+  displayName: string;
+  role: string;
+}
 
 interface ServiceProviderConfig {
   patch?: { supported?: boolean };
@@ -47,6 +63,115 @@ interface ServiceProviderConfig {
   filter?: { supported?: boolean; maxResults?: number };
   changePassword?: { supported?: boolean };
   sort?: { supported?: boolean };
+  [GROUPS_EXTENSION]?: { groups?: { supported?: boolean; declared?: DeclaredGroup[] } };
+}
+
+/** The groups a config declares; none from an engine that predates them. */
+export function declaredGroups(config: ServiceProviderConfig): DeclaredGroup[] {
+  const declared = config[GROUPS_EXTENSION]?.groups?.declared;
+  return Array.isArray(declared)
+    ? declared.filter((group) => typeof group?.role === 'string' && typeof group?.displayName === 'string')
+    : [];
+}
+
+/**
+ * More than this many people in a group is shown as "1,000+": counting needs
+ * `allow_aggregations`, which nothing here can assume, so the screen reads ids
+ * up to one past the limit.
+ */
+export const COUNT_LIMIT = 1000;
+
+/**
+ * One query for every group's members, by role, each a variable — and a
+ * `ceiling` field asking for the same number of anybody, which shows the most
+ * rows the viewing role's select permission hands back in one answer.
+ */
+export function groupCountsQuery(groups: DeclaredGroup[]): { query: string; variables: Record<string, string> } {
+  const variables: Record<string, string> = {};
+  const parameters: string[] = [];
+  const fields: string[] = [`ceiling: ${USERS_TABLE}(limit: ${COUNT_LIMIT + 1}) { user_id }`];
+  groups.forEach((group, index) => {
+    variables[`r${index}`] = group.role;
+    parameters.push(`$r${index}: String!`);
+    fields.push(`g${index}: ${USERS_TABLE}(where: { user_role: { _eq: $r${index} } }, limit: ${COUNT_LIMIT + 1}) { user_id }`);
+  });
+  return { query: `query ProvisioningGroups(${parameters.join(', ')}) { ${fields.join(' ')} }`, variables };
+}
+
+/** A group's people as a cell: exact, "1,000+", or "at least N" where the count may be capped. */
+export interface GroupCount {
+  n: number;
+  /** The count equals the most rows the role is ever handed: there may be more. */
+  capped: boolean;
+}
+
+/**
+ * Each group's count from a {@link groupCountsQuery} answer. When `ceiling`
+ * came back short, the role's select permission may carry a `limit`: a group
+ * whose count reaches it may have more people than the role was shown.
+ */
+export function countsOf(data: Record<string, unknown[] | undefined>, groups: number): GroupCount[] {
+  const ceiling = (data.ceiling ?? []).length;
+  const limited = ceiling <= COUNT_LIMIT;
+  return Array.from({ length: groups }, (_, index) => {
+    const n = (data[`g${index}`] ?? []).length;
+    return { n, capped: limited && n > 0 && n >= ceiling };
+  });
+}
+
+/** Why the counts could not be read, said accurately. */
+export type Unreadable = 'table' | 'column' | 'other';
+
+/** The engine's refusal, as which of the reasons it is. */
+export function unreadableReason(errors: unknown[] | undefined): Unreadable {
+  const message = errors
+    ?.map((error) => (error && typeof error === 'object' ? String((error as { message?: unknown }).message ?? '') : ''))
+    .join(' ');
+  if (!message) return 'other';
+  if (message.includes('user_role')) return 'column';
+  if (message.includes(USERS_TABLE)) return 'table';
+  return 'other';
+}
+
+type Counts =
+  | { status: 'loading' }
+  | { status: 'counted'; counts: GroupCount[] }
+  | { status: 'unreadable'; reason: Unreadable };
+
+/** How many people have each group's role, as the viewing role may see them. */
+function useGroupCounts(groups: DeclaredGroup[]): Counts {
+  const auth = useAuth();
+  const [counts, setCounts] = useState<Counts>({ status: 'loading' });
+  const key = groups.map((group) => group.role).join('\n');
+  useEffect(() => {
+    if (groups.length === 0) return;
+    let live = true;
+    setCounts({ status: 'loading' });
+    const request = auth.authorize();
+    fetch(GRAPHQL_URL, {
+      method: 'POST',
+      credentials: request.credentials,
+      headers: { 'content-type': 'application/json', ...request.headers },
+      body: JSON.stringify(groupCountsQuery(groups)),
+    })
+      .then(async (response) => {
+        const body = (await response.json()) as { data?: Record<string, unknown[]>; errors?: unknown[] };
+        if (!live) return;
+        if (!response.ok || body.errors?.length || !body.data) {
+          return setCounts({ status: 'unreadable', reason: unreadableReason(body.errors) });
+        }
+        setCounts({ status: 'counted', counts: countsOf(body.data, groups.length) });
+      })
+      .catch(() => {
+        if (live) setCounts({ status: 'unreadable', reason: 'other' });
+      });
+    return () => {
+      live = false;
+    };
+    // `key` stands for the groups: a new array of the same groups is no change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth, key]);
+  return counts;
 }
 
 type Config =
@@ -57,7 +182,9 @@ type Config =
 
 export const SCIM_YAML = `# scim.yaml, beside the deployment's metadata
 role: provisioner        # the role the provider's access key is issued for
-# default_role: employee # optional: a declared role the provider may insert`;
+# default_role: employee # optional: a declared role the provider may insert
+# groups:                # optional: the directory's groups, each a declared role
+#   - { name: Engineering, role: engineer }`;
 
 export const KEY_COMMAND =
   'donat auth user --email scim@example.com --role provisioner\ndonat auth key --email scim@example.com --name identity-provider';
@@ -142,6 +269,7 @@ export function ProvisioningScreen(): ReactElement {
 
           <div className="flex min-w-0 flex-col gap-6">
             {config.status === 'on' ? <Served config={config.config} /> : null}
+            {config.status === 'on' ? <Groups groups={declaredGroups(config.config)} /> : null}
             <Card>
               <CardHeader>
                 <CardTitle>Set it up</CardTitle>
@@ -196,7 +324,12 @@ function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
       served: config.filter?.supported ?? false,
     },
     { what: 'Set passwords', detail: 'People sign in by single sign-on or an invitation.', served: config.changePassword?.supported ?? false },
-    { what: 'Groups and bulk', detail: 'Not served.', served: config.bulk?.supported ?? false },
+    {
+      what: 'Groups',
+      detail: 'Who is in each group scim.yaml declares. Joining gives its role; never creating or deleting a group.',
+      served: config[GROUPS_EXTENSION]?.groups?.supported ?? false,
+    },
+    { what: 'Bulk', detail: 'Not served.', served: config.bulk?.supported ?? false },
   ];
   return (
     <Card className="gap-0 py-0">
@@ -221,6 +354,68 @@ function Served({ config }: { config: ServiceProviderConfig }): ReactElement {
           ))}
         </TableBody>
       </Table>
+    </Card>
+  );
+}
+
+/**
+ * The groups `scim.yaml` declares, each the role it gives and how many people
+ * have that role — the same titled table section of the settings-11 block as
+ * what the provider may do.
+ */
+function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
+  const counts = useGroupCounts(groups);
+  const count = (index: number): string => {
+    if (counts.status !== 'counted') return '—';
+    const { n, capped } = counts.counts[index] ?? { n: 0, capped: false };
+    if (n > COUNT_LIMIT) return `${COUNT_LIMIT.toLocaleString()}+`;
+    return capped ? `at least ${n.toLocaleString()}` : String(n);
+  };
+  const note =
+    counts.status !== 'unreadable'
+      ? 'A person is in one group at most: joining one gives its role, leaving it gives the default role back.'
+      : counts.reason === 'column'
+        ? 'Your role cannot read people’s roles (user_role), so how many people each group has is not shown.'
+        : counts.reason === 'table'
+          ? 'Your role cannot read the users table, so how many people each group has is not shown.'
+          : 'How many people each group has could not be read.';
+  return (
+    <Card className="gap-0 py-0" data-testid="provisioning-groups">
+      <h2 className="mb-0 border-b px-4 py-3 text-sm heading-xs">Groups</h2>
+      {groups.length === 0 ? (
+        <p className="p-4 text-sm text-pretty text-muted-foreground" data-testid="provisioning-no-groups">
+          No groups are declared, so your provider cannot give anybody a role. Map the directory’s groups to roles under{' '}
+          <code className="font-mono text-xs">groups:</code> in <code className="font-mono text-xs">scim.yaml</code>.
+        </p>
+      ) : (
+        <>
+          <Table data-testid="provisioning-groups-table">
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead className="pl-4">Group</TableHead>
+                <TableHead>Role</TableHead>
+                <TableHead className="pr-4 text-right">People</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {groups.map((group, index) => (
+                <TableRow key={group.role}>
+                  <TableCell className="pl-4 font-medium whitespace-normal">{group.displayName}</TableCell>
+                  <TableCell>
+                    <code className="font-mono text-xs">{group.role}</code>
+                  </TableCell>
+                  <TableCell className="pr-4 text-right tabular-nums">
+                    {counts.status === 'loading' ? <Skeleton className="ml-auto h-4 w-8" /> : count(index)}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          <p className="border-t px-4 py-3 text-xs text-pretty text-muted-foreground">
+            {note}
+          </p>
+        </>
+      )}
     </Card>
   );
 }

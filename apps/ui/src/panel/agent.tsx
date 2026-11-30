@@ -8,6 +8,7 @@ import {
   ClipboardCheckIcon,
   Link2Icon,
   LockIcon,
+  MessageCircleQuestionIcon,
   ScrollTextIcon,
   type LucideIcon,
   ServerIcon,
@@ -52,7 +53,7 @@ import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
  * pieces more than one of them draws.
  *
  * A screen is offered by `tools/list`, never by a role's name: the engine
- * publishes its context, memory, metric and approval tools per role in the
+ * publishes its context, memory, metric, approval, journal and unanswered-question tools per role in the
  * deployment's `mcp.yaml`, and the screens are those tools rendered. A role
  * the deployment gives none of them sees no Agent group at all; a role sent
  * to a screen it is not given is told so, and nothing is asked of the engine
@@ -61,7 +62,7 @@ import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
 
 /** One agent screen: where it lives, and the tools that make it. */
 export interface AgentScreen {
-  key: 'knowledge' | 'memory' | 'numbers' | 'approvals' | 'journal' | 'servers' | 'connections';
+  key: 'knowledge' | 'memory' | 'numbers' | 'approvals' | 'journal' | 'unanswered' | 'servers' | 'connections';
   path: string;
   label: string;
   icon: LucideIcon;
@@ -113,6 +114,16 @@ export const AGENT_SCREENS: AgentScreen[] = [
     icon: ScrollTextIcon,
     all: [],
     any: ['list_calls', 'call_totals', 'describe_journal'],
+  },
+  {
+    key: 'unanswered',
+    path: '/agent/unanswered',
+    label: 'Unanswered',
+    icon: MessageCircleQuestionIcon,
+    // The questions an assistant could not answer, for a role
+    // `context.unanswered.readers` names; reporting them is the agent's.
+    all: ['list_unanswered'],
+    any: ['list_unanswered'],
   },
   {
     key: 'servers',

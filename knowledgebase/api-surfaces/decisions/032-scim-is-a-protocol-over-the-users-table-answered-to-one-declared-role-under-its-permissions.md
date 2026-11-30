@@ -92,10 +92,13 @@ refusal. On top of the permissions, the engine:
 | SCIM routes with their own write path into `auth_user` | A management API with its own rules is what ADR 014 forbids; two places would decide who a person is |
 | Accept a static bearer token from `scim.yaml` | A shared secret that names no row and cannot be revoked per provider; the engine has access keys for exactly this |
 | Let any role that can write `auth_user` use SCIM | The panel's operator would gain a second protocol nobody reviewed; one role, named for the integration, is what an auditor can read |
-| Groups as roles in the first slice | Group membership maps many-to-one onto a single `user_role`; it needs its own decision (which group wins) and is a later slice |
+| Groups as roles in the first slice | Group membership maps many-to-one onto a single `user_role`; it needs its own decision (which group wins) and is a later slice. Decided in [[decisions/035-a-scim-group-is-a-declared-role-and-the-group-a-person-joined-last-wins]] |
 | Delete the row when the provider says `active: false` | Providers deactivate before they delete, and a blocked row keeps the person's history; `DELETE` stays a delete, under the delete permission |
 
 ## Consequences
+
+*Amended by [[decisions/035-a-scim-group-is-a-declared-role-and-the-group-a-person-joined-last-wins]]:
+groups are served, each a declared role; the "no groups" below is superseded.*
 
 An identity provider can create, rename, deactivate and delete people with
 nothing beyond a role and its permissions, and an analyst can read in one

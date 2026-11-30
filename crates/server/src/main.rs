@@ -316,7 +316,9 @@ struct MemoryForgetArgs {
     /// A pair to remove, by the id `list` prints. Repeatable.
     #[arg(long)]
     id: Vec<uuid::Uuid>,
-    /// Remove everything this person stored, in every role and tenant.
+    /// Remove everything this person stored, the facts their agents
+    /// remembered and the questions they asked that went unanswered, in every
+    /// role and tenant.
     #[arg(long)]
     subject: Option<String>,
     /// Repeat the subject. A bare flag would be too easy to paste.
@@ -324,9 +326,15 @@ struct MemoryForgetArgs {
     confirm: Option<String>,
     /// Remove what has expired, and the replaced calls nothing can serve:
     /// what the engine's sweep removes. For a database no engine sweeps — a
-    /// deployment that no longer lets any role store.
+    /// deployment that no longer lets any role store. Also the unanswered
+    /// questions older than their days.
     #[arg(long)]
     expired: bool,
+    /// With --expired: remove unanswered questions older than this many days
+    /// rather than what `context.unanswered.retention_days` declares (90 when
+    /// the block is gone).
+    #[arg(long)]
+    unanswered_days: Option<u32>,
     #[arg(long)]
     metadata_dir: Option<PathBuf>,
 }
@@ -1707,6 +1715,9 @@ async fn run() -> anyhow::Result<()> {
     // older than the declared days are removed.
     donat_server::journal::spawn(state.clone(), shutdown.stopping.clone(), &workers).await;
     donat_server::journal::spawn_sweep(state.clone(), shutdown.stopping.clone(), &workers).await;
+    // Questions agents could not answer are kept the declared days.
+    donat_server::mcp::spawn_unanswered_sweep(state.clone(), shutdown.stopping.clone(), &workers)
+        .await;
     // Metrics and spans pushed to the deployment's collector, when it names
     // one: on a timer, and once more after the last request of a stop is
     // answered (`requests_answered`, cancelled by the drain below).
@@ -2227,9 +2238,16 @@ async fn run_memory_command(args: &Args, command: &MemoryCommand) -> anyhow::Res
                 ),
             }
             let selected = selection(forget.metadata_dir.as_ref(), &forget.source)?;
+            let unanswered = unanswered_target(args, &selected, forget.unanswered_days, &|name| {
+                std::env::var(name)
+            })?;
             if forget.expired {
-                return memory_cli::forget_expired(&selected.database_url, &selected.source_name)
-                    .await;
+                return memory_cli::forget_expired(
+                    &selected.database_url,
+                    &selected.source_name,
+                    &unanswered,
+                )
+                .await;
             }
             match &forget.subject {
                 Some(subject) => {
@@ -2238,6 +2256,7 @@ async fn run_memory_command(args: &Args, command: &MemoryCommand) -> anyhow::Res
                         &selected.source_name,
                         subject,
                         forget.confirm.as_deref(),
+                        &unanswered,
                     )
                     .await
                 }
@@ -2266,6 +2285,44 @@ async fn run_memory_command(args: &Args, command: &MemoryCommand) -> anyhow::Res
             .await
         }
     }
+}
+
+/// Where `donat memory forget` finds the questions agents could not answer:
+/// the source `context.unanswered` keeps them in when it is another database
+/// than the one the command was pointed at, and the days they are kept.
+fn unanswered_target(
+    args: &Args,
+    selected: &MetadataSourceSelection,
+    days: Option<u32>,
+    read_env: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<donat_server::memory_cli::UnansweredTarget> {
+    use donat_metadata::unanswered;
+    if days.is_some_and(|days| !(1..=unanswered::MAX_RETENTION_DAYS).contains(&days)) {
+        anyhow::bail!(
+            "--unanswered-days must be from 1 to {}",
+            unanswered::MAX_RETENTION_DAYS
+        );
+    }
+    let metadata = donat_metadata::load_metadata_dir(&selected.metadata_dir).map_err(|error| {
+        anyhow::anyhow!(
+            "loading metadata from {}: {error}",
+            selected.metadata_dir.display()
+        )
+    })?;
+    let declared = unanswered::declared(&metadata);
+    let database_url = match unanswered::unanswered_source(&metadata) {
+        Some(source) if source != selected.source_name => Some(
+            resolve_metadata_source(args, selected.metadata_dir.clone(), Some(source), read_env)?
+                .database_url,
+        ),
+        _ => None,
+    };
+    Ok(donat_server::memory_cli::UnansweredTarget {
+        database_url,
+        days: days
+            .or(declared.map(|block| block.retention_days))
+            .unwrap_or(unanswered::DEFAULT_RETENTION_DAYS),
+    })
 }
 
 /// List or forget calls that waited for approval, resolved as the memory
@@ -2740,6 +2797,7 @@ mod tests {
     use super::{
         Args, DeploymentSelection, EnabledApis, MetadataSourceSelection, MigrateArgs, ValidateArgs,
         parse_enabled_apis, resolve_migrate_selection, resolve_validate_selection,
+        unanswered_target,
     };
 
     static NEXT_METADATA_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -2912,6 +2970,67 @@ mod tests {
         // The panic message is for the log, never for the caller.
         assert_eq!(body["errors"][0]["message"], "internal server error");
         assert!(!body.to_string().contains("handler exploded"));
+    }
+
+    /// `donat memory forget` finds unanswered questions in the source
+    /// `context.unanswered` names, which may be another database than the one
+    /// it was pointed at, and keeps them the declared days — or the days given.
+    #[test]
+    fn memory_forget_finds_the_unanswered_questions_where_the_block_keeps_them() {
+        let metadata = TestMetadataDir::new(
+            r#"
+- name: default
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url: postgres://default
+  tables:
+    - table: { schema: public, name: item }
+      select_permissions:
+        - role: staff
+          permission: { columns: '*', filter: {} }
+- name: questions
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: QUESTIONS_DATABASE_URL
+  tables: []
+"#,
+        );
+        let read_env = |name: &str| match name {
+            "QUESTIONS_DATABASE_URL" => Ok("postgres://questions".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let selected = |source: &str| MetadataSourceSelection {
+            metadata_dir: metadata.path().to_path_buf(),
+            source_name: source.to_owned(),
+            database_url: format!("postgres://{source}"),
+        };
+        let global = args(None, None, None);
+        std::fs::write(
+            metadata.path().join("mcp.yaml"),
+            "context:\n  permissions: [staff]\n  unanswered:\n    roles: [staff]\n    retention_days: 30\n    source: questions\n",
+        )
+        .expect("write mcp.yaml");
+        let target = unanswered_target(&global, &selected("default"), None, &read_env)
+            .expect("the target resolves");
+        assert_eq!(target.database_url.as_deref(), Some("postgres://questions"));
+        assert_eq!(target.days, 30);
+        // Pointed at the database the block names, nothing else to connect to.
+        let target = unanswered_target(&global, &selected("questions"), Some(5), &read_env)
+            .expect("the target resolves");
+        assert_eq!(target.database_url, None);
+        assert_eq!(target.days, 5);
+        assert!(unanswered_target(&global, &selected("default"), Some(0), &read_env).is_err());
+
+        // Once the block is gone, no sweep runs: the questions are in the
+        // database pointed at, kept the engine's default days.
+        std::fs::write(metadata.path().join("mcp.yaml"), "tools: []\n").expect("write mcp.yaml");
+        let target = unanswered_target(&global, &selected("default"), None, &read_env)
+            .expect("the target resolves");
+        assert_eq!(target.database_url, None);
+        assert_eq!(target.days, 90);
     }
 
     struct TestMetadataDir {

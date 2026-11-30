@@ -284,6 +284,11 @@ const CALL_LOG: &str = "donat.call_log";
 /// the key — exactly as `donat.stored_query`.
 const AGENT_FACTS: &str = "donat.agent_fact";
 
+/// The questions the tenant's people asked that their agents could not answer
+/// (ADR api-surfaces/035): untracked, the tenant in a text column as the
+/// registry spells the key — exactly as `donat.stored_query`.
+const UNANSWERED_QUESTIONS: &str = "donat.unanswered_question";
+
 /// The OAuth2 credentials the engine keeps (spec 011, spec 021 §3). A
 /// person's upstream credential carries their tenant in `holder_tenant`, as
 /// the registry spells the key; erasing the tenant removes those rows.
@@ -291,11 +296,12 @@ const CONNECTOR_CREDENTIALS: &str = "donat.connector_credential";
 
 /// The engine's own tables a tenant's rows are kept in besides the tracked
 /// ones, each with the column its export is ordered by.
-const ENGINE_TABLES: [(&str, &str); 4] = [
+const ENGINE_TABLES: [(&str, &str); 5] = [
     (STORED_QUERIES, "t.stored_at, t.id"),
     (AGENT_FACTS, "t.valid_at, t.id"),
     (APPROVAL_REQUESTS, "t.created_at, t.id"),
     (CALL_LOG, "t.started_at, t.id"),
+    (UNANSWERED_QUESTIONS, "t.asked_at, t.id"),
 ];
 
 /// Whether this database holds `table` at all: one the engine's migrations

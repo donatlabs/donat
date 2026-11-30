@@ -41,7 +41,6 @@ the address.
 
 | Feature | What the README says | What is true today | Effort |
 |---|---|---|---|
-| Unanswered questions | (Site, Rollout page) adoption and unanswered questions. | Every call is journalled and counted per person, team and tool (ADR api-surfaces/025), shown on the Numbers and Calls screens. Nothing marks a question an assistant could not answer. | S |
 | Secret rotation without a restart | Credentials from a secret manager, with rotation. | Vault, AWS Secrets Manager, Azure Key Vault and Google Secret Manager references are read at start-up (ADR operations/012); rotating a value is a rolling restart, by that decision. | S |
 | SCIM groups | Users and groups provisioned from your directory with SCIM. | Users are provisioned over SCIM as one declared role (ADR api-surfaces/032). Groups are not served. | M |
 | Multi-region | Self-hosted, multi-region or air-gapped. | Air-gapped holds (no telemetry, no outbound calls the deployment did not declare). Nothing specific to multi-region; rate limits are per replica (ADR operations/007). | M |

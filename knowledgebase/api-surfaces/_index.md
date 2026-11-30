@@ -119,6 +119,16 @@ separate branches and merge independently).
   no argument or result, why the writer is a bounded queue flushed by a
   drainable loop and not the call's own transaction, why `own` and `shared`
   are declared, and why totals are one statement with no rollups
+- [[decisions/035-a-scim-group-is-a-declared-role-and-the-group-a-person-joined-last-wins]]
+  — why a SCIM group is a role `scim.yaml` declares, why a person is in at
+  most one and the last change wins, and why leaving gives `default_role`
+- [[decisions/036-an-agent-reports-a-question-it-could-not-answer-and-the-engine-keeps-it-for-the-owners]]
+  — why `context.unanswered` gives an agent `report_unanswered` and keeps the
+  report for the session's person in `donat.unanswered_question`, why the
+  agent gives only the question, one of four reasons and published tool
+  names, why readers read their whole tenant through `list_unanswered` and
+  `unanswered_totals` and not a cube, and how retention, erasure and tenancy
+  follow the journal
 - [[research-sso-reference-behaviour]] — the reference sign-in read from
   source, including the list of where it is weak
 
