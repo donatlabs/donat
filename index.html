@@ -893,7 +893,7 @@ const pages = {
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("id-card")}</span><div><div class="heading-xs mb-0">Identity</div><div class="text-xs text-muted-foreground">who is asking</div></div></div>`,
           features: [["SSO: Google, Entra, any OIDC", true], ["Verified tokens only", true], ["One role per session", true], ["Rate limits per role and company", true], ["SCIM provisioning from Entra, Okta, Google", true]] },
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("lock")}</span><div><div class="heading-xs mb-0">Data and secrets</div><div class="text-xs text-muted-foreground">what stays where</div></div></div>`,
-          features: [["Self-hosted, no telemetry", true], ["Credentials sealed, never returned", true], ["Fields hidden per role", true], ["Masked columns: last 4, email domain, hash", true], ["Secrets from Vault and AWS Secrets Manager", true], ["Azure and Google secrets" + RM, true]] },
+          features: [["Self-hosted, no telemetry", true], ["Credentials sealed, never returned", true], ["Fields hidden per role", true], ["Masked columns: last 4, email domain, hash", true], ["Secrets from Vault, AWS, Azure and Google", true]] },
         { head: `<div class="flex items-center gap-3"><span class="icon-box">${ic("shield-check")}</span><div><div class="heading-xs mb-0">Operations</div><div class="text-xs text-muted-foreground">how it is run</div></div></div>`,
           features: [["Official container image, signed, with an SBOM", true], ["Dependency advisories gated in CI", true], ["Verifiable workflow history", true], ["Journal of every call", true], ["Metrics for Prometheus, Datadog and OpenTelemetry", true]] },
       ] }),
