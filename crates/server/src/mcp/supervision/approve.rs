@@ -57,7 +57,10 @@ use serde_json::{Map as JsonMap, Value as Json, json};
 use uuid::Uuid;
 
 use super::decide::{Decider, admitted, decider, not_waiting, required_id, unrecorded};
-use super::store::{MARK_EXECUTED, MARK_FAILED};
+use super::store::{
+    MARK_DISPATCHED, MARK_EXECUTED, MARK_FAILED, MARK_NOT_SENT, MARK_SENT_EXECUTED,
+    MARK_SENT_FAILED,
+};
 use super::{Call, PlannedWrite, Unplanned, build_call, database_error, plan_write, published_to};
 use crate::gql::{self, PostgresMutation};
 use crate::mcp::{tool_arguments, tool_err, tool_ok};
@@ -215,6 +218,15 @@ async fn approve(
         issued,
     };
 
+    // A company MCP server's tool: an HTTP call no rollback undoes.
+    if engine
+        .mcp_supervision
+        .tool(&claimed.tool)
+        .is_some_and(|tool| tool.effect == super::Effect::Upstream)
+    {
+        return approve_upstream(state, engine, &who, tx, claimed).await;
+    }
+
     // 2. The proof, against what the engine serves now.
     let (call, planned) = reprove(state, engine, session, &who, &claimed).await?;
     if let Some(issued) = &claimed.issued
@@ -298,6 +310,119 @@ async fn approve(
         .await
         .map_err(|error| unrecorded(database_error(error)))?;
     Ok(approved)
+}
+
+/// Approve a call of a company MCP server's tool (spec 021 §6). Two
+/// transactions, because an HTTP call cannot be undone: the claimed request
+/// is proven again and marked `dispatched`, and that commits; then the call is
+/// sent, once, with the deployment's credential, and what it came to is
+/// recorded. A call that was not sent waits again; a call sent with no answer
+/// stays `dispatched` and is never sent again. At most once.
+async fn approve_upstream(
+    state: &SharedState,
+    engine: &Engine,
+    who: &Decider<'_>,
+    tx: deadpool_postgres::Transaction<'_>,
+    claimed: Claimed,
+) -> Result<Approved, String> {
+    let id = claimed.id;
+    let metadata = &engine.metadata;
+    let inherited = &metadata.inherited_roles;
+    // Proven again against what the engine serves now: still published to
+    // the role that asked. The approver's role was proven by the claim; the
+    // call is made with the deployment's credential, not the approver's.
+    let Some(tool) = metadata
+        .mcp
+        .upstreams
+        .iter()
+        .flat_map(|upstream| &upstream.tools)
+        .find(|tool| tool.name == claimed.tool)
+    else {
+        return Err(format!(
+            "call `{id}` cannot run: tool `{}` is no longer published",
+            claimed.tool
+        ));
+    };
+    if !role_admitted(&tool.permissions, inherited, &claimed.requester_role) {
+        return Err(format!(
+            "call `{id}` cannot run: tool `{}` is no longer published to role `{}`, which asked for it",
+            claimed.tool, claimed.requester_role
+        ));
+    }
+    if let Some(issued) = &claimed.issued
+        && !crate::auth::still_stands(state, issued).await
+    {
+        return Err(format!(
+            "call `{id}` cannot run: the session it was asked under has ended since — the account of the person who asked was blocked, given another role or tenant, or signed out everywhere, or the connection or access key it was asked through was ended"
+        ));
+    }
+
+    // 1. Decided, and marked sent, before anything is sent.
+    let marked = tx
+        .execute(MARK_DISPATCHED, &[&id, &who.role, &who.subject])
+        .await
+        .map_err(|error| unrecorded(database_error(error)))?;
+    if marked != 1 {
+        return Err(unrecorded(format!(
+            "marking approval request {id} dispatched changed {marked} rows"
+        )));
+    }
+    tx.commit()
+        .await
+        .map_err(|error| unrecorded(database_error(error)))?;
+
+    // 2. Sent, once; then what it came to.
+    let sent =
+        crate::mcp::gateway::dispatch(metadata, &claimed.tool, Json::Object(claimed.arguments))
+            .await;
+    let client = who
+        .store
+        .pool(engine)
+        .map_err(unrecorded)?
+        .get()
+        .await
+        .map_err(|error| unrecorded(error.to_string()))?;
+    let unrecorded_answer = |error: tokio_postgres::Error| {
+        format!(
+            "call `{id}` was sent, and what it came to could not be recorded ({}); it will not be sent again",
+            database_error(error)
+        )
+    };
+    match sent {
+        crate::mcp::gateway::Dispatch::Answered(result) => {
+            let fits =
+                serde_json::to_vec(&result).is_ok_and(|encoded| encoded.len() <= MAX_RESULT_BYTES);
+            let (result, omitted) = if fits {
+                (Some(result), false)
+            } else {
+                (None, true)
+            };
+            client
+                .execute(MARK_SENT_EXECUTED, &[&id, &result, &omitted])
+                .await
+                .map_err(unrecorded_answer)?;
+            Ok(Approved::Executed(id))
+        }
+        crate::mcp::gateway::Dispatch::Refused(error) => {
+            client
+                .execute(MARK_SENT_FAILED, &[&id, &error])
+                .await
+                .map_err(unrecorded_answer)?;
+            Ok(Approved::Failed(id))
+        }
+        crate::mcp::gateway::Dispatch::NotSent(why) => {
+            client
+                .execute(MARK_NOT_SENT, &[&id])
+                .await
+                .map_err(unrecorded_answer)?;
+            Err(format!(
+                "call `{id}` was not sent: {why} It still waits; approve it again later."
+            ))
+        }
+        crate::mcp::gateway::Dispatch::Unknown(why) => Err(format!(
+            "call `{id}` was sent and no answer came: {why} Whether it was made is unknown; it will not be sent again."
+        )),
+    }
 }
 
 /// Why a call did not plan, in one line: the planner's first message, or why

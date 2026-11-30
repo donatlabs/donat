@@ -140,6 +140,45 @@ pub(crate) fn describe(metadata: &donat_metadata::Metadata, role: &str) -> Json 
     json!({ "upstreams": upstreams })
 }
 
+/// What sending an approved call came to (spec 021 §6).
+pub(crate) enum Dispatch {
+    /// The server answered; its result, relayed as a live call's is.
+    Answered(Json),
+    /// The server answered with a refusal: `{code, message}`.
+    Refused(Json),
+    /// Nothing was sent; the sentence says why.
+    NotSent(String),
+    /// Sent, and no answer came: whether it was made is unknown.
+    Unknown(String),
+}
+
+/// Send an approved call of the upstream tool `name` with `arguments`, with
+/// the deployment's credential, as a live call is sent.
+pub(crate) async fn dispatch(
+    metadata: &donat_metadata::Metadata,
+    name: &str,
+    arguments: Json,
+) -> Dispatch {
+    let Some((upstream, tool)) = find(&metadata.mcp.upstreams, name) else {
+        return Dispatch::NotSent(format!("tool `{name}` is no longer published"));
+    };
+    match make(upstream, tool, arguments).await {
+        Ok(result) if json_encoded_len(&result) > upstream.max_result_bytes as usize => {
+            let (message, code) = answer(upstream, &tool.name, Fault::TooLarge);
+            Dispatch::Refused(json!({ "code": code, "message": message }))
+        }
+        Ok(result) => Dispatch::Answered(result),
+        Err(fault @ (Fault::Unreachable | Fault::Busy(_) | Fault::NoCredential(_))) => {
+            Dispatch::NotSent(answer(upstream, &tool.name, fault).0)
+        }
+        Err(Fault::Timeout) => Dispatch::Unknown(answer(upstream, &tool.name, Fault::Timeout).0),
+        Err(fault) => {
+            let (message, code) = answer(upstream, &tool.name, fault);
+            Dispatch::Refused(json!({ "code": code, "message": message }))
+        }
+    }
+}
+
 /// The semaphore of each upstream, per replica.
 fn semaphore(upstream: &McpUpstream) -> Arc<tokio::sync::Semaphore> {
     static SEMAPHORES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
@@ -490,6 +529,7 @@ pub fn relayed(upstream: &str, result: &Json) -> Result<Json, Fault> {
 pub(crate) async fn call(
     state: &SharedState,
     session: &Session,
+    headers: &axum::http::HeaderMap,
     name: &str,
     params: &Json,
 ) -> Option<Json> {
@@ -537,6 +577,11 @@ pub(crate) async fn call(
             format!("missing required argument '{missing}'"),
             None,
         ));
+    }
+    // A call `approval:` holds for a second person is kept, not sent: it is
+    // sent once, when approved (spec 021 §6).
+    if let Some(result) = super::supervision::hold(state, session, headers, name, params).await {
+        return Some(result);
     }
     let outcome = make(&upstream, &tool, arguments).await;
     Some(match outcome {

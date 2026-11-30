@@ -392,6 +392,33 @@ update donat.approval_request
        decider_subject = $3::text, error = $4::jsonb
  where id = $1::uuid and status = 'pending'";
 
+/// The first of an upstream call's two transactions (spec 021 §6): the claimed
+/// request is decided and marked sent before anything is sent. Parameters:
+/// `$1` id, `$2` the decider's role, `$3` the decider's subject.
+pub(super) const MARK_DISPATCHED: &str = "\
+update donat.approval_request
+   set status = 'dispatched', decided_at = now(), decider_role = $2::text,
+       decider_subject = $3::text
+ where id = $1::uuid and status = 'pending'";
+
+/// The second: what the server answered. `$1` id, `$2` result, `$3` omitted.
+pub(super) const MARK_SENT_EXECUTED: &str = "\
+update donat.approval_request
+   set status = 'executed', result = $2::jsonb, result_omitted = $3::bool
+ where id = $1::uuid and status = 'dispatched'";
+
+/// The second: the server refused. `$1` id, `$2` `{code, message}`.
+pub(super) const MARK_SENT_FAILED: &str = "\
+update donat.approval_request
+   set status = 'failed', error = $2::jsonb
+ where id = $1::uuid and status = 'dispatched'";
+
+/// The second, when nothing was sent: the request waits again. `$1` id.
+pub(super) const MARK_NOT_SENT: &str = "\
+update donat.approval_request
+   set status = 'pending', decided_at = null, decider_role = null, decider_subject = null
+ where id = $1::uuid and status = 'dispatched'";
+
 #[cfg(test)]
 mod tests {
     use super::*;

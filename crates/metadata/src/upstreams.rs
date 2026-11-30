@@ -126,6 +126,11 @@ pub struct McpUpstreamTool {
     pub reads_only: bool,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Every call waits for a second person (`approval: { by }`); a call of
+    /// an upstream tool is judged by no condition, as it has no typed
+    /// arguments a rule could read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::types::McpApproval>,
 }
 
 /// What `donat mcp pin` read from the upstream, for the tools the deployment
@@ -448,5 +453,33 @@ mod load_tests {
             said.contains("reserved for the engine's journal tools"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn an_upstream_tool_waits_for_approval_without_a_condition() {
+        // A role that decides, declared by a permission.
+        let with_manager = |mcp: &str| {
+            mcp.replace(
+                "permissions: [staff] }",
+                "permissions: [staff], approval: { by: [staff] } }",
+            )
+        };
+        // The only approver is the requester's own role: never approvable.
+        let said = deployment(&with_manager(MCP), Some(PIN));
+        assert!(said.contains("could never be approved"), "{said}");
+        let conditional = MCP.replace(
+            "permissions: [staff] }",
+            "permissions: [staff], approval: { by: [staff], when: { rule: big, with: {} } } }",
+        );
+        let said = deployment(&conditional, Some(PIN));
+        assert!(
+            said.contains("upstream tool `jira_search`: approval.when is judged over a saved query's typed variables"),
+            "{said}"
+        );
+        let empty = MCP.replace(
+            "permissions: [staff] }",
+            "permissions: [staff], approval: { by: [] } }",
+        );
+        assert!(deployment(&empty, Some(PIN)).contains("approval.by must name at least one role"));
     }
 }

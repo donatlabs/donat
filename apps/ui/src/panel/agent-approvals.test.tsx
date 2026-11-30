@@ -244,6 +244,7 @@ describe('ApprovalsScreen, as the person who asked', () => {
       result: { mark_pet_sold: { name: 'Luna', status: 'sold' } },
     },
     { ...WAITING, id: 'd', status: 'expired' },
+    { ...WAITING, id: 'f', status: 'dispatched', decided_by: { role: 'manager', subject: 'm' } },
     { ...WAITING, id: 'e', status: 'failed', error: { message: 'the pet is no longer listed at 420.00' } },
   ];
 
@@ -253,16 +254,18 @@ describe('ApprovalsScreen, as the person who asked', () => {
 
     const list = await screen.findByTestId('approvals-mine');
     const items = within(list).getAllByTestId('approvals-mine-item');
-    expect(items.map((item) => within(item).getAllByText(/^(Waiting|Rejected|Approved|Expired|Failed)$/)[0]!.textContent)).toEqual([
+    expect(items.map((item) => within(item).getAllByText(/^(Waiting|Rejected|Approved|Expired|Failed|Sent)$/)[0]!.textContent)).toEqual([
       'Waiting',
       'Rejected',
       'Approved',
       'Expired',
+      'Sent',
       'Failed',
     ]);
     expect(items[1]!.textContent).toContain('Max is promised to a breeder.');
     expect(items[2]!.textContent).toContain('Luna');
-    expect(items[4]!.textContent).toContain('the pet is no longer listed at 420.00');
+    expect(items[5]!.textContent).toContain('the pet is no longer listed at 420.00');
+    expect(within(items[4]!).getByTestId('approval-dispatched').textContent).toContain('it will not be sent again');
     expect(within(items[0]!).getByTestId('approval-reason').textContent).toBe('Reason: For the Saturday fair');
     expect(within(items[1]!).queryByTestId('approval-reason')).toBeNull();
     expect(callsOf(sent, 'list_pending_calls')).toEqual([]);

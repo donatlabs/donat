@@ -2981,7 +2981,7 @@ async fn call_configured_tool(
         return result;
     }
     // A tool of a company's MCP server, called by the engine as a client.
-    if let Some(result) = gateway::call(state, session, name, params).await {
+    if let Some(result) = gateway::call(state, session, headers, name, params).await {
         return result;
     }
     // What an agent stores is kept in the database. The context tool that

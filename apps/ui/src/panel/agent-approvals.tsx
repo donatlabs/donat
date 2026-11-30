@@ -7,6 +7,7 @@ import {
   ClockIcon,
   HourglassIcon,
   InboxIcon,
+  SendIcon,
   ShieldCheckIcon,
   TimerOffIcon,
   XIcon,
@@ -86,7 +87,7 @@ interface MyCall {
   id: string;
   tool: string;
   arguments: Record<string, unknown>;
-  status: 'pending' | 'executed' | 'rejected' | 'failed' | 'expired';
+  status: 'pending' | 'dispatched' | 'executed' | 'rejected' | 'failed' | 'expired';
   requested_at: string;
   expires_at: string;
   decided_at?: string | null;
@@ -103,6 +104,7 @@ interface MyCall {
 /** What became of a request, as the person who asked reads it. */
 export const STATUS: Record<MyCall['status'], { label: string; tone: StatusTone; icon: LucideIcon }> = {
   pending: { label: 'Waiting', tone: 'waiting', icon: HourglassIcon },
+  dispatched: { label: 'Sent', tone: 'neutral', icon: SendIcon },
   executed: { label: 'Approved', tone: 'positive', icon: CheckIcon },
   rejected: { label: 'Rejected', tone: 'negative', icon: XIcon },
   failed: { label: 'Failed', tone: 'negative', icon: CircleAlertIcon },
@@ -653,6 +655,15 @@ function Outcome({ call }: { call: MyCall }): ReactElement | null {
   const by = call.decided_by?.role;
   if (call.status === 'pending') {
     return <p className="text-xs text-muted-foreground">Waits for a decision until {formatWhen(call.expires_at)}.</p>;
+  }
+  if (call.status === 'dispatched') {
+    // Approved and sent to a company MCP server, with no answer recorded: it
+    // will not be sent again (at most once).
+    return (
+      <p className="text-xs text-pretty text-muted-foreground" data-testid="approval-dispatched">
+        Approved{by ? ` by ${by}` : ''} and sent; no answer was recorded, and it will not be sent again.
+      </p>
+    );
   }
   if (call.status === 'rejected') {
     return (

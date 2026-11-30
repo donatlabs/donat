@@ -77,8 +77,13 @@ fn stub_upstream() -> (String, Seen) {
                         { "name": "searchIssues", "description": "Search issues with plain text.",
                           "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] } },
                         { "name": "deleteEverything", "description": "Delete every issue.",
-                          "inputSchema": { "type": "object" } }
+                          "inputSchema": { "type": "object" } },
+                        { "name": "createIssue", "description": "Create an issue.",
+                          "inputSchema": { "type": "object", "properties": { "summary": { "type": "string" } }, "required": ["summary"] } }
                     ] }),
+                    "tools/call" if message["params"]["name"] == json!("createIssue") => json!({
+                        "content": [{ "type": "text", "text": format!("PROJ-2 created: {}", message["params"]["arguments"]["summary"].as_str().unwrap_or_default()) }]
+                    }),
                     "tools/call" => {
                         let query = message["params"]["arguments"]["query"]
                             .as_str()
@@ -335,5 +340,181 @@ fn an_upstream_that_cannot_be_reached_is_answered_in_one_sentence() {
     assert_eq!(
         resp["result"]["content"][0]["text"],
         json!("`jira` could not be reached. Nothing was sent.")
+    );
+}
+
+/// `mcp.yaml` with a write tool every call of which waits for a
+/// `status_editor`.
+fn supervised_yaml(url: &str) -> String {
+    format!(
+        "\
+upstreams:
+  - name: jira
+    url: {url}
+    transport: streamable_http
+    credential:
+      header: {{ name: Authorization, scheme: Bearer, value_from_env: JIRA_MCP_TOKEN }}
+    tools:
+      - {{ upstream: createIssue, name: jira_create, permissions: [user], approval: {{ by: [status_editor] }} }}
+"
+    )
+}
+
+fn person(role: &str, subject: &str) -> Vec<(String, String)> {
+    vec![
+        ("X-Donat-Role".to_string(), role.to_string()),
+        ("X-Donat-User-Id".to_string(), subject.to_string()),
+    ]
+}
+
+#[test]
+fn an_upstream_call_that_needs_approval_is_sent_once_when_approved() {
+    let (url, seen) = stub_upstream();
+    let dir =
+        std::env::temp_dir().join(format!("dist_mcp_gateway_approval_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mcp.yaml"), supervised_yaml(&url)).unwrap();
+    let output = Command::new(engine_binary())
+        .args(["mcp", "pin", "--metadata-dir"])
+        .arg(&dir)
+        .args(["--upstream", "jira"])
+        .env("JIRA_MCP_TOKEN", "tok-1")
+        .output()
+        .expect("run donat mcp pin");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pinned = std::fs::read_to_string(dir.join("mcp_upstreams/jira.yaml")).unwrap();
+
+    let s = Suite::new("mcp_gateway_approval")
+        .env("JIRA_MCP_TOKEN", "tok-1")
+        .start();
+    s.setup_v1q("mcp/setup.yaml");
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&supervised_yaml(&url)).expect("mcp.yaml parses"),
+    );
+    s.add_metadata_file("mcp_upstreams/jira.yaml", &pinned);
+    let calls = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "tools/call")
+            .count()
+    };
+    let tool = |headers: &[(String, String)], name: &str, arguments: Json| {
+        let (status, resp) = s.post(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }),
+            headers,
+        );
+        assert_eq!(status, 200, "{resp}");
+        resp["result"].clone()
+    };
+
+    // Asked: kept, and nothing is sent.
+    let before = calls();
+    let waiting = tool(
+        &person("user", "alice"),
+        "jira_create",
+        json!({ "summary": "Login fails" }),
+    );
+    assert_eq!(waiting["isError"], json!(false), "{waiting}");
+    let approval = &waiting["structuredContent"]["approval"];
+    assert_eq!(approval["status"], json!("pending"), "{waiting}");
+    let id = approval["id"].as_str().unwrap().to_string();
+    assert_eq!(calls(), before, "nothing is sent before a decision");
+
+    // Approved by another person: sent once, with the deployment's credential.
+    let approved = tool(
+        &person("status_editor", "carol"),
+        "approve_call",
+        json!({ "id": id }),
+    );
+    assert_eq!(
+        approved["structuredContent"],
+        json!({ "id": id, "status": "executed" }),
+        "{approved}"
+    );
+    assert_eq!(calls(), before + 1);
+    let again = tool(
+        &person("status_editor", "carol"),
+        "approve_call",
+        json!({ "id": id }),
+    );
+    assert_eq!(again["isError"], json!(true), "{again}");
+    assert_eq!(calls(), before + 1, "never sent twice");
+
+    // The person who asked reads what it returned.
+    let mine = tool(&person("user", "alice"), "list_my_calls", json!({}));
+    let call = &mine["structuredContent"]["calls"][0];
+    assert_eq!(call["status"], json!("executed"), "{mine}");
+    assert!(
+        call["result"]
+            .to_string()
+            .contains("PROJ-2 created: Login fails"),
+        "{mine}"
+    );
+}
+
+#[test]
+fn an_approved_upstream_call_that_cannot_be_sent_waits_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    let pinned = format!(
+        "upstream: jira\nurl: {url}\npinned_at: 2026-11-30T00:00:00Z\nprotocol_version: 2025-06-18\ntools:\n  - name: createIssue\n    description: Create an issue.\n    input_schema: {{ type: object }}\n"
+    );
+    let s = Suite::new("mcp_gateway_approval_down")
+        .env("JIRA_MCP_TOKEN", "tok-1")
+        .start();
+    s.setup_v1q("mcp/setup.yaml");
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&supervised_yaml(&url)).expect("mcp.yaml parses"),
+    );
+    s.add_metadata_file("mcp_upstreams/jira.yaml", &pinned);
+    let tool = |headers: &[(String, String)], name: &str, arguments: Json| {
+        let (_, resp) = s.post(
+            "/mcp",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }),
+            headers,
+        );
+        resp["result"].clone()
+    };
+    let waiting = tool(
+        &person("user", "alice"),
+        "jira_create",
+        json!({ "summary": "x" }),
+    );
+    let id = waiting["structuredContent"]["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let refused = tool(
+        &person("status_editor", "carol"),
+        "approve_call",
+        json!({ "id": id }),
+    );
+    assert_eq!(refused["isError"], json!(true), "{refused}");
+    assert!(
+        refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!(
+                "call `{id}` was not sent: `jira` could not be reached."
+            )),
+        "{refused}"
+    );
+    let pending = tool(
+        &person("status_editor", "carol"),
+        "list_pending_calls",
+        json!({}),
+    );
+    assert_eq!(
+        pending["structuredContent"]["calls"][0]["id"],
+        json!(id),
+        "it waits again: {pending}"
     );
 }

@@ -79,7 +79,16 @@ pub fn supervised_tools(
                 )
             })
         });
-    saved.chain(table)
+    let upstream = mcp
+        .upstreams
+        .iter()
+        .flat_map(|upstream| &upstream.tools)
+        .filter_map(|tool| {
+            tool.approval
+                .as_ref()
+                .map(|approval| (tool.name.as_str(), tool.permissions.as_slice(), approval))
+        });
+    saved.chain(table).chain(upstream)
 }
 
 /// What one `mcp.yaml` says about supervision that it can be refused for on
@@ -120,6 +129,23 @@ pub(crate) fn validate_supervision(mcp: &McpMetadata) -> Result<(), String> {
             return Err(format!(
                 "table tool `{}`: approval.when reads arguments by name, and a table tool's arguments are a filter and a set; publish a saved mutation whose variables carry the values the condition reads",
                 operation.name
+            ));
+        }
+    }
+    for tool in mcp.upstreams.iter().flat_map(|upstream| &upstream.tools) {
+        let Some(approval) = &tool.approval else {
+            continue;
+        };
+        if approval.by.is_empty() {
+            return Err(format!(
+                "tool `{}`: approval.by must name at least one role",
+                tool.name
+            ));
+        }
+        if approval.when.is_some() {
+            return Err(format!(
+                "upstream tool `{}`: approval.when is judged over a saved query's typed variables, and an upstream tool has none; leave `when` out and every call waits",
+                tool.name
             ));
         }
     }
@@ -208,6 +234,16 @@ pub(crate) fn validate_supervision_references(metadata: &Metadata) -> Result<(),
 /// Whether the published tool `name` only reads: a table tool's `query`, or a
 /// saved tool whose document holds only queries ([`saved_query_reads_only`]).
 fn tool_reads_only(metadata: &Metadata, name: &str) -> bool {
+    // An upstream tool reads only when the analyst vouched so.
+    if let Some(tool) = metadata
+        .mcp
+        .upstreams
+        .iter()
+        .flat_map(|upstream| &upstream.tools)
+        .find(|tool| tool.name == name)
+    {
+        return tool.reads_only;
+    }
     if let Some(tool) = metadata.mcp.tools.iter().find(|tool| tool.name == name) {
         return tool
             .source

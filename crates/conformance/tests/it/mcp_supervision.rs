@@ -571,8 +571,8 @@ fn migrations_before_approval_requests() -> &'static Path {
             std::fs::copy(&path, dir.join(name)).expect("copy a migration");
         }
         assert_eq!(
-            left_out, 4,
-            "one migration creates donat.approval_request and three extend it"
+            left_out, 5,
+            "one migration creates donat.approval_request and four extend it"
         );
         dir
     })
