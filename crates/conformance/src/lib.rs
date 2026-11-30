@@ -4012,6 +4012,7 @@ mod tests {
             "mcp_tools",
             "metrics_endpoint",
             "migrate",
+            "otlp_export",
             "petshop_mcp_yaml",
             "petshop_yaml",
             "pethub",

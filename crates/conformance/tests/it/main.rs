@@ -67,6 +67,7 @@ mod mcp_supervision;
 mod mcp_tools;
 mod metrics_endpoint;
 mod migrate;
+mod otlp_export;
 mod process_activity;
 mod process_inbound;
 mod processes;

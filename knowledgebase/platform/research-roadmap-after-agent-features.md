@@ -37,7 +37,7 @@ left of it:
 | 5. Elicitation | #96: the person confirms a supervised call and says why; #103: the person is asked for an argument their agent left out; URL mode sends a person to connect their own account (item 10) | — |
 | 6. Masking | #93: masked columns computed in the database; #102: free-text PII redacted by Presidio through declared connectors (`examples/support-notes`) | — |
 | 7. Secrets | #91, #100, #101: Vault, AWS, Azure and Google references read at start-up | rotation is a rolling restart by decision ([[operations/decisions/012-a-credential-may-be-a-reference-read-from-a-secret-store-at-start-up]]), not a gap |
-| 8. Telemetry | #89: metrics on a port of their own, scraped by Prometheus, Datadog and an OpenTelemetry Collector | trace export |
+| 8. Telemetry | #89: metrics on a port of their own, scraped by Prometheus, Datadog and an OpenTelemetry Collector; metrics and request spans pushed over OTLP/HTTP JSON ([[operations/decisions/013-what-the-engine-counts-and-traces-is-pushed-to-a-collector-it-is-told-of]]) | `traceparent` sent on to upstreams |
 | 9. Helm and Terraform | #81 | — |
 | 10. Company MCP servers | #92: published tool by tool, pinned; #98: the Servers screen; #104: a call may wait for approval, sent at most once; #105: each person's own OAuth2 account (`holder: person`); a person connects their own account (`connect: person`, [[api-surfaces/decisions/033-a-person-connects-their-own-account-at-a-company-mcp-server-and-nobody-elses]]) | approval of a call made with a person's account |
 | 11. SCIM, signed images | #87: signed images and an SBOM; #97: SCIM users as one declared role | SCIM groups |

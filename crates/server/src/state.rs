@@ -495,6 +495,18 @@ pub enum SourceRuntime {
     },
 }
 
+impl SourceRuntime {
+    /// The OpenTelemetry `db.system.name` of this source's database.
+    pub(crate) fn db_system(&self) -> &'static str {
+        match self {
+            SourceRuntime::Postgres { .. } => "postgresql",
+            SourceRuntime::Sqlite { .. } => "sqlite",
+            SourceRuntime::Mysql { .. } => "mysql",
+            SourceRuntime::Clickhouse { .. } => "clickhouse",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimePoolSettings {
     max_connections: usize,
@@ -1403,7 +1415,28 @@ impl AppState {
         self.execute_runtime_query_json(runtime, roots).await
     }
 
+    /// Run `roots` as the one statement they plan to, under a client span of
+    /// the request that asked (ADR operations/013). The span names the
+    /// database system and never the statement's text.
     pub(crate) async fn execute_runtime_query_json(
+        &self,
+        runtime: SourceRuntime,
+        roots: &[RootField],
+    ) -> Result<Json, QueryError> {
+        let mut span =
+            crate::otlp::trace::ChildSpan::start("db.query", crate::otlp::trace::SpanKind::Client);
+        span.set_str("db.system.name", runtime.db_system());
+        span.set_str("db.operation.name", "query");
+        let result = self
+            .execute_runtime_query_json_untraced(runtime, roots)
+            .await;
+        if result.is_err() {
+            span.set_error();
+        }
+        result
+    }
+
+    async fn execute_runtime_query_json_untraced(
         &self,
         runtime: SourceRuntime,
         roots: &[RootField],

@@ -570,7 +570,17 @@ impl<'a> Client<'a> {
         if let Some(session) = &self.session {
             request = request.header("mcp-session-id", session.as_str());
         }
-        let response = request.json(&body).send().await.map_err(|error| {
+        // A client span of the request this call serves (ADR operations/013):
+        // the upstream's host, never the message or its arguments.
+        let mut span =
+            crate::otlp::trace::ChildSpan::outbound("mcp_upstream", "POST", &self.upstream.url);
+        let sent = request.json(&body).send().await;
+        match &sent {
+            Ok(response) => span.set_response_status(response.status().as_u16()),
+            Err(_) => span.set_error(),
+        }
+        drop(span);
+        let response = sent.map_err(|error| {
             if error.is_timeout() {
                 Fault::Timeout
             } else if error.is_connect() {

@@ -558,6 +558,9 @@ async fn record<'a>(
     call: impl FnOnce() -> Call<'a>,
 ) {
     let call = call();
+    // The request's span says which surface answered it and as which role
+    // (ADR operations/013): the role, and no other claim.
+    crate::otlp::trace::note_call(call.surface.as_str(), &session.role);
     // Every call is counted, whether or not the deployment keeps a journal.
     crate::telemetry::observe(crate::telemetry::Observation {
         surface: call.surface.as_str(),

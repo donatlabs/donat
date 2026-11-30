@@ -799,7 +799,16 @@ pub async fn forward(
             }
         }
     }
-    match request.send().await {
+    // A client span of the request this forward serves (ADR operations/013):
+    // the remote's host, never the query or its variables.
+    let mut span = crate::otlp::trace::ChildSpan::outbound("remote_schema", "POST", &target.url);
+    let sent = request.send().await;
+    match &sent {
+        Ok(response) => span.set_response_status(response.status().as_u16()),
+        Err(_) => span.set_error(),
+    }
+    drop(span);
+    match sent {
         Ok(response) => {
             let status = axum::http::StatusCode::from_u16(response.status().as_u16())
                 .unwrap_or(axum::http::StatusCode::OK);

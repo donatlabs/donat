@@ -267,6 +267,10 @@ pub(crate) async fn perform_action(call: ActionCall<'_>) -> Result<Json, ActionF
             return Err(ActionFailure::Transform(message));
         }
     }
+    // A client span of the request this action serves (ADR operations/013):
+    // the handler's host, never its path, the input or the headers.
+    let mut span =
+        crate::otlp::trace::ChildSpan::outbound("action", outgoing.method.as_str(), &outgoing.url);
     let mut req = outgoing.into_request(&state.http);
     // Headers the action declares. `value_from_env` is read here rather than
     // held in the snapshot, so a credential lives in the process environment
@@ -299,12 +303,15 @@ pub(crate) async fn perform_action(call: ActionCall<'_>) -> Result<Json, ActionF
     let response = match req.send().await {
         Ok(r) => r,
         Err(e) => {
+            span.set_error();
             return Err(ActionFailure::Transport(format!(
                 "http exception when calling webhook: {e}"
             )));
         }
     };
     let status = response.status();
+    span.set_response_status(status.as_u16());
+    drop(span);
     // Who did this, in this engine's own journal.
     //
     // An action reaches something outside — an identity provider, a payment
