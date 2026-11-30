@@ -37,8 +37,9 @@ state in it, and so do attachments and tracked functions, which may write.
 ## Decision
 
 A Postgres source needs the engine's runtime schema when:
-- it is the first Postgres source, or the one named `default`. These keep
-  the engine's own rows;
+- the engine keeps its own rows there: the source named `default`, else the
+  first source (`engine_rows_source`, the one rule `serve` also uses for its
+  sessions and journals);
 - one of its tables has a write permission, direct or for a command;
 - one of its tables has an event trigger or an attachment;
 - it tracks a function;
@@ -48,8 +49,9 @@ Every other source is one the deployment only reads. `serve` verifies
 nothing of the engine's in it, and loads no Process catalog from it.
 
 A source that does need the schema and lacks it is refused as before, now
-naming the source, what makes it need the schema, and the two ways out:
-migrate it, or grant only reads there.
+naming the source and why it needs the schema. The refusal also says what
+to do: migrate it, or, unless it is the engine's own source, grant only
+reads there.
 
 `source_needs_engine_schema` decides this, and the boot uses it. The
 conformance harness can leave a source unmigrated, and two cases prove the

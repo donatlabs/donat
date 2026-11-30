@@ -93,19 +93,62 @@ pub async fn validate_check_violation_helper(
     Ok(())
 }
 
-/// Whether `source` needs the engine's runtime schema (`donat.*`) in its
-/// database: it does when the deployment writes there — a write permission
-/// on one of its tables (direct or for a command), an event trigger, an
-/// attachment, a tracked function — or runs a command or a process on it,
-/// and when it is the first Postgres source, which keeps the engine's own
-/// rows. A source that only grants reads needs none of it, so a company's
-/// database can be connected without anything being installed in it.
-pub fn source_needs_engine_schema(metadata: &Metadata, source: &donat_metadata::Source) -> bool {
-    let first = metadata
+/// The source the engine keeps its own rows in (sessions, journals,
+/// approvals): the one named `default`, else the first source of any kind —
+/// the rule `AppState::default_source_name` serves by, kept in one place.
+pub fn engine_rows_source(metadata: &Metadata) -> Option<&str> {
+    metadata
         .sources
         .iter()
-        .find(|candidate| candidate.kind == SourceKind::Postgres)
-        .is_some_and(|candidate| candidate.name == source.name);
+        .find(|source| source.name == "default")
+        .or_else(|| metadata.sources.first())
+        .map(|source| source.name.as_str())
+}
+
+/// Why a source needs the engine's runtime schema (`donat.*`) in its
+/// database, or `None` when the deployment only reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineSchemaNeed {
+    /// The engine keeps its own rows there.
+    EngineRows,
+    /// A write permission (direct or for a command), an event trigger or an
+    /// attachment on one of its tables.
+    Writes,
+    /// It tracks a function.
+    Function,
+    /// A command runs on it.
+    Command,
+    /// A process runs on it.
+    Process,
+}
+
+impl EngineSchemaNeed {
+    fn words(self) -> &'static str {
+        match self {
+            EngineSchemaNeed::EngineRows => "the engine keeps its own rows there",
+            EngineSchemaNeed::Writes => {
+                "one of its tables has a write permission, an event trigger or an attachment"
+            }
+            EngineSchemaNeed::Function => "it tracks a function",
+            EngineSchemaNeed::Command => "a command runs on it",
+            EngineSchemaNeed::Process => "a process runs on it",
+        }
+    }
+}
+
+/// Whether `source` needs the engine's runtime schema in its database, and
+/// why: it does when the engine keeps its own rows there, or when the
+/// deployment writes there or runs a command or a process on it. A source
+/// that only grants reads needs none of it, so a company's database can be
+/// connected without anything being installed in it (ADR
+/// declarative-saas/104).
+pub fn engine_schema_need(
+    metadata: &Metadata,
+    source: &donat_metadata::Source,
+) -> Option<EngineSchemaNeed> {
+    if engine_rows_source(metadata) == Some(source.name.as_str()) {
+        return Some(EngineSchemaNeed::EngineRows);
+    }
     let writes = source.tables.iter().any(|table| {
         !table.insert_permissions.is_empty()
             || !table.update_permissions.is_empty()
@@ -116,18 +159,30 @@ pub fn source_needs_engine_schema(metadata: &Metadata, source: &donat_metadata::
             || !table.event_triggers.is_empty()
             || !table.attachments.is_empty()
     });
-    first
-        || source.name == "default"
-        || writes
-        || !source.functions.is_empty()
-        || metadata
-            .commands
-            .iter()
-            .any(|command| command.source == source.name)
-        || metadata
-            .processes
-            .iter()
-            .any(|process| process.source == source.name)
+    if writes {
+        Some(EngineSchemaNeed::Writes)
+    } else if !source.functions.is_empty() {
+        Some(EngineSchemaNeed::Function)
+    } else if metadata
+        .commands
+        .iter()
+        .any(|command| command.source == source.name)
+    {
+        Some(EngineSchemaNeed::Command)
+    } else if metadata
+        .processes
+        .iter()
+        .any(|process| process.source == source.name)
+    {
+        Some(EngineSchemaNeed::Process)
+    } else {
+        None
+    }
+}
+
+/// Whether `source` needs the engine's runtime schema at all.
+pub fn source_needs_engine_schema(metadata: &Metadata, source: &donat_metadata::Source) -> bool {
+    engine_schema_need(metadata, source).is_some()
 }
 
 /// Validate every real Postgres source and build the exact immutable catalog
@@ -163,23 +218,28 @@ pub async fn validate_serving_catalogs(
         // asked to: every write, command, process and trigger needs the
         // runtime schema, and a read needs none of it (ADR
         // declarative-saas/104).
-        if !source_needs_engine_schema(metadata, source) {
+        let Some(need) = engine_schema_need(metadata, source) else {
             sources.insert(source.name.clone(), DeployedSourceProcessCatalog::default());
             continue;
-        }
+        };
         let client = pool
             .get()
             .await
             .with_context(|| format!("checking Process source `{}`", source.name))?;
-        validate_check_violation_helper(&client).await.with_context(|| {
-            format!(
-                "source `{}` is written to (a write permission, a command, a process, a trigger, \
-                 an attachment or a tracked function), so it needs the engine's own schema: run \
-                 `donat migrate --migrations-dir <engine migrations>` against it, or grant only \
-                 reads there",
-                source.name
-            )
-        })?;
+        if let Err(missing) = validate_check_violation_helper(&client).await {
+            let way_out = if need == EngineSchemaNeed::EngineRows {
+                "run `donat migrate --migrations-dir <engine migrations>` against it".to_owned()
+            } else {
+                "run `donat migrate --migrations-dir <engine migrations>` against it, or grant \
+                 only reads there"
+                    .to_owned()
+            };
+            bail!(
+                "source `{}` needs the engine's own schema ({}), and {missing:#}; {way_out}",
+                source.name,
+                need.words()
+            );
+        }
         let commands = command_catalog.source(&source.name).ok_or_else(|| {
             anyhow::anyhow!(
                 "compiled Command catalog for Process source `{}` is missing",
@@ -552,9 +612,30 @@ mod engine_schema_tests {
         written["update_permissions"] = json!([{ "role": "user", "permission": { "columns": "*", "filter": {}, "check": {} } }]);
         assert!(needs(&metadata(written, json!({})), "company"));
 
+        let mut deleted = read.clone();
+        deleted["delete_permissions"] = json!([{ "role": "user", "permission": { "filter": {} } }]);
+        assert!(needs(&metadata(deleted, json!({})), "company"));
+
+        let mut triggered = read.clone();
+        triggered["event_triggers"] = json!([{ "name": "on_customer", "definition": { "insert": { "columns": "*" } }, "retry_conf": { "num_retries": 0, "interval_sec": 10, "timeout_sec": 60 }, "webhook": "http://example.test" }]);
+        assert!(needs(&metadata(triggered, json!({})), "company"));
+
         let mut for_a_command = read.clone();
         for_a_command["command_insert_permissions"] =
             json!([{ "role": "user", "permission": { "columns": "*", "check": {} } }]);
         assert!(needs(&metadata(for_a_command, json!({})), "company"));
+    }
+
+    #[test]
+    fn the_engines_own_source_is_the_one_named_default_wherever_it_is_listed() {
+        let read = json!({ "table": "customer", "select_permissions": [{ "role": "user", "permission": { "columns": "*", "filter": {} } }] });
+        let mut listed_second: Metadata = metadata(read, json!({}));
+        listed_second.sources.reverse();
+        assert_eq!(super::engine_rows_source(&listed_second), Some("default"));
+        assert!(needs(&listed_second, "default"));
+        assert!(
+            !needs(&listed_second, "company"),
+            "a read-only source listed first is still only read"
+        );
     }
 }

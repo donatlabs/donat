@@ -1406,13 +1406,7 @@ impl AppState {
 
     async fn default_source_name(&self) -> Option<String> {
         let engine = self.engine_snapshot().await;
-        engine
-            .metadata
-            .sources
-            .iter()
-            .find(|source| source.name == "default")
-            .or_else(|| engine.metadata.sources.first())
-            .map(|source| source.name.clone())
+        crate::processes::engine_rows_source(&engine.metadata).map(str::to_owned)
     }
 
     pub async fn default_pool(&self) -> Option<deadpool_postgres::Pool> {

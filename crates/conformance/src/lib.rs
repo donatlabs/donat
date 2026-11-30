@@ -1034,11 +1034,6 @@ impl Suite {
         self
     }
 
-    /// Configure NO authentication mechanism: no JWT, and not even the
-    /// harness's own hook. Every request is then whatever
-    /// `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` names, whatever headers it carries —
-    /// which is what a public deployment looks like, and what the
-    /// unauthorized-role suites exist to prove.
     /// Leave the engine's own schema out of a Postgres source, as a company's
     /// database connected only to be read has none of it.
     pub fn without_engine_schema(mut self, source: &str) -> Self {
@@ -1046,6 +1041,11 @@ impl Suite {
         self
     }
 
+    /// Configure NO authentication mechanism: no JWT, and not even the
+    /// harness's own hook. Every request is then whatever
+    /// `DONAT_GRAPHQL_UNAUTHORIZED_ROLE` names, whatever headers it carries —
+    /// which is what a public deployment looks like, and what the
+    /// unauthorized-role suites exist to prove.
     pub fn no_authentication(mut self) -> Self {
         self.authenticate = false;
         self
@@ -2448,6 +2448,14 @@ impl Running {
             } else {
                 // Source initialization verifies the migration-owned runtime
                 // contract independently for every Postgres database.
+                for name in &self.sources_without_engine_schema {
+                    assert!(
+                        postgres_sources.iter().any(|source| &source.name == name),
+                        "suite {} leaves `{name}` without the engine's schema, but declares no \
+                         Postgres source of that name",
+                        self.name
+                    );
+                }
                 for source in &postgres_sources {
                     if self.sources_without_engine_schema.contains(&source.name) {
                         continue;

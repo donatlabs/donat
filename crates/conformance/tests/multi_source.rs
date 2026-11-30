@@ -514,8 +514,10 @@ fn a_source_written_to_without_the_engines_schema_is_refused_with_what_to_do() {
     let said = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(!status.success(), "{said}");
     assert!(
-        said.contains("source `company` is written to (a write permission, a command, a process, a trigger, an attachment or a tracked function), so it needs the engine's own schema"),
+        said.contains("source `company` needs the engine's own schema (one of its tables has a write permission, an event trigger or an attachment)"),
         "{said}"
     );
+    assert!(said.contains("or grant only reads there"), "{said}");
     assert!(!has_engine_schema(&company.url));
+    let _ = std::fs::remove_dir_all(&dir);
 }
