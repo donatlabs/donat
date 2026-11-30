@@ -694,11 +694,50 @@ function idValue(id: string): { value: string | null } | undefined {
   return undefined;
 }
 
-/** One series of the chart: its identity, what the legend says, and its data key. */
+/** One series of the chart: its identity, what the legend says, its data key and its colour. */
 export interface ChartSeries {
   id: string;
   label: string;
   key: string;
+  color: string;
+}
+
+/** How many of a dimension's values the colours are worked out over. */
+const PALETTE_VALUES = 100;
+
+/**
+ * The question asked once for a dimension's colours: its values over the
+ * whole cube — no period, no filter — in their own order, so a value is the
+ * same colour whichever period or filter is shown.
+ */
+export function paletteArguments(cube: string, measure: string, dimension: string): Record<string, unknown> {
+  return { cube, measures: [measure], dimensions: [dimension], order_by: [`${dimension}:asc`], limit: PALETTE_VALUES };
+}
+
+/** A string's own number, the same on every page: where a value falls among the chart colours when it has no place in `order`. */
+function hashOf(text: string): number {
+  let hash = 0;
+  for (const char of text) hash = (hash * 31 + char.codePointAt(0)!) >>> 0;
+  return hash;
+}
+
+/**
+ * The colour a series is drawn in, decided by what it is and never by where
+ * it falls in the result shown: a dimension's value takes its place among
+ * the cube's values (`order`, from `paletteArguments`), or a place from its
+ * own name where that is not known; the folded rest is muted; a measure on
+ * its own is the first chart colour.
+ */
+export function seriesColor(id: string, order: readonly string[] | null): string {
+  if (id === OTHER_ID) return 'var(--muted-foreground)';
+  if (id.startsWith('measure:')) return chartColor(0);
+  const at = order ? order.indexOf(id) : -1;
+  return chartColor(at >= 0 ? at : hashOf(id));
+}
+
+/** The cube's values of a dimension, as chart ids, in the engine's order: the colours' order. */
+export function paletteOrder(result: CubeResult, dimension: string): string[] {
+  return [...new Set(result.rows.map((row) => valueId(row[dimension])))];
 }
 
 /**
@@ -707,7 +746,7 @@ export interface ChartSeries {
  * literally "Other" or "None" is its own series, not the folded rest or the
  * nulls, and its figures are not merged into theirs.
  */
-export function chartOf(result: CubeResult, cube: CubeSummary, asked: Ask, charted: string) {
+export function chartOf(result: CubeResult, cube: CubeSummary, asked: Ask, charted: string, order: readonly string[] | null = null) {
   const time = timeColumn(result, cube);
   const dimension = asked.dimension !== NONE ? asked.dimension : undefined;
   const xKey = time ?? dimension;
@@ -730,7 +769,7 @@ export function chartOf(result: CubeResult, cube: CubeSummary, asked: Ask, chart
   const named = stacked
     ? [...kept.map(([id, entry]) => ({ id, label: entry.label })), ...(folded ? [{ id: OTHER_ID, label: 'Other' }] : [])]
     : [{ id: `measure:${charted}`, label: charted }];
-  const series: ChartSeries[] = named.map((entry, index) => ({ ...entry, key: `s${index}` }));
+  const series: ChartSeries[] = named.map((entry, index) => ({ ...entry, key: `s${index}`, color: seriesColor(entry.id, order) }));
   const keyOf = new Map(series.map((entry) => [entry.id, entry.key]));
   const points = new Map<string, Record<string, string | number>>();
   for (const row of result.rows) {
@@ -742,7 +781,7 @@ export function chartOf(result: CubeResult, cube: CubeSummary, asked: Ask, chart
     points.set(x, point);
   }
   const config = Object.fromEntries(
-    series.map((entry, index) => [entry.key, { label: entry.label, color: chartColor(index) }]),
+    series.map((entry) => [entry.key, { label: entry.label, color: entry.color }]),
   ) satisfies ChartConfig;
   const sums = series.map((entry) => [...points.values()].reduce((sum, point) => sum + Number(point[entry.key] ?? 0), 0));
   return { data: [...points.values()], series, config, sums, overTime: Boolean(time) };
@@ -781,8 +820,21 @@ function ChartCard({
     setCharted((current) => (measuresKey.split(',').includes(current) ? current : measuresKey.split(',')[0]!));
   }, [measuresKey]);
 
-  const chart = useMemo(() => (result ? chartOf(result, cube, asked, charted) : null), [result, cube, asked, charted]);
   const dimension = asked.dimension !== NONE ? asked.dimension : undefined;
+  // Bars stacked by a dimension's values take their colours from the whole
+  // cube's values, asked once; a chart with no such stack asks nothing.
+  const stacks = Boolean(dimension && asked.grain !== NONE && cube.time_dimensions.length);
+  const palette = useToolCall<CubeResult>('query_cube', stacks ? paletteArguments(cube.name, asked.measures[0]!, dimension!) : null);
+  const order = useMemo(
+    () => (palette.status === 'ready' && dimension ? paletteOrder(palette.data, dimension) : null),
+    [palette, dimension],
+  );
+  // Drawn once the colours are known (or could not be: then by each value's name), never recoloured under the eye.
+  const coloured = !stacks || palette.status === 'ready' || palette.status === 'failed';
+  const chart = useMemo(
+    () => (result && coloured ? chartOf(result, cube, asked, charted, order) : null),
+    [result, coloured, cube, asked, charted, order],
+  );
   const measureToggle = (spacing: number) => (
     <ToggleGroup
       aria-label="Measure charted"
@@ -806,7 +858,7 @@ function ChartCard({
       : asked.dimension !== NONE
         ? `by ${asked.dimension}`
         : '';
-  const series: BarSeries[] = chart ? chart.series.map((entry, index) => ({ key: entry.key, label: entry.label, color: chartColor(index) })) : [];
+  const series: BarSeries[] = chart ? chart.series.map((entry) => ({ key: entry.key, label: entry.label, color: entry.color })) : [];
 
   return (
     <Card className="lg:col-span-2" data-testid="numbers-chart">
@@ -824,7 +876,7 @@ function ChartCard({
       <CardContent className="flex flex-col gap-4">
         {/* On a phone the measures do not fit beside the title: they wrap above the chart. */}
         {asked.measures.length > 1 ? <div className="sm:hidden">{measureToggle(1)}</div> : null}
-        {!result ? (
+        {!result || !coloured ? (
           <Skeleton className="h-56 w-full" />
         ) : !chart ? (
           <p className="flex h-56 items-center justify-center rounded-lg border border-dashed px-6 text-center text-sm text-muted-foreground">

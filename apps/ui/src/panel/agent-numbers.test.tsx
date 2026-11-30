@@ -11,7 +11,9 @@ import {
   formatMeasure,
   formatPeriod,
   inOrder,
+  paletteArguments,
   queryArguments,
+  seriesColor,
   valueFilter,
 } from './agent-numbers';
 import * as notifyModule from './notify';
@@ -235,6 +237,86 @@ describe('the chart’s series', () => {
     expect(new Set(chart.series.map((entry) => entry.id)).size).toBe(6);
     // The value "Other" keeps its own figure; the folded rest is "None", null and "e".
     expect(chart.sums).toEqual([100, 99, 98, 97, 96, 95 + 94 + 93]);
+  });
+});
+
+describe('a value’s colour', () => {
+  const rowsOf = (values: string[]) => ({
+    columns: ['ordered_at__day', 'status', 'revenue'],
+    rows: values.map((status, index) => ({ ordered_at__day: '2026-11-09T00:00:00', status, revenue: 100 - index })),
+    row_count: values.length,
+    truncated: false,
+  });
+  const asked = { cube: 'order_lines', measures: ['revenue'], dimension: 'status', grain: 'day' };
+  const colourOf = (chart: ReturnType<typeof chartOf>, label: string) => chart!.series.find((entry) => entry.label === label)!.color;
+
+  it('stays with the value whatever else the period holds, and wherever it ranks', () => {
+    const order = ['v:cancelled', 'v:delivered', 'v:placed', 'v:shipped'];
+    // "placed" first in one period, third in another, alone in a third.
+    const week = chartOf(rowsOf(['placed', 'shipped', 'delivered']), CUBE, asked, 'revenue', order);
+    const month = chartOf(rowsOf(['delivered', 'shipped', 'placed', 'cancelled']), CUBE, asked, 'revenue', order);
+    const day = chartOf(rowsOf(['placed']), CUBE, asked, 'revenue', order);
+    expect(colourOf(week, 'placed')).toBe('var(--chart-3)');
+    expect(colourOf(month, 'placed')).toBe('var(--chart-3)');
+    expect(colourOf(day, 'placed')).toBe('var(--chart-3)');
+    expect(colourOf(month, 'cancelled')).toBe('var(--chart-1)');
+    // Four values of the cube, four colours.
+    expect(new Set(month!.series.map((entry) => entry.color)).size).toBe(4);
+  });
+
+  it('comes from the value’s own name where the cube’s values could not be read, and the rest is muted', () => {
+    const one = chartOf(rowsOf(['placed', 'shipped']), CUBE, asked, 'revenue');
+    const two = chartOf(rowsOf(['shipped', 'returned', 'placed']), CUBE, asked, 'revenue');
+    expect(colourOf(one, 'placed')).toBe(colourOf(two, 'placed'));
+    expect(seriesColor('\u0000other', null)).toBe('var(--muted-foreground)');
+    expect(seriesColor('measure:revenue', null)).toBe('var(--chart-1)');
+  });
+
+  it('is asked of the whole cube once, and kept when the period changes', async () => {
+    const PALETTE = {
+      columns: ['status', 'revenue'],
+      rows: [{ status: 'cancelled' }, { status: 'delivered' }, { status: 'shipped' }],
+      row_count: 3,
+      truncated: false,
+    };
+    const { sent } = stubMcp({
+      tools: METRICS,
+      calls: {
+        ...answers,
+        query_cube: (args) => (args.limit === 100 ? ok(PALETTE) : answers.query_cube(args)),
+      },
+    });
+    renderAgent(<NumbersScreen />, '/?range=30d');
+    await within(await screen.findByTestId('numbers-chart')).findByRole('group', { name: 'Show series' });
+    // Read afresh each time: the chart is drawn again for another period.
+    const dot = (label: string) => {
+      const legend = within(screen.getByTestId('numbers-chart')).getByRole('group', { name: 'Show series' });
+      const button = [...legend.querySelectorAll('button')].find((entry) => entry.textContent?.startsWith(label))!;
+      return (button.querySelector('span[aria-hidden]') as HTMLElement).style.backgroundColor;
+    };
+    // shipped earns most here, so by rank it would be the first colour; it is the cube's third value.
+    expect(dot('delivered')).toBe('var(--chart-2)');
+    expect(dot('shipped')).toBe('var(--chart-3)');
+    const palette = () => callsOf(sent, 'query_cube').filter((call) => call.arguments?.limit === 100);
+    expect(palette().map((call) => call.arguments)).toEqual([paletteArguments('order_lines', 'revenue', 'status')]);
+    expect(palette()[0]!.arguments).not.toHaveProperty('time_dimension');
+    expect(palette()[0]!.arguments).not.toHaveProperty('filters');
+
+    // Another period asks for its numbers again, and not for the colours.
+    const asked = callsOf(sent, 'query_cube').length;
+    const trigger = screen.getByTestId('numbers-range');
+    fireEvent.pointerDown(trigger, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(trigger, { button: 0 });
+    fireEvent.click(trigger);
+    const option = await screen.findByRole('option', { name: 'Last 7 days' });
+    fireEvent.pointerDown(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(option, { button: 0 });
+    fireEvent.pointerUp(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseUp(option, { button: 0 });
+    fireEvent.click(option);
+    await waitFor(() => expect(callsOf(sent, 'query_cube').length).toBeGreaterThan(asked));
+    await waitFor(() => expect(dot('shipped')).toBe('var(--chart-3)'));
+    expect(palette()).toHaveLength(1);
   });
 });
 
