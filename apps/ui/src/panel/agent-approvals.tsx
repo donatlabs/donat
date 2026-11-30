@@ -97,6 +97,11 @@ interface MyCall {
   /** The call ran, and what it returned was too large for the engine to keep. */
   result_omitted?: boolean;
   error?: unknown;
+  /**
+   * Approved, and not sent: the server could not be called with the person's
+   * own account. Present only while the call waits for approval again.
+   */
+  not_made?: { code?: string; message?: string } | null;
   /** Why the person asked, when their client asked them. */
   reason?: string;
 }
@@ -654,6 +659,17 @@ function Reason({ reason }: { reason?: string }): ReactElement | null {
 function Outcome({ call }: { call: MyCall }): ReactElement | null {
   const by = call.decided_by?.role;
   if (call.status === 'pending') {
+    if (call.not_made?.message) {
+      return (
+        <div
+          className="rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-3 text-sm leading-relaxed text-pretty dark:bg-destructive/10"
+          data-testid="approval-not-made"
+        >
+          <span className="font-medium text-destructive">Approved, and not sent: </span>
+          {call.not_made.message}
+        </div>
+      );
+    }
     return <p className="text-xs text-muted-foreground">Waits for a decision until {formatWhen(call.expires_at)}.</p>;
   }
   if (call.status === 'dispatched') {

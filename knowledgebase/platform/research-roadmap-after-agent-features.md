@@ -39,7 +39,7 @@ left of it:
 | 7. Secrets | #91, #100, #101: Vault, AWS, Azure and Google references read at start-up | rotation is a rolling restart by decision ([[operations/decisions/012-a-credential-may-be-a-reference-read-from-a-secret-store-at-start-up]]), not a gap |
 | 8. Telemetry | #89: metrics on a port of their own, scraped by Prometheus, Datadog and an OpenTelemetry Collector | trace export |
 | 9. Helm and Terraform | #81 | — |
-| 10. Company MCP servers | #92: published tool by tool, pinned; #98: the Servers screen; #104: a call may wait for approval, sent at most once; #105: each person's own OAuth2 account (`holder: person`); a person connects their own account (`connect: person`, [[api-surfaces/decisions/033-a-person-connects-their-own-account-at-a-company-mcp-server-and-nobody-elses]]) | approval of a call made with a person's account |
+| 10. Company MCP servers | #92: published tool by tool, pinned; #98: the Servers screen; #104: a call may wait for approval, sent at most once; #105: each person's own OAuth2 account (`holder: person`); a person connects their own account (`connect: person`, [[api-surfaces/decisions/033-a-person-connects-their-own-account-at-a-company-mcp-server-and-nobody-elses]]); an approved call is sent with the requester's own account ([[api-surfaces/decisions/034-an-approved-call-to-a-company-mcp-server-is-sent-with-the-requesters-own-account]]) | — |
 | 11. SCIM, signed images | #87: signed images and an SBOM; #97: SCIM users as one declared role | SCIM groups |
 | 12. Facts | #94: an agent remembers facts for its person, a newer one closes the older | — |
 

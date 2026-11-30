@@ -271,6 +271,23 @@ describe('ApprovalsScreen, as the person who asked', () => {
     expect(callsOf(sent, 'list_pending_calls')).toEqual([]);
   });
 
+  it('says an approved call that could not be sent with the person’s own account waits again, and why', async () => {
+    const notMade = {
+      ...WAITING,
+      id: 'n',
+      status: 'pending',
+      not_made: {
+        code: 'upstream-not-connected',
+        message: '`jira_file` was approved and not sent: your account at `jira` is not connected; connect it at https://ops.example/connect/jira. It waits for approval again.',
+      },
+    };
+    stubMcp({ tools: REQUESTER, calls: { list_my_calls: () => ok({ calls: [notMade] }) } });
+    renderAgent(<ApprovalsScreen />);
+    const said = await screen.findByTestId('approval-not-made');
+    expect(said.textContent).toContain('Approved, and not sent:');
+    expect(said.textContent).toContain('your account at `jira` is not connected');
+  });
+
   it('says a result the engine did not keep was not kept', async () => {
     const omitted = { ...WAITING, id: 'f', status: 'executed', decided_by: { role: 'manager' }, result: null, result_omitted: true };
     stubMcp({ tools: REQUESTER, calls: { list_my_calls: () => ok({ calls: [omitted] }) } });
