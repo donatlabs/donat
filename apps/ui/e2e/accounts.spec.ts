@@ -164,7 +164,8 @@ test('blocking somebody ends the session they hold, and keeps them out', async (
     await page.goto(`/users/${encodeURIComponent(person.id)}/edit`);
     await page.getByLabel(/^blocked/i).first().check();
     await page.getByRole('button', { name: /^save$/i }).first().click();
-    await expect(page).toHaveURL(/\/users$/, { timeout: 30_000 });
+    // Saving returns to the record that was changed.
+    await expect(page).toHaveURL(new RegExp(`/users/${encodeURIComponent(person.id)}$`), { timeout: 30_000 });
 
     // The engine checks a session against its row, and remembers the answer
     // for a few seconds — so this is waited for, not slept through.

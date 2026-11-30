@@ -148,7 +148,8 @@ test('the journal shows a refused sign-in, with the address that was typed, to t
   await stranger.getByTestId('login-email').fill(guessed);
   await stranger.getByTestId('login-password').fill('a guess at a password');
   await stranger.getByTestId('login-submit').click();
-  await expect(stranger.getByTestId('login-error')).toBeVisible();
+  // A refused address and password is said under the password field.
+  await expect(stranger.getByTestId('login-password-error')).toBeVisible();
   await stranger.close();
 
   await signIn(page);
