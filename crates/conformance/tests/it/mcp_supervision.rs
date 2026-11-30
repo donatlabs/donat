@@ -3727,6 +3727,22 @@ fn tenancy_erase_and_export_include_approval_requests() {
     assert_eq!(exported[0]["requester_subject"], json!("alice"));
     assert_eq!(requests(&s).len(), 2, "exporting removed nothing");
 
+    // A person's own account at a company MCP server (spec 021 §3) is kept
+    // with their tenant; erasing the tenant removes it, and leaves another
+    // tenant's person and the deployment's own credential alone.
+    let mut credentials = database(&s);
+    for (tenant, holder) in [("alpha", "alice"), ("beta", "bea"), ("", "")] {
+        credentials
+            .execute(
+                "INSERT INTO donat.connector_credential (source, connector, instance, subject, \
+                 holder_tenant, holder, access_token, access_expires_at, scopes, token_origin) \
+                 VALUES ('default', 'mcp', 'jira', 'acct', $1, $2, '\\x00'::bytea, now(), \
+                 '{read}', 'https://auth.example/token')",
+                &[&tenant, &holder],
+            )
+            .expect("seed an upstream credential");
+    }
+
     database(&s)
         .execute("UPDATE shop SET status = 'closed' WHERE id = 'alpha'", &[])
         .expect("stop serving alpha");
@@ -3748,6 +3764,28 @@ fn tenancy_erase_and_export_include_approval_requests() {
     assert_eq!(line.split_whitespace().last(), Some("1"), "{erased}");
     let left: Vec<String> = requests(&s).into_iter().map(|request| request.id).collect();
     assert_eq!(left, [beta["id"].as_str().unwrap()]);
+
+    let line = erased
+        .lines()
+        .find(|line| line.contains("donat.connector_credential"))
+        .unwrap_or_else(|| panic!("the person's credential is reported:\n{erased}"));
+    assert_eq!(line.split_whitespace().last(), Some("1"), "{erased}");
+    let holders: Vec<(String, String)> = credentials
+        .query(
+            "SELECT holder_tenant, holder FROM donat.connector_credential ORDER BY 1, 2",
+            &[],
+        )
+        .expect("read the credentials")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        holders,
+        [
+            (String::new(), String::new()),
+            ("beta".to_string(), "bea".to_string())
+        ]
+    );
 }
 
 // ------------------------------------------------- what the review found

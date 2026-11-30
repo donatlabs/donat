@@ -11,6 +11,7 @@ import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 const JIRA = {
   name: 'jira',
+  account: 'yours',
   host: 'jira.example.com',
   server: { name: 'Atlassian MCP', version: '2.1' },
   pinned_at: '2026-11-29T10:00:00Z',
@@ -20,7 +21,7 @@ const JIRA = {
     { name: 'jira_comment', upstream: 'addComment', title: null, description: null, reads_only: false },
   ],
 };
-const GITHUB = { name: 'github', host: 'api.github.com', server: null, pinned_at: null, protocol_version: null, tools: [JIRA.tools[0]!] };
+const GITHUB = { name: 'github', account: 'deployment', host: 'api.github.com', server: null, pinned_at: null, protocol_version: null, tools: [JIRA.tools[0]!] };
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -35,7 +36,9 @@ describe('ServersScreen', () => {
     renderAgent(<ServersScreen />);
     const list = await screen.findByTestId('servers-list');
     expect(within(list).getByText('jira')).toBeTruthy();
-    expect(within(list).getByText(/2 tools · jira.example.com/)).toBeTruthy();
+    expect(within(list).getByText(/2 tools · Your account · jira.example.com/)).toBeTruthy();
+    expect(screen.getByTestId('server-account').textContent).toBe('Your own account there, never your session');
+    expect(screen.getByTestId('server-account-note').textContent).toContain('nothing is sent');
     const detail = screen.getByTestId('server-detail');
     expect(detail.textContent).toContain('It says it is Atlassian MCP 2.1, at jira.example.com.');
     expect(screen.getByTestId('server-pinned').textContent).toBe('2026-11-29');
@@ -46,6 +49,8 @@ describe('ServersScreen', () => {
     fireEvent.click(within(list).getByText('github'));
     expect(screen.getByTestId('server-detail').textContent).toContain('A company MCP server, at api.github.com.');
     expect(screen.getByTestId('server-pinned').textContent).toBe('Not pinned');
+    expect(screen.getByTestId('server-account').textContent).toBe('The deployment’s account, never your session');
+    expect(screen.queryByTestId('server-account-note')).toBeNull();
   });
 
   it('is not offered to a role the engine lists no server tool to', async () => {

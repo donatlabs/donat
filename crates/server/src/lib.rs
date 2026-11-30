@@ -48,8 +48,12 @@ pub mod ws;
 
 /// What `donat mcp pin` reads: an upstream's `initialize` answer and its
 /// tools, listed once with the deployment's credential.
+///
+/// `authorization` is the `Authorization` value an OAuth2 upstream is listed
+/// with, read from the credential store; `None` for any other credential.
 pub async fn mcp_gateway_list_tools(
     upstream: &donat_metadata::upstreams::McpUpstream,
+    authorization: Option<&str>,
 ) -> Result<(serde_json::Value, Vec<serde_json::Value>), String> {
-    mcp::gateway::list_tools(upstream).await
+    mcp::gateway::list_tools(upstream, authorization).await
 }

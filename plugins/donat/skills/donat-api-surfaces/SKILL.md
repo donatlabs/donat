@@ -998,12 +998,44 @@ Then run `donat mcp pin --metadata-dir metadata --upstream jira`. It writes
 it and commit it. The engine serves exactly that, and refuses to start
 without it. `credential: none` is for a server that needs nothing.
 
+When the server signs people in with OAuth2 — "each employee should see Jira
+as themselves" — declare `credential.oauth2` with `holder: person`. When one
+service account is meant — "the bot account reads the wiki" — say
+`holder: deployment`.
+
+```yaml
+    credential:
+      oauth2:
+        holder: person                     # or deployment: one account for everyone
+        # person: X-Donat-User-Id          # the default; never a role or the tenant variable
+        authorization_endpoint: https://auth.atlassian.example/authorize
+        token_endpoint: https://auth.atlassian.example/oauth/token
+        redirect_uri: https://ops.example.com/oauth/jira
+        client_id: { value_from_env: JIRA_MCP_CLIENT_ID }
+        client_secret: { value_from_env: JIRA_MCP_CLIENT_SECRET }
+        scopes: [read:jira-work, offline_access]
+```
+
+The account decides only *who* the call is made as at Jira; *which roles*
+may call a tool is still `permissions:`. Tokens are obtained at deploy time,
+never by a request: `donat connector authorize --source default --instance
+jira` for the deployment's account, `... --holder <person id> [--tenant <t>]`
+for one person's (that person signs in at the printed URL). The engine needs
+`DONAT_CREDENTIAL_KEY` to keep them, refreshes them on use, and will not
+start while a `holder: deployment` upstream has no stored token. A person
+who has not connected is told so, and nothing is sent. `donat connector
+credentials list` shows each holder; `revoke --holder <person>` disconnects
+one; `donat tenancy erase` removes a tenant's people's tokens. Authorize
+before pinning: `donat mcp pin` lists an OAuth2 server with a stored token —
+the deployment's, or `--holder <person>`'s for `holder: person`.
+
 An upstream tool that changes something in the company's system can wait for
 a second person, like any other: `approval: { by: [manager] }` on its line
 (never `when:` — it has no typed arguments a rule could read). The call is
 sent once, when approved, with the deployment's credential; a call the
 server never received waits again, and one sent with no answer is never sent
-twice.
+twice. A server called with an OAuth2 account takes no `approval` yet;
+load refuses the pair.
 
 A role given any upstream tool is also listed `describe_upstreams`, which
 says which servers it reaches and what each was pinned as, without calling

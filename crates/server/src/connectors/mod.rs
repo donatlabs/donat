@@ -998,6 +998,10 @@ pub struct ConnectorRegistry {
     /// forgets the declaration cannot even notice.
     oauth2_instances: BTreeSet<String>,
     credentials: Option<Arc<CredentialRuntime>>,
+    /// The OAuth2 credentials of `mcp.yaml` upstreams (spec 021 §3), keyed by
+    /// upstream name. Each runtime is that of the source the upstream's
+    /// credentials are kept in.
+    upstream_credentials: BTreeMap<String, Arc<CredentialRuntime>>,
 }
 
 impl ConnectorRegistry {
@@ -1095,6 +1099,7 @@ impl ConnectorRegistry {
                 .map(|instance| instance.name.clone())
                 .collect(),
             credentials: None,
+            upstream_credentials: BTreeMap::new(),
         })
     }
 
@@ -1107,6 +1112,7 @@ impl ConnectorRegistry {
             source_name: None,
             oauth2_instances: BTreeSet::new(),
             credentials: None,
+            upstream_credentials: BTreeMap::new(),
         }
     }
 
@@ -1157,6 +1163,52 @@ impl ConnectorRegistry {
             .map_err(ConnectorRegistryError::Credentials)?;
         self.credentials = Some(Arc::new(runtime));
         Ok(())
+    }
+
+    /// Resolve the OAuth2 credentials of `mcp.yaml`'s upstreams before the
+    /// listener binds: the sealing key, each client identity, and — for an
+    /// upstream the deployment holds — the proof that its credential is stored
+    /// (spec 021 §9). An upstream held per person needs no stored row to
+    /// start: nobody has to have connected.
+    pub async fn attach_upstream_credentials(
+        &mut self,
+        metadata: &Metadata,
+        default_database_url: &str,
+    ) -> Result<(), ConnectorRegistryError> {
+        let pool_of = |name: &str| {
+            let source = metadata
+                .sources
+                .iter()
+                .find(|source| source.name == name)
+                .ok_or(CredentialRuntimeError::StoreUnreachable)?;
+            crate::state::make_pool(&crate::state::resolve_source_url(
+                source,
+                default_database_url,
+            ))
+            .map_err(|_| CredentialRuntimeError::StoreUnreachable)
+        };
+        let runtimes = CredentialRuntime::resolve_upstreams_with(metadata, &pool_of, &|name| {
+            std::env::var(name).ok()
+        })
+        .map_err(ConnectorRegistryError::Credentials)?;
+        for runtime in runtimes {
+            runtime
+                .validate_stored_credentials()
+                .await
+                .map_err(ConnectorRegistryError::Credentials)?;
+            let runtime = Arc::new(runtime);
+            for upstream in runtime.instances() {
+                self.upstream_credentials
+                    .insert(upstream.to_owned(), Arc::clone(&runtime));
+            }
+        }
+        Ok(())
+    }
+
+    /// The credential runtime an `mcp.yaml` upstream's OAuth2 token is read
+    /// through, when it declares one.
+    pub fn upstream_credentials(&self, upstream: &str) -> Option<&Arc<CredentialRuntime>> {
+        self.upstream_credentials.get(upstream)
     }
 
     /// Install an already-resolved credential runtime.

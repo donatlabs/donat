@@ -16,7 +16,10 @@
 //!   a code, never starts an authorization, and never returns a token.
 //! - It is not a permission bypass. A credential names a *provider* account,
 //!   not a Donat role. `subject` is recorded so an operator can tell two
-//!   authorizations apart and never enters a permission decision.
+//!   authorizations apart and never enters a permission decision. An
+//!   `mcp.yaml` upstream held per person (spec 021 §3) keys its rows by the
+//!   person too (`holder`, `holder_tenant`): that only chooses which upstream
+//!   account a call that person made is made as, and is bound into the seal.
 //! - It is not a background loop. Refresh happens on use, inside the attempt
 //!   that needs the header, under that attempt's own deadline.
 //!
@@ -52,6 +55,7 @@ pub mod oauth;
 pub mod probe;
 pub mod refresh;
 pub mod runtime;
+pub mod schema;
 mod seal;
 pub mod store;
 
