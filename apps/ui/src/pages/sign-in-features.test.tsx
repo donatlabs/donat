@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import type { ReactElement } from 'react';
 
@@ -26,13 +26,16 @@ const person: SessionState = {
   user: { id: 'u-1', email: 'ada@example.test', name: 'Ada', password: true },
 };
 
+let signOut: ReturnType<typeof vi.fn<() => void>>;
+
 function mount(element: ReactElement, routes: Record<string, Answer>, session: SessionState = person, at = '/') {
   const engine = stubEngine({ 'GET /auth/providers': json({ password: true, password_min_length: 12, sso: [] }), ...routes });
+  signOut = vi.fn<() => void>();
   const transport: AuthTransport = {
     authorize: () => ({ headers: {}, credentials: 'include' }),
     session: async () => session,
     recover: async () => false,
-    signOut: () => {},
+    signOut,
   };
   render(
     <MemoryRouter initialEntries={[at]}>
@@ -47,18 +50,23 @@ function mount(element: ReactElement, routes: Record<string, Answer>, session: S
 }
 
 let navigation: ReturnType<typeof watchNavigation>;
+let writeText: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   navigation = watchNavigation();
+  writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
 });
 afterEach(() => {
   navigation.restore();
   vi.unstubAllGlobals();
 });
 
+const lastNavigation = () => String(navigation.assign.mock.calls.at(-1)?.[0]);
+
 describe('a password somebody else knows', () => {
   const mustChange: SessionState = { ...person, passwordChangeRequired: true };
 
-  it('is changed here, and then the person goes where they were going', async () => {
+  it('is changed here, asked for once, and then the person goes where they were going', async () => {
     const engine = mount(
       <ChangePasswordPage />,
       { 'POST /auth/password': json({ role: 'support', user: { id: 'u-1', email: 'ada@example.test' } }) },
@@ -68,7 +76,8 @@ describe('a password somebody else knows', () => {
 
     fireEvent.change(await screen.findByTestId('password-current'), { target: { value: 'typed by an operator' } });
     fireEvent.change(screen.getByTestId('password-new'), { target: { value: 'only mine, and long' } });
-    fireEvent.change(screen.getByTestId('password-repeat'), { target: { value: 'only mine, and long' } });
+    // It can be read back instead of typed twice.
+    expect(screen.queryByTestId('password-repeat')).toBeNull();
     fireEvent.click(screen.getByTestId('password-submit'));
 
     await waitFor(() => expect(navigation.assign).toHaveBeenCalledWith('/invitations'));
@@ -76,6 +85,17 @@ describe('a password somebody else knows', () => {
       current_password: 'typed by an operator',
       new_password: 'only mine, and long',
     });
+  });
+
+  it('names the account for a password manager, and uses settings-9’s labels', async () => {
+    mount(<ChangePasswordPage />, {}, mustChange, '/password');
+
+    const username = (await screen.findByTestId('password-username')) as HTMLInputElement;
+    expect(username.value).toBe('ada@example.test');
+    expect(username.readOnly).toBe(true);
+    expect(username.getAttribute('autocomplete')).toBe('username');
+    expect(screen.getByLabelText('Current password')).toBeTruthy();
+    expect(screen.getByLabelText('New password')).toBeTruthy();
   });
 
   it('says under the new password why it was refused, until it is edited', async () => {
@@ -88,14 +108,28 @@ describe('a password somebody else knows', () => {
 
     fireEvent.change(await screen.findByTestId('password-current'), { target: { value: 'typed by an operator' } });
     fireEvent.change(screen.getByTestId('password-new'), { target: { value: 'typed by an operator' } });
-    fireEvent.change(screen.getByTestId('password-repeat'), { target: { value: 'typed by an operator' } });
     fireEvent.click(screen.getByTestId('password-submit'));
 
     // Under the new password, not at the bottom of the form.
     expect((await screen.findByTestId('password-new-error')).textContent).toMatch(/one you have now/);
+    expect(screen.getByTestId('password-new')).toHaveAttribute('aria-invalid', 'true');
     expect(screen.queryByTestId('password-error')).toBeNull();
     fireEvent.change(screen.getByTestId('password-new'), { target: { value: 'something else entirely' } });
     expect(screen.queryByTestId('password-new-error')).toBeNull();
+  });
+
+  it('lets somebody who is not this person sign out, and come back to choose theirs', async () => {
+    const engine = mount(
+      <ChangePasswordPage />,
+      { 'POST /auth/logout': new Response(null, { status: 204 }) },
+      mustChange,
+      '/password?redirect=%2Fusers',
+    );
+
+    fireEvent.click(await screen.findByTestId('password-sign-out'));
+
+    await waitFor(() => expect(lastNavigation()).toBe(`/login?redirect=${encodeURIComponent('/password?redirect=%2Fusers')}`));
+    expect(engine.calls.some((call) => call.method === 'POST' && call.path === '/auth/logout')).toBe(true);
   });
 
   it('sends a session that may go anywhere straight on', async () => {
@@ -126,6 +160,42 @@ describe('a session good only for choosing a new password', () => {
   });
 });
 
+describe('the consent screen', () => {
+  const REQUEST = 'client_id=c-1&state=s';
+
+  it('lets somebody who is not the person named sign out, and come back to the same request', async () => {
+    const engine = mount(
+      <ConnectPage />,
+      {
+        [`GET /oauth/client?${REQUEST}`]: json({ client_name: 'Research Agent', redirect_address: 'this computer' }),
+        'POST /auth/logout': new Response(null, { status: 204 }),
+      },
+      person,
+      `/connect?${REQUEST}`,
+    );
+
+    const line = (await screen.findByTestId('connect-sign-out')).closest('p')!;
+    expect(line.textContent).toBe('Not you? Sign out');
+    fireEvent.click(screen.getByTestId('connect-sign-out'));
+
+    await waitFor(() => expect(lastNavigation()).toBe(`/login?redirect=${encodeURIComponent(`/connect?${REQUEST}`)}`));
+    expect(engine.calls.some((call) => call.method === 'POST' && call.path === '/auth/logout')).toBe(true);
+  });
+
+  it('offers the way back to the panel when the request cannot be approved', async () => {
+    mount(
+      <ConnectPage />,
+      { [`GET /oauth/client?${REQUEST}`]: json({ error: 'invalid_client' }, 400) },
+      person,
+      `/connect?${REQUEST}`,
+    );
+
+    const outcome = await screen.findByTestId('connect-refused');
+    expect(within(outcome).getByRole('link', { name: 'Go to the panel' }).getAttribute('href')).toBe('/');
+    expect(outcome.querySelector('[data-slot="auth-icon"]')).not.toBeNull();
+  });
+});
+
 describe('a device signing in with a code', () => {
   it('normalises a code however it was typed', () => {
     expect(normaliseUserCode('abcd 2345')).toBe('ABCD-2345');
@@ -152,6 +222,26 @@ describe('a device signing in with a code', () => {
       user_code: 'ABCD-2345',
       approve: true,
     });
+    // Not a dead end: where the connection can be ended.
+    expect(screen.getByRole('link', { name: 'Your account' }).getAttribute('href')).toBe('/account#applications');
+  });
+
+  it('offers to connect another device after turning one away', async () => {
+    mount(
+      <DevicePage />,
+      {
+        'GET /oauth/device?user_code=ABCD-2345': json({ client_name: 'CI Agent', user_code: 'ABCD-2345' }),
+        'POST /oauth/device': json({ status: 'denied' }),
+      },
+      person,
+      '/device?user_code=ABCD-2345',
+    );
+
+    fireEvent.click(await screen.findByTestId('device-deny'));
+    expect((await screen.findByTestId('device-status')).textContent).toMatch(/was not connected/);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect another device' }));
+
+    expect(((await screen.findByTestId('device-code')) as HTMLInputElement).value).toBe('');
   });
 
   it('signs in again when the session ended while the page was open, back to the same code', async () => {
@@ -165,23 +255,80 @@ describe('a device signing in with a code', () => {
       '/device?user_code=ABCD-2345',
     );
     fireEvent.click(await screen.findByTestId('device-allow'));
-    await waitFor(() => expect(String(navigation.assign.mock.calls.at(-1)?.[0])).toMatch(/^\/login\?redirect=.*device/));
+    await waitFor(() => expect(lastNavigation()).toMatch(/^\/login\?redirect=.*device/));
   });
 
-  it('asks for the code again, without saying which way it failed', async () => {
+  it('says under the code that it did not check out, without saying which way it failed', async () => {
     mount(
       <DevicePage />,
       { 'GET /oauth/device?user_code=ZZZZ-9999': refused(404, 'invalid_user_code') },
       person,
       '/device?user_code=ZZZZ-9999',
     );
-    expect((await screen.findByTestId('device-refused')).textContent).toMatch(/does not exist, was already used, or has expired/);
-    expect(screen.getByTestId('device-code')).toBeDefined();
+    expect((await screen.findByTestId('device-code-error')).textContent).toMatch(
+      /does not exist, was already used, or has expired/,
+    );
+    const field = screen.getByTestId('device-code');
+    expect(field).toHaveAttribute('aria-invalid', 'true');
+    expect(field).toHaveAttribute('aria-describedby', 'device-code-error');
+    expect(screen.queryByTestId('device-error')).toBeNull();
+  });
+
+  it('takes the code in two groups of four, upper-cased, and says it is checking it', async () => {
+    let answer!: (response: Response) => void;
+    mount(
+      <DevicePage />,
+      { 'GET /oauth/device?user_code=ABCD-2345': () => new Promise<Response>((resolve) => (answer = resolve)) as unknown as Response },
+      person,
+      '/device',
+    );
+
+    const field = (await screen.findByTestId('device-code')) as HTMLInputElement;
+    // sign-in-11's InputOTP: eight slots, two groups and a separator between them.
+    expect(document.querySelectorAll('[data-slot="input-otp-group"]')).toHaveLength(2);
+    expect(document.querySelectorAll('[data-slot="input-otp-slot"]')).toHaveLength(8);
+    expect(document.querySelector('[data-slot="input-otp-separator"]')).not.toBeNull();
+    expect(screen.getByTestId('device-check')).toBeDisabled();
+
+    fireEvent.change(field, { target: { value: 'abcd2345' } });
+    expect(field.value).toBe('ABCD2345');
+
+    fireEvent.click(screen.getByTestId('device-check'));
+    await waitFor(() => expect(screen.getByTestId('device-check').textContent).toBe('Checking…'));
+    await act(async () => answer(json({ client_name: 'CI Agent', user_code: 'ABCD-2345' })));
+    expect((await screen.findByTestId('device-client')).textContent).toBe('CI Agent');
+  });
+
+  it('drops the dash and spaces from a pasted code', async () => {
+    mount(<DevicePage />, {}, person, '/device');
+    const field = (await screen.findByTestId('device-code')) as HTMLInputElement;
+
+    fireEvent.paste(field, { clipboardData: { getData: () => 'abcd-23 45' } });
+
+    await waitFor(() => expect(field.value).toBe('ABCD2345'));
+  });
+
+  it('lets somebody who is not the person named sign out, and come back to the same code', async () => {
+    mount(
+      <DevicePage />,
+      {
+        'GET /oauth/device?user_code=ABCD-2345': json({ client_name: 'CI Agent', user_code: 'ABCD-2345' }),
+        'POST /auth/logout': new Response(null, { status: 204 }),
+      },
+      person,
+      '/device?user_code=ABCD-2345',
+    );
+
+    fireEvent.click(await screen.findByTestId('device-sign-out'));
+
+    await waitFor(() =>
+      expect(lastNavigation()).toBe(`/login?redirect=${encodeURIComponent('/device?user_code=ABCD-2345')}`),
+    );
   });
 });
 
 describe('the account’s connections', () => {
-  it('lists connected applications and ends one', async () => {
+  it('lists connected applications and ends one, once asked', async () => {
     let ended = false;
     const engine = mount(<ConnectedApplicationsCard />, {
       'GET /auth/applications': () =>
@@ -197,11 +344,34 @@ describe('the account’s connections', () => {
     });
 
     expect(await screen.findByText('Claude Desktop')).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: /^end$/i }));
-    fireEvent.click(await screen.findByTestId('application-end-confirm'));
+    // settings-8's quiet row action: ghost, small, destructive text.
+    const end = screen.getByRole('button', { name: 'End Claude Desktop' });
+    expect(end.textContent).toBe('End');
+    expect(end.className).toContain('text-destructive');
+    fireEvent.click(end);
+
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog.textContent).toMatch(/Claude Desktop stops acting as you/);
+    expect(engine.calls.some((call) => call.method === 'DELETE')).toBe(false);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'End connection' }));
 
     await waitFor(() => expect(screen.queryByText('Claude Desktop')).toBeNull());
     expect(engine.calls.some((call) => call.method === 'DELETE' && call.path === '/auth/applications/g-1')).toBe(true);
+  });
+
+  it('offers to read the list again when it could not be read', async () => {
+    let attempts = 0;
+    mount(<ConnectedApplicationsCard />, {
+      'GET /auth/applications': () => {
+        attempts += 1;
+        return attempts === 1 ? refused(500, 'unavailable') : json({ applications: [] });
+      },
+    });
+
+    expect(await screen.findByTestId('applications-error')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+
+    expect(await screen.findByText(/No application is connected/)).toBeDefined();
   });
 
   it('says what each key is now, and offers only what can still be done to it', async () => {
@@ -211,6 +381,7 @@ describe('the account’s connections', () => {
       'GET /auth/keys': json({
         keys: [
           { id: 'k-live', name: 'Live', created_at: iso(-day), expires_at: iso(30 * day), last_used_at: null, revoke_at: null },
+          { id: 'k-soon', name: 'Soon', created_at: iso(-80 * day), expires_at: iso(5 * day + 3_600_000), last_used_at: null, revoke_at: null },
           { id: 'k-rot', name: 'Rotating', created_at: iso(-day), expires_at: iso(30 * day), last_used_at: null, revoke_at: iso(day) },
           { id: 'k-rev', name: 'Revoked', created_at: iso(-2 * day), expires_at: iso(30 * day), last_used_at: null, revoke_at: iso(-day) },
           { id: 'k-exp', name: 'Old', created_at: iso(-90 * day), expires_at: iso(-day), last_used_at: null, revoke_at: null },
@@ -218,20 +389,65 @@ describe('the account’s connections', () => {
       }),
     });
     const rows = await screen.findAllByTestId('key');
-    const row = (name: string) => rows.find((r) => r.textContent?.includes(name))!;
-    const buttons = (name: string) => Array.from(row(name).querySelectorAll('button')).map((b) => b.textContent);
+    const row = (name: string) => rows.find((r) => r.querySelector('h3')?.textContent === name)!;
+    const menu = (name: string) => within(row(name)).queryByRole('button', { name: `Actions for ${name}` });
+    const items = async (name: string) => {
+      fireEvent.click(menu(name)!);
+      const list = (await screen.findAllByRole('menuitem')).map((item) => item.textContent);
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryAllByRole('menuitem')).toHaveLength(0));
+      return list;
+    };
+
+    // The card says how many, as settings-8 does.
+    expect(screen.getByText(/^3 active, 2 ended in the last 30 days\./)).toBeDefined();
 
     expect(row('Live').textContent).toMatch(/Active/);
-    expect(buttons('Live')).toEqual(['Replace', 'Revoke']);
+    expect(row('Live').textContent).toMatch(/created /);
+    expect(await items('Live')).toEqual(['Replace', 'Revoke']);
+    expect(row('Soon').textContent).toMatch(/Expires in 5 days/);
     expect(row('Rotating').textContent).toMatch(/Stops/);
-    expect(buttons('Rotating')).toEqual(['Revoke']);
+    expect(await items('Rotating')).toEqual(['Revoke']);
     expect(row('Revoked').textContent).toMatch(/Revoked/);
-    expect(buttons('Revoked')).toEqual([]);
+    expect(menu('Revoked')).toBeNull();
     expect(row('Old').textContent).toMatch(/Expired/);
-    expect(buttons('Old')).toEqual([]);
+    expect(menu('Old')).toBeNull();
+    // Ended rows are drawn muted.
+    expect(row('Old').className).toContain('bg-muted/30');
+    expect(row('Live').className).not.toContain('bg-muted/30');
   });
 
-  it('issues a key, shows its value once, and lists it without the value', async () => {
+  it('revokes a key from its menu, once asked', async () => {
+    let revoked = false;
+    const engine = mount(<AccessKeysCard />, {
+      'GET /auth/keys': () =>
+        json({
+          keys: revoked
+            ? []
+            : [{ id: 'k-1', name: 'Nightly', created_at: '2026-11-29T10:00:00Z', expires_at: '2099-01-01T00:00:00Z', last_used_at: null, revoke_at: null }],
+        }),
+      'DELETE /auth/keys/k-1': () => {
+        revoked = true;
+        return new Response(null, { status: 204 });
+      },
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Nightly' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Revoke' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog.textContent).toMatch(/cannot be undone/);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke key' }));
+
+    await waitFor(() => expect(screen.queryByTestId('key')).toBeNull());
+    expect(engine.calls.some((call) => call.method === 'DELETE' && call.path === '/auth/keys/k-1')).toBe(true);
+  });
+
+  /**
+   * Regression: the dialog showing a key once had a close button and closed on
+   * Escape, so the only copy of a working key could be thrown away by a stray
+   * key press.
+   */
+  it('issues a key, keeps it on screen until it is copied or let go on purpose, and lists it without the value', async () => {
     let issued = false;
     const engine = mount(<AccessKeysCard />, {
       'GET /auth/keys': () =>
@@ -248,17 +464,93 @@ describe('the account’s connections', () => {
 
     fireEvent.click(await screen.findByTestId('key-new'));
     fireEvent.change(await screen.findByTestId('key-name'), { target: { value: 'Nightly report' } });
+    // Before anything is made, the dialog says until when the key will work.
+    expect(screen.getByTestId('key-works-until').textContent).toMatch(/^Works until /);
     fireEvent.click(screen.getByTestId('key-create'));
 
-    expect((await screen.findByTestId('key-value')).textContent).toBe('eyJ.secret.value');
+    const value = (await screen.findByTestId('key-value')) as HTMLInputElement;
+    expect(value.value).toBe('eyJ.secret.value');
+    expect(value.readOnly).toBe(true);
     expect(engine.calls.find((call) => call.path === '/auth/keys' && call.method === 'POST')?.body).toEqual({
       name: 'Nightly report',
       expires_in_days: 90,
     });
+    const dialog = screen.getByTestId('key-dialog');
+    // Focus starts on copying it; there is no close button to reach instead.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('key-copy')));
+    expect(within(dialog).queryByRole('button', { name: 'Close' })).toBeNull();
+    // How a program uses it: the header it sends, and where it sends it.
+    expect((screen.getByTestId('key-header') as HTMLInputElement).value).toBe('Authorization: Bearer eyJ.secret.value');
+    expect((screen.getByTestId('key-graphql') as HTMLInputElement).value).toBe(`${window.location.origin}/v1/graphql`);
+    expect((screen.getByTestId('key-mcp') as HTMLInputElement).value).toBe(`${window.location.origin}/mcp`);
+
+    // Escape does not throw it away: it asks.
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(await screen.findByTestId('key-close-question')).toBeDefined();
+    expect(screen.getByTestId('key-value')).toBeDefined();
+    fireEvent.click(screen.getByTestId('key-keep-open'));
+    expect(screen.queryByTestId('key-close-question')).toBeNull();
+
+    // Neither does Done, before anything was copied.
+    fireEvent.click(screen.getByTestId('key-done'));
+    expect(await screen.findByTestId('key-close-question')).toBeDefined();
+    expect(screen.getByTestId('key-value')).toBeDefined();
+
+    // Copied: said aloud, and Done closes it.
+    fireEvent.click(screen.getByTestId('key-copy'));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('eyJ.secret.value'));
+    await waitFor(() => expect(within(dialog).getByText('Key copied.')).toBeDefined());
+    expect(screen.getByTestId('key-copy')).toHaveAttribute('aria-label', 'Key copied');
     fireEvent.click(screen.getByTestId('key-done'));
 
     await waitFor(() => expect(screen.getByTestId('key')).toBeDefined());
     // Listed by name and dates; the value is gone for good.
+    await waitFor(() => expect(screen.queryByTestId('key-value')).toBeNull());
+    expect(screen.queryByDisplayValue('eyJ.secret.value')).toBeNull();
     expect(screen.queryByText('eyJ.secret.value')).toBeNull();
+  });
+
+  it('closes on Escape like any dialog while nothing has been issued', async () => {
+    mount(<AccessKeysCard />, { 'GET /auth/keys': json({ keys: [] }) });
+
+    fireEvent.click(await screen.findByTestId('key-new'));
+    const dialog = await screen.findByTestId('key-dialog');
+    expect(within(dialog).getByRole('button', { name: 'Close' })).toBeDefined();
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+
+    await waitFor(() => expect(screen.queryByTestId('key-dialog')).toBeNull());
+  });
+
+  it('lets a key that was not copied go, when the person says so', async () => {
+    mount(<AccessKeysCard />, {
+      'GET /auth/keys': json({ keys: [] }),
+      'POST /auth/keys': json({ id: 'k-1', name: 'Scratch', key: 'eyJ.scratch', expires_at: '2027-02-27T10:00:00Z' }, 201),
+    });
+
+    fireEvent.click(await screen.findByTestId('key-new'));
+    fireEvent.change(await screen.findByTestId('key-name'), { target: { value: 'Scratch' } });
+    fireEvent.click(screen.getByTestId('key-create'));
+    await screen.findByTestId('key-value');
+
+    fireEvent.click(screen.getByTestId('key-done'));
+    fireEvent.click(await screen.findByTestId('key-close-anyway'));
+
+    await waitFor(() => expect(screen.queryByTestId('key-dialog')).toBeNull());
+  });
+
+  it('says when the old key stops before a replacement is made', async () => {
+    mount(<AccessKeysCard />, {
+      'GET /auth/keys': json({
+        keys: [{ id: 'k-1', name: 'Nightly', created_at: '2026-11-29T10:00:00Z', expires_at: '2099-01-01T00:00:00Z', last_used_at: null, revoke_at: null }],
+      }),
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Nightly' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Replace' }));
+
+    // The default grace is a day: a moment, not "when you said".
+    const until = await screen.findByTestId('key-grace-until');
+    expect(until.textContent).toMatch(/^The old key stops \S/);
+    expect(until.textContent).not.toMatch(/as soon as/);
   });
 });

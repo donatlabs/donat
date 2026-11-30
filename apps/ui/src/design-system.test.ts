@@ -129,19 +129,14 @@ describe('every screen uses the shared primitives', () => {
   });
 
   it('fills the window only in the frame outside the shell (`min-h-svh` in auth-card.tsx)', () => {
-    const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      // WrongRole: to be drawn through AuthCard.
-      'layout/app-shell.tsx': 1,
-    };
-    expect(countByFile(/\bmin-h-svh\b/, ['components/auth-card.tsx'])).toEqual(ALLOWED_UNTIL_PHASE_2);
+    // WrongRole, the last screen outside the shell with a frame of its own, is drawn through AuthCard.
+    expect(countByFile(/\bmin-h-svh\b/, ['components/auth-card.tsx'])).toEqual({});
   });
 
   it('announces a refusal only through FormError, and a failed load only through ErrorState', () => {
     // `role="alert"` is FormError's (components/auth-card.tsx) and
     // ErrorState's (panel/states.tsx); every other refusal is one of them.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'pages/account-connections.tsx': 2,
-      'pages/account.tsx': 2,
       'panel/agent-knowledge.tsx': 4,
     };
     expect(countByFile(/role=["']alert["']/, ['components/auth-card.tsx', 'panel/states.tsx'])).toEqual(
@@ -153,7 +148,6 @@ describe('every screen uses the shared primitives', () => {
     // settings-11's right-hand card head is `SectionCard` (panel/page.tsx); a
     // hand-ruled `<h2 border-b>` strip or `CardHeader border-b` is a copy of it.
     const ALLOWED_UNTIL_PHASE_2: Record<string, number> = {
-      'pages/account.tsx': 1,
     };
     expect(countByFile(/<h2[^>]*\bborder-b\b|<CardHeader[^>]*\bborder-b\b/, ['panel/page.tsx'])).toEqual(
       ALLOWED_UNTIL_PHASE_2,
