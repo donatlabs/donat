@@ -26,6 +26,12 @@ that.
   `crates/testkit`, shared with the conformance harness; `expect` is a subset
   match where a fixture's `response` stays exact; a table that grants a role
   something has a test beside it (`scripts/check_app_tests.py`).
+- [[decisions/003-a-pull-request-runs-what-its-change-reaches]] — a pull
+  request runs the CI jobs its change can reach, chosen from the touched paths
+  and the crate graph by `scripts/affected.py` (an unclassified path runs
+  everything); a push to main runs all of them; the reference conformance run
+  is built once and split over four shards by test name, Petshop over three;
+  why not cargo-nextest.
 
 ## Related
 
