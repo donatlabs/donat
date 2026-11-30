@@ -1,8 +1,24 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
+import { BookXIcon } from 'lucide-react';
 import { SidebarProvider } from '@/components/ui/sidebar';
-import { AGENT_SCREENS, AgentNav, offers, useAgentTools } from './agent';
-import { renderAgent, stubMcp } from '../test-mcp';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import {
+  AGENT_SCREENS,
+  AgentGate,
+  AgentNav,
+  CallDialog,
+  ScopeBadge,
+  ScreenTabs,
+  StatTiles,
+  TagList,
+  announcePendingChange,
+  offers,
+  pendingLabel,
+  useAgentTools,
+} from './agent';
+import { callsOf, ok, renderAgent, stubMcp } from '../test-mcp';
 
 /**
  * Which agent screens a role has is what `tools/list` publishes it, and
@@ -78,5 +94,131 @@ describe('offers', () => {
     expect(offers(memory, new Set(['list_stored_queries']))).toBe(false);
     expect(offers(memory, new Set(['store_query']))).toBe(false);
     expect(offers(memory, new Set(['store_query', 'list_stored_queries']))).toBe(true);
+  });
+});
+
+describe('AgentGate', () => {
+  it('waits with the list skeleton, header kept, rather than a spinner', () => {
+    stubMcp({ tools: 'pending' });
+    renderAgent(
+      <AgentGate screen="journal" title="Calls" description="Every call." testId="gate">
+        {() => <p>the screen</p>}
+      </AgentGate>,
+    );
+    const skeleton = screen.getByTestId('screen-skeleton');
+    expect(skeleton).toHaveAttribute('role', 'status');
+    expect(skeleton.textContent).toContain('Loading…');
+    expect(within(skeleton).getAllByRole('table')).toHaveLength(1);
+    expect(document.querySelector('[data-slot="spinner"]')).toBeNull();
+  });
+});
+
+describe('the pending count on the Approvals entry', () => {
+  const WAITING = { id: 'w', tool: 'mark_pet_sold', arguments: {} };
+
+  it('says how many calls wait for the person, from the first page only', async () => {
+    let next: string | null = null;
+    let calls = [WAITING, { ...WAITING, id: 'x' }, { ...WAITING, id: 'y' }];
+    const { sent } = stubMcp({
+      tools: ['list_pending_calls', 'approve_call'],
+      calls: { list_pending_calls: () => ok({ calls, next }) },
+    });
+    nav();
+    expect((await screen.findByTestId('agent-nav-pending')).textContent).toBe('3 waiting for you');
+    expect(callsOf(sent, 'list_pending_calls')[0]?.arguments).toEqual({ limit: 20 });
+
+    // A decision elsewhere on screen asks again.
+    calls = [WAITING];
+    next = 'more';
+    act(() => announcePendingChange());
+    await waitFor(() => expect(screen.getByTestId('agent-nav-pending').textContent).toBe('1+ waiting for you'));
+  });
+
+  it('draws no count when nothing waits, and asks nothing of a role that decides nothing', async () => {
+    const { sent } = stubMcp({ tools: ['list_my_calls'], calls: {} });
+    nav();
+    await screen.findByTestId('agent-nav');
+    expect(screen.queryByTestId('agent-nav-pending')).toBeNull();
+    expect(callsOf(sent, 'list_pending_calls')).toEqual([]);
+    expect(pendingLabel({ count: 0, more: false })).toBeNull();
+    expect(pendingLabel({ count: 20, more: true })).toBe('20+');
+  });
+});
+
+describe('the screens’ furniture', () => {
+  it('says whose rows a screen shows in the same words everywhere', () => {
+    render(
+      <>
+        <ScopeBadge rows="own" testId="own" />
+        <ScopeBadge rows="shared" testId="shared" />
+        <ScopeBadge rows="shared" tenanted testId="tenant" />
+      </>,
+    );
+    expect(screen.getByTestId('own').textContent).toBe('Only yours');
+    expect(screen.getByTestId('shared').textContent).toBe('Everyone’s');
+    expect(screen.getByTestId('tenant').textContent).toBe('Everyone’s in your tenant');
+  });
+
+  it('draws stat tiles that filter when pressed, with a skeleton while counting', () => {
+    const chosen: string[] = [];
+    render(
+      <StatTiles
+        tiles={[
+          { key: 'a', label: 'No knowledge', value: '3', icon: BookXIcon, note: 'add a rule' },
+          { key: 'b', label: 'Failed', value: null, note: '2 failed', alert: true },
+        ]}
+        selected="a"
+        onSelect={(key) => chosen.push(key)}
+        label="By reason"
+        tileTestId="tile"
+      />,
+    );
+    const [first, second] = screen.getAllByTestId('tile');
+    expect(first).toHaveAttribute('aria-pressed', 'true');
+    expect(second).toHaveAttribute('aria-pressed', 'false');
+    expect(second!.querySelector('[data-slot="skeleton"]')).toBeTruthy();
+    expect(within(second!).getByText('2 failed').className).toContain('text-destructive');
+    fireEvent.click(second!);
+    expect(chosen).toEqual(['b']);
+  });
+
+  it('draws tags one way, and nothing for none', () => {
+    const { container } = render(<TagList tags="inventory, sales," />);
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual(['inventory', 'sales']);
+    container.remove();
+    render(<TagList tags="" />);
+    expect(screen.queryByTestId('tag-list')).toBeNull();
+  });
+
+  it('offers its views as line tabs and, for a phone, as a select', () => {
+    function Views() {
+      const [view, setView] = useState<'a' | 'b'>('a');
+      return (
+        <>
+          <ScreenTabs label="Views" tabs={[{ value: 'a', label: 'Calls' }, { value: 'b', label: 'Totals', count: '3' }]} value={view} onChange={setView} testId="views" />
+          <p data-testid="shown">{view}</p>
+        </>
+      );
+    }
+    render(<Views />);
+    expect(screen.getByTestId('views-select')).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /^Totals\s*3$/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: /^Totals/ }));
+    expect(screen.getByTestId('shown').textContent).toBe('b');
+  });
+
+  it('lets the arguments of a call be copied', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    render(
+      <TooltipProvider>
+        <CallDialog
+          example={{ nl_query: 'Sold?', tool: 'inventory_lookup', arguments: { a: 1 }, tags: 'x', source: 'agent', path: 'p' }}
+          onClose={() => {}}
+        />
+      </TooltipProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy the arguments' }));
+    expect(writeText).toHaveBeenCalledWith(JSON.stringify({ a: 1 }, null, 2));
   });
 });
