@@ -50,8 +50,8 @@ pub use ingest::{
     schema_pin, validate_ingest_schemas,
 };
 pub use invoke::{
-    Bind, Foreach, InvokeSession, InvokeTarget, ThenCommand, Unnest, cron_target, event_target,
-    validate_invoke_targets,
+    Bind, Foreach, INVOKED_SESSION_VARIABLE, InvokeSession, InvokeTarget, ThenCommand, Unnest,
+    cron_target, event_target, invoke_targets_without_a_person, validate_invoke_targets,
 };
 pub use knowledge::{Knowledge, KnowledgeAppliesTo, KnowledgeExample, KnowledgeRule};
 pub use limits::{Ceiling, LimitsMetadata};

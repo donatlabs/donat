@@ -91,9 +91,9 @@ pub struct OauthDeclaration {
     pub redirect_uri: String,
     pub scopes: Vec<String>,
     pub refresh_skew: Duration,
-    /// For an upstream held per person (spec 021 §3): the session variable
-    /// that names the person a call is made for. `None` for a connector
-    /// instance and for a deployment-held upstream.
+    /// For an upstream or a connector instance held per person (spec 021 §3,
+    /// ADR declarative-saas/102): the session variable that names the person
+    /// a call is made for. `None` for one the deployment holds.
     pub person: Option<String>,
     client_id: String,
     client_secret: Option<String>,
@@ -186,18 +186,14 @@ impl OauthDeclaration {
                 instance: upstream.to_owned(),
             }))
         })?;
-        let mut declaration = Self::from_declared(
+        Self::from_declared(
             source,
             upstream,
             donat_metadata::upstreams::CREDENTIAL_CONNECTOR,
             &oauth2.as_connector_oauth2(),
             read_env,
         )
-        .map_err(|error| DeclarationError::Upstream(Box::new(error)))?;
-        declaration.person = oauth2
-            .per_person()
-            .then(|| oauth2.person_variable().to_owned());
-        Ok(declaration)
+        .map_err(|error| DeclarationError::Upstream(Box::new(error)))
     }
 
     /// Every OAuth2 upstream in the metadata, each with the source its
@@ -329,7 +325,9 @@ impl OauthDeclaration {
                 .refresh_skew_seconds
                 .map(Duration::from_secs)
                 .unwrap_or(DEFAULT_REFRESH_SKEW),
-            person: None,
+            person: oauth2
+                .per_person()
+                .then(|| oauth2.person_variable().to_owned()),
             client_id,
             client_secret,
         })
@@ -448,6 +446,36 @@ connectors:
             declaration.identity("acct_1").token_origin,
             "https://provider.example/oauth/token"
         );
+    }
+
+    /// A connector instance held per person names the variable its person
+    /// is read by, and keys its rows by that person (ADR
+    /// declarative-saas/102); one the deployment holds names none.
+    #[test]
+    fn a_connector_instance_says_whose_account_it_uses() {
+        let person = metadata(&GOOD.replace(
+            "        scopes: [read, write]\n",
+            "        scopes: [read, write]\n        holder: person\n",
+        ));
+        let declaration = OauthDeclaration::resolve(&person, "default", "acme-main", &env)
+            .expect("the declaration resolves");
+        assert!(declaration.per_person());
+        assert_eq!(declaration.person.as_deref(), Some("X-Donat-User-Id"));
+        let holder = Holder::Person {
+            tenant: String::new(),
+            person: "alice".to_owned(),
+        };
+        assert!(
+            declaration
+                .identity_for("acct_1", &holder)
+                .is_held_by_a_person()
+        );
+
+        let deployment = metadata(GOOD);
+        let declaration = OauthDeclaration::resolve(&deployment, "default", "acme-main", &env)
+            .expect("the declaration resolves");
+        assert!(!declaration.per_person());
+        assert_eq!(declaration.person, None);
     }
 
     #[test]

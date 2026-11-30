@@ -834,7 +834,9 @@ pub(crate) fn reserved_tool_name(name: &str) -> Result<(), String> {
             "tool name `{name}` is reserved for the engine's supervision tools"
         ));
     }
-    if name == crate::upstreams::DESCRIBE_UPSTREAMS {
+    if name == crate::upstreams::DESCRIBE_UPSTREAMS
+        || name == crate::upstreams::DESCRIBE_MY_CONNECTIONS
+    {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's gateway tools"
         ));
@@ -927,6 +929,7 @@ fn validate_mcp_references(metadata: &Metadata) -> Result<(), String> {
     }
     crate::knowledge::validate_store_query_references(metadata)?;
     crate::upstreams::validate_upstream_references(metadata)?;
+    crate::upstreams::validate_connector_credentials(metadata)?;
     crate::journal::validate_journal_references(metadata)?;
     crate::supervision::validate_supervision_references(metadata)
 }

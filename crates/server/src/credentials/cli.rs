@@ -11,9 +11,9 @@
 //!
 //! The instance a command names is a connector instance, or an `mcp.yaml`
 //! upstream that declares `credential.oauth2` (spec 021 §3) — the two never
-//! share a name. An upstream held per person is authorized, listed and revoked
-//! per person: `--holder <person>`, and `--tenant <tenant>` where
-//! `tenancy.yaml` exists.
+//! share a name. One held per person — an upstream, or a connector instance
+//! (ADR declarative-saas/102) — is authorized, listed and revoked per person:
+//! `--holder <person>`, and `--tenant <tenant>` where `tenancy.yaml` exists.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -140,7 +140,7 @@ async fn holder(
         if args.holder.is_some() || args.tenant.is_some() {
             bail!(
                 "`{}` uses one account for the whole deployment; `--holder` and `--tenant` are \
-                 for an upstream declared with `holder: person`",
+                 for an upstream or a connector instance declared with `holder: person`",
                 declaration.instance
             );
         }
@@ -153,8 +153,8 @@ async fn holder(
         .filter(|p| !p.is_empty())
     else {
         bail!(
-            "upstream `{}` is used with each person's own account: pass `--holder <person>`, the \
-             value of `{}` in that person's session",
+            "`{}` is used with each person's own account: pass `--holder <person>`, the value of \
+             `{}` in that person's session",
             declaration.instance,
             declaration.person.as_deref().unwrap_or_default()
         );
@@ -423,7 +423,14 @@ pub async fn list(database_url: &str, metadata_dir: Option<&Path>, source: &str)
     let mut missing: Vec<&str> = metadata
         .connectors
         .iter()
-        .filter(|instance| instance.config.oauth2.is_some())
+        // One held per person is never missing: nobody has to have connected.
+        .filter(|instance| {
+            instance
+                .config
+                .oauth2
+                .as_ref()
+                .is_some_and(|oauth2| !oauth2.per_person())
+        })
         .filter(|instance| !held(&instance.module, &instance.name))
         .map(|instance| instance.name.as_str())
         .collect();

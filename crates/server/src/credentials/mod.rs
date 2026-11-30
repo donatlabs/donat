@@ -52,6 +52,7 @@ pub mod cli;
 pub mod declaration;
 pub mod keys;
 pub mod oauth;
+pub mod person;
 pub mod probe;
 pub mod refresh;
 pub mod runtime;

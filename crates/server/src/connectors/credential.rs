@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde_json::Value as JsonValue;
 
+use crate::credentials::declaration::Holder;
 use crate::credentials::oauth::{CredentialErrorClass, CredentialFailure};
 use crate::credentials::refresh::Attempt;
 use crate::credentials::runtime::CredentialRuntime;
@@ -40,6 +41,20 @@ pub(crate) const NO_CREDENTIAL_RUNTIME: ConnectorFailure = ConnectorFailure::new
     "connector_credential_runtime_absent",
     "connector instance declares an OAuth2 credential that this deployment did not resolve",
 );
+
+/// A connector instance held per person (ADR declarative-saas/102) was
+/// asked to make a request for nobody: the process that makes it was started
+/// by no person — a trigger's `invoke`, or a caller session that names none.
+/// Nothing is sent. The Process activity worker writes the sentence that
+/// names the instance; this static one is what any other caller is told.
+pub(crate) const NO_PERSON: ConnectorFailure = ConnectorFailure::new(
+    ConnectorErrorClass::Authentication,
+    NO_PERSON_CODE,
+    "no person started this process, so there is no account at this connector instance",
+);
+
+/// The code of [`NO_PERSON`].
+pub(crate) const NO_PERSON_CODE: &str = "credential_no_person";
 
 /// The activity-failure class one credential failure belongs to.
 ///
@@ -91,9 +106,11 @@ pub(crate) fn connector_failure(failure: CredentialFailure) -> ConnectorFailure 
 /// `error_map` says a `401` is — is returned as the activity's failure. A
 /// credential seam that overwrote it would be the same class of defect this
 /// wiring exists to remove.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_with_credential(
     credentials: &CredentialRuntime,
     registered: Arc<dyn RegisteredConnector>,
+    holder: &Holder,
     instance: &str,
     operation: &str,
     input: JsonValue,
@@ -123,7 +140,7 @@ pub(crate) async fn execute_with_credential(
     let operation = operation.to_owned();
     let idempotency_key = idempotency_key.to_owned();
     credentials
-        .with_authorization(instance, budget, scheme, |header| {
+        .with_authorization_as(instance, holder, budget, scheme, |header| {
             let registered = Arc::clone(&registered);
             let passes = Arc::clone(&passes);
             let input = input.clone();

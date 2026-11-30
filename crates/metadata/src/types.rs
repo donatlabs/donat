@@ -266,6 +266,47 @@ pub struct ConnectorOauth2 {
     /// Defaults to 60 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_skew_seconds: Option<u64>,
+    /// Whose account at the provider a request is made as: one the
+    /// deployment holds (the default), or the account of the person who
+    /// started the process that makes it (ADR declarative-saas/102). The same
+    /// field, with the same refusals, as an `mcp.yaml` upstream's.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::upstreams::CredentialHolder::is_deployment"
+    )]
+    pub holder: crate::upstreams::CredentialHolder,
+    /// `holder: person` only: the session variable naming the person.
+    /// Defaults to `X-Donat-User-Id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// `holder: person` only: who obtains a person's first token, an
+    /// operator with `donat connector authorize --holder` (the default), or
+    /// the person, signed in to the engine, at `/connect/<instance>`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::upstreams::ConnectBy::is_operator"
+    )]
+    pub connect: crate::upstreams::ConnectBy,
+}
+
+impl ConnectorOauth2 {
+    /// Whether each person's own account is used, rather than one the
+    /// deployment holds.
+    pub fn per_person(&self) -> bool {
+        self.holder == crate::upstreams::CredentialHolder::Person
+    }
+
+    /// The session variable naming the person, for `holder: person`.
+    pub fn person_variable(&self) -> &str {
+        self.person
+            .as_deref()
+            .unwrap_or(crate::upstreams::DEFAULT_PERSON_VARIABLE)
+    }
+
+    /// Whether a person connects their own account, signed in to the engine.
+    pub fn connected_by_person(&self) -> bool {
+        self.connect == crate::upstreams::ConnectBy::Person
+    }
 }
 
 /// A configured HTTP base URL. A literal URL is non-secret metadata; a value

@@ -792,6 +792,13 @@ fn build_session(invoke: &InvokeTarget, row: &JsonMap<String, Json>) -> Result<S
     }
     vars.insert("x-donat-role".to_string(), role.clone());
     vars.insert("x-hasura-role".to_string(), role.clone());
+    // Said last, so no declared binding can take it away: these variables
+    // are a row's, and a process this session starts keeps no person (ADR
+    // declarative-saas/102).
+    vars.insert(
+        donat_metadata::INVOKED_SESSION_VARIABLE.to_string(),
+        "invoke".to_string(),
+    );
     Ok(Session {
         role,
         vars,

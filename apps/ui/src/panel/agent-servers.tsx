@@ -78,7 +78,7 @@ export interface Upstream {
 }
 
 /** The path of an engine URL, so the panel posts to the origin it is on. */
-function pathOf(url: string): string {
+export function pathOf(url: string): string {
   try {
     return new URL(url, window.location.origin).pathname;
   } catch {
@@ -100,9 +100,10 @@ const CONNECT_ERRORS: Record<string, string> = {
   cross_origin: 'The request did not come from this panel, so it was refused.',
 };
 
-const ERROR_CODE = /^[a-z0-9_-]{1,72}$/;
+/** What an engine connect error code looks like; anything else is ignored. */
+export const ERROR_CODE = /^[a-z0-9_-]{1,72}$/;
 
-function connectErrorSentence(code: string): string {
+export function connectErrorSentence(code: string): string {
   const known = CONNECT_ERRORS[code];
   if (known) return known;
   if (code.startsWith('provider_')) return 'The server turned the connection down. Nothing was stored; you can try again.';
@@ -163,7 +164,7 @@ function ConnectOutcome({ upstreams }: { upstreams: Upstream[] }): ReactElement 
 }
 
 /** The signed-in person's address, to say whose account is being connected. */
-function useSignedInEmail(): string | null {
+export function useSignedInEmail(): string | null {
   const auth = useAuth();
   const [email, setEmail] = useState<string | null>(null);
   useEffect(() => {
@@ -179,32 +180,43 @@ function useSignedInEmail(): string | null {
 }
 
 /**
- * The question the engine's `/connect/<server>` sends a person to before
+ * The question the engine's `/connect/<name>` sends a person to before
  * anything starts: it names who is signed in, and only a form posted from
- * here goes on to the server's sign-in.
+ * here goes on to the sign-in at `name`. Shared by the Servers screen and
+ * the Connections screen; `back` is where Cancel returns to.
  */
-function ConfirmConnect({ upstream }: { upstream: Upstream }): ReactElement {
+export function ConfirmConnect({
+  name,
+  connectUrl,
+  back,
+  uses = 'only your own calls use it',
+}: {
+  name: string;
+  connectUrl: string;
+  back: string;
+  uses?: string;
+}): ReactElement {
   const email = useSignedInEmail();
   const navigate = useNavigate();
   return (
     <Alert data-testid="connect-confirm">
       <PlugIcon />
-      <AlertTitle>Connect your account at {upstream.name}?</AlertTitle>
+      <AlertTitle>Connect your account at {name}?</AlertTitle>
       <AlertDescription className="flex flex-col items-start gap-3">
         <span>
           It is connected for {email ? <span className="font-medium text-foreground">{email}</span> : 'you'}, the person
-          signed in here. You sign in at {upstream.name}; only a token for that account is kept, and only your own calls
-          use it. If you did not ask for this, cancel.
+          signed in here. You sign in at {name}; only a token for that account is kept, and {uses}. If you did not ask
+          for this, cancel.
         </span>
         <span className="flex flex-wrap gap-2">
-          <form method="post" action={pathOf(upstream.connect_url ?? '')}>
+          <form method="post" action={pathOf(connectUrl)}>
             <Button type="submit" data-testid="connect-confirm-continue">
               <PlugIcon data-icon="inline-start" />
-              Continue to {upstream.name}
+              Continue to {name}
             </Button>
           </form>
           {/* A button, not a link: the alert underlines the links in its text. */}
-          <Button variant="outline" data-testid="connect-confirm-cancel" onClick={() => void navigate('/agent/servers')}>
+          <Button variant="outline" data-testid="connect-confirm-cancel" onClick={() => void navigate(back)}>
             Cancel
           </Button>
         </span>
@@ -228,7 +240,7 @@ function Servers(): ReactElement {
         const asked = upstreams.find(
           (upstream) => upstream.name === params.get('confirm') && upstream.account === 'yours' && upstream.connect_url,
         );
-        return asked ? <ConfirmConnect upstream={asked} /> : null;
+        return asked ? <ConfirmConnect name={asked.name} connectUrl={asked.connect_url ?? ''} back="/agent/servers" /> : null;
       })()}
       <ReadOnlyNote title="Servers are added at deploy time">
         A server and its tools are declared in{' '}

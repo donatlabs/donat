@@ -89,6 +89,7 @@ plane: business commands, rules, durable processes, and compiled connectors.
 - [[decisions/099-an-unbounded-permission-says-so]]
 - [[decisions/100-a-tenant-leaves-the-way-it-arrived]]
 - [[decisions/101-a-commands-tenant-once-resolved-scopes-everything-after-it]]
+- [[decisions/102-a-process-calls-an-outside-app-with-the-account-of-the-person-who-started-it]]
 
 ## Reference governance
 

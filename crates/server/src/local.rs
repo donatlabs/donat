@@ -1124,6 +1124,35 @@ impl crate::processes::ProcessActivityExecutor for RoutedActivityExecutor {
                 .await
         })
     }
+
+    fn execute_as<'a>(
+        &'a self,
+        instance: &'a str,
+        operation: &'a str,
+        input: JsonValue,
+        idempotency_key: &'a str,
+        deadline: tokio::time::Instant,
+        holder: Option<&'a crate::credentials::declaration::Holder>,
+    ) -> BoxFuture<'a, Result<ConnectorSuccess, ConnectorFailure>> {
+        Box::pin(async move {
+            if self.local.handles(instance) {
+                return self
+                    .local
+                    .execute(instance, operation, input, deadline)
+                    .await;
+            }
+            self.connectors
+                .execute_as(
+                    instance,
+                    operation,
+                    input,
+                    idempotency_key,
+                    deadline,
+                    holder,
+                )
+                .await
+        })
+    }
 }
 
 #[cfg(test)]

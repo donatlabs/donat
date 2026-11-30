@@ -572,6 +572,13 @@ pub struct CompiledProcessDefinition {
     pub signals: BTreeMap<String, CompiledProcessSignal>,
     pub states: BTreeMap<String, CompiledProcessState>,
     pub caller_session_variables: BTreeMap<String, BTreeSet<String>>,
+    /// The session variables naming the person whose own account a request
+    /// state's connector instance is used with (`holder: person`, ADR
+    /// declarative-saas/102), lower-cased. Kept with the caller session when
+    /// the session that starts the process carries them, and left out when it
+    /// does not: a process nobody started still starts, and its request is
+    /// refused before anything is sent.
+    pub person_session_variables: BTreeSet<String>,
     /// The session variable carrying the tenant, when this process belongs to
     /// a tenanted source. Named here rather than derived, because the executor
     /// must be able to pick exactly this one variable out of the persisted
@@ -770,6 +777,7 @@ pub fn build_process_effect_contract_catalog(
                         start_input: process.input.clone(),
                         process_key: process.process_key.clone(),
                         caller_session_variables: process.caller_session_variables.clone(),
+                        person_session_variables: process.person_session_variables.clone(),
                         signals,
                     },
                 )
@@ -841,6 +849,7 @@ fn compile_process(
         tenant_variable.as_deref(),
         &format!("{base}.states"),
     )?;
+    let person_session_variables = collect_person_session_variables(metadata, process);
     let definition_fingerprint = definition_fingerprint(process, &input, &output, &signals)?;
     let revision_fingerprint = revision_fingerprint(&definition_fingerprint, &closure)?;
     Ok(CompiledProcessDefinition {
@@ -854,6 +863,7 @@ fn compile_process(
         signals,
         states,
         caller_session_variables,
+        person_session_variables,
         tenant_variable,
         dependencies: closure,
         definition_fingerprint,
@@ -974,6 +984,31 @@ fn collect_caller_session_variables(
         variables.extend(ambient.iter().cloned());
     }
     Ok(by_role)
+}
+
+/// The person variables of the connector instances `process`'s request
+/// states call that are held per person (ADR declarative-saas/102).
+fn collect_person_session_variables(metadata: &Metadata, process: &Process) -> BTreeSet<String> {
+    let connectors = process
+        .states
+        .iter()
+        .filter_map(|state| match &state.operation {
+            ProcessStateOperation::Request { request } => Some(request.connector.as_str()),
+            ProcessStateOperation::ForEach { for_each } => match for_each.as_ref() {
+                ProcessForEachState::Request { request, .. } => Some(request.connector.as_str()),
+                ProcessForEachState::Command { .. } => None,
+            },
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    metadata
+        .connectors
+        .iter()
+        .filter(|instance| connectors.contains(instance.name.as_str()))
+        .filter_map(|instance| instance.config.oauth2.as_ref())
+        .filter(|oauth2| oauth2.per_person())
+        .map(|oauth2| oauth2.person_variable().to_ascii_lowercase())
+        .collect()
 }
 
 fn collect_caller_command_session_variables(

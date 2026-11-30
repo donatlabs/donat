@@ -2959,7 +2959,15 @@ fn process_command_session(
                 .keys()
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>();
-            if actual != *complete_required {
+            // The person variables are kept only when the starting session
+            // named a person (ADR declarative-saas/102): present or absent,
+            // nothing else may be.
+            if !complete_required.is_subset(&actual)
+                || !actual.iter().all(|name| {
+                    complete_required.contains(name)
+                        || definition.person_session_variables.contains(name)
+                })
+            {
                 bail!(
                     "persisted Process caller session does not match its compiled closed contract"
                 );

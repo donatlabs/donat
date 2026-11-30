@@ -35,6 +35,7 @@ use donat_schema::Session;
 use crate::{gql, state::SharedState};
 
 mod clarify;
+mod connections;
 mod context;
 pub(crate) mod gateway;
 mod journal;
@@ -2552,6 +2553,7 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         tools.push(definition);
     }
     tools.extend(gateway::describe_def(metadata, &session.role));
+    tools.extend(connections::describe_def(metadata, &session.role));
     Json::Array(tools)
 }
 
@@ -2988,6 +2990,10 @@ async fn call_configured_tool(
     }
     // A tool of a company's MCP server, called by the engine as a client.
     if let Some(result) = gateway::call(state, session, headers, name, params).await {
+        return result;
+    }
+    // The outside apps the caller's processes use with their own account.
+    if let Some(result) = connections::call(state, session, name, params).await {
         return result;
     }
     // What an agent stores is kept in the database. The context tool that
