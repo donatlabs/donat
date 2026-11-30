@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState, type ReactElement } from 'react';
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts';
-import { BoxIcon, PlayIcon } from 'lucide-react';
+import { useEffect, useMemo, useState, type ReactElement, type ReactNode } from 'react';
+import { useHref, useLocation, useSearchParams } from 'react-router';
+import { ArrowDownRightIcon, ArrowUpRightIcon, BoxIcon, LinkIcon, ListFilterIcon, PlayIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -10,34 +10,45 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card';
-import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart';
+import { type ChartConfig } from '@/components/ui/chart';
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { cn } from '@/lib/utils';
 import { AgentGate, ScopeBadge, ScreenSkeleton, StatTiles, useToolCall, type ToolCall } from './agent';
+import { FilterChips } from './filters';
 import { formatNumber as formatFigure } from './format';
+import { notify } from './notify';
 import { Page, PageHeader } from './page';
+import { Sparkline, StackedBars, chartColor, type BarPoint, type BarSeries } from './stacked-bars';
 import { EmptyState, ErrorState, RetryButton } from './states';
 import { BreakdownTable, ShareBar, type BreakdownColumn } from './table';
+import { RangeSelect, type RangeOption } from './time-window';
 
 /**
  * The deployment's declared numbers, asked for the way an agent asks: the
  * usage dashboard of the workspace blocks (workspace-2) — a header with the
- * cube chosen where the block chooses its period, one tile per measure, the
- * daily bar chart with its measure toggle and its series legend, the plan
- * card (here: what the cube is), and the breakdown card table with its share
- * column and total row. Whose rows the cube counts for this role is the
- * section-header block's badge (section-header-3) beside the title, in the
- * words Calls and Unanswered use.
+ * cube and the period chosen where the block chooses its period, and a
+ * "Copy link" beside them as page-header-5 shows a page's actions; one tile
+ * per measure, with the KPI card's sparkline and its comparison with the
+ * previous period (card-10); the daily bar chart with its measure toggle and
+ * its series legend, the plan card (here: what the cube is), and the
+ * breakdown card table with its share column and total row. Whose rows the
+ * cube counts for this role is the section-header block's badge
+ * (section-header-3) beside the title, in the words Calls and Unanswered use.
+ *
+ * What is asked is in the URL (`?cube=&m=&by=&grain=&range=&f=`), defaults
+ * left out, so a link shows the same numbers; a cube or a member the role is
+ * not offered is dropped from it, and said. A breakdown row or a chart's bar
+ * narrows the question to its value (`f=status:eq:delivered`), said as a chip.
  *
  * Every number comes from `query_cube`, planned by the engine into one
  * statement under the caller's row filter. The panel adds nothing up: the
  * tiles and the table's total row are a second `query_cube` of the same
  * measures without the grouping, so an average or a distinct count is the
- * engine's, not a sum of the rows above it.
+ * engine's, not a sum of the rows above it; the previous period is a third,
+ * and a tile's sparkline is the engine's figure per period.
  */
 
 const TITLE = 'Numbers';
@@ -48,6 +59,17 @@ const GRAINS = ['day', 'week', 'month', 'quarter', 'year'] as const;
 const NONE = '__none__';
 /** The series a chart draws before the rest are folded into one. */
 const MAX_SERIES = 5;
+
+/** The period the numbers cover: whole days in the cube's own zone. */
+export const NUMBER_RANGES: readonly RangeOption[] = [
+  { value: '7d', label: 'Last 7 days', hours: null },
+  { value: '30d', label: 'Last 30 days', hours: null },
+  { value: '90d', label: 'Last 90 days', hours: null },
+  { value: 'mtd', label: 'Month to date', hours: null },
+  { value: 'ytd', label: 'Year to date', hours: null },
+  { value: 'all', label: 'Everything', hours: null },
+];
+const EVERYTHING = 'all';
 
 interface CubeSummary {
   name: string;
@@ -82,11 +104,20 @@ interface CubeResult {
   truncated: boolean;
 }
 
+/** Whole days, as the engine reads a range's bounds: `YYYY-MM-DD`, start inclusive, end exclusive. */
+export interface DateWindow {
+  start: string;
+  end: string;
+}
+
 interface Ask {
   cube: string;
   measures: string[];
   dimension: string;
   grain: string;
+  /** `dim:op[:value]`, as `query_cube` takes them. */
+  filters?: string[];
+  window?: DateWindow;
 }
 
 /** A measure's value as a tile or a cell prints it: the reader's grouping, at most two decimals. */
@@ -126,23 +157,132 @@ export function addsUp(expression: string | undefined): boolean {
   return /^\s*(sum|count)\s*\(/i.test(expression ?? '') && !/^\s*count\s*\(\s*distinct\b/i.test(expression ?? '');
 }
 
+/** A calendar day as the engine takes a range's bound: the reader's `YYYY-MM-DD`. */
+function day(at: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+}
+
+/**
+ * The days a range covers, up to and including `today`, and the same number
+ * of days before them (the previous period a tile compares with); `undefined`
+ * for everything. Days are the reader's calendar days, read by the engine in
+ * the cube's own zone.
+ */
+export function dateWindow(range: string, today: Date = new Date()): { current: DateWindow; previous: DateWindow; days: number } | undefined {
+  const end = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+  const back = (date: Date, days: number) => new Date(date.getFullYear(), date.getMonth(), date.getDate() - days);
+  const start =
+    range === '7d'
+      ? back(end, 7)
+      : range === '30d'
+        ? back(end, 30)
+        : range === '90d'
+          ? back(end, 90)
+          : range === 'mtd'
+            ? new Date(today.getFullYear(), today.getMonth(), 1)
+            : range === 'ytd'
+              ? new Date(today.getFullYear(), 0, 1)
+              : undefined;
+  if (!start) return undefined;
+  const days = Math.round((end.getTime() - start.getTime()) / 86_400_000);
+  return { current: { start: day(start), end: day(end) }, previous: { start: day(back(start, days)), end: day(start) }, days };
+}
+
 /** The arguments of `query_cube` for what was asked: grouped, or the grand total. */
 export function queryArguments(ask: Ask, cube: CubeSummary, grouped: boolean): Record<string, unknown> {
   const args: Record<string, unknown> = { cube: ask.cube, measures: ask.measures };
-  if (!grouped) return args;
-  if (ask.dimension !== NONE) args.dimensions = [ask.dimension];
   const time = cube.time_dimensions[0];
+  const window = time ? ask.window : undefined;
+  // The window as the totals count it: two filters on the time dimension,
+  // compared in its own zone, so the tiles count the days the chart draws.
+  const bounded = window && time ? [`${time}:gte:${window.start}`, `${time}:lt:${window.end}`] : [];
+  if (!grouped) {
+    const filters = [...(ask.filters ?? []), ...bounded];
+    if (filters.length) args.filters = filters;
+    return args;
+  }
+  if (ask.dimension !== NONE) args.dimensions = [ask.dimension];
   if (time && ask.grain !== NONE) {
-    args.time_dimension = `${time}:${ask.grain}`;
+    args.time_dimension = window ? `${time}:${ask.grain}:${window.start},${window.end}` : `${time}:${ask.grain}`;
+    if (ask.filters?.length) args.filters = ask.filters;
     // The newest periods first, so a cube with more groups than the engine
     // returns shows the latest of them rather than the oldest; `inOrder`
     // puts them back in time order for the chart and the table.
     args.order_by = [`${time}:desc`];
-  } else if (ask.dimension !== NONE) {
+  } else {
+    const filters = [...(ask.filters ?? []), ...bounded];
+    if (filters.length) args.filters = filters;
     // A genuine top-N: the biggest groups first.
-    args.order_by = [`${ask.measures[0]}:desc`];
+    if (ask.dimension !== NONE) args.order_by = [`${ask.measures[0]}:desc`];
   }
   return args;
+}
+
+/** The filter that narrows a cube to one value of a dimension: `eq`, or `is_null` for no value. */
+export function valueFilter(dimension: string, value: unknown): string {
+  return value === null || value === undefined ? `${dimension}:is_null` : `${dimension}:eq:${String(value)}`;
+}
+
+/** A filter as its chip says it: "status = delivered", "status is empty". */
+function filterWords(filter: string): { dimension: string; value: string } {
+  const [dimension = '', operator = '', ...rest] = filter.split(':');
+  if (operator === 'is_null') return { dimension, value: 'is empty' };
+  if (operator === 'eq') return { dimension, value: `= ${rest.join(':')}` };
+  return { dimension, value: `${operator} ${rest.join(':')}`.trim() };
+}
+
+/** What the URL asks of a cube, the cube's own defaults where it says nothing, and what it named that the cube does not offer. */
+export function askOf(search: URLSearchParams, cube: CubeSummary): { ask: Ask; range: string; dropped: string[] } {
+  const dropped: string[] = [];
+  const named = (search.get('m') ?? '').split(',').filter(Boolean);
+  const measures = named.filter((name) => cube.measures.includes(name));
+  dropped.push(...named.filter((name) => !cube.measures.includes(name)));
+  const by = search.get('by');
+  const dimension = by === null ? (cube.dimensions[0] ?? NONE) : by === '' ? NONE : cube.dimensions.includes(by) ? by : NONE;
+  if (by && !cube.dimensions.includes(by)) dropped.push(by);
+  const grainAsked = search.get('grain');
+  const grain = !cube.time_dimensions.length
+    ? NONE
+    : grainAsked === null
+      ? 'day'
+      : grainAsked === EVERYTHING
+        ? NONE
+        : (GRAINS as readonly string[]).includes(grainAsked)
+          ? grainAsked
+          : 'day';
+  const members = [...cube.dimensions, ...cube.time_dimensions];
+  const filters = search.getAll('f').filter((filter) => {
+    const known = members.includes(filter.split(':')[0] ?? '');
+    if (!known) dropped.push(filter.split(':')[0] ?? filter);
+    return known;
+  });
+  const rangeAsked = search.get('range');
+  const range = cube.time_dimensions.length && rangeAsked && NUMBER_RANGES.some((option) => option.value === rangeAsked) ? rangeAsked : EVERYTHING;
+  return {
+    ask: { cube: cube.name, measures: measures.length ? measures : cube.measures.slice(0, 4), dimension, grain, filters },
+    range,
+    dropped,
+  };
+}
+
+/** The URL for `ask` over `range`, the cube's defaults left out. */
+function writeAsk(current: URLSearchParams, ask: Ask, range: string, cube: CubeSummary): URLSearchParams {
+  const next = new URLSearchParams(current);
+  const defaults = cube.measures.slice(0, 4);
+  if (ask.measures.join(',') === defaults.join(',')) next.delete('m');
+  else next.set('m', ask.measures.join(','));
+  const defaultDimension = cube.dimensions[0] ?? NONE;
+  if (ask.dimension === defaultDimension) next.delete('by');
+  else next.set('by', ask.dimension === NONE ? '' : ask.dimension);
+  const defaultGrain = cube.time_dimensions.length ? 'day' : NONE;
+  if (ask.grain === defaultGrain) next.delete('grain');
+  else next.set('grain', ask.grain === NONE ? EVERYTHING : ask.grain);
+  next.delete('f');
+  for (const filter of ask.filters ?? []) next.append('f', filter);
+  if (range === EVERYTHING) next.delete('range');
+  else next.set('range', range);
+  return next;
 }
 
 export function NumbersScreen(): ReactElement {
@@ -153,14 +293,64 @@ export function NumbersScreen(): ReactElement {
   );
 }
 
+/** "Copy link": the page as it is asked, to share. */
+function CopyLinkButton(): ReactElement {
+  const location = useLocation();
+  const href = useHref({ pathname: location.pathname, search: location.search });
+  return (
+    <Button
+      variant="outline"
+      data-testid="numbers-copy-link"
+      onClick={async () => {
+        const link = new URL(href, window.location.origin).toString();
+        try {
+          await navigator.clipboard.writeText(link);
+          notify.success('Link copied', 'It opens these numbers, asked the same way.');
+        } catch {
+          notify.info('Copy this', link);
+        }
+      }}
+    >
+      <LinkIcon data-icon="inline-start" />
+      Copy link
+    </Button>
+  );
+}
+
 function Numbers(): ReactElement {
   const cubes = useToolCall<{ cubes: CubeSummary[] }>('list_cubes', {});
-  const [chosen, setChosen] = useState<string | null>(null);
+  const [search, setSearch] = useSearchParams();
   const list = cubes.status === 'ready' ? cubes.data.cubes : [];
-  const cube = list.find((entry) => entry.name === chosen) ?? list[0];
+  const asked = search.get('cube');
+  const cube = list.find((entry) => entry.name === asked) ?? list[0];
   // Asked here, not in the cube's body: whose rows it counts is the header's badge.
   const definition = useToolCall<CubeDefinition>('describe_cube', cube ? { name: cube.name } : null);
   const described = definition.status === 'ready' && definition.data.name === cube?.name ? definition.data : null;
+  const unknownCube = cubes.status === 'ready' && asked !== null && !list.some((entry) => entry.name === asked);
+  useEffect(() => {
+    if (!unknownCube) return;
+    notify.info('That cube is not offered to your role', 'The first cube you may ask is shown instead.');
+    setSearch(
+      (current) => {
+        const next = new URLSearchParams(current);
+        for (const name of ['cube', 'm', 'by', 'grain', 'f']) next.delete(name);
+        return next;
+      },
+      { replace: true },
+    );
+  }, [unknownCube, setSearch]);
+  const choose = (name: string) =>
+    setSearch(
+      (current) => {
+        const next = new URLSearchParams(current);
+        if (name === list[0]?.name) next.delete('cube');
+        else next.set('cube', name);
+        // Another cube's members mean nothing here; the period stays.
+        for (const key of ['m', 'by', 'grain', 'f']) next.delete(key);
+        return next;
+      },
+      { replace: true },
+    );
 
   return (
     <Page testId="agent-numbers">
@@ -170,23 +360,27 @@ function Numbers(): ReactElement {
         badge={described ? <ScopeBadge rows={described.rows} testId="numbers-whose" /> : null}
         actions={
           list.length > 0 && cube ? (
-            <Select
-              value={cube.name}
-              onValueChange={(value) => value && setChosen(String(value))}
-              items={list.map((entry) => ({ value: entry.name, label: entry.name }))}
-            >
-              <SelectTrigger aria-label="Cube" className="w-full sm:w-56" data-testid="numbers-cube">
-                <BoxIcon className="text-muted-foreground" />
-                <SelectValue className="flex-1 font-mono" />
-              </SelectTrigger>
-              <SelectContent>
-                {list.map((entry) => (
-                  <SelectItem key={entry.name} value={entry.name} className="font-mono">
-                    {entry.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <>
+              <Select
+                value={cube.name}
+                onValueChange={(value) => value && choose(String(value))}
+                items={list.map((entry) => ({ value: entry.name, label: entry.name }))}
+              >
+                <SelectTrigger aria-label="Cube" className="w-full sm:w-56" data-testid="numbers-cube">
+                  <BoxIcon className="text-muted-foreground" />
+                  <SelectValue className="flex-1 font-mono" />
+                </SelectTrigger>
+                <SelectContent>
+                  {list.map((entry) => (
+                    <SelectItem key={entry.name} value={entry.name} className="font-mono">
+                      {entry.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {cube.time_dimensions.length ? <PeriodSelect cube={cube} /> : null}
+              <CopyLinkButton />
+            </>
           ) : null
         }
       />
@@ -218,31 +412,95 @@ function Numbers(): ReactElement {
   );
 }
 
+/** The period, workspace-2's period select: a new one is asked at once. */
+function PeriodSelect({ cube }: { cube: CubeSummary }): ReactElement {
+  const [search, setSearch] = useSearchParams();
+  const { range } = askOf(search, cube);
+  return (
+    <RangeSelect
+      value={range}
+      ranges={NUMBER_RANGES}
+      onChange={(next) =>
+        setSearch(
+          (current) => {
+            const updated = new URLSearchParams(current);
+            if (next === EVERYTHING) updated.delete('range');
+            else updated.set('range', next);
+            return updated;
+          },
+          { replace: true },
+        )
+      }
+      testId="numbers-range"
+    />
+  );
+}
+
+/** A tile's comparison with the period before: "▲ 12% vs previous 30 days", in words a person reads. */
+function Comparison({ current, previous, days }: { current: unknown; previous: unknown; days: number }): ReactElement {
+  const now = Number(current ?? 0);
+  const before = Number(previous ?? 0);
+  const previousDays = `previous ${formatFigure(days)} ${days === 1 ? 'day' : 'days'}`;
+  const against = `vs ${previousDays}`;
+  if (Number.isNaN(now) || Number.isNaN(before)) return <span>–</span>;
+  // No share of nothing: a change from zero is said, not divided.
+  if (before === 0) return <span data-testid="numbers-comparison">{now === 0 ? `No change ${against}` : `None in the ${previousDays}`}</span>;
+  const change = (now - before) / Math.abs(before);
+  const Icon = change >= 0 ? ArrowUpRightIcon : ArrowDownRightIcon;
+  return (
+    <span className="flex items-center gap-1 text-foreground" data-testid="numbers-comparison">
+      <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+      <span className="sr-only">{change >= 0 ? 'Up' : 'Down'}</span>
+      {formatFigure(Math.abs(change) * 100, { maximumFractionDigits: 1 })}%
+      <span className="text-muted-foreground">{against}</span>
+    </span>
+  );
+}
+
 function Cube({ cube, definition }: { cube: CubeSummary; definition: ToolCall<CubeDefinition> }): ReactElement {
-  const initial: Ask = {
-    cube: cube.name,
-    // As many as the row of tiles holds.
-    measures: cube.measures.slice(0, 4),
-    dimension: cube.dimensions[0] ?? NONE,
-    grain: cube.time_dimensions.length ? 'day' : NONE,
+  const [search, setSearch] = useSearchParams();
+  const { ask: fromUrl, range, dropped } = askOf(search, cube);
+  const [today] = useState(() => new Date());
+  const period = dateWindow(range, today);
+  const asked: Ask = { ...fromUrl, ...(period ? { window: period.current } : {}) };
+  const askedKey = JSON.stringify(fromUrl);
+  const [draft, setDraft] = useState<Ask>(fromUrl);
+  // A link, Back or a drill-down changes what is asked: the form follows it.
+  useEffect(() => setDraft(JSON.parse(askedKey) as Ask), [askedKey]);
+  const droppedKey = dropped.join(',');
+  useEffect(() => {
+    if (!droppedKey) return;
+    notify.info('Part of the link is not offered to your role', `Left out: ${droppedKey.split(',').join(', ')}.`);
+    setSearch((current) => writeAsk(current, JSON.parse(askedKey) as Ask, range, cube), { replace: true });
+  }, [droppedKey, askedKey, range, cube, setSearch]);
+  const write = (next: Ask) => setSearch((current) => writeAsk(current, next, range, cube), { replace: true });
+  const narrow = (filter: string) => {
+    if ((asked.filters ?? []).includes(filter)) return;
+    write({ ...fromUrl, filters: [...(fromUrl.filters ?? []), filter] });
   };
-  const [draft, setDraft] = useState<Ask>(initial);
-  const [asked, setAsked] = useState<Ask>(initial);
+
   const answer = useToolCall<CubeResult>('query_cube', queryArguments(asked, cube, true));
   const grouped = answer.status === 'ready' ? { ...answer, data: inOrder(answer.data, cube) } : answer;
   const totals = useToolCall<CubeResult>('query_cube', queryArguments(asked, cube, false));
+  const before = useToolCall<CubeResult>('query_cube', period ? queryArguments({ ...asked, window: period.previous }, cube, false) : null);
+  // A tile's course: the engine's figure per period, without the grouping —
+  // the grouped answer itself when nothing else groups it.
+  const overTime = Boolean(cube.time_dimensions.length && asked.grain !== NONE);
+  const separate = overTime && asked.dimension !== NONE;
+  const course = useToolCall<CubeResult>('query_cube', separate ? queryArguments({ ...asked, dimension: NONE }, cube, true) : null);
+  const courseResult = !overTime ? null : separate ? (course.status === 'ready' ? inOrder(course.data, cube) : null) : grouped.status === 'ready' ? grouped.data : null;
   const members = definition.status === 'ready' ? definition.data : null;
   const describe = (name: string) => members?.measures.find((measure) => measure.name === name);
 
   return (
     <>
       <Card size="sm">
-        <CardContent>
+        <CardContent className="flex flex-col gap-4">
           <form
             className="flex flex-col gap-4 lg:flex-row lg:items-end"
             onSubmit={(event) => {
               event.preventDefault();
-              setAsked(draft);
+              write({ ...draft, filters: fromUrl.filters });
             }}
           >
             <FieldGroup className="flex flex-col gap-4 md:flex-row md:items-end lg:flex-1">
@@ -276,7 +534,7 @@ function Cube({ cube, definition }: { cube: CubeSummary; definition: ToolCall<Cu
                       ...cube.dimensions.map((name) => ({ value: name, label: name })),
                     ]}
                   >
-                    <SelectTrigger id="numbers-dimension" className="w-full">
+                    <SelectTrigger id="numbers-dimension" className="w-full" data-testid="numbers-dimension">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -321,6 +579,22 @@ function Cube({ cube, definition }: { cube: CubeSummary; definition: ToolCall<Cu
               Ask
             </Button>
           </form>
+          <FilterChips
+            fields={[]}
+            values={{}}
+            extra={(fromUrl.filters ?? []).map((filter) => {
+              const words = filterWords(filter);
+              return {
+                key: filter,
+                label: words.dimension,
+                value: words.value,
+                onRemove: () => write({ ...fromUrl, filters: (fromUrl.filters ?? []).filter((entry) => entry !== filter) }),
+              };
+            })}
+            onRemove={() => {}}
+            onClear={() => write({ ...fromUrl, filters: [] })}
+            testId="numbers-chips"
+          />
         </CardContent>
       </Card>
 
@@ -344,17 +618,26 @@ function Cube({ cube, definition }: { cube: CubeSummary; definition: ToolCall<Cu
             label="Totals of the measures asked"
             tiles={asked.measures.slice(0, 4).map((measure) => {
               const member = describe(measure);
+              const values = courseResult ? courseResult.rows.map((row) => Number(row[measure] ?? 0)) : [];
               return {
                 key: measure,
                 label: measure,
                 value: totals.status === 'ready' ? formatMeasure(totals.data.rows[0]?.[measure]) : null,
-                note: <span className="line-clamp-2 wrap-anywhere">{member?.description ?? member?.expression ?? ' '}</span>,
+                note: (
+                  <span className="flex flex-col gap-1.5">
+                    {period && totals.status === 'ready' && before.status === 'ready' ? (
+                      <Comparison current={totals.data.rows[0]?.[measure]} previous={before.data.rows[0]?.[measure]} days={period.days} />
+                    ) : null}
+                    <span className="line-clamp-2 wrap-anywhere">{member?.description ?? member?.expression ?? ' '}</span>
+                    {values.length > 1 ? <Sparkline values={values} testId="numbers-sparkline" /> : null}
+                  </span>
+                ),
               };
             })}
           />
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <ChartCard asked={asked} cube={cube} result={grouped.status === 'ready' ? grouped.data : null} />
+            <ChartCard asked={asked} cube={cube} result={grouped.status === 'ready' ? grouped.data : null} onNarrow={narrow} />
             <AboutCard cube={cube} definition={definition.status === 'ready' ? definition.data : null} />
           </div>
 
@@ -364,6 +647,7 @@ function Cube({ cube, definition }: { cube: CubeSummary; definition: ToolCall<Cu
             result={grouped.status === 'ready' ? grouped.data : null}
             totals={totals.status === 'ready' ? totals.data : null}
             additive={addsUp(describe(asked.measures[0]!)?.expression)}
+            onNarrow={narrow}
           />
         </>
       )}
@@ -401,6 +685,12 @@ function valueId(value: unknown): string {
 }
 function valueLabel(value: unknown): string {
   return value === null || value === undefined ? 'None' : String(value);
+}
+/** The value a chart id stands for: `undefined` for the folded rest, which is no one value. */
+function idValue(id: string): { value: string | null } | undefined {
+  if (id === NULL_ID) return { value: null };
+  if (id.startsWith('v:')) return { value: id.replace(/^v:/, '') };
+  return undefined;
 }
 
 /** One series of the chart: its identity, what the legend says, and its data key. */
@@ -451,35 +741,47 @@ export function chartOf(result: CubeResult, cube: CubeSummary, asked: Ask, chart
     points.set(x, point);
   }
   const config = Object.fromEntries(
-    series.map((entry, index) => [entry.key, { label: entry.label, color: `var(--chart-${(index % 5) + 1})` }]),
+    series.map((entry, index) => [entry.key, { label: entry.label, color: chartColor(index) }]),
   ) satisfies ChartConfig;
   const sums = series.map((entry) => [...points.values()].reduce((sum, point) => sum + Number(point[entry.key] ?? 0), 0));
   return { data: [...points.values()], series, config, sums, overTime: Boolean(time) };
+}
+
+/**
+ * The value of the dimension a clicked bar stands for: the series' value
+ * when bars are stacked by it, the bar's own when the dimension is the axis;
+ * `undefined` for the folded rest, or a chart with no dimension.
+ */
+export function clickedValue(
+  chart: { series: ChartSeries[]; overTime: boolean },
+  seriesKey: string,
+  point: Record<string, unknown>,
+): { value: string | null } | undefined {
+  const series = chart.series.find((entry) => entry.key === seriesKey);
+  if (!series) return undefined;
+  if (chart.overTime) return idValue(series.id);
+  return typeof point.x === 'string' ? idValue(point.x) : undefined;
 }
 
 function ChartCard({
   asked,
   cube,
   result,
+  onNarrow,
 }: {
   asked: Ask;
   cube: CubeSummary;
   result: CubeResult | null;
+  onNarrow: (filter: string) => void;
 }): ReactElement {
   const [charted, setCharted] = useState(asked.measures[0]!);
-  const [hidden, setHidden] = useState<string[]>([]);
+  const measuresKey = asked.measures.join(',');
   useEffect(() => {
-    setCharted((current) => (asked.measures.includes(current) ? current : asked.measures[0]!));
-    setHidden([]);
-  }, [asked]);
+    setCharted((current) => (measuresKey.split(',').includes(current) ? current : measuresKey.split(',')[0]!));
+  }, [measuresKey]);
 
   const chart = useMemo(() => (result ? chartOf(result, cube, asked, charted) : null), [result, cube, asked, charted]);
-
-  const shown = chart ? chart.series.filter((entry) => !hidden.includes(entry.id)) : [];
-  const toggle = (id: string) =>
-    setHidden((list) =>
-      list.includes(id) ? list.filter((entry) => entry !== id) : chart && list.length < chart.series.length - 1 ? [...list, id] : list,
-    );
+  const dimension = asked.dimension !== NONE ? asked.dimension : undefined;
   const measureToggle = (spacing: number) => (
     <ToggleGroup
       aria-label="Measure charted"
@@ -503,6 +805,7 @@ function ChartCard({
       : asked.dimension !== NONE
         ? `by ${asked.dimension}`
         : '';
+  const series: BarSeries[] = chart ? chart.series.map((entry, index) => ({ key: entry.key, label: entry.label, color: chartColor(index) })) : [];
 
   return (
     <Card className="lg:col-span-2" data-testid="numbers-chart">
@@ -531,61 +834,20 @@ function ChartCard({
             No rows to count for your role.
           </p>
         ) : (
-          <>
-            {chart.series.length > 1 ? (
-              <div role="group" aria-label="Show series" className="flex flex-wrap gap-x-1 gap-y-1">
-                {chart.series.map((entry, index) => {
-                  const on = !hidden.includes(entry.id);
-                  return (
-                    <button
-                      key={entry.id}
-                      type="button"
-                      aria-pressed={on}
-                      onClick={() => toggle(entry.id)}
-                      className={cn(
-                        'flex items-center gap-2 rounded-md px-2 py-1 text-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring',
-                        !on && 'text-muted-foreground line-through',
-                      )}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="size-2.5 rounded-[3px] ring-1 ring-foreground/10"
-                        style={{ backgroundColor: on ? `var(--chart-${(index % 5) + 1})` : 'transparent' }}
-                      />
-                      {entry.label}
-                      <span className="text-muted-foreground tabular-nums">{formatMeasure(chart.sums[index])}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-            <ChartContainer config={chart.config} className="aspect-auto h-56 w-full" initialDimension={{ width: 560, height: 224 }}>
-              <BarChart data={chart.data} margin={{ top: 4, right: 0, bottom: 0, left: 0 }} barCategoryGap={2}>
-                <CartesianGrid vertical={false} />
-                <XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8} minTickGap={16} />
-                <YAxis tickLine={false} axisLine={false} width={48} tickCount={4} tickFormatter={(value: number) => formatMeasure(value)} />
-                <ChartTooltip
-                  cursor={{ fill: 'var(--muted)', opacity: 0.6 }}
-                  content={<ChartTooltipContent indicator="dot" />}
-                />
-                {shown.map((entry, index) => {
-                  const key = entry.key;
-                  return (
-                    <Bar
-                      key={key}
-                      dataKey={key}
-                      stackId="numbers"
-                      fill={`var(--color-${key})`}
-                      stroke="var(--card)"
-                      strokeWidth={1.5}
-                      radius={index === shown.length - 1 ? [4, 4, 0, 0] : 0}
-                      isAnimationActive={false}
-                    />
-                  );
-                })}
-              </BarChart>
-            </ChartContainer>
-          </>
+          <StackedBars
+            points={chart.data as BarPoint[]}
+            series={series}
+            format={(value) => formatMeasure(value)}
+            onSelect={
+              dimension
+                ? (entry, point) => {
+                    const picked = clickedValue(chart, entry.key, point);
+                    if (picked) onNarrow(valueFilter(dimension, picked.value));
+                  }
+                : undefined
+            }
+            selectLabel={dimension ? `Click a bar to count only its ${dimension}.` : undefined}
+          />
         )}
         {result?.truncated ? (
           <p className="text-xs text-muted-foreground">More rows exist than the engine returned; the chart shows the first {result.row_count}.</p>
@@ -632,12 +894,30 @@ function AboutCard({ cube, definition }: { cube: CubeSummary; definition: CubeDe
   );
 }
 
+/** A dimension's value in the table, which narrows the numbers to it when clicked. */
+function NarrowingValue({ dimension, value, onNarrow }: { dimension: string; value: unknown; onNarrow: (filter: string) => void }): ReactNode {
+  const shown = value === null || value === undefined ? '–' : String(value);
+  return (
+    <button
+      type="button"
+      onClick={() => onNarrow(valueFilter(dimension, value))}
+      aria-label={`Only ${dimension} ${value === null || value === undefined ? 'empty' : `= ${shown}`}`}
+      className="group/narrow inline-flex max-w-full min-w-0 items-center gap-1 rounded-sm text-left outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+      data-testid="numbers-narrow"
+    >
+      <span className="min-w-0 truncate">{shown}</span>
+      <ListFilterIcon className="size-3.5 shrink-0 text-muted-foreground opacity-60 group-hover/narrow:opacity-100" aria-hidden="true" />
+    </button>
+  );
+}
+
 function ResultCard({
   asked,
   cube,
   result,
   totals,
   additive,
+  onNarrow,
 }: {
   asked: Ask;
   cube: CubeSummary;
@@ -645,6 +925,7 @@ function ResultCard({
   totals: CubeResult | null;
   /** The first measure's groups add up to its total (`addsUp`). */
   additive: boolean;
+  onNarrow: (filter: string) => void;
 }): ReactElement {
   const time = result ? timeColumn(result, cube) : undefined;
   const dimension = asked.dimension !== NONE ? asked.dimension : undefined;
@@ -658,7 +939,12 @@ function ResultCard({
       key: `key:${key}`,
       header: heading(key),
       className: index === 0 ? 'font-medium' : undefined,
-      cell: (row: NumberedRow) => (key === time ? formatPeriod(row.values[key], asked.grain) : String(row.values[key] ?? '–')),
+      cell: (row: NumberedRow) =>
+        key === time ? (
+          formatPeriod(row.values[key], asked.grain)
+        ) : (
+          <NarrowingValue dimension={key} value={row.values[key]} onNarrow={onNarrow} />
+        ),
     })),
     ...asked.measures.map((measure, index) => ({
       key: `measure:${measure}`,
@@ -687,7 +973,9 @@ function ResultCard({
       testId="numbers-table"
       title={keys.length ? `By ${keys.map(heading).join(' and ').toLowerCase()}` : 'Result'}
       description={
-        result ? `${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'}${result.truncated ? ', more exist' : ''}` : 'Asking…'
+        result
+          ? `${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'}${result.truncated ? ', more exist' : ''}${dimension ? `. Click a ${dimension} to count only it.` : ''}`
+          : 'Asking…'
       }
       columns={columns}
       rows={rows}

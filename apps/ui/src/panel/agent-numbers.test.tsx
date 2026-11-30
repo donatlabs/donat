@@ -1,7 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen, within } from '@testing-library/react';
 import { fireEvent, waitFor } from '@testing-library/react';
-import { NumbersScreen, chartOf, formatMeasure, formatPeriod, inOrder, queryArguments, addsUp } from './agent-numbers';
+import { useLocation } from 'react-router';
+import {
+  NumbersScreen,
+  addsUp,
+  chartOf,
+  clickedValue,
+  dateWindow,
+  formatMeasure,
+  formatPeriod,
+  inOrder,
+  queryArguments,
+  valueFilter,
+} from './agent-numbers';
+import * as notifyModule from './notify';
 import { callsOf, ok, refuse, renderAgent, stubMcp } from '../test-mcp';
 
 /**
@@ -233,5 +246,230 @@ describe('addsUp', () => {
     expect(addsUp('count(distinct order_id)')).toBe(false);
     expect(addsUp('avg(line_total)')).toBe(false);
     expect(addsUp(undefined)).toBe(false);
+  });
+});
+
+describe('a question kept in the URL', () => {
+  let at = '';
+  function Location() {
+    const location = useLocation();
+    at = `${location.pathname}${location.search}`;
+    return null;
+  }
+
+  /** Pick `label` in the select whose trigger has `testId`. */
+  async function choose(testId: string, label: string) {
+    const trigger = screen.getByTestId(testId);
+    fireEvent.pointerDown(trigger, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(trigger, { button: 0 });
+    fireEvent.click(trigger);
+    const option = await screen.findByRole('option', { name: label });
+    fireEvent.pointerDown(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseDown(option, { button: 0 });
+    fireEvent.pointerUp(option, { pointerType: 'mouse', button: 0 });
+    fireEvent.mouseUp(option, { button: 0 });
+    fireEvent.click(option);
+  }
+
+  const PREVIOUS = { columns: ['revenue', 'line_count'], rows: [{ revenue: 1140.25, line_count: 10 }], row_count: 1, truncated: false };
+
+  /** The engine, telling the previous period's totals from this one's by the window's filters. */
+  function windowed(range: string) {
+    const window = dateWindow(range)!;
+    return {
+      ...answers,
+      query_cube: (args: Record<string, unknown>) =>
+        args.dimensions || args.time_dimension
+          ? ok(GROUPED)
+          : ok((args.filters as string[] | undefined)?.includes(`ordered_at:gte:${window.previous.start}`) ? PREVIOUS : TOTAL),
+    };
+  }
+
+  it('asks what the link names: the measures, the grouping, the grain, the period and the filters', async () => {
+    const window = dateWindow('30d')!.current;
+    const { sent } = stubMcp({ tools: METRICS, calls: windowed('30d') });
+    renderAgent(<NumbersScreen />, '/?m=revenue&by=&grain=week&range=30d&f=status:eq:delivered');
+    await within(await screen.findByTestId('numbers-tiles')).findByText('2,280.5');
+    expect(callsOf(sent, 'query_cube').map((call) => call.arguments)).toEqual(
+      expect.arrayContaining([
+        {
+          cube: 'order_lines',
+          measures: ['revenue'],
+          time_dimension: `ordered_at:week:${window.start},${window.end}`,
+          filters: ['status:eq:delivered'],
+          order_by: ['ordered_at:desc'],
+        },
+        {
+          cube: 'order_lines',
+          measures: ['revenue'],
+          filters: ['status:eq:delivered', `ordered_at:gte:${window.start}`, `ordered_at:lt:${window.end}`],
+        },
+      ]),
+    );
+    expect(within(screen.getByTestId('numbers-chips')).getByTestId('filter-chip').textContent).toBe('status:= delivered');
+  });
+
+  it('asks a new period at once, and compares each tile with the period before', async () => {
+    const { sent } = stubMcp({ tools: METRICS, calls: windowed('7d') });
+    renderAgent(
+      <>
+        <NumbersScreen />
+        <Location />
+      </>,
+    );
+    await within(await screen.findByTestId('numbers-tiles')).findByText('2,280.5');
+    // Everything: nothing to compare with.
+    expect(screen.queryByTestId('numbers-comparison')).toBeNull();
+    await choose('numbers-range', 'Last 7 days');
+    await waitFor(() => expect(at).toBe('/?range=7d'));
+    const window = dateWindow('7d')!;
+    await waitFor(() =>
+      expect(callsOf(sent, 'query_cube').some((call) => call.arguments?.time_dimension === `ordered_at:day:${window.current.start},${window.current.end}`)).toBe(
+        true,
+      ),
+    );
+    const tiles = screen.getByTestId('numbers-tiles');
+    await waitFor(() => expect(within(tiles).getAllByTestId('numbers-comparison')).toHaveLength(2));
+    const [revenue, lines] = within(tiles).getAllByTestId('numbers-comparison');
+    expect(revenue!.textContent).toBe('Up100%vs previous 7 days');
+    expect(lines!.textContent).toBe('Down50%vs previous 7 days');
+  });
+
+  it('draws each tile’s course over the periods, asked of the engine without the grouping', async () => {
+    const { sent } = stubMcp({ tools: METRICS, calls: answers });
+    renderAgent(<NumbersScreen />);
+    const tiles = await screen.findByTestId('numbers-tiles');
+    await waitFor(() => expect(within(tiles).getAllByTestId('numbers-sparkline')).toHaveLength(2));
+    expect(callsOf(sent, 'query_cube').map((call) => call.arguments)).toEqual(
+      expect.arrayContaining([
+        { cube: 'order_lines', measures: ['revenue', 'line_count'], time_dimension: 'ordered_at:day', order_by: ['ordered_at:desc'] },
+      ]),
+    );
+  });
+
+  it('writes what is asked to the URL, leaving the cube’s defaults out', async () => {
+    stubMcp({ tools: METRICS, calls: answers });
+    renderAgent(
+      <>
+        <NumbersScreen />
+        <Location />
+      </>,
+    );
+    await screen.findByTestId('numbers-tiles');
+    expect(at).toBe('/');
+    await choose('numbers-dimension', 'Nothing');
+    expect(at).toBe('/');
+    fireEvent.click(screen.getByTestId('numbers-run'));
+    await waitFor(() => expect(at).toBe('/?by='));
+  });
+
+  it('narrows the numbers to a value from the table, and lets go of it from its chip', async () => {
+    const { sent } = stubMcp({ tools: METRICS, calls: answers });
+    renderAgent(
+      <>
+        <NumbersScreen />
+        <Location />
+      </>,
+    );
+    const table = await screen.findByTestId('numbers-table');
+    fireEvent.click(await within(table).findByRole('button', { name: 'Only status = delivered' }));
+    await waitFor(() => expect(at).toBe('/?f=status%3Aeq%3Adelivered'));
+    await waitFor(() =>
+      expect(callsOf(sent, 'query_cube').at(-1)?.arguments?.filters).toEqual(['status:eq:delivered']),
+    );
+    const chips = screen.getByTestId('numbers-chips');
+    fireEvent.click(within(chips).getByRole('button', { name: 'Remove the filter status' }));
+    await waitFor(() => expect(at).toBe('/'));
+  });
+
+  it('drops a cube or a member the role is not offered, and says so', async () => {
+    const info = vi.spyOn(notifyModule.notify, 'info').mockImplementation(() => {});
+    const { sent } = stubMcp({ tools: METRICS, calls: answers });
+    renderAgent(
+      <>
+        <NumbersScreen />
+        <Location />
+      </>,
+      '/?m=revenue,refunds',
+    );
+    await screen.findByTestId('numbers-tiles');
+    await waitFor(() => expect(at).toBe('/?m=revenue'));
+    expect(info).toHaveBeenCalledWith('Part of the link is not offered to your role', 'Left out: refunds.');
+    expect(callsOf(sent, 'query_cube').every((call) => !(call.arguments!.measures as string[]).includes('refunds'))).toBe(true);
+    info.mockRestore();
+  });
+
+  it('drops a cube the role is not offered, and its members with it', async () => {
+    const info = vi.spyOn(notifyModule.notify, 'info').mockImplementation(() => {});
+    stubMcp({ tools: METRICS, calls: answers });
+    renderAgent(
+      <>
+        <NumbersScreen />
+        <Location />
+      </>,
+      '/?cube=salaries&m=total',
+    );
+    await waitFor(() => expect(info).toHaveBeenCalledWith('That cube is not offered to your role', expect.any(String)));
+    await waitFor(() => expect(at).toBe('/'));
+    info.mockRestore();
+  });
+
+  it('copies a link to the numbers as they are asked', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    stubMcp({ tools: METRICS, calls: answers });
+    renderAgent(<NumbersScreen />, '/?range=30d&by=');
+    fireEvent.click(await screen.findByTestId('numbers-copy-link'));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/?range=30d&by=`));
+  });
+});
+
+describe('a period and a drill-down, in arguments', () => {
+  it('counts whole days back from today, and the same number before them', () => {
+    const today = new Date(2026, 10, 30, 15, 0);
+    expect(dateWindow('7d', today)).toEqual({
+      current: { start: '2026-11-24', end: '2026-12-01' },
+      previous: { start: '2026-11-17', end: '2026-11-24' },
+      days: 7,
+    });
+    expect(dateWindow('mtd', today)?.current).toEqual({ start: '2026-11-01', end: '2026-12-01' });
+    expect(dateWindow('ytd', today)?.current.start).toBe('2026-01-01');
+    expect(dateWindow('all', today)).toBeUndefined();
+  });
+
+  it('bounds the grouped question by its time dimension and the totals by two filters', () => {
+    const window = { start: '2026-11-01', end: '2026-12-01' };
+    const ask = { cube: 'order_lines', measures: ['revenue'], dimension: 'status', grain: '__none__', window, filters: ['status:is_null'] };
+    expect(queryArguments(ask, CUBE, true)).toEqual({
+      cube: 'order_lines',
+      measures: ['revenue'],
+      dimensions: ['status'],
+      filters: ['status:is_null', 'ordered_at:gte:2026-11-01', 'ordered_at:lt:2026-12-01'],
+      order_by: ['revenue:desc'],
+    });
+    // A cube with no time dimension has no period to bound.
+    expect(queryArguments(ask, { ...CUBE, time_dimensions: [] }, false)).toEqual({
+      cube: 'order_lines',
+      measures: ['revenue'],
+      filters: ['status:is_null'],
+    });
+  });
+
+  it('narrows to a value, a missing one as empty, and never to the folded rest', () => {
+    expect(valueFilter('status', 'delivered')).toBe('status:eq:delivered');
+    expect(valueFilter('status', null)).toBe('status:is_null');
+    const result = {
+      columns: ['ordered_at__day', 'status', 'revenue'],
+      rows: ['a', 'b', 'c', 'd', 'e', 'f', null].map((status, index) => ({ ordered_at__day: '2026-11-09T00:00:00', status, revenue: 100 - index })),
+      row_count: 7,
+      truncated: false,
+    };
+    const chart = chartOf(result, CUBE, { cube: 'order_lines', measures: ['revenue'], dimension: 'status', grain: 'day' }, 'revenue')!;
+    expect(clickedValue(chart, 's0', {})).toEqual({ value: 'a' });
+    expect(clickedValue(chart, 's5', {})).toBeUndefined();
+    // Grouped by the dimension alone the result has no time column, so the axis is the dimension.
+    const flat = chartOf({ ...result, columns: ['status', 'revenue'] }, { ...CUBE, time_dimensions: [] }, { cube: 'order_lines', measures: ['revenue'], dimension: 'status', grain: '__none__' }, 'revenue')!;
+    expect(clickedValue(flat, 's0', { x: 'v:b' })).toEqual({ value: 'b' });
+    expect(clickedValue(flat, 's0', { x: '\u0000null' })).toEqual({ value: null });
   });
 });
