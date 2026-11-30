@@ -302,6 +302,16 @@ from its `where` and `order_by`. Mask only text columns, and only columns the
 permission's `columns` grant: anything else is refused at load.
 
 
+**Free text is not a column mask.** A note, a comment or a message may hold a
+name, a phone number or an address anywhere in it; no mask can find them.
+Redact it with Microsoft Presidio, an HTTP service the deployment runs,
+called by two declared connectors (`/analyze`, then `/anonymize` with what
+the analyzer found) in a process started when the text is written, which
+stores the redacted copy in its own column. Grant the agent's role the
+redacted column and never the original. `examples/support-notes` is the
+whole pattern, tests included — never a script and never a redaction in the
+client.
+
 ## Files to read
 
 - [`examples/petshop/metadata/databases/default/tables/public_cart_line.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/metadata/databases/default/tables/public_cart_line.yaml) —

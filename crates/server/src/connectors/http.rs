@@ -438,7 +438,12 @@ impl HttpOperationBuilder {
         if self
             .response_pointers
             .iter()
-            .any(|field| field.output_name.is_empty() || !field.pointer.starts_with('/'))
+            // `""` is the whole document (RFC 6901); any other pointer starts
+            // at the root.
+            .any(|field| {
+                field.output_name.is_empty()
+                    || !(field.pointer.is_empty() || field.pointer.starts_with('/'))
+            })
         {
             return Err(HttpConfigError::new(
                 "response JSON pointers must be static and valid",

@@ -1349,7 +1349,11 @@ impl OperationBuilder {
                     "an output name is declared more than once",
                 ));
             }
-            validate_json_pointer(&output.pointer)?;
+            // `""` is the whole document (RFC 6901): an answer that is an
+            // array at its top, as some providers give, is one field.
+            if !output.pointer.is_empty() {
+                validate_json_pointer(&output.pointer)?;
+            }
         }
 
         // The declared contracts. Both are derived from what is already above:
@@ -2462,7 +2466,7 @@ mod tests {
 
     #[test]
     fn an_output_pointer_must_be_a_valid_static_json_pointer() {
-        for pointer in ["id", "", "/id/"] {
+        for pointer in ["id", "/id/", "/{id}"] {
             assert!(
                 Operation::get("item.get", "/v1/items")
                     .version("1.0.0")
@@ -2473,6 +2477,19 @@ mod tests {
                 "pointer {pointer} does not build"
             );
         }
+    }
+
+    #[test]
+    fn the_empty_pointer_takes_the_whole_answer() {
+        assert!(
+            Operation::get("item.list", "/v1/items")
+                .version("1.0.0")
+                .success_statuses([StatusCode::OK])
+                .output_pointer("items", "", ValueScalar::String, Required::Yes)
+                .build()
+                .is_ok(),
+            "the empty pointer is the whole document"
+        );
     }
 
     #[test]
