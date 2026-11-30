@@ -1,0 +1,14 @@
+---
+source: crates/server/src/introspect.rs
+assertion_line: 678
+expression: line
+---
+table:
+  name: line
+  schema: public
+object_relationships:
+  - name: variant
+    using:
+      foreign_key_constraint_on:
+        - product_id
+        - sku

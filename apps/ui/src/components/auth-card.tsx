@@ -1,26 +1,25 @@
 import type { ReactElement, ReactNode } from 'react';
-import { DatabaseIcon, type LucideIcon } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
 import { ButtonLink } from '@/panel/link';
+import { DonatMark, PRODUCT_NAME } from './brand';
 
 /**
- * The product mark: the same square the sidebar opens with, and the name. A
- * link to the start, as sign-in-1's logo is: from any screen outside the shell
- * it is the way back to the panel.
+ * The product mark: the landing page's disc and name, as the sidebar opens
+ * with them. A link to the start, as sign-in-1's logo is: from any screen
+ * outside the shell it is the way back to the panel.
  */
 export function BrandMark(): ReactElement {
   return (
     <a
       href="/"
-      className="flex w-fit items-center gap-2.5 rounded-lg outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+      className="flex w-fit items-center gap-2 rounded-lg outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
     >
-      <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-        <DatabaseIcon className="size-4" aria-hidden="true" />
-      </span>
-      <span className="text-base font-semibold tracking-tight">donat</span>
+      <DonatMark />
+      <span className="font-heading text-lg font-medium tracking-tight">{PRODUCT_NAME}</span>
     </a>
   );
 }

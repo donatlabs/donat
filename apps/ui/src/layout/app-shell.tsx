@@ -4,13 +4,13 @@ import { useApp, useDataRuntime } from '@refinest/react';
 import {
   CheckIcon,
   ChevronsUpDownIcon,
-  DatabaseIcon,
   HistoryIcon,
   LogOutIcon,
   MailIcon,
   MonitorIcon,
   MoonIcon,
   RefreshCwIcon,
+  Settings2Icon,
   ServerIcon,
   ShieldXIcon,
   SunIcon,
@@ -55,7 +55,8 @@ import { useAuth } from '../auth/auth-context';
 import { AuthOutcome } from '../components/auth-card';
 import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
-import { SettingsNav } from '../panel/provisioning';
+import { AssistantOnboardingItem } from '../panel/assistant-onboarding';
+import { DonatMark, PRODUCT_NAME } from '../components/brand';
 import { useReadableResources } from '../panel/readable';
 import { pluralLabel } from '../panel/resource-meta';
 import { RefreshProvider, useRefreshBus } from '../panel/refresh';
@@ -78,11 +79,11 @@ function Brand(): React.ReactElement {
     <SidebarMenu>
       <SidebarMenuItem>
         <SidebarMenuButton size="lg" className="pointer-events-none">
-          <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
-            <DatabaseIcon className="size-4" />
+          <div className="flex aspect-square size-8 items-center justify-center">
+            <DonatMark />
           </div>
           <div className="grid flex-1 text-left text-sm leading-tight">
-            <span className="truncate font-semibold">donat</span>
+            <span className="truncate font-heading text-base font-medium tracking-tight">{PRODUCT_NAME}</span>
             <span className="truncate text-xs text-muted-foreground">{stand.label}</span>
           </div>
         </SidebarMenuButton>
@@ -147,8 +148,40 @@ function ResourceNav(): React.ReactElement {
     <>
       <DataNav />
       <AgentNav />
-      <SettingsNav />
+      <WorkspaceNav />
     </>
+  );
+}
+
+/**
+ * The sidebar's last group, at its foot (app-shell-5's secondary navigation):
+ * the one Settings entry, whose sections the Settings page lists itself, and,
+ * until the person's assistant has made its first request, the entry that
+ * gets them there.
+ */
+function WorkspaceNav(): React.ReactElement {
+  const { pathname } = useLocation();
+  const inSettings = pathname === '/settings' || pathname.startsWith('/settings/');
+  return (
+    <SidebarGroup className="mt-auto" data-testid="workspace-nav">
+      <SidebarGroupContent>
+        <SidebarMenu>
+          <AssistantOnboardingItem />
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={inSettings}
+              aria-current={inSettings ? 'page' : undefined}
+              tooltip="Settings"
+              render={<Link to="/settings" />}
+              data-testid="nav-settings"
+            >
+              <Settings2Icon />
+              <span>Settings</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarGroupContent>
+    </SidebarGroup>
   );
 }
 

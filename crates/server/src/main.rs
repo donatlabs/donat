@@ -170,6 +170,10 @@ enum Command {
     /// A company's existing MCP servers: pin what a published tool says.
     #[command(subcommand)]
     Mcp(McpCommand),
+    /// Read a declared Postgres source's catalog and write a tracking file
+    /// for every table it does not yet track, with relationships from the
+    /// foreign keys and no permissions. Reads the shape, never a row.
+    Introspect(IntrospectArgs),
     /// Run an application's `*_test.yaml` files against a fresh stand each.
     Test(TestArgs),
     /// Deploy-time side of the engine's own login: the first users.
@@ -1016,6 +1020,96 @@ fn read_optional_env(
     }
 }
 
+/// `donat introspect`: the arguments.
+#[derive(clap::Args, Debug)]
+struct IntrospectArgs {
+    /// The metadata directory whose `databases.yaml` declares the source.
+    #[arg(long)]
+    metadata_dir: PathBuf,
+    /// The source, by its name in `databases.yaml`. Its connection URL is
+    /// read from the environment variable its declaration names, as `serve`
+    /// reads it.
+    #[arg(long)]
+    source: String,
+    /// A schema to read; repeat for several. Default: every schema but the
+    /// engine's own.
+    #[arg(long = "schema")]
+    schemas: Vec<String>,
+    /// Write what was found — tables, columns, keys, comments, the planner's
+    /// row estimate — as JSON to this file.
+    #[arg(long)]
+    summary: Option<PathBuf>,
+    /// Write nothing; exit non-zero when the database has tables the source
+    /// does not track, or the source tracks tables the database lacks.
+    #[arg(long)]
+    check: bool,
+}
+
+async fn run_introspect_command(args: &Args, cli: &IntrospectArgs) -> anyhow::Result<()> {
+    // The connection is resolved by loading the directory, which needs the
+    // source's tables file to be where introspect may write it.
+    donat_server::introspect::prepare(&donat_server::introspect::Options {
+        metadata_dir: &cli.metadata_dir,
+        source: &cli.source,
+        database_url: "",
+        schemas: &cli.schemas,
+        summary: cli.summary.as_deref(),
+        check: cli.check,
+    })?;
+    let selected =
+        resolve_metadata_source(args, cli.metadata_dir.clone(), Some(&cli.source), &|name| {
+            std::env::var(name)
+        })?;
+    let outcome = donat_server::introspect::run(&donat_server::introspect::Options {
+        metadata_dir: &selected.metadata_dir,
+        source: &cli.source,
+        database_url: &selected.database_url,
+        schemas: &cli.schemas,
+        summary: cli.summary.as_deref(),
+        check: cli.check,
+    })
+    .await?;
+    if cli.check {
+        for table in &outcome.untracked {
+            println!("untracked: {table}");
+        }
+        for table in &outcome.missing {
+            println!("missing: {table}");
+        }
+        if !outcome.untracked.is_empty() || !outcome.missing.is_empty() {
+            anyhow::bail!(
+                "source `{}` differs from its database: {} untracked, {} missing",
+                cli.source,
+                outcome.untracked.len(),
+                outcome.missing.len()
+            );
+        }
+        println!(
+            "source `{}` tracks every table its database has",
+            cli.source
+        );
+        return Ok(());
+    }
+    if outcome.written.is_empty() {
+        println!(
+            "source `{}` already tracks every table; nothing written",
+            cli.source
+        );
+    } else {
+        for path in &outcome.written {
+            println!("wrote {}", path.display());
+        }
+        println!(
+            "{} table(s) tracked with no permissions: grant each role what it may see",
+            outcome.untracked.len()
+        );
+    }
+    for table in &outcome.missing {
+        println!("missing: {table} is tracked but the database no longer has it");
+    }
+    Ok(())
+}
+
 #[derive(clap::Subcommand, Debug)]
 enum McpCommand {
     /// List an upstream's tools once, with the deployment's credential, and
@@ -1459,6 +1553,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         }
         Some(Command::Mcp(command)) => {
             return run_mcp_command(&args, command).await;
+        }
+        Some(Command::Introspect(introspect)) => {
+            return run_introspect_command(&args, introspect).await;
         }
         _ => {}
     }

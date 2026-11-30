@@ -48,6 +48,7 @@ mod enabled_apis;
 mod event_triggers;
 mod graphql_mutations;
 mod graphql_queries;
+mod introspect;
 mod introspection_descriptions;
 mod invoke_triggers;
 mod jwk;

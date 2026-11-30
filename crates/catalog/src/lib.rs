@@ -93,6 +93,9 @@ JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS fk(attnum, ord)
 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
 JOIN pg_attribute fa ON fa.attrelid = fc.oid AND fa.attnum = fk.attnum
 WHERE con.contype = 'f'
+  -- A key declared on a partitioned table is copied by Postgres onto each
+  -- partition pair; only the one that was declared is the table's.
+  AND con.conparentid = 0
 ORDER BY con.conname, k.ord
 "#;
 

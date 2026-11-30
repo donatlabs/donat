@@ -1,5 +1,4 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
-import { Link, useLocation } from 'react-router';
 import { BotIcon, KeyRoundIcon, LinkIcon, UsersRoundIcon, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -10,14 +9,6 @@ import {
   CodeBlockHeader,
   CodeBlockTitle,
 } from '@/components/ui/code-block';
-import {
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarGroupLabel,
-  SidebarMenu,
-  SidebarMenuButton,
-  SidebarMenuItem,
-} from '@/components/ui/sidebar';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { cn } from '@/lib/utils';
@@ -749,39 +740,12 @@ function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
   );
 }
 
-/** The settings screens, as the sidebar and the breadcrumbs name them. */
+/**
+ * The settings sections, in the order the Settings page lists them and the
+ * breadcrumbs name them: Assistants first, the one every person has a use for.
+ */
 export const SETTINGS_SCREENS: { path: string; label: string; icon: LucideIcon }[] = [
-  { path: '/settings/sign-in', label: 'Sign-in', icon: KeyRoundIcon },
   { path: '/settings/assistants', label: 'Assistants', icon: BotIcon },
+  { path: '/settings/sign-in', label: 'Sign-in', icon: KeyRoundIcon },
   { path: '/settings/provisioning', label: TITLE, icon: UsersRoundIcon },
 ];
-
-/** The sidebar's Settings group: the deployment-wide screens anyone signed in may read. */
-export function SettingsNav(): ReactElement {
-  const { pathname } = useLocation();
-  return (
-    <SidebarGroup data-testid="settings-nav">
-      <SidebarGroupLabel>Settings</SidebarGroupLabel>
-      <SidebarGroupContent>
-        <SidebarMenu>
-          {SETTINGS_SCREENS.map((screen) => {
-            const Icon = screen.icon;
-            return (
-              <SidebarMenuItem key={screen.path}>
-                <SidebarMenuButton
-                  isActive={pathname === screen.path}
-                  aria-current={pathname === screen.path ? 'page' : undefined}
-                  tooltip={screen.label}
-                  render={<Link to={screen.path} />}
-                >
-                  <Icon />
-                  <span>{screen.label}</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            );
-          })}
-        </SidebarMenu>
-      </SidebarGroupContent>
-    </SidebarGroup>
-  );
-}

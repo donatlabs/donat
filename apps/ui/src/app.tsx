@@ -1,6 +1,6 @@
 import type { ReactElement } from 'react';
 import { useMemo } from 'react';
-import { BrowserRouter, Outlet, Route, Routes } from 'react-router';
+import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router';
 import { generateRouteDescriptors, useApp, type RouteDescriptor } from '@refinest/react';
 import { Providers } from './components/providers';
 import AppShell from './layout/app-shell';
@@ -22,6 +22,7 @@ import { UnansweredScreen } from './panel/agent-unanswered';
 import { ProvisioningScreen } from './panel/provisioning';
 import { AssistantsSettingsScreen } from './panel/settings-assistants';
 import { SignInSettingsScreen } from './panel/settings-sign-in';
+import { SettingsLayout } from './panel/settings-layout';
 import { Page } from './panel/page';
 import { NotFound, RecordSkeleton } from './panel/resource-show';
 import { Landing, ReadableResource } from './panel/reachable';
@@ -142,9 +143,19 @@ export function AppRoutes(): ReactElement {
         <Route path="/agent/approvals" element={<ApprovalsScreen />} />
         <Route path="/agent/calls" element={<JournalScreen />} />
         <Route path="/agent/unanswered" element={<UnansweredScreen />} />
-        <Route path="/settings/provisioning" element={<ProvisioningScreen />} />
-        <Route path="/settings/sign-in" element={<SignInSettingsScreen />} />
-        <Route path="/settings/assistants" element={<AssistantsSettingsScreen />} />
+        {/* Settings is one place in the sidebar; its sections are listed on it. */}
+        <Route
+          element={
+            <SettingsLayout>
+              <Outlet />
+            </SettingsLayout>
+          }
+        >
+          <Route path="/settings" element={<Navigate to="/settings/assistants" replace />} />
+          <Route path="/settings/assistants" element={<AssistantsSettingsScreen />} />
+          <Route path="/settings/sign-in" element={<SignInSettingsScreen />} />
+          <Route path="/settings/provisioning" element={<ProvisioningScreen />} />
+        </Route>
 
         <Route path="/agent/servers" element={<ServersScreen />} />
         <Route path="/agent/connections" element={<ConnectionsScreen />} />

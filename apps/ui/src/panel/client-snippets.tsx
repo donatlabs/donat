@@ -141,7 +141,8 @@ export function ClientSnippetBlock({
           <CodeBlockCopyButton value={snippet.text} onClick={onCopied} aria-label={`Copy ${snippet.title}`} data-testid={copyTestId} />
         </CodeBlockActions>
       </CodeBlockHeader>
-      <CodeBlockContent wrap={wrap} data-testid={testId}>
+      {/* `break-word` keeps a long address at its full width on a phone; `anywhere` lets it wrap. */}
+      <CodeBlockContent wrap={wrap} className={cn(wrap && '[overflow-wrap:anywhere]!')} data-testid={testId}>
         {snippet.text}
       </CodeBlockContent>
     </CodeBlock>
