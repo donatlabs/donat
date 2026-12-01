@@ -38,6 +38,8 @@ const NAV_GROUPS: { label: string; screens: { path: string; label: string }[] }[
  */
 export function screenCrumbs(pathname: string): Crumb[] | undefined {
   if (pathname === '/account') return [{ label: 'Your account', href: '/account' }];
+  // Reached from the header's "Onboard your agent", not from the sidebar.
+  if (pathname === '/agent/connect') return [{ label: 'Agent' }, { label: 'Connect your agent', href: pathname }];
   for (const group of NAV_GROUPS) {
     // The most specific path: the overview's `/agent` is above every agent screen's.
     const screen = screenAt(group.screens, pathname);

@@ -93,6 +93,29 @@ function overview(path = '/agent') {
 const tiles = () => within(screen.getByTestId('overview-tiles')).getAllByTestId('overview-tile');
 
 describe('OverviewScreen', () => {
+  it('shows how to connect an assistant in its place until one is connected, and the overview when asked', async () => {
+    const { sent } = stubMcp({ tools: MANAGER, calls: answers });
+    const mcp = globalThis.fetch;
+    const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/.well-known/oauth-protected-resource/mcp')) return reply({ resource: 'https://app.example.com/mcp' });
+        if (url.endsWith('/auth/applications')) return reply({ applications: [] });
+        return mcp(input, init);
+      }),
+    );
+    overview();
+    await screen.findByTestId('connect-your-agent');
+    expect(screen.queryByTestId('overview-tiles')).toBeNull();
+    // The overview was never drawn first: none of its figures was asked for.
+    const figures = ['call_totals', 'unanswered_totals', 'list_unanswered', 'list_my_calls'];
+    expect(sent.filter((call) => figures.includes(call.name ?? ''))).toEqual([]);
+    fireEvent.click(screen.getByTestId('connect-skip'));
+    await waitFor(() => expect(tiles()[1]!.textContent).toContain('12'));
+  });
+
   it('counts what an operator needs at a glance, each figure a link to where it comes from', async () => {
     stubMcp({ tools: MANAGER, calls: answers });
     overview();
