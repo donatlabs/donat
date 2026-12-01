@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { BrowserRouter, useLocation } from 'react-router';
 import { AppRoutes } from '../app';
 import { Providers } from '../components/providers';
@@ -101,6 +101,32 @@ describe('a stand about one record at a time', () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     window.localStorage.clear();
+  });
+
+  it('waits for the organizations before choosing, rather than taking "not asked yet" for "none"', async () => {
+    // Nothing else asks for the list first here (on a phone the sidebar is
+    // not drawn until it is opened): the landing's own request is the only
+    // one, and until it answers there is nowhere to go yet.
+    let answer: (response: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      answer = resolve;
+    });
+    const width = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    onTestFinished(() => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+    });
+    const fetchStub = mount('/');
+    const original = fetchStub.getMockImplementation()!;
+    fetchStub.mockImplementation(async (input, init) => {
+      const query = (JSON.parse((init?.body as string) ?? '{}') as { query?: string }).query ?? '';
+      if (query.includes('organization(')) return pending;
+      return original(input, init);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(screen.getByTestId('where').textContent).toBe('/');
+    answer(json({ data: { items: ORGANIZATIONS } }));
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe(`/organizations/${ORGANIZATIONS[0].id}`), { timeout: 5000 });
   });
 
   it('opens on the first organization, named at the top, with its own entries under it', async () => {
