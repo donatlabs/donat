@@ -4,21 +4,22 @@
 backends:
   - name: media
     kind: s3
-    # docker-compose runs MinIO beside the engine. Point this at a real bucket
-    # and the rest of the file is unchanged.
+    # docker-compose runs an S3-compatible store (SeaweedFS) beside the
+    # engine. Point this at a real bucket and the rest of the file is
+    # unchanged.
     bucket: petshop-media
     region: us-east-1
-    endpoint: http://minio:9000
-    # MinIO reachable by hostname needs path-style addressing; a real S3 bucket
-    # does not.
+    endpoint: http://files:9000
+    # A store reached by hostname needs path-style addressing; a real S3
+    # bucket does not.
     path_style: true
     access_key_id:
       value_from_env: PETSHOP_S3_KEY
     secret_access_key:
       value_from_env: PETSHOP_S3_SECRET
     # Where a public attachment's stable URL is rooted. In production this is a
-    # CDN distribution; here it is MinIO's own anonymous origin, reachable from
-    # the host.
+    # CDN distribution; here it is the store's own anonymous origin, reachable
+    # from the host.
     public_base_url: http://127.0.0.1:9000/petshop-media
 
 signing:

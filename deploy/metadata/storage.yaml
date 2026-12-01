@@ -11,11 +11,12 @@ backends:
     kind: s3
     bucket: donat-media
     region: us-east-1
-    # MinIO beside the engine. Point this at a real bucket and nothing else in
+    # The S3-compatible store beside the engine (SeaweedFS in
+    # docker-compose.yml). Point this at a real bucket and nothing else in
     # this file changes.
-    endpoint: http://minio:9000
-    # MinIO reached by hostname needs path-style addressing; a real S3 bucket
-    # does not.
+    endpoint: http://files:9000
+    # A store reached by hostname needs path-style addressing; a real S3
+    # bucket does not.
     path_style: true
     access_key_id:
       value_from_env: DONAT_S3_KEY

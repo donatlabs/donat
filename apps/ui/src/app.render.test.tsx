@@ -508,6 +508,8 @@ describe('the panel', () => {
       mount('/invitations', { roots: ['donat_auth_invitation', 'donat_auth_invitation_by_pk'] });
       const nav = await screen.findByTestId('nav-access', undefined, { timeout: 5000 });
       expect([...nav.querySelectorAll('a')].map((link) => link.textContent)).toEqual(['Invitations']);
+      // One entry alone gets no heading over it: there is nothing to sort.
+      expect(nav.textContent).toBe('Invitations');
     });
 
     it('says a role cannot read a table it is sent to directly, and asks the engine nothing about it', async () => {

@@ -94,8 +94,8 @@ func newService(t *testing.T) *service {
 		Registry:  reg,
 		Functions: fns,
 		Secrets: map[string]string{
-			"LENDING_S3_KEY":         env("LENDING_S3_KEY", "minioadmin"),
-			"LENDING_S3_SECRET":      env("LENDING_S3_SECRET", "minioadmin"),
+			"LENDING_S3_KEY":         env("LENDING_S3_KEY", "lendingkey"),
+			"LENDING_S3_SECRET":      env("LENDING_S3_SECRET", "lendingsecret"),
 			"LENDING_SIGNING_SECRET": env("LENDING_SIGNING_SECRET", "dev-signing-secret"),
 		},
 		PoolSize: 2,

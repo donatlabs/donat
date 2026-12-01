@@ -34,7 +34,7 @@ tests:
           data:
             donat_request_file_upload:
               id: "@uuid"
-              url: "@regex ^http://minio:9000/petshop-media/"
+              url: "@regex ^http://files:9000/petshop-media/"
               complete_url: "@regex ^/v1/files/complete/.+sig="
               expires_at: "@present"
 

@@ -61,7 +61,7 @@ when it is not.
 ```sh
 docker build -t ghcr.io/donatlabs/donat:latest .
 cd examples/petshop
-docker compose up          # engine, Postgres, MinIO, mock providers
+docker compose up          # engine, Postgres, object store, mock providers
 docker compose down -v     # reset, dropping the seeded volume
 ```
 
@@ -428,7 +428,7 @@ permission, not a bypass.
 - [`examples/petshop-rest/docker-compose.yml`](https://github.com/donatlabs/donat/blob/main/examples/petshop-rest/docker-compose.yml)
   — the smaller stand; copy this shape for a new application
 - [`examples/petshop/docker-compose.yml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/docker-compose.yml)
-  — the full one: engine, Postgres, MinIO, mock providers, and every env var in
+  — the full one: engine, Postgres, object store, mock providers, and every env var in
   context
 - [`migrations/README.md`](https://github.com/donatlabs/donat/blob/main/migrations/README.md)
   — the deploy order, and why it is that order

@@ -49,26 +49,26 @@ services:
   # one rather than a hand-written double — a stub can only prove our signatures
   # are canonical, not that an implementation accepts them.
   #
-  # `minio/minio` and `minio/mc` are no longer published: the registry answers
-  # "repository does not exist", which had every job that needs a store failing
-  # before a test ran. `pgsty/minio` and `pgsty/mc` are the community-maintained
-  # fork of the same server and client, pinned to a release like the images
-  # they replace. The same pair is in the other three compose files.
-  minio:
-    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
-    command: server /data
-    environment:
-      MINIO_ROOT_USER: donatconformance
-      MINIO_ROOT_PASSWORD: donatconformancesecret
+  # SeaweedFS (Apache-2.0), with one identity for the suites and anonymous
+  # reads of the public bucket (crates/conformance/object-store.json). Its data
+  # is a bounded tmpfs, so a run can never fill the host's disk.
+  files:
+    image: chrislusf/seaweedfs:3.97
+    command: >
+      server -dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 -s3 -s3.ip.bind=0.0.0.0 -s3.port=9000
+      -s3.config=/etc/seaweedfs/s3.json
+      -master.volumeSizeLimitMB=16 -volume.max=50 -master.volumePreallocate=false
+    volumes:
+      - ./crates/conformance/object-store.json:/etc/seaweedfs/s3.json:ro
     ports:
       - "19000:9000"
     healthcheck:
-      test: ["CMD-SHELL", "mc ready local"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/healthz"]
       interval: 2s
       timeout: 3s
       retries: 30
     tmpfs:
-      - /data
+      - /data:size=1g
 
   # One-shot bucket setup: a private bucket for ordinary attachments, and a
   # second one served anonymously for attachments declared public — which is
@@ -79,19 +79,23 @@ services:
   # report an error after doing exactly the right thing. `docker compose run`
   # enables a service's own profile, so starting it by name still works — see
   # `make db-up` and the CI job, which both run it as an explicit step.
-  minio-init:
-    image: pgsty/mc:RELEASE.2026-11-09T00-00-00Z
+  files-init:
+    image: curlimages/curl:8.11.1
     profiles: ["init"]
     depends_on:
-      minio:
+      files:
         condition: service_healthy
-    entrypoint: >
-      /bin/sh -c "
-      mc alias set conformance http://minio:9000 donatconformance donatconformancesecret &&
-      mc mb --ignore-existing conformance/donat-test &&
-      mc mb --ignore-existing conformance/donat-public &&
-      mc anonymous set download conformance/donat-public
-      "
+    entrypoint: ["/bin/sh", "-c"]
+    # Through the S3 API, signed like any client: the store's master, volume
+    # and filer listen on loopback only. The HEAD fails this step if a bucket
+    # is not there.
+    command:
+      - >
+        curl -sS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "donatconformance:donatconformancesecret" -X PUT http://files:9000/donat-test &&
+        curl -sS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "donatconformance:donatconformancesecret" -X PUT http://files:9000/donat-public ;
+        curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "donatconformance:donatconformancesecret" -I http://files:9000/donat-test &&
+        curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "donatconformance:donatconformancesecret" -I http://files:9000/donat-public
+
 
   clickhouse:
     image: clickhouse/clickhouse-server:25.8

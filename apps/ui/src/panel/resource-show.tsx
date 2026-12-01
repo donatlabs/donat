@@ -48,6 +48,8 @@ import { ErrorState, RetryButton } from './states';
 import { useSharedJournal } from './call-outcomes';
 import { SubjectCalls, SubjectCallsTile } from './subject-calls';
 import { When } from './when';
+import { RESOURCE_ICON_NAMES, isResourceIconName } from '../layout/resource-icons';
+import { useStand } from '../stands/stand-context';
 import { LongText } from './long-text';
 
 /**
@@ -205,7 +207,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               <RecordAvatar name={title} size="lg" />
             ) : (
               <span className="flex size-14 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground">
-                <DatabaseIcon className="size-6" />
+                <RecordMark resource={resource} />
               </span>
             )}
             <div className="flex min-w-0 flex-col gap-2">
@@ -684,4 +686,12 @@ function RelatedCard({ entry, id, limit }: { entry: Related; id: string; limit: 
       )}
     </SectionCard>
   );
+}
+
+/** The record's mark: the icon its stand gives the resource, a database where it gives none. */
+function RecordMark({ resource }: { resource: string }): ReactElement {
+  const { stand } = useStand();
+  const declared = stand.resources.find((entry) => entry.name === resource)?.icon;
+  const Icon = isResourceIconName(declared) ? RESOURCE_ICON_NAMES[declared] : DatabaseIcon;
+  return <Icon className="size-6" data-testid="record-mark" />;
 }

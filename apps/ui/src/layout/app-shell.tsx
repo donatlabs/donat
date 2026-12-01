@@ -63,6 +63,7 @@ import { RefreshProvider, useRefreshBus } from '../panel/refresh';
 import { LoadingState } from '../panel/states';
 import { useStand } from '../stands/stand-context';
 import { AppBreadcrumbs } from './app-breadcrumbs';
+import { RESOURCE_ICON_NAMES, isResourceIconName } from './resource-icons';
 import { readTheme, saveTheme, type ThemeChoice } from './theme';
 
 /** The icon a resource's sidebar entry carries; a table for one it does not know. */
@@ -188,7 +189,9 @@ function WorkspaceNav(): React.ReactElement {
  * opened. Grouped by the label each resource declares (`nav`), in the order
  * the groups first appear — an application's own tables under Data, the
  * engine's people under Access — and a group none of whose tables the role
- * reads is not drawn at all. Skeleton rows while the schema is read.
+ * reads is not drawn at all. One entry alone needs no heading over it (the
+ * console's Organizations): the label sorts entries, and there is nothing to
+ * sort. Skeleton rows while the schema is read.
  */
 function DataNav(): React.ReactElement | null {
   const app = useApp();
@@ -226,13 +229,17 @@ function DataNav(): React.ReactElement | null {
     <>
       {[...groups].map(([group, defs]) => (
         <SidebarGroup key={group} data-testid={`nav-${group.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
-          <SidebarGroupLabel>{group}</SidebarGroupLabel>
+          {groups.size > 1 || defs.length > 1 ? <SidebarGroupLabel>{group}</SidebarGroupLabel> : null}
           <SidebarGroupContent>
             <SidebarMenu>
               {defs.map((def) => {
                 const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
                 const label = pluralLabel(def, def.name);
-                const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
+                const declared = stand.resources.find((entry) => entry.name === def.name)?.icon;
+                const Icon =
+                  (isResourceIconName(declared) ? RESOURCE_ICON_NAMES[declared] : undefined) ??
+                  RESOURCE_ICONS[def.name] ??
+                  TableIcon;
                 const active = pathname === href || pathname.startsWith(`${href}/`);
                 return (
                   <SidebarMenuItem key={def.name}>

@@ -428,7 +428,13 @@ match what the issuer stamps.
 
 An **authentication hook** (`DONAT_GRAPHQL_AUTH_HOOK`) is the other way: the
 engine forwards the request's headers to a service of yours and takes the
-session variables it answers with.
+session variables it answers with. It is sent every header, on `/v1/graphql`,
+REST and `/mcp` alike — including what a proxy adds (`X-Forwarded-User`,
+`X-Auth-Request-Email`, `X-Forwarded-Client-Cert`). A hook that believes one
+of those is only as safe as the guarantee that every request came through
+the proxy that sets it and strips the caller's own: keep the engine
+unreachable except through that proxy, or have the hook check a credential
+instead of a name.
 
 A request nothing authenticated runs as `DONAT_GRAPHQL_UNAUTHORIZED_ROLE`, or
 is refused when none is set. A deployment that configures no way to answer at

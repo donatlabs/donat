@@ -365,8 +365,8 @@ fn traced_upstream_call(
 /// With a collector named, the company's MCP server continues the engine's
 /// trace: every message of a tool call carries the `traceparent` of the
 /// client span the collector receives for it, under the `/mcp` request's
-/// span (ADR operations/013). `/mcp` refuses a caller's trace context headers
-/// outright, so the trace is the one the engine starts.
+/// span (ADR operations/013). `/mcp` ignores a caller's trace context
+/// headers, so the trace is the one the engine starts.
 #[test]
 fn an_upstream_call_continues_the_engines_trace() {
     let collector = donat_conformance::cron_webhook::spawn();

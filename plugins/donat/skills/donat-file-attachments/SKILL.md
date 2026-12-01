@@ -40,14 +40,21 @@ issued.
 
 ## Configure the store: `storage.yaml`
 
+Files live in an S3-compatible object store — never on the engine's disk
+(ADR declarative-saas/033). Which one is the deployment's choice: AWS S3,
+SeaweedFS (Apache-2.0, what the examples run), Ceph RGW, or any other that
+speaks SigV4 presigned URLs, `CopyObject` and `HEAD`. A team whose licence
+policy rules out AGPL services picks one of the first three; nothing in the
+metadata changes but `endpoint`.
+
 ```yaml
 backends:
   - name: media
     kind: s3
     bucket: petshop-media
     region: us-east-1
-    endpoint: http://minio:9000
-    path_style: true                    # MinIO by hostname; a real S3 bucket does not
+    endpoint: http://files:9000         # the compose's SeaweedFS; any S3-compatible store
+    path_style: true                    # a store by hostname; a real S3 bucket does not
     access_key_id:     { value_from_env: PETSHOP_S3_KEY }
     secret_access_key: { value_from_env: PETSHOP_S3_SECRET }
     public_base_url: http://127.0.0.1:9000/petshop-media
