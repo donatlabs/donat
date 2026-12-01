@@ -277,6 +277,11 @@ RENDERS: list[tuple[list[str], str]] = [
       "--show-only", "templates/resourcequota.yaml"], 'pods: 4'),
     (["--set", "limitRange.enabled=true", "--set-json", 'limitRange.limits=[{{"type":"Container","default":{{"cpu":"500m"}}}}]',
       "--show-only", "templates/limitrange.yaml"], "kind: LimitRange"),
+    # A Service named `donat` gives every pod in its namespace `DONAT_PORT=
+    # tcp://…` and friends, which the engine reads as its own settings: no
+    # pod the chart makes takes service links.
+    (["--show-only", "templates/deployment.yaml"], "enableServiceLinks: false"),
+    (["--show-only", "templates/migrations-job.yaml"], "enableServiceLinks: false"),
 ]
 # Text a render must NOT contain.
 ABSENT: list[tuple[list[str], str]] = [

@@ -50,6 +50,9 @@ spec:
     spec:
       serviceAccountName: {{ include "donat.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      # A Service named `donat` would otherwise put DONAT_PORT=tcp://… and
+      # DONAT_SERVICE_* in the environment, which the engine reads as its own.
+      enableServiceLinks: false
       terminationGracePeriodSeconds: {{ include "donat.terminationGracePeriodSeconds" . }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
