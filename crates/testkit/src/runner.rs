@@ -211,7 +211,24 @@ pub fn run_all(app: &AppTestConfig, run: &RunConfig) -> Result<Report> {
                 .starts_with(&own)
         }));
     }
-    files.extend(discover(&app.metadata)?);
+    // A base vendored inside the application's own directory is a base, not
+    // the application: its tests run (or not) with the bases, once.
+    let bases: Vec<PathBuf> = app
+        .bases
+        .iter()
+        .map(|base| {
+            base.metadata
+                .canonicalize()
+                .unwrap_or_else(|_| base.metadata.clone())
+        })
+        .collect();
+    files.extend(discover(&app.metadata)?.into_iter().filter(|file| {
+        let file = file.canonicalize().unwrap_or_else(|_| file.clone());
+        !bases
+            .iter()
+            .any(|base| file.starts_with(base) && !own.starts_with(base))
+    }));
+    files.dedup();
     let mut jobs = Vec::new();
     let mut report = Report::default();
     let mut parsed_files = Vec::new();

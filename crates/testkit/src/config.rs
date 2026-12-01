@@ -54,6 +54,8 @@ pub struct Base {
     /// The engine environment the base's own `donat.test.yaml` gives it; the
     /// application's own wins where both name a variable.
     pub engine_env: BTreeMap<String, String>,
+    /// The source the base's own `donat.test.yaml` tests, when it has one.
+    pub source: Option<String>,
 }
 
 fn default_metadata() -> PathBuf {
@@ -79,6 +81,23 @@ impl AppTestConfig {
         cfg.metadata = app_dir.join(&cfg.metadata);
         cfg.migrations = cfg.migrations.as_ref().map(|m| app_dir.join(m));
         cfg.bases = bases(&cfg.metadata)?;
+        // A composition serves one source: a base whose own tests name
+        // another would be tested as something it never declared.
+        if cfg.base_tests
+            && let Some(base) = cfg.bases.iter().find(|base| {
+                base.source
+                    .as_ref()
+                    .is_some_and(|source| *source != cfg.source)
+            })
+        {
+            anyhow::bail!(
+                "{} tests source `{}`, and this application tests `{}`; a composition serves \
+                 one source — give both the same, or set base_tests: false",
+                base.metadata.display(),
+                base.source.as_deref().unwrap_or_default(),
+                cfg.source
+            );
+        }
         Ok(cfg)
     }
 }
@@ -122,10 +141,11 @@ fn walk_bases(dir: &Path, found: &mut Vec<Base>, seen: &mut Vec<PathBuf>) -> Res
         }
         seen.push(base.clone());
         walk_bases(&base, found, seen)?;
-        let (migrations, engine_env) = base_application(&base)?;
+        let (migrations, engine_env, source) = base_application(&base)?;
         found.push(Base {
             migrations,
             engine_env,
+            source,
             metadata: base,
         });
     }
@@ -135,9 +155,11 @@ fn walk_bases(dir: &Path, found: &mut Vec<Base>, seen: &mut Vec<PathBuf>) -> Res
 /// A base's migrations and engine environment: what its application's
 /// `donat.test.yaml` names, or else the `migrations/` beside its metadata
 /// directory and no environment.
-fn base_application(metadata: &Path) -> Result<(Option<PathBuf>, BTreeMap<String, String>)> {
+fn base_application(
+    metadata: &Path,
+) -> Result<(Option<PathBuf>, BTreeMap<String, String>, Option<String>)> {
     let Some(app_dir) = metadata.parent() else {
-        return Ok((None, BTreeMap::new()));
+        return Ok((None, BTreeMap::new(), None));
     };
     if app_dir.join(FILE_NAME).exists() {
         let text = std::fs::read_to_string(app_dir.join(FILE_NAME))
@@ -145,9 +167,14 @@ fn base_application(metadata: &Path) -> Result<(Option<PathBuf>, BTreeMap<String
         let cfg: AppTestConfig = serde_yaml::from_str(&text)
             .with_context(|| format!("parsing {}", app_dir.join(FILE_NAME).display()))?;
         if app_dir.join(&cfg.metadata).canonicalize().ok() == metadata.canonicalize().ok() {
-            return Ok((cfg.migrations.map(|m| app_dir.join(m)), cfg.engine_env));
+            let beside = app_dir.join("migrations");
+            let migrations = cfg
+                .migrations
+                .map(|m| app_dir.join(m))
+                .or(beside.is_dir().then_some(beside));
+            return Ok((migrations, cfg.engine_env, Some(cfg.source)));
         }
     }
     let beside = app_dir.join("migrations");
-    Ok((beside.is_dir().then_some(beside), BTreeMap::new()))
+    Ok((beside.is_dir().then_some(beside), BTreeMap::new(), None))
 }

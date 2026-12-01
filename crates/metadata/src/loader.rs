@@ -159,6 +159,10 @@ fn composed_from(dir: &Path, error: LoadError) -> LoadError {
             path,
             message: note(message),
         },
+        LoadError::Mcp { path, message } => LoadError::Mcp {
+            path,
+            message: note(message),
+        },
         other => other,
     }
 }
@@ -1837,6 +1841,16 @@ fn merge_mcp(overlay: &mut McpMetadata, base: McpMetadata) -> Result<(), String>
         *overlay = base;
         return Ok(());
     }
+    // An empty `mcp.yaml` says "publish nothing"; on top of a base that
+    // publishes, that cannot be honoured by adding, and is not quietly
+    // ignored either.
+    if overlay.is_empty() && !base.is_empty() {
+        return Err(
+            "the overlay's mcp.yaml is empty (publish nothing) and its base publishes tools; \
+             composition only adds, so remove the overlay's mcp.yaml or the base's tools"
+                .to_string(),
+        );
+    }
     let mut published: std::collections::BTreeSet<String> = base
         .tools
         .iter()
@@ -2283,6 +2297,16 @@ table_tools:
             error
                 .to_string()
                 .contains("both directories publish an MCP tool named `catalogue_search`"),
+            "{error}"
+        );
+        // An empty overlay mcp.yaml cannot take the base's tools away.
+        write(&overlay, "mcp.yaml", "{}\n");
+        let error =
+            load_metadata_dir(&overlay).expect_err("an empty overlay over a publishing base");
+        assert!(
+            error
+                .to_string()
+                .contains("the overlay's mcp.yaml is empty (publish nothing)"),
             "{error}"
         );
         // Two contexts.
