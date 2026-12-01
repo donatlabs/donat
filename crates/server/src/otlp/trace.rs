@@ -504,10 +504,7 @@ pub fn host_of(url: &str) -> Option<String> {
 /// front of it is whatever a proxy or mesh on the way set, which `/mcp`
 /// ignores rather than refuses — but a mesh's choice not to sample it is
 /// honoured like anyone's (ADR operations/013).
-fn continued_trace(
-    route: &str,
-    headers: &axum::http::HeaderMap,
-) -> (bool, Option<Traceparent>) {
+fn continued_trace(route: &str, headers: &axum::http::HeaderMap) -> (bool, Option<Traceparent>) {
     let caller = headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
