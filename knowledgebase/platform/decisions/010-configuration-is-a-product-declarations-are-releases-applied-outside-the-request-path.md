@@ -78,7 +78,12 @@ The running engine still never changes what it is by itself.
    the release, run once by the applier after the schema plan. A project
    with a `migrations/` directory imports as it is: its migrations are
    history, and the desired shape is read from the database they produce.
-3. **Who edits.** The release itself declares its editors
+3. **Editing is by meaning, storage is documents.** The editors' tools and
+   screens speak in the domain — add a column, grant a role a column, connect
+   a database — and each change is written into the document that declares
+   it, shown as a diff. Neither the agent nor the person handles files; what
+   is stored, checked, published and rolled back is still the YAML set.
+4. **Who edits.** The release itself declares its editors
    (`configuration.yaml`: `editors: [<role>, …]`) — ordinary classic roles
    granted by a verified session, never a built-in or bypassing role. The
    first release is imported at deploy time, as the first user is created by
@@ -86,28 +91,28 @@ The running engine still never changes what it is by itself.
    screens (panel): read, write and delete a draft document, diff against the
    current release, check, publish, publish an earlier release again. Nobody
    else sees them; no GraphQL root exposes `donat_config`.
-4. **What the request path cannot do.** It cannot move the current pointer,
+5. **What the request path cannot do.** It cannot move the current pointer,
    run DDL, or read a secret's value. The serving role has no grant on
    `donat_config.release`, `donat_config.current` or the secret values beyond
    what the swap reads; the database refuses what the code does not offer.
-5. **The applier.** `donat apply` runs beside `donat serve` and holds the DDL
+6. **The applier.** `donat apply` runs beside `donat serve` and holds the DDL
    role and `DONAT_CREDENTIAL_KEY`. For a queued publication it checks the
    release against a scratch copy of the schema (the schema plan and any
    data change, `validate`, the release's own `*_test.yaml`), applies the
    same plan to the live database under `lock_timeout`, writes the current pointer and the
    journal, and notifies the serving processes (`NOTIFY`). A refused check
    changes nothing and says why on the release.
-6. **The swap.** Each serving process listens, builds a candidate from the
+7. **The swap.** Each serving process listens, builds a candidate from the
    current release, and calls `publish_candidate`. A candidate that fails to
    build keeps the old snapshot and reports the failure on the release, so
    the owner's screens stay served by the configuration that worked.
    Several serving processes converge on the same release.
-7. **Secrets.** A connector's or source's secret is written once through the
+8. **Secrets.** A connector's or source's secret is written once through the
    configuration tools, sealed under `DONAT_CREDENTIAL_KEY`, and never read
    back by any surface. A declaration names it (`value_from_secret: <name>`)
    as it names an environment variable today. What boot needs — the database
    address, the session key, the credential key itself — stays environment.
-8. **Personal connections are not configuration.** A person connecting their
+9. **Personal connections are not configuration.** A person connecting their
    own account to an upstream the release declares stays what it is
    (api-surfaces/033): a credential, not a declaration. The owner declares
    which applications may be connected; each person connects their own.
@@ -119,6 +124,7 @@ The running engine still never changes what it is by itself.
 | A runtime API that mutates the live metadata (Hasura's `metadata` API) | Every protection above is lost at once: the request path changes what the deployment is, the serving process needs DDL, and a bad change takes down the screen that would undo it. |
 | YAML stays the source; databases, connectors and upstreams are added as rows on top | Two sources of truth: what was added cannot be checked, rolled back or exported as one release, and every check has to merge them. |
 | The panel edits files on a volume and restarts the engine | Files remain the truth: several instances drift, the hosted service has no volume, and a restart is a gap in service for a change that the snapshot swap applies in milliseconds. |
+| Store every kind of declaration as its own relational tables (`config_table`, `config_column`, `config_permission`, …) | The metadata format has dozens of nested kinds; each becomes tables, and each extension of the format a migration of the configuration schema. YAML would remain for import and export, so there are two representations to keep equal, and a release's diff and rollback become their own problem. The editors' tools give the same experience on top of documents: they edit by meaning (add a column, grant a role) and write the document. |
 | Keep hand-written SQL migrations as the only way to change the schema | The analyst reads a table's shape in its YAML; a migration directory is a second description of the same table, in a language the person does not read, that drifts from the first. SQL stays for what a declaration cannot say, as an explicit data change. |
 | Keep configuration in the hosted service's control plane only | Only hosted organizations get it; a self-hosted deployment keeps files, and the product is two products. |
 
