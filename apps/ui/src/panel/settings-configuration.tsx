@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
 import { PlusIcon, XIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { CardContent, CardFooter } from '@/components/ui/card';
@@ -80,6 +80,21 @@ export function ConfigurationSettingsScreen(): ReactElement {
       <ReleasesCard changed={changed} onPublished={touched} />
     </Page>
   );
+}
+
+/** While a release waits for the applier, how often the screen asks what it decided. */
+const WAITING_LOOK_MS = 3000;
+
+/** Read the releases again every few seconds while one waits for the applier. */
+function useWhileWaiting(waiting: boolean, refresh: () => void, onDecided: () => void): void {
+  const wasWaiting = useRef(waiting);
+  useEffect(() => {
+    if (wasWaiting.current && !waiting) onDecided();
+    wasWaiting.current = waiting;
+    if (!waiting) return;
+    const timer = window.setInterval(refresh, WAITING_LOOK_MS);
+    return () => window.clearInterval(timer);
+  }, [waiting, refresh, onDecided]);
 }
 
 /** Read `call` again whenever `changed` moves past its first value. */
@@ -354,6 +369,15 @@ function DraftCard({ changed, onPublished }: { changed: number; onPublished: () 
   );
 }
 
+/**
+ * Who published a release, as a person reads it: the engine journals
+ * "<person id> as <role>", and the id is not something to read — the role is.
+ */
+function publisher(createdBy: string): string {
+  const role = createdBy.split(' as ').pop();
+  return role && role !== createdBy ? role : createdBy;
+}
+
 const STATE_BADGE: Record<Release['state'], { label: string; tone: 'positive' | 'waiting' | 'negative' | 'neutral' }> = {
   queued: { label: 'Waiting for the applier', tone: 'waiting' },
   applied: { label: 'Applied', tone: 'neutral' },
@@ -367,6 +391,12 @@ function ReleasesCard({ changed, onPublished }: { changed: number; onPublished: 
   const [again, setAgain] = useState<Release | null>(null);
   useReloadOn(changed, releases.reload);
   useReloadOn(changed, diff.reload);
+  // Once the applier decides, the draft and the editors read it too.
+  useWhileWaiting(
+    releases.status === 'ready' && releases.data.releases.some((release) => release.state === 'queued'),
+    releases.refresh,
+    onPublished,
+  );
   if (releases.status === 'failed') {
     return (
       <ErrorState
@@ -406,8 +436,7 @@ function ReleasesCard({ changed, onPublished }: { changed: number; onPublished: 
                 <TableRow>
                   <TableHead>Release</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead>By</TableHead>
-                  <TableHead className="text-right">
+                  <TableHead className="hidden text-right sm:table-cell">
                     <span className="sr-only">Publish again</span>
                   </TableHead>
                 </TableRow>
@@ -420,15 +449,21 @@ function ReleasesCard({ changed, onPublished }: { changed: number; onPublished: 
                       <TableCell className="font-medium">
                         {release.number}
                         <div className="text-xs text-muted-foreground">{release.created_at.replace('T', ' ').replace('Z', ' UTC')}</div>
+                        <div className="text-xs text-muted-foreground">by {publisher(release.created_by)}</div>
                       </TableCell>
                       <TableCell className="whitespace-normal">
                         <StatusBadge label={badge.label} tone={badge.tone} />
                         {release.state === 'refused' && release.outcome ? (
                           <p className="mt-1 max-w-prose text-sm break-words text-destructive">{release.outcome}</p>
                         ) : null}
+                        {/* At phone width the action sits under the state, not in a column off the screen. */}
+                        {release.state === 'applied' && !release.current ? (
+                          <Button variant="outline" size="sm" className="mt-2 sm:hidden" disabled={waiting} onClick={() => setAgain(release)}>
+                            Publish again
+                          </Button>
+                        ) : null}
                       </TableCell>
-                      <TableCell className="text-sm text-muted-foreground">{release.created_by}</TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="hidden text-right sm:table-cell">
                         {release.state === 'applied' && !release.current ? (
                           <Button variant="outline" size="sm" disabled={waiting} onClick={() => setAgain(release)}>
                             Publish again

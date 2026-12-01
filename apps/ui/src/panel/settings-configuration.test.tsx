@@ -118,9 +118,39 @@ describe('publishing', () => {
     const list = screen.getByTestId('configuration-releases');
     expect((await within(list).findByTestId('release-2')).textContent).toContain('Waiting for the applier');
     expect(within(list).getByTestId('release-1').textContent).toContain('Served');
+    // Who published it, by role: the person's id is not something to read.
+    expect(within(list).getByTestId('release-2').textContent).toContain('by staff');
+    expect(within(list).getByTestId('release-2').textContent).not.toContain('ann as');
     await waitFor(() =>
       expect(within(draft).getByTestId('configuration-publish-note').textContent).toContain('Release 2 is waiting for the applier'),
     );
+  });
+
+  it('looks again while a release waits, and shows what the applier decided', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let decided = false;
+    stubMcp({
+      tools: EDITOR_TOOLS,
+      calls: {
+        config_editors: () => ok({ served: ['staff'], draft: ['staff'] }),
+        config_diff: () => ok({ changes: [] }),
+        config_releases: () =>
+          ok({
+            releases: [
+              decided
+                ? { ...SERVED, number: 2, current: true }
+                : { ...SERVED, number: 2, state: 'queued', current: false },
+              { ...SERVED, current: decided ? false : true },
+            ],
+          }),
+      },
+    });
+    renderAgent(<ConfigurationSettingsScreen />, '/settings/configuration');
+    expect((await screen.findByTestId('release-2')).textContent).toContain('Waiting for the applier');
+    decided = true;
+    await vi.advanceTimersByTimeAsync(3500);
+    await waitFor(() => expect(screen.getByTestId('release-2').textContent).toContain('Served'));
+    vi.useRealTimers();
   });
 
   it('says why the applier refused a release', async () => {
@@ -153,7 +183,8 @@ describe('publishing', () => {
     renderAgent(<ConfigurationSettingsScreen />, '/settings/configuration');
     const first = await screen.findByTestId('release-1');
     await screen.findByText('notes.yaml');
-    fireEvent.click(within(first).getByRole('button', { name: 'Publish again' }));
+    // One button per width (a column on a wide screen, under the state on a phone); jsdom draws both.
+    fireEvent.click(within(first).getAllByRole('button', { name: 'Publish again' })[0]);
     const dialog = await screen.findByRole('alertdialog');
     expect(dialog.textContent).toContain('1 unpublished change, which will be discarded');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Publish release 1 again' }));
