@@ -3343,9 +3343,6 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
                     import.metadata_dir.display()
                 );
             }
-            donat_metadata::load_metadata_dir(&import.metadata_dir).map_err(|error| {
-                anyhow::anyhow!("{} does not load: {error}", import.metadata_dir.display())
-            })?;
             if let Some(editor) = &import.editor {
                 if !config_store::is_role_name(editor) {
                     anyhow::bail!("`{editor}` is not a role name");
@@ -3368,6 +3365,18 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
                     });
                 }
             }
+            // Checked as what is stored, not as the directory on disk: the set
+            // without hidden files, with the editors added.
+            if let Some(refusal) = config_store::draft::refusal_of_set(&documents) {
+                anyhow::bail!(refusal);
+            }
+            {
+                let stored = config_store::PrivateDir::new("donat-import")?;
+                config_store::write_dir(stored.path(), &documents)?;
+                donat_metadata::load_metadata_dir(stored.path()).map_err(|error| {
+                    anyhow::anyhow!("{} does not load: {error}", import.metadata_dir.display())
+                })?;
+            }
             if config_store::editors(&documents)?.is_empty() {
                 anyhow::bail!(
                     "{} names no editor in configuration.yaml: name one with --editor",
@@ -3377,11 +3386,18 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
             match config_store::current_release(&database_url).await? {
                 None => {
                     match config_store::db::init(&database_url, &documents, &import.actor).await? {
-                        config_store::Initialized::Created(number)
-                        | config_store::Initialized::AlreadyCurrent(number) => {
+                        config_store::Initialized::Created(number) => {
                             println!(
                                 "release {number} is current ({} documents)",
                                 documents.len()
+                            );
+                        }
+                        // Another run made the first release in between:
+                        // nothing was imported, and saying otherwise lies.
+                        config_store::Initialized::AlreadyCurrent(number) => {
+                            anyhow::bail!(
+                                "release {number} became current while this ran; nothing was \
+                                 imported — run import again to bring the directory into the draft"
                             );
                         }
                     }
@@ -3403,6 +3419,19 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
             let current = config_store::current_release(&database_url)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+            // A new directory, or an empty one: never a mix of this release
+            // and what was there, and never through a link.
+            if let Ok(found) = std::fs::symlink_metadata(&export.out) {
+                if found.file_type().is_symlink() || !found.is_dir() {
+                    anyhow::bail!("{} is not a directory", export.out.display());
+                }
+                if std::fs::read_dir(&export.out)?.next().is_some() {
+                    anyhow::bail!(
+                        "{} is not empty; export writes into a new or empty directory",
+                        export.out.display()
+                    );
+                }
+            }
             config_store::write_dir(&export.out, &current.documents)?;
             println!(
                 "release {} written to {} ({} documents)",

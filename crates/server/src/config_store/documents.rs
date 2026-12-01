@@ -102,8 +102,15 @@ pub fn read_dir(dir: &Path) -> anyhow::Result<Vec<Document>> {
                 .strip_prefix(root)
                 .expect("under the root")
                 .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
+                .map(|part| {
+                    part.as_os_str()
+                        .to_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{} has a name that is not UTF-8", path.display())
+                        })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
                 .join("/");
             if !is_document_path(&relative) {
                 anyhow::bail!("`{relative}` is not a document path");

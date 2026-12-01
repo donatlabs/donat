@@ -634,7 +634,7 @@ fn export_writes_the_current_release_as_a_metadata_directory() {
     );
     // Never over files that are there.
     let again = donat_config(&suite, &["export", "--out", out.to_str().unwrap()]).unwrap_err();
-    assert!(again.contains("writing"), "{again}");
+    assert!(again.contains("is not empty"), "{again}");
     let _ = std::fs::remove_dir_all(&out);
 }
 
@@ -740,5 +740,38 @@ fn import_into_a_deployment_with_a_release_replaces_the_draft_only() {
         .unwrap()
         .get(0);
     assert_eq!(deleted, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_refuses_what_the_configuration_could_not_keep_before_storing_anything() {
+    let suite = migrated("config_store_import_refused");
+    let dir = std::env::temp_dir().join(format!("donat-config-import-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("version.yaml"), "version: 3\n").unwrap();
+    std::fs::write(dir.join("configuration.yaml"), "editors: [owner]\n").unwrap();
+    std::fs::write(
+        dir.join("notes.yaml"),
+        format!("# {}\n", "x".repeat(70_000)),
+    )
+    .unwrap();
+    let big =
+        donat_config(&suite, &["import", "--metadata-dir", dir.to_str().unwrap()]).unwrap_err();
+    assert!(big.contains("a document is at most"), "{big}");
+
+    // What is stored is what loads: a hidden file the loader would include
+    // is not imported, so the directory is refused rather than stored broken.
+    std::fs::remove_file(dir.join("notes.yaml")).unwrap();
+    std::fs::write(dir.join("actions.yaml"), "\"!include .hidden.yaml\"\n").unwrap();
+    std::fs::write(dir.join(".hidden.yaml"), "[]\n").unwrap();
+    let hidden =
+        donat_config(&suite, &["import", "--metadata-dir", dir.to_str().unwrap()]).unwrap_err();
+    assert!(hidden.contains("does not load"), "{hidden}");
+    let releases: i64 = db(&suite)
+        .query_one("SELECT count(*) FROM donat_config.release", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(releases, 0, "nothing was stored");
     let _ = std::fs::remove_dir_all(&dir);
 }

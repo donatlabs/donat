@@ -33,7 +33,10 @@ pub fn refusal(path: &str, content: &str) -> Option<String> {
             content.len()
         ));
     }
-    if let Err(error) = serde_yaml::from_str::<serde_yaml::Value>(content) {
+    // A metadata directory also holds text that is not YAML — knowledge
+    // written as Markdown — so only a `.yaml` document must parse as one.
+    let yaml = path.ends_with(".yaml") || path.ends_with(".yml");
+    if yaml && let Err(error) = serde_yaml::from_str::<serde_yaml::Value>(content) {
         return Some(format!("`{path}` is not YAML: {error}"));
     }
     None
@@ -324,6 +327,20 @@ pub async fn diff(database_url: &str) -> anyhow::Result<Vec<Change>> {
             }
         })
         .collect())
+}
+
+/// What stops a set of documents from being stored, as the draft would
+/// refuse each one: one bad document, or more than a draft keeps.
+pub fn refusal_of_set(documents: &[super::Document]) -> Option<String> {
+    if documents.len() as i64 > MAX_DOCUMENTS {
+        return Some(format!(
+            "{} documents; a configuration keeps at most {MAX_DOCUMENTS}",
+            documents.len()
+        ));
+    }
+    documents
+        .iter()
+        .find_map(|document| refusal(&document.path, &document.content))
 }
 
 /// Make the draft `documents` and nothing else (phase 7: a directory brought
