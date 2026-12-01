@@ -18,7 +18,9 @@
 //! name matches nothing and is rejected before any GraphQL text is built.
 //!
 //! Network admission (TLS, Host/Origin, rate limits) belongs to the reverse
-//! proxy, matching the GraphQL deployment model.
+//! proxy, matching the GraphQL deployment model. The headers a proxy adds are
+//! ignored here, never refused and never trusted: who a caller is comes from
+//! its credential alone.
 
 use axum::{
     body::{Body, Bytes},
@@ -93,9 +95,6 @@ const COOKIE_HEADER: &str = "Cookie";
 /// HTTP hop-by-hop connection control header. Client-supplied connection
 /// options must not be allowed to mark auth/session fields as hop-by-hop.
 const CONNECTION_HEADER: &str = "Connection";
-/// HTTP forwarding provenance headers. These are set by trusted reverse
-/// proxies, not direct MCP clients.
-const FORWARDED_HEADER: &str = "forwarded";
 /// Browser Fetch Metadata header. When present, it gives a reliable browser
 /// signal for whether a request came from a cross-site context.
 const SEC_FETCH_SITE_HEADER: &str = "Sec-Fetch-Site";
@@ -1082,8 +1081,11 @@ fn mcp_connection_headers(headers: &HeaderMap) -> Result<(), (StatusCode, i64, S
 /// is not among them: a modern request ignores it, so it is checked once the
 /// era is known.
 fn mcp_post_connection_headers(headers: &HeaderMap) -> Result<(), (StatusCode, i64, String)> {
-    // Reverse proxies commonly rewrite Host/Origin. Do not make `/mcp`
-    // loopback-only when the other API surfaces are remotely deployable.
+    // A reverse proxy, load balancer or mesh in front of the engine adds
+    // headers of its own (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`,
+    // `CF-Connecting-IP`, `X-Forwarded-Client-Cert`, `traceparent`...). `/mcp`
+    // reads none of them, so it neither refuses nor trusts them: refusing
+    // them refused every deployment behind a proxy, which is every remote one.
     if let Err(msg) = mcp_protocol_version_header(headers) {
         return Err((StatusCode::BAD_REQUEST, -32602, msg));
     }
@@ -1096,29 +1098,11 @@ fn mcp_post_connection_headers(headers: &HeaderMap) -> Result<(), (StatusCode, i
     if let Err(msg) = mcp_early_data_header(headers) {
         return Err((StatusCode::TOO_EARLY, -32600, msg));
     }
-    if let Err(msg) = mcp_trace_context_headers(headers) {
-        return Err((StatusCode::BAD_REQUEST, -32600, msg));
-    }
     if let Err((status, msg)) = mcp_fetch_metadata_headers(headers) {
         return Err((status, -32600, msg));
     }
     if let Err((status, msg)) = mcp_cors_preflight_headers(headers) {
         return Err((status, -32600, msg));
-    }
-    if let Err(msg) = mcp_forwarded_headers(headers) {
-        return Err((StatusCode::BAD_REQUEST, -32600, msg));
-    }
-    if let Err(msg) = mcp_client_ip_override_headers(headers) {
-        return Err((StatusCode::BAD_REQUEST, -32600, msg));
-    }
-    if let Err(msg) = mcp_identity_override_headers(headers) {
-        return Err((StatusCode::BAD_REQUEST, -32600, msg));
-    }
-    if let Err(msg) = mcp_host_override_headers(headers) {
-        return Err((StatusCode::BAD_REQUEST, -32600, msg));
-    }
-    if let Err(msg) = mcp_scheme_override_headers(headers) {
-        return Err((StatusCode::BAD_REQUEST, -32600, msg));
     }
     if let Err(msg) = mcp_method_override_headers(headers) {
         return Err((StatusCode::BAD_REQUEST, -32600, msg));
@@ -1411,18 +1395,6 @@ fn mcp_early_data_header(headers: &HeaderMap) -> Result<(), String> {
     Ok(())
 }
 
-fn mcp_trace_context_headers(headers: &HeaderMap) -> Result<(), String> {
-    for (name, _) in headers {
-        if matches!(
-            name.as_str(),
-            "baggage" | "tracestate" | "traceparent" | "x-amzn-trace-id" | "x-cloud-trace-context"
-        ) {
-            return Err("forbidden MCP trace context header".to_string());
-        }
-    }
-    Ok(())
-}
-
 fn mcp_fetch_metadata_headers(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     if let Some(site) = fetch_metadata_header_value(
         headers,
@@ -1552,49 +1524,9 @@ fn mcp_cors_preflight_headers(headers: &HeaderMap) -> Result<(), (StatusCode, St
     Ok(())
 }
 
-fn mcp_forwarded_headers(headers: &HeaderMap) -> Result<(), String> {
-    for (name, _) in headers {
-        let name = name.as_str();
-        if name == FORWARDED_HEADER
-            || matches!(
-                name,
-                "x-forwarded-for"
-                    | "x-forwarded-host"
-                    | "x-forwarded-port"
-                    | "x-forwarded-proto"
-                    | "x-forwarded-protocol"
-                    | "x-real-ip"
-            )
-        {
-            return Err("forbidden MCP forwarded header".to_string());
-        }
-    }
-    Ok(())
-}
-
-fn mcp_client_ip_override_headers(headers: &HeaderMap) -> Result<(), String> {
-    for (name, _) in headers {
-        if matches!(
-            name.as_str(),
-            "cf-connecting-ip"
-                | "client-ip"
-                | "true-client-ip"
-                | "x-client-ip"
-                | "x-cluster-client-ip"
-                | "x-forwarded-by"
-                | "x-forwarded-for-original"
-                | "x-original-ip"
-                | "x-originating-ip"
-                | "x-remote-addr"
-                | "x-remote-ip"
-                | "x-true-client-ip"
-        ) {
-            return Err("forbidden MCP client IP override header".to_string());
-        }
-    }
-    Ok(())
-}
-
+/// Headers an authenticating proxy sets to name a person. `/mcp` never
+/// reads them, but a client may not ask the next hop to strip them
+/// (`Connection`), since a proxy that relies on them would then pass them on.
 fn is_mcp_identity_override_header(name: &str) -> bool {
     matches!(
         name,
@@ -1611,39 +1543,6 @@ fn is_mcp_identity_override_header(name: &str) -> bool {
             | "x-remote-user"
             | "x-ssl-client-cert"
     )
-}
-
-fn mcp_identity_override_headers(headers: &HeaderMap) -> Result<(), String> {
-    for (name, _) in headers {
-        if is_mcp_identity_override_header(name.as_str()) {
-            return Err("forbidden MCP identity override header".to_string());
-        }
-    }
-    Ok(())
-}
-
-fn mcp_host_override_headers(headers: &HeaderMap) -> Result<(), String> {
-    for (name, _) in headers {
-        if matches!(
-            name.as_str(),
-            "x-forwarded-server" | "x-http-host-override" | "x-host"
-        ) {
-            return Err("forbidden MCP host override header".to_string());
-        }
-    }
-    Ok(())
-}
-
-fn mcp_scheme_override_headers(headers: &HeaderMap) -> Result<(), String> {
-    for (name, _) in headers {
-        if matches!(
-            name.as_str(),
-            "front-end-https" | "x-forwarded-scheme" | "x-forwarded-ssl" | "x-url-scheme"
-        ) {
-            return Err("forbidden MCP scheme override header".to_string());
-        }
-    }
-    Ok(())
 }
 
 fn mcp_method_override_headers(headers: &HeaderMap) -> Result<(), String> {
@@ -7718,29 +7617,6 @@ mod tests {
     }
 
     #[test]
-    fn mcp_trace_context_headers_are_forbidden() {
-        let headers = HeaderMap::new();
-        mcp_trace_context_headers(&headers).unwrap();
-
-        for name in [
-            "Baggage",
-            "Traceparent",
-            "Tracestate",
-            "X-Amzn-Trace-Id",
-            "X-Cloud-Trace-Context",
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(name, "untrusted=client".parse().unwrap());
-            let err = mcp_trace_context_headers(&headers).unwrap_err();
-            assert_eq!(err, "forbidden MCP trace context header");
-        }
-
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Request-Id", "trace-1".parse().unwrap());
-        mcp_trace_context_headers(&headers).unwrap();
-    }
-
-    #[test]
     fn mcp_fetch_metadata_headers_reject_cross_site() {
         let headers = HeaderMap::new();
         mcp_fetch_metadata_headers(&headers).unwrap();
@@ -7868,130 +7744,6 @@ mod tests {
             assert_eq!(err.0, StatusCode::FORBIDDEN);
             assert_eq!(err.1, "forbidden MCP CORS preflight header");
         }
-    }
-
-    #[test]
-    fn mcp_forwarded_headers_are_forbidden() {
-        let headers = HeaderMap::new();
-        mcp_forwarded_headers(&headers).unwrap();
-
-        for name in [
-            FORWARDED_HEADER,
-            "X-Forwarded-For",
-            "X-Forwarded-Host",
-            "X-Forwarded-Port",
-            "X-Forwarded-Proto",
-            "X-Forwarded-Protocol",
-            "X-Real-IP",
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(name, "127.0.0.1".parse().unwrap());
-            let err = mcp_forwarded_headers(&headers).unwrap_err();
-            assert_eq!(err, "forbidden MCP forwarded header");
-        }
-
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Request-Id", "trace-1".parse().unwrap());
-        mcp_forwarded_headers(&headers).unwrap();
-    }
-
-    #[test]
-    fn mcp_client_ip_override_headers_are_forbidden() {
-        let headers = HeaderMap::new();
-        mcp_client_ip_override_headers(&headers).unwrap();
-
-        for name in [
-            "CF-Connecting-IP",
-            "Client-IP",
-            "True-Client-IP",
-            "X-Client-IP",
-            "X-Cluster-Client-IP",
-            "X-Forwarded-By",
-            "X-Forwarded-For-Original",
-            "X-Original-IP",
-            "X-Originating-IP",
-            "X-Remote-Addr",
-            "X-Remote-IP",
-            "X-True-Client-IP",
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(name, "127.0.0.1".parse().unwrap());
-            let err = mcp_client_ip_override_headers(&headers).unwrap_err();
-            assert_eq!(err, "forbidden MCP client IP override header");
-        }
-
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Request-Id", "trace-1".parse().unwrap());
-        mcp_client_ip_override_headers(&headers).unwrap();
-    }
-
-    #[test]
-    fn mcp_identity_override_headers_are_forbidden() {
-        let headers = HeaderMap::new();
-        mcp_identity_override_headers(&headers).unwrap();
-
-        for name in [
-            "Remote-User",
-            "SSL-Client-Cert",
-            "X-Auth-Request-Email",
-            "X-Auth-Request-User",
-            "X-Authenticated-Email",
-            "X-Authenticated-User",
-            "X-Client-Cert",
-            "X-Forwarded-Client-Cert",
-            "X-Forwarded-Email",
-            "X-Forwarded-User",
-            "X-Remote-User",
-            "X-SSL-Client-Cert",
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(name, "admin@example.test".parse().unwrap());
-            let err = mcp_identity_override_headers(&headers).unwrap_err();
-            assert_eq!(err, "forbidden MCP identity override header");
-        }
-
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Request-Id", "trace-1".parse().unwrap());
-        mcp_identity_override_headers(&headers).unwrap();
-    }
-
-    #[test]
-    fn mcp_host_override_headers_are_forbidden() {
-        let headers = HeaderMap::new();
-        mcp_host_override_headers(&headers).unwrap();
-
-        for name in ["X-Forwarded-Server", "X-HTTP-Host-Override", "X-Host"] {
-            let mut headers = HeaderMap::new();
-            headers.insert(name, "evil.example".parse().unwrap());
-            let err = mcp_host_override_headers(&headers).unwrap_err();
-            assert_eq!(err, "forbidden MCP host override header");
-        }
-
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Request-Id", "trace-1".parse().unwrap());
-        mcp_host_override_headers(&headers).unwrap();
-    }
-
-    #[test]
-    fn mcp_scheme_override_headers_are_forbidden() {
-        let headers = HeaderMap::new();
-        mcp_scheme_override_headers(&headers).unwrap();
-
-        for name in [
-            "Front-End-Https",
-            "X-Forwarded-Scheme",
-            "X-Forwarded-SSL",
-            "X-Url-Scheme",
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(name, "https".parse().unwrap());
-            let err = mcp_scheme_override_headers(&headers).unwrap_err();
-            assert_eq!(err, "forbidden MCP scheme override header");
-        }
-
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Request-Id", "trace-1".parse().unwrap());
-        mcp_scheme_override_headers(&headers).unwrap();
     }
 
     #[test]

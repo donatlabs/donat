@@ -497,6 +497,20 @@ pub fn host_of(url: &str) -> Option<String> {
     Some(host)
 }
 
+/// The caller's trace a request continues, if any. An MCP request always
+/// starts the engine's own: its caller is an assistant's client, and the
+/// trace context in front of it is whatever a proxy or mesh on the way set,
+/// which `/mcp` ignores rather than refuses (ADR operations/013).
+fn continued_trace(route: &str, headers: &axum::http::HeaderMap) -> Option<Traceparent> {
+    if route == "/mcp" {
+        return None;
+    }
+    headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_traceparent)
+}
+
 /// The axum middleware that gives every request its span.
 ///
 /// Mounted with `Router::layer`, so it runs after routing and the span is
@@ -511,14 +525,6 @@ pub async fn trace_request(
     if !enabled() {
         return next.run(request).await;
     }
-    let incoming = request
-        .headers()
-        .get("traceparent")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_traceparent);
-    if incoming.is_some_and(|parent| !parent.sampled) {
-        return next.run(request).await;
-    }
     let method = known_method(request.method().as_str());
     let Some(route) = request
         .extensions()
@@ -531,6 +537,10 @@ pub async fn trace_request(
         // made out of a bounded queue.
         return next.run(request).await;
     };
+    let incoming = continued_trace(&route, request.headers());
+    if incoming.is_some_and(|parent| !parent.sampled) {
+        return next.run(request).await;
+    }
     // An orchestrator's probes arrive every few seconds on every replica: a
     // trace of each would bury the requests somebody made.
     if matches!(route.as_str(), "/healthz" | "/readyz") {
@@ -614,6 +624,23 @@ impl Drop for ServerSpan {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_mcp_request_starts_its_own_trace_whatever_a_proxy_set() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(continued_trace("/mcp", &headers), None);
+        let continued = continued_trace("/v1/graphql", &headers).unwrap();
+        assert_eq!(
+            continued.parent_span_id,
+            [0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7]
+        );
+    }
+
     use super::*;
 
     /// Held by every test that reads the process-wide queue, so one does not
