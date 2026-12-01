@@ -225,6 +225,7 @@ metadata. `donat.test.yaml` at the application root says what the engine needs:
 ```yaml
 metadata: metadata
 migrations: migrations
+# base_tests: false    # an overlay (extends.yaml) runs its bases' tests unless this says not
 engine_env:
   PETSHOP_PAYMENT_BASE_URL: ${providers}      # the runner's provider stub
   PETSHOP_PAYMENT_API_TOKEN: test-token

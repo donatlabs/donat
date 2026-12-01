@@ -164,6 +164,10 @@ fn composed_from(dir: &Path, error: LoadError) -> LoadError {
             path,
             message: note(message),
         },
+        LoadError::Mcp { path, message } => LoadError::Mcp {
+            path,
+            message: note(message),
+        },
         other => other,
     }
 }
@@ -444,6 +448,17 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
             message,
         });
     }
+    // What each directory's `mcp.yaml` was held to, held again over the
+    // composition: a tool name unique in each may collide across them (an
+    // upstream's tool and the other's saved query), and a limit that depends
+    // on two sections — `context` beside `metrics` — can only be judged with
+    // both in hand.
+    validate_mcp(&metadata.mcp)
+        .and_then(|()| crate::supervision::approvals_used(&metadata.mcp))
+        .map_err(|message| LoadError::Mcp {
+            path: dir.join("mcp.yaml"),
+            message,
+        })?;
     validate_mcp_references(metadata).map_err(|message| LoadError::Mcp {
         path: dir.join("mcp.yaml"),
         message,
@@ -1780,12 +1795,7 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
         CustomTypes::is_empty,
         "custom types",
     )?;
-    merge_single(
-        &mut merged.mcp,
-        mcp,
-        |mcp: &McpMetadata| !mcp.is_configured(),
-        "mcp",
-    )?;
+    merge_mcp(&mut merged.mcp, mcp)?;
     match (&merged.quotas, quotas) {
         (Some(_), Some(_)) => return Err("both directories declare quotas".to_string()),
         (None, base_quotas) => merged.quotas = base_quotas,
@@ -1867,6 +1877,97 @@ fn merge_keyed<T>(
             return Err(format!("{what} `{name}` is declared in both directories"));
         }
         overlay.push(entry);
+    }
+    Ok(())
+}
+
+/// `mcp.yaml` across a composition. A package may publish its own tools: the
+/// tools, table tools and upstreams of both directories are served, the base's
+/// first, and a name published twice is a collision. The sections the engine
+/// keeps one of — `context`, `metrics`, `preview`, `approvals`, `journal` —
+/// may come from either directory, never from both.
+fn merge_mcp(overlay: &mut McpMetadata, base: McpMetadata) -> Result<(), String> {
+    if !base.is_configured() {
+        return Ok(());
+    }
+    if !overlay.is_configured() {
+        *overlay = base;
+        return Ok(());
+    }
+    // An empty `mcp.yaml` says "publish nothing"; on top of a base that
+    // publishes, that cannot be honoured by adding, and is not quietly
+    // ignored either.
+    if overlay.is_empty() && !base.is_empty() {
+        return Err(
+            "the overlay's mcp.yaml is empty (publish nothing) and its base publishes tools; \
+             composition only adds, so remove the overlay's mcp.yaml or the base's tools"
+                .to_string(),
+        );
+    }
+    let mut published: std::collections::BTreeSet<String> = base
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .chain(
+            base.table_tools
+                .iter()
+                .flat_map(|table| &table.operations)
+                .map(|operation| operation.name.clone()),
+        )
+        .collect();
+    for name in overlay.tools.iter().map(|tool| &tool.name).chain(
+        overlay
+            .table_tools
+            .iter()
+            .flat_map(|table| &table.operations)
+            .map(|operation| &operation.name),
+    ) {
+        if !published.insert(name.clone()) {
+            return Err(format!(
+                "both directories publish an MCP tool named `{name}`"
+            ));
+        }
+    }
+    for upstream in &overlay.upstreams {
+        if base
+            .upstreams
+            .iter()
+            .any(|theirs| theirs.name == upstream.name)
+        {
+            return Err(format!(
+                "both directories declare an MCP upstream named `{}`",
+                upstream.name
+            ));
+        }
+    }
+    fn single<T>(overlay: &mut Option<T>, base: Option<T>, what: &str) -> Result<(), String> {
+        match (overlay.is_some(), base) {
+            (true, Some(_)) => Err(format!("both directories declare mcp.yaml `{what}:`")),
+            (false, base) => {
+                *overlay = base;
+                Ok(())
+            }
+            (true, None) => Ok(()),
+        }
+    }
+    single(&mut overlay.context, base.context, "context")?;
+    single(&mut overlay.metrics, base.metrics, "metrics")?;
+    single(&mut overlay.preview, base.preview, "preview")?;
+    single(&mut overlay.approvals, base.approvals, "approvals")?;
+    single(&mut overlay.journal, base.journal, "journal")?;
+    let tools = std::mem::replace(&mut overlay.tools, base.tools);
+    overlay.tools.extend(tools);
+    let table_tools = std::mem::replace(&mut overlay.table_tools, base.table_tools);
+    overlay.table_tools.extend(table_tools);
+    let upstreams = std::mem::replace(&mut overlay.upstreams, base.upstreams);
+    overlay.upstreams.extend(upstreams);
+    overlay.resources.schema.enabled |= base.resources.schema.enabled;
+    // A role either directory serves through MCP only is served so by the
+    // composition: an overlay cannot open GraphQL to the base's agent role.
+    for role in base.mcp_only_roles {
+        if !overlay.mcp_only_roles.contains(&role) {
+            overlay.mcp_only_roles.push(role);
+        }
     }
     Ok(())
 }
@@ -2210,6 +2311,82 @@ table_tools:
                 "invalid knowledge file {}: roles must name at least one role",
                 root.join("knowledge/rules/nobody.md").display()
             )
+        );
+    }
+
+    /// A package carries its own MCP tools: the base's and the overlay's are
+    /// both served, a tool published twice is a collision, and a section the
+    /// engine keeps one of comes from one directory only.
+    #[test]
+    fn extends_unions_mcp_tools() {
+        let root = tempdir("extends_mcp");
+        let base = root.join("base");
+        let overlay = root.join("overlay");
+        app_dir(&base, CONTEXT, &[]);
+        let own_tool = "\
+table_tools:
+  - table: { schema: public, name: pet }
+    operations:
+      - operation: insert
+        name: inventory_add
+        description: Add a pet.
+        permissions: [staff]
+";
+        metadata_dir(
+            &overlay,
+            &[
+                ("extends.yaml", "extends:\n  - path: ../base\n"),
+                ("mcp.yaml", own_tool),
+            ],
+        );
+        let metadata = load_metadata_dir(&overlay).expect("the composition loads");
+        let names: Vec<&str> = metadata
+            .mcp
+            .table_tools
+            .iter()
+            .flat_map(|table| &table.operations)
+            .map(|operation| operation.name.as_str())
+            .collect();
+        assert_eq!(names, ["catalogue_search", "inventory_add"]);
+        assert!(metadata.mcp.context.is_some(), "the base's context is kept");
+
+        // A role the base serves through MCP only stays so on top.
+        write(
+            &base,
+            "mcp.yaml",
+            &format!("{}mcp_only_roles: [staff]\n", mcp(CONTEXT)),
+        );
+        let metadata = load_metadata_dir(&overlay).expect("the composition loads");
+        assert_eq!(metadata.mcp.mcp_only_roles, ["staff"]);
+        write(&base, "mcp.yaml", &mcp(CONTEXT));
+
+        // The same name from both directories.
+        write(&overlay, "mcp.yaml", PUBLISHED);
+        let error = load_metadata_dir(&overlay).expect_err("published twice");
+        assert!(
+            error
+                .to_string()
+                .contains("both directories publish an MCP tool named `catalogue_search`"),
+            "{error}"
+        );
+        // An empty overlay mcp.yaml cannot take the base's tools away.
+        write(&overlay, "mcp.yaml", "{}\n");
+        let error =
+            load_metadata_dir(&overlay).expect_err("an empty overlay over a publishing base");
+        assert!(
+            error
+                .to_string()
+                .contains("the overlay's mcp.yaml is empty (publish nothing)"),
+            "{error}"
+        );
+        // Two contexts.
+        write(&overlay, "mcp.yaml", &format!("{own_tool}{CONTEXT}"));
+        let error = load_metadata_dir(&overlay).expect_err("two contexts");
+        assert!(
+            error
+                .to_string()
+                .contains("both directories declare mcp.yaml `context:`"),
+            "{error}"
         );
     }
 

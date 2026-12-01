@@ -1065,6 +1065,56 @@ fn mcp_answers_through_a_reverse_proxy_as_it_does_directly() {
     s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
 }
 
+/// A package composed with `extends` publishes its own tools: `/mcp` lists
+/// the base's and the overlay's, each to its own roles.
+#[test]
+fn mcp_serves_the_tools_of_every_directory_of_a_composition() {
+    let root = std::env::temp_dir().join(format!("donat_mcp_compose_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("base/version.yaml", "version: 3\n");
+    write(
+        "base/databases/databases.yaml",
+        "- name: default\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url: { from_env: DONAT_DATABASE_URL }\n  tables:\n    - table: { schema: public, name: pet }\n      select_permissions:\n        - role: user\n          permission: { columns: [id, name], filter: {} }\n",
+    );
+    write(
+        "base/mcp.yaml",
+        "table_tools:\n  - table: { schema: public, name: pet }\n    operations:\n      - { operation: query, name: pets_lookup, description: Search pets., permissions: [user] }\n",
+    );
+    write("overlay/version.yaml", "version: 3\n");
+    write("overlay/databases/databases.yaml", "[]\n");
+    write("overlay/extends.yaml", "extends:\n  - path: ../base\n");
+    write(
+        "overlay/mcp.yaml",
+        "table_tools:\n  - table: { schema: public, name: pet }\n    operations:\n      - { operation: query, name: pets_browse, description: Browse pets., permissions: [user] }\n",
+    );
+    let composed =
+        donat_metadata::load_metadata_dir(&root.join("overlay")).expect("the composition loads");
+
+    let s = Suite::new("mcp_compose_extends").start();
+    s.setup_v1q(&format!("{MCP}/setup.yaml"));
+    s.set_mcp_metadata(composed.mcp);
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        &[("X-Donat-Role".to_string(), "user".to_string())],
+    );
+    assert_eq!(status, 200, "{response}");
+    let names: Vec<&str> = response["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names, ["pets_lookup", "pets_browse"], "{response}");
+    let _ = std::fs::remove_dir_all(&root);
+    s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
+}
+
 #[test]
 fn mcp_rejects_cross_site_fetch_metadata_before_dispatch() {
     let s = Suite::new("mcp_cross_site_fetch_metadata").start();
