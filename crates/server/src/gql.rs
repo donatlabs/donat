@@ -341,6 +341,41 @@ pub async fn resolve_session(
     Ok(session)
 }
 
+/// [`resolve_session`] for a surface other than `/mcp` — GraphQL, relay, a
+/// subscription, a RESTified endpoint: a role `mcp.yaml` serves through MCP
+/// only is refused here, before anything runs. MCP resolves its own sessions
+/// with [`resolve_session`], so a published tool, and an approved call run
+/// as the person who asked, are not affected.
+pub async fn resolve_data_session(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+) -> Result<Session, (axum::http::StatusCode, Json)> {
+    // Refused before the request is counted: a refusal here must not spend
+    // the budget the role's MCP tools draw on.
+    let session = resolve_session_with_origin(state, headers)
+        .await
+        .map(|(session, _)| session)?;
+    if state
+        .engine_snapshot()
+        .await
+        .metadata
+        .is_mcp_only_role(&session.role)
+    {
+        return Err((
+            axum::http::StatusCode::OK,
+            error_json(
+                "access-denied",
+                format!(
+                    "role \"{}\" is served through MCP only (mcp.yaml mcp_only_roles)",
+                    session.role
+                ),
+            ),
+        ));
+    }
+    refuse_over_rate(state, &session).await?;
+    Ok(session)
+}
+
 /// Count this request against the role's ceiling, and against the tenant's
 /// where one is declared.
 ///

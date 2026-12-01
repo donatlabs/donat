@@ -340,6 +340,17 @@ impl Target<'_> {
         }
     }
 
+    /// The source and table of the row a work item runs for.
+    fn row_table(&self, _engine: &Engine) -> Option<(&str, &QualifiedTable)> {
+        match self {
+            Target::Cron { invoke, .. } => invoke
+                .foreach
+                .as_ref()
+                .map(|foreach| (foreach.source.as_str(), &foreach.table)),
+            Target::Event { table, source, .. } => Some((*source, &table.table)),
+        }
+    }
+
     /// The source a command target is looked up on.
     fn source(&self) -> &str {
         match self {
@@ -522,6 +533,32 @@ pub(crate) async fn deliver_due(
     if present.is_none() {
         return Ok(());
     }
+    // Only work items of triggers this instance declares with an `invoke`:
+    // another engine on the same database may serve other metadata.
+    let declared: Vec<&str> = match kind {
+        Kind::Cron => engine
+            .metadata
+            .cron_triggers
+            .iter()
+            .filter(|t| t.invoke.is_some())
+            .map(|t| t.name.as_str())
+            .collect(),
+        Kind::Event => event_triggers(&engine)
+            .filter(|(t, _, _)| t.invoke.is_some())
+            .map(|(t, _, _)| t.name.as_str())
+            .collect(),
+    };
+    // A work item no engine has run in a day belongs to a trigger removed
+    // everywhere: dropped, so it never runs if the name returns.
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE donat.trigger_invocations SET status = 'dead', updated_at = now() \
+             WHERE kind = $1 AND status = 'scheduled' AND trigger_name <> ALL($2) \
+               AND coalesce(next_retry_at, updated_at, created_at) < now() - interval '1 day'",
+            &[&kind.as_str(), &declared],
+        )
+        .await?;
     for _ in 0..expand_limit() {
         // Between work items is where a drain can take hold: the item being
         // run finishes or is rolled back with its claim, and the next one
@@ -537,10 +574,11 @@ pub(crate) async fn deliver_due(
                  FROM donat.trigger_invocations \
                  WHERE kind = $1 AND status = 'scheduled' \
                    AND (next_retry_at IS NULL OR next_retry_at <= now()) \
+                   AND trigger_name = ANY($2) \
                  ORDER BY created_at \
                  FOR UPDATE SKIP LOCKED \
                  LIMIT 1",
-                &[&kind.as_str()],
+                &[&kind.as_str(), &declared],
             )
             .await?
         else {
@@ -618,14 +656,35 @@ async fn run_work_item(
 
     // The row, read now rather than at expansion: a token may have rotated,
     // and a row that is gone is a work item that no longer exists.
-    let Some(row) = load_row(state, engine, kind, &target, &item).await? else {
+    let Some(mut row) = load_row(state, engine, kind, &target, &item).await? else {
         tracing::info!(trigger = %item.trigger_name, id = %item.id,
             "work item's row no longer exists; dropped");
         return mark(tx, item.id, "dead", None).await;
     };
+    // A cron occurrence's own time, for `{ occurrence: scheduled_time }`.
+    if kind == Kind::Cron {
+        let scheduled: Option<DateTime<Utc>> = tx
+            .query_opt(
+                "SELECT scheduled_time FROM donat.cron_events WHERE id = $1",
+                &[&item.parent_id],
+            )
+            .await?
+            .map(|r| r.get(0));
+        if let Some(scheduled) = scheduled {
+            row.insert(
+                OCCURRENCE_KEY.to_string(),
+                Json::String(scheduled.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
+            );
+        }
+    }
 
     let invoke = target.invoke();
-    let outcome = match build_session(invoke, &row) {
+    let tenant = target.row_table(engine).and_then(|(source, table)| {
+        let column = donat_metadata::row_tenant_column(&engine.metadata, source, table)?;
+        let variable = engine.metadata.tenancy.as_ref()?.variable_key();
+        Some((variable, column))
+    });
+    let outcome = match build_session(invoke, &row, tenant) {
         Err(message) => Err(Failure::permanent(message)),
         Ok(session) => run_target(state, engine, &target, &session, &row).await,
     };
@@ -781,7 +840,11 @@ fn as_var(value: &Json) -> Option<String> {
 
 /// The classic session this invocation runs as — what a request would have
 /// after its JWT, except the variables come from the row.
-fn build_session(invoke: &InvokeTarget, row: &JsonMap<String, Json>) -> Result<Session, String> {
+fn build_session(
+    invoke: &InvokeTarget,
+    row: &JsonMap<String, Json>,
+    tenant: Option<(String, &str)>,
+) -> Result<Session, String> {
     let role = invoke.session.role.clone();
     let mut vars = HashMap::new();
     for (name, bind) in &invoke.session.vars {
@@ -789,6 +852,34 @@ fn build_session(invoke: &InvokeTarget, row: &JsonMap<String, Json>) -> Result<S
         if let Some(text) = as_var(&value) {
             vars.insert(name.to_ascii_lowercase(), text);
         }
+    }
+    // The row's own tenant, where the deployment declares tenancy and the
+    // declaration binds none: a row of a tenant-scoped table carries it.
+    // A declaration that names the variable keeps it, null included: a
+    // null tenant is refused below rather than replaced by the row's.
+    let declared = |variable: &str| {
+        invoke
+            .session
+            .vars
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(variable))
+    };
+    if let Some((variable, _)) = &tenant
+        && declared(variable)
+        && !vars.contains_key(variable)
+    {
+        return Err(format!(
+            "the session's tenant variable '{variable}' is bound to null for this row"
+        ));
+    }
+    if let Some((variable, column)) = tenant
+        && !declared(&variable)
+    {
+        let value = row
+            .get(column)
+            .and_then(as_var)
+            .ok_or_else(|| format!("the triggering row has no tenant in column '{column}'"))?;
+        vars.insert(variable, value);
     }
     vars.insert("x-donat-role".to_string(), role.clone());
     vars.insert("x-hasura-role".to_string(), role.clone());
@@ -842,8 +933,16 @@ fn eval_bind(
             let item = item.ok_or_else(|| "`item` is bound outside `then`".to_string())?;
             walk_path(item, path).clone()
         }
+        Bind::Occurrence { .. } => row
+            .get(OCCURRENCE_KEY)
+            .cloned()
+            .ok_or_else(|| "`occurrence` is bound outside a cron occurrence".to_string())?,
     })
 }
+
+/// Where a cron work item's row carries its occurrence's `scheduled_time`:
+/// a key no column can have, so a column of that name never shadows it.
+const OCCURRENCE_KEY: &str = "\u{0}occurrence.scheduled_time";
 
 fn bind_arguments(
     binds: &std::collections::BTreeMap<String, Bind>,
@@ -1148,6 +1247,50 @@ mod tests {
         assert_eq!(walk_path(&value, "data.nope.x"), &Json::Null);
     }
 
+    /// Under tenancy, a session that binds no tenant runs as the row's own;
+    /// one that binds it keeps its binding.
+    #[test]
+    fn a_session_takes_the_rows_tenant_unless_it_binds_one() {
+        let invoke: InvokeTarget = serde_json::from_value(json!({
+            "command": "c",
+            "session": { "role": "worker" }
+        }))
+        .unwrap();
+        let row = serde_json::from_value(json!({ "id": 7, "tenant_id": "store-2" })).unwrap();
+        let tenant = || Some(("x-donat-tenant-id".to_string(), "tenant_id"));
+        let session = build_session(&invoke, &row, tenant()).unwrap();
+        assert_eq!(session.var("x-donat-tenant-id"), Some("store-2"));
+
+        let bound: InvokeTarget = serde_json::from_value(json!({
+            "command": "c",
+            "session": { "role": "worker", "vars": { "X-Donat-Tenant-Id": { "literal": "store-9" } } }
+        }))
+        .unwrap();
+        let session = build_session(&bound, &row, tenant()).unwrap();
+        assert_eq!(session.var("x-donat-tenant-id"), Some("store-9"));
+
+        // A declared binding that comes out null is refused, never replaced.
+        let null_bound: InvokeTarget = serde_json::from_value(json!({
+            "command": "c",
+            "session": { "role": "worker", "vars": { "X-Donat-Tenant-Id": { "column": "billing_tenant" } } }
+        }))
+        .unwrap();
+        let row = serde_json::from_value(
+            json!({ "id": 7, "tenant_id": "store-2", "billing_tenant": null }),
+        )
+        .unwrap();
+        assert_eq!(
+            build_session(&null_bound, &row, tenant()).unwrap_err(),
+            "the session's tenant variable 'x-donat-tenant-id' is bound to null for this row"
+        );
+
+        let no_tenant = serde_json::from_value(json!({ "id": 7, "tenant_id": null })).unwrap();
+        assert_eq!(
+            build_session(&invoke, &no_tenant, tenant()).unwrap_err(),
+            "the triggering row has no tenant in column 'tenant_id'"
+        );
+    }
+
     #[test]
     fn a_session_lowercases_and_stringifies_its_variables() {
         let invoke: InvokeTarget = serde_json::from_value(json!({
@@ -1160,7 +1303,7 @@ mod tests {
         }))
         .unwrap();
         let row = serde_json::from_value(json!({ "id": 7, "missing_value": null })).unwrap();
-        let session = build_session(&invoke, &row).unwrap();
+        let session = build_session(&invoke, &row, None).unwrap();
         assert_eq!(session.role, "user");
         assert_eq!(session.var("x-donat-user-id"), Some("7"));
         assert_eq!(session.var("x-donat-org"), Some("acme"));

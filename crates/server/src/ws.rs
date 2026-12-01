@@ -133,7 +133,7 @@ async fn serve(state: SharedState, socket: WebSocket, relay: bool) {
                 let id = frame.get("id").cloned().unwrap_or(Json::Null);
                 let payload = frame.get("payload").cloned().unwrap_or(Json::Null);
                 let started = crate::journal::CallStart::now();
-                let session = match gql::resolve_session(&state, &session_headers).await {
+                let session = match gql::resolve_data_session(&state, &session_headers).await {
                     Ok(session) => session,
                     Err((_, errors)) => {
                         let _ = send(

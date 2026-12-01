@@ -2373,6 +2373,55 @@ context:
         );
     }
 
+    /// A rule about asking for numbers names `query_cube` as any rule names
+    /// a tool: published, and published to every role it is for.
+    #[test]
+    fn a_rule_may_apply_to_the_metric_tools() {
+        let rule = |roles: &str, tools: &str| {
+            format!(
+                "---\ndescription: How revenue is counted.\nroles: {roles}\napplies_to:\n  tools: {tools}\n---\nRevenue is net of refunds.\n"
+            )
+        };
+        let load = |mcp: &str, cubes: &str, rule: &str| {
+            load_with(
+                DATABASES,
+                mcp,
+                cubes,
+                &[("knowledge/rules/revenue.md", rule)],
+            )
+            .map(|_| ())
+        };
+        let refused = |message: &str| {
+            Err(format!(
+                "invalid knowledge file <dir>/knowledge/rules/revenue.md: {message}"
+            ))
+        };
+        assert_eq!(
+            load(
+                METRICS_AND_CONTEXT,
+                CUBE,
+                &rule("[staff, customer]", "[query_cube]")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            load(
+                METRICS_AND_CONTEXT,
+                CUBE,
+                &rule("[staff, auditor]", "[query_cube]")
+            ),
+            refused("tool `query_cube` is not published to role `auditor`")
+        );
+        assert_eq!(
+            load(
+                "context:\n  permissions: [staff]\n",
+                "[]\n",
+                &rule("[staff]", "[query_cube]")
+            ),
+            refused("tool `query_cube` is not published in mcp.yaml")
+        );
+    }
+
     #[test]
     fn an_example_asking_a_cube_names_only_arguments_the_tool_takes() {
         let cases = [
@@ -2414,9 +2463,9 @@ context:
                 ))
             );
         }
-        // A rule applies to tools a deployment published; the engine's own
-        // are not a thing a rule is about, the three metric tools included.
-        for tool in METRIC_TOOL_NAMES {
+        // Nor a rule's: a rule about numbers is about how they are asked for,
+        // which `query_cube` is (`a_rule_may_apply_to_the_metric_tools`).
+        for tool in ["list_cubes", "describe_cube"] {
             let rule = format!(
                 "---\ndescription: A rule.\nroles: [staff]\napplies_to:\n  tools: [{tool}]\n---\nBody.\n"
             );

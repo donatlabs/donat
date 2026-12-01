@@ -234,11 +234,13 @@ pub async fn validate_serving_catalogs(
                  only reads there"
                     .to_owned()
             };
-            bail!(
+            // `donat migrate` may be running beside this boot: worth waiting for.
+            return Err(crate::state::DatabaseNotReady(format!(
                 "source `{}` needs the engine's own schema ({}), and {missing:#}; {way_out}",
                 source.name,
                 need.words()
-            );
+            ))
+            .into());
         }
         let commands = command_catalog.source(&source.name).ok_or_else(|| {
             anyhow::anyhow!(

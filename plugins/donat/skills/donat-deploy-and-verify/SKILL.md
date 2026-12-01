@@ -16,6 +16,12 @@ donat validate --metadata-dir metadata              # metadata against the real 
 donat serve                                         # reads both, runs neither
 ```
 
+`serve` starts after the migrations have finished (compose:
+`condition: service_completed_successfully`; the chart: a pre-upgrade Job).
+At boot it waits for a database that is not up yet, or for the engine's own
+schema while `migrate` is applying it — not for the application's tables: a
+tracked table the database does not have is a metadata error, said at once.
+
 The first line is the engine's own schema — cron state, command claims, Process
 journals — which ships **inside the image** at `/usr/share/donat/migrations`, beside
 the binary that applies it. Nothing to vendor and nothing to mount. It is not

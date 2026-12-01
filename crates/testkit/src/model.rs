@@ -280,7 +280,15 @@ impl Step {
             .unwrap_or("step")
     }
 
-    pub fn parse(raw: Json) -> Result<Self> {
+    pub fn parse(mut raw: Json) -> Result<Self> {
+        // Any step may say what it is for, in words for whoever reads the
+        // test: `description:` is read by nobody else.
+        if let Some(map) = raw.as_object_mut()
+            && let Some(description) = map.remove("description")
+            && !description.is_string()
+        {
+            return Err(anyhow!("a step's `description` is a sentence, a string"));
+        }
         let Some(map) = raw.as_object() else {
             return Err(anyhow!("a step is a mapping"));
         };

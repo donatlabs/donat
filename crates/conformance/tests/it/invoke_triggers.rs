@@ -761,6 +761,61 @@ fn cron_invoke_expand_limit() {
     assert_eq!(s.cron_webhook().count_for("/list"), 3);
 }
 
+/// Two engines may share one database and serve different metadata. An
+/// occurrence, a work item or an event of a trigger this engine does not
+/// declare is the other engine's: it is left as it is for a day, and only
+/// what no engine has delivered in a day is dropped.
+#[test]
+fn another_engines_triggers_are_left_alone() {
+    let s = stand("invoke_other_engine", "/list");
+    seed_workspace(s.db_url(), 1, "alice", Some("tok"), Json::Null);
+    s.add_cron_trigger(cron_invoke(
+        "pull",
+        linear_invoke(workspaces_with_a_token(), None),
+        json!({ "num_retries": 0 }),
+    ));
+    let _ = s.base_url();
+    let mut c = postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect suite db");
+    c.batch_execute(
+        "INSERT INTO donat.cron_events (trigger_name, scheduled_time) \
+           VALUES ('elsewhere', now() - interval '30 seconds'); \
+         INSERT INTO donat.cron_events (trigger_name, scheduled_time) \
+           VALUES ('removed_everywhere', now() - interval '2 days'); \
+         WITH parent AS (\
+            INSERT INTO donat.cron_events (trigger_name, scheduled_time, status) \
+            VALUES ('elsewhere_invoke', now() - interval '30 seconds', 'delivered') RETURNING id\
+         ) INSERT INTO donat.trigger_invocations (kind, parent_id, trigger_name, row_key) \
+           SELECT 'cron', id, 'elsewhere_invoke', '{\"id\": 1}'::jsonb FROM parent",
+    )
+    .expect("seed the other engine's occurrence and work item");
+    seed_past_due(s.db_url(), "pull");
+    // This engine's own occurrence is delivered: it has polled past both.
+    wait_until(
+        || invocations(s.db_url(), "pull", "delivered") == 1,
+        Duration::from_secs(15),
+        "this engine's own work item delivered",
+    );
+    assert_eq!(
+        scalar::<String>(
+            s.db_url(),
+            "SELECT status FROM donat.cron_events WHERE trigger_name = $1",
+            "elsewhere"
+        ),
+        "scheduled"
+    );
+    assert_eq!(invocations(s.db_url(), "elsewhere_invoke", "scheduled"), 1);
+    // A day undelivered: a trigger no engine declares any more, dropped.
+    assert_eq!(
+        scalar::<String>(
+            s.db_url(),
+            "SELECT status FROM donat.cron_events WHERE trigger_name = $1",
+            "removed_everywhere"
+        ),
+        "dead"
+    );
+    assert_eq!(s.cron_webhook().count_for("/list"), 1);
+}
+
 #[test]
 fn cron_invoke_row_gone() {
     let s = stand("invoke_row_gone", "/list");

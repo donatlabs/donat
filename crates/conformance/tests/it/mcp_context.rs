@@ -639,10 +639,16 @@ fn engine_refuses_to_boot_with_an_unprovable_example() {
         String::from_utf8_lossy(&migrate.stderr)
     );
 
-    let dir = metadata_dir(&[(
-        "knowledge/examples/available-by-status.md",
-        "---\nquestion: Which pets can I buy?\ntool: pets_lookup_viewer\narguments:\n  where: { status: { _eq: available } }\nroles: [viewer]\n---\n",
-    )]);
+    let dir = metadata_dir(&[
+        (
+            "knowledge/examples/available-by-status.md",
+            "---\nquestion: Which pets can I buy?\ntool: pets_lookup_viewer\narguments:\n  where: { status: { _eq: available } }\nroles: [viewer]\n---\n",
+        ),
+        (
+            "knowledge/examples/sorted-by-status.md",
+            "---\nquestion: Which pets come first?\ntool: pets_lookup_viewer\narguments:\n  order_by: { status: asc }\nroles: [viewer]\n---\n",
+        ),
+    ]);
     let log_path = dir.join("engine.log");
     let log = std::fs::File::create(&log_path).expect("create the engine log");
     let mut child = Command::new(engine_binary())
@@ -682,6 +688,17 @@ fn engine_refuses_to_boot_with_an_unprovable_example() {
     assert!(!status.success(), "the engine exited cleanly:\n{output}");
     let expected = "example:available-by-status: tool `pets_lookup_viewer` refuses these arguments for role `viewer`: 'where' contains non-selectable column";
     assert!(output.contains(expected), "{expected}\n---\n{output}");
+    // Every file that is wrong, in one refusal: not one per restart.
+    assert!(
+        output.contains("example:sorted-by-status: tool `pets_lookup_viewer` refuses these arguments for role `viewer`"),
+        "the second example is not named\n---\n{output}"
+    );
+    // The database answered; what is wrong is the metadata, so the engine
+    // says so at once instead of waiting for a database that is not late.
+    assert!(
+        !output.contains("database not ready"),
+        "a metadata error was retried as a database one\n---\n{output}"
+    );
 }
 
 // ------------------------------------------------------------ the five tools

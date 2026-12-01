@@ -2155,6 +2155,12 @@ pub struct McpMetadata {
     /// deployment's names and roles (spec 021).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstreams: Vec<crate::upstreams::McpUpstream>,
+    /// Roles served through `/mcp` only: GraphQL, relay, subscriptions and
+    /// RESTified endpoints refuse a session for one, or for a role that
+    /// inherits one. An agent's role reaches the business through its
+    /// published tools and their approvals, not around them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_only_roles: Vec<String>,
 }
 
 /// The `context:` section of `mcp.yaml`: who is served what the deployment
@@ -3774,6 +3780,20 @@ impl ResolvedAttachment<'_> {
     /// upload row and used as the GraphQL enum value.
     pub fn key(&self) -> String {
         format!("{}.{}", self.table, self.attachment.column)
+    }
+}
+
+impl Metadata {
+    /// Whether a session for `role` is served through `/mcp` only: the role
+    /// is in `mcp.yaml` `mcp_only_roles`, or inherits one that is.
+    pub fn is_mcp_only_role(&self, role: &str) -> bool {
+        let listed = |name: &str| self.mcp.mcp_only_roles.iter().any(|only| only == name);
+        listed(role)
+            || self
+                .inherited_roles
+                .iter()
+                .filter(|inherited| inherited.role_name == role)
+                .any(|inherited| inherited.role_set.iter().any(|member| listed(member)))
     }
 }
 

@@ -581,6 +581,21 @@ fn a_rule_is_served_to_the_roles_it_admits_and_only_where_all_of_it_is_visible()
         applies_to(&["pets_lookup"], &[], &[]),
     );
     assert!(!surface.serves_rule(&other_tool, view("viewer")));
+
+    // A rule about how numbers are asked for applies to `query_cube`, and
+    // is served where `metrics:` publishes it.
+    let numbers = rule(
+        "numbers",
+        &["viewer"],
+        applies_to(&["query_cube"], &[], &[]),
+    );
+    assert!(!surface.serves_rule(&numbers, view("viewer")));
+    let mut counting = metadata.clone();
+    counting.mcp.metrics = Some(donat_metadata::McpMetrics {
+        permissions: vec!["viewer".to_string()],
+    });
+    let surface = Surface::new(&counting, &catalogs);
+    assert!(surface.serves_rule(&numbers, view("viewer")));
 }
 
 #[test]
@@ -872,7 +887,7 @@ fn every_problem_is_reported_at_once_rules_first() {
 }
 
 #[test]
-fn an_engine_snapshot_is_refused_with_the_first_unprovable_file() {
+fn an_engine_snapshot_is_refused_with_every_unprovable_file() {
     let mut metadata = deployment();
     metadata.knowledge.rules = vec![rule(
         "order-items",
@@ -898,7 +913,8 @@ fn an_engine_snapshot_is_refused_with_the_first_unprovable_file() {
     assert_eq!(error.code, "validation-failed");
     assert_eq!(
         error.message,
-        "rule:order-items: applies_to.tables names `order_item`, which role `user` cannot reach through any tool published to it"
+        "rule:order-items: applies_to.tables names `order_item`, which role `user` cannot reach through any tool published to it\n\
+         example:hidden: tool `pets_lookup_viewer` refuses these arguments for role `viewer`: 'where' contains non-selectable column"
     );
 
     // The same deployment with knowledge every named role can reach compiles.

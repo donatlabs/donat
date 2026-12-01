@@ -443,7 +443,21 @@ async fn tick(
         }
     }
 
-    // Claim due events and deliver them while holding the row lock.
+    // Claim due events and deliver them while holding the row lock: only
+    // events of triggers this instance declares. Another engine on the same
+    // database may serve other metadata (a second instance with its own
+    // triggers); its events are its own to deliver, never this one's to drop.
+    let declared: Vec<&str> = triggers.iter().map(|t| t.name.as_str()).collect();
+    // An occurrence no engine has delivered in a day belongs to a trigger
+    // removed everywhere: dropped, so it never fires if the name returns.
+    client
+        .execute(
+            "UPDATE donat.cron_events SET status = 'dead' \
+             WHERE status = 'scheduled' AND trigger_name <> ALL($1) \
+               AND coalesce(next_retry_at, scheduled_time) < now() - interval '1 day'",
+            &[&declared],
+        )
+        .await?;
     let tx = client.transaction().await?;
     let rows = tx
         .query(
@@ -451,10 +465,11 @@ async fn tick(
              FROM donat.cron_events \
              WHERE status = 'scheduled' AND scheduled_time <= now() \
                AND (next_retry_at IS NULL OR next_retry_at <= now()) \
+               AND trigger_name = ANY($1) \
              ORDER BY scheduled_time \
              FOR UPDATE SKIP LOCKED \
              LIMIT 50",
-            &[],
+            &[&declared],
         )
         .await?;
 
@@ -465,12 +480,7 @@ async fn tick(
         let tries: i32 = row.get("tries");
 
         let Some(trigger) = triggers.iter().find(|t| t.name == trigger_name) else {
-            // Trigger was removed from metadata: drop the orphaned event.
-            tx.execute(
-                "UPDATE donat.cron_events SET status = 'dead' WHERE id = $1",
-                &[&id],
-            )
-            .await?;
+            // Claimed only by name, so never reached.
             continue;
         };
         let retry = trigger.retry_conf.clone().unwrap_or_default();

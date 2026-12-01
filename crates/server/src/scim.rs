@@ -179,7 +179,7 @@ async fn answer(
         }
         _ => {}
     }
-    let session = match crate::gql::resolve_session(state, headers).await {
+    let session = match crate::gql::resolve_data_session(state, headers).await {
         Ok(session) => session,
         // Over the role's ceiling is not a bad credential: a provider told
         // 401 may stop provisioning altogether.
