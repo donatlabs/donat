@@ -280,7 +280,16 @@ fn load_one_metadata_dir(
     // An overlay with no tables of its own leaves `databases.yaml` out:
     // every source it serves comes from the base it extends.
     let databases_path = dir.join("databases").join("databases.yaml");
-    let sources = if !databases_path.exists() && dir.join("extends.yaml").exists() {
+    // An overlay that has table files of its own but no `databases.yaml`
+    // forgot it: those tables would be dropped without a word.
+    let has_table_files = dir.join("databases").is_dir()
+        && std::fs::read_dir(dir.join("databases"))
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+    let sources = if !databases_path.exists()
+        && dir.join("extends.yaml").exists()
+        && !has_table_files
+    {
         Vec::new()
     } else if !databases_path.exists() {
         return Err(LoadError::NoDatabases {
@@ -2226,6 +2235,12 @@ table_tools:
         let metadata = load_metadata_dir(&overlay).expect("the composition loads");
         assert_eq!(metadata.sources.len(), 1);
         assert_eq!(metadata.sources[0].name, "default");
+
+        // Table files of its own and no databases.yaml: forgotten, refused.
+        write(&overlay, "databases/default/tables/invoice.yaml", "table: { schema: public, name: invoice }\n");
+        let error = load_metadata_dir(&overlay).expect_err("tables without databases.yaml");
+        assert!(error.to_string().contains("databases.yaml is missing"), "{error}");
+        std::fs::remove_dir_all(overlay.join("databases/default")).unwrap();
 
         let alone = root.join("alone");
         metadata_dir(&alone, &[]);

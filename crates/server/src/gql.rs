@@ -350,7 +350,11 @@ pub async fn resolve_data_session(
     state: &crate::state::AppState,
     headers: &HeaderMap,
 ) -> Result<Session, (axum::http::StatusCode, Json)> {
-    let session = resolve_session(state, headers).await?;
+    // Refused before the request is counted: a refusal here must not spend
+    // the budget the role's MCP tools draw on.
+    let session = resolve_session_with_origin(state, headers)
+        .await
+        .map(|(session, _)| session)?;
     if state
         .engine_snapshot()
         .await
@@ -368,6 +372,7 @@ pub async fn resolve_data_session(
             ),
         ));
     }
+    refuse_over_rate(state, &session).await?;
     Ok(session)
 }
 

@@ -454,7 +454,7 @@ async fn tick(
         .execute(
             "UPDATE donat.cron_events SET status = 'dead' \
              WHERE status = 'scheduled' AND trigger_name <> ALL($1) \
-               AND scheduled_time < now() - interval '1 day'",
+               AND coalesce(next_retry_at, scheduled_time) < now() - interval '1 day'",
             &[&declared],
         )
         .await?;

@@ -389,7 +389,7 @@ changed). So:
   grace period, and revocation; it ends when its person's sessions end. Give
   the service account a role granted exactly what the job needs. A deploy
   script that runs on every deploy passes `--if-missing` (a live key of that
-  name is left alone, nothing printed) or `--replace` (the live key is
+  name is left alone: no `key:` line on stdout, a notice on stderr) or `--replace` (the live key is
   revoked and a new one printed); without either, a second run is refused.
   `donat auth set-password` ends the row's sessions, keys and connections too,
   and a stand that runs it on every `docker compose up` does that to its

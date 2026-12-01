@@ -153,7 +153,8 @@ changed (NEW on insert/update, OLD on delete).
 - **Two engines may share one database.** Each delivers only the cron
   occurrences, events and work items of the triggers its own metadata
   declares; another engine's are left for it, and what no engine has
-  delivered in a day is dropped (a trigger removed everywhere). Event
+  delivered or retried in a day is dropped (a trigger removed everywhere) —
+  so a trigger removed and restored within a day delivers its backlog. Event
   triggers are installed by `donat migrate` from one metadata, which removes
   the ones it does not declare: two engines that both have event triggers
   declare the same ones.

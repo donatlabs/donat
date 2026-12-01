@@ -2908,7 +2908,9 @@ async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<
             )
             .await?;
             let Some(issued) = issued else {
-                println!(
+                // On stderr: stdout carries a key or nothing, so a script that
+                // captures it never mistakes this notice for one.
+                eprintln!(
                     "`{}` already has a live key named `{}`; nothing issued",
                     key.email.trim(),
                     key.name.trim()

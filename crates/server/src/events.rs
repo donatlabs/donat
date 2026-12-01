@@ -237,7 +237,7 @@ async fn tick(
         .execute(
             "UPDATE donat.event_log SET status = 'error' \
              WHERE status = 'scheduled' AND trigger_name <> ALL($1) \
-               AND created_at < now() - interval '1 day'",
+               AND coalesce(next_retry_at, created_at) < now() - interval '1 day'",
             &[&declared],
         )
         .await?;

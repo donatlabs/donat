@@ -555,7 +555,7 @@ pub(crate) async fn deliver_due(
         .execute(
             "UPDATE donat.trigger_invocations SET status = 'dead', updated_at = now() \
              WHERE kind = $1 AND status = 'scheduled' AND trigger_name <> ALL($2) \
-               AND created_at < now() - interval '1 day'",
+               AND coalesce(next_retry_at, updated_at, created_at) < now() - interval '1 day'",
             &[&kind.as_str(), &declared],
         )
         .await?;
@@ -855,8 +855,25 @@ fn build_session(
     }
     // The row's own tenant, where the deployment declares tenancy and the
     // declaration binds none: a row of a tenant-scoped table carries it.
+    // A declaration that names the variable keeps it, null included: a
+    // null tenant is refused below rather than replaced by the row's.
+    let declared = |variable: &str| {
+        invoke
+            .session
+            .vars
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(variable))
+    };
+    if let Some((variable, _)) = &tenant
+        && declared(variable)
+        && !vars.contains_key(variable)
+    {
+        return Err(format!(
+            "the session's tenant variable '{variable}' is bound to null for this row"
+        ));
+    }
     if let Some((variable, column)) = tenant
-        && !vars.contains_key(&variable)
+        && !declared(&variable)
     {
         let value = row
             .get(column)
@@ -1251,6 +1268,17 @@ mod tests {
         .unwrap();
         let session = build_session(&bound, &row, tenant()).unwrap();
         assert_eq!(session.var("x-donat-tenant-id"), Some("store-9"));
+
+        // A declared binding that comes out null is refused, never replaced.
+        let null_bound: InvokeTarget = serde_json::from_value(json!({
+            "command": "c",
+            "session": { "role": "worker", "vars": { "X-Donat-Tenant-Id": { "column": "billing_tenant" } } }
+        }))
+        .unwrap();
+        assert_eq!(
+            build_session(&null_bound, &row, tenant()).unwrap_err(),
+            "the session's tenant variable 'x-donat-tenant-id' is bound to null for this row"
+        );
 
         let no_tenant = serde_json::from_value(json!({ "id": 7, "tenant_id": null })).unwrap();
         assert_eq!(
