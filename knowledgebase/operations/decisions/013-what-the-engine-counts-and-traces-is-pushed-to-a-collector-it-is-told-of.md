@@ -169,9 +169,11 @@ change.
 recorded. The header is the client span's own id, so a request that records
 nothing has no span to name. With export off, a probe, an unmatched path, or a
 caller whose `traceparent` has the sampled flag clear, nothing is added and
-the call is sent as before. `/mcp` refuses trace context headers from its
-callers, so an MCP request always starts the engine's own trace, and its
-upstream messages continue that trace.
+the call is sent as before. `/mcp` ignores the trace context in front of
+it, so an MCP request always starts the engine's own trace, and its
+upstream messages continue that trace. (It refused those headers until
+2026-12-01; a load balancer or mesh that sets them on every request then
+refused every deployment behind it.)
 
 **A deployment may switch it off.** Set `DONAT_OTLP_PROPAGATE=false` (chart:
 `otlp.propagate: false`). The spans are still recorded and pushed; only the
