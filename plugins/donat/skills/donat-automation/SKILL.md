@@ -108,15 +108,21 @@ gets. No receiver, no minted token, no request back to `/v1/graphql`.
       command: ingest_linear_issue
       arguments: { identifier: { item: identifier }, title: { item: title } }
 
-# a schedule that starts a flow: the command carries start_process
+# a schedule that starts a flow: the command carries start_process, and the
+# occurrence's own due time is its idempotency key
 - name: nightly_settlement
   schedule: "0 3 * * *"
   invoke:
     command: start_settlement
     session: { role: operator, vars: { x-donat-tenant-id: { column: id } } }
     foreach: { table: { schema: public, name: store }, where: { status: { _eq: active } } }
-    arguments: { store_id: { column: id } }
+    arguments:
+      store_id: { column: id }
+      occurrence: { occurrence: scheduled_time }
 ```
+
+`examples/petshop/metadata/cron_triggers.yaml` is a whole one with its test
+beside it: every morning each active subscription starts its renewal.
 
 On an event trigger the same block has no `foreach`: the row is the one that
 changed (NEW on insert/update, OLD on delete).
@@ -136,6 +142,14 @@ changed (NEW on insert/update, OLD on delete).
 - **A bound secret is never journaled.** `donat.trigger_invocations.input`
   shows `***` for any column the role cannot select. That is the contract a
   write-only token was declared under.
+- **`{ occurrence: scheduled_time }` is the occurrence's due time** — the
+  same on every retry and on every replica, so it is the idempotency key of
+  a scheduled command (`idempotency: { key: { argument: … } }`). Cron only:
+  an event trigger has no occurrence, and validate refuses it there.
+- **Two engines may share one database.** Each delivers only the
+  occurrences and events of the triggers its own metadata declares; another
+  engine's are left for it. A trigger removed from every engine leaves its
+  pending rows behind, untouched.
 - **At-least-once, per work item.** The occurrence expands into one journal
   row per work item; each is retried on its own under the trigger's
   `retry_conf`. The handler and the `then` command must be idempotent —

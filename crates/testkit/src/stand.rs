@@ -310,7 +310,7 @@ fn run_migrate(cfg: &StandConfig, env: &[(String, String)], extra: &[String]) ->
     Ok(())
 }
 
-/// The migrated state every case shares — postgis, the engine's schema, the
+/// The migrated state every case shares — postgis where offered, the engine's schema, the
 /// application's migrations, the Process revisions — built once into a
 /// template database and copied per case with `CREATE DATABASE … TEMPLATE`,
 /// which is an order of magnitude cheaper than migrating each time. The
@@ -429,7 +429,7 @@ fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 /// Build the template if this hash's database does not exist yet: create it,
 /// with the worker's real provider URL in the environment — the deploy binds
 /// to it, and the copies must serve under the same one.
-/// install postgis, run the engine's migrations, the application's, and the
+/// install postgis where the server offers it, run the engine's migrations, the application's, and the
 /// Process revision deploy — the same production order a real stand walks.
 /// Old templates (a previous hash) are dropped opportunistically.
 fn ensure_template(
@@ -509,6 +509,13 @@ fn ensure_template(
     build
 }
 
+/// Install PostGIS where the server offers it, for an application whose
+/// migrations use it without creating it; on a server without it (the plain
+/// `postgres` image) do nothing. Neither the engine's migrations nor `donat
+/// test` need it: an application that does says so in its own migration,
+/// `create extension if not exists postgis`, which a stock database refuses
+/// in words.
+///
 /// Concurrent `CREATE EXTENSION` across databases races inside Postgres
 /// (shared library/template locks): serialize within this process and retry
 /// to cover other test processes.
@@ -519,9 +526,18 @@ fn create_postgis(db_url: &str) -> Result<()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut last = None;
     for _ in 0..10 {
-        match postgres::Client::connect(db_url, postgres::NoTls)
-            .and_then(|mut c| c.batch_execute("create extension if not exists postgis"))
-        {
+        match postgres::Client::connect(db_url, postgres::NoTls).and_then(|mut c| {
+            let offered: bool = c
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'postgis')",
+                    &[],
+                )?
+                .get(0);
+            if offered {
+                c.batch_execute("create extension if not exists postgis")?;
+            }
+            Ok(())
+        }) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last = Some(e);

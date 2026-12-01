@@ -193,6 +193,20 @@ async fn the_user(client: &tokio_postgres::Client, email: &str) -> Result<super:
     }
 }
 
+/// What `donat auth key` does when the row already has a live key of the
+/// name asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenNamed {
+    /// Refuse: the default, so a name is never reused by accident.
+    Refuse,
+    /// Issue nothing and succeed (`--if-missing`). The key in use is not
+    /// shown again: it is kept nowhere.
+    Keep,
+    /// Revoke it, and the rotated one in its grace period, then issue a new
+    /// one (`--replace`).
+    Replace,
+}
+
 /// Issue an access key for the row with this address: a session of theirs,
 /// for the role the row holds, that a program presents as a bearer.
 ///
@@ -213,7 +227,8 @@ pub async fn key(
     name: &str,
     expires_in_days: Option<i64>,
     tenancy: Option<Option<&str>>,
-) -> Result<IssuedKey> {
+    when_named: WhenNamed,
+) -> Result<Option<IssuedKey>> {
     let email = normalized(email)?;
     let Some(name) = super::keys::key_name(name) else {
         bail!(
@@ -246,6 +261,11 @@ pub async fn key(
     // change committed since — blocked, another role, sessions ended — still
     // refuses the key rather than being outlived by it.
     let asking = i64::try_from(issued_at).unwrap_or(i64::MAX);
+    if when_named == WhenNamed::Replace {
+        super::keys::revoke_by_name(&client, &user.user_id, &name)
+            .await
+            .with_context(|| format!("revoking the key it replaces ({SCHEMA_HINT})"))?;
+    }
     let created = match super::keys::issue(
         &client,
         &user.user_id,
@@ -259,9 +279,10 @@ pub async fn key(
     .with_context(|| format!("recording the key ({SCHEMA_HINT})"))?
     {
         super::keys::Issue::Created(created) => created,
+        super::keys::Issue::NameTaken if when_named == WhenNamed::Keep => return Ok(None),
         super::keys::Issue::NameTaken => bail!(
-            "`{email}` already has a live key named `{name}`; revoke it with `donat auth revoke-key` \
-             or choose another name"
+            "`{email}` already has a live key named `{name}`; revoke it with `donat auth revoke-key`, \
+             pass --replace or --if-missing, or choose another name"
         ),
         super::keys::Issue::SessionEnded => bail!(
             "`{email}` changed while the key was being issued (blocked, given another role, or \
@@ -279,12 +300,12 @@ pub async fn key(
             expires_at,
         },
     );
-    Ok(IssuedKey {
+    Ok(Some(IssuedKey {
         user_id: user.user_id,
         key_id: created.key_id,
         key,
         expires_at: created.expires_at,
-    })
+    }))
 }
 
 /// Revoke the row's keys of this name now: the live one, and a rotated one

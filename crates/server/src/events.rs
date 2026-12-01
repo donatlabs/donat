@@ -228,6 +228,9 @@ async fn tick(
         .ok_or_else(|| anyhow::anyhow!("no default source"))?;
     let mut client = pool.get().await?;
 
+    // Only events of triggers this instance declares: another engine on the
+    // same database may serve other metadata, and its events are its own.
+    let declared: Vec<&str> = triggers.keys().map(String::as_str).collect();
     let tx = client.transaction().await?;
     let rows = tx
         .query(
@@ -236,10 +239,11 @@ async fn tick(
              FROM donat.event_log \
              WHERE status = 'scheduled' \
                AND (next_retry_at IS NULL OR next_retry_at <= now()) \
+               AND trigger_name = ANY($1) \
              ORDER BY created_at \
              FOR UPDATE SKIP LOCKED \
              LIMIT 50",
-            &[],
+            &[&declared],
         )
         .await?;
 
@@ -256,12 +260,7 @@ async fn tick(
         let created_at: DateTime<Utc> = row.get("created_at");
 
         let Some(trigger) = triggers.get(&trigger_name) else {
-            // Trigger removed from metadata: drop the orphaned event.
-            tx.execute(
-                "UPDATE donat.event_log SET status = 'error' WHERE id = $1",
-                &[&id],
-            )
-            .await?;
+            // Claimed only by name, so never reached.
             continue;
         };
         let retry = trigger.retry_conf.clone().unwrap_or_default();

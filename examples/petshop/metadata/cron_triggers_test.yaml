@@ -1,0 +1,27 @@
+# The morning occurrence renews each active subscription once and leaves a
+# paused one alone.
+tests:
+  - name: the morning occurrence renews the active subscriptions
+    steps:
+      - providers: !include testdata/providers.yaml
+      - sql: |
+          INSERT INTO subscription
+              (customer_id, variant_id, quantity, unit_price_minor, line_total_minor, currency, status)
+          VALUES ('customer-1', 2, 1, 2499, 2499, 'USD', 'active')
+          RETURNING id
+        capture: { subscription_id: id }
+      - sql: |
+          INSERT INTO subscription
+              (customer_id, variant_id, quantity, unit_price_minor, line_total_minor, currency, status, pause_reason)
+          VALUES ('customer-1', 2, 1, 2499, 2499, 'USD', 'paused', 'travelling')
+          RETURNING id
+        capture: { paused_id: id }
+      - description: The occurrence was due a minute ago, as if the engine had been asleep.
+        sql: |
+          INSERT INTO donat.cron_events (trigger_name, scheduled_time)
+          VALUES ('renew_subscriptions', date_trunc('minute', now()) - interval '1 minute')
+      - await:
+          terminal: subscription_renewal
+          expect: { status: renewed, subscription_id: "${subscription_id}" }
+      - sql: SELECT count(*)::int AS renewals FROM subscription_renewal WHERE subscription_id = '${paused_id}'
+        expect: [{ renewals: 0 }]

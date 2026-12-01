@@ -745,6 +745,70 @@ fn a_key_is_its_owners_alone_and_what_is_asked_for_is_bounded() {
     created(&base, &bob, &json!({ "name": "still mine" }));
 }
 
+/// A deploy script runs `donat auth key` on every deploy. `--if-missing`
+/// issues the key the first time and leaves a live one alone after that;
+/// `--replace` revokes the live key of that name and issues a new one.
+#[test]
+fn a_deploy_script_issues_a_key_once_or_replaces_it() {
+    let s = suite("auth_keys_cli_repeat");
+    let base = s.base_url();
+    donat_auth(
+        &s,
+        &["user", "--email", "svc@example.test", "--role", "operator"],
+        None,
+    );
+    let key_of = |printed: &str| {
+        printed
+            .lines()
+            .find_map(|line| line.strip_prefix("key: "))
+            .map(str::to_string)
+    };
+    let args = ["key", "--email", "svc@example.test", "--name", "deploy"];
+    let first = donat_auth(&s, &[&args[..], &["--if-missing"]].concat(), None);
+    let first = key_of(&first).unwrap_or_else(|| panic!("a key in {first:?}"));
+    assert!(answers(&base, &first));
+
+    // Again: nothing issued, said so, and the key in use goes on working.
+    let again = donat_auth(&s, &[&args[..], &["--if-missing"]].concat(), None);
+    assert_eq!(key_of(&again), None, "{again}");
+    assert!(
+        again.contains("already has a live key named `deploy`; nothing issued"),
+        "{again}"
+    );
+    assert!(answers(&base, &first));
+
+    // Replaced: a new key, and the old one refused from now on.
+    let replaced = donat_auth(&s, &[&args[..], &["--replace"]].concat(), None);
+    let second = key_of(&replaced).unwrap_or_else(|| panic!("a key in {replaced:?}"));
+    assert_ne!(second, first);
+    assert!(answers(&base, &second));
+    assert_refused_soon(&base, &first, "the key `--replace` revoked");
+    // With nothing to replace, `--replace` issues one as well.
+    let fresh = donat_auth(
+        &s,
+        &[
+            "key",
+            "--email",
+            "svc@example.test",
+            "--name",
+            "other",
+            "--replace",
+        ],
+        None,
+    );
+    assert!(key_of(&fresh).is_some(), "{fresh}");
+
+    // The two say opposite things about a live key; asking for both is
+    // refused before anything is done.
+    let both = try_donat_auth(
+        &s,
+        &[&args[..], &["--if-missing", "--replace"]].concat(),
+        None,
+    );
+    assert!(both.is_err(), "{both:?}");
+    assert!(answers(&base, &second));
+}
+
 /// An operator issues a key for a service account — a row with a role and no
 /// password — from the command line, and revokes it the same way. Nothing
 /// over HTTP issues a key for somebody else.

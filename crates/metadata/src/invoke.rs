@@ -129,7 +129,14 @@ pub enum Bind {
     Item { item: String },
     /// A session variable already bound on the invocation.
     Var { var: String },
+    /// What a cron occurrence knows of itself: `scheduled_time`, the time it
+    /// was due, the same on every retry and every instance — the key that
+    /// makes one occurrence's command idempotent.
+    Occurrence { occurrence: String },
 }
+
+/// The one thing `{ occurrence: … }` may name.
+pub const OCCURRENCE_SCHEDULED_TIME: &str = "scheduled_time";
 
 /// The operators `foreach.where` may use. Closed on purpose: a background
 /// tick reads rows no permission bounds, so what it can ask is kept small
@@ -332,6 +339,36 @@ fn validate_site(metadata: &Metadata, site: &Site<'_>, errors: &mut Vec<String>)
             fail(format!(
                 "session var '{name}' binds `item`, which exists only under `then`"
             ));
+        }
+    }
+    // `{ occurrence: scheduled_time }`, anywhere, on a cron trigger only.
+    let binds = invoke
+        .session
+        .vars
+        .iter()
+        .map(|(name, bind)| (format!("session var '{name}'"), bind))
+        .chain(
+            invoke
+                .arguments
+                .iter()
+                .map(|(name, bind)| (format!("argument '{name}'"), bind)),
+        )
+        .chain(invoke.then.iter().flat_map(|then| {
+            then.arguments
+                .iter()
+                .map(|(name, bind)| (format!("then.argument '{name}'"), bind))
+        }));
+    for (what, bind) in binds {
+        if let Bind::Occurrence { occurrence } = bind {
+            if !site.cron {
+                fail(format!(
+                    "{what} binds `occurrence`, which only a cron trigger has"
+                ));
+            } else if occurrence != OCCURRENCE_SCHEDULED_TIME {
+                fail(format!(
+                    "{what} binds `occurrence: {occurrence}`; an occurrence has `{OCCURRENCE_SCHEDULED_TIME}`, the time it was due"
+                ));
+            }
         }
     }
     let role = &invoke.session.role;
@@ -649,6 +686,23 @@ mod tests {
         assert_eq!(
             errors_of(json!({ "invoke": invoke() })),
             Vec::<String>::new()
+        );
+    }
+
+    /// A cron occurrence binds its own due time; nothing else is an
+    /// occurrence's to give.
+    #[test]
+    fn an_occurrence_binds_its_scheduled_time() {
+        let mut i = invoke();
+        i["arguments"]["teamId"] = json!({ "occurrence": "scheduled_time" });
+        assert_eq!(errors_of(json!({ "invoke": i })), Vec::<String>::new());
+        let mut i = invoke();
+        i["arguments"]["teamId"] = json!({ "occurrence": "started_at" });
+        assert_eq!(
+            errors_of(json!({ "invoke": i })),
+            [
+                "cron trigger 'pull': argument 'teamId' binds `occurrence: started_at`; an occurrence has `scheduled_time`, the time it was due"
+            ]
         );
     }
 

@@ -114,7 +114,7 @@ pub async fn dispatch(
             // and for this arm it still must: without it, a request with no
             // valid role learns whether a route exists (404 vs 401), which
             // the old order never disclosed.
-            if let Err((status, errors)) = gql::resolve_session(&state, &headers).await {
+            if let Err((status, errors)) = gql::resolve_data_session(&state, &headers).await {
                 return (status, axum::Json(errors)).into_response();
             }
             if url_matched {
@@ -178,7 +178,7 @@ pub async fn dispatch(
     // behaves exactly as it always has: the role is mandatory and comes from
     // headers, the same way /v1/graphql resolves it.
     let session = match &endpoint.authenticate {
-        None => match gql::resolve_session(&state, &headers).await {
+        None => match gql::resolve_data_session(&state, &headers).await {
             Ok(session) => session,
             Err((status, errors)) => return (status, axum::Json(errors)).into_response(),
         },

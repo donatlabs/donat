@@ -9,7 +9,7 @@ use serde_json::Value as Json;
 
 use crate::config::AppTestConfig;
 use crate::fixture::load_fixture;
-use crate::matching::{response_matches, strip_mcp_content, subset_matches};
+use crate::matching::{app_response_matches, strip_mcp_content, subset_matches};
 use std::collections::BTreeMap;
 
 use crate::model::{
@@ -973,7 +973,7 @@ impl CaseContext {
             let ok = allowed.iter().any(|a| {
                 a.get("response")
                     .map(normalize)
-                    .is_some_and(|exp| response_matches(&exp, &resp, query_text))
+                    .is_some_and(|exp| app_response_matches(&exp, &resp, query_text))
             });
             if !ok {
                 return Err(anyhow!(
@@ -983,7 +983,7 @@ impl CaseContext {
             }
         } else if let Some(exp) = &response {
             let exp = normalize(exp);
-            if !response_matches(&exp, &resp, query_text) {
+            if !app_response_matches(&exp, &resp, query_text) {
                 return Err(anyhow!(
                     "{method} {url}: response mismatch\nexpected:\n{}\nactual:\n{}",
                     pretty(&exp),

@@ -522,6 +522,21 @@ pub(crate) async fn deliver_due(
     if present.is_none() {
         return Ok(());
     }
+    // Only work items of triggers this instance declares with an `invoke`:
+    // another engine on the same database may serve other metadata.
+    let declared: Vec<&str> = match kind {
+        Kind::Cron => engine
+            .metadata
+            .cron_triggers
+            .iter()
+            .filter(|t| t.invoke.is_some())
+            .map(|t| t.name.as_str())
+            .collect(),
+        Kind::Event => event_triggers(&engine)
+            .filter(|(t, _, _)| t.invoke.is_some())
+            .map(|(t, _, _)| t.name.as_str())
+            .collect(),
+    };
     for _ in 0..expand_limit() {
         // Between work items is where a drain can take hold: the item being
         // run finishes or is rolled back with its claim, and the next one
@@ -537,10 +552,11 @@ pub(crate) async fn deliver_due(
                  FROM donat.trigger_invocations \
                  WHERE kind = $1 AND status = 'scheduled' \
                    AND (next_retry_at IS NULL OR next_retry_at <= now()) \
+                   AND trigger_name = ANY($2) \
                  ORDER BY created_at \
                  FOR UPDATE SKIP LOCKED \
                  LIMIT 1",
-                &[&kind.as_str()],
+                &[&kind.as_str(), &declared],
             )
             .await?
         else {
@@ -618,11 +634,27 @@ async fn run_work_item(
 
     // The row, read now rather than at expansion: a token may have rotated,
     // and a row that is gone is a work item that no longer exists.
-    let Some(row) = load_row(state, engine, kind, &target, &item).await? else {
+    let Some(mut row) = load_row(state, engine, kind, &target, &item).await? else {
         tracing::info!(trigger = %item.trigger_name, id = %item.id,
             "work item's row no longer exists; dropped");
         return mark(tx, item.id, "dead", None).await;
     };
+    // A cron occurrence's own time, for `{ occurrence: scheduled_time }`.
+    if kind == Kind::Cron {
+        let scheduled: Option<DateTime<Utc>> = tx
+            .query_opt(
+                "SELECT scheduled_time FROM donat.cron_events WHERE id = $1",
+                &[&item.parent_id],
+            )
+            .await?
+            .map(|r| r.get(0));
+        if let Some(scheduled) = scheduled {
+            row.insert(
+                OCCURRENCE_KEY.to_string(),
+                Json::String(scheduled.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
+            );
+        }
+    }
 
     let invoke = target.invoke();
     let outcome = match build_session(invoke, &row) {
@@ -842,8 +874,16 @@ fn eval_bind(
             let item = item.ok_or_else(|| "`item` is bound outside `then`".to_string())?;
             walk_path(item, path).clone()
         }
+        Bind::Occurrence { .. } => row
+            .get(OCCURRENCE_KEY)
+            .cloned()
+            .ok_or_else(|| "`occurrence` is bound outside a cron occurrence".to_string())?,
     })
 }
+
+/// Where a cron work item's row carries its occurrence's `scheduled_time`:
+/// a key no column can have, so a column of that name never shadows it.
+const OCCURRENCE_KEY: &str = "\u{0}occurrence.scheduled_time";
 
 fn bind_arguments(
     binds: &std::collections::BTreeMap<String, Bind>,

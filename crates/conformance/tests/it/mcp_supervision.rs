@@ -385,6 +385,72 @@ fn validate_warns_when_a_supervised_write_can_be_made_another_way() {
     assert!(!output.contains("tool `pets_insert`"), "{output}");
 }
 
+/// `mcp_only_roles` serves a role through `/mcp` only: GraphQL and REST
+/// are no way round an approval for it, so validate says nothing of them,
+/// and a role nobody declares is refused.
+#[test]
+fn validate_takes_a_role_served_through_mcp_only_at_its_word() {
+    let mcp = format!("{MCP}mcp_only_roles: [clerk]\n");
+    let dir = metadata_dir(&[("mcp.yaml", &mcp)]);
+    let (ok, output) = validate_with(&dir, &[]);
+    assert!(ok, "{output}");
+    assert!(
+        !output.contains("role `clerk` can make the same write without it through GraphQL"),
+        "{output}"
+    );
+    assert_mcp_refused(
+        &format!("{MCP}mcp_only_roles: [ghost]\n"),
+        "mcp_only_roles names `ghost`, which holds no permission anywhere in this deployment",
+    );
+}
+
+/// The agent's role reaches the business through its published tools and
+/// their approvals only: GraphQL refuses its session, MCP serves it, and an
+/// approved call still runs as the clerk who asked.
+#[test]
+fn a_role_served_through_mcp_only_is_refused_by_graphql_and_not_by_its_tools() {
+    let s = served_with(
+        "mcp_supervision_mcp_only",
+        format!("{}mcp_only_roles: [clerk]\n", served_mcp()),
+    );
+    let (status, response) = s.post(
+        "/v1/graphql",
+        &json!({ "query": "mutation { update_pet_by_pk(pk_columns: {id: 2}, _set: {status: \"sold\"}) { id } }" }),
+        &as_person("clerk", "alice"),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(
+        response["errors"][0]["extensions"]["code"],
+        json!("access-denied"),
+        "{response}"
+    );
+    assert_eq!(
+        response["errors"][0]["message"],
+        json!("role \"clerk\" is served through MCP only (mcp.yaml mcp_only_roles)")
+    );
+    // Another role is served by GraphQL as before.
+    let (_, managers) = s.post(
+        "/v1/graphql",
+        &json!({ "query": "{ pet(order_by: {id: asc}) { id } }" }),
+        &as_person("manager", "carol"),
+    );
+    assert!(managers.get("errors").is_none(), "{managers}");
+
+    // Through its tool the clerk's sale waits for a manager, and once
+    // approved runs as the clerk.
+    let approval = waiting(&call_tool(
+        &s,
+        "clerk",
+        "alice",
+        "sell_pet_tool",
+        json!({ "id": 2, "price": 420 }),
+    ));
+    let approved = approve(&s, "manager", "carol", &approval["id"]);
+    assert_eq!(approved["isError"], json!(false), "{approved}");
+    let sold: Vec<_> = pets(&s).into_iter().filter(|pet| pet.0 == 2).collect();
+    assert_eq!(sold[0].3, "sold", "{sold:?}");
+}
+
 #[test]
 fn validate_refuses_a_tool_named_like_a_supervision_tool() {
     for name in [

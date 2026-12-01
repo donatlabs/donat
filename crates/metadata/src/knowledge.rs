@@ -485,7 +485,13 @@ impl References<'_> {
     fn rule(&self, rule: &KnowledgeRule) -> Result<(), String> {
         self.roles(&rule.roles)?;
         for tool in &rule.applies_to.tools {
-            self.tool(tool, &rule.roles)?;
+            // How numbers are asked for is a rule's subject; the tools
+            // that list and describe cubes answer nothing a rule is about.
+            if tool == crate::cubes::QUERY_CUBE {
+                self.metric_tool(tool, &rule.roles)?;
+            } else {
+                self.tool(tool, &rule.roles)?;
+            }
         }
         for table in &rule.applies_to.tables {
             if !self.tables.contains(table) {
@@ -550,16 +556,7 @@ impl References<'_> {
     /// fits it, the engine proves with the call's own parser and validator.
     fn metric_example(&self, example: &KnowledgeExample) -> Result<(), String> {
         let tool = &example.tool;
-        let Some(metrics) = &self.metadata.mcp.metrics else {
-            return Err(format!("tool `{tool}` is not published in mcp.yaml"));
-        };
-        if let Some(role) = example
-            .roles
-            .iter()
-            .find(|role| !self.admits(&metrics.permissions, role))
-        {
-            return Err(format!("tool `{tool}` is not published to role `{role}`"));
-        }
+        self.metric_tool(tool, &example.roles)?;
         let accepted = crate::cubes::QUERY_CUBE_ARGUMENTS;
         if let Some(argument) = example
             .arguments
@@ -576,6 +573,21 @@ impl References<'_> {
             .find(|name| !example.arguments.contains_key(**name))
         {
             return Err(format!("tool `{tool}` requires argument `{argument}`"));
+        }
+        Ok(())
+    }
+
+    /// A metric tool is published by the `metrics:` section, to the roles
+    /// it names.
+    fn metric_tool(&self, tool: &str, roles: &[String]) -> Result<(), String> {
+        let Some(metrics) = &self.metadata.mcp.metrics else {
+            return Err(format!("tool `{tool}` is not published in mcp.yaml"));
+        };
+        if let Some(role) = roles
+            .iter()
+            .find(|role| !self.admits(&metrics.permissions, role))
+        {
+            return Err(format!("tool `{tool}` is not published to role `{role}`"));
         }
         Ok(())
     }

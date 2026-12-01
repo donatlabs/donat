@@ -387,7 +387,10 @@ changed). So:
   `donat auth key --email ci@… --name nightly`). A key is a session the engine
   signed for that row's one role, with an expiry (1–365 days), rotation with a
   grace period, and revocation; it ends when its person's sessions end. Give
-  the service account a role granted exactly what the job needs.
+  the service account a role granted exactly what the job needs. A deploy
+  script that runs on every deploy passes `--if-missing` (a live key of that
+  name is left alone, nothing printed) or `--replace` (the live key is
+  revoked and a new one printed); without either, a second run is refused.
   `donat auth set-password` ends the row's sessions, keys and connections too,
   and a stand that runs it on every `docker compose up` does that to its
   operator at every start — so issue keys for a separate service-account row,
