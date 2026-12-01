@@ -184,6 +184,19 @@ The one exception is the permission-bounds policy, where the stricter of the
 two answers wins — a base that requires unbounded permissions to declare
 themselves must not be loosened by composing on top of it.
 
+A base may be a package with its own MCP tools: `mcp.yaml` from both
+directories is served, the base's tools first, and a tool, table tool or
+upstream published twice is a collision. `context:`, `metrics:`, `preview:`,
+`approvals:` and `journal:` come from one directory only.
+
+`donat test` of the overlay applies each base's migrations first (the
+`migrations` its `donat.test.yaml` names, or `migrations/` beside its
+metadata) and runs the base's `*_test.yaml` against the composition too. An
+overlay whose bases' tests describe them alone — one that adds tenancy, say —
+sets `base_tests: false` in its `donat.test.yaml` and leaves those tests where
+they live. `donat migrate` in production is still run once per directory,
+base first.
+
 ## Isolation is not ownership
 
 The commonest mistake, and one this repository made in its own example.

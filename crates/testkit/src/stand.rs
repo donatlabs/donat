@@ -39,10 +39,14 @@ pub struct StandConfig {
     pub engine_binary: PathBuf,
     /// The engine's own `donat.*` schema (shipped at `/usr/share/donat/migrations`).
     pub engine_migrations_dir: PathBuf,
-    /// The application's schema, applied after the engine's.
-    pub app_migrations_dir: Option<PathBuf>,
+    /// The application's schema, applied after the engine's: each base's
+    /// migrations (`extends.yaml`), base first, then the application's own.
+    pub app_migrations_dirs: Vec<PathBuf>,
     /// The application's metadata directory.
     pub metadata_dir: PathBuf,
+    /// The metadata directories it extends, which decide what it serves as
+    /// much as its own and so are part of what a template is built from.
+    pub base_metadata_dirs: Vec<PathBuf>,
     /// The `default` source name whose Process revisions `migrate` deploys.
     pub source: String,
     /// Admin connection used to create and drop the stand database.
@@ -362,7 +366,10 @@ fn template_name(cfg: &StandConfig, providers_url: &str) -> Result<String> {
         Ok(())
     };
     feed_dir(&cfg.engine_migrations_dir)?;
-    if let Some(dir) = &cfg.app_migrations_dir {
+    for dir in &cfg.app_migrations_dirs {
+        feed_dir(dir)?;
+    }
+    for dir in &cfg.base_metadata_dirs {
         feed_dir(dir)?;
     }
     feed_dir(&cfg.metadata_dir)?;
@@ -489,7 +496,7 @@ fn ensure_template(
             ],
         );
         run_migrate(cfg, &env, &[])?;
-        if let Some(dir) = &cfg.app_migrations_dir {
+        for dir in &cfg.app_migrations_dirs {
             apply_sql_migration_dir(&db_url, dir)?;
         }
         run_migrate(

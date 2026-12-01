@@ -32,10 +32,33 @@ pub struct AppTestConfig {
     /// the provider stub's base URL.
     #[serde(default)]
     pub engine_env: BTreeMap<String, String>,
+    /// Whether the tests beside the metadata this application extends run
+    /// too, against the composition. On unless a base's tests describe it
+    /// alone (an overlay that adds tenancy, say) and are run where it lives.
+    #[serde(default = "default_base_tests")]
+    pub base_tests: bool,
+    /// The metadata directories `metadata` extends (`extends.yaml`, followed
+    /// through the bases' own), in the order they compose: a base before
+    /// whatever extends it. Found, never written.
+    #[serde(skip)]
+    pub bases: Vec<Base>,
+}
+
+/// One directory the application's metadata extends, and the migrations that
+/// create its tables: the `migrations` its own `donat.test.yaml` names, or the
+/// `migrations/` beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Base {
+    pub metadata: PathBuf,
+    pub migrations: Option<PathBuf>,
 }
 
 fn default_metadata() -> PathBuf {
     PathBuf::from("metadata")
+}
+
+fn default_base_tests() -> bool {
+    true
 }
 
 fn default_source() -> String {
@@ -52,6 +75,71 @@ impl AppTestConfig {
             serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.metadata = app_dir.join(&cfg.metadata);
         cfg.migrations = cfg.migrations.as_ref().map(|m| app_dir.join(m));
+        cfg.bases = bases(&cfg.metadata)?;
         Ok(cfg)
     }
+}
+
+#[derive(Deserialize)]
+struct ExtendsFile {
+    #[serde(default)]
+    extends: Vec<ExtendsEntry>,
+}
+
+#[derive(Deserialize)]
+struct ExtendsEntry {
+    path: PathBuf,
+}
+
+/// Every directory `metadata_dir` extends, depth first, a base before what
+/// extends it, each once.
+pub fn bases(metadata_dir: &Path) -> Result<Vec<Base>> {
+    let mut found = Vec::new();
+    let mut seen = Vec::new();
+    walk_bases(metadata_dir, &mut found, &mut seen)?;
+    Ok(found)
+}
+
+fn walk_bases(dir: &Path, found: &mut Vec<Base>, seen: &mut Vec<PathBuf>) -> Result<()> {
+    let path = dir.join("extends.yaml");
+    if !path.exists() {
+        return Ok(());
+    }
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let file: ExtendsFile =
+        serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    for entry in file.extends {
+        let base = dir.join(&entry.path);
+        let canonical = base.canonicalize().unwrap_or_else(|_| base.clone());
+        if seen.contains(&canonical) {
+            continue;
+        }
+        seen.push(canonical);
+        walk_bases(&base, found, seen)?;
+        found.push(Base {
+            migrations: base_migrations(&base)?,
+            metadata: base,
+        });
+    }
+    Ok(())
+}
+
+/// A base's migrations: what its application's `donat.test.yaml` names, or
+/// the `migrations/` beside its metadata directory, or none.
+fn base_migrations(metadata: &Path) -> Result<Option<PathBuf>> {
+    let Some(app_dir) = metadata.parent() else {
+        return Ok(None);
+    };
+    if app_dir.join(FILE_NAME).exists() {
+        let text = std::fs::read_to_string(app_dir.join(FILE_NAME))
+            .with_context(|| format!("reading {}", app_dir.join(FILE_NAME).display()))?;
+        let cfg: AppTestConfig = serde_yaml::from_str(&text)
+            .with_context(|| format!("parsing {}", app_dir.join(FILE_NAME).display()))?;
+        if app_dir.join(&cfg.metadata).canonicalize().ok() == metadata.canonicalize().ok() {
+            return Ok(cfg.migrations.map(|m| app_dir.join(m)));
+        }
+    }
+    let beside = app_dir.join("migrations");
+    Ok(beside.is_dir().then_some(beside))
 }

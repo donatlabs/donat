@@ -194,7 +194,13 @@ pub fn load_test_file(path: &Path) -> Result<TestFile> {
 /// case is its own stand, so cases run in parallel across files and within
 /// them, `jobs` at a time; the report keeps discovery order.
 pub fn run_all(app: &AppTestConfig, run: &RunConfig) -> Result<Report> {
-    let files = discover(&app.metadata)?;
+    // A package's tests beside its metadata run against the composition that
+    // extends it, base first: what it promises must still hold on top.
+    let mut files = Vec::new();
+    for base in app.bases.iter().filter(|_| app.base_tests) {
+        files.extend(discover(&base.metadata)?);
+    }
+    files.extend(discover(&app.metadata)?);
     let mut jobs = Vec::new();
     let mut report = Report::default();
     let mut parsed_files = Vec::new();
@@ -345,8 +351,14 @@ fn run_case(
         name: stem.to_string(),
         engine_binary: run.engine_binary.clone(),
         engine_migrations_dir: run.engine_migrations_dir.clone(),
-        app_migrations_dir: app.migrations.clone(),
+        app_migrations_dirs: app
+            .bases
+            .iter()
+            .filter_map(|base| base.migrations.clone())
+            .chain(app.migrations.clone())
+            .collect(),
         metadata_dir: app.metadata.clone(),
+        base_metadata_dirs: app.bases.iter().map(|base| base.metadata.clone()).collect(),
         source: app.source.clone(),
         admin_database_url: run.admin_database_url.clone(),
         log_dir: run.log_dir.clone(),

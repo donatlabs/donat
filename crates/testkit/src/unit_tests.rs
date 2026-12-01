@@ -624,3 +624,70 @@ fn a_held_await_waits_for_as_many_parked_requests_as_it_counts() {
     assert!(first.join().unwrap().unwrap().status().is_success());
     assert!(second.join().unwrap().unwrap().status().is_success());
 }
+
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+
+/// `donat test` of an overlay runs its bases' tests and applies their
+/// migrations first: what a package promises must still hold on top of it.
+#[test]
+fn an_overlay_brings_its_bases_tests_and_migrations() {
+    let root = std::env::temp_dir().join(format!(
+        "donat_testkit_bases_{}_{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    // core <- billing (its own donat.test.yaml names its migrations) <- app
+    write("core/metadata/version.yaml", "version: 3\n");
+    write("core/migrations/V1__core.sql", "create table core ();\n");
+    write("core/metadata/core_test.yaml", "tests: []\n");
+    write("billing/donat.test.yaml", "migrations: schema\n");
+    write(
+        "billing/schema/V2__billing.sql",
+        "create table billing ();\n",
+    );
+    write(
+        "billing/metadata/extends.yaml",
+        "extends:\n  - path: ../../core/metadata\n",
+    );
+    write("billing/metadata/billing_test.yaml", "tests: []\n");
+    write(
+        "app/metadata/extends.yaml",
+        "extends:\n  - path: ../../billing/metadata\n  - path: ../../core/metadata\n",
+    );
+    write("app/donat.test.yaml", "migrations: migrations\n");
+    let app = crate::config::AppTestConfig::load(&root.join("app")).unwrap();
+    let names: Vec<_> = app
+        .bases
+        .iter()
+        .map(|base| {
+            (
+                base.metadata.strip_prefix(&root).unwrap().to_path_buf(),
+                base.migrations
+                    .as_ref()
+                    .map(|m| m.strip_prefix(&root).unwrap().to_path_buf()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (
+                PathBuf::from("app/metadata/../../billing/metadata/../../core/metadata"),
+                Some(PathBuf::from(
+                    "app/metadata/../../billing/metadata/../../core/migrations"
+                ))
+            ),
+            (
+                PathBuf::from("app/metadata/../../billing/metadata"),
+                Some(PathBuf::from("app/metadata/../../billing/schema"))
+            ),
+        ],
+        "core once, before billing; each with its own migrations"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
