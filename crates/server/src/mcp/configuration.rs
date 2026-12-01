@@ -13,7 +13,7 @@ use donat_schema::Session;
 use serde_json::{Value as Json, json};
 
 use super::{tool_arguments, tool_err, tool_ok};
-use crate::config_store::{Editing, draft, verbs};
+use crate::config_store::{Editing, draft, secret, verbs};
 use crate::state::SharedState;
 
 pub(crate) const LIST: &str = "config_list_documents";
@@ -30,8 +30,11 @@ pub(crate) const RELEASES: &str = "config_releases";
 pub(crate) const REPUBLISH: &str = "config_republish";
 pub(crate) const CREATE_TABLE: &str = "config_create_table";
 pub(crate) const ADD_COLUMN: &str = "config_add_column";
+pub(crate) const SET_SECRET: &str = "config_set_secret";
+pub(crate) const SECRETS: &str = "config_secrets";
+pub(crate) const DELETE_SECRET: &str = "config_delete_secret";
 
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 17] = [
     LIST,
     READ,
     WRITE,
@@ -46,6 +49,9 @@ const NAMES: [&str; 14] = [
     REPUBLISH,
     CREATE_TABLE,
     ADD_COLUMN,
+    SET_SECRET,
+    SECRETS,
+    DELETE_SECRET,
 ];
 
 /// The tools, for a role the current release names as an editor; none for
@@ -228,6 +234,40 @@ fn defs() -> Vec<Json> {
                     "column": column_schema()
                 },
                 "required": ["source", "table", "column"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": SET_SECRET,
+            "title": "Keep a secret",
+            "annotations": annotations("Keep a secret", false, false),
+            "description": "Keep a secret — an API key, a token, a password — as the value of a variable a declaration reads (`value_from_env: APP_STRIPE_KEY`, `from_env: …`). It is sealed, takes effect on every serving process within half a minute, and no configuration tool shows it again: config_secrets lists only names (a declaration that sends the variable somewhere sends it there, as with any environment variable). Ask the person for the value; never invent one, and never repeat it back. A variable the deployment's environment sets is changed there, not here. Returns {\"kept\": variable}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "variable": { "type": "string", "description": "Upper-case letters, digits and `_`, e.g. APP_STRIPE_KEY." },
+                    "value": { "type": "string" }
+                },
+                "required": ["variable", "value"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": SECRETS,
+            "title": "The kept secrets",
+            "annotations": annotations("The kept secrets", true, false),
+            "description": "The secrets kept for this deployment, by variable, with who wrote each and when — never a value. Returns {\"secrets\": [{\"variable\", \"updated_by\", \"updated_at\"}]}.",
+            "inputSchema": empty,
+        }),
+        json!({
+            "name": DELETE_SECRET,
+            "title": "Stop keeping a secret",
+            "annotations": annotations("Stop keeping a secret", false, true),
+            "description": "Stop keeping a secret: a declaration that reads its variable no longer gets a value from it. Returns {\"deleted\": true | false}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "variable": { "type": "string" } },
+                "required": ["variable"],
                 "additionalProperties": false
             },
         }),
@@ -485,6 +525,49 @@ async fn answer(
                 verbs::add_column(documents, source, table, &column)
             })
             .await
+        }
+        SET_SECRET => {
+            let args = tool_arguments(params, &["variable", "value"])?;
+            let variable = text(&args, "variable")?;
+            let value = text(&args, "value")?;
+            let prefix = std::env::var(crate::metadata_env::VARIABLE).ok();
+            if let Some(refusal) = secret::variable_refusal(
+                variable,
+                prefix.as_deref(),
+                std::env::var_os(variable).is_some(),
+            ) {
+                return Err(refusal);
+            }
+            if value.is_empty() || value.len() > secret::MAX_VALUE_BYTES {
+                return Err(format!(
+                    "a secret's value is 1 to {} bytes",
+                    secret::MAX_VALUE_BYTES
+                ));
+            }
+            let key = crate::credentials::SealingKey::from_env().map_err(|_| {
+                "this deployment has no DONAT_CREDENTIAL_KEY, so a secret cannot be kept sealed; it is set where the deployment is configured".to_string()
+            })?;
+            secret::put(url, &key, variable, value, &actor(session))
+                .await
+                .map_err(failed)?;
+            // This process holds it at once; the others on their next look.
+            secret::hold_one(variable, value.to_string());
+            Ok(json!({ "kept": variable }))
+        }
+        SECRETS => {
+            tool_arguments(params, &[])?;
+            Ok(json!({ "secrets": secret::list(url).await.map_err(failed)? }))
+        }
+        DELETE_SECRET => {
+            let args = tool_arguments(params, &["variable"])?;
+            let variable = text(&args, "variable")?;
+            let deleted = secret::delete(url, variable, &actor(session))
+                .await
+                .map_err(failed)?;
+            if deleted {
+                secret::let_go(variable);
+            }
+            Ok(json!({ "deleted": deleted }))
         }
         PUBLISH => {
             tool_arguments(params, &[])?;

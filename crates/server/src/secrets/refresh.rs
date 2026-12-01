@@ -119,6 +119,14 @@ impl Store {
         true
     }
 
+    /// Let go of `name`: a secret the editors no longer keep. Reads fall
+    /// back to the environment.
+    pub(crate) fn forget(&self, name: &str) {
+        if self.write().remove(name).is_some() {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, Held>> {
         self.values
             .read()

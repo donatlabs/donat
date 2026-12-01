@@ -4066,6 +4066,7 @@ mod tests {
             "config_editors",
             "config_publish",
             "config_schema",
+            "config_secrets",
             "config_store",
             "connector_person_accounts",
             "connectors",

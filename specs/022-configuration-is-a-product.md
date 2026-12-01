@@ -282,7 +282,23 @@ projects that already have them.
    rewrite the table (`gen_random_uuid()`) is not added. Originally: `columns` and friends, the plan, confirmations, data
    changes.
 5. **Panel.** Configuration screens from the Donat design system blocks.
-6. **Secrets and sources.** `value_from_secret`, adding a database and a
+6. **Secrets and sources.** *Secrets built (branch `feature/config-secrets`):
+   `config_set_secret {variable, value}` keeps a value sealed under
+   `DONAT_CREDENTIAL_KEY` (bound to the variable's name) in
+   `donat_config.secret`; every process serving from the database opens
+   the kept secrets on each look and holds them where credentials read at
+   the moment of use look first (`secrets::current`), so a declaration reads
+   one as it reads the environment (`value_from_env: APP_STRIPE_KEY`) — no
+   `value_from_secret` key was needed. Never returned (`config_secrets`
+   lists names), never a `DONAT_` variable, never one the environment sets,
+   within `DONAT_METADATA_ENV_PREFIX` when that is set. What is read once at
+   start-up (a database URL, an OAuth2 client identity) takes a restart.
+   What the environment sets stays the environment's on every process (a
+   kept secret it also sets is not used, and said); a secret let go on one
+   process is let go on every other at its next look. Rotating
+   `DONAT_CREDENTIAL_KEY` strands the kept secrets (each is said and left
+   out): they are written again under the new key. Not yet: adding a
+   database or a connector from the panel.* `value_from_secret`, adding a database and a
    connector from the panel.
 7. **Files, for those who have them.** *Import and export built (branch
    `feature/config-import-export`): `donat config import --metadata-dir

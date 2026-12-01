@@ -35,6 +35,10 @@ async fn run(state: SharedState, database_url: String, shutdown: CancellationTok
     // The release this process could not serve, once said on the release: it
     // is tried again on every look, and said again only if it changes.
     let mut unserved: Option<i64> = None;
+    // The kept secrets this process holds, and those it could not open,
+    // said once each.
+    let mut unopened: Vec<String> = Vec::new();
+    let mut shadowed: Vec<String> = Vec::new();
     loop {
         if listener.is_none() {
             match listen(&database_url, CURRENT_CHANNEL).await {
@@ -44,6 +48,7 @@ async fn run(state: SharedState, database_url: String, shutdown: CancellationTok
                 }
             }
         }
+        hold_secrets(&database_url, &mut unopened, &mut shadowed).await;
         if let Err(error) = follow_once(&state, &database_url, &mut unserved).await {
             tracing::warn!(error = %format!("{error:#}"), "could not read the current release");
         }
@@ -57,6 +62,34 @@ async fn run(state: SharedState, database_url: String, shutdown: CancellationTok
             still = heard => if !still { listener = None; },
             more = crate::shutdown::idle(LOOK_AGAIN, &shutdown) => if !more { return; },
             _ = shutdown.cancelled() => return,
+        }
+    }
+}
+
+/// Hold the secrets the editors keep, opened, where every credential read at
+/// the moment of use looks first. Nothing to do without a sealing key.
+async fn hold_secrets(database_url: &str, unopened: &mut Vec<String>, shadowed: &mut Vec<String>) {
+    let Ok(key) = crate::credentials::SealingKey::from_env() else {
+        return;
+    };
+    match super::secret::open_all(database_url, &key).await {
+        Ok((opened, failed)) => {
+            for variable in &failed {
+                if !unopened.contains(variable) {
+                    tracing::error!(%variable, "a kept secret did not open under DONAT_CREDENTIAL_KEY; it is not used");
+                }
+            }
+            *unopened = failed;
+            let now = super::secret::hold(opened);
+            for variable in &now {
+                if !shadowed.contains(variable) {
+                    tracing::warn!(%variable, "a kept secret is set by the environment too; the environment's value is used");
+                }
+            }
+            *shadowed = now;
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "could not read the kept secrets")
         }
     }
 }
