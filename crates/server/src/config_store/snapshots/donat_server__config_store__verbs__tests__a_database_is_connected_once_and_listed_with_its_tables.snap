@@ -1,0 +1,18 @@
+---
+source: crates/server/src/config_store/verbs.rs
+expression: "edits[0].after"
+---
+- name: default
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: DONAT_DATABASE_URL
+  tables: '!include default/tables/tables.yaml'
+- name: crm
+  kind: postgres
+  configuration:
+    connection_info:
+      database_url:
+        from_env: APP_CRM_DATABASE_URL
+  tables: '!include crm/tables/tables.yaml'

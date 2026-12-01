@@ -552,6 +552,109 @@ pub fn add_index(
     }])
 }
 
+/// Connect another Postgres database as source `name`, its address read from
+/// `url_variable` (a variable the deployment sets, or a secret the editors
+/// keep): its entry in `databases/databases.yaml` and an empty tables list.
+/// It is only read until a table there is granted more than reads.
+pub fn add_source(
+    documents: &BTreeMap<String, String>,
+    name: &str,
+    url_variable: &str,
+) -> Result<Vec<Edit>, String> {
+    if !super::is_role_name(name) {
+        return Err(format!(
+            "`{name}` is not a source name: lower-case letters, digits and `_`, starting with a letter"
+        ));
+    }
+    if super::secret::variable_refusal(url_variable, None, false)
+        .is_some_and(|refusal| !refusal.contains("engine's own"))
+    {
+        return Err(format!(
+            "`{url_variable}` is not a variable name: upper-case letters, digits and `_`, starting with a letter"
+        ));
+    }
+    let path = "databases/databases.yaml";
+    let Some(text) = documents.get(path) else {
+        return Err(format!("the configuration has no `{path}`"));
+    };
+    let mut list = parse(path, text)?;
+    let Some(sources) = list.as_sequence_mut() else {
+        return Err(format!("`{path}` is not a list of databases"));
+    };
+    if sources
+        .iter()
+        .any(|source| source.get("name").and_then(Value::as_str) == Some(name))
+    {
+        return Err(format!("the configuration already has a source `{name}`"));
+    }
+    let entry: Value = serde_yaml::from_str(&format!(
+        "name: {name}\nkind: postgres\nconfiguration:\n  connection_info:\n    database_url:\n      from_env: {url_variable}\ntables: \"!include {name}/tables/tables.yaml\"\n"
+    ))
+    .map_err(|error| error.to_string())?;
+    sources.push(entry);
+    let tables = tables_path(name);
+    let mut edits = vec![Edit {
+        path: path.to_string(),
+        before: Some(text.clone()),
+        after: render(&list),
+    }];
+    if !documents.contains_key(&tables) {
+        edits.push(Edit {
+            path: tables,
+            before: None,
+            after: "[]\n".to_string(),
+        });
+    }
+    Ok(edits)
+}
+
+/// The tables each source declares, as `config_tables` lists them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SourceTables {
+    pub source: String,
+    pub tables: Vec<DeclaredTable>,
+}
+
+/// One table of a source: owned (its columns declared) or tracked.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeclaredTable {
+    pub table: String,
+    pub owned: bool,
+    pub columns: Vec<String>,
+}
+
+/// Every source of the draft and the tables it declares.
+pub fn list_tables(documents: &BTreeMap<String, String>) -> Result<Vec<SourceTables>, String> {
+    let mut out = Vec::new();
+    for source in sources(documents) {
+        let mut tables = Vec::new();
+        for ((schema, name), at) in declared(documents, &source)? {
+            let document = parse(&at.path, &documents[&at.path])?;
+            let entry = match at.index {
+                Some(index) => document[index].clone(),
+                None => document,
+            };
+            let columns: Vec<String> = entry
+                .get("columns")
+                .and_then(Value::as_sequence)
+                .map(|columns| {
+                    columns
+                        .iter()
+                        .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            tables.push(DeclaredTable {
+                table: format!("{schema}.{name}"),
+                owned: !columns.is_empty(),
+                columns,
+            });
+        }
+        out.push(SourceTables { source, tables });
+    }
+    Ok(out)
+}
+
 /// Make `editors` the roles that edit the configuration: `configuration.yaml`
 /// with its `editors` replaced and whatever else it says kept. The list is
 /// never empty — a configuration nobody may edit is one nobody can fix.
@@ -795,6 +898,33 @@ mod tests {
                 .unwrap_err()
                 .contains("no column `nope`")
         );
+    }
+
+    #[test]
+    fn a_database_is_connected_once_and_listed_with_its_tables() {
+        let edits = add_source(&draft(), "crm", "APP_CRM_DATABASE_URL").unwrap();
+        insta::assert_snapshot!(edits[0].after);
+        assert_eq!(edits[1].path, "databases/crm/tables/tables.yaml");
+        let documents = applied(draft(), &edits);
+        assert!(
+            add_source(&documents, "crm", "APP_X")
+                .unwrap_err()
+                .contains("already has a source")
+        );
+        assert!(
+            add_source(&documents, "Bad", "APP_X")
+                .unwrap_err()
+                .contains("not a source name")
+        );
+        let documents = applied(
+            documents.clone(),
+            &add_table(&documents, "crm", "public", "accounts").unwrap(),
+        );
+        let listed = list_tables(&documents).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].source, "crm");
+        assert_eq!(listed[0].tables[0].table, "public.accounts");
+        assert!(!listed[0].tables[0].owned);
     }
 
     #[test]

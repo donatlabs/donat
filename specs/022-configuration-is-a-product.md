@@ -311,8 +311,14 @@ projects that already have them.
    kept secret it also sets is not used, and said); a secret let go on one
    process is let go on every other at its next look. Rotating
    `DONAT_CREDENTIAL_KEY` strands the kept secrets (each is said and left
-   out): they are written again under the new key. Not yet: adding a
-   database or a connector from the panel.* `value_from_secret`, adding a database and a
+   out): they are written again under the new key. Sources built (branch `feature/config-sources`): `config_add_source
+   {name, url_variable}` connects another Postgres database whose address is
+   a variable — a kept secret — and `config_tables` lists every source's
+   tables; serving and the applier resolve a source's address through
+   `secrets::current`, and the applier deploys processes and event triggers
+   only in a source that needs the engine's schema, so a database that is
+   only read gets nothing installed. Not yet: connectors from the tools, and
+   panel screens for tables, secrets and sources.* `value_from_secret`, adding a database and a
    connector from the panel.
 7. **Files, for those who have them.** *Import and export built (branch
    `feature/config-import-export`): `donat config import --metadata-dir

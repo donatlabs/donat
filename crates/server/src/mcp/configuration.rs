@@ -34,8 +34,10 @@ pub(crate) const SET_SECRET: &str = "config_set_secret";
 pub(crate) const SECRETS: &str = "config_secrets";
 pub(crate) const DELETE_SECRET: &str = "config_delete_secret";
 pub(crate) const ADD_INDEX: &str = "config_add_index";
+pub(crate) const ADD_SOURCE: &str = "config_add_source";
+pub(crate) const TABLES: &str = "config_tables";
 
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 20] = [
     LIST,
     READ,
     WRITE,
@@ -54,6 +56,8 @@ const NAMES: [&str; 18] = [
     SECRETS,
     DELETE_SECRET,
     ADD_INDEX,
+    ADD_SOURCE,
+    TABLES,
 ];
 
 /// The tools, for a role the current release names as an editor; none for
@@ -276,6 +280,40 @@ fn defs() -> Vec<Json> {
             },
         }),
         add_index_def(),
+    ]
+    .into_iter()
+    .chain(source_defs())
+    .collect::<Vec<_>>()
+}
+
+fn source_defs() -> Vec<Json> {
+    let annotations = |title: &str, read_only: bool| {
+        json!({ "title": title, "readOnlyHint": read_only, "destructiveHint": false,
+                "idempotentHint": true, "openWorldHint": false })
+    };
+    vec![
+        json!({
+            "name": ADD_SOURCE,
+            "title": "Connect a database",
+            "annotations": annotations("Connect a database", false),
+            "description": "Connect another Postgres database to this deployment, in the draft, as a source its tables can be tracked from (config_add_table) and read by roles (config_grant_select). Its address is read from a variable: keep the address as a secret first (config_set_secret, e.g. APP_CRM_DATABASE_URL = postgresql://…), then name that variable here. Nothing is installed in that database while it is only read. Returns {\"edits\": [...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The source's name: lower-case letters, digits and `_`." },
+                    "url_variable": { "type": "string", "description": "The variable holding the database's address." }
+                },
+                "required": ["name", "url_variable"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": TABLES,
+            "title": "The configuration's tables",
+            "annotations": annotations("The configuration's tables", true),
+            "description": "Every database (source) of the configuration draft and the tables it declares: `owned` tables have their columns declared (the applier creates and changes them), the others are tracked and their shape is the database's. Returns {\"sources\": [{\"source\", \"tables\": [{\"table\", \"owned\", \"columns\"}]}]}.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+        }),
     ]
 }
 
@@ -663,6 +701,19 @@ async fn answer(
                 verbs::add_index(documents, source, table, &columns)
             })
             .await
+        }
+        ADD_SOURCE => {
+            let args = tool_arguments(params, &["name", "url_variable"])?;
+            let (name, variable) = (text(&args, "name")?, text(&args, "url_variable")?);
+            edit(url, session, |documents| {
+                verbs::add_source(documents, name, variable)
+            })
+            .await
+        }
+        TABLES => {
+            tool_arguments(params, &[])?;
+            let documents = draft::read_all(url).await.map_err(failed)?;
+            Ok(json!({ "sources": verbs::list_tables(&documents)? }))
         }
         PUBLISH => {
             tool_arguments(params, &[])?;

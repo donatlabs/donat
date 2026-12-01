@@ -372,6 +372,18 @@ async fn run_apply_command(args: &Args, apply: &ApplyArgs) -> anyhow::Result<()>
         if !apply.once && listener.is_none() {
             listener = Some(config_store::listen(&database_url, draft::QUEUED_CHANNEL).await?);
         }
+        // The secrets the editors keep, as the serving processes hold them:
+        // a release may read one (a connected database's address).
+        if let Ok(key) = donat_server::credentials::SealingKey::from_env() {
+            match config_store::secret::open_all(&database_url, &key).await {
+                Ok((opened, _)) => {
+                    config_store::secret::hold(opened);
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "could not read the kept secrets")
+                }
+            }
+        }
         let mut retry = None;
         while let Some((number, documents)) = applier::queued(&database_url).await? {
             match check_and_deploy(args, &database_url, number, &documents).await {
@@ -531,7 +543,8 @@ async fn check_release(
             args,
             dir.path().to_path_buf(),
             Some(&source.name),
-            &|name| std::env::var(name),
+            // A database the editors connected is named by a kept secret.
+            &|name| donat_server::secrets::current(name).ok_or(std::env::VarError::NotPresent),
         )
         .map_err(|error| Verdict::Refuse(format!("source `{}`: {error:#}", source.name)))?;
         sources.push(selection);
@@ -614,6 +627,19 @@ async fn check_release(
 /// its processes and the triggers its event triggers read from.
 async fn deploy_release(release: &CheckedRelease) -> Result<(), String> {
     for selection in &release.sources {
+        // A database the deployment only reads has none of the engine's
+        // schema, and nothing is deployed in it.
+        let needs_engine = release
+            .metadata
+            .sources
+            .iter()
+            .find(|source| source.name == selection.source_name)
+            .is_some_and(|source| {
+                processes::engine_schema_need(&release.metadata, source).is_some()
+            });
+        if !needs_engine {
+            continue;
+        }
         let deployed = async {
             let deployment = validate::compile_source_process_deployment(
                 &selection.database_url,
