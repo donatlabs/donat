@@ -1,14 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
-import { SidebarMenu, SidebarProvider } from '@/components/ui/sidebar';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { AssistantOnboardingItem } from './assistant-onboarding';
+import { OnboardYourAgent } from './assistant-onboarding';
+import { GUIDE_URL } from './starter-prompts';
 import { json, stubEngine, type Answer } from '../test-engine';
 
+// The role's agent tools: the button is drawn only for a role given some.
+const agentTools = vi.hoisted(() => ({ value: new Set<string>(['call_totals']) }));
+vi.mock('./agent', () => ({
+  useAgentTools: () => ({ status: 'ready', tools: agentTools.value, retry: () => {} }),
+}));
+
 /**
- * The sidebar's assistant step: shown until the person's assistant has made
- * its first request, and never where no assistant can sign in.
+ * The header's "Onboard your agent": one click copies a prompt that sends the
+ * person's assistant to the onboarding instruction and names this
+ * deployment's MCP address; it is not drawn where no assistant can sign in.
  */
 
 const SERVED = {
@@ -21,54 +28,58 @@ function show(routes: Record<string, Answer>) {
   render(
     <TooltipProvider>
       <MemoryRouter>
-        <SidebarProvider>
-          <SidebarMenu>
-            <AssistantOnboardingItem />
-          </SidebarMenu>
-        </SidebarProvider>
+        <OnboardYourAgent />
       </MemoryRouter>
     </TooltipProvider>,
   );
 }
 
-const application = (lastUsedAt: string | null) => ({
-  id: 'a1',
-  client_name: 'Claude',
-  redirect_address: 'https://claude.ai',
-  connected_at: '2026-11-30T10:00:00Z',
-  last_used_at: lastUsedAt,
-});
-
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('the assistant step in the sidebar', () => {
-  it('asks the person to connect an assistant when none is connected', async () => {
-    show({ ...SERVED, 'GET /auth/applications': () => json({ applications: [] }) });
-    const link = await screen.findByTestId('assistant-onboarding-connect');
-    expect(link.textContent).toBe('Connect your AI assistant');
-    expect(link.getAttribute('href')).toBe('/settings/assistants');
+describe('Onboard your agent', () => {
+  it('copies the onboarding prompt with this deployment’s MCP address, and shows the assistants it is for', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    show(SERVED);
+    const group = await screen.findByTestId('onboard-your-agent');
+    expect(group.textContent).toContain('Onboard your agent');
+    for (const id of ['claude', 'chatgpt', 'gemini']) expect(screen.getByTestId(`onboard-mark-${id}`)).toBeTruthy();
+    fireEvent.click(screen.getByTestId('onboard-copy-prompt'));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const prompt = (writeText.mock.calls[0] as unknown as [string])[0];
+    expect(prompt).toContain(`Read ${GUIDE_URL} and follow it.`);
+    expect(prompt).toContain('https://app.example.com/mcp');
+    await waitFor(() => expect(screen.getByTestId('onboard-copy-prompt').querySelector('.lucide-check')).not.toBeNull());
   });
 
-  it('asks for a first question when one is connected and has asked nothing', async () => {
-    show({ ...SERVED, 'GET /auth/applications': () => json({ applications: [application(null)] }) });
-    const link = await screen.findByTestId('assistant-onboarding-try');
-    expect(link.getAttribute('href')).toBe('/settings/assistants#prompts');
+  it('opens a menu: the prompt already typed in Claude and ChatGPT, Claude Code’s command, and every other client', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    show(SERVED);
+    fireEvent.click(await screen.findByTestId('onboard-your-agent-menu'));
+    const claude = await screen.findByTestId('onboard-open-claude');
+    const href = claude.getAttribute('href') ?? '';
+    expect(href.startsWith('https://claude.ai/new?q=')).toBe(true);
+    expect(decodeURIComponent(href.split('?q=')[1])).toContain('https://app.example.com/mcp');
+    expect(screen.getByTestId('onboard-open-chatgpt').getAttribute('href')).toMatch(/^https:\/\/chatgpt\.com\/\?q=/);
+    expect(screen.getByTestId('onboard-all-clients').getAttribute('href')).toBe('/agent/connect');
+    fireEvent.click(screen.getByTestId('onboard-claude-code'));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('claude mcp add --transport http donat https://app.example.com/mcp'));
   });
 
-  it('is gone once an assistant has made a request', async () => {
-    const answered = vi.fn(() => json({ applications: [application('2026-11-30T11:00:00Z')] }));
-    show({ ...SERVED, 'GET /auth/applications': answered });
-    await waitFor(() => expect(answered).toHaveBeenCalled());
-    expect(screen.queryByTestId(/assistant-onboarding/)).toBeNull();
-  });
-
-  it('offers nothing where no assistant can sign in, and does not ask for applications', async () => {
-    const asked = vi.fn(() => json({ applications: [] }));
-    show({ 'GET /auth/applications': asked });
+  it('is not drawn for a role given no agent tools', async () => {
+    agentTools.value = new Set();
+    show(SERVED);
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(screen.queryByTestId(/assistant-onboarding/)).toBeNull();
-    expect(asked).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('onboard-your-agent')).toBeNull();
+    agentTools.value = new Set(['call_totals']);
+  });
+
+  it('is not drawn where no assistant can sign in', async () => {
+    show({});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByTestId('onboard-your-agent')).toBeNull();
   });
 });

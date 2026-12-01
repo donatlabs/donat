@@ -114,7 +114,7 @@ export function AssistantsSettingsScreen(): ReactElement {
 function StartWithAPrompt(): ReactElement {
   const { hash } = useLocation();
   const card = useRef<HTMLDivElement>(null);
-  // The sidebar's "Ask your assistant something" opens this card.
+  // A link to `#prompts` opens this card.
   useEffect(() => {
     if (hash === '#prompts') card.current?.scrollIntoView({ block: 'start' });
   }, [hash]);

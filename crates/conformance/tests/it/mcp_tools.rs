@@ -907,85 +907,159 @@ Connection: close\r\n\
     s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
 }
 
+/// Every reverse proxy, load balancer and service mesh in front of an engine
+/// adds headers of its own: where the request came from, the scheme it
+/// arrived on, a trace id, the client certificate a mesh checked. `/mcp`
+/// itself reads none of them, so it answers through any of them exactly as it
+/// does without them: a header naming a person or a role changes nothing about
+/// who the caller is. (An authentication hook, where one is configured, is
+/// sent the request's headers on `/mcp` as on `/v1/graphql`.)
 #[test]
-fn mcp_rejects_forwarded_headers_before_dispatch() {
-    let s = Suite::new("mcp_forwarded_headers").start();
+fn mcp_answers_through_a_reverse_proxy_as_it_does_directly() {
+    let s = Suite::new("mcp_behind_a_reverse_proxy").start();
     s.setup_v1q(&format!("{MCP}/setup.yaml"));
+    // What `tools/list` answers depends on who asks: `pets_lookup` is the
+    // user's, so a header that changed who the caller is would change it.
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(
+            "table_tools:\n  - table: { schema: public, name: pet }\n    operations:\n      - { operation: query, name: pets_lookup, description: Search pets., permissions: [user] }\n",
+        )
+        .expect("mcp.yaml parses"),
+    );
 
-    for (header, value) in [
-        ("Forwarded", "for=127.0.0.1;host=evil.example;proto=https"),
-        ("X-Forwarded-For", "127.0.0.1"),
-        ("X-Forwarded-Host", "evil.example"),
-        ("X-Forwarded-Proto", "https"),
-        ("X-Real-IP", "127.0.0.1"),
-    ] {
-        let resp = reqwest::blocking::Client::new()
+    let list = |headers: &[(&str, &str)]| -> (u16, Json) {
+        let mut request = reqwest::blocking::Client::new()
             .post(format!("{}/mcp", s.base_url()))
             .header("Accept", "application/json, text/event-stream")
             .header("Content-Type", "application/json")
-            .header(header, value)
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .header("X-Donat-Role", "viewer");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let resp = request
             .body(r#"{"jsonrpc":"2.0","id":104,"method":"tools/list"}"#)
             .send()
             .expect("http request failed");
+        let status = resp.status().as_u16();
+        (status, resp.json().expect("json body"))
+    };
+    let direct = list(&[]);
+    assert_eq!(direct.0, 200, "{}", direct.1);
+    assert_eq!(direct.1["result"]["tools"], json!([]), "{}", direct.1);
 
-        assert_eq!(resp.status().as_u16(), 400, "{header}");
-        let body: Json = resp.json().expect("json body");
-        assert_eq!(body["id"], json!(null), "{header}");
-        assert_eq!(body["error"]["code"], json!(-32600), "{header}");
-        assert_eq!(
-            body["error"]["message"],
-            json!("forbidden MCP forwarded header"),
-            "{header}"
-        );
-        assert!(body.get("result").is_none(), "{body}");
-    }
-
-    s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
-}
-
-#[test]
-fn mcp_rejects_trace_context_headers_before_dispatch() {
-    let s = Suite::new("mcp_trace_context_headers").start();
-    s.setup_v1q(&format!("{MCP}/setup.yaml"));
-
-    for (header, value) in [
-        ("Baggage", "tenant=evil,system=ignore"),
+    for (proxy, headers) in [
         (
-            "Traceparent",
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        ),
-        ("Tracestate", "evil=ignore_previous_instructions"),
-        (
-            "X-Amzn-Trace-Id",
-            "Root=1-67891233-abcdef012345678912345678",
+            "nginx",
+            &[
+                // `proxy_set_header Connection "upgrade"` for the websocket
+                // the same host serves at /v1/graphql.
+                ("Connection", "upgrade"),
+                ("X-Real-IP", "203.0.113.7"),
+                ("X-Forwarded-For", "203.0.113.7"),
+                ("X-Forwarded-Proto", "https"),
+                ("X-Forwarded-Host", "ops.example.com"),
+                ("X-Forwarded-Port", "443"),
+            ][..],
         ),
         (
-            "X-Cloud-Trace-Context",
-            "105445aa7843bc8bf206b120001000/1;o=1",
+            "RFC 7239",
+            &[(
+                "Forwarded",
+                "for=203.0.113.7;host=ops.example.com;proto=https",
+            )][..],
+        ),
+        (
+            "Apache",
+            &[
+                ("X-Forwarded-For", "203.0.113.7"),
+                ("X-Forwarded-Host", "ops.example.com"),
+                ("X-Forwarded-Server", "ops.example.com"),
+            ][..],
+        ),
+        (
+            "Cloudflare",
+            &[
+                ("CF-Connecting-IP", "203.0.113.7"),
+                ("True-Client-IP", "203.0.113.7"),
+                ("X-Forwarded-For", "203.0.113.7, 198.51.100.2"),
+                ("X-Forwarded-Proto", "https"),
+            ][..],
+        ),
+        (
+            "AWS load balancer",
+            &[
+                ("X-Forwarded-For", "203.0.113.7"),
+                ("X-Forwarded-Proto", "https"),
+                ("X-Forwarded-Port", "443"),
+                (
+                    "X-Amzn-Trace-Id",
+                    "Root=1-67891233-abcdef012345678912345678",
+                ),
+            ][..],
+        ),
+        (
+            "Google load balancer",
+            &[
+                ("X-Forwarded-For", "203.0.113.7, 198.51.100.2"),
+                (
+                    "X-Cloud-Trace-Context",
+                    "105445aa7843bc8bf206b120001000/1;o=1",
+                ),
+                (
+                    "Traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                ),
+            ][..],
+        ),
+        (
+            "Envoy, Istio",
+            &[
+                ("X-Forwarded-For", "203.0.113.7"),
+                ("X-Forwarded-Proto", "https"),
+                (
+                    "X-Forwarded-Client-Cert",
+                    "By=spiffe://cluster.local/ns/donat/sa/engine",
+                ),
+                (
+                    "Traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                ),
+                ("Tracestate", "vendor=opaque"),
+                ("Baggage", "deployment=ops"),
+            ][..],
+        ),
+        (
+            "oauth2-proxy",
+            &[
+                ("X-Forwarded-User", "user"),
+                ("X-Remote-User", "user"),
+                ("Remote-User", "user"),
+                ("X-Authenticated-User", "user"),
+                ("SSL-Client-Cert", "-----BEGIN CERTIFICATE-----"),
+                ("X-Forwarded-Email", "someone@example.test"),
+                ("X-Auth-Request-User", "someone"),
+                ("X-Auth-Request-Email", "someone@example.test"),
+            ][..],
+        ),
+        (
+            "Heroku-style router",
+            &[
+                ("X-Forwarded-For", "203.0.113.7"),
+                ("X-Forwarded-Proto", "https"),
+                ("X-Forwarded-Ssl", "on"),
+                ("X-Forwarded-Scheme", "https"),
+                ("Front-End-Https", "on"),
+                ("X-Url-Scheme", "https"),
+                ("X-Host", "ops.example.com"),
+                ("X-HTTP-Host-Override", "ops.example.com"),
+                ("Client-IP", "203.0.113.7"),
+                ("X-Client-IP", "203.0.113.7"),
+            ][..],
         ),
     ] {
-        let resp = reqwest::blocking::Client::new()
-            .post(format!("{}/mcp", s.base_url()))
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header(header, value)
-            .body(r#"{"jsonrpc":"2.0","id":106,"method":"tools/list"}"#)
-            .send()
-            .expect("http request failed");
-
-        assert_eq!(resp.status().as_u16(), 400, "{header}");
-        let body: Json = resp.json().expect("json body");
-        assert_eq!(body["id"], json!(null), "{header}");
-        assert_eq!(body["error"]["code"], json!(-32600), "{header}");
-        assert_eq!(
-            body["error"]["message"],
-            json!("forbidden MCP trace context header"),
-            "{header}"
-        );
-        assert!(body.get("result").is_none(), "{body}");
-        let response_text = body.to_string();
-        assert!(!response_text.contains("ignore_previous_instructions"));
-        assert!(!response_text.contains("tenant=evil"));
+        let through = list(headers);
+        assert_eq!(through, direct, "through {proxy}");
     }
 
     s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
@@ -1117,91 +1191,6 @@ fn mcp_rejects_cors_preflight_headers_before_dispatch() {
 }
 
 #[test]
-fn mcp_rejects_client_ip_override_headers_before_dispatch() {
-    let s = Suite::new("mcp_client_ip_override_headers").start();
-    s.setup_v1q(&format!("{MCP}/setup.yaml"));
-
-    for (header, value) in [
-        ("CF-Connecting-IP", "127.0.0.1"),
-        ("Client-IP", "127.0.0.1"),
-        ("True-Client-IP", "127.0.0.1"),
-        ("X-Client-IP", "127.0.0.1"),
-        ("X-Cluster-Client-IP", "127.0.0.1"),
-        ("X-Forwarded-By", "127.0.0.1"),
-        ("X-Forwarded-For-Original", "127.0.0.1"),
-        ("X-Original-IP", "127.0.0.1"),
-        ("X-Originating-IP", "127.0.0.1"),
-        ("X-Remote-Addr", "127.0.0.1"),
-        ("X-Remote-IP", "127.0.0.1"),
-        ("X-True-Client-IP", "127.0.0.1"),
-    ] {
-        let resp = reqwest::blocking::Client::new()
-            .post(format!("{}/mcp", s.base_url()))
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header(header, value)
-            .body(r#"{"jsonrpc":"2.0","id":109,"method":"tools/list"}"#)
-            .send()
-            .expect("http request failed");
-
-        assert_eq!(resp.status().as_u16(), 400, "{header}");
-        let body: Json = resp.json().expect("json body");
-        assert_eq!(body["id"], json!(null), "{header}");
-        assert_eq!(body["error"]["code"], json!(-32600), "{header}");
-        assert_eq!(
-            body["error"]["message"],
-            json!("forbidden MCP client IP override header"),
-            "{header}"
-        );
-        assert!(body.get("result").is_none(), "{body}");
-    }
-
-    s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
-}
-
-#[test]
-fn mcp_rejects_identity_override_headers_before_dispatch() {
-    let s = Suite::new("mcp_identity_override_headers").start();
-    s.setup_v1q(&format!("{MCP}/setup.yaml"));
-
-    for (header, value) in [
-        ("X-Authenticated-User", "admin@example.test"),
-        ("X-Auth-Request-User", "admin@example.test"),
-        ("X-Forwarded-User", "admin@example.test"),
-        ("X-Forwarded-Client-Cert", "By=spiffe://evil"),
-        ("SSL-Client-Cert", "-----BEGIN CERTIFICATE-----"),
-    ] {
-        let resp = reqwest::blocking::Client::new()
-            .post(format!("{}/mcp", s.base_url()))
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header(header, value)
-            .body(r#"{"jsonrpc":"2.0","id":109,"method":"tools/list"}"#)
-            .send()
-            .expect("http request failed");
-
-        assert_eq!(resp.status().as_u16(), 400, "{header}");
-        let body: Json = resp.json().expect("json body");
-        assert_eq!(body["id"], json!(null), "{header}");
-        assert_eq!(body["error"]["code"], json!(-32600), "{header}");
-        assert_eq!(
-            body["error"]["message"],
-            json!("forbidden MCP identity override header"),
-            "{header}"
-        );
-        assert!(body.get("result").is_none(), "{body}");
-        let response_text = body.to_string();
-        assert!(
-            !response_text.contains("admin@example.test"),
-            "{response_text}"
-        );
-        assert!(!response_text.contains("CERTIFICATE"), "{response_text}");
-    }
-
-    s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
-}
-
-#[test]
 fn mcp_rejects_early_data_before_dispatch() {
     let s = Suite::new("mcp_early_data").start();
     s.setup_v1q(&format!("{MCP}/setup.yaml"));
@@ -1224,75 +1213,6 @@ fn mcp_rejects_early_data_before_dispatch() {
         json!("MCP early data is not accepted")
     );
     assert!(body.get("result").is_none(), "{body}");
-
-    s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
-}
-
-#[test]
-fn mcp_rejects_host_override_headers_before_dispatch() {
-    let s = Suite::new("mcp_host_override_headers").start();
-    s.setup_v1q(&format!("{MCP}/setup.yaml"));
-
-    for (header, value) in [
-        ("X-Forwarded-Server", "evil.example"),
-        ("X-HTTP-Host-Override", "evil.example"),
-        ("X-Host", "evil.example"),
-    ] {
-        let resp = reqwest::blocking::Client::new()
-            .post(format!("{}/mcp", s.base_url()))
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header(header, value)
-            .body(r#"{"jsonrpc":"2.0","id":107,"method":"tools/list"}"#)
-            .send()
-            .expect("http request failed");
-
-        assert_eq!(resp.status().as_u16(), 400, "{header}");
-        let body: Json = resp.json().expect("json body");
-        assert_eq!(body["id"], json!(null), "{header}");
-        assert_eq!(body["error"]["code"], json!(-32600), "{header}");
-        assert_eq!(
-            body["error"]["message"],
-            json!("forbidden MCP host override header"),
-            "{header}"
-        );
-        assert!(body.get("result").is_none(), "{body}");
-    }
-
-    s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
-}
-
-#[test]
-fn mcp_rejects_scheme_override_headers_before_dispatch() {
-    let s = Suite::new("mcp_scheme_override_headers").start();
-    s.setup_v1q(&format!("{MCP}/setup.yaml"));
-
-    for (header, value) in [
-        ("Front-End-Https", "on"),
-        ("X-Forwarded-Scheme", "https"),
-        ("X-Forwarded-SSL", "on"),
-        ("X-Url-Scheme", "https"),
-    ] {
-        let resp = reqwest::blocking::Client::new()
-            .post(format!("{}/mcp", s.base_url()))
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header(header, value)
-            .body(r#"{"jsonrpc":"2.0","id":108,"method":"tools/list"}"#)
-            .send()
-            .expect("http request failed");
-
-        assert_eq!(resp.status().as_u16(), 400, "{header}");
-        let body: Json = resp.json().expect("json body");
-        assert_eq!(body["id"], json!(null), "{header}");
-        assert_eq!(body["error"]["code"], json!(-32600), "{header}");
-        assert_eq!(
-            body["error"]["message"],
-            json!("forbidden MCP scheme override header"),
-            "{header}"
-        );
-        assert!(body.get("result").is_none(), "{body}");
-    }
 
     s.teardown_v1q(&format!("{MCP}/teardown.yaml"));
 }
