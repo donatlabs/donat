@@ -554,10 +554,21 @@ fn default_statement_timeout_seconds() -> Option<u64> {
     }
 }
 
+/// A source's pool when its metadata declares no size: sixteen, or the
+/// host's ceiling when that is lower (`pool_ceiling`), so an undeclared pool
+/// is never the one that exceeds what the database role was given.
+pub(crate) fn default_max_connections() -> usize {
+    const DEFAULT: usize = 16;
+    match crate::pool_ceiling::ceiling_from_env(&|name| std::env::var(name).ok()) {
+        Ok(Some(ceiling)) => DEFAULT.min(usize::try_from(ceiling).unwrap_or(DEFAULT)),
+        _ => DEFAULT,
+    }
+}
+
 impl Default for RuntimePoolSettings {
     fn default() -> Self {
         Self {
-            max_connections: 16,
+            max_connections: default_max_connections(),
             pool_timeout_seconds: None,
             statement_timeout_seconds: default_statement_timeout_seconds(),
             verify_connections: true,

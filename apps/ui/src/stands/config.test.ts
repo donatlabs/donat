@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { standFromConfig, standsFromEnv } from './config';
+import { actionVariables, declaredDefinitionOptions, declaredResource, declaredResourceProblem, type DeclaredAction } from './declared';
 import { invitationLink, looksLikeAnAddress } from './people';
+import { fieldMeta } from '../panel/resource-meta';
 
 const DEFAULTS = { graphqlUrl: '/v1/graphql', role: 'admin' };
 
@@ -187,5 +189,361 @@ describe('an address a person form will send', () => {
     for (const notOne of ['dawdaw', '', 'ada@', '@example.test', 'ada@localhost', 'a b@example.test', 'a@b@example.test']) {
       expect(looksLikeAnAddress(notOne), JSON.stringify(notOne)).toBe(false);
     }
+  });
+});
+
+describe('resources a stand declares', () => {
+  it('offers the tables a stand declares, after its people, as data', () => {
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          resources: [
+            {
+              name: 'organizations',
+              table: 'organization',
+              label: { single: 'Organization', plural: 'Organizations' },
+              idType: 'uuid',
+              displayField: 'name',
+              fields: [
+                { name: 'name', label: 'Name', required: true },
+                { name: 'slug', label: 'Address', readonly: true },
+                { name: 'status', label: 'Status', readonly: true },
+              ],
+              list: ['name', 'slug', 'status'],
+              status: { field: 'status', label: 'Status', tones: { serving: 'positive', locked: 'waiting' } },
+            },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name)).toEqual(['users', 'invitations', 'journal', 'keys', 'organizations']);
+    const organizations = stand.resources.at(-1)!;
+    expect(organizations.mapping.table).toBe('organization');
+    expect(organizations.mapping.pkType).toBe('uuid');
+    // What the deployment decides is shown and never sent.
+    expect(organizations.mapping.updatableFields).toEqual(['name']);
+    expect(organizations.mapping.selectFields).toEqual(['id', 'name', 'slug', 'status']);
+    const status = organizations.presentation!.status!;
+    expect(status.of({ status: 'locked' })).toEqual({ label: 'locked', tone: 'waiting' });
+    expect(status.of({ status: 'deleted' })).toEqual({ label: 'deleted', tone: 'neutral' });
+    expect(status.options!.map((o) => o.label)).toEqual(['serving', 'locked']);
+  });
+
+  it('leaves out a declaration that does not hold together, and keeps the rest', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          resources: [
+            { name: 'Bad Name', table: 't', label: { single: 'A', plural: 'As' }, fields: [{ name: 'a', label: 'A' }] },
+            { name: 'jobs', table: 'provision_job', label: { single: 'Job', plural: 'Jobs' }, fields: [{ name: 'kind', label: 'Kind' }], list: ['missing'] },
+            { name: 'files', table: 'draft_file', label: { single: 'File', plural: 'Files' }, fields: [{ name: 'path', label: 'Path' }] },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name).slice(-1)).toEqual(['files']);
+    expect(errors).toHaveBeenCalledTimes(2);
+    expect(String(errors.mock.calls[1][0])).toContain('missing is not one of its fields');
+    errors.mockRestore();
+  });
+
+  it('offers no people screens to a stand that says so', () => {
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          people: false,
+          resources: [
+            { name: 'files', table: 'draft_file', label: { single: 'File', plural: 'Files' }, fields: [{ name: 'path', label: 'Path' }] },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name)).toEqual(['files']);
+  });
+
+  it('reads a record by a surrogate id that is not the primary key', () => {
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          people: false,
+          resources: [
+            {
+              name: 'files',
+              table: 'draft_file',
+              idType: 'uuid',
+              byPk: false,
+              label: { single: 'File', plural: 'Files' },
+              fields: [{ name: 'path', label: 'Path' }],
+            },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources[0].mapping.byPkRoot).toBe(false);
+  });
+
+  it('points a column at an earlier resource, and refuses one that points ahead', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const org = {
+      name: 'organizations',
+      table: 'organization',
+      label: { single: 'Organization', plural: 'Organizations' },
+      fields: [{ name: 'name', label: 'Name' }],
+    };
+    const releases = {
+      name: 'releases',
+      table: 'release',
+      label: { single: 'Release', plural: 'Releases' },
+      operations: { create: false as const, edit: false as const, delete: false as const },
+      fields: [{ name: 'organization_id', label: 'Organization', to: 'organizations' }],
+    };
+    const [ahead] = standsFromEnv(JSON.stringify([{ role: 'member', people: false, resources: [releases, org] }]), DEFAULTS);
+    expect(ahead.resources.map((r) => r.name)).toEqual(['organizations']);
+    expect(String(errors.mock.calls[0][0])).toContain('points at organizations, which is not declared before it');
+    const [ordered] = standsFromEnv(JSON.stringify([{ role: 'member', people: false, resources: [org, releases] }]), DEFAULTS);
+    expect(ordered.resources.map((r) => r.name)).toEqual(['organizations', 'releases']);
+    // What the role may not do is not offered: no New, Edit or Delete.
+    expect(declaredDefinitionOptions(releases).operations).toEqual({ create: false, edit: false, delete: false });
+    // A known set of values is put into words.
+    const audit = declaredDefinitionOptions({
+      name: 'audit',
+      table: 'audit_event',
+      label: { single: 'Event', plural: 'Audit log' },
+      fields: [{ name: 'action', label: 'What', options: { release_published: 'Published a release' } }],
+    });
+    const built = audit.fields({ string: (options: unknown) => options }) as Record<string, { meta?: unknown }>;
+    expect(built.action.meta).toEqual({ options: { release_published: 'Published a release' } });
+    // An address outside the panel is a string marked as a link, and read
+    // back as one.
+    const changes = declaredDefinitionOptions({
+      name: 'plan_changes',
+      table: 'plan_change',
+      label: { single: 'Plan change', plural: 'Plan changes' },
+      fields: [{ name: 'checkout_url', label: 'Pay at', kind: 'link', readonly: true }],
+    });
+    const drawn = changes.fields({ string: (options: unknown) => ({ kind: 'string', ...(options as object) }) }) as Record<
+      string,
+      { meta?: unknown }
+    >;
+    expect(drawn.checkout_url.meta).toEqual({ kind: 'link' });
+    expect(fieldMeta('checkout_url', drawn.checkout_url as never).kind).toBe('link');
+    // A value that is written and never read back (a secret's value, a
+    // database's address): typed in the form as a password, never queried.
+    const secrets = declaredResource({
+      name: 'secrets',
+      table: 'org_secret',
+      label: { single: 'Secret', plural: 'Secrets' },
+      fields: [
+        { name: 'name', label: 'Name', required: true },
+        { name: 'value', label: 'Value', required: true, writeOnly: true },
+      ],
+    });
+    expect(secrets.mapping.selectFields).not.toContain('value');
+    expect(secrets.mapping.updatableFields).toContain('value');
+    const secretFields = declaredDefinitionOptions({
+      name: 'secrets',
+      table: 'org_secret',
+      label: { single: 'Secret', plural: 'Secrets' },
+      fields: [{ name: 'value', label: 'Value', writeOnly: true }],
+    }).fields({ string: (options: unknown) => ({ kind: 'string', ...(options as object) }) }) as Record<string, unknown>;
+    const value = fieldMeta('value', secretFields.value as never);
+    expect(value.kind).toBe('secret');
+    expect(value.writeOnly).toBe(true);
+    // A status badge says its value in the field's declared words, as the
+    // field's cell does, and so do the list's status filters.
+    const tracked = declaredResource({
+      name: 'plan_changes',
+      table: 'plan_change',
+      label: { single: 'Plan change', plural: 'Plan changes' },
+      fields: [{ name: 'status', label: 'Status', options: { awaiting_payment: 'Awaiting payment' } }],
+      status: { field: 'status', label: 'Status', tones: { awaiting_payment: 'waiting', paid: 'positive' } },
+    });
+    expect(tracked.presentation?.status?.of({ status: 'awaiting_payment' })).toEqual({ label: 'Awaiting payment', tone: 'waiting' });
+    expect(tracked.presentation?.status?.of({ status: 'paid' })).toEqual({ label: 'paid', tone: 'positive' });
+    expect(tracked.presentation?.status?.options?.map((option) => option.label)).toEqual(['Awaiting payment', 'paid']);
+    errors.mockRestore();
+  });
+
+  it('draws a column pointing at the people resource as a person', () => {
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          people: false,
+          resources: [
+            {
+              name: 'people',
+              table: 'donat_auth_user',
+              idField: 'user_id',
+              idType: 'String',
+              displayField: 'user_alias',
+              people: { subtitle: 'user_email' },
+              label: { single: 'Person', plural: 'People' },
+              fields: [
+                { name: 'user_alias', label: 'Name' },
+                { name: 'user_email', label: 'Email', kind: 'email' },
+              ],
+            },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources[0].presentation).toMatchObject({ subjects: true, avatar: true, subtitle: 'user_email' });
+    expect(stand.resources[0].presentation?.related).toBeUndefined();
+    // The key arrives as `id` too, so a relation to a person resolves to the row.
+    expect(stand.resources[0].mapping.selectFields.slice(0, 2)).toEqual(['id: user_id', 'user_id']);
+  });
+
+  it('refuses a write-only field anywhere a value is read back', () => {
+    const base = {
+      name: 'connections',
+      table: 'database_connection',
+      label: { single: 'Connection', plural: 'Connections' },
+      fields: [
+        { name: 'name', label: 'Name' },
+        { name: 'url', label: 'Address', writeOnly: true },
+      ],
+    };
+    expect(declaredResourceProblem(base)).toBeNull();
+    // Sorting by the key, which is not one of the declared fields, is fine:
+    // a key is always read.
+    expect(
+      declaredResourceProblem({
+        name: 'plans',
+        table: 'plan',
+        label: { single: 'Plan', plural: 'Plans' },
+        idField: 'code',
+        idType: 'String',
+        defaultSort: { field: 'code', direction: 'asc' },
+        fields: [{ name: 'label', label: 'Plan' }],
+      }),
+    ).toBeNull();
+    // Any column may order the list, declared or not; never a write-only one.
+    expect(declaredResourceProblem({ ...base, defaultSort: { field: 'created_at', direction: 'desc' } })).toBeNull();
+    expect(declaredResourceProblem({ ...base, defaultSort: { field: 'url', direction: 'asc' } })).toContain(
+      'url is written and never read',
+    );
+    // The key is not a column to show unless declared as one.
+    expect(declaredResourceProblem({ ...base, list: ['id'] })).toContain('id is not one of its fields');
+    // An action cannot read what is never fetched.
+    expect(
+      declaredResourceProblem({
+        ...base,
+        actions: [
+          {
+            name: 'test',
+            label: 'Test',
+            mutation: 'mutation ($u: String!) { test(u: $u) { ok } }',
+            variables: { u: { field: 'url' } },
+            confirm: { title: 't', description: 'd' },
+            done: 'ok',
+          },
+        ],
+      }),
+    ).toContain('url is written and never read');
+    // With no list declared, the first columns skip a write-only field.
+    const first = declaredDefinitionOptions({
+      ...base,
+      fields: [{ name: 'url', label: 'Address', writeOnly: true as const }, { name: 'name', label: 'Name' }],
+    }) as unknown as { views: { list: { columns: string[] } } };
+    expect(first.views.list.columns).toEqual(['name']);
+    // A write-only field is a password input whatever kind it was given.
+    const numberSecret = declaredDefinitionOptions({
+      name: 'pins',
+      table: 'pin',
+      label: { single: 'Pin', plural: 'Pins' },
+      fields: [{ name: 'pin', label: 'PIN', kind: 'number', writeOnly: true }],
+    }).fields({ string: (o: unknown) => ({ kind: 'string', ...(o as object) }), number: (o: unknown) => ({ kind: 'number', ...(o as object) }) }) as Record<string, unknown>;
+    expect(fieldMeta('pin', numberSecret.pin as never).writeOnly).toBe(true);
+    expect(declaredResourceProblem({ ...base, list: ['name', 'url'] })).toContain('url is written and never read');
+    expect(declaredResourceProblem({ ...base, displayField: 'url' })).toContain('url is written and never read');
+    expect(
+      declaredResourceProblem({ ...base, highlights: ['url'] }),
+    ).toContain('url is written and never read');
+  });
+
+  it('refuses a name taken twice, a name the people screens hold, a column that is not one, and a prototype key', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const files = { name: 'files', table: 'draft_file', label: { single: 'File', plural: 'Files' }, fields: [{ name: 'path', label: 'Path' }] };
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          resources: [
+            files,
+            files,
+            { ...files, name: 'users' },
+            { ...files, name: 'odd', fields: [{ name: 'path } evil', label: 'Path' }] },
+            {
+              ...files,
+              name: 'jobs',
+              status: { field: 'path', label: 'Status', tones: { done: 'positive' } },
+            },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name)).toEqual(['users', 'invitations', 'journal', 'keys', 'files', 'jobs']);
+    const messages = errors.mock.calls.map((call) => String(call[0]));
+    expect(messages.filter((m) => m.includes('declared twice'))).toHaveLength(2);
+    expect(messages.some((m) => m.includes('is not a column name'))).toBe(true);
+    const jobs = stand.resources.at(-1)!;
+    expect(jobs.presentation!.status!.of({ path: '__proto__' })).toEqual({ label: '__proto__', tone: 'neutral' });
+    errors.mockRestore();
+  });
+
+  it('runs a declared command with the record as variables, never as text', () => {
+    const remove: DeclaredAction = {
+      name: 'delete',
+      label: 'Delete organization',
+      mutation: 'mutation ($id: uuid!, $slug: String!, $rid: uuid!) { delete_organization(organization_id: $id, confirm_slug: $slug, request_id: $rid) { status } }',
+      variables: { id: { field: 'id' }, slug: { field: 'slug' }, rid: { fresh: 'uuid' }, keep: { literal: true } },
+      confirm: { title: 'Delete?', description: 'It goes.' },
+      typeField: 'slug',
+      destructive: true,
+      done: 'Deletion asked for',
+      when: { field: 'status', in: ['serving'] },
+    };
+    const variables = actionVariables(remove, { id: 'o-1', slug: 'acme"}) { x }', status: 'serving' });
+    expect(variables).toMatchObject({ id: 'o-1', slug: 'acme"}) { x }', keep: true });
+    expect(String(variables.rid)).toMatch(/^[0-9a-f-]{36}$/);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const org = {
+      name: 'organizations',
+      table: 'organization',
+      label: { single: 'Organization', plural: 'Organizations' },
+      fields: [{ name: 'slug', label: 'Address' }, { name: 'status', label: 'Status' }],
+    };
+    const [stand] = standsFromEnv(
+      JSON.stringify([
+        {
+          role: 'member',
+          people: false,
+          resources: [
+            { ...org, actions: [remove] },
+            { ...org, name: 'bad', actions: [{ ...remove, mutation: 'query { x }' }] },
+            { ...org, name: 'worse', actions: [{ ...remove, typeField: 'nope' }] },
+          ],
+        },
+      ]),
+      DEFAULTS,
+    );
+    expect(stand.resources.map((r) => r.name)).toEqual(['organizations']);
+    const messages = errors.mock.calls.map((call) => String(call[0]));
+    expect(messages.some((m) => m.includes('is not a mutation'))).toBe(true);
+    expect(messages.some((m) => m.includes('reads nope'))).toBe(true);
+    expect(typeof declaredDefinitionOptions({ ...org, actions: [remove] }).actions).toBe('function');
+    errors.mockRestore();
   });
 });

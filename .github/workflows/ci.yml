@@ -156,6 +156,12 @@ jobs:
         run: |
           python3 scripts/check_agent_plugin.py --self-test
           python3 scripts/check_agent_plugin.py
+      # A skill's example is copied; one naming a connector trigger the
+      # engine does not declare becomes metadata the engine refuses.
+      - name: A trigger a skill shows is one a connector declares
+        run: |
+          python3 scripts/check_skill_triggers.py --self-test
+          python3 scripts/check_skill_triggers.py
       # An assistant with no plugin support (a chat in a browser) is sent to
       # llms.txt; it lists the skills from their own front matter, so a skill
       # added or re-described without it would send the assistant astray.

@@ -2632,3 +2632,99 @@ fn a_breach_lookup_that_failed_at_sign_in_is_not_repeated_within_the_day() {
         "not asked again within the day"
     );
 }
+
+/// One open invitation per person: running `donat auth invite` again while
+/// the last link is still good prints that link, so a deploy step that
+/// retries mints no second live secret. `--expires-in` bounds a new link's
+/// life; the table's seven days stand without it.
+#[test]
+fn an_invitation_is_handed_out_once_while_it_is_open_and_its_life_can_be_set() {
+    let s = suite("auth_invite_once", &[]);
+
+    let first = invite(&s, "ops@example.test", "operator");
+    let again = invite(&s, "ops@example.test", "operator");
+    assert_eq!(
+        first, again,
+        "the open link is printed again, not a second one"
+    );
+    let open: i64 = database(&s)
+        .query_one(
+            "select count(*) from donat.auth_invitation where accepted_at is null",
+            &[],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(open, 1);
+
+    // A link for somebody else lasts as long as asked, and no longer.
+    let printed = donat_auth(
+        &s,
+        &[
+            "invite",
+            "--email",
+            "pm@example.test",
+            "--role",
+            "operator",
+            "--expires-in",
+            "1h",
+        ],
+        None,
+    );
+    assert!(printed.contains("invitation: "), "{printed}");
+    let within_the_hour: bool = database(&s)
+        .query_one(
+            "select i.expires_at between now() + interval '59 minutes' and now() + interval '61 minutes' \
+             from donat.auth_invitation i join donat.auth_user u on u.user_id = i.user_id \
+             where u.user_email = 'pm@example.test'",
+            &[],
+        )
+        .expect("the row")
+        .get(0);
+    assert!(within_the_hour, "--expires-in 1h is an hour");
+
+    // A life outside the bounds is refused before anything is written.
+    for bad in ["91d", "10s", "soon"] {
+        let complaint = try_donat_auth(
+            &s,
+            &[
+                "invite",
+                "--email",
+                "qa@example.test",
+                "--role",
+                "operator",
+                "--expires-in",
+                bad,
+            ],
+            None,
+        )
+        .expect_err("refused");
+        assert!(complaint.contains("--expires-in"), "{bad}: {complaint}");
+    }
+    let qa: i64 = database(&s)
+        .query_one(
+            "select count(*) from donat.auth_user where user_email = 'qa@example.test'",
+            &[],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(qa, 0, "a refused invitation creates nobody");
+}
+
+/// An open link is handed back only while it would still let the person in:
+/// once their address changes, the old link is dead and a new one is made.
+#[test]
+fn an_invitation_to_an_address_no_longer_theirs_is_not_handed_back() {
+    let s = suite("auth_invite_moved", &[]);
+    let first = invite(&s, "old@example.test", "operator");
+    database(&s)
+        .execute(
+            "update donat.auth_user set user_email = 'new@example.test' where user_email = 'old@example.test'",
+            &[],
+        )
+        .expect("the address changes");
+    let second = invite(&s, "new@example.test", "operator");
+    assert_ne!(
+        first, second,
+        "the link sent to the old address is not printed again"
+    );
+}

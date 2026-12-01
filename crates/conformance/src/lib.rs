@@ -4072,6 +4072,7 @@ mod tests {
             "mcp_supervision",
             "mcp_tools",
             "mcp_unanswered",
+            "metadata_env",
             "metrics_endpoint",
             "migrate",
             "otlp_export",

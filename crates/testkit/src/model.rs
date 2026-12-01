@@ -56,6 +56,7 @@ const STEP_KEYS: &[&str] = &[
     "release",
     "await",
     "calls",
+    "deliver",
 ];
 
 #[derive(Debug)]
@@ -86,6 +87,10 @@ pub enum Step {
     Await(AwaitStep),
     /// What the provider stub recorded for a path.
     Calls(CallsStep),
+    /// A provider's webhook, signed as that provider signs it with the secret
+    /// the stand was given, delivered to a connector instance's webhook
+    /// route — what a test needs to drive a process that waits on Stripe.
+    Deliver(DeliverStep),
     /// Hold every request to a provider path unanswered until `release`, so
     /// a test can act while the engine is mid-call.
     Hold(String),
@@ -339,6 +344,9 @@ impl Step {
         if has("calls") {
             return Ok(Step::Calls(serde_json::from_value(raw)?));
         }
+        if has("deliver") {
+            return Ok(Step::Deliver(serde_json::from_value(raw)?));
+        }
         Err(anyhow!(
             "a step needs one of {}; this one has keys [{}]",
             STEP_KEYS
@@ -569,4 +577,27 @@ fn lookup<'a>(path: &str, vars: &'a BTreeMap<String, Json>) -> Result<&'a Json> 
     let pointer = format!("/{}", rest.replace('.', "/"));
     root.pointer(&pointer)
         .ok_or_else(|| anyhow!("`${{{path}}}`: no `{rest}` in {root}"))
+}
+
+/// `deliver: { connector, signed: stripe, secret_env, body }` and the status
+/// the engine is expected to answer with (204, the acknowledgement, unless
+/// said).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliverStep {
+    pub deliver: Delivery,
+    #[serde(default)]
+    pub status: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    /// The connector instance: the body goes to `/v1/connectors/<it>/webhooks`.
+    pub connector: String,
+    /// How the provider signs: `stripe` (`Stripe-Signature: t=…,v1=…`).
+    pub signed: String,
+    /// The variable in `donat.test.yaml`'s `engine_env` holding the secret.
+    pub secret_env: String,
+    pub body: Json,
 }

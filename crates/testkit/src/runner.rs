@@ -13,7 +13,7 @@ use crate::matching::{response_matches, strip_mcp_content, subset_matches};
 use std::collections::BTreeMap;
 
 use crate::model::{
-    Actor, Await, Calls, GraphqlStep, ProviderAnswer, SqlStep, Step, TestCase, TestFile,
+    Actor, Await, Calls, Delivery, GraphqlStep, ProviderAnswer, SqlStep, Step, TestCase, TestFile,
     bind_captured, http_capture, substitute, substitute_http_step,
 };
 use crate::provider_stub::ScriptedResponse;
@@ -359,6 +359,7 @@ fn run_case(
     let stand = Stand::boot_with(&config, providers, auth).context("booting the stand")?;
     let mut cx = CaseContext {
         stand,
+        env: config.env.iter().cloned().collect(),
         source: app.source.clone(),
         actor: None,
         vars: vars.clone(),
@@ -371,6 +372,9 @@ const AWAIT_POLL: Duration = Duration::from_millis(50);
 
 struct CaseContext {
     stand: Stand,
+    /// The engine's environment as `donat.test.yaml` gives it, for a step
+    /// that signs as a provider with the secret the engine verifies with.
+    env: BTreeMap<String, String>,
     source: String,
     actor: Option<Actor>,
     vars: BTreeMap<String, Json>,
@@ -464,7 +468,39 @@ impl CaseContext {
                 Ok(())
             }
             Step::Calls(step) => self.calls(&step.calls),
+            Step::Deliver(step) => self.deliver(&step.deliver, step.status.unwrap_or(204)),
         }
+    }
+
+    fn deliver(&mut self, delivery: &Delivery, expected: u16) -> Result<()> {
+        let secret = self.env.get(&delivery.secret_env).ok_or_else(|| {
+            anyhow!(
+                "deliver: `{}` is not in donat.test.yaml's engine_env, so there is no secret to sign with",
+                delivery.secret_env
+            )
+        })?;
+        let body = serde_json::to_vec(&delivery.body)?;
+        let signature = match delivery.signed.as_str() {
+            "stripe" => stripe_signature(secret, now_seconds(), &body),
+            other => {
+                return Err(anyhow!(
+                    "deliver: `signed: {other}` is not a scheme this runner signs; use `stripe`"
+                ));
+            }
+        };
+        let url = format!("/v1/connectors/{}/webhooks", delivery.connector);
+        let headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Stripe-Signature".to_string(), signature),
+        ];
+        let (code, resp) = self.stand.request_raw("POST", &url, &headers, body)?;
+        if code != expected {
+            return Err(anyhow!(
+                "deliver to {url}: status {code}, expected {expected}\nresponse:\n{}",
+                pretty(&resp)
+            ));
+        }
+        Ok(())
     }
 
     fn capture(
@@ -1046,4 +1082,47 @@ fn describe_pg_error(error: &postgres::Error) -> String {
 
 fn pretty(v: &Json) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// `Stripe-Signature` as Stripe sends it: the timestamp, and HMAC-SHA256 of
+/// `<timestamp>.<body>` under the endpoint's secret, in hex.
+pub(crate) fn stripe_signature(secret: &str, timestamp: u64, body: &[u8]) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let mut signed = timestamp.to_string().into_bytes();
+    signed.push(b'.');
+    signed.extend_from_slice(body);
+    let tag = ring::hmac::sign(&key, &signed);
+    let hex: String = tag
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("t={timestamp},v1={hex}")
+}
+
+#[cfg(test)]
+mod deliver_tests {
+    use super::stripe_signature;
+
+    #[test]
+    fn a_stripe_signature_is_the_timestamp_and_an_hmac_of_it_with_the_body() {
+        // The value is `openssl dgst -sha256 -hmac whsec_test` of
+        // `1700000000.{"id":"evt_1"}`, fixed so a change of algorithm shows.
+        let header = stripe_signature("whsec_test", 1_700_000_000, br#"{"id":"evt_1"}"#);
+        assert_eq!(
+            header,
+            "t=1700000000,v1=c89214b5b5da833daed6f0b8c5bb6bd58cea9022bd80ccc78230f3942d632925"
+        );
+        assert_ne!(
+            header,
+            stripe_signature("whsec_other", 1_700_000_000, br#"{"id":"evt_1"}"#)
+        );
+    }
 }

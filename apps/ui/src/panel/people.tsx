@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactElement } from 'react';
+import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
 import { BanIcon, LinkIcon, ShieldCheckIcon, UserPlusIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -13,9 +13,7 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/c
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { FormError } from '@/components/auth-card';
-import { useAuth } from '@/auth/auth-context';
 import { invitationLink, looksLikeAnAddress } from '@/lib/people-links';
-import { useStand } from '../stands/stand-context';
 import {
   registerCreateDialog,
   registerModal,
@@ -28,6 +26,7 @@ import { CopyField, Unbroken } from './ids';
 import { failureMessage, notify } from './notify';
 import { toDate } from './format';
 import { When } from './when';
+import { useGraphql } from './stand-graphql';
 
 /**
  * The people screens' own dialogs: inviting somebody in one step, the link
@@ -37,32 +36,6 @@ import { When } from './when';
  */
 
 /* ------------------------------------------------------------------ graphql */
-
-/** One GraphQL request as the stand's role; the engine's first error is thrown as it said it. */
-function useGraphql(): <T>(query: string, variables?: Record<string, unknown>) => Promise<T> {
-  const auth = useAuth();
-  const { stand } = useStand();
-  return useCallback(
-    async <T,>(query: string, variables: Record<string, unknown> = {}): Promise<T> => {
-      const request = auth.authorize(stand.role);
-      const response = await fetch(stand.graphqlUrl, {
-        method: 'POST',
-        credentials: request.credentials,
-        headers: { 'content-type': 'application/json', ...request.headers },
-        body: JSON.stringify({ query, variables }),
-      });
-      const body = (await response.json().catch(() => ({}))) as {
-        data?: T;
-        errors?: Array<{ message?: string }>;
-      };
-      if (body.errors?.length || !body.data) {
-        throw new Error(body.errors?.[0]?.message ?? `The engine answered ${response.status}.`);
-      }
-      return body.data;
-    },
-    [auth, stand],
-  );
-}
 
 /**
  * What a refused invitation means, in words: the role may not invite, or the

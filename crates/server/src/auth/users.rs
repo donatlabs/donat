@@ -873,24 +873,56 @@ pub async fn ensure_user(
     Ok(resolved)
 }
 
-/// Create (or find) the row for `email` and a new invitation for it:
+/// Create (or find) the row for `email` and the invitation for it:
 /// `donat auth invite`.
+///
+/// One open invitation per person. Running the command again while the
+/// last link is still good hands back that link rather than minting a
+/// second live one — a deploy step that retries, a provisioner that was
+/// woken twice, each print the same secret, and there is one secret to
+/// revoke. `expires_in_seconds` bounds a new link's life; without it the
+/// table's default (seven days) stands. An existing link keeps its own.
 pub async fn invite(
     client: &mut tokio_postgres::Client,
     email: &str,
     role: Option<&str>,
     user_id: Option<&str>,
     tenant_id: Option<&str>,
+    expires_in_seconds: Option<u64>,
 ) -> Result<(String, uuid::Uuid), EnsureError> {
     let transaction = client.transaction().await?;
     let resolved = ensure(&transaction, email, role, user_id, tenant_id).await?;
-    let invitation: String = transaction
-        .query_one(
-            "insert into donat.auth_invitation (user_id) values ($1) returning id::text",
+    let open: Option<String> = transaction
+        .query_opt(
+            // Only a link that would still let them in: the address it was
+            // sent to is still theirs, and they are not blocked — the same
+            // conditions accepting it checks. Otherwise a new one is made.
+            "select i.id::text from donat.auth_invitation i \
+             join donat.auth_user u on u.user_id = i.user_id \
+             where i.user_id = $1 and i.purpose = 'invitation' \
+               and i.accepted_at is null and i.expires_at > now() \
+               and lower(u.user_email) is not distinct from lower(i.email) \
+               and not u.blocked \
+             order by i.expires_at desc limit 1",
             &[&resolved],
         )
         .await?
-        .get(0);
+        .map(|row| row.get(0));
+    let invitation: String = match open {
+        Some(id) => id,
+        None => {
+            let seconds = expires_in_seconds.map(|seconds| seconds as f64);
+            transaction
+                .query_one(
+                    "insert into donat.auth_invitation (user_id, expires_at) \
+                     values ($1, now() + coalesce(make_interval(secs => $2), interval '7 days')) \
+                     returning id::text",
+                    &[&resolved, &seconds],
+                )
+                .await?
+                .get(0)
+        }
+    };
     transaction.commit().await?;
     Ok((
         resolved,

@@ -135,13 +135,14 @@ Validation of the values that have only one right shape. Included once, from
 the Deployment, so a wrong value stops the render before anything is applied.
 */}}
 {{- define "donat.checks" -}}
-{{- $sources := list "none" "configMap" "image" -}}
+{{- $sources := list "none" "configMap" "image" "bundle" -}}
 {{- if not (has .Values.metadata.source $sources) -}}
-{{- fail (printf "metadata.source must be one of none, configMap, image (got %q)" .Values.metadata.source) -}}
+{{- fail (printf "metadata.source must be one of none, configMap, image, bundle (got %q)" .Values.metadata.source) -}}
 {{- end -}}
 {{- if not (has .Values.migrations.application.source $sources) -}}
-{{- fail (printf "migrations.application.source must be one of none, configMap, image (got %q)" .Values.migrations.application.source) -}}
+{{- fail (printf "migrations.application.source must be one of none, configMap, image, bundle (got %q)" .Values.migrations.application.source) -}}
 {{- end -}}
+{{- include "donat.bundleCheck" . -}}
 {{- if and (eq .Values.metadata.source "configMap") (not .Values.metadata.files) (not .Values.metadata.existingConfigMap) -}}
 {{- fail "metadata.source is configMap but neither metadata.files nor metadata.existingConfigMap is set" -}}
 {{- end -}}
@@ -451,7 +452,11 @@ mounts the hook-scoped copy of a ConfigMap the chart renders.
 */}}
 {{- define "donat.metadataVolume" -}}
 {{- $v := .root.Values -}}
-{{- if eq $v.metadata.source "configMap" }}
+{{- if eq $v.metadata.source "bundle" }}
+- name: bundle
+  emptyDir:
+    sizeLimit: {{ $v.metadata.bundle.sizeLimit }}
+{{- else if eq $v.metadata.source "configMap" }}
 - name: metadata
   configMap:
     {{- if $v.metadata.existingConfigMap }}
@@ -472,11 +477,101 @@ mounts the hook-scoped copy of a ConfigMap the chart renders.
 {{- end -}}
 
 {{- define "donat.metadataMount" -}}
-{{- if eq .Values.metadata.source "configMap" }}
+{{- if eq .Values.metadata.source "bundle" }}
+- name: bundle
+  mountPath: /etc/donat/bundle
+  readOnly: true
+{{- else if eq .Values.metadata.source "configMap" }}
 - name: metadata
   mountPath: {{ .Values.metadata.path | quote }}
   readOnly: true
 {{- end }}
+{{- end -}}
+
+{{/*
+bundle mode: what has only one right shape. The digest is the whole point;
+the URL is a plain value or a Secret key, never both; and the paths the
+engine and the Job read are inside the emptyDir the archive is unpacked
+into.
+*/}}
+{{- define "donat.bundleCheck" -}}
+{{- $m := .Values.metadata -}}
+{{- $app := .Values.migrations.application -}}
+{{- if eq $m.source "bundle" -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $m.bundle.digest) -}}
+{{- fail (printf "metadata.bundle.digest must be sha256:<64 hex> of the archive (got %q): a bundle is pinned, or it is not a release" $m.bundle.digest) -}}
+{{- end -}}
+{{- if and $m.bundle.url $m.bundle.urlSecretKeyRef.name -}}
+{{- fail "metadata.bundle.url and metadata.bundle.urlSecretKeyRef are two answers to one question; set one" -}}
+{{- end -}}
+{{- if and (not $m.bundle.url) (not $m.bundle.urlSecretKeyRef.name) -}}
+{{- fail "metadata.source is bundle but neither metadata.bundle.url nor metadata.bundle.urlSecretKeyRef.name says where the archive is" -}}
+{{- end -}}
+{{- if and $m.bundle.urlSecretKeyRef.name (not $m.bundle.urlSecretKeyRef.key) -}}
+{{- fail "metadata.bundle.urlSecretKeyRef names a Secret but no key" -}}
+{{- end -}}
+{{- if contains "?" $m.bundle.url -}}
+{{- fail "metadata.bundle.url carries a query, which is how a presigned URL looks: a presigned URL is a credential, so give it through metadata.bundle.urlSecretKeyRef, never in values" -}}
+{{- end -}}
+{{- if contains ".." $m.path -}}
+{{- fail (printf "metadata.path must not climb out with .. (got %q)" $m.path) -}}
+{{- end -}}
+{{- if not (hasPrefix "/etc/donat/bundle/" $m.path) -}}
+{{- fail (printf "metadata.source is bundle, so metadata.path must be under /etc/donat/bundle/ (got %q): the archive is unpacked there and nowhere else" $m.path) -}}
+{{- end -}}
+{{- if and (eq $app.source "bundle") (not (hasPrefix "/etc/donat/bundle/" $app.path)) -}}
+{{- fail (printf "migrations.application.source is bundle, so migrations.application.path must be under /etc/donat/bundle/ (got %q)" $app.path) -}}
+{{- end -}}
+{{- else if eq $app.source "bundle" -}}
+{{- fail "migrations.application.source is bundle but metadata.source is not: the migrations travel in the metadata bundle" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The init container that fetches the bundle, in the Deployment and in the
+migration Job alike. It writes the one directory the engine reads; whatever
+answers at the URL, only the archive the release names is unpacked.
+*/}}
+{{- define "donat.bundleInitContainer" -}}
+{{- $b := .Values.metadata.bundle -}}
+- name: bundle
+  image: {{ $b.image | quote }}
+  imagePullPolicy: IfNotPresent
+  {{- with .Values.securityContext }}
+  securityContext:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  command: ["/bin/sh", "-ec"]
+  args:
+    - |
+      wget -q -O /tmp/bundle.tgz "$DONAT_BUNDLE_URL"
+      echo "{{ trimPrefix "sha256:" $b.digest }}  /tmp/bundle.tgz" | sha256sum -c -
+      # Regular files and directories only: a symbolic or hard link would
+      # let the engine read what it points at as metadata.
+      if tar -tvzf /tmp/bundle.tgz | grep -q '^[lhbcp]'; then
+        echo "the bundle holds a link or a special file; refused" >&2
+        exit 1
+      fi
+      tar -xzof /tmp/bundle.tgz -C /etc/donat/bundle
+      rm -f /tmp/bundle.tgz
+      test -f {{ .Values.metadata.path | quote }}/version.yaml
+  env:
+    - name: DONAT_BUNDLE_URL
+      {{- if $b.url }}
+      value: {{ $b.url | quote }}
+      {{- else }}
+      valueFrom:
+        secretKeyRef:
+          name: {{ $b.urlSecretKeyRef.name | quote }}
+          key: {{ $b.urlSecretKeyRef.key | quote }}
+      {{- end }}
+  volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+    - name: bundle
+      mountPath: /etc/donat/bundle
+  resources:
+    {{- toYaml .Values.migrations.resources | nindent 4 }}
 {{- end -}}
 
 {{- define "donat.caVolume" -}}

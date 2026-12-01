@@ -8,7 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/
 import { cn } from '@/lib/utils';
 import type { Presentation, StatusTone } from '../stands/types';
 import { useStand } from '../stands/stand-context';
-import { fieldsOf, optionLabel, recordName } from './resource-meta';
+import { fieldsOf, formatDateTime, optionLabel, recordName } from './resource-meta';
 
 /**
  * The pieces every record is drawn with, on the "Donat" blocks they come
@@ -33,8 +33,11 @@ export function recordTitles(
   const pick = (field?: string) => {
     const value = field ? record[field] : undefined;
     if (value === undefined || value === null || value === '') return undefined;
+    const meta = fields.find((candidate) => candidate.name === field);
+    // A time is said as a person reads it, as its column says it.
+    if (meta?.kind === 'dateTime') return formatDateTime(value);
     // A field with declared options (an invitation's purpose) is said in its words.
-    return optionLabel(fields.find((meta) => meta.name === field) ?? {}, value);
+    return optionLabel(meta ?? {}, value);
   };
   // A relation names the record through the related row (shown by the
   // caller); as text — labels, a missing relation — it is the line under it

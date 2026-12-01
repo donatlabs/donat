@@ -50,6 +50,9 @@ spec:
     spec:
       serviceAccountName: {{ include "donat.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      # A Service named `donat` would otherwise put DONAT_PORT=tcp://… and
+      # DONAT_SERVICE_* in the environment, which the engine reads as its own.
+      enableServiceLinks: false
       terminationGracePeriodSeconds: {{ include "donat.terminationGracePeriodSeconds" . }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . | quote }}
@@ -62,8 +65,11 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or (contains "init" $validate) .Values.extraInitContainers }}
+      {{- if or (contains "init" $validate) .Values.extraInitContainers (eq .Values.metadata.source "bundle") }}
       initContainers:
+        {{- if eq .Values.metadata.source "bundle" }}
+        {{- include "donat.bundleInitContainer" . | nindent 8 }}
+        {{- end }}
         {{- if contains "init" $validate }}
         {{- /* The deploy gate, per pod: the metadata against the schema as it
                is, and every credential the metadata names resolved from this

@@ -372,6 +372,17 @@ export function sameCondition(a: unknown, b: unknown): boolean {
 const EPOCH = new Date(0);
 
 /**
+ * The text fields offered as a facet of their declared words. A field the
+ * status facet already filters by is left out: it says the same values in
+ * the same words, and offering both is one question asked twice.
+ */
+export function optionFacetFields(fields: readonly FieldMeta[], statusCovers: ReadonlySet<string>): FieldMeta[] {
+  return fields.filter(
+    (field) => field.options && (field.kind === 'string' || field.kind === 'id') && !statusCovers.has(field.name),
+  );
+}
+
+/**
  * Which declared states a list is filtered to: the `or` of their conditions
  * the status facet wrote, and where it sits among the filters.
  */
@@ -446,7 +457,7 @@ function Toolbar({
   const booleans = fields.filter(
     (field) => field.kind === 'boolean' && !(statusOptions.length && covered.has(field.name)),
   );
-  const optioned = fields.filter((field) => field.options && (field.kind === 'string' || field.kind === 'id'));
+  const optioned = optionFacetFields(fields, statusOptions.length ? covered : new Set());
   const relations = filters.filter(
     (node): node is Leaf =>
       isLeaf(node) && node.op === 'eq' && fields.some((field) => field.name === node.field && field.kind === 'relation'),

@@ -75,6 +75,8 @@ pub async fn run_migrate(database_url: &str, dir: &Path) -> Result<()> {
             .context("loading migration history after renumbering")?;
     }
 
+    let lock_timeout = lock_timeout_setting(std::env::var(LOCK_TIMEOUT_VARIABLE).ok().as_deref())
+        .map_err(anyhow::Error::msg)?;
     let mut applied_count = 0usize;
     for migration in migrations {
         if let Some(applied_name) = applied.get(&migration.version) {
@@ -93,6 +95,11 @@ pub async fn run_migrate(database_url: &str, dir: &Path) -> Result<()> {
             .transaction()
             .await
             .with_context(|| format!("starting transaction for {}", migration.path.display()))?;
+        if let Some(setting) = &lock_timeout {
+            tx.batch_execute(setting).await.with_context(|| {
+                format!("bounding the lock wait for {}", migration.path.display())
+            })?;
+        }
         tx.batch_execute(&migration.sql)
             .await
             .with_context(|| format!("applying migration {}", migration.path.display()))?;
@@ -369,4 +376,66 @@ async fn adopt_existing_migrations(
 /// Returns the list of human-readable inconsistencies (empty = consistent).
 pub async fn check_consistency(database_url: &str, metadata_dir: &Path) -> Result<Vec<String>> {
     crate::validate::check_consistency(database_url, metadata_dir).await
+}
+
+/// How long one migration may wait for a lock before it is refused.
+///
+/// An `ALTER TABLE` queued behind one long read takes an `ACCESS EXCLUSIVE`
+/// lock request that blocks every query arriving after it — on a serving
+/// table, for as long as the read lasts, and the chart's Job deadline is
+/// measured in minutes. Bounding the wait turns that into a refusal the
+/// operator reruns, which is what a migration is for. `0` keeps Postgres'
+/// default of waiting without limit.
+pub const LOCK_TIMEOUT_VARIABLE: &str = "DONAT_MIGRATE_LOCK_TIMEOUT_SECONDS";
+const DEFAULT_LOCK_TIMEOUT_SECONDS: u64 = 5;
+
+/// The statement that bounds the wait inside each migration's transaction,
+/// or `None` when the deployment asked for no bound. `SET LOCAL`, so the
+/// setting ends with the transaction and never reaches the next one.
+fn lock_timeout_setting(raw: Option<&str>) -> Result<Option<String>, String> {
+    let seconds = match raw.map(str::trim) {
+        None | Some("") => DEFAULT_LOCK_TIMEOUT_SECONDS,
+        Some(value) => value.parse::<u64>().map_err(|_| {
+            format!(
+                "{LOCK_TIMEOUT_VARIABLE}={value:?} is not a whole number of seconds \
+                 (0 waits without limit)"
+            )
+        })?,
+    };
+    // Postgres keeps the setting in milliseconds, in a 32-bit integer.
+    const MAX_SECONDS: u64 = 2_147_483;
+    if seconds > MAX_SECONDS {
+        return Err(format!(
+            "{LOCK_TIMEOUT_VARIABLE}={seconds} is more than Postgres can wait ({MAX_SECONDS} seconds); \
+             0 waits without limit"
+        ));
+    }
+    Ok((seconds > 0).then(|| format!("SET LOCAL lock_timeout = '{seconds}s'")))
+}
+
+#[cfg(test)]
+mod lock_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn a_migration_waits_five_seconds_for_a_lock_unless_told_otherwise() {
+        assert_eq!(
+            lock_timeout_setting(None).unwrap().as_deref(),
+            Some("SET LOCAL lock_timeout = '5s'")
+        );
+        assert_eq!(
+            lock_timeout_setting(Some(" 30 ")).unwrap().as_deref(),
+            Some("SET LOCAL lock_timeout = '30s'")
+        );
+        assert_eq!(lock_timeout_setting(Some("0")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_wait_that_is_not_a_number_of_seconds_is_refused() {
+        let error = lock_timeout_setting(Some("5s")).unwrap_err();
+        assert!(error.contains(LOCK_TIMEOUT_VARIABLE), "{error}");
+        assert!(lock_timeout_setting(Some("-1")).is_err());
+        assert!(lock_timeout_setting(Some("2147484")).is_err());
+        assert!(lock_timeout_setting(Some("2147483")).is_ok());
+    }
 }

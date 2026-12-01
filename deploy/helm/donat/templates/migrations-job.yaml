@@ -55,6 +55,9 @@ spec:
       restartPolicy: Never
       serviceAccountName: {{ include "donat.migrations.serviceAccountName" . }}
       automountServiceAccountToken: false
+      # A Service named `donat` would otherwise put DONAT_PORT=tcp://… and
+      # DONAT_SERVICE_* in the environment, which the engine reads as its own.
+      enableServiceLinks: false
       {{- with .Values.podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}
@@ -62,6 +65,10 @@ spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if eq .Values.metadata.source "bundle" }}
+      initContainers:
+        {{- include "donat.bundleInitContainer" . | nindent 8 }}
       {{- end }}
       containers:
         - name: migrate

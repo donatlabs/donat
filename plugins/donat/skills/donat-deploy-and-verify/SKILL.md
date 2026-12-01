@@ -257,6 +257,12 @@ tests:
       - hold: /v1/payment-authorizations                 # act while the engine is mid-call …
       - await: { held: /v1/payment-authorizations }
       - release: /v1/payment-authorizations              # … then let it finish
+      - deliver:                                         # a provider's webhook, signed as it signs
+          connector: stripe                              # → /v1/connectors/stripe/webhooks
+          signed: stripe                                 # Stripe-Signature: t=…,v1=…
+          secret_env: STRIPE_WEBHOOK_SECRET              # from donat.test.yaml's engine_env
+          body: { id: evt_1, type: checkout.session.completed, data: { object: { … } } }
+        status: 204                                      # the default; a forged signature is 400
       - url: /v1/graphql                                 # the conformance fixture shape, compared exactly
         headers: { X-Donat-Role: anonymous }
         query: { query: "{ customer { id } }" }

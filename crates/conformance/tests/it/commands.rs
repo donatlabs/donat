@@ -826,6 +826,213 @@ fn command_insert_many_rule_binds_each_graphql_item() {
     );
 }
 
+/// Two commands that seed `owned_lines` from `template_lines` through a
+/// relational `insert_many`, returning only `sku`. The table's insert check
+/// names `owner`, which neither step returns: the check must read the row
+/// that was written. `seed_lines` writes the caller as owner and passes;
+/// `seed_lines_for_mallory` writes somebody else and is refused.
+fn insert_many_check_command_metadata() -> Metadata {
+    let seed = |name: &str, owner: serde_json::Value| {
+        json!({
+            "name": name,
+            "source": "default",
+            "permissions": [{ "role": "customer" }],
+            "arguments": [{ "name": "kind", "type": "String!" }],
+            "steps": [
+                {
+                    "name": "template",
+                    "select_many": {
+                        "table": { "schema": "public", "name": "template_lines" },
+                        "by": { "kind": { "arg": "kind" } },
+                        "order_by": ["sku"],
+                        "returning": ["sku", "quantity"],
+                        "maximum_rows": 32,
+                        "require_non_empty": true
+                    }
+                },
+                {
+                    "name": "seed",
+                    "insert_many": {
+                        "table": { "schema": "public", "name": "owned_lines" },
+                        "for_each": { "step": "template" },
+                        "maximum_items": 32,
+                        "object": {
+                            "sku": { "item": "sku" },
+                            "quantity": { "item": "quantity" },
+                            "owner": owner
+                        },
+                        "returning": ["sku"]
+                    }
+                }
+            ],
+            "result": { "lines": { "step": "seed" } }
+        })
+    };
+    serde_json::from_value(json!({
+        "version": 3,
+        "sources": [{
+            "name": "default",
+            "kind": "postgres",
+            "configuration": {
+                "connection_info": {
+                    "database_url": { "from_env": "DONAT_DATABASE_URL" }
+                }
+            },
+            "tables": [
+                {
+                    "table": { "schema": "public", "name": "template_lines" },
+                    "select_permissions": [{
+                        "role": "customer",
+                        "permission": { "columns": "*", "filter": {} }
+                    }]
+                },
+                {
+                    "table": { "schema": "public", "name": "owned_lines" },
+                    "select_permissions": [{
+                        "role": "customer",
+                        "permission": {
+                            "columns": "*",
+                            "filter": { "owner": { "_eq": "X-Donat-User-Id" } }
+                        }
+                    }],
+                    "insert_permissions": [{
+                        "role": "customer",
+                        "permission": {
+                            "columns": ["sku", "quantity", "owner"],
+                            "check": { "owner": { "_eq": "X-Donat-User-Id" } }
+                        }
+                    }]
+                },
+                {
+                    "table": { "schema": "public", "name": "line_notes" },
+                    "object_relationships": [{
+                        "name": "line",
+                        "using": { "manual_configuration": {
+                            "remote_table": { "schema": "public", "name": "owned_lines" },
+                            "column_mapping": { "sku": "sku" }
+                        } }
+                    }],
+                    "select_permissions": [{
+                        "role": "customer",
+                        "permission": {
+                            "columns": ["sku", "note"],
+                            "filter": { "line": { "owner": { "_eq": "X-Donat-User-Id" } } }
+                        }
+                    }],
+                    "insert_permissions": [{
+                        "role": "customer",
+                        "permission": {
+                            "columns": ["sku", "note"],
+                            "check": { "line": { "owner": { "_eq": "X-Donat-User-Id" } } }
+                        }
+                    }]
+                }
+            ]
+        }],
+        "commands": [
+            seed("seed_lines", json!({ "session_variable": "x-donat-user-id" })),
+            seed("seed_lines_for_mallory", json!({ "literal": "mallory" })),
+            {
+                "name": "seed_lines_with_notes",
+                "source": "default",
+                "permissions": [{ "role": "customer" }],
+                "arguments": [{ "name": "kind", "type": "String!" }],
+                "steps": [
+                    {
+                        "name": "template",
+                        "select_many": {
+                            "table": { "schema": "public", "name": "template_lines" },
+                            "by": { "kind": { "arg": "kind" } },
+                            "order_by": ["sku"],
+                            "returning": ["sku", "quantity"],
+                            "maximum_rows": 32,
+                            "require_non_empty": true
+                        }
+                    },
+                    {
+                        "name": "seed",
+                        "insert_many": {
+                            "table": { "schema": "public", "name": "owned_lines" },
+                            "for_each": { "step": "template" },
+                            "maximum_items": 32,
+                            "object": {
+                                "sku": { "item": "sku" },
+                                "quantity": { "item": "quantity" },
+                                "owner": { "session_variable": "x-donat-user-id" }
+                            },
+                            "returning": ["id", "sku"]
+                        }
+                    },
+                    {
+                        "name": "notes",
+                        "insert": {
+                            "table": { "schema": "public", "name": "line_notes" },
+                            "object": {
+                                "sku": { "literal": "sku-1" },
+                                "note": { "literal": "seeded" }
+                            },
+                            "returning": ["sku"]
+                        }
+                    }
+                ],
+                "result": { "notes": { "step": "notes" } }
+            }
+        ]
+    }))
+    .expect("insert_many check command metadata deserializes")
+}
+
+fn create_owned_lines_tables(database_url: &str) {
+    let mut client = postgres::Client::connect(database_url, NoTls)
+        .expect("connect to the insert_many check suite database");
+    client
+        .batch_execute(
+            "CREATE TABLE public.template_lines (\
+                kind text NOT NULL,\
+                sku text NOT NULL,\
+                quantity integer NOT NULL,\
+                PRIMARY KEY (kind, sku)\
+             );\
+             INSERT INTO public.template_lines (kind, sku, quantity) VALUES\
+                ('default', 'sku-1', 2), ('default', 'sku-2', 3);\
+             CREATE TABLE public.owned_lines (\
+                id bigserial PRIMARY KEY,\
+                sku text NOT NULL,\
+                quantity integer NOT NULL,\
+                owner text NOT NULL\
+             );\
+             CREATE TABLE public.line_notes (\
+                id bigserial PRIMARY KEY,\
+                sku text NOT NULL,\
+                note text NOT NULL\
+             )",
+        )
+        .expect("create template_lines and owned_lines tables");
+}
+
+/// The last case: a later step's check reaches the rows the seed is writing
+/// through a relationship on `sku`, which the seed returns, and reads
+/// `owner`, which it does not — so the override must point at the inserted
+/// rows whole, not at the step's narrowed projection.
+///
+/// Found by the first application that seeded rows for a caller: the step
+/// returned `[organization_id, path]`, the permission check named
+/// `updated_by`, and the statement failed with sqlstate 42703 at request
+/// time. The check reads the inserted row, whatever the author returns.
+#[test]
+fn command_insert_many_permission_check_reads_the_written_row() {
+    let suite = Suite::new("command_insert_many_check_reads_the_row")
+        .initial_metadata(insert_many_check_command_metadata())
+        .with_migrations()
+        .start();
+    create_owned_lines_tables(suite.db_url());
+
+    suite.check_query_f(
+        "commands/insert_many_check_reads_the_row.yaml",
+        donat_conformance::Transport::Http,
+    );
+}
+
 #[test]
 fn command_idempotency_is_isolated_by_source_and_explicit_role() {
     let suite = Suite::new("command_source_role_identity")

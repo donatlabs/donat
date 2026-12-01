@@ -123,7 +123,7 @@ pub async fn callback(
         return not_configured();
     };
     let config = &auth.config;
-    let cookie = flow::request_cookie(&headers, flow::flow_cookie_name());
+    let cookie = flow::request_cookie(&headers, flow::flow_cookie_name(config.cookie_secure));
     let verified = match flow::verify_callback(&params, cookie.as_deref(), now_seconds()) {
         Ok(verified) => verified,
         Err(error) => {

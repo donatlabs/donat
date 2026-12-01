@@ -127,6 +127,13 @@ metadata:
   #              at `path`; the right choice once it nears a ConfigMap's
   #              1 MiB limit, and the one that versions code and schema
   #              together
+  #   bundle     one archive, fetched by an init container before anything
+  #              reads it, verified against the digest below, unpacked into
+  #              an emptyDir at /etc/donat/bundle (`metadata/` and, with
+  #              `migrations.application.source: bundle`, `migrations/`).
+  #              For a release somebody else builds: a host that serves
+  #              declarations it did not write pins what each pod runs by
+  #              digest, and changes it only by rolling the pods.
   source: none
   # Where the engine reads it. In image mode, the directory inside your image.
   path: /etc/donat/metadata
@@ -153,6 +160,22 @@ metadata:
   #       path: databases/databases.yaml
   existingConfigMap: ""
   existingConfigMapItems: []
+  # bundle mode. `path` must then be /etc/donat/bundle/metadata.
+  bundle:
+    # Where the archive is: a plain URL, or — for a presigned one, which is a
+    # credential — a Secret key. Exactly one.
+    url: ""
+    urlSecretKeyRef:
+      name: ""
+      key: ""
+    # `sha256:<64 hex>` of the archive. Whatever answers at the URL, only the
+    # archive the release names is unpacked.
+    digest: ""
+    # The image that fetches, verifies and unpacks: needs `wget`, `sha256sum`,
+    # `tar`. Pinned by digest, because it is what checks the bundle's.
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    # The emptyDir the bundle is unpacked into.
+    sizeLimit: 64Mi
   # Metadata sources the Job deploys Process revisions for and `validate`
   # checks. Empty means the only Postgres source, which is every single-source
   # application. The engine's and the application's SQL migrations go to
@@ -168,8 +191,9 @@ migrations:
   # The engine's own `donat.*` schema, shipped in the image beside the binary.
   engineDir: /usr/share/donat/migrations
   # This application's own SQL migrations (`V<timestamp>__name.sql`). Same
-  # three sources as metadata; the directory is flat, so a ConfigMap needs no
-  # item list.
+  # sources as metadata; the directory is flat, so a ConfigMap needs no item
+  # list. `bundle` reads them from the metadata bundle's `migrations/`, at
+  # /etc/donat/bundle/migrations.
   application:
     source: none
     path: /etc/donat/migrations
@@ -452,3 +476,42 @@ ingress:
 
 # Extra manifests rendered with the release, templated (`tpl`) against it.
 extraResources: []
+
+# ---------------------------------------------------------------------------
+# A namespace isolated by policy, not by name
+# ---------------------------------------------------------------------------
+# Off by default: a self-hosted deployment's network is its own. A host that
+# runs one release per customer turns these on, so that a declaration can
+# reach its database, the collector and the Internet, and not the pods of the
+# next namespace, the API server or the cell's own services. The same policy
+# covers the migration Job's pods, which share the release's selector.
+networkPolicy:
+  enabled: false
+  ingress:
+    # Who may call the engine: NetworkPolicyPeer entries, as written — the
+    # ingress controller's namespace, say. Empty admits nobody (the kubelet's
+    # probes are not subject to policy).
+    from: []
+  egress:
+    # Name resolution, to the cluster's DNS.
+    dns: true
+    # What the pod may reach inside the cluster, as NetworkPolicyEgressRule
+    # entries: PgBouncer, the collector, the object store.
+    rules: []
+    # The public Internet, less private, link-local and loopback ranges, less
+    # `except` (the cluster's own pod and service ranges belong there).
+    internet:
+      enabled: true
+      except: []
+
+# What the namespace may hold in all: a ResourceQuota, with `hard` as written
+# (`pods`, `requests.cpu`, `limits.memory`, …), from the plan.
+resourceQuota:
+  enabled: false
+  hard: {}
+
+# What one container gets when it asks for nothing, and the most it may ask
+# for: LimitRange `limits` entries, as written.
+limitRange:
+  enabled: false
+  limits: []

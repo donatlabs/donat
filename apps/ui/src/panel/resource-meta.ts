@@ -17,9 +17,20 @@ import { formatWhen } from './format';
  * string field as `meta: { kind: 'id' }` / `meta: { kind: 'secret' }`: an id
  * is drawn as an `IdValue` (monospace, cut by CSS, copied whole), a secret as
  * a `SecretValue` (masked until revealed). An invitation's id is a secret —
- * whoever holds it may set the account's password.
+ * whoever holds it may set the account's password. A `link` is an address
+ * outside the panel, `meta: { kind: 'link' }`, drawn as an `ExternalLink`.
  */
-export type FieldKind = 'string' | 'email' | 'number' | 'boolean' | 'dateTime' | 'relation' | 'id' | 'secret';
+export type FieldKind =
+  | 'string'
+  | 'text'
+  | 'email'
+  | 'link'
+  | 'number'
+  | 'boolean'
+  | 'dateTime'
+  | 'relation'
+  | 'id'
+  | 'secret';
 
 /** Who may write a field: from a create form, an edit form, both, or neither. */
 export type WriteMode = 'both' | 'create' | 'update' | 'never';
@@ -47,6 +58,11 @@ export interface FieldMeta {
    * in 3 days", "Expired yesterday" — with the moment itself in its tooltip.
    */
   expiry?: boolean;
+  /**
+   * Written and never read back (`meta: { writeOnly: true }`): typed in a
+   * form, never on a record's page or in a list, required only to create.
+   */
+  writeOnly?: boolean;
   /** Hides the field for a record or a form state it does not apply to. */
   isVisible: (values: Record<string, unknown> | undefined) => boolean;
   /** The field's own rule: a sentence when the value is refused, else null. */
@@ -58,7 +74,7 @@ interface RawField {
   label?: string;
   system?: boolean;
   visible?: unknown;
-  meta?: { to?: unknown; kind?: unknown; options?: unknown; expiry?: unknown };
+  meta?: { to?: unknown; kind?: unknown; options?: unknown; expiry?: unknown; writeOnly?: unknown };
   opts?: {
     description?: unknown;
     required?: unknown;
@@ -73,6 +89,10 @@ const KINDS: readonly FieldKind[] = ['string', 'email', 'number', 'boolean', 'da
 function kindOf(raw: RawField): FieldKind {
   // A string declared to be an identifier or a secret.
   if (raw.kind === 'string' && (raw.meta?.kind === 'id' || raw.meta?.kind === 'secret')) return raw.meta.kind;
+  // A string declared to be an address outside the panel, opened from it.
+  if (raw.kind === 'string' && raw.meta?.kind === 'link') return 'link';
+  // A textarea's value has lines worth keeping: drawn as a block, typed in one.
+  if (raw.kind === 'textarea') return 'text';
   return (KINDS as readonly string[]).includes(raw.kind ?? '') ? (raw.kind as FieldKind) : 'string';
 }
 
@@ -88,7 +108,9 @@ function optionsOf(raw: RawField): Record<string, string> | undefined {
 /** A value of a field with declared options, in words; the value itself when it is not one of them. */
 export function optionLabel(field: Pick<FieldMeta, 'options'>, value: unknown): string {
   const text = value === undefined || value === null ? '' : String(value);
-  return field.options?.[text] ?? text;
+  // Own keys only: a row holding `__proto__` or `constructor` is that text,
+  // not the object's prototype handed to React.
+  return field.options && Object.hasOwn(field.options, text) ? field.options[text] : text;
 }
 
 function writeOf(raw: RawField): WriteMode {
@@ -110,6 +132,7 @@ export function fieldMeta(name: string, raw: RawField): FieldMeta {
     to,
     options: optionsOf(raw),
     ...(raw.meta?.expiry === true ? { expiry: true } : {}),
+    ...((raw.meta as { writeOnly?: unknown } | undefined)?.writeOnly === true ? { writeOnly: true } : {}),
     isVisible: (values) =>
       raw.visible === undefined
         ? true
@@ -161,6 +184,11 @@ export function recordName(record: Record<string, unknown> | undefined, def: Res
   const secret = (name: string) => fields.some((meta) => meta.name === name && meta.kind === 'secret');
   const field = def?.displayField;
   const value = field && !secret(field) ? record[field] : undefined;
+  // A record named by a time (a window of traffic, a backup) is named as a
+  // person reads that time, as its column is.
+  if (value !== undefined && value !== null && value !== '' && fields.some((meta) => meta.name === field && meta.kind === 'dateTime')) {
+    return formatDateTime(value);
+  }
   if (value !== undefined && value !== null && value !== '') return String(value);
   if (secret(keyField(def)?.name ?? 'id') || secret('id')) return '';
   return record.id === undefined || record.id === null ? '' : String(record.id);

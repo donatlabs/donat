@@ -8,8 +8,9 @@ import { standsFromEnv } from '../stands';
 import { EVENTS as JOURNAL_EVENTS } from '../stands/people';
 import type { StatusOption } from '../stands/types';
 import { MASK } from './ids';
-import { dayLabel, sameCondition, statusSelection, withStatus } from './resource-list';
-import { fieldMeta, recordName } from './resource-meta';
+import { recordTitles } from './presentation';
+import { dayLabel, optionFacetFields, sameCondition, statusSelection, withStatus } from './resource-list';
+import { fieldMeta, formatDateTime, recordName } from './resource-meta';
 
 /**
  * The data screens — a resource's list, its record, the create and edit
@@ -679,6 +680,13 @@ describe('the declarations the screens read', () => {
     expect(next).toEqual([other, { or: [{ field: 'accepted_at', op: 'isNotNull' }] }]);
   });
 
+  it('offers a field of declared words as a facet once, by the status facet when it is the status', () => {
+    const status = fieldMeta('status', { kind: 'string', meta: { options: { awaiting_payment: 'Awaiting payment' } } });
+    const purpose = fieldMeta('purpose', { kind: 'string', meta: { options: { recovery: 'Password recovery' } } });
+    expect(optionFacetFields([status, purpose], new Set(['status'])).map((field) => field.name)).toEqual(['purpose']);
+    expect(optionFacetFields([status, purpose], new Set()).map((field) => field.name)).toEqual(['status', 'purpose']);
+  });
+
   it('reads declared id, secret and option fields', () => {
     expect(fieldMeta('id', { kind: 'string', meta: { kind: 'secret' } }).kind).toBe('secret');
     expect(fieldMeta('user_id', { kind: 'string', meta: { kind: 'id' } }).kind).toBe('id');
@@ -706,6 +714,20 @@ describe('the declarations the screens read', () => {
     >[1];
     expect(recordName({ id: 'p-1', name: '' }, plain)).toBe('p-1');
     expect(recordName({ id: 'p-1', name: 'Luna' }, plain)).toBe('Luna');
+  });
+
+  it('names a record whose display field is a time as a person reads that time', () => {
+    const samples = {
+      name: 'traffic',
+      displayField: 'period_start',
+      fields: { id: { kind: 'string' }, period_start: { kind: 'dateTime' } },
+    } as unknown as Parameters<typeof recordName>[1];
+    const name = recordName({ id: 'u-1', period_start: '2026-11-30T22:00:00+00:00' }, samples);
+    expect(name).not.toContain('T22:00:00');
+    expect(name).toBe(formatDateTime('2026-11-30T22:00:00+00:00'));
+    // And as the list's title, which a stand's presentation names.
+    const { title } = recordTitles({ id: 'u-1', period_start: '2026-11-30T22:00:00+00:00' }, samples, { title: 'period_start' } as never);
+    expect(title).toBe(formatDateTime('2026-11-30T22:00:00+00:00'));
   });
 
   it('reads a routine journal event as information, never as a failure', () => {

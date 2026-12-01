@@ -224,6 +224,33 @@ impl Stand {
             serde_json::from_str(&text).unwrap_or(Json::String(text)),
         ))
     }
+
+    /// The same, with the body sent as exactly these bytes: a signature is
+    /// computed over them, and re-serializing would change what was signed.
+    pub fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<(u16, Json)> {
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| anyhow!("bad HTTP method {method}"))?;
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.base_url))
+            .body(body);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let response = req.send().with_context(|| format!("requesting {path}"))?;
+        let code = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        Ok((
+            code,
+            serde_json::from_str(&text).unwrap_or(Json::String(text)),
+        ))
+    }
 }
 
 /// What the stand's children see. The parent's environment is not inherited:

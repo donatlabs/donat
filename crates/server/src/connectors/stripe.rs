@@ -28,7 +28,7 @@ use donat_connectors::sdk::{
     RawHttpResponse, ReqwestTransport, Secret, SignatureEncoding, SystemResolver,
     TransportErrorKind, Trigger, WebhookVerifier,
 };
-use donat_ir::TypedValue;
+use donat_ir::{CanonicalNumber, TypedValue};
 use donat_metadata::{ConnectorConfig, ConnectorOperation, ConnectorOperationProfile};
 // HMAC now lives behind the SDK's verifier; the alias survives for the
 // crate-local tests that sign a fixture body.
@@ -61,6 +61,24 @@ pub const COMPLETED_WEBHOOK_OPERATION: &str = "checkout.completed_webhook";
 pub const STRIPE_OPERATION_VERSION: &str = "v1";
 pub const COMPLETED_WEBHOOK_TRIGGER: &str = "checkout.session.completed";
 pub const STRIPE_TRIGGER_VERSION: &str = "1.0.0";
+/// The same trigger for an instance that asks for what a payment paid for
+/// (`settings: { checkout_event: with_payment }`): the event also carries the
+/// Payment Link, the amount and the currency (empty or zero when the checkout
+/// came from no link). Opt-in, so a deployment with a process waiting on the
+/// 1.0.0 shape recompiles that process to the revision it was deployed at.
+pub const STRIPE_TRIGGER_WITH_PAYMENT_VERSION: &str = "1.1.0";
+/// The `settings` key and value that ask for it.
+pub const CHECKOUT_EVENT_SETTING: &str = "checkout_event";
+pub const CHECKOUT_EVENT_WITH_PAYMENT: &str = "with_payment";
+
+/// Whether an instance asked for the payment details on its checkout event.
+pub(crate) fn with_payment(config: &ConnectorConfig) -> bool {
+    config
+        .settings
+        .get(CHECKOUT_EVENT_SETTING)
+        .map(String::as_str)
+        == Some(CHECKOUT_EVENT_WITH_PAYMENT)
+}
 
 const STRIPE_API_ORIGIN: &str = "https://api.stripe.com";
 const WEBHOOK_TIMESTAMP_TOLERANCE: i64 = 300;
@@ -351,6 +369,13 @@ pub(crate) fn validate_stripe_instance_metadata(
             "stripe connector does not accept configured headers",
         ));
     }
+    for (key, value) in &config.settings {
+        if key != CHECKOUT_EVENT_SETTING || value != CHECKOUT_EVENT_WITH_PAYMENT {
+            return Err(StripeConfigError::new(
+                "stripe connector accepts one setting, checkout_event: with_payment",
+            ));
+        }
+    }
     let mut declared = HashSet::new();
     for operation in operations {
         if !declared.insert(operation.name.as_str()) {
@@ -400,6 +425,9 @@ pub struct StripeConnector {
     /// The one declared request this connector can make.
     checkout_session: SdkOperation,
     transport: ReqwestTransport,
+    /// The checkout event also carries `payment_link`, `amount_total` and
+    /// `currency` (`settings: { checkout_event: with_payment }`).
+    with_payment: bool,
 }
 
 impl StripeConnector {
@@ -431,7 +459,9 @@ impl StripeConnector {
             .as_deref()
             .filter(|value| !value.is_empty())
             .ok_or_else(|| StripeConfigError::new("stripe api_version is required"))?;
-        Self::new(secret_key, webhook_secret, api_version, STRIPE_API_ORIGIN)
+        let mut connector = Self::new(secret_key, webhook_secret, api_version, STRIPE_API_ORIGIN)?;
+        connector.with_payment = with_payment(config);
+        Ok(connector)
     }
 
     #[cfg(test)]
@@ -509,6 +539,7 @@ impl StripeConnector {
             origin,
             checkout_session,
             transport: ReqwestTransport::new(),
+            with_payment: false,
         })
     }
 
@@ -683,6 +714,16 @@ impl StripeConnector {
             id: String,
             client_reference_id: String,
             payment_status: String,
+            /// The Payment Link the checkout was opened from, when it was:
+            /// what a process compares to know *what* was paid for, since
+            /// `client_reference_id` is a parameter the buyer can put on any
+            /// link of the account.
+            #[serde(default)]
+            payment_link: Option<String>,
+            #[serde(default)]
+            amount_total: Option<i64>,
+            #[serde(default)]
+            currency: Option<String>,
         }
 
         let event: Event =
@@ -720,6 +761,28 @@ impl StripeConnector {
                 TypedValue::String(event.data.object.payment_status),
             ),
         ]));
+        let output = if self.with_payment {
+            let TypedValue::Object(mut fields) = output else {
+                unreachable!("the checkout output is an object")
+            };
+            fields.insert(
+                "payment_link".to_owned(),
+                TypedValue::String(event.data.object.payment_link.unwrap_or_default()),
+            );
+            fields.insert(
+                "amount_total".to_owned(),
+                TypedValue::Number(CanonicalNumber::I64(
+                    event.data.object.amount_total.unwrap_or_default(),
+                )),
+            );
+            fields.insert(
+                "currency".to_owned(),
+                TypedValue::String(event.data.object.currency.unwrap_or_default()),
+            );
+            TypedValue::Object(fields)
+        } else {
+            output
+        };
         let redacted_metadata = TypedValue::Object(BTreeMap::from([(
             "normalized_event".to_owned(),
             TypedValue::String(COMPLETED_WEBHOOK_TRIGGER.to_owned()),
@@ -770,6 +833,7 @@ pub(crate) fn build_registered_instance(
     let webhook_spec = catalog::compile_stripe_checkout_completed_trigger_spec(
         context.metadata,
         context.definition,
+        with_payment(&instance.config),
     )
     .map_err(invalid)?;
     let webhook = CompiledWebhookTrigger {
@@ -979,7 +1043,11 @@ fn stripe_webhook_configuration_fingerprint(
         module_semantic_version: definition.semantic_version,
         runtime_abi: definition.runtime_abi,
         trigger_name: COMPLETED_WEBHOOK_TRIGGER,
-        trigger_version: STRIPE_TRIGGER_VERSION,
+        trigger_version: if with_payment(config) {
+            STRIPE_TRIGGER_WITH_PAYMENT_VERSION
+        } else {
+            STRIPE_TRIGGER_VERSION
+        },
         endpoint_identity: &config.endpoint_identity,
         credential_identity: &config.credential_identity,
         api_version,
@@ -1157,8 +1225,8 @@ mod tests {
 
     use super::{
         super::{ConnectorErrorClass, canonical_json_sha256},
-        CheckoutLineItem, CheckoutMode, CheckoutSessionInput, HmacSha256, StripeConnector,
-        TypedValue,
+        CanonicalNumber, CheckoutLineItem, CheckoutMode, CheckoutSessionInput, HmacSha256,
+        StripeConnector, TypedValue,
     };
 
     const WEBHOOK_SECRET: &str = "whsec_independent_test_secret";
@@ -1213,6 +1281,51 @@ mod tests {
 
     fn deadline() -> tokio::time::Instant {
         tokio::time::Instant::now() + Duration::from_secs(2)
+    }
+
+    #[test]
+    fn a_completed_checkout_says_which_payment_link_and_amount_it_paid() {
+        let mut connector =
+            StripeConnector::for_test("sk_test_unused", WEBHOOK_SECRET, "2026-07-27")
+                .expect("test Stripe connector builds");
+        connector.with_payment = true;
+        let body = br#"{"id":"evt_link","type":"checkout.session.completed","data":{"object":{"object":"checkout.session","id":"cs_link","client_reference_id":"00000000-0000-4000-8000-000000000042","payment_status":"paid","payment_link":"plink_team","amount_total":4900,"currency":"usd"}}}"#;
+        let event = connector
+            .verify_completed_webhook_at(
+                &signed_signature_headers(1_700_000_000, body),
+                body,
+                1_700_000_100,
+            )
+            .expect("a signed completion from a Payment Link verifies");
+        let TypedValue::Object(output) = event.output() else {
+            panic!("verified webhook output is an object");
+        };
+        assert_eq!(
+            output.get("payment_link"),
+            Some(&TypedValue::String("plink_team".to_owned()))
+        );
+        assert_eq!(
+            output.get("amount_total"),
+            Some(&TypedValue::Number(CanonicalNumber::I64(4900)))
+        );
+        assert_eq!(
+            output.get("currency"),
+            Some(&TypedValue::String("usd".to_owned()))
+        );
+    }
+    #[test]
+    fn the_payment_details_are_asked_for_by_one_setting_and_nothing_else_is_accepted() {
+        let mut config = donat_metadata::ConnectorConfig::default();
+        assert!(!super::with_payment(&config));
+        config
+            .settings
+            .insert("checkout_event".into(), "with_payment".into());
+        assert!(super::with_payment(&config));
+        assert!(super::validate_stripe_instance_metadata(&config, &[]).is_ok());
+        config
+            .settings
+            .insert("checkout_event".into(), "everything".into());
+        assert!(super::validate_stripe_instance_metadata(&config, &[]).is_err());
     }
 
     fn signature_headers(value: &str) -> HeaderMap {
@@ -1508,6 +1621,12 @@ mod tests {
             output.get("payment_status"),
             Some(&TypedValue::String("paid".to_owned()))
         );
+
+        // An instance that did not ask for the payment's details gets the
+        // 1.0.0 shape exactly: a process deployed against it recompiles to
+        // its own revision.
+        assert_eq!(output.len(), 5, "{output:?}");
+        assert_eq!(output.get("payment_link"), None);
 
         let mut modified = COMPLETED_BODY.to_vec();
         modified.push(b' ');

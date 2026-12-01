@@ -46,7 +46,13 @@ sign-in are read through two relationships, and a reset link is an invitation.
 a list's default order and view, faceted filters, period, inspector and
 related card are presentation settings, a resource read only on its parent's
 page is `nav: false`, and a link into a list writes the list's own filter.
-**Status: draft, August 2026.**
+[[platform/decisions/009-an-organization-is-a-deployment-and-the-engine-does-not-know-it-is-hosted|009]]:
+the hosted service — an organization (above a tenant) is one unchanged
+deployment of the stock engine; nothing in the engine names it; the engine
+owes a host that serves untrusted declarations a short list of refusals
+(env prefix, pool ceiling, loader containment, `lock_timeout`, bundle mode),
+each a test here. The service itself is the private `donatlabs/cloud`.
+**Status: draft, August 2026; 009 proposed November 2026.**
 
 ### [[platform/research-multitenancy-elsewhere|Multitenancy elsewhere]]
 What Hasura, Supabase/PostgREST and Nile do about tenants, written to check the

@@ -130,6 +130,7 @@ Both come from one of three places (`metadata.source`,
 | `none` | No metadata (the engine serves nothing of an application's), or no application migrations. |
 | `configMap` | Rendered from `files` (path to content), or a ConfigMap you manage (`existingConfigMap`). |
 | `image` | Baked into your own image at `path`. |
+| `bundle` | One archive (`metadata/`, and `migrations/` with `migrations.application.source: bundle`), fetched by an init container before anything reads it, verified against `metadata.bundle.digest`, unpacked into an emptyDir at `/etc/donat/bundle`. For a release somebody else builds: pinned by digest, changed only by rolling the pods. |
 
 **From values.** Nested paths keep their directories, so `!include` resolves
 as it does on disk:
@@ -349,7 +350,13 @@ restart, and the start-up log names each such reference.
 | `logFormat` | `json` | `DONAT_LOG_FORMAT`: `json` or `text`. |
 | `login.enabled` | `false` | The Secret holds `DONAT_AUTH_SESSION_KEY`; set `DONAT_AUTH_PUBLIC_URL`. |
 | `login.publicUrl` | `""` | The browser origin. When empty: `https://<host>` for a single ingress host listed under `ingress.tls`, refused otherwise. |
-| `metadata.source` | `none` | `none`, `configMap` or `image`. |
+| `metadata.source` | `none` | `none`, `configMap`, `image` or `bundle`. |
+| `metadata.bundle.url` / `urlSecretKeyRef` | `""` | `bundle`: where the archive is; a presigned URL goes through a Secret. Exactly one. |
+| `metadata.bundle.digest` | `""` | `bundle`: `sha256:<64 hex>` of the archive. Required. |
+| `metadata.bundle.image` / `sizeLimit` | `alpine:3.20@sha256:…` / `64Mi` | `bundle`: what fetches and unpacks, and how big the emptyDir may grow. |
+| `networkPolicy.enabled` | `false` | A default-deny NetworkPolicy for the release's pods: `ingress.from` peers, `egress.rules`, DNS, and the Internet less private ranges and `egress.internet.except`. |
+| `resourceQuota.enabled` / `hard` | `false` / `{}` | A ResourceQuota for the namespace, `hard` as written. |
+| `limitRange.enabled` / `limits` | `false` / `[]` | A LimitRange for the namespace, `limits` as written. |
 | `metadata.path` | `/etc/donat/metadata` | Where the engine reads it (in your image, for `image`). |
 | `metadata.files` | `{}` | `configMap`: relative path to content. |
 | `metadata.existingConfigMap` / `existingConfigMapItems` | `""` / `[]` | `configMap`: a ConfigMap you manage, and where each key lands. |
