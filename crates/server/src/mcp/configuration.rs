@@ -241,7 +241,7 @@ fn defs() -> Vec<Json> {
             "name": SET_SECRET,
             "title": "Keep a secret",
             "annotations": annotations("Keep a secret", false, false),
-            "description": "Keep a secret — an API key, a token, a password — as the value of a variable a declaration reads (`value_from_env: APP_STRIPE_KEY`, `from_env: …`). It is sealed, takes effect on every serving process within half a minute, and is never shown again by any tool: config_secrets lists only names. Ask the person for the value; never invent one, and never repeat it back. A variable the deployment's environment sets is changed there, not here. Returns {\"kept\": variable}.",
+            "description": "Keep a secret — an API key, a token, a password — as the value of a variable a declaration reads (`value_from_env: APP_STRIPE_KEY`, `from_env: …`). It is sealed, takes effect on every serving process within half a minute, and no configuration tool shows it again: config_secrets lists only names (a declaration that sends the variable somewhere sends it there, as with any environment variable). Ask the person for the value; never invent one, and never repeat it back. A variable the deployment's environment sets is changed there, not here. Returns {\"kept\": variable}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -551,9 +551,7 @@ async fn answer(
                 .await
                 .map_err(failed)?;
             // This process holds it at once; the others on their next look.
-            let store = crate::secrets::refresh::store();
-            let before = store.get(variable);
-            store.record(variable, value.to_string(), before.as_deref());
+            secret::hold_one(variable, value.to_string());
             Ok(json!({ "kept": variable }))
         }
         SECRETS => {
@@ -567,7 +565,7 @@ async fn answer(
                 .await
                 .map_err(failed)?;
             if deleted {
-                crate::secrets::refresh::store().forget(variable);
+                secret::let_go(variable);
             }
             Ok(json!({ "deleted": deleted }))
         }

@@ -178,24 +178,61 @@ pub async fn open_all(
     Ok((opened, unopened))
 }
 
-/// Hold the kept secrets where credentials are read, and let go of those no
-/// longer kept. The variables held last time are `held`; returns this time's.
-pub fn hold(opened: Vec<(String, String)>, held: &[String]) -> Vec<String> {
+/// The variables this process holds a kept secret for: whatever wrote them —
+/// the look every serving process takes, or a tool answered here — so a
+/// secret let go anywhere is let go here on the next look.
+fn held() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    HELD.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Hold one kept secret now. A variable the environment sets is the
+/// environment's, on every process: it is not held, whatever was kept.
+pub fn hold_one(variable: &str, value: String) -> bool {
+    if std::env::var_os(variable).is_some() {
+        return false;
+    }
     let store = crate::secrets::refresh::store();
-    let now: Vec<String> = opened
+    let before = store.get(variable);
+    store.record(variable, value, before.as_deref());
+    held().insert(variable.to_string());
+    true
+}
+
+/// Let one kept secret go now: reads fall back to the environment.
+pub fn let_go(variable: &str) {
+    if held().remove(variable) {
+        crate::secrets::refresh::store().forget(variable);
+    }
+}
+
+/// Hold exactly the kept secrets `opened`: every one the environment does not
+/// set, and none other this process held. The variables kept but set by the
+/// environment are returned, to be said.
+pub fn hold(opened: Vec<(String, String)>) -> Vec<String> {
+    let now: std::collections::BTreeSet<String> = opened
         .iter()
         .map(|(variable, _)| variable.clone())
         .collect();
-    for variable in held {
-        if !now.contains(variable) {
-            store.forget(variable);
+    let gone: Vec<String> = held()
+        .iter()
+        .filter(|v| !now.contains(*v))
+        .cloned()
+        .collect();
+    for variable in gone {
+        let_go(&variable);
+    }
+    let mut shadowed = Vec::new();
+    for (variable, value) in opened {
+        if !hold_one(&variable, value) {
+            let_go(&variable);
+            shadowed.push(variable);
         }
     }
-    for (variable, value) in opened {
-        let before = store.get(&variable);
-        store.record(&variable, value, before.as_deref());
-    }
-    now
+    shadowed
 }
 
 #[cfg(test)]
@@ -233,12 +270,22 @@ mod tests {
     #[test]
     fn a_kept_secret_is_read_as_the_variable_and_let_go_when_no_longer_kept() {
         let variable = "APP_TEST_KEPT_SECRET_HOLD";
-        let held = hold(vec![(variable.to_string(), "one".to_string())], &[]);
+        hold(vec![(variable.to_string(), "one".to_string())]);
         assert_eq!(crate::secrets::current(variable).as_deref(), Some("one"));
-        let held = hold(vec![(variable.to_string(), "two".to_string())], &held);
+        hold(vec![(variable.to_string(), "two".to_string())]);
         assert_eq!(crate::secrets::current(variable).as_deref(), Some("two"));
-        hold(Vec::new(), &held);
+        // Kept by a tool on this process, then gone from the store: let go.
+        assert!(hold_one("APP_TEST_KEPT_SECRET_TOOL", "x".into()));
+        hold(Vec::new());
         assert_eq!(crate::secrets::current(variable), None);
+        assert_eq!(crate::secrets::current("APP_TEST_KEPT_SECRET_TOOL"), None);
+        // What the environment sets stays the environment's.
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(
+            hold(vec![("PATH".to_string(), "kept".to_string())]),
+            ["PATH"]
+        );
+        assert_eq!(crate::secrets::current("PATH"), Some(path));
     }
 
     #[test]

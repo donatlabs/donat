@@ -293,7 +293,12 @@ projects that already have them.
    lists names), never a `DONAT_` variable, never one the environment sets,
    within `DONAT_METADATA_ENV_PREFIX` when that is set. What is read once at
    start-up (a database URL, an OAuth2 client identity) takes a restart.
-   Not yet: adding a database or a connector from the panel.* `value_from_secret`, adding a database and a
+   What the environment sets stays the environment's on every process (a
+   kept secret it also sets is not used, and said); a secret let go on one
+   process is let go on every other at its next look. Rotating
+   `DONAT_CREDENTIAL_KEY` strands the kept secrets (each is said and left
+   out): they are written again under the new key. Not yet: adding a
+   database or a connector from the panel.* `value_from_secret`, adding a database and a
    connector from the panel.
 7. **Files, for those who have them.** `donat config import` for an existing
    metadata directory (petshop, pethub, a customer's repository), `export`
