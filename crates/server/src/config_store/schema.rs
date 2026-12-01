@@ -126,7 +126,7 @@ fn default_sql(column: &str, value: &serde_json::Value) -> Result<String, String
 }
 
 /// A column's definition in `CREATE TABLE` or `ADD COLUMN`.
-fn column_sql(column: &DeclaredColumn) -> Result<String, String> {
+fn column_sql(column: &DeclaredColumn, in_key: bool) -> Result<String, String> {
     if !is_name(&column.name) {
         return Err(format!(
             "`{}` is not a column name: lower-case letters, digits and `_`, starting with a letter or `_`",
@@ -157,10 +157,16 @@ fn column_sql(column: &DeclaredColumn) -> Result<String, String> {
         }
         sql.push_str(&format!(" DEFAULT {}", default_sql(&column.name, default)?));
     }
-    if column.required || column.generated.is_some() {
+    if is_required(column, in_key) {
         sql.push_str(" NOT NULL");
     }
     Ok(sql)
+}
+
+/// Whether a column never holds an empty value: declared so, generated, or
+/// part of the primary key (which Postgres makes required whatever is said).
+fn is_required(column: &DeclaredColumn, in_key: bool) -> bool {
+    column.required || column.generated.is_some() || in_key
 }
 
 /// The statements that make the database hold every owned table of `tables`
@@ -188,7 +194,7 @@ pub fn plan(
         let table_sql = format!("{}.{}", ident(&schema), ident(&name));
         let mut definitions = Vec::new();
         for column in &entry.columns {
-            match column_sql(column) {
+            match column_sql(column, entry.primary_key.contains(&column.name)) {
                 Ok(sql) => definitions.push((column, sql)),
                 Err(problem) => refusals.push(format!("`{qualified}`: {problem}")),
             }
@@ -230,6 +236,18 @@ pub fn plan(
             Some(existing) => {
                 for (column, sql) in &definitions {
                     match existing.iter().find(|live| live.name == column.name) {
+                        None if column
+                            .default
+                            .as_ref()
+                            .and_then(|default| default.get("function"))
+                            .and_then(|function| function.as_str())
+                            == Some("gen_random_uuid") =>
+                        {
+                            refusals.push(format!(
+                                "`{qualified}`: column `{}` is added with a default of gen_random_uuid(), which rewrites the whole table under a lock that stops it being served; add it with no default and fill it with a data change",
+                                column.name
+                            ));
+                        }
                         None if column.required
                             && column.default.is_none()
                             && column.generated.is_none() =>
@@ -248,7 +266,8 @@ pub fn plan(
                                     column.name, live.data_type
                                 ));
                             }
-                            let required = column.required || column.generated.is_some();
+                            let required =
+                                is_required(column, entry.primary_key.contains(&column.name));
                             if required && live.nullable {
                                 refusals.push(format!(
                                     "`{qualified}`: column `{}` may be empty in the database and is declared required; making a column required is not done by the applier yet",
@@ -263,14 +282,9 @@ pub fn plan(
                         }
                     }
                 }
-                for live in existing {
-                    if !entry.columns.iter().any(|column| column.name == live.name) {
-                        refusals.push(format!(
-                            "`{qualified}`: column `{}` is in the database and not declared; dropping a column is not done by the applier yet — declare it",
-                            live.name
-                        ));
-                    }
-                }
+                // A column the database has and the declaration does not is
+                // left alone: nothing is dropped, so a release from before a
+                // column was added still checks, and can be published again.
             }
         }
     }
@@ -287,11 +301,32 @@ pub enum Applied {
     Done(Vec<String>),
     /// What the declaration asks that the applier does not take.
     Refused(Vec<String>),
+    /// Nothing about the release: a lock not granted in time, a deadlock, a
+    /// connection lost. Nothing was changed; it is tried again.
+    Retry(String),
 }
 
-/// Read what the database holds of the owned tables, plan, and run the plan
-/// in one transaction.
-pub async fn apply(database_url: &str, tables: &[TableEntry]) -> anyhow::Result<Applied> {
+/// Whether a failed statement is the database's moment rather than the
+/// release's fault.
+fn is_passing(error: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::SqlState;
+    match error.code() {
+        Some(code) => [
+            SqlState::LOCK_NOT_AVAILABLE,
+            SqlState::T_R_DEADLOCK_DETECTED,
+            SqlState::T_R_SERIALIZATION_FAILURE,
+            SqlState::QUERY_CANCELED,
+            SqlState::ADMIN_SHUTDOWN,
+            SqlState::CANNOT_CONNECT_NOW,
+        ]
+        .contains(code),
+        None => true,
+    }
+}
+
+/// Read what the database holds of the owned tables and plan, changing
+/// nothing: `Done` carries the statements [`execute`] runs.
+pub async fn plan_for(database_url: &str, tables: &[TableEntry]) -> anyhow::Result<Applied> {
     let owned: Vec<&TableEntry> = tables
         .iter()
         .filter(|entry| !entry.columns.is_empty())
@@ -299,7 +334,7 @@ pub async fn apply(database_url: &str, tables: &[TableEntry]) -> anyhow::Result<
     if owned.is_empty() {
         return Ok(Applied::Done(Vec::new()));
     }
-    let mut client = super::db::connect(database_url).await?;
+    let client = super::db::connect(database_url).await?;
     let mut live: HashMap<(String, String), Vec<LiveColumn>> = HashMap::new();
     for entry in &owned {
         let (schema, name) = (
@@ -320,13 +355,19 @@ pub async fn apply(database_url: &str, tables: &[TableEntry]) -> anyhow::Result<
             .context("reading the database's tables")?;
         let exists = client
             .query_opt(
-                "SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                "SELECT c.relkind IN ('r', 'p') FROM pg_catalog.pg_class c
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
                   WHERE n.nspname = $1 AND c.relname = $2",
                 &[&schema, &name],
             )
             .await?
-            .is_some();
-        if exists {
+            .map(|row| row.get::<_, bool>(0));
+        if exists == Some(false) {
+            return Ok(Applied::Refused(vec![format!(
+                "`{schema}.{name}` is in the database and is not a table (a view or a sequence); the configuration declares tables"
+            )]));
+        }
+        if exists == Some(true) {
             live.insert(
                 (schema, name),
                 rows.iter()
@@ -340,23 +381,35 @@ pub async fn apply(database_url: &str, tables: &[TableEntry]) -> anyhow::Result<
         }
     }
     let owned: Vec<TableEntry> = owned.into_iter().cloned().collect();
-    let steps = match plan(&owned, &live) {
-        Ok(steps) => steps,
-        Err(refusals) => return Ok(Applied::Refused(refusals)),
-    };
-    if !steps.is_empty() {
-        let transaction = client.transaction().await?;
-        transaction
-            .batch_execute("SET LOCAL lock_timeout = '5s'")
-            .await?;
-        for step in &steps {
-            if let Err(error) = transaction.batch_execute(step).await {
-                return Ok(Applied::Refused(vec![format!("`{step}` failed: {error}")]));
-            }
-        }
-        transaction.commit().await?;
+    Ok(match plan(&owned, &live) {
+        Ok(steps) => Applied::Done(steps),
+        Err(refusals) => Applied::Refused(refusals),
+    })
+}
+
+/// Run planned statements in one transaction: all of them, or none.
+pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<Applied> {
+    if steps.is_empty() {
+        return Ok(Applied::Done(Vec::new()));
     }
-    Ok(Applied::Done(steps))
+    let mut client = super::db::connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .batch_execute("SET LOCAL lock_timeout = '5s'")
+        .await?;
+    for step in steps {
+        if let Err(error) = transaction.batch_execute(step).await {
+            return Ok(if is_passing(&error) {
+                Applied::Retry(format!("`{step}`: {error}"))
+            } else {
+                Applied::Refused(vec![format!("`{step}` failed: {error}")])
+            });
+        }
+    }
+    if let Err(error) = transaction.commit().await {
+        return Ok(Applied::Retry(format!("committing the schema: {error}")));
+    }
+    Ok(Applied::Done(steps.to_vec()))
 }
 
 #[cfg(test)]
@@ -435,13 +488,13 @@ primary_key: [id]
             ]),
         )
         .unwrap_err();
-        assert_eq!(refusals.len(), 3, "{refusals:?}");
+        assert_eq!(refusals.len(), 2, "{refusals:?}");
         assert!(refusals[0].contains("column `id` is integer in the database and declared bigint"));
         assert!(
             refusals[1]
                 .contains("column `name` may be empty in the database and is declared required")
         );
-        assert!(refusals[2].contains("column `legacy` is in the database and not declared"));
+        // `legacy`, in the database and not declared, is left alone.
 
         let required = table(
             "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\n  - { name: tag, type: text, required: true }\n",
@@ -449,6 +502,34 @@ primary_key: [id]
         let refusals = plan(&[required], &live(&[("id", "bigint", true)])).unwrap_err();
         assert!(
             refusals[0].contains("added as required with no default"),
+            "{refusals:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_column_is_required_whatever_it_says_and_stays_so() {
+        let keyed = table(
+            "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: uuid, default: { function: gen_random_uuid } }\nprimary_key: [id]\n",
+        );
+        let created = plan(std::slice::from_ref(&keyed), &HashMap::new()).unwrap();
+        assert!(
+            created[1].contains(r#""id" uuid DEFAULT gen_random_uuid() NOT NULL"#),
+            "{created:?}"
+        );
+        assert_eq!(
+            plan(&[keyed], &live(&[("id", "uuid", false)])).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_column_that_would_rewrite_the_table_is_not_added() {
+        let with_uuid = table(
+            "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\n  - { name: tag, type: uuid, default: { function: gen_random_uuid } }\n",
+        );
+        let refusals = plan(&[with_uuid], &live(&[("id", "bigint", true)])).unwrap_err();
+        assert!(
+            refusals[0].contains("rewrites the whole table"),
             "{refusals:?}"
         );
     }

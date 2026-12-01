@@ -272,7 +272,14 @@ projects that already have them.
    *Not yet:* `unique`, `checks`, `indexes`, foreign keys, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or
-   columns that the serving release does not read. Originally: `columns` and friends, the plan, confirmations, data
+   columns that the serving release does not read. Every check that does not
+   need the new tables (the environment, the session settings, the plan of
+   every source) runs before anything is changed; a column the database has
+   and the declaration does not is left alone (nothing is dropped, so an
+   earlier release still checks and is published again); a key column is
+   required whatever it says; a lock not granted in time or a lost
+   connection leaves the release queued; a column whose default would
+   rewrite the table (`gen_random_uuid()`) is not added. Originally: `columns` and friends, the plan, confirmations, data
    changes.
 5. **Panel.** Configuration screens from the Donat design system blocks.
 6. **Secrets and sources.** `value_from_secret`, adding a database and a

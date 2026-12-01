@@ -291,3 +291,39 @@ fn a_required_column_without_a_default_is_refused_over_existing_rows() {
     );
     assert_eq!(columns_of(&s, "orders").len(), 4, "nothing was added");
 }
+
+#[test]
+fn a_release_from_before_a_column_was_added_is_published_again() {
+    let s = deployment("config_schema_undo");
+    let owner = person("ann", "owner");
+    orders(&s, &owner);
+    answered(call(&s, &owner, "config_publish", json!({})));
+    apply(&s);
+    answered(call(
+        &s,
+        &owner,
+        "config_add_column",
+        json!({ "source": "default", "table": "orders",
+                "column": { "name": "note", "type": "text" } }),
+    ));
+    answered(call(&s, &owner, "config_publish", json!({})));
+    apply(&s);
+    assert_eq!(release(&s, &owner, 3)["current"], json!(true));
+
+    // Release 2 does not declare `note`; the column is left alone, and the
+    // release checks and is served again.
+    answered(call(
+        &s,
+        &owner,
+        "config_republish",
+        json!({ "release": 2 }),
+    ));
+    apply(&s);
+    let again = release(&s, &owner, 4);
+    assert_eq!(
+        (again["state"].clone(), again["current"].clone()),
+        (json!("applied"), json!(true)),
+        "{again}"
+    );
+    assert_eq!(columns_of(&s, "orders").len(), 5, "nothing was dropped");
+}

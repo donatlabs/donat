@@ -508,14 +508,20 @@ async fn check_release(
     config_store::write_dir(dir.path(), documents).map_err(|e| Verdict::Retry(format!("{e:#}")))?;
     let metadata = donat_metadata::load_metadata_dir(dir.path())
         .map_err(|error| Verdict::Refuse(format!("the release does not load: {error}")))?;
+    // What would stop serving whatever the database holds, first: nothing
+    // is changed in the database for a release refused anyway.
     let mut problems = metadata_env_problems(dir.path());
     problems.extend(serve_session_problems(dir.path()));
-    let mut sources = Vec::new();
-    for source in metadata
+    if !problems.is_empty() {
+        return Err(Verdict::Refuse(problems.join("\n")));
+    }
+    let postgres: Vec<&donat_metadata::Source> = metadata
         .sources
         .iter()
         .filter(|source| source.kind == donat_metadata::SourceKind::Postgres)
-    {
+        .collect();
+    let mut sources = Vec::new();
+    for source in &postgres {
         let selection = resolve_metadata_source(
             args,
             dir.path().to_path_buf(),
@@ -523,19 +529,18 @@ async fn check_release(
             &|name| std::env::var(name),
         )
         .map_err(|error| Verdict::Refuse(format!("source `{}`: {error:#}", source.name)))?;
-        // The declared schema first (spec 022 phase 4): the tables and
-        // columns the release owns are created before the release is checked
-        // against the database. Only additive steps are taken, so a release
-        // refused after them leaves nothing the serving release reads changed.
-        match config_store::schema::apply(&selection.database_url, &source.tables).await {
-            Ok(config_store::schema::Applied::Refused(refusals)) => {
-                return Err(Verdict::Refuse(refusals.join("\n")));
-            }
-            Ok(config_store::schema::Applied::Done(steps)) => {
-                for step in &steps {
-                    tracing::info!(release = number, source = %source.name, "{step}");
-                }
-            }
+        sources.push(selection);
+    }
+    // The declared schema (spec 022 phase 4), planned for every source before
+    // any is changed: a refusal anywhere changes nothing anywhere.
+    use config_store::schema::{self, Applied};
+    let mut plans = Vec::new();
+    let mut refusals = Vec::new();
+    for (source, selection) in postgres.iter().zip(&sources) {
+        match schema::plan_for(&selection.database_url, &source.tables).await {
+            Ok(Applied::Done(steps)) => plans.push((selection, steps)),
+            Ok(Applied::Refused(found)) => refusals.extend(found),
+            Ok(Applied::Retry(reason)) => return Err(Verdict::Retry(reason)),
             Err(error) => {
                 return Err(Verdict::Retry(format!(
                     "source `{}`: {error:#}",
@@ -543,6 +548,30 @@ async fn check_release(
                 )));
             }
         }
+    }
+    if !refusals.is_empty() {
+        return Err(Verdict::Refuse(refusals.join("\n")));
+    }
+    // Only additive steps are planned: a release refused after them leaves a
+    // table or a column the serving release does not read.
+    for (selection, steps) in &plans {
+        match schema::execute(&selection.database_url, steps).await {
+            Ok(Applied::Done(done)) => {
+                for step in &done {
+                    tracing::info!(release = number, source = %selection.source_name, "{step}");
+                }
+            }
+            Ok(Applied::Refused(found)) => return Err(Verdict::Refuse(found.join("\n"))),
+            Ok(Applied::Retry(reason)) => return Err(Verdict::Retry(reason)),
+            Err(error) => {
+                return Err(Verdict::Retry(format!(
+                    "source `{}`: {error:#}",
+                    selection.source_name
+                )));
+            }
+        }
+    }
+    for selection in &sources {
         match validate::check_source_consistency(
             &selection.database_url,
             &selection.metadata_dir,
@@ -555,11 +584,10 @@ async fn check_release(
             Err(error) => {
                 return Err(Verdict::Retry(format!(
                     "source `{}`: {error:#}",
-                    source.name
+                    selection.source_name
                 )));
             }
         }
-        sources.push(selection);
     }
     if !problems.is_empty() {
         return Err(Verdict::Refuse(problems.join("\n")));
