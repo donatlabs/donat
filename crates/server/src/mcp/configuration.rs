@@ -582,12 +582,14 @@ async fn answer(
                 verbs::create_table(
                     documents,
                     source,
-                    schema,
-                    table,
-                    &columns,
-                    &primary_key,
-                    &unique,
-                    &indexes,
+                    verbs::NewTable {
+                        schema,
+                        name: table,
+                        columns: &columns,
+                        primary_key: &primary_key,
+                        unique: &unique,
+                        indexes: &indexes,
+                    },
                 )
             })
             .await

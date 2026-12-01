@@ -325,16 +325,29 @@ fn checked_column(column: &donat_metadata::DeclaredColumn) -> Result<Value, Stri
 /// Create a table the configuration owns: tracked in `source` like
 /// [`add_table`], with its `columns` and `primary_key` declared, so the applier
 /// creates it when the release is published.
+/// A table the configuration is asked to create.
+pub struct NewTable<'a> {
+    pub schema: &'a str,
+    pub name: &'a str,
+    pub columns: &'a [donat_metadata::DeclaredColumn],
+    pub primary_key: &'a [String],
+    pub unique: &'a [Vec<String>],
+    pub indexes: &'a [Vec<String>],
+}
+
 pub fn create_table(
     documents: &BTreeMap<String, String>,
     source: &str,
-    schema: &str,
-    name: &str,
-    columns: &[donat_metadata::DeclaredColumn],
-    primary_key: &[String],
-    unique: &[Vec<String>],
-    indexes: &[Vec<String>],
+    table: NewTable<'_>,
 ) -> Result<Vec<Edit>, String> {
+    let NewTable {
+        schema,
+        name,
+        columns,
+        primary_key,
+        unique,
+        indexes,
+    } = table;
     if columns.is_empty() {
         return Err("declare at least one column".to_string());
     }
@@ -680,15 +693,17 @@ mod tests {
         let edits = create_table(
             &draft(),
             "default",
-            "public",
-            "orders",
-            &[
-                column("{ name: id, type: bigint, generated: identity }"),
-                column("{ name: total, type: 'numeric(10,2)', required: true }"),
-            ],
-            &["id".into()],
-            &[],
-            &[],
+            NewTable {
+                schema: "public",
+                name: "orders",
+                columns: &[
+                    column("{ name: id, type: bigint, generated: identity }"),
+                    column("{ name: total, type: 'numeric(10,2)', required: true }"),
+                ],
+                primary_key: &["id".into()],
+                unique: &[],
+                indexes: &[],
+            },
         )
         .unwrap();
         insta::assert_snapshot!(edits[0].after);
@@ -715,12 +730,14 @@ mod tests {
             create_table(
                 &documents,
                 "default",
-                "public",
-                "orders",
-                std::slice::from_ref(&note),
-                &[],
-                &[],
-                &[]
+                NewTable {
+                    schema: "public",
+                    name: "orders",
+                    columns: std::slice::from_ref(&note),
+                    primary_key: &[],
+                    unique: &[],
+                    indexes: &[]
+                },
             )
             .unwrap_err()
             .contains("already in the configuration")
@@ -729,12 +746,14 @@ mod tests {
             create_table(
                 &documents,
                 "default",
-                "public",
-                "x",
-                &[column("{ name: a, type: money }")],
-                &[],
-                &[],
-                &[]
+                NewTable {
+                    schema: "public",
+                    name: "x",
+                    columns: &[column("{ name: a, type: money }")],
+                    primary_key: &[],
+                    unique: &[],
+                    indexes: &[]
+                },
             )
             .unwrap_err()
             .contains("is not a type")
@@ -746,15 +765,17 @@ mod tests {
         let edits = create_table(
             &draft(),
             "default",
-            "public",
-            "orders",
-            &[
-                column("{ name: id, type: bigint }"),
-                column("{ name: placed, type: date }"),
-            ],
-            &[],
-            &[],
-            &[],
+            NewTable {
+                schema: "public",
+                name: "orders",
+                columns: &[
+                    column("{ name: id, type: bigint }"),
+                    column("{ name: placed, type: date }"),
+                ],
+                primary_key: &[],
+                unique: &[],
+                indexes: &[],
+            },
         )
         .unwrap();
         let documents = applied(draft(), &edits);
