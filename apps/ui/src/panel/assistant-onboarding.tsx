@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { MCP_PATH } from '../data/mcp-client';
+import { useAgentTools } from './agent';
 import { AssistantMark, ASSISTANT_MARKS } from './assistant-marks';
 import { clientSnippets } from './client-snippets';
 import { COPIED_FOR_MS } from './ids';
@@ -60,10 +61,13 @@ async function copyText(text: string, done: string, hint: string): Promise<boole
  */
 export function OnboardYourAgent(): ReactElement | null {
   const resource = usePublicDocument<{ resource?: string }>(PROTECTED_RESOURCE_PATH);
+  const tools = useAgentTools();
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
-  if (resource.status !== 'ready') return null;
+  // Only where an assistant can sign in, and for a role it would be given
+  // something as: an assistant connected to nothing is no start.
+  if (resource.status !== 'ready' || tools.status !== 'ready' || tools.tools.size === 0) return null;
   const mcp = resource.data.resource || new URL(MCP_PATH, window.location.origin).href;
   const prompt = onboardPrompt(mcp);
   const claudeCode = clientSnippets({ mode: 'sign-in', mcp }).find((snippet) => snippet.id === 'claude-code')!;

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement, type ReactNode } from 'react';
+import { Fragment, useEffect, useState, type ReactElement, type ReactNode } from 'react';
 import { ArrowUpRightIcon, CodeXmlIcon, CopyIcon, SquareTerminalIcon } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -18,28 +18,30 @@ import { OPEN_IN, onboardPrompt } from './starter-prompts';
 const MARK = Object.fromEntries(ASSISTANT_MARKS.map((mark) => [mark.id, mark.path])) as Record<string, string>;
 
 /**
- * Whether the person has connected any assistant yet: `none` until one
- * has, `some` after, `unknown` where no assistant can sign in or the engine
- * could not say (then nothing is offered in place of the overview).
+ * Whether the person has connected any assistant yet: `loading` until the
+ * engine has said, `none` until one is connected, `some` after, `unknown`
+ * where no assistant can sign in or the engine could not say (then nothing
+ * is offered in place of the overview).
  */
-export function useConnectedAssistants(): 'none' | 'some' | 'unknown' {
+export type Connected = 'loading' | 'none' | 'some' | 'unknown';
+
+export function useConnectedAssistants(): Connected {
   const resource = usePublicDocument<unknown>(PROTECTED_RESOURCE_PATH);
-  const [state, setState] = useState<'none' | 'some' | 'unknown'>('unknown');
+  const [listed, setListed] = useState<Connected>('loading');
   const served = resource.status === 'ready';
   useEffect(() => {
-    if (!served) {
-      setState('unknown');
-      return;
-    }
+    if (!served) return;
     let live = true;
+    setListed('loading');
     listApplications()
-      .then((applications) => live && setState(applications.length === 0 ? 'none' : 'some'))
-      .catch(() => live && setState('unknown'));
+      .then((applications) => live && setListed(applications.length === 0 ? 'none' : 'some'))
+      .catch(() => live && setListed('unknown'));
     return () => {
       live = false;
     };
   }, [served]);
-  return state;
+  if (resource.status === 'loading') return 'loading';
+  return served ? listed : 'unknown';
 }
 
 /** How a client is installed: a link it opens, or something copied first. */
@@ -61,12 +63,18 @@ interface Family {
   clients: Client[];
 }
 
+/** UTF-8, then base64: `btoa` alone throws past Latin-1. */
+const base64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+
 const mark = (path: string) => <AssistantMark path={path} className="size-5" />;
 
 /** The assistants, grouped as people know them, and how each one is installed. */
 export function families(mcp: string): Family[] {
   const address = { text: mcp, done: 'Address copied', hint: 'Paste it where the page asks for a URL.' };
-  const cursorConfig = btoa(JSON.stringify({ url: mcp }));
+  // An editor that is not installed opens nothing; the address is copied
+  // first, so the person still has it.
+  const editorAddress = { text: mcp, done: 'Address copied', hint: 'If the editor did not open, add an MCP server with this URL.' };
+  const cursorConfig = base64(JSON.stringify({ url: mcp }));
   const vscode = encodeURIComponent(JSON.stringify({ name: SERVER_NAME, type: 'http', url: mcp }));
   return [
     {
@@ -106,13 +114,13 @@ export function families(mcp: string): Family[] {
         {
           id: 'codex',
           name: 'Codex',
-          how: 'Run the command, then sign in when Codex asks.',
+          how: 'Run the command, then codex mcp login donat to sign in.',
           mark: <SquareTerminalIcon className="size-5" />,
           install: {
             kind: 'copy',
             text: `codex mcp add ${SERVER_NAME} --url ${mcp}`,
             done: 'Command copied',
-            hint: 'Run it in a terminal; Codex opens this deployment’s sign-in.',
+            hint: `Run it in a terminal, then codex mcp login ${SERVER_NAME}: your browser opens this deployment’s sign-in.`,
           },
         },
       ],
@@ -128,6 +136,7 @@ export function families(mcp: string): Family[] {
           install: {
             kind: 'link',
             href: `cursor://anysphere.cursor-deeplink/mcp/install?name=${SERVER_NAME}&config=${encodeURIComponent(cursorConfig)}`,
+            copy: editorAddress,
           },
         },
         {
@@ -135,7 +144,7 @@ export function families(mcp: string): Family[] {
           name: 'VS Code',
           how: 'Opens VS Code with the server filled in.',
           mark: <CodeXmlIcon className="size-5" />,
-          install: { kind: 'link', href: `vscode:mcp/install?${vscode}` },
+          install: { kind: 'link', href: `vscode:mcp/install?${vscode}`, copy: editorAddress },
         },
       ],
     },
@@ -156,7 +165,14 @@ function InstallButton({ client }: { client: Client }): ReactElement {
   const testId = `connect-install-${client.id}`;
   if (install.kind === 'copy') {
     return (
-      <Button type="button" variant="outline" size="sm" onClick={() => void copy(install.text, install.done, install.hint)} data-testid={testId}>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        aria-label={`Install in ${client.name}: copy the command`}
+        onClick={() => void copy(install.text, install.done, install.hint)}
+        data-testid={testId}
+      >
         Install
         <CopyIcon data-icon="inline-end" />
       </Button>
@@ -169,6 +185,7 @@ function InstallButton({ client }: { client: Client }): ReactElement {
       target={external ? '_blank' : undefined}
       rel={external ? 'noreferrer' : undefined}
       className={cn(buttonVariants({ variant: 'outline', size: 'sm' }))}
+      aria-label={`Install in ${client.name}${external ? ' (opens in a new tab)' : ''}`}
       onClick={() => install.copy && void copy(install.copy.text, install.copy.done, install.copy.hint)}
       data-testid={testId}
     >
@@ -216,9 +233,9 @@ export function ConnectYourAgent({ onSkip }: { onSkip?: () => void }): ReactElem
               <CardContent>
                 <ItemGroup>
                   {family.clients.map((client, index) => (
-                    <div key={client.id}>
+                    <Fragment key={client.id}>
                       {index > 0 && <ItemSeparator />}
-                      <Item className="px-0">
+                      <Item className="px-0" role="listitem">
                         <ItemMedia>{client.mark}</ItemMedia>
                         <ItemContent>
                           <ItemTitle>{client.name}</ItemTitle>
@@ -228,7 +245,7 @@ export function ConnectYourAgent({ onSkip }: { onSkip?: () => void }): ReactElem
                           <InstallButton client={client} />
                         </ItemActions>
                       </Item>
-                    </div>
+                    </Fragment>
                   ))}
                 </ItemGroup>
               </CardContent>

@@ -6,6 +6,12 @@ import { OnboardYourAgent } from './assistant-onboarding';
 import { GUIDE_URL } from './starter-prompts';
 import { json, stubEngine, type Answer } from '../test-engine';
 
+// The role's agent tools: the button is drawn only for a role given some.
+const agentTools = vi.hoisted(() => ({ value: new Set<string>(['call_totals']) }));
+vi.mock('./agent', () => ({
+  useAgentTools: () => ({ status: 'ready', tools: agentTools.value, retry: () => {} }),
+}));
+
 /**
  * The header's "Onboard your agent": one click copies a prompt that sends the
  * person's assistant to the onboarding instruction and names this
@@ -61,6 +67,14 @@ describe('Onboard your agent', () => {
     expect(screen.getByTestId('onboard-all-clients').getAttribute('href')).toBe('/agent/connect');
     fireEvent.click(screen.getByTestId('onboard-claude-code'));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('claude mcp add --transport http donat https://app.example.com/mcp'));
+  });
+
+  it('is not drawn for a role given no agent tools', async () => {
+    agentTools.value = new Set();
+    show(SERVED);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByTestId('onboard-your-agent')).toBeNull();
+    agentTools.value = new Set(['call_totals']);
   });
 
   it('is not drawn where no assistant can sign in', async () => {

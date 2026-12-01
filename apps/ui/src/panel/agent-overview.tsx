@@ -38,7 +38,7 @@ import { ButtonLink, TextLink } from './link';
 import { PageHeader, Page } from './page';
 import { StatusBadge } from './presentation';
 import { StackedBars, utcDays, type BarPoint } from './stacked-bars';
-import { EmptyState, ErrorState, RetryButton } from './states';
+import { EmptyState, ErrorState, LoadingState, RetryButton } from './states';
 import { BreakdownTable, ShareBar, type BreakdownColumn } from './table';
 import { RANGES, ALL_KEPT, RangeSelect, useTimeWindow, type RangeOption } from './time-window';
 import { REASONS, REASON_ORDER, REASON_SERIES, isReason, reasonLabel, type Reason } from './unanswered-reasons';
@@ -111,12 +111,21 @@ interface Question {
 export function OverviewScreen(): ReactElement {
   const connected = useConnectedAssistants();
   const [skipped, setSkipped] = useState(false);
-  // Until any assistant of theirs is connected, a person is shown how to
-  // connect one (as Composio's Connect does), not an overview of nothing.
-  if (connected === 'none' && !skipped) return <ConnectYourAgent onSkip={() => setSkipped(true)} />;
   return (
     <AgentGate screen="overview" title={TITLE} description={DESCRIPTION} testId="agent-overview">
-      {(tools) => <Overview tools={tools} />}
+      {(tools) =>
+        // Until any assistant of theirs is connected, a person whose role is
+        // given agent tools is shown how to connect one (as Composio's
+        // Connect does), not an overview of nothing; nothing is asked of the
+        // engine for the overview until that is known.
+        connected === 'loading' ? (
+          <LoadingState />
+        ) : connected === 'none' && !skipped ? (
+          <ConnectYourAgent onSkip={() => setSkipped(true)} />
+        ) : (
+          <Overview tools={tools} />
+        )
+      }
     </AgentGate>
   );
 }
