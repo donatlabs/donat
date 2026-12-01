@@ -18,5 +18,6 @@ CREATE UNIQUE INDEX release_one_queued ON donat_config.release ((true))
 ALTER TABLE donat_config.journal
     DROP CONSTRAINT journal_action_check,
     ADD CONSTRAINT journal_action_check CHECK (action IN (
-        'initialized', 'draft_written', 'draft_deleted', 'published', 'applied', 'refused'
+        'initialized', 'draft_written', 'draft_deleted', 'published', 'applied', 'refused',
+        'unserved'
     ));

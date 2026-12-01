@@ -387,9 +387,12 @@ async fn answer(
         }
         PUBLISH => {
             tool_arguments(params, &[])?;
-            let release = draft::publish(url, &actor(session), publishable)
-                .await
-                .map_err(failed)?;
+            let release = draft::publish(url, &actor(session), |documents| {
+                // Writing and loading the draft is file work: off the runtime.
+                tokio::task::block_in_place(|| publishable(documents))
+            })
+            .await
+            .map_err(failed)?;
             Ok(json!({ "release": release, "state": "queued" }))
         }
         RELEASES => {

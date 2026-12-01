@@ -385,3 +385,65 @@ fn editors_chosen_in_the_draft_edit_once_it_is_served() {
     );
     assert!(!lists_tools(&owner), "the owner, left out, no longer does");
 }
+
+#[test]
+fn a_release_a_serving_process_cannot_serve_leaves_it_serving_the_one_before() {
+    // The serving process lets unauthenticated requests in as `anonymous`;
+    // the applier was started without that setting, so it cannot see that
+    // the release hands the configuration to anyone.
+    let suite = Suite::new("config_publish_unserved")
+        .from_current_release()
+        .env("DONAT_GRAPHQL_JWT_SECRET", &jwt_secret())
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")
+        .start();
+    let init = std::process::Command::new(donat_conformance::engine_binary())
+        .args(["config", "init", "--editor", "owner"])
+        .env("DONAT_DATABASE_URL", suite.db_url())
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let owner = person("ann", "owner");
+    answered(call(
+        &suite,
+        &owner,
+        "config_set_editors",
+        json!({ "editors": ["owner", "anonymous"] }),
+    ));
+    answered(call(&suite, &owner, "config_publish", json!({})));
+    apply(&suite);
+    assert_eq!(release(&suite, &owner, 2)["current"], json!(true));
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let outcome = loop {
+        let outcome = release(&suite, &owner, 2)["outcome"].clone();
+        if outcome.is_string() || Instant::now() > deadline {
+            break outcome;
+        }
+        // gate:timing polls the engine for the swap the applier announced
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let outcome = outcome.as_str().unwrap_or_default();
+    assert!(
+        outcome.contains("a serving process could not serve release 2, and serves the one before"),
+        "{outcome}"
+    );
+    assert!(
+        outcome.contains("names `anonymous` as an editor"),
+        "{outcome}"
+    );
+    // Nobody unauthenticated is given the tools: the process kept release 1.
+    let (_, listed) = suite.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        &[],
+    );
+    assert!(!listed.to_string().contains("config_publish"), "{listed}");
+    let journal: i64 = db(&suite)
+        .query_one(
+            "SELECT count(*) FROM donat_config.journal WHERE action = 'unserved' AND release = 2",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(journal, 1, "said once, not on every look");
+}

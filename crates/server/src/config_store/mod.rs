@@ -35,3 +35,21 @@ impl Editing {
         self.editors.iter().any(|editor| editor == role)
     }
 }
+
+/// Why a release's editors cannot edit it, if they cannot: an editor is a role
+/// a verified session grants, and the role a request nobody authenticated runs
+/// as (`unauthorized`) would hand the configuration to anyone.
+pub fn anonymous_editor(
+    release: i64,
+    editors: &[String],
+    unauthorized: Option<&str>,
+) -> Option<String> {
+    let anonymous = unauthorized?;
+    editors.iter().any(|editor| editor == anonymous).then(|| {
+        format!(
+            "release {release} names `{anonymous}` as an editor, and DONAT_GRAPHQL_UNAUTHORIZED_ROLE \
+             makes every unauthenticated request `{anonymous}`: an editor must be a role a \
+             verified session grants"
+        )
+    })
+}

@@ -105,15 +105,44 @@ pub async fn decide(database_url: &str, number: i64, refusal: Option<&str>) -> a
 }
 
 /// Say on a release what a serving process found when it tried to serve it,
-/// when that could not be done: the release stays current, and the process
-/// keeps serving the one before.
+/// when that could not be done, and journal it: the release stays current,
+/// and the process keeps serving the one before and tries again.
 pub async fn report_unserved(database_url: &str, number: i64, problem: &str) -> anyhow::Result<()> {
-    let client = connect(database_url).await?;
-    client
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    transaction
         .execute(
             "UPDATE donat_config.release SET outcome = $2 WHERE number = $1",
             &[&number, &problem],
         )
         .await?;
+    transaction
+        .execute(
+            "INSERT INTO donat_config.journal (actor, action, release) VALUES ('serving process', 'unserved', $1)",
+            &[&number],
+        )
+        .await?;
+    transaction.commit().await?;
     Ok(())
+}
+
+/// One applier at a time: a session lock held for as long as the returned
+/// connection lives. A second applier waits here, and says so.
+pub async fn hold_applier_lock(database_url: &str) -> anyhow::Result<tokio_postgres::Client> {
+    let client = connect(database_url).await?;
+    let key = "donat_config_applier";
+    let taken: bool = client
+        .query_one(
+            "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+            &[&key],
+        )
+        .await?
+        .get(0);
+    if !taken {
+        tracing::info!("another applier is running; waiting for it to stop");
+        client
+            .execute("SELECT pg_advisory_lock(hashtextextended($1, 0))", &[&key])
+            .await?;
+    }
+    Ok(client)
 }

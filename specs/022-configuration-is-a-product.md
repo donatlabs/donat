@@ -247,7 +247,17 @@ projects that already have them.
    engine — a deployment that wants the database to refuse the pointer to
    the serving process grants them itself; background loops a release turns
    on that were not running at boot (cron, event delivery, sweeps) start at
-   the next restart. Originally: `donat apply`, queue, scratch check,
+   the next restart; a release that adds a connector instance or a file
+   column needs the serving processes restarted, since those registries are
+   built at boot (a process that cannot build the release keeps the one
+   before, retries, and says why on the release once); only Postgres sources
+   are checked by the applier; the applier must run with the serving
+   environment (`DONAT_GRAPHQL_UNAUTHORIZED_ROLE`, session settings), or a
+   release it accepts may be one the serving processes refuse. One applier
+   runs at a time (a session advisory lock); a release whose source cannot be
+   reached is not decided but looked at again; a deployment that fails
+   part-way puts back the current release's processes and event triggers and
+   refuses the release. Originally: `donat apply`, queue, scratch check,
    `NOTIFY`, swap without restart; publish an earlier release again.
 4. **Declared schema.** `columns` and friends, the plan, confirmations, data
    changes.

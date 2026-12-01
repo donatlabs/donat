@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::apply::{CURRENT_CHANNEL, report_unserved};
-use super::{Editing, PrivateDir, current_release, editors, listen, write_dir};
+use super::{Editing, PrivateDir, anonymous_editor, current_release, editors, listen, write_dir};
 use crate::state::SharedState;
 
 /// How long a process waits for a notification before it looks anyway: one
@@ -32,6 +32,9 @@ pub fn spawn(state: SharedState, shutdown: CancellationToken, tasks: &TaskTracke
 
 async fn run(state: SharedState, database_url: String, shutdown: CancellationToken) {
     let mut listener = None;
+    // The release this process could not serve, once said on the release: it
+    // is tried again on every look, and said again only if it changes.
+    let mut unserved: Option<i64> = None;
     loop {
         if listener.is_none() {
             match listen(&database_url, CURRENT_CHANNEL).await {
@@ -41,7 +44,7 @@ async fn run(state: SharedState, database_url: String, shutdown: CancellationTok
                 }
             }
         }
-        if let Err(error) = follow_once(&state, &database_url).await {
+        if let Err(error) = follow_once(&state, &database_url, &mut unserved).await {
             tracing::warn!(error = %format!("{error:#}"), "could not read the current release");
         }
         let heard = async {
@@ -59,7 +62,11 @@ async fn run(state: SharedState, database_url: String, shutdown: CancellationTok
 }
 
 /// Serve the current release if it is not the one served.
-async fn follow_once(state: &SharedState, database_url: &str) -> anyhow::Result<()> {
+async fn follow_once(
+    state: &SharedState,
+    database_url: &str,
+    unserved: &mut Option<i64>,
+) -> anyhow::Result<()> {
     let serving = state
         .configuration
         .read()
@@ -74,6 +81,11 @@ async fn follow_once(state: &SharedState, database_url: &str) -> anyhow::Result<
     let number = current.number;
     let built = async {
         let editors = editors(&current.documents)?;
+        if let Some(problem) =
+            anonymous_editor(number, &editors, state.unauthorized_role.as_deref())
+        {
+            anyhow::bail!(problem);
+        }
         let dir = PrivateDir::new("donat-release")?;
         write_dir(dir.path(), &current.documents)?;
         let metadata = donat_metadata::load_metadata_dir(dir.path())
@@ -93,21 +105,20 @@ async fn follow_once(state: &SharedState, database_url: &str) -> anyhow::Result<
                     editors,
                 };
             }
+            *unserved = None;
             tracing::info!(release = number, "serving release {number}");
         }
         Err(error) => {
-            let problem = format!(
-                "a serving process could not serve release {number}, and serves the one before: {error:#}"
-            );
-            tracing::error!(release = number, "{problem}");
-            // The process keeps the release it serves, and does not try this
-            // one again until another is made current.
-            if let Ok(mut editing) = state.configuration.write()
-                && let Some(editing) = editing.as_mut()
-            {
-                editing.release = number;
+            // The process keeps the release it serves — and its editors — and
+            // tries this one again on the next look: the cause may pass.
+            if *unserved != Some(number) {
+                let problem = format!(
+                    "a serving process could not serve release {number}, and serves the one before: {error:#}"
+                );
+                tracing::error!(release = number, "{problem}");
+                report_unserved(database_url, number, &problem).await?;
+                *unserved = Some(number);
             }
-            report_unserved(database_url, number, &problem).await?;
         }
     }
     Ok(())
