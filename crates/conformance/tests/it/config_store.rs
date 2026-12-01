@@ -163,3 +163,260 @@ fn show_says_there_is_nothing_yet_and_what_to_run() {
         "{error}"
     );
 }
+
+fn repository() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+const PETSHOP_ENV: &[(&str, &str)] = &[
+    ("PETSHOP_PAYMENT_BASE_URL", "http://127.0.0.1:9"),
+    ("PETSHOP_PAYMENT_API_TOKEN", "petshop-test-payment"),
+    ("PETSHOP_TAX_BASE_URL", "http://127.0.0.1:9"),
+    ("PETSHOP_TAX_API_TOKEN", "petshop-test-tax"),
+    ("DONAT_MOCK_CARRIER_BASE_URL", "http://127.0.0.1:9"),
+    ("DONAT_MOCK_CARRIER_TOKEN", "petshop-test-carrier"),
+    ("PETSHOP_NOTIFICATION_BASE_URL", "http://127.0.0.1:9"),
+    (
+        "PETSHOP_NOTIFICATION_API_TOKEN",
+        "petshop-test-notification",
+    ),
+    ("PETSHOP_PAYOUT_BASE_URL", "http://127.0.0.1:9"),
+    ("PETSHOP_PAYOUT_API_TOKEN", "petshop-test-payout"),
+    ("PETSHOP_FILE_SIGNING_SECRET", "petshop-test-file-signing"),
+    ("PETSHOP_S3_KEY", "petshop-test-key"),
+    ("PETSHOP_S3_SECRET", "petshop-test-secret"),
+    ("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous"),
+];
+
+/// The test's own setup, not a product path (importing a directory is phase
+/// 7): every file under `dir` stored as the current release.
+fn store_directory_as_current_release(suite: &Running, dir: &std::path::Path) {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((relative, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    let mut documents = Vec::new();
+    walk(dir, dir, &mut documents);
+    let mut db = db(suite);
+    let mut tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO donat_config.release (digest, created_by) VALUES ('sha256:test', 'test')",
+        &[],
+    )
+    .unwrap();
+    for (path, content) in &documents {
+        tx.execute(
+            "INSERT INTO donat_config.release_document (release, path, content) VALUES (1, $1, $2)",
+            &[path, content],
+        )
+        .unwrap();
+    }
+    tx.execute("INSERT INTO donat_config.current (release) VALUES (1)", &[])
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+fn donat(suite: &Running, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    std::process::Command::new(donat_conformance::engine_binary())
+        .args(args)
+        .env("DONAT_DATABASE_URL", suite.db_url())
+        .env("DONAT_GRAPHQL_DATABASE_URL", suite.db_url())
+        .env_remove("DONAT_METADATA_DIR")
+        .env_remove("DONAT_CONFIG_SOURCE")
+        .envs(env.iter().copied())
+        .output()
+        .expect("running donat")
+}
+
+fn said(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn petshop_loads_the_same_from_its_directory_and_from_its_release() {
+    let suite = migrated("config_store_petshop_same");
+    let petshop = repository().join("examples/petshop/metadata");
+    store_directory_as_current_release(&suite, &petshop);
+    let out = std::env::temp_dir().join(format!("donat-config-same-{}", std::process::id()));
+    std::fs::create_dir_all(&out).unwrap();
+    let from_dir = out.join("from-dir.json");
+    let from_db = out.join("from-db.json");
+
+    let dir_run = donat(
+        &suite,
+        &[
+            "--metadata-dir",
+            petshop.to_str().unwrap(),
+            "dump-core-config",
+            "--out",
+            from_dir.to_str().unwrap(),
+        ],
+        PETSHOP_ENV,
+    );
+    assert!(dir_run.status.success(), "{}", said(&dir_run));
+    let db_run = donat(
+        &suite,
+        &[
+            "--config-source",
+            "database",
+            "dump-core-config",
+            "--out",
+            from_db.to_str().unwrap(),
+        ],
+        PETSHOP_ENV,
+    );
+    assert!(db_run.status.success(), "{}", said(&db_run));
+    assert_eq!(
+        std::fs::read_to_string(&from_dir).unwrap(),
+        std::fs::read_to_string(&from_db).unwrap(),
+        "the release loads as the directory it was made from"
+    );
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_first_release_validates_and_serves_from_the_database() {
+    let suite = migrated("config_store_serve");
+    donat_config(&suite, &["init", "--editor", "owner"]).expect("init");
+    let unauthorized = [("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")];
+
+    let validated = donat(
+        &suite,
+        &["--config-source", "database", "validate"],
+        &unauthorized,
+    );
+    assert!(validated.status.success(), "{}", said(&validated));
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = std::process::Command::new(donat_conformance::engine_binary())
+        .args(["--port", &port.to_string(), "--config-source", "database"])
+        .env("DONAT_DATABASE_URL", suite.db_url())
+        .env("DONAT_GRAPHQL_DATABASE_URL", suite.db_url())
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")
+        .env_remove("DONAT_METADATA_DIR")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("serving from the database");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let healthy = loop {
+        if let Ok(response) = reqwest::blocking::get(format!("http://127.0.0.1:{port}/healthz"))
+            && response.status().is_success()
+        {
+            break true;
+        }
+        if std::time::Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    child.kill().ok();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        healthy,
+        "the engine never became healthy:\n{}",
+        said(&output)
+    );
+    assert!(
+        said(&output).contains("serving release 1"),
+        "{}",
+        said(&output)
+    );
+}
+
+#[test]
+fn serving_from_the_database_without_a_release_says_what_to_run() {
+    let suite = migrated("config_store_serve_empty");
+    let output = donat(&suite, &["--config-source", "database", "validate"], &[]);
+    assert!(!output.status.success());
+    assert!(
+        said(&output).contains("no current release: run `donat config init --editor <role>` first"),
+        "{}",
+        said(&output)
+    );
+}
+
+#[test]
+fn a_directory_and_the_database_together_are_refused() {
+    let suite = migrated("config_store_both_sources");
+    donat_config(&suite, &["init", "--editor", "owner"]).expect("init");
+    let output = donat(
+        &suite,
+        &[
+            "--config-source",
+            "database",
+            "--metadata-dir",
+            "/tmp",
+            "validate",
+        ],
+        &[],
+    );
+    assert!(!output.status.success());
+    assert!(
+        said(&output).contains("do not also give a metadata directory"),
+        "{}",
+        said(&output)
+    );
+}
+
+#[test]
+fn migrate_from_the_database_deploys_the_release_processes() {
+    let suite = migrated("config_store_migrate");
+    let petshop = repository().join("examples/petshop");
+    let schema = donat(
+        &suite,
+        &[
+            "migrate",
+            "--migrations-dir",
+            petshop.join("migrations").to_str().unwrap(),
+        ],
+        PETSHOP_ENV,
+    );
+    assert!(schema.status.success(), "{}", said(&schema));
+    store_directory_as_current_release(&suite, &petshop.join("metadata"));
+
+    let deployed = donat(
+        &suite,
+        &[
+            "--config-source",
+            "database",
+            "migrate",
+            "--migrations-dir",
+            petshop.join("migrations").to_str().unwrap(),
+            "--source",
+            "default",
+        ],
+        PETSHOP_ENV,
+    );
+    assert!(deployed.status.success(), "{}", said(&deployed));
+    let active: i64 = db(&suite)
+        .query_one(
+            "SELECT count(*) FROM donat.process_definition_versions WHERE status = 'active'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        active > 0,
+        "petshop's processes are deployed from the release"
+    );
+}

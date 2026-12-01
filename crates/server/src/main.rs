@@ -116,6 +116,13 @@ struct Args {
     #[arg(long, env = "DONAT_METADATA_DIR")]
     metadata_dir: Option<PathBuf>,
 
+    /// Where the metadata comes from: `dir` (the metadata directory) or
+    /// `database` (the deployment's current release in `donat_config`,
+    /// knowledgebase/platform/decisions/010). `database` takes the place of
+    /// every metadata directory flag; giving both is refused.
+    #[arg(long, env = "DONAT_CONFIG_SOURCE", default_value = "dir")]
+    config_source: ConfigSource,
+
     /// Postgres connection string.
     #[arg(long, env = "DONAT_DATABASE_URL")]
     database_url: Option<String>,
@@ -184,6 +191,54 @@ enum Command {
     /// editor, and what is current.
     #[command(subcommand)]
     Config(ConfigCommand),
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigSource {
+    Dir,
+    Database,
+}
+
+/// With `--config-source database`, write the current release into a private
+/// directory and make it the metadata directory of whichever command runs, so
+/// every reader the loader has works unchanged. The directory lives as long
+/// as the returned guard.
+async fn materialize_config_source(
+    args: &mut Args,
+) -> anyhow::Result<Option<donat_server::config_store::PrivateDir>> {
+    use donat_server::config_store;
+    if args.config_source == ConfigSource::Dir {
+        return Ok(None);
+    }
+    let named_elsewhere = args.metadata_dir.is_some()
+        || match &args.command {
+            Some(Command::Migrate(m)) => m.metadata_dir.is_some(),
+            Some(Command::Validate(v)) => v.metadata_dir.is_some(),
+            Some(Command::DumpCoreConfig(d)) => d.metadata_dir.is_some(),
+            _ => false,
+        };
+    if named_elsewhere {
+        anyhow::bail!(
+            "--config-source database reads the metadata from the database; \
+             do not also give a metadata directory (--metadata-dir or DONAT_METADATA_DIR)"
+        );
+    }
+    let database_url = resolve_global_database_url(args, &|name| std::env::var(name))?
+        .ok_or_else(|| anyhow::anyhow!("--config-source database needs --database-url"))?;
+    let current = config_store::current_release(&database_url)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+    let dir = config_store::PrivateDir::new("donat-release")?;
+    config_store::write_dir(dir.path(), &current.documents)?;
+    tracing::info!(release = current.number, digest = %current.digest, "serving release {}", current.number);
+    let path = dir.path().to_path_buf();
+    args.metadata_dir = Some(path.clone());
+    match &mut args.command {
+        Some(Command::Migrate(m)) => m.metadata_dir = Some(path),
+        Some(Command::Validate(v)) => v.metadata_dir = Some(path),
+        _ => {}
+    }
+    Ok(Some(dir))
 }
 
 /// The deploy-time side of configuration kept in the database. Somebody has
@@ -1371,7 +1426,15 @@ fn resolve_secret_references() -> anyhow::Result<std::collections::BTreeMap<Stri
 async fn run(secret_references: std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
     init_logging(std::env::var("DONAT_LOG_FORMAT").ok().as_deref());
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // `config init` and `config show` read the database themselves; every
+    // other command may be told to take its metadata from the current release.
+    let _release_dir = if matches!(args.command, Some(Command::Config(_))) {
+        None
+    } else {
+        materialize_config_source(&mut args).await?
+    };
+    let args = args;
     let serve = match &args.command {
         Some(Command::Serve(serve)) => Some(serve),
         _ => None,
