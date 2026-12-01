@@ -123,6 +123,11 @@ struct Args {
     #[arg(long, env = "DONAT_CONFIG_SOURCE", default_value = "dir")]
     config_source: ConfigSource,
 
+    /// Set when the metadata came from the current release: who that release
+    /// lets edit the draft, and in which database (spec 022 phase 2).
+    #[arg(skip)]
+    editing: Option<donat_server::config_store::Editing>,
+
     /// Postgres connection string.
     #[arg(long, env = "DONAT_DATABASE_URL")]
     database_url: Option<String>,
@@ -293,6 +298,12 @@ async fn materialize_config_source(
         );
     }
     tracing::info!(release = current.number, digest = %current.digest, "serving release {}", current.number);
+    args.editing = Some(config_store::Editing {
+        database_url: database_url.clone(),
+        release: current.number,
+        editors: config_store::editors(&current.documents)
+            .with_context(|| format!("release {}", current.number))?,
+    });
     let path = dir.path().to_path_buf();
     args.metadata_dir = Some(path.clone());
     match &mut args.command {
@@ -1925,6 +1936,7 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         jwt.spawn_refresher(reqwest::Client::new());
     }
     let state: SharedState = Arc::new(AppState {
+        configuration: args.editing.clone(),
         rate_limiter: Default::default(),
         call_journal: Default::default(),
         engine: tokio::sync::RwLock::new(Arc::new(Engine::bootstrap_checked(metadata)?)),
@@ -3522,6 +3534,7 @@ mod tests {
         Args {
             metadata_dir,
             config_source: super::ConfigSource::Dir,
+            editing: None,
             database_url: database_url.map(str::to_owned),
             metadata_database_url: metadata_database_url.map(str::to_owned),
             port: 8080,

@@ -5,7 +5,7 @@ use anyhow::Context;
 
 use super::{Document, digest};
 
-async fn connect(database_url: &str) -> anyhow::Result<tokio_postgres::Client> {
+pub(super) async fn connect(database_url: &str) -> anyhow::Result<tokio_postgres::Client> {
     let (client, connection) = tokio_postgres::connect(database_url, crate::pgtls::connector())
         .await
         .context("connecting to the deployment's database")?;

@@ -1,0 +1,10 @@
+---
+source: crates/server/src/config_store/verbs.rs
+expression: edits
+---
+- path: databases/default/tables/public_pets.yaml
+  before: ~
+  after: "table:\n  schema: public\n  name: pets\n"
+- path: databases/default/tables/tables.yaml
+  before: "[]\n"
+  after: "- '!include public_pets.yaml'\n"

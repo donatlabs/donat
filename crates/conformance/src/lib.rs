@@ -937,6 +937,9 @@ pub struct Suite {
     /// Postgres sources the engine's own migrations are not run in: a
     /// company's database connected only to be read.
     sources_without_engine_schema: Vec<String>,
+    /// Serve from the deployment's current release (`--config-source
+    /// database`) instead of the suite's metadata directory.
+    from_current_release: bool,
     /// False when the suite deliberately configures no way to authenticate a
     /// request; see `no_authentication`.
     authenticate: bool,
@@ -957,6 +960,7 @@ impl Suite {
             args: vec![],
             authenticate: true,
             sources_without_engine_schema: Vec::new(),
+            from_current_release: false,
             webhook: None,
             cron: None,
             event: None,
@@ -1031,6 +1035,15 @@ impl Suite {
     pub fn with_remote_graphql(mut self, env_var: &str) -> Self {
         let base = remote_graphql::spawn();
         self.env.push((env_var.to_string(), base));
+        self
+    }
+
+    /// Serve from the deployment's current release in `donat_config`, as a
+    /// deployment configured through its editors does. The suite writes the
+    /// release (`donat config init`) before its first request; the metadata
+    /// the suite accumulates is not served.
+    pub fn from_current_release(mut self) -> Self {
+        self.from_current_release = true;
         self
     }
 
@@ -1132,6 +1145,7 @@ impl Suite {
             run_migrations: self.run_migrations || backend == BackendId::Postgres,
             reconcile_metadata: self.run_migrations,
             sources_without_engine_schema: self.sources_without_engine_schema,
+            from_current_release: self.from_current_release,
             db_url,
             schema,
             _database: database,
@@ -1199,6 +1213,7 @@ pub struct Running {
     run_migrations: bool,
     reconcile_metadata: bool,
     sources_without_engine_schema: Vec<String>,
+    from_current_release: bool,
     db_url: String,
     pub schema: String,
     _database: SuiteDatabase,
@@ -2415,6 +2430,7 @@ impl Running {
                     .arg("--migrations-dir")
                     .arg(&migrations);
                 if self.reconcile_metadata
+                    && !self.from_current_release
                     && let Some(source) = source
                 {
                     migrate
@@ -2484,11 +2500,13 @@ impl Running {
                 let log = std::fs::File::create(&log_path).unwrap();
 
                 let mut cmd = Command::new(engine_binary());
-                cmd.arg("--port")
-                    .arg(port.to_string())
-                    .arg("--metadata-dir")
-                    .arg(&metadata_dir)
-                    .env("DONAT_DATABASE_URL", &self.db_url)
+                cmd.arg("--port").arg(port.to_string());
+                if self.from_current_release {
+                    cmd.arg("--config-source").arg("database");
+                } else {
+                    cmd.arg("--metadata-dir").arg(&metadata_dir);
+                }
+                cmd.env("DONAT_DATABASE_URL", &self.db_url)
                     .env("DONAT_GRAPHQL_DATABASE_URL", &self.db_url)
                     .stdout(Stdio::from(log.try_clone().unwrap()))
                     .stderr(Stdio::from(log));
@@ -4043,6 +4061,7 @@ mod tests {
             "auth_login",
             "column_masks",
             "commands",
+            "config_editors",
             "config_store",
             "connector_person_accounts",
             "connectors",

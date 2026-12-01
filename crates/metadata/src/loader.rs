@@ -442,6 +442,7 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
         .or_else(|| crate::supervision::tracked_approval_table(metadata))
         .or_else(|| crate::journal::tracked_journal_table(metadata))
         .or_else(|| crate::unanswered::tracked_unanswered_table(metadata))
+        .or_else(|| tracked_configuration_table(metadata))
     {
         return Err(LoadError::Mcp {
             path: dir.join("databases"),
@@ -1988,6 +1989,28 @@ fn merge_single<T>(
     Ok(())
 }
 
+/// Why a deployment may not track a table of `donat_config`, when one of its
+/// sources does: the draft and the releases are read and written only through
+/// the configuration tools, by the roles the current release names as editors
+/// (ADR platform/010). A tracked one would be a way around them — a select
+/// permission would show any role the configuration, an insert or update one
+/// would write it without the editors' gate.
+fn tracked_configuration_table(metadata: &Metadata) -> Option<String> {
+    metadata.sources.iter().find_map(|source| {
+        source
+            .tables
+            .iter()
+            .find(|entry| entry.table.schema() == "donat_config")
+            .map(|entry| {
+                format!(
+                    "table `donat_config.{}` is tracked in source `{}`; it holds the deployment's configuration, which only its editors change, through the configuration tools: remove it from the source's tables",
+                    entry.table.name(),
+                    source.name
+                )
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -2019,6 +2042,32 @@ mod tests {
     }
 
     const OWN_DATABASE: &str = "- name: default\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url:\n        from_env: DONAT_DATABASE_URL\n  tables: \"!include default/tables/tables.yaml\"\n";
+
+    #[test]
+    fn a_table_of_the_configuration_store_may_not_be_tracked() {
+        for name in ["draft_document", "release_document", "current"] {
+            let root = tempdir("config_store");
+            write(&root, "version.yaml", "version: 3\n");
+            write(&root, "databases/databases.yaml", OWN_DATABASE);
+            write(
+                &root,
+                "databases/default/tables/tables.yaml",
+                &format!("- table: {{ schema: donat_config, name: {name} }}\n"),
+            );
+            match load_metadata_dir(&root).expect_err("the deployment must be refused") {
+                LoadError::Mcp { path, message } => {
+                    assert_eq!(path, root.join("databases"));
+                    assert_eq!(
+                        message,
+                        format!(
+                            "table `donat_config.{name}` is tracked in source `default`; it holds the deployment's configuration, which only its editors change, through the configuration tools: remove it from the source's tables"
+                        )
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
 
     /// An `!include` reads the metadata directory's own files and nothing
     /// else: not a sibling directory through `..`, not an absolute path, and

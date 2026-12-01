@@ -216,6 +216,7 @@ mod tests {
         Arc::new(AppState {
             rate_limiter: Default::default(),
             call_journal: Default::default(),
+            configuration: None,
             engine: tokio::sync::RwLock::new(Arc::new(
                 Engine::bootstrap_checked(metadata).expect("the engine compiles"),
             )),

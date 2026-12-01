@@ -38,6 +38,7 @@ use donat_schema::Session;
 use crate::{gql, state::SharedState};
 
 mod clarify;
+mod configuration;
 mod connections;
 mod context;
 pub(crate) mod gateway;
@@ -734,10 +735,28 @@ pub async fn dispatch(
                 engine.metadata.mcp.is_configured()
             };
             if !configured {
-                // The six generic tools are the same for every caller.
-                let mut result = json!({ "tools": tool_defs() });
+                // The six generic tools are the same for every caller — and,
+                // for a role the current release names as an editor, the
+                // configuration tools after them.
+                let editor_tools = match (
+                    &state.configuration,
+                    gql::resolve_session(&state, &headers).await,
+                ) {
+                    (Some(_), Ok(session)) => configuration::tool_defs(&state, &session),
+                    _ => Vec::new(),
+                };
+                let private = !editor_tools.is_empty();
+                let mut tools = tool_defs();
+                if let Some(list) = tools.as_array_mut() {
+                    list.extend(editor_tools);
+                }
+                let mut result = json!({ "tools": tools });
                 if era.is_modern() {
-                    result = protocol::cacheable(result, 300_000, "public");
+                    result = if private {
+                        protocol::cacheable(result, 60_000, "private")
+                    } else {
+                        protocol::cacheable(result, 300_000, "public")
+                    };
                 }
                 return mcp_json_response(
                     StatusCode::OK,
@@ -2431,6 +2450,9 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     // Then the unanswered-question tools, for a role `context.unanswered`
     // names as a reporter or a reader.
     tools.extend(unanswered::tool_defs(state, &engine, &session.role));
+    // Then the configuration tools, for a role the current release names as
+    // an editor.
+    tools.extend(configuration::tool_defs(state, session));
     for tool in &metadata.mcp.tools {
         if !mcp_role_allowed(&tool.permissions, &metadata.inherited_roles, &session.role) {
             continue;
@@ -2812,6 +2834,12 @@ async fn call_tool(
         Ok(name) => name,
         Err(msg) => return tool_err(msg, None),
     };
+
+    // The configuration tools answer an editor first, in either mode; for
+    // anybody else they are unknown names.
+    if let Some(result) = configuration::call(state, session, name, params).await {
+        return result;
+    }
 
     // An `mcp.yaml` switches MCP into explicit-publication mode. Resolve the
     // configured tool before considering legacy names so a deployment cannot
@@ -5199,6 +5227,7 @@ mod tests {
         Arc::new(crate::state::AppState {
             rate_limiter: Default::default(),
             call_journal: Default::default(),
+            configuration: None,
             engine: tokio::sync::RwLock::new(Arc::new(engine)),
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: url,
