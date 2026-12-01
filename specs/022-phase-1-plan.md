@@ -87,7 +87,7 @@ CREATE TABLE donat_config.journal (
 ### Task 2: Documents to a directory the loader reads
 
 **Files:**
-- Create: `crates/server/src/config_store/mod.rs`, `crates/server/src/config_store/documents.rs`; add `pub mod config_store;` to `crates/server/src/lib.rs`; `tempfile` becomes a dependency of `crates/server` (it is a dev-dependency or absent today)
+- Create: `crates/server/src/config_store/mod.rs`, `crates/server/src/config_store/documents.rs`; add `pub mod config_store;` to `crates/server/src/lib.rs`; no new dependency: `PrivateDir` (a 0700 directory removed on drop) replaces `tempfile`, which the workspace does not have
 - Test: unit tests in `documents.rs`
 
 **Interfaces:**
@@ -116,7 +116,7 @@ CREATE TABLE donat_config.journal (
   - `pub async fn init(database_url: &str, documents: &[Document], actor: &str) -> anyhow::Result<Initialized>`; `pub enum Initialized { Created(i64), AlreadyCurrent(i64) }` — one transaction, `LOCK TABLE donat_config.current`: when a current release exists, nothing is written and its number is returned; otherwise release 1 + documents + current + journal `initialized`.
   - `pub async fn current_release(database_url: &str) -> anyhow::Result<Option<(i64, String, Vec<Document>)>>` (number, digest, documents).
   - CLI: `donat config init --editor <role>` prints `release <n> is current (created|already current)`; `donat config show` prints number, digest, document count, editors.
-  - `configuration.yaml` is accepted by `crates/metadata`'s loader (a new optional file; `editors: [role]`, `deny_unknown_fields`) so the release loads; nothing reads `editors` yet (phase 2).
+  - `configuration.yaml` is read by `config_store::editors` (`deny_unknown_fields`); the metadata loader reads only the files it knows, so it ignores this one until phase 2 gives `editors` a meaning.
 
 - [ ] **Step 1: Write the failing tests**
   - unit: the documents of `first_release("owner", "default")`, written by `write_dir`, load with `load_metadata_dir`; `first_release("Owner; drop", …)` is refused.

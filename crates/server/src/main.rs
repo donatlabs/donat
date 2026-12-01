@@ -116,6 +116,13 @@ struct Args {
     #[arg(long, env = "DONAT_METADATA_DIR")]
     metadata_dir: Option<PathBuf>,
 
+    /// Where the metadata comes from: `dir` (the metadata directory) or
+    /// `database` (the deployment's current release in `donat_config`,
+    /// knowledgebase/platform/decisions/010). `database` takes the place of
+    /// every metadata directory flag; giving both is refused.
+    #[arg(long, env = "DONAT_CONFIG_SOURCE", default_value = "dir")]
+    config_source: ConfigSource,
+
     /// Postgres connection string.
     #[arg(long, env = "DONAT_DATABASE_URL")]
     database_url: Option<String>,
@@ -179,6 +186,147 @@ enum Command {
     /// Deploy-time side of the engine's own login: the first users.
     #[command(subcommand)]
     Auth(AuthCommand),
+    /// A deployment's configuration kept in its own database
+    /// (knowledgebase/platform/decisions/010): the first release and its
+    /// editor, and what is current.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigSource {
+    Dir,
+    Database,
+}
+
+/// With `--config-source database`, write the current release into a private
+/// directory and make it the metadata directory of whichever command runs, so
+/// every reader the loader has works unchanged. The directory lives as long
+/// as the returned guard.
+async fn materialize_config_source(
+    args: &mut Args,
+) -> anyhow::Result<Option<donat_server::config_store::PrivateDir>> {
+    use donat_server::config_store;
+    if args.config_source == ConfigSource::Dir {
+        return Ok(None);
+    }
+    // The commands that read their metadata from the current release. Every
+    // other one is refused rather than quietly reading a directory instead.
+    let command = match &args.command {
+        None | Some(Command::Serve(_)) => "serve",
+        Some(Command::Validate(_)) => "validate",
+        Some(Command::Migrate(_)) => "migrate",
+        Some(Command::DumpCoreConfig(_)) => "dump-core-config",
+        // These read no metadata at all — the first person, this binary's
+        // surface, the store itself, an application's own stand — so the
+        // source is nothing to them, wherever the environment sets it.
+        Some(Command::Auth(_) | Command::Help(_) | Command::Config(_) | Command::Test(_)) => {
+            return Ok(None);
+        }
+        Some(_) => anyhow::bail!(
+            "--config-source database is read by serve, validate, migrate and \
+             dump-core-config; this command reads a metadata directory (unset \
+             DONAT_CONFIG_SOURCE for it)"
+        ),
+    };
+    let named_elsewhere = args.metadata_dir.is_some()
+        || match &args.command {
+            Some(Command::Migrate(m)) => m.metadata_dir.is_some(),
+            Some(Command::Validate(v)) => v.metadata_dir.is_some(),
+            Some(Command::DumpCoreConfig(d)) => d.metadata_dir.is_some(),
+            _ => false,
+        };
+    if named_elsewhere {
+        anyhow::bail!(
+            "--config-source database reads the metadata from the database; \
+             do not also give a metadata directory (--metadata-dir or DONAT_METADATA_DIR)"
+        );
+    }
+    let database_url =
+        resolve_global_database_url(args, &|name| std::env::var(name))?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--config-source database needs the database: --database-url, \
+                 --metadata-database-url or DONAT_DATABASE_URL"
+            )
+        })?;
+    // `migrate` creates the store, and `config init` its first release, after
+    // it: until both exist it applies the SQL migrations alone, as it would
+    // with no metadata directory.
+    let current = match config_store::current_release(&database_url).await {
+        Ok(Some(current)) => current,
+        Ok(None) if command == "migrate" => {
+            tracing::warn!(
+                "no current release yet: migrating the schema only; run `donat config init` next"
+            );
+            return Ok(None);
+        }
+        Err(error) if command == "migrate" => {
+            tracing::warn!(%error, "no configuration store yet: migrating the schema only");
+            return Ok(None);
+        }
+        Ok(None) => anyhow::bail!(config_store::NO_CURRENT_RELEASE),
+        Err(error) => return Err(error),
+    };
+    // A release in the database is the whole configuration: it composes
+    // nothing from a directory outside itself.
+    if current
+        .documents
+        .iter()
+        .any(|document| document.path == "extends.yaml")
+    {
+        anyhow::bail!(
+            "release {} has extends.yaml: a release kept in the database composes nothing \
+             outside itself",
+            current.number
+        );
+    }
+    tracing::debug!(command, "metadata from the current release");
+    let dir = config_store::PrivateDir::new("donat-release")?;
+    config_store::write_dir(dir.path(), &current.documents)?;
+    if let Some(stored) = &current.stored_digest {
+        tracing::warn!(
+            release = current.number,
+            stored = %stored,
+            computed = %current.digest,
+            "release {} does not match the digest stored with it: its documents were changed after it was made",
+            current.number
+        );
+    }
+    tracing::info!(release = current.number, digest = %current.digest, "serving release {}", current.number);
+    let path = dir.path().to_path_buf();
+    args.metadata_dir = Some(path.clone());
+    match &mut args.command {
+        Some(Command::Migrate(m)) => m.metadata_dir = Some(path),
+        Some(Command::Validate(v)) => v.metadata_dir = Some(path),
+        _ => {}
+    }
+    Ok(Some(dir))
+}
+
+/// The deploy-time side of configuration kept in the database. Somebody has
+/// to name the first editor, as somebody creates the first person; after that
+/// the configuration is written by that role, not by a file.
+#[derive(clap::Subcommand, Debug)]
+enum ConfigCommand {
+    /// Write the first release — this database as the one source, no tables
+    /// yet, `--editor` as the role that edits the configuration — and make it
+    /// current. Running it again changes nothing.
+    Init(ConfigInitArgs),
+    /// Say which release is current: its number, digest, documents and editors.
+    Show,
+}
+
+#[derive(clap::Args, Debug)]
+struct ConfigInitArgs {
+    /// The role that edits this deployment's configuration.
+    #[arg(long)]
+    editor: String,
+    /// The name of the Postgres source this database becomes.
+    #[arg(long, default_value = "default")]
+    source: String,
+    /// Who ran it, for the journal.
+    #[arg(long, default_value = "deploy")]
+    actor: String,
 }
 
 /// The people a deployment lets in, created from where the database already
@@ -1340,7 +1488,15 @@ fn resolve_secret_references() -> anyhow::Result<std::collections::BTreeMap<Stri
 async fn run(secret_references: std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
     init_logging(std::env::var("DONAT_LOG_FORMAT").ok().as_deref());
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // `config init` and `config show` read the database themselves; every
+    // other command may be told to take its metadata from the current release.
+    let _release_dir = if matches!(args.command, Some(Command::Config(_))) {
+        None
+    } else {
+        materialize_config_source(&mut args).await?
+    };
+    let args = args;
     let serve = match &args.command {
         Some(Command::Serve(serve)) => Some(serve),
         _ => None,
@@ -1562,6 +1718,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         }
         Some(Command::Auth(command)) => {
             return run_auth_command(&args, command).await;
+        }
+        Some(Command::Config(command)) => {
+            return run_config_command(&args, command).await;
         }
         Some(Command::Memory(command)) => {
             return run_memory_command(&args, command).await;
@@ -2815,6 +2974,67 @@ fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> axum::respo
         .into_response()
 }
 
+async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Result<()> {
+    use donat_server::config_store;
+    let database_url = resolve_global_database_url(args, &|name| std::env::var(name))?
+        .ok_or_else(|| anyhow::anyhow!("--database-url or --metadata-database-url is required"))?;
+    match command {
+        ConfigCommand::Init(init) => {
+            // The first release names its source `from_env: DONAT_DATABASE_URL`:
+            // that must be the database the release is written to, or serving
+            // from it would open another one, or none.
+            if std::env::var("DONAT_DATABASE_URL").ok().as_deref() != Some(database_url.as_str()) {
+                anyhow::bail!(
+                    "config init writes a release whose source is DONAT_DATABASE_URL; set \
+                     DONAT_DATABASE_URL to the database the release is written to"
+                );
+            }
+            let documents = config_store::first_release(&init.editor, &init.source)?;
+            match config_store::db::init(&database_url, &documents, &init.actor).await? {
+                config_store::Initialized::Created(number) => {
+                    println!("release {number} is current (created)");
+                }
+                config_store::Initialized::AlreadyCurrent(number) => {
+                    // `init` names the first editor; it never changes one.
+                    let current = config_store::current_release(&database_url)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+                    let editors = config_store::editors(&current.documents)?;
+                    if !editors.iter().any(|editor| editor == &init.editor) {
+                        anyhow::bail!(
+                            "release {number} is already current and its editors are [{}], \
+                             not `{}`: init names the first editor only, and changing editors \
+                             is an edit to the configuration",
+                            editors.join(", "),
+                            init.editor
+                        );
+                    }
+                    println!("release {number} is current (already current)");
+                }
+            }
+            Ok(())
+        }
+        ConfigCommand::Show => {
+            let current = config_store::current_release(&database_url)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+            let editors = config_store::editors(&current.documents)?;
+            println!("release {}", current.number);
+            println!("digest: {}", current.digest);
+            println!("documents: {}", current.documents.len());
+            println!(
+                "editors: {}",
+                if editors.is_empty() {
+                    "none".to_string()
+                } else {
+                    editors.join(", ")
+                }
+            );
+            Ok(())
+        }
+    }
+}
+
 async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<()> {
     use donat_server::auth::cli;
     let database_url = resolve_global_database_url(args, &|name| std::env::var(name))?
@@ -3301,6 +3521,7 @@ mod tests {
     ) -> Args {
         Args {
             metadata_dir,
+            config_source: super::ConfigSource::Dir,
             database_url: database_url.map(str::to_owned),
             metadata_database_url: metadata_database_url.map(str::to_owned),
             port: 8080,

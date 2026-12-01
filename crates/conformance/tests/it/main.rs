@@ -41,6 +41,7 @@ mod auth_keys;
 mod auth_login;
 mod column_masks;
 mod commands;
+mod config_store;
 mod connector_person_accounts;
 mod connectors;
 mod cron_triggers;

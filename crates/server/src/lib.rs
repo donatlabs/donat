@@ -12,6 +12,7 @@ pub mod approvals_cli;
 pub mod auth;
 pub mod codegen;
 pub mod commands;
+pub mod config_store;
 pub mod connect;
 pub mod connector_webhook;
 pub mod connectors;

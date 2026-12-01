@@ -222,10 +222,7 @@ checked by connecting to it in the applier before publishing.
 Writing straight into the deployment comes first; files come last, for the
 projects that already have them.
 
-1. **Store, first editor, boot.** Phase 1 has one database role for every
-   command, as today; the roles above (`donat_serving`, `donat_applier`,
-   `donat_data_change`) arrive with the applier in phase 3, because before it
-   nothing writes `donat_config` except deploy-time commands. `donat_config`; `donat config init
+1. **Store, first editor, boot.** *Built (branch `feature/config-store-phase-1`):* the current release is written into a private 0700 directory and handed to the existing loader, so no reader of the loader changed; `configuration.yaml` is read by the store only, and the metadata loader ignores it until phase 2 gives `editors` a meaning. Phase 1 has one database role for every command, as today; the roles above (`donat_serving`, `donat_applier`, `donat_data_change`) arrive with the applier in phase 3, because before it nothing writes `donat_config` except deploy-time commands. Originally: `donat_config`; `donat config init
    --editor <role>` writes release 1 (`version.yaml`, `configuration.yaml`
    naming the editor, the default source) and makes it current — the one
    deploy-time step, as `donat auth user` makes the first person; `serve`,
