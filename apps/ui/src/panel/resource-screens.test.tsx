@@ -9,7 +9,7 @@ import { EVENTS as JOURNAL_EVENTS } from '../stands/people';
 import type { StatusOption } from '../stands/types';
 import { MASK } from './ids';
 import { recordTitles } from './presentation';
-import { dayLabel, optionFacetFields, sameCondition, statusSelection, withStatus } from './resource-list';
+import { contextScope, dayLabel, optionFacetFields, sameCondition, statusSelection, withStatus } from './resource-list';
 import { fieldMeta, formatDateTime, recordName } from './resource-meta';
 
 /**
@@ -746,3 +746,15 @@ describe('the declarations the screens read', () => {
 });
 
 
+
+describe('the scope of a section of the record a stand is about', () => {
+  it('is a relation to that resource equal to one record, and nothing else', () => {
+    const org = fieldMeta('organization_id', { kind: 'relation', meta: { to: 'organizations' } } as never);
+    const author = fieldMeta('created_by', { kind: 'relation', meta: { to: 'people' } } as never);
+    const scope = { field: 'organization_id', op: 'eq', value: 'o-1' };
+    const chosen = { field: 'created_by', op: 'eq', value: 'u-1' };
+    expect(contextScope([scope, chosen], [org, author], 'organizations')).toEqual([scope]);
+    expect(contextScope([scope, chosen], [org, author], undefined)).toEqual([]);
+    expect(contextScope([{ ...scope, op: 'in', value: ['o-1'] }], [org, author], 'organizations')).toEqual([]);
+  });
+});

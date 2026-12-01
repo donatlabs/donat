@@ -45,6 +45,7 @@ import {
   SidebarMenuItem,
   SidebarMenuSkeleton,
   SidebarProvider,
+  useSidebar,
   SidebarRail,
   SidebarTrigger,
 } from '@/components/ui/sidebar';
@@ -410,6 +411,19 @@ function WrongRole({
  * do (there is no admin role in this engine); it is said on the person's
  * account page and in the stand switcher, not in the header.
  */
+/**
+ * On a phone the sidebar is a sheet over the page: a link chosen in it goes
+ * somewhere, and the sheet closes so the person sees where.
+ */
+function CloseOnNavigate(): null {
+  const { pathname, search } = useLocation();
+  const { setOpenMobile } = useSidebar();
+  useEffect(() => {
+    setOpenMobile(false);
+  }, [pathname, search, setOpenMobile]);
+  return null;
+}
+
 export default function AppShell({ children }: { children: ReactNode }): React.ReactElement {
   const auth = useAuth();
   const context = useContextResource();
@@ -487,6 +501,7 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
   return (
     <RefreshProvider>
       <SidebarProvider>
+        <CloseOnNavigate />
         <Sidebar collapsible="icon" variant="inset">
           <SidebarHeader>{context ? <ContextSwitcher resource={context} /> : <Brand />}</SidebarHeader>
           <SidebarContent>

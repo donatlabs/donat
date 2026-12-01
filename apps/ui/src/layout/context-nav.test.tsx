@@ -81,6 +81,9 @@ function mount(path: string, organizations = ORGANIZATIONS) {
     if (query.includes('aggregate')) return json({ data: { meta: { aggregate: { count: organizations.length } } } });
     if (query.includes('organization_by_pk')) return json({ data: { item: organizations[0] ?? null } });
     if (query.includes('organization(')) return json({ data: { items: organizations } });
+    if (query.includes('release(')) {
+      return json({ data: { items: [{ id: 'r-1', number: 3, organization_id: organizations[0]?.id ?? null }] } });
+    }
     return json({ data: { items: [] } });
   });
   vi.stubGlobal('fetch', fetchStub);
@@ -144,14 +147,32 @@ describe('a stand about one record at a time', () => {
     expect([...sidebar.querySelectorAll('a')].map((link) => link.textContent)).not.toContain('Organizations');
   });
 
-  it('opens a tab of the record from the sidebar, in the address', async () => {
+  it('opens a section as a page of its own, showing only the chosen organization’s rows', async () => {
     mount(`/organizations/${ORGANIZATIONS[0].id}`);
     const nav = await screen.findByTestId('context-nav', undefined, { timeout: 5000 });
+    // The organization's page is its overview and details: its sections are
+    // the sidebar's, not a strip of tabs repeating it.
+    await screen.findByTestId('record-tab-strip', undefined, { timeout: 5000 });
+    expect(screen.queryByRole('tab', { name: 'Releases' })).toBeNull();
     const releases = [...nav.querySelectorAll('a')].find((link) => link.textContent === 'Releases')!;
-    expect(releases.getAttribute('href')).toBe(`/organizations/${ORGANIZATIONS[0].id}?tab=releases`);
+    const href = new URL(releases.getAttribute('href')!, 'http://panel.test');
+    expect(href.pathname).toBe('/releases');
+    const state = href.searchParams.get('releases.filters')!;
+    expect(JSON.parse(atob(state.replace(/-/g, '+').replace(/_/g, '/')))).toEqual({
+      v: 1,
+      filters: [{ field: 'organization_id', op: 'eq', value: ORGANIZATIONS[0].id }],
+    });
     fireEvent.click(releases);
-    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe(`/organizations/${ORGANIZATIONS[0].id}?tab=releases`));
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toMatch(/^\/releases\?/));
+    // Still about the same organization, and the sidebar says which section is open.
+    await waitFor(() => expect(screen.getByTestId('context-switcher').textContent).toContain('My organization'));
     await waitFor(() => expect(nav.querySelector('a[aria-current="page"]')?.textContent).toBe('Releases'));
+    // The organization is the page's scope, not a filter the person chose:
+    // no chip to remove it, no column repeating its name on every row.
+    await screen.findByRole('columnheader', { name: /number/i }, { timeout: 5000 });
+    expect(screen.queryByRole('columnheader', { name: /organization/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /stop showing only those for this organization/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^reset/i })).toBeNull();
   });
 
   it('opens on the one last chosen in this browser', async () => {

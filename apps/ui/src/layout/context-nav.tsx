@@ -1,5 +1,6 @@
 import type { ReactElement } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router';
+import { hrefFor } from '@refinest/core';
 import { useApp, useList } from '@refinest/react';
 import { CheckIcon, ChevronsUpDownIcon, LayoutDashboardIcon, TableIcon } from 'lucide-react';
 import {
@@ -21,7 +22,7 @@ import {
 import { DonatMark } from '../components/brand';
 import { recordTitles } from '../panel/presentation';
 import { useReadableResources } from '../panel/readable';
-import { relatedResources } from '../panel/resource-show';
+import { filteredListHref, relatedResources } from '../panel/resource-show';
 import { pluralLabel, singularLabel } from '../panel/resource-meta';
 import { useStand } from '../stands/stand-context';
 import type { StandResource } from '../stands/types';
@@ -156,7 +157,7 @@ export function ContextSwitcher({ resource }: { resource: StandResource }): Reac
 export function ContextNav({ resource }: { resource: StandResource }): ReactElement | null {
   const app = useApp();
   const { stand } = useStand();
-  const { pathname, search } = useLocation();
+  const { pathname } = useLocation();
   const readable = useReadableResources();
   const { loading, current, base } = useContextChoice(resource);
   if (loading || readable === undefined) {
@@ -177,17 +178,19 @@ export function ContextNav({ resource }: { resource: StandResource }): ReactElem
   if (!current) return null;
   const page = `${base}/${current.id}`;
   const onPage = pathname === page;
-  const tab = new URLSearchParams(search).get('tab') ?? 'overview';
   const related = relatedResources(app.registry.list(), resource.name).filter(({ def }) => readable.includes(def.name));
   const single = singularLabel(app.registry.get(resource.name), resource.name);
   const entries = [
-    { key: 'overview', label: 'Overview', href: page, Icon: LayoutDashboardIcon },
-    ...related.map(({ def }) => {
+    { key: 'overview', label: 'Overview', href: page, section: page, Icon: LayoutDashboardIcon },
+    ...related.map(({ def, via }) => {
       const declared = stand.resources.find((entry) => entry.name === def.name)?.icon;
+      const list = hrefFor(app.registry, def.name, { action: 'list' });
       return {
         key: def.name,
         label: pluralLabel(def, def.name),
-        href: `${page}?tab=${encodeURIComponent(def.name)}`,
+        // A page of its own: the section's list, showing only this record's rows.
+        href: filteredListHref(list, def.name, { field: via, op: 'eq', value: current.id }),
+        section: list.replace(/\/$/, ''),
         Icon: (isResourceIconName(declared) ? RESOURCE_ICON_NAMES[declared] : undefined) ?? TableIcon,
       };
     }),
@@ -196,8 +199,10 @@ export function ContextNav({ resource }: { resource: StandResource }): ReactElem
     <SidebarGroup data-testid="context-nav" aria-label={`${single}: ${current.title}`}>
       <SidebarGroupContent>
         <SidebarMenu>
-          {entries.map(({ key, label, href, Icon }) => {
-            const active = onPage && tab === key;
+          {entries.map(({ key, label, href, section, Icon }) => {
+            // The overview is the record's own page; a section is its list
+            // and every record opened from it.
+            const active = key === 'overview' ? onPage : pathname === section || pathname.startsWith(`${section}/`);
             return (
               <SidebarMenuItem key={key}>
                 <SidebarMenuButton

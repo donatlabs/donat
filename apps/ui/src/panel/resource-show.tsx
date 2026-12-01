@@ -77,6 +77,11 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const query = useOne(resource, { id });
   const single = singularLabel(def, resource);
   const listHref = hrefFor(app.registry, resource, { action: 'list' });
+  // The record a stand is about (`context`, a console's organization) has its
+  // sections as pages of their own in the sidebar: its page is its overview
+  // and its details, not a strip of tabs repeating the sidebar.
+  const { stand } = useStand();
+  const sectionsArePages = stand.resources.some((entry) => entry.context && entry.name === resource);
   // The open tab is in the address (`?tab=`), so the sidebar can link to one.
   const [search, setSearch] = useSearchParams();
   const tab = search.get('tab') || 'overview';
@@ -307,12 +312,19 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
         ) : null}
 
         <Tabs value={tab} onValueChange={(value) => setTab(String(value))} className="mt-5 gap-0">
-          <div ref={tabStrip} className="overflow-x-auto border-b px-4 sm:px-6" data-testid="record-tab-strip">
+          <div
+            ref={tabStrip}
+            // With its sections in the sidebar, the record's page is its
+            // overview: from `lg` up, where its details are a column, there
+            // is no other tab to choose.
+            className={cn('overflow-x-auto border-b px-4 sm:px-6', sectionsArePages && !calls && 'lg:hidden')}
+            data-testid="record-tab-strip"
+          >
             <TabsList variant="line" className="justify-start gap-4 sm:gap-5">
               <TabsTrigger value="overview" className="flex-none px-0">
                 Overview
               </TabsTrigger>
-              {related.map(({ def: other }) => (
+              {(sectionsArePages ? [] : related).map(({ def: other }) => (
                 <TabsTrigger key={other.name} value={other.name} className="flex-none px-0">
                   {pluralLabel(other, other.name)}
                 </TabsTrigger>
@@ -365,7 +377,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               <RelatedCard key={entry.def.name} entry={entry} id={id} limit={5} />
             ))}
           </TabsContent>
-          {related.map((entry) => (
+          {(sectionsArePages ? [] : related).map((entry) => (
             <TabsContent key={entry.def.name} value={entry.def.name} className="flex flex-col gap-4 p-4 sm:p-6">
               <RelatedCard entry={entry} id={id} limit={25} />
             </TabsContent>

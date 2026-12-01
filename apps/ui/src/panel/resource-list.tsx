@@ -160,10 +160,15 @@ function ListScreen({ resource, presentation }: { resource: string; presentation
   // would say the same thing twice.
   const named = Boolean(presentation.title || presentation.subtitle || presentation.avatar);
   const covered = new Set(presentation.status?.covers ?? []);
+  const { stand } = useStand();
+  const context = stand.resources.find((entry) => entry.context)?.name;
+  const scopedBy = new Set(
+    contextScope(list.filters.value as readonly unknown[], fieldsOf(def), context).map((node) => node.field),
+  );
   const columns = (named
     ? visible.filter((f) => f.name !== presentation.title && f.name !== presentation.subtitle)
     : visible
-  ).filter((f) => !covered.has(f.name));
+  ).filter((f) => !covered.has(f.name) && !scopedBy.has(f.name));
   const activity = presentation.layout === 'activity' && Boolean(presentation.at);
   const offers = presentation.layout === 'offers' && Boolean(presentation.offer);
   // Delete is the one thing this panel does to several records at once; a
@@ -378,6 +383,27 @@ export function sameCondition(a: unknown, b: unknown): boolean {
 const EPOCH = new Date(0);
 
 /**
+ * The filters that put a list inside the record a stand is about (`context`,
+ * a console's organization): a relation to it, equal to one record. The list
+ * is that record's section, so they are its scope rather than a choice the
+ * person made — not a chip to remove, not a column repeating one name on
+ * every row, and kept by Reset.
+ */
+export function contextScope(
+  filters: readonly unknown[],
+  fields: readonly FieldMeta[],
+  context: string | undefined,
+): Leaf[] {
+  if (!context) return [];
+  return filters.filter(
+    (node): node is Leaf =>
+      isLeaf(node) &&
+      node.op === 'eq' &&
+      fields.some((field) => field.name === node.field && field.kind === 'relation' && field.to === context),
+  );
+}
+
+/**
  * The text fields offered as a facet of their declared words. A field the
  * status facet already filters by is left out: it says the same values in
  * the same words, and offering both is one question asked twice.
@@ -464,9 +490,14 @@ function Toolbar({
     (field) => field.kind === 'boolean' && !(statusOptions.length && covered.has(field.name)),
   );
   const optioned = optionFacetFields(fields, statusOptions.length ? covered : new Set());
+  const { stand } = useStand();
+  const scope = contextScope(filters, fields, stand.resources.find((entry) => entry.context)?.name);
   const relations = filters.filter(
     (node): node is Leaf =>
-      isLeaf(node) && node.op === 'eq' && fields.some((field) => field.name === node.field && field.kind === 'relation'),
+      isLeaf(node) &&
+      node.op === 'eq' &&
+      !scope.includes(node as Leaf) &&
+      fields.some((field) => field.name === node.field && field.kind === 'relation'),
   );
   const optional = all.filter(
     (f) =>
@@ -561,15 +592,19 @@ function Toolbar({
           />
         );
       })}
-      {list.filters.isFiltered && !atDefault ? (
+      {list.filters.isFiltered && !atDefault && (filters.length > scope.length || list.filters.search) ? (
         <Button
           variant="ghost"
           onClick={() => {
-            // Back to how the list opens: no filters, or the stand's default ones.
+            // Back to how the list opens: no filters, or the stand's default
+            // ones — inside the record the list is a section of, still.
             list.pagination.setPage(1);
             if (presentation.defaultView) {
               list.filters.setSearch('');
-              list.filters.set(presentation.defaultView.filters(new Date()) as never);
+              list.filters.set([...scope, ...presentation.defaultView.filters(new Date())] as never);
+            } else if (scope.length) {
+              list.filters.setSearch('');
+              list.filters.set(scope as never);
             } else {
               list.filters.clearAll();
             }
