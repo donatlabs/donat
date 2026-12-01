@@ -98,11 +98,8 @@ fn declared(documents: &BTreeMap<String, String>, source: &str) -> Result<Vec<Tr
     let list = parse(&path, content)?;
     let mut tables = Vec::new();
     for (index, entry) in list.as_sequence().into_iter().flatten().enumerate() {
-        if let Some(include) = entry
-            .as_str()
-            .and_then(|text| text.strip_prefix("!include "))
-        {
-            let included = format!("databases/{source}/tables/{}", include.trim());
+        if let Some(include) = included_file(entry) {
+            let included = format!("databases/{source}/tables/{include}");
             if let Some(table) = documents
                 .get(&included)
                 .and_then(|content| parse(&included, content).ok())
@@ -128,6 +125,20 @@ fn declared(documents: &BTreeMap<String, String>, source: &str) -> Result<Vec<Tr
         }
     }
     Ok(tables)
+}
+
+/// The file an entry of `tables.yaml` includes, in either spelling the loader
+/// reads: the quoted `"!include x.yaml"` or the tag `!include x.yaml`.
+fn included_file(entry: &Value) -> Option<String> {
+    match entry {
+        Value::String(text) => text
+            .strip_prefix("!include ")
+            .map(|file| file.trim().to_string()),
+        Value::Tagged(tagged) if tagged.tag == "include" => {
+            tagged.value.as_str().map(|file| file.trim().to_string())
+        }
+        _ => None,
+    }
 }
 
 fn unknown_source(documents: &BTreeMap<String, String>, source: &str) -> String {
@@ -261,7 +272,12 @@ pub fn grant_select(
                     at.path
                 ));
             };
-            if let Some(Value::Sequence(granted)) = body.get_mut("columns") {
+            // `'*'` already admits every column; a permission with no list
+            // gets these.
+            if let Value::Sequence(granted) = body
+                .entry("columns".into())
+                .or_insert_with(|| Value::Sequence(Vec::new()))
+            {
                 for column in columns {
                     if !granted.iter().any(|c| c.as_str() == Some(column)) {
                         granted.push(column.as_str().into());
@@ -381,6 +397,33 @@ mod tests {
             .unwrap(),
             []
         );
+    }
+
+    #[test]
+    fn a_table_included_with_the_tag_is_found() {
+        let mut documents = draft();
+        documents.insert(
+            "databases/default/tables/tables.yaml".into(),
+            "- !include public_pets.yaml\n".into(),
+        );
+        documents.insert(
+            "databases/default/tables/public_pets.yaml".into(),
+            "table: { schema: public, name: pets }\n".into(),
+        );
+        assert_eq!(
+            add_table(&documents, "default", "public", "pets").unwrap(),
+            []
+        );
+        let edits = grant_select(
+            &documents,
+            "default",
+            "pets",
+            "customer",
+            &["id".into()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(edits[0].path, "databases/default/tables/public_pets.yaml");
     }
 
     #[test]

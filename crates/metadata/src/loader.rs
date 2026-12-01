@@ -962,6 +962,11 @@ pub(crate) fn reserved_tool_name(name: &str) -> Result<(), String> {
             "tool name `{name}` is reserved for the engine's context tools"
         ));
     }
+    if crate::CONFIGURATION_TOOL_NAMES.contains(&name) {
+        return Err(format!(
+            "tool name `{name}` is reserved for the engine's configuration tools"
+        ));
+    }
     if crate::cubes::METRIC_TOOL_NAMES.contains(&name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's metric tools"
@@ -2862,6 +2867,26 @@ table_tools:
                         )
                     );
                 }
+            }
+        }
+        // The configuration tools, likewise, whether or not this
+        // deployment serves from a release.
+        for name in crate::CONFIGURATION_TOOL_NAMES {
+            for mcp in [saved(name), table(name)] {
+                let root = tempdir("reserved_tool_name");
+                metadata_dir(
+                    &root,
+                    &[("databases/databases.yaml", DATABASES), ("mcp.yaml", &mcp)],
+                );
+                assert_eq!(
+                    refusal(&root),
+                    mcp_refusal(
+                        &root,
+                        &format!(
+                            "tool name `{name}` is reserved for the engine's configuration tools"
+                        )
+                    )
+                );
             }
         }
         // The gateway's own tool, likewise.

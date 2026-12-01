@@ -88,3 +88,16 @@ pub use tenancy::{
     validate_untenanted_commands,
 };
 pub use types::*;
+
+/// The engine's configuration tools, given to the roles a release names as
+/// its editors (ADR platform/010). Reserved: no tool `mcp.yaml` publishes may
+/// take one of these names.
+pub const CONFIGURATION_TOOL_NAMES: [&str; 7] = [
+    "config_list_documents",
+    "config_read_document",
+    "config_write_document",
+    "config_delete_document",
+    "config_diff",
+    "config_add_table",
+    "config_grant_select",
+];

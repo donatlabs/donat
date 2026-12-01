@@ -24,15 +24,25 @@ pub(crate) const DIFF: &str = "config_diff";
 pub(crate) const ADD_TABLE: &str = "config_add_table";
 pub(crate) const GRANT_SELECT: &str = "config_grant_select";
 
-const NAMES: &[&str] = &[LIST, READ, WRITE, DELETE, DIFF, ADD_TABLE, GRANT_SELECT];
+const NAMES: [&str; 7] = [LIST, READ, WRITE, DELETE, DIFF, ADD_TABLE, GRANT_SELECT];
 
 /// The tools, for a role the current release names as an editor; none for
 /// any other role, and none when the process does not serve from a release.
 pub(crate) fn tool_defs(state: &SharedState, session: &Session) -> Vec<Json> {
-    match &state.configuration {
-        Some(editing) if editing.admits(&session.role) => defs(),
-        _ => Vec::new(),
+    match editing_for(state, session) {
+        Some(_) => defs(),
+        None => Vec::new(),
     }
+}
+
+/// What the caller may edit, when they are an editor: a role the current
+/// release names, reached through a verified session — never the role an
+/// unauthenticated request runs as, whatever the release says (boot refuses
+/// that release; this holds even if it did not).
+fn editing_for<'a>(state: &'a SharedState, session: &Session) -> Option<&'a Editing> {
+    let editing = state.configuration.as_ref()?;
+    let anonymous = state.unauthorized_role.as_deref() == Some(session.role.as_str());
+    (editing.admits(&session.role) && !anonymous).then_some(editing)
 }
 
 fn defs() -> Vec<Json> {
@@ -126,28 +136,16 @@ fn text<'a>(args: &'a Json, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required argument '{name}' (a string)"))
 }
 
-/// Run a verb over the draft and write what it changed, in one transaction.
+/// Run a verb over the draft and write what it changed — the read, the verb
+/// and the writes in one transaction, so a concurrent edit is never lost.
 async fn edit(
     url: &str,
     session: &Session,
     verb: impl FnOnce(&std::collections::BTreeMap<String, String>) -> Result<Vec<verbs::Edit>, String>,
 ) -> Result<Json, String> {
-    let documents = draft::documents(url)
+    let edits = draft::edit(url, &actor(session), verb)
         .await
-        .map_err(|error| format!("{error:#}"))?
-        .into_iter()
-        .map(|document| (document.path, document.content))
-        .collect();
-    let edits = verb(&documents)?;
-    let writes: Vec<(String, String)> = edits
-        .iter()
-        .map(|edit| (edit.path.clone(), edit.after.clone()))
-        .collect();
-    if !writes.is_empty() {
-        draft::write_all(url, &writes, &actor(session))
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-    }
+        .map_err(|error| format!("{error:#}"))?;
     Ok(json!({ "edits": edits }))
 }
 
@@ -177,10 +175,7 @@ pub(crate) async fn call(
     if !NAMES.contains(&name) {
         return None;
     }
-    let editing = state.configuration.as_ref()?;
-    if !editing.admits(&session.role) {
-        return None;
-    }
+    let editing = editing_for(state, session)?;
     Some(match answer(editing, session, name, params).await {
         Ok(result) => tool_ok(result),
         Err(message) => tool_err(message, None),
@@ -277,5 +272,13 @@ async fn answer(
             let changes = draft::diff(url).await.map_err(failed)?;
             Ok(json!({ "release": editing.release, "changes": changes }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_names_are_the_ones_the_loader_reserves() {
+        assert_eq!(super::NAMES, donat_metadata::CONFIGURATION_TOOL_NAMES);
     }
 }

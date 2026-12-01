@@ -419,3 +419,81 @@ fn an_editor_adds_a_table_and_grants_a_role_by_meaning() {
         )
     );
 }
+
+#[test]
+fn edits_made_at_the_same_time_are_all_kept() {
+    let s = deployment("config_editors_concurrent");
+    let owner = person("ann", &["owner"], None);
+    // Warm the engine before the race, so every call meets it running.
+    answered(&call(&s, &owner, "config_list_documents", json!({})));
+    let names: Vec<String> = (0..8).map(|n| format!("t{n}")).collect();
+    // The suite is not shared between threads; each thread speaks to the
+    // engine's address itself, as eight clients would.
+    let mcp = format!("{}/mcp", s.base_url());
+    std::thread::scope(|scope| {
+        for name in &names {
+            let (mcp, owner) = (&mcp, &owner);
+            scope.spawn(move || {
+                let mut request = reqwest::blocking::Client::new()
+                    .post(mcp)
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2025-06-18")
+                    .json(&json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": { "name": "config_add_table",
+                                    "arguments": { "source": "default", "schema": "public", "name": name } }
+                    }));
+                for (key, value) in owner {
+                    request = request.header(key, value);
+                }
+                let response: Json = request.send().unwrap().json().unwrap();
+                answered(&response["result"]);
+            });
+        }
+    });
+    let tables = answered(&call(
+        &s,
+        &owner,
+        "config_read_document",
+        json!({ "path": "databases/default/tables/tables.yaml" }),
+    ));
+    let listed = tables["content"].as_str().unwrap();
+    for name in &names {
+        assert!(
+            listed.contains(&format!("public_{name}.yaml")),
+            "{name} lost:\n{listed}"
+        );
+    }
+}
+
+#[test]
+fn a_release_whose_editor_is_the_unauthenticated_role_does_not_serve() {
+    let s = Suite::new("config_editors_anonymous").start();
+    let init = std::process::Command::new(donat_conformance::engine_binary())
+        .args(["config", "init", "--editor", "anonymous"])
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let validated = std::process::Command::new(donat_conformance::engine_binary())
+        .args(["--config-source", "database", "validate"])
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_GRAPHQL_DATABASE_URL", s.db_url())
+        .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")
+        .env_remove("DONAT_METADATA_DIR")
+        .env_remove("DONAT_CONFIG_SOURCE")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&validated.stdout),
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    assert!(!validated.status.success(), "{said}");
+    assert!(
+        said.contains(
+            "release 1 names `anonymous` as an editor, and DONAT_GRAPHQL_UNAUTHORIZED_ROLE"
+        ),
+        "{said}"
+    );
+}

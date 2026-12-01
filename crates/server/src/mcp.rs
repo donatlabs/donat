@@ -738,12 +738,12 @@ pub async fn dispatch(
                 // The six generic tools are the same for every caller — and,
                 // for a role the current release names as an editor, the
                 // configuration tools after them.
-                let editor_tools = match (
-                    &state.configuration,
-                    gql::resolve_session(&state, &headers).await,
-                ) {
-                    (Some(_), Ok(session)) => configuration::tool_defs(&state, &session),
-                    _ => Vec::new(),
+                let editor_tools = match &state.configuration {
+                    Some(_) => match gql::resolve_session(&state, &headers).await {
+                        Ok(session) => configuration::tool_defs(&state, &session),
+                        Err(_) => Vec::new(),
+                    },
+                    None => Vec::new(),
                 };
                 let private = !editor_tools.is_empty();
                 let mut tools = tool_defs();

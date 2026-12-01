@@ -3,6 +3,8 @@
 //! it is touched after that release became current, and it never changes what
 //! the deployment serves — publishing it is phase 3.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, anyhow};
 use tokio_postgres::Transaction;
 
@@ -162,6 +164,48 @@ pub async fn write_all(
     let mut client = connect(database_url).await?;
     let transaction = client.transaction().await?;
     seed(&transaction).await?;
+    write_in(&transaction, documents, actor).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Read the whole draft, let `verb` say what to change, and write that — in
+/// one transaction under the draft's lock, so an edit made at the same time
+/// waits for this one and reads what it wrote.
+pub async fn edit(
+    database_url: &str,
+    actor: &str,
+    verb: impl FnOnce(&BTreeMap<String, String>) -> Result<Vec<super::verbs::Edit>, String>,
+) -> anyhow::Result<Vec<super::verbs::Edit>> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    let documents: BTreeMap<String, String> = transaction
+        .query("SELECT path, content FROM donat_config.draft_document", &[])
+        .await?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let edits = verb(&documents).map_err(|refusal| anyhow!(refusal))?;
+    let writes: Vec<(String, String)> = edits
+        .iter()
+        .map(|edit| (edit.path.clone(), edit.after.clone()))
+        .collect();
+    for (path, content) in &writes {
+        if let Some(refusal) = refusal(path, content) {
+            anyhow::bail!(refusal);
+        }
+    }
+    write_in(&transaction, &writes, actor).await?;
+    transaction.commit().await?;
+    Ok(edits)
+}
+
+async fn write_in(
+    transaction: &Transaction<'_>,
+    documents: &[(String, String)],
+    actor: &str,
+) -> anyhow::Result<()> {
     for (path, content) in documents {
         let (documents, present): (i64, bool) = {
             let row = transaction
@@ -193,29 +237,7 @@ pub async fn write_all(
             )
             .await?;
     }
-    transaction.commit().await?;
     Ok(())
-}
-
-/// Every document of the draft, by path.
-pub async fn documents(database_url: &str) -> anyhow::Result<Vec<super::Document>> {
-    let mut client = connect(database_url).await?;
-    let transaction = client.transaction().await?;
-    seed(&transaction).await?;
-    let rows = transaction
-        .query(
-            "SELECT path, content FROM donat_config.draft_document ORDER BY path",
-            &[],
-        )
-        .await?;
-    transaction.commit().await?;
-    Ok(rows
-        .iter()
-        .map(|row| super::Document {
-            path: row.get(0),
-            content: row.get(1),
-        })
-        .collect())
 }
 
 /// Delete one document of the draft, journalled under `actor`; `false` when

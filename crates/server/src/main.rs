@@ -298,11 +298,24 @@ async fn materialize_config_source(
         );
     }
     tracing::info!(release = current.number, digest = %current.digest, "serving release {}", current.number);
+    let editors = config_store::editors(&current.documents)
+        .with_context(|| format!("release {}", current.number))?;
+    // An editor is a role a verified session grants. The role a request
+    // nobody authenticated runs as would hand the configuration to anyone.
+    if let Ok(anonymous) = std::env::var("DONAT_GRAPHQL_UNAUTHORIZED_ROLE")
+        && editors.contains(&anonymous)
+    {
+        anyhow::bail!(
+            "release {} names `{anonymous}` as an editor, and DONAT_GRAPHQL_UNAUTHORIZED_ROLE \
+             makes every unauthenticated request `{anonymous}`: an editor must be a role a \
+             verified session grants",
+            current.number
+        );
+    }
     args.editing = Some(config_store::Editing {
         database_url: database_url.clone(),
         release: current.number,
-        editors: config_store::editors(&current.documents)
-            .with_context(|| format!("release {}", current.number))?,
+        editors,
     });
     let path = dir.path().to_path_buf();
     args.metadata_dir = Some(path.clone());
