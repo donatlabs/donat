@@ -238,7 +238,7 @@ services:
       - ./files/s3.json:/etc/seaweedfs/s3.json:ro
       - petshop-files:/data
     ports:
-      - "${PETSHOP_FILES_PORT:-9000}:9000"
+      - "9000:9000"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/healthz"]
       interval: 2s
@@ -253,7 +253,11 @@ services:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - echo "s3.bucket.create -name petshop-media" | weed shell -master=files:9333
+      # `weed shell` exits 0 even when a command failed: the bucket is
+      # listed afterwards, so a store that never made it fails this step.
+      - >
+        echo "s3.bucket.create -name petshop-media" | weed shell -master=files:9333 &&
+        echo "s3.bucket.list" | weed shell -master=files:9333 | grep -q "petshop-media"
     restart: "no"
 
 volumes:

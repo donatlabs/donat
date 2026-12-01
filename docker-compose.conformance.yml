@@ -87,7 +87,12 @@ services:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - printf "s3.bucket.create -name donat-test\ns3.bucket.create -name donat-public\n" | weed shell -master=files:9333
+      # `weed shell` exits 0 even when a command failed: both buckets are
+      # listed afterwards, so a store that never made them fails this step.
+      - >
+        printf "s3.bucket.create -name donat-test\ns3.bucket.create -name donat-public\n" | weed shell -master=files:9333 &&
+        echo "s3.bucket.list" | weed shell -master=files:9333 > /tmp/buckets &&
+        grep -q donat-test /tmp/buckets && grep -q donat-public /tmp/buckets
 
   clickhouse:
     image: clickhouse/clickhouse-server:25.8

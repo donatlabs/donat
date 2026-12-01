@@ -35,15 +35,14 @@ pub fn public_base_url() -> String {
 /// case needs it, and a connection error inside a round trip reads like an
 /// engine bug.
 pub fn require_running() {
-    // Any answer at all: an S3-compatible store answers its root, though
-    // stores differ in what (MinIO, SeaweedFS, Garage, S3 itself).
-    let url = format!("{}/", endpoint());
+    // SeaweedFS's S3 gateway answers `/healthz` once it can serve.
+    let url = format!("{}/healthz", endpoint());
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .expect("http client");
     match client.get(&url).send() {
-        Ok(_) => {}
+        Ok(response) if response.status().is_success() => {}
         other => panic!(
             "the conformance object store is not reachable at {} ({other:?}).\n\
              Start it with: make db-up (docker compose -f docker-compose.conformance.yml up -d files, then run --rm files-init)",

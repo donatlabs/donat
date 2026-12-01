@@ -51,7 +51,11 @@ services:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - echo "s3.bucket.create -name petshop-media" | weed shell -master=files:9333
+      # `weed shell` exits 0 even when a command failed: the bucket is
+      # listed afterwards, so a store that never made it fails this step.
+      - >
+        echo "s3.bucket.create -name petshop-media" | weed shell -master=files:9333 &&
+        echo "s3.bucket.list" | weed shell -master=files:9333 | grep -q "petshop-media"
     restart: "no"
 
   # The fast stand gets providers of its own. Sharing one instance let a

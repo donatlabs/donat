@@ -66,7 +66,9 @@ services:
   # Apache-2.0, so the example carries no copyleft service. Its one identity is
   # written from the same two variables the engine signs with. Volumes grow a
   # gigabyte at a time and are not preallocated, so the store takes the disk
-  # its files need.
+  # its files need. A stand that ran the earlier MinIO keeps its `files` volume
+  # in MinIO's format, which this store does not read: `docker compose down -v`
+  # (or copy the objects across with any S3 client) before upgrading.
   files:
     image: chrislusf/seaweedfs:3.97
     environment:
@@ -111,7 +113,11 @@ services:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - echo "s3.bucket.create -name donat-media" | weed shell -master=files:9333
+      # `weed shell` exits 0 even when a command failed: the bucket is
+      # listed afterwards, so a store that never made it fails this step.
+      - >
+        echo "s3.bucket.create -name donat-media" | weed shell -master=files:9333 &&
+        echo "s3.bucket.list" | weed shell -master=files:9333 | grep -q "donat-media"
     restart: "no"
 
   # Applies the engine's own schema — cron state, the event log, durable
