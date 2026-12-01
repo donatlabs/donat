@@ -798,6 +798,17 @@ fn a_deploy_script_issues_a_key_once_or_replaces_it() {
     );
     assert!(key_of(&fresh).is_some(), "{fresh}");
 
+    // A key that has expired is no live key: `--if-missing` issues anew.
+    sql(
+        &s,
+        "update donat.auth_key set created_at = now() - interval '2 days', \
+                expires_at = now() - interval '1 day' \
+          where name = 'deploy' and revoke_at is null",
+    );
+    let renewed = donat_auth(&s, &[&args[..], &["--if-missing"]].concat(), None);
+    let third = key_of(&renewed).unwrap_or_else(|| panic!("a key in {renewed:?}"));
+    assert!(answers(&base, &third));
+
     // The two say opposite things about a live key; asking for both is
     // refused before anything is done.
     let both = try_donat_auth(
@@ -806,7 +817,7 @@ fn a_deploy_script_issues_a_key_once_or_replaces_it() {
         None,
     );
     assert!(both.is_err(), "{both:?}");
-    assert!(answers(&base, &second));
+    assert!(answers(&base, &third));
 }
 
 /// An operator issues a key for a service account — a row with a role and no

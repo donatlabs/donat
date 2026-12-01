@@ -166,24 +166,6 @@ pub fn strip_mcp_content(v: &Json) -> Json {
     out
 }
 
-/// The comparison an application test's `expect` uses: the expected value
-/// lists what must hold, and says nothing about the rest.
-///
-/// - an object matches when every expected key is present and matches;
-///   keys the expectation does not mention are free;
-/// - an array matches element-wise and must have the same length — a list
-///   of one row is a claim about how many rows there are;
-/// - the string `"@any"` matches any value, null included;
-/// - the string `"@present"` matches any value except null;
-/// - `"@uuid"`, `"@number"`, `"@string"`, `"@bool"` match by type;
-/// - `"@gt N"`, `"@gte N"`, `"@lt N"`, `"@lte N"` compare a number;
-/// - `"@regex R"` matches a string against an anchored-as-written regex;
-/// - `"@len N"` matches an array or string of that length;
-/// - numbers compare by value (`1 == 1.0`); everything else by equality.
-///
-/// Conformance fixtures keep the exact [`response_matches`]: they pin a
-/// contract byte for byte. An application test asserts a behaviour, and a
-/// column added tomorrow should not fail it.
 /// Whether `spec` names one of the value patterns [`matcher`] knows.
 fn is_matcher(spec: &str) -> bool {
     let name = spec.split_once(' ').map_or(spec, |(name, _)| name);
@@ -204,6 +186,24 @@ fn is_matcher(spec: &str) -> bool {
     )
 }
 
+/// The comparison an application test's `expect` uses: the expected value
+/// lists what must hold, and says nothing about the rest.
+///
+/// - an object matches when every expected key is present and matches;
+///   keys the expectation does not mention are free;
+/// - an array matches element-wise and must have the same length — a list
+///   of one row is a claim about how many rows there are;
+/// - the string `"@any"` matches any value, null included;
+/// - the string `"@present"` matches any value except null;
+/// - `"@uuid"`, `"@number"`, `"@string"`, `"@bool"` match by type;
+/// - `"@gt N"`, `"@gte N"`, `"@lt N"`, `"@lte N"` compare a number;
+/// - `"@regex R"` matches a string against an anchored-as-written regex;
+/// - `"@len N"` matches an array or string of that length;
+/// - numbers compare by value (`1 == 1.0`); everything else by equality.
+///
+/// Conformance fixtures keep the exact [`response_matches`]: they pin a
+/// contract byte for byte. An application test asserts a behaviour, and a
+/// column added tomorrow should not fail it.
 fn matcher(spec: &str, act: &Json) -> bool {
     let (name, arg) = spec.split_once(' ').unwrap_or((spec, ""));
     let arg = arg.trim();

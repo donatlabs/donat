@@ -413,6 +413,15 @@ impl CaseContext {
             }
             return Ok(());
         }
+        // A step's `description` is words for the reader, never substituted:
+        // `${x}` in it is not a reference to a value.
+        let mut raw = raw.clone();
+        if let Some(map) = raw.as_object_mut()
+            && map.get("description").is_some_and(Json::is_string)
+        {
+            map.remove("description");
+        }
+        let raw = &raw;
         // An HTTP step may capture a value the engine chooses and match it
         // in its own response, so those references wait for the response.
         let substituted = if raw.get("url").is_some() {

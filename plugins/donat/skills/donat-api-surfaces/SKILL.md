@@ -173,7 +173,8 @@ mcp_only_roles: [agent]
 ```
 
 GraphQL, relay, subscriptions and RESTified endpoints then refuse a session
-for `agent` — or for a role that inherits it — with `access-denied`; its
+for `agent` — or for a role that inherits it — with `access-denied`, and a
+REST endpoint may not `authenticate.run_as` it; its
 published tools, and an approved call that runs as the person who asked,
 work as before, and the warning goes. One engine serves both: no second
 deployment with its own signing key.

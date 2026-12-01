@@ -261,12 +261,28 @@ pub async fn key(
     // change committed since — blocked, another role, sessions ended — still
     // refuses the key rather than being outlived by it.
     let asking = i64::try_from(issued_at).unwrap_or(i64::MAX);
+    // A key of this name that has expired is no live key, though its row
+    // keeps the name until it is revoked: revoke it, so the name is free.
+    // Replacing a live one and issuing its successor is one transaction: a
+    // failure between them leaves the old key working, not nothing at all.
+    client
+        .batch_execute("begin")
+        .await
+        .with_context(|| format!("recording the key ({SCHEMA_HINT})"))?;
+    client
+        .execute(
+            "update donat.auth_key set revoke_at = now() \
+             where user_id = $1 and name = $2 and revoke_at is null and expires_at <= now()",
+            &[&user.user_id, &name],
+        )
+        .await
+        .with_context(|| format!("retiring an expired key of that name ({SCHEMA_HINT})"))?;
     if when_named == WhenNamed::Replace {
         super::keys::revoke_by_name(&client, &user.user_id, &name)
             .await
             .with_context(|| format!("revoking the key it replaces ({SCHEMA_HINT})"))?;
     }
-    let created = match super::keys::issue(
+    let issued = super::keys::issue(
         &client,
         &user.user_id,
         &name,
@@ -276,8 +292,17 @@ pub async fn key(
         asking,
     )
     .await
-    .with_context(|| format!("recording the key ({SCHEMA_HINT})"))?
-    {
+    .with_context(|| format!("recording the key ({SCHEMA_HINT})"));
+    let ended = if matches!(issued, Ok(super::keys::Issue::Created(_))) {
+        "commit"
+    } else {
+        "rollback"
+    };
+    client
+        .batch_execute(ended)
+        .await
+        .with_context(|| format!("recording the key ({SCHEMA_HINT})"))?;
+    let created = match issued? {
         super::keys::Issue::Created(created) => created,
         super::keys::Issue::NameTaken if when_named == WhenNamed::Keep => return Ok(None),
         super::keys::Issue::NameTaken => bail!(

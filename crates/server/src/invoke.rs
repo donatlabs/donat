@@ -537,6 +537,17 @@ pub(crate) async fn deliver_due(
             .map(|(t, _, _)| t.name.as_str())
             .collect(),
     };
+    // A work item no engine has run in a day belongs to a trigger removed
+    // everywhere: dropped, so it never runs if the name returns.
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE donat.trigger_invocations SET status = 'dead', updated_at = now() \
+             WHERE kind = $1 AND status = 'scheduled' AND trigger_name <> ALL($2) \
+               AND created_at < now() - interval '1 day'",
+            &[&kind.as_str(), &declared],
+        )
+        .await?;
     for _ in 0..expand_limit() {
         // Between work items is where a drain can take hold: the item being
         // run finishes or is rolled back with its claim, and the next one

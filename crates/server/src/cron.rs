@@ -448,6 +448,16 @@ async fn tick(
     // database may serve other metadata (a second instance with its own
     // triggers); its events are its own to deliver, never this one's to drop.
     let declared: Vec<&str> = triggers.iter().map(|t| t.name.as_str()).collect();
+    // An occurrence no engine has delivered in a day belongs to a trigger
+    // removed everywhere: dropped, so it never fires if the name returns.
+    client
+        .execute(
+            "UPDATE donat.cron_events SET status = 'dead' \
+             WHERE status = 'scheduled' AND trigger_name <> ALL($1) \
+               AND scheduled_time < now() - interval '1 day'",
+            &[&declared],
+        )
+        .await?;
     let tx = client.transaction().await?;
     let rows = tx
         .query(

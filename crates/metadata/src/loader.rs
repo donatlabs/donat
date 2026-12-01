@@ -455,6 +455,23 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
             ),
         });
     }
+    // A RESTified endpoint that verifies its own caller runs as the role it
+    // names, past the session check `mcp_only_roles` is enforced at; it may
+    // not name a role served through MCP only.
+    if let Some((endpoint, role)) = metadata.rest_endpoints.iter().find_map(|endpoint| {
+        endpoint
+            .authenticate
+            .as_ref()
+            .filter(|auth| metadata.is_mcp_only_role(&auth.run_as))
+            .map(|auth| (endpoint.name.clone(), auth.run_as.clone()))
+    }) {
+        return Err(LoadError::Mcp {
+            path: dir.join("mcp.yaml"),
+            message: format!(
+                "mcp_only_roles names `{role}`, which rest endpoint `{endpoint}` runs as (authenticate.run_as); a role served through MCP only has no REST endpoint"
+            ),
+        });
+    }
     // Knowledge is served by `mcp.yaml`'s `context:` and either may come from
     // a base, so the pair is judged here and not while a directory is read.
     crate::knowledge::validate_knowledge(metadata)?;
@@ -2220,6 +2237,53 @@ table_tools:
                 "{} is missing: a metadata directory declares its sources there, unless it extends a base that does (extends.yaml)",
                 alone.join("databases/databases.yaml").display()
             )
+        );
+    }
+
+    /// A role served through MCP only has no REST endpoint, including one
+    /// that verifies its own caller and runs as the role.
+    #[test]
+    fn an_mcp_only_role_is_no_endpoints_run_as() {
+        let root = tempdir("mcp_only_run_as");
+        let endpoint = "\
+- name: callback
+  url: callback
+  methods: [POST]
+  definition:
+    query:
+      collection_name: hooks
+      query_name: Search
+  authenticate:
+    signature:
+      header: X-Signature
+      algorithm: hmac_sha256
+      encoding: hex
+      signed_payload: \"{body}\"
+      secret:
+        value_from_env: HOOK_SECRET
+    run_as: staff
+";
+        let collections = "\
+- name: hooks
+  definition:
+    queries:
+      - name: Search
+        query: \"query { pet { id } }\"
+";
+        app_dir(
+            &root,
+            &format!("{CONTEXT}mcp_only_roles: [staff]\n"),
+            &[
+                ("rest_endpoints.yaml", endpoint),
+                ("query_collections.yaml", collections),
+            ],
+        );
+        let error = load_metadata_dir(&root).expect_err("an MCP-only role runs an endpoint");
+        assert!(
+            error.to_string().contains(
+                "mcp_only_roles names `staff`, which rest endpoint `callback` runs as (authenticate.run_as)"
+            ),
+            "{error}"
         );
     }
 

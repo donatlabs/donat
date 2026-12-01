@@ -146,10 +146,13 @@ changed (NEW on insert/update, OLD on delete).
   same on every retry and on every replica, so it is the idempotency key of
   a scheduled command (`idempotency: { key: { argument: … } }`). Cron only:
   an event trigger has no occurrence, and validate refuses it there.
-- **Two engines may share one database.** Each delivers only the
-  occurrences and events of the triggers its own metadata declares; another
-  engine's are left for it. A trigger removed from every engine leaves its
-  pending rows behind, untouched.
+- **Two engines may share one database.** Each delivers only the cron
+  occurrences, events and work items of the triggers its own metadata
+  declares; another engine's are left for it, and what no engine has
+  delivered in a day is dropped (a trigger removed everywhere). Event
+  triggers are installed by `donat migrate` from one metadata, which removes
+  the ones it does not declare: two engines that both have event triggers
+  declare the same ones.
 - **At-least-once, per work item.** The occurrence expands into one journal
   row per work item; each is retried on its own under the trigger's
   `retry_conf`. The handler and the `then` command must be idempotent —

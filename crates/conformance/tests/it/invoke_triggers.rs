@@ -763,7 +763,8 @@ fn cron_invoke_expand_limit() {
 
 /// Two engines may share one database and serve different metadata. An
 /// occurrence, a work item or an event of a trigger this engine does not
-/// declare is the other engine's: it is left as it is, never marked dead.
+/// declare is the other engine's: it is left as it is for a day, and only
+/// what no engine has delivered in a day is dropped.
 #[test]
 fn another_engines_triggers_are_left_alone() {
     let s = stand("invoke_other_engine", "/list");
@@ -778,6 +779,8 @@ fn another_engines_triggers_are_left_alone() {
     c.batch_execute(
         "INSERT INTO donat.cron_events (trigger_name, scheduled_time) \
            VALUES ('elsewhere', now() - interval '30 seconds'); \
+         INSERT INTO donat.cron_events (trigger_name, scheduled_time) \
+           VALUES ('removed_everywhere', now() - interval '2 days'); \
          WITH parent AS (\
             INSERT INTO donat.cron_events (trigger_name, scheduled_time, status) \
             VALUES ('elsewhere_invoke', now() - interval '30 seconds', 'delivered') RETURNING id\
@@ -801,6 +804,15 @@ fn another_engines_triggers_are_left_alone() {
         "scheduled"
     );
     assert_eq!(invocations(s.db_url(), "elsewhere_invoke", "scheduled"), 1);
+    // A day undelivered: a trigger no engine declares any more, dropped.
+    assert_eq!(
+        scalar::<String>(
+            s.db_url(),
+            "SELECT status FROM donat.cron_events WHERE trigger_name = $1",
+            "removed_everywhere"
+        ),
+        "dead"
+    );
     assert_eq!(s.cron_webhook().count_for("/list"), 1);
 }
 

@@ -231,6 +231,16 @@ async fn tick(
     // Only events of triggers this instance declares: another engine on the
     // same database may serve other metadata, and its events are its own.
     let declared: Vec<&str> = triggers.keys().map(String::as_str).collect();
+    // An event no engine has delivered in a day belongs to a trigger removed
+    // everywhere: dropped, so its backlog never fires if the name returns.
+    client
+        .execute(
+            "UPDATE donat.event_log SET status = 'error' \
+             WHERE status = 'scheduled' AND trigger_name <> ALL($1) \
+               AND created_at < now() - interval '1 day'",
+            &[&declared],
+        )
+        .await?;
     let tx = client.transaction().await?;
     let rows = tx
         .query(
