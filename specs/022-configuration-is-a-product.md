@@ -282,7 +282,18 @@ projects that already have them.
    rewrite the table (`gen_random_uuid()`) is not added. Originally: `columns` and friends, the plan, confirmations, data
    changes.
 5. **Panel.** Configuration screens from the Donat design system blocks.
-6. **Secrets and sources.** `value_from_secret`, adding a database and a
+6. **Secrets and sources.** *Secrets built (branch `feature/config-secrets`):
+   `config_set_secret {variable, value}` keeps a value sealed under
+   `DONAT_CREDENTIAL_KEY` (bound to the variable's name) in
+   `donat_config.secret`; every process serving from the database opens
+   the kept secrets on each look and holds them where credentials read at
+   the moment of use look first (`secrets::current`), so a declaration reads
+   one as it reads the environment (`value_from_env: APP_STRIPE_KEY`) — no
+   `value_from_secret` key was needed. Never returned (`config_secrets`
+   lists names), never a `DONAT_` variable, never one the environment sets,
+   within `DONAT_METADATA_ENV_PREFIX` when that is set. What is read once at
+   start-up (a database URL, an OAuth2 client identity) takes a restart.
+   Not yet: adding a database or a connector from the panel.* `value_from_secret`, adding a database and a
    connector from the panel.
 7. **Files, for those who have them.** `donat config import` for an existing
    metadata directory (petshop, pethub, a customer's repository), `export`

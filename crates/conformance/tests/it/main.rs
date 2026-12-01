@@ -44,6 +44,7 @@ mod commands;
 mod config_editors;
 mod config_publish;
 mod config_schema;
+mod config_secrets;
 mod config_store;
 mod connector_person_accounts;
 mod connectors;
