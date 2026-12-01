@@ -286,22 +286,20 @@ fn load_one_metadata_dir(
         && std::fs::read_dir(dir.join("databases"))
             .map(|mut entries| entries.next().is_some())
             .unwrap_or(false);
-    let sources = if !databases_path.exists()
-        && dir.join("extends.yaml").exists()
-        && !has_table_files
-    {
-        Vec::new()
-    } else if !databases_path.exists() {
-        return Err(LoadError::NoDatabases {
-            path: databases_path,
-        });
-    } else {
-        let sources_value = load_yaml_resolved(dir, &databases_path)?;
-        serde_yaml::from_value(sources_value).map_err(|source| LoadError::Yaml {
-            path: databases_path,
-            source,
-        })?
-    };
+    let sources =
+        if !databases_path.exists() && dir.join("extends.yaml").exists() && !has_table_files {
+            Vec::new()
+        } else if !databases_path.exists() {
+            return Err(LoadError::NoDatabases {
+                path: databases_path,
+            });
+        } else {
+            let sources_value = load_yaml_resolved(dir, &databases_path)?;
+            serde_yaml::from_value(sources_value).map_err(|source| LoadError::Yaml {
+                path: databases_path,
+                source,
+            })?
+        };
 
     // Actions and their custom type system live together in `actions.yaml`,
     // which has two top-level keys: `actions:` (a list) and `custom_types:`
@@ -2237,9 +2235,16 @@ table_tools:
         assert_eq!(metadata.sources[0].name, "default");
 
         // Table files of its own and no databases.yaml: forgotten, refused.
-        write(&overlay, "databases/default/tables/invoice.yaml", "table: { schema: public, name: invoice }\n");
+        write(
+            &overlay,
+            "databases/default/tables/invoice.yaml",
+            "table: { schema: public, name: invoice }\n",
+        );
         let error = load_metadata_dir(&overlay).expect_err("tables without databases.yaml");
-        assert!(error.to_string().contains("databases.yaml is missing"), "{error}");
+        assert!(
+            error.to_string().contains("databases.yaml is missing"),
+            "{error}"
+        );
         std::fs::remove_dir_all(overlay.join("databases/default")).unwrap();
 
         let alone = root.join("alone");

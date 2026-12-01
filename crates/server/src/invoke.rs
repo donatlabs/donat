@@ -1275,6 +1275,10 @@ mod tests {
             "session": { "role": "worker", "vars": { "X-Donat-Tenant-Id": { "column": "billing_tenant" } } }
         }))
         .unwrap();
+        let row = serde_json::from_value(
+            json!({ "id": 7, "tenant_id": "store-2", "billing_tenant": null }),
+        )
+        .unwrap();
         assert_eq!(
             build_session(&null_bound, &row, tenant()).unwrap_err(),
             "the session's tenant variable 'x-donat-tenant-id' is bound to null for this row"
