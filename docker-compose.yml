@@ -64,9 +64,11 @@ services:
   # so no file byte ever passes through the engine. Any S3-compatible store
   # works (S3 itself, SeaweedFS, Ceph RGW, MinIO…); this one is SeaweedFS,
   # Apache-2.0, so the example carries no copyleft service. Its one identity is
-  # written from the same two variables the engine signs with. Volumes grow a
-  # gigabyte at a time and are not preallocated, so the store takes the disk
-  # its files need. A stand that ran the earlier MinIO keeps its `files` volume
+  # written from the same two variables the engine signs with. Only the S3 API
+  # listens beyond the container; the store's master, volume and filer servers
+  # are bound to loopback, so nothing reads a file without a signature.
+  # Volumes grow a gigabyte at a time, are not preallocated, and are as many
+  # as the disk holds (`-volume.max=0`). A stand that ran the earlier MinIO keeps its `files` volume
   # in MinIO's format, which this store does not read: `docker compose down -v`
   # (or copy the objects across with any S3 client) before upgrading.
   files:
@@ -77,10 +79,13 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >
+        case "$$S3_KEY$$S3_SECRET" in *[!A-Za-z0-9]*|"")
+        echo "DONAT_S3_KEY and DONAT_S3_SECRET must be letters and digits (see .env.example)" >&2; exit 1;;
+        esac &&
         printf '{"identities":[{"name":"donat","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","Write","List","Tagging"]}]}'
         "$$S3_KEY" "$$S3_SECRET" > /tmp/s3.json &&
-        exec weed server -dir=/data -ip.bind=0.0.0.0 -s3 -s3.port=9000 -s3.config=/tmp/s3.json
-        -master.volumeSizeLimitMB=1024 -master.volumePreallocate=false
+        exec weed server -dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 -s3 -s3.ip.bind=0.0.0.0 -s3.port=9000 -s3.config=/tmp/s3.json
+        -master.volumeSizeLimitMB=1024 -master.volumePreallocate=false -volume.max=0
     ports:
       # Published because a browser has to reach it: an upload goes straight
       # there, and a public attachment's URL points at it.
@@ -107,17 +112,22 @@ services:
   # is actually public, per bucket, deliberately — not in the example everyone
   # copies.
   files-init:
-    image: chrislusf/seaweedfs:3.97
+    image: curlimages/curl:8.11.1
     depends_on:
       files:
         condition: service_healthy
+    environment:
+      S3_KEY: ${DONAT_S3_KEY:?see .env.example}
+      S3_SECRET: ${DONAT_S3_SECRET:?see .env.example}
     entrypoint: ["/bin/sh", "-c"]
+    # Through the S3 API, signed like any client: the store's own master,
+    # volume and filer listen on loopback only, so the bucket's contents are
+    # reachable only through signed S3 requests. The HEAD fails this step if
+    # the bucket is not there.
     command:
-      # `weed shell` exits 0 even when a command failed: the bucket is
-      # listed afterwards, so a store that never made it fails this step.
       - >
-        echo "s3.bucket.create -name donat-media" | weed shell -master=files:9333 &&
-        echo "s3.bucket.list" | weed shell -master=files:9333 | grep -q "donat-media"
+        curl -sS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$$S3_KEY:$$S3_SECRET" -X PUT http://files:9000/donat-media ;
+        curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$$S3_KEY:$$S3_SECRET" -I http://files:9000/donat-media
     restart: "no"
 
   # Applies the engine's own schema — cron state, the event log, durable

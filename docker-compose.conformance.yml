@@ -55,7 +55,7 @@ services:
   files:
     image: chrislusf/seaweedfs:3.97
     command: >
-      server -dir=/data -ip.bind=0.0.0.0 -s3 -s3.port=9000
+      server -dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 -s3 -s3.ip.bind=0.0.0.0 -s3.port=9000
       -s3.config=/etc/seaweedfs/s3.json
       -master.volumeSizeLimitMB=16 -volume.max=50 -master.volumePreallocate=false
     volumes:
@@ -80,19 +80,22 @@ services:
   # enables a service's own profile, so starting it by name still works — see
   # `make db-up` and the CI job, which both run it as an explicit step.
   files-init:
-    image: chrislusf/seaweedfs:3.97
+    image: curlimages/curl:8.11.1
     profiles: ["init"]
     depends_on:
       files:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
+    # Through the S3 API, signed like any client: the store's master, volume
+    # and filer listen on loopback only. The HEAD fails this step if a bucket
+    # is not there.
     command:
-      # `weed shell` exits 0 even when a command failed: both buckets are
-      # listed afterwards, so a store that never made them fails this step.
       - >
-        printf "s3.bucket.create -name donat-test\ns3.bucket.create -name donat-public\n" | weed shell -master=files:9333 &&
-        echo "s3.bucket.list" | weed shell -master=files:9333 > /tmp/buckets &&
-        grep -q donat-test /tmp/buckets && grep -q donat-public /tmp/buckets
+        curl -sS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "donatconformance:donatconformancesecret" -X PUT http://files:9000/donat-test &&
+        curl -sS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "donatconformance:donatconformancesecret" -X PUT http://files:9000/donat-public ;
+        curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "donatconformance:donatconformancesecret" -I http://files:9000/donat-test &&
+        curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "donatconformance:donatconformancesecret" -I http://files:9000/donat-public
+
 
   clickhouse:
     image: clickhouse/clickhouse-server:25.8

@@ -121,7 +121,7 @@ cmd_up() {
   # The bucket initializer is a one-shot container: `--wait` reads its exit as
   # a failure, so the long-running services are waited for and it is run after.
   compose up -d --wait postgres files mock-providers
-  compose up files-init >/dev/null 2>&1
+  compose run --rm files-init >/dev/null || { echo "object store: bucket setup failed" >&2; exit 1; }
 
   echo "==> building the engine from this working tree"
   cargo build --manifest-path "$repo/Cargo.toml" -p donat-server --bin donat
@@ -227,7 +227,7 @@ cmd_up_fast() {
   python3 "$here/fast_metadata.py" "$example/metadata" "$FAST_METADATA"
 
   compose up -d --wait postgres files mock-providers mock-providers-fast
-  compose up files-init >/dev/null 2>&1
+  compose run --rm files-init >/dev/null || { echo "object store: bucket setup failed" >&2; exit 1; }
   cargo build --manifest-path "$repo/Cargo.toml" -p donat-server --bin donat
   binary="$repo/target/debug/donat"
 

@@ -46,8 +46,8 @@ LENDING_JWT_KEY="${LENDING_JWT_KEY:-lending-dev-jwt-key-change-me-32bytes+}"
 # environment, so the same values are exported for it here — a stand signing
 # URLs with a different key than its twin would compare two different
 # deployments.
-export LENDING_S3_KEY="${LENDING_S3_KEY:-minioadmin}"
-export LENDING_S3_SECRET="${LENDING_S3_SECRET:-minioadmin}"
+export LENDING_S3_KEY="${LENDING_S3_KEY:-lendingkey}"
+export LENDING_S3_SECRET="${LENDING_S3_SECRET:-lendingsecret}"
 export LENDING_SIGNING_SECRET="${LENDING_SIGNING_SECRET:-dev-signing-secret}"
 
 mkdir -p "$state"

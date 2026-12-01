@@ -514,8 +514,8 @@ jobs:
     # deploy failure by design, so a step that forgets them fails for a reason
     # that has nothing to do with what it was testing.
     env:
-      LENDING_S3_KEY: minioadmin
-      LENDING_S3_SECRET: minioadmin
+      LENDING_S3_KEY: lendingkey
+      LENDING_S3_SECRET: lendingsecret
       LENDING_SIGNING_SECRET: dev-signing-secret
     services:
       postgres:
