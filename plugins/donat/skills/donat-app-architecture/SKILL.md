@@ -37,8 +37,11 @@ edit: if your MCP connection lists `config_list_documents`, the release names
 your role as one of its editors, and you change the deployment through those
 tools.
 
-- Change by meaning first: `config_add_table` tracks a table,
-  `config_grant_select` lets a role read columns. Use
+- Change by meaning first: `config_create_table` creates a new table and
+  `config_add_column` adds a column to it — no SQL migration, the applier
+  creates them on publish; `config_add_table` tracks a table the database
+  already has; `config_grant_select` lets a role read columns. A required
+  column added to a table with rows needs a default. Use
   `config_write_document` only for what no verb says yet — the document is the
   same YAML a metadata directory holds, at the same path.
 - Everything you write lands in a **draft**. Nothing is served until the draft

@@ -1,0 +1,293 @@
+//! The declared schema (ADR platform/010, spec 022 phase 4): an editor's
+//! agent creates a table and adds columns through the configuration tools,
+//! with no SQL migration; the applier creates them when the release is
+//! published, and refuses every change that is not additive with the reason.
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use donat_conformance::{Running, Suite};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use serde_json::{Value as Json, json};
+
+const KEY: &str = "config-schema-test-key-of-at-least-32-bytes";
+
+fn jwt_secret() -> String {
+    json!({ "type": "HS256", "key": KEY }).to_string()
+}
+
+/// A deployment serving its first release, `owner` its editor, with a table
+/// of pets in its database that the release does not track yet.
+fn deployment(name: &str) -> Running {
+    let suite = Suite::new(name)
+        .from_current_release()
+        .env("DONAT_GRAPHQL_JWT_SECRET", &jwt_secret())
+        .start();
+    let output = std::process::Command::new(donat_conformance::engine_binary())
+        .args(["config", "init", "--editor", "owner"])
+        .env("DONAT_DATABASE_URL", suite.db_url())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    db(&suite)
+        .batch_execute(
+            "CREATE TABLE public.pets (id serial PRIMARY KEY, name text NOT NULL, owner text NOT NULL);
+             INSERT INTO public.pets (name, owner) VALUES ('Rex', 'bob'), ('Tom', 'eve');",
+        )
+        .unwrap();
+    suite
+}
+
+fn db(s: &Running) -> postgres::Client {
+    postgres::Client::connect(s.db_url(), postgres::NoTls).unwrap()
+}
+
+fn person(subject: &str, role: &str) -> Vec<(String, String)> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = json!({
+        "sub": subject, "iat": now, "exp": now + 3600,
+        "https://donat.io/jwt/claims": {
+            "x-donat-allowed-roles": [role],
+            "x-donat-default-role": role,
+            "x-donat-user-id": subject,
+        }
+    });
+    let token = jsonwebtoken::encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(KEY.as_bytes()),
+    )
+    .unwrap();
+    vec![("Authorization".to_string(), format!("Bearer {token}"))]
+}
+
+#[track_caller]
+fn call(s: &Running, headers: &[(String, String)], name: &str, arguments: Json) -> Json {
+    let (status, response) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": { "name": name, "arguments": arguments } }),
+        headers,
+    );
+    assert_eq!(status, 200, "{response}");
+    response["result"].clone()
+}
+
+#[track_caller]
+fn answered(result: Json) -> Json {
+    assert_eq!(result["isError"], json!(false), "{result}");
+    result["structuredContent"].clone()
+}
+
+/// Run the applier once, as a deployment runs it beside `serve`.
+fn apply(s: &Running) -> String {
+    let output = std::process::Command::new(donat_conformance::engine_binary())
+        .args(["apply", "--once"])
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_GRAPHQL_DATABASE_URL", s.db_url())
+        .env("DONAT_GRAPHQL_JWT_SECRET", jwt_secret())
+        .env_remove("DONAT_METADATA_DIR")
+        .env_remove("DONAT_CONFIG_SOURCE")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{said}");
+    said
+}
+
+fn release(s: &Running, owner: &[(String, String)], number: i64) -> Json {
+    let releases = answered(call(s, owner, "config_releases", json!({})));
+    releases["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|release| release["number"] == json!(number))
+        .cloned()
+        .unwrap_or_else(|| panic!("no release {number}: {releases}"))
+}
+
+fn columns_of(s: &Running, table: &str) -> Vec<(String, String, String)> {
+    db(s)
+        .query(
+            "SELECT column_name, data_type, is_nullable FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
+            &[&table],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+fn orders(s: &Running, owner: &[(String, String)]) {
+    answered(call(
+        s,
+        owner,
+        "config_create_table",
+        json!({
+            "source": "default", "schema": "public", "name": "orders",
+            "columns": [
+                { "name": "id", "type": "bigint", "generated": "identity" },
+                { "name": "owner", "type": "text", "required": true },
+                { "name": "total", "type": "numeric(10,2)", "required": true, "default": 0 },
+                { "name": "placed_at", "type": "timestamptz", "default": { "function": "now" } }
+            ],
+            "primary_key": ["id"]
+        }),
+    ));
+    answered(call(
+        s,
+        owner,
+        "config_grant_select",
+        json!({ "source": "default", "table": "orders", "role": "customer", "columns": ["id", "total"],
+                "filter": { "owner": { "_eq": "X-Donat-User-Id" } } }),
+    ));
+}
+
+fn customer_orders(s: &Running) -> Json {
+    let (_, response) = s.post(
+        "/v1/graphql",
+        &json!({ "query": "{ orders { total } }" }),
+        &person("bob", "customer"),
+    );
+    response
+}
+
+fn until(s: &Running, served: impl Fn(&Json) -> bool) -> Json {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let response = customer_orders(s);
+        if served(&response) || Instant::now() > deadline {
+            return response;
+        }
+        // gate:timing polls the engine for the swap the applier announced
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_table_created_through_the_tools_exists_and_is_served_once_published() {
+    let s = deployment("config_schema_create");
+    let owner = person("ann", "owner");
+    orders(&s, &owner);
+    assert!(
+        columns_of(&s, "orders").is_empty(),
+        "nothing is created before publishing"
+    );
+    answered(call(&s, &owner, "config_publish", json!({})));
+    let said = apply(&s);
+    assert!(
+        said.contains("CREATE TABLE \"public\".\"orders\""),
+        "{said}"
+    );
+    assert_eq!(release(&s, &owner, 2)["current"], json!(true));
+    assert_eq!(
+        columns_of(&s, "orders"),
+        [
+            ("id".into(), "bigint".into(), "NO".into()),
+            ("owner".into(), "text".into(), "NO".into()),
+            ("total".into(), "numeric".into(), "NO".into()),
+            (
+                "placed_at".into(),
+                "timestamp with time zone".into(),
+                "YES".into()
+            ),
+        ]
+    );
+    db(&s)
+        .batch_execute("INSERT INTO public.orders (owner, total) VALUES ('bob', 12.50), ('eve', 3)")
+        .unwrap();
+    let served = until(&s, |response| response["data"].is_object());
+    assert_eq!(served, json!({ "data": { "orders": [{ "total": 12.5 }] } }));
+
+    // A column added later is added, and the rows keep theirs.
+    answered(call(
+        &s,
+        &owner,
+        "config_add_column",
+        json!({ "source": "default", "table": "orders",
+                "column": { "name": "note", "type": "text" } }),
+    ));
+    answered(call(&s, &owner, "config_publish", json!({})));
+    apply(&s);
+    assert_eq!(release(&s, &owner, 3)["current"], json!(true));
+    assert_eq!(columns_of(&s, "orders").len(), 5);
+    let kept: i64 = db(&s)
+        .query_one("SELECT count(*) FROM public.orders", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(kept, 2);
+}
+
+#[test]
+fn a_change_that_is_not_additive_is_refused_with_the_reason() {
+    let s = deployment("config_schema_refused");
+    let owner = person("ann", "owner");
+    // pets exists in the database with an integer id; declaring it owned with
+    // a bigint id asks for a type change.
+    answered(call(
+        &s,
+        &owner,
+        "config_write_document",
+        json!({ "path": "databases/default/tables/public_pets.yaml",
+                "content": "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\n  - { name: name, type: text, required: true }\n  - { name: owner, type: text, required: true }\n" }),
+    ));
+    answered(call(
+        &s,
+        &owner,
+        "config_write_document",
+        json!({ "path": "databases/default/tables/tables.yaml",
+                "content": "- \"!include public_pets.yaml\"\n" }),
+    ));
+    answered(call(&s, &owner, "config_publish", json!({})));
+    apply(&s);
+    let refused = release(&s, &owner, 2);
+    assert_eq!(refused["state"], json!("refused"));
+    let outcome = refused["outcome"].as_str().unwrap();
+    assert!(
+        outcome.contains("column `id` is integer in the database and declared bigint"),
+        "{outcome}"
+    );
+    assert_eq!(
+        columns_of(&s, "pets")[0],
+        ("id".into(), "integer".into(), "NO".into())
+    );
+}
+
+#[test]
+fn a_required_column_without_a_default_is_refused_over_existing_rows() {
+    let s = deployment("config_schema_required");
+    let owner = person("ann", "owner");
+    orders(&s, &owner);
+    answered(call(&s, &owner, "config_publish", json!({})));
+    apply(&s);
+    answered(call(
+        &s,
+        &owner,
+        "config_add_column",
+        json!({ "source": "default", "table": "orders",
+                "column": { "name": "currency", "type": "text", "required": true } }),
+    ));
+    answered(call(&s, &owner, "config_publish", json!({})));
+    apply(&s);
+    let refused = release(&s, &owner, 3);
+    assert_eq!(refused["state"], json!("refused"));
+    assert!(
+        refused["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("added as required with no default"),
+        "{refused}"
+    );
+    assert_eq!(columns_of(&s, "orders").len(), 4, "nothing was added");
+}

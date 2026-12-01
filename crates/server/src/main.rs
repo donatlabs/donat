@@ -523,6 +523,26 @@ async fn check_release(
             &|name| std::env::var(name),
         )
         .map_err(|error| Verdict::Refuse(format!("source `{}`: {error:#}", source.name)))?;
+        // The declared schema first (spec 022 phase 4): the tables and
+        // columns the release owns are created before the release is checked
+        // against the database. Only additive steps are taken, so a release
+        // refused after them leaves nothing the serving release reads changed.
+        match config_store::schema::apply(&selection.database_url, &source.tables).await {
+            Ok(config_store::schema::Applied::Refused(refusals)) => {
+                return Err(Verdict::Refuse(refusals.join("\n")));
+            }
+            Ok(config_store::schema::Applied::Done(steps)) => {
+                for step in &steps {
+                    tracing::info!(release = number, source = %source.name, "{step}");
+                }
+            }
+            Err(error) => {
+                return Err(Verdict::Retry(format!(
+                    "source `{}`: {error:#}",
+                    source.name
+                )));
+            }
+        }
         match validate::check_source_consistency(
             &selection.database_url,
             &selection.metadata_dir,

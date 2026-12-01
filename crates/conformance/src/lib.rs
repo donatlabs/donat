@@ -1678,6 +1678,8 @@ impl Running {
                 command_delete_permissions: vec![],
                 event_triggers: vec![],
                 attachments: vec![],
+                columns: Vec::new(),
+                primary_key: Vec::new(),
             });
         }
         let entry = source
@@ -4063,6 +4065,7 @@ mod tests {
             "commands",
             "config_editors",
             "config_publish",
+            "config_schema",
             "config_store",
             "connector_person_accounts",
             "connectors",
