@@ -133,8 +133,12 @@ changed (NEW on insert/update, OLD on delete).
 - **The session is declared, never implied.** `role` must be on the target's
   permissions; `vars` are `x-donat-*` / `x-hasura-*` only, and each should be
   `{ column: … }` — a `literal` user id runs every row as that one person. On a tenanted
-  source a command target (or a `then` command) must bind the tenant
-  variable — otherwise the writes have no tenant, and validate refuses.
+  source a command target (or a `then` command) runs as a tenant: the one
+  the session binds, or else — when the row's table is tenant-scoped by a
+  key column — the row's own, so a domain's triggers composed under a
+  tenancy overlay run per tenant without naming it. A row with no tenant
+  fails its work item; a table that is not scoped by a column must bind
+  the variable, or validate refuses.
 - **`foreach.where` is closed:** `_is_null`, `_eq` against a literal, `_and`.
   It is a cross-tenant, permission-free read, which is why it stays small.
   `unnest: [{ column: team_ids, as: team_id }]` fans one row out per array

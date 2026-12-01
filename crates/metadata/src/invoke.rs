@@ -135,6 +135,26 @@ pub enum Bind {
     Occurrence { occurrence: String },
 }
 
+/// The column of a triggering row that holds its tenant: where the deployment
+/// declares tenancy, the row's table is in the tenanted source, and it is
+/// scoped by a key column of its own. An `invoke` whose session does not
+/// bind the tenant variable is bound to this column's value, so a domain's
+/// triggers run per tenant under a tenancy overlay without naming it.
+pub fn row_tenant_column<'a>(
+    metadata: &'a Metadata,
+    source: &str,
+    table: &QualifiedTable,
+) -> Option<&'a str> {
+    let tenancy = metadata.tenancy.as_ref()?;
+    if tenancy.source != source {
+        return None;
+    }
+    match tenancy.table_scope(table) {
+        crate::tenancy::TableScope::Key(key) => Some(key),
+        _ => None,
+    }
+}
+
 /// The one thing `{ occurrence: … }` may name.
 pub const OCCURRENCE_SCHEDULED_TIME: &str = "scheduled_time";
 
@@ -151,6 +171,9 @@ struct Site<'a> {
     cron: bool,
     /// Event: the trigger's own table.
     table: Option<&'a QualifiedTable>,
+    /// The source and table whose row a work item runs for: `foreach` on a
+    /// cron trigger, the trigger's own table on an event trigger.
+    row: Option<(&'a str, &'a QualifiedTable)>,
 }
 
 /// Every `invoke` in the metadata, and every trigger that has a target
@@ -167,6 +190,10 @@ pub fn validate_invoke_targets(metadata: &Metadata) -> Vec<String> {
                 invoke,
                 cron: true,
                 table: None,
+                row: invoke
+                    .foreach
+                    .as_ref()
+                    .map(|foreach| (foreach.source.as_str(), &foreach.table)),
             }),
             Ok(None) => {}
         }
@@ -182,6 +209,7 @@ pub fn validate_invoke_targets(metadata: &Metadata) -> Vec<String> {
                         invoke,
                         cron: false,
                         table: Some(&table.table),
+                        row: Some((source.name.as_str(), &table.table)),
                     }),
                     Ok(None) => {}
                 }
@@ -413,7 +441,7 @@ fn validate_site(metadata: &Metadata, site: &Site<'_>, errors: &mut Vec<String>)
     if let Some(command) = command {
         check_command_role(command, role, &mut fail);
         check_command_arguments(command, &invoke.arguments, "arguments", &mut fail);
-        check_tenant_var(metadata, command, &invoke.session, &mut fail);
+        check_tenant_var(metadata, command, &invoke.session, site.row, &mut fail);
     }
     for (name, bind) in &invoke.arguments {
         if let Bind::Item { .. } = bind {
@@ -433,7 +461,7 @@ fn validate_site(metadata: &Metadata, site: &Site<'_>, errors: &mut Vec<String>)
         };
         check_command_role(command, role, &mut fail);
         check_command_arguments(command, &then.arguments, "then.arguments", &mut fail);
-        check_tenant_var(metadata, command, &invoke.session, &mut fail);
+        check_tenant_var(metadata, command, &invoke.session, site.row, &mut fail);
     }
 }
 
@@ -555,6 +583,7 @@ fn check_tenant_var(
     metadata: &Metadata,
     command: &Command,
     session: &InvokeSession,
+    row: Option<(&str, &QualifiedTable)>,
     fail: &mut impl FnMut(String),
 ) {
     let Some(tenancy) = &metadata.tenancy else {
@@ -568,7 +597,11 @@ fn check_tenant_var(
         .vars
         .keys()
         .any(|name| name.to_ascii_lowercase() == variable);
-    if !bound {
+    // A row of a tenant-scoped table carries its tenant: the engine binds it
+    // from that row's key column, as it scopes every other read and write.
+    let from_row =
+        row.is_some_and(|(source, table)| row_tenant_column(metadata, source, table).is_some());
+    if !bound && !from_row {
         fail(format!(
             "command '{}' writes tenant-scoped rows but the session does not bind '{}'",
             command.name, tenancy.variable
@@ -855,25 +888,48 @@ mod tests {
     }
 
     #[test]
-    fn a_tenanted_command_needs_the_tenant_var() {
+    fn a_tenanted_command_runs_as_the_rows_tenant_or_binds_one() {
         let i = json!({
             "command": "ingest_issue",
             "session": { "role": "user", "vars": { "x-donat-user-id": { "column": "owner" } } },
             "foreach": { "table": { "schema": "public", "name": "workspace" } },
             "arguments": { "identifier": { "literal": "X" } }
         });
-        let md = metadata(
-            cron(json!({ "invoke": i })),
+        let tenancy = |exempt: serde_json::Value| {
             json!({ "tenancy": {
                 "source": "default",
                 "variable": "X-Donat-Tenant-Id",
                 "key": "tenant_id",
+                "exempt": exempt,
                 "registry": {
                     "table": { "schema": "public", "name": "tenant" },
                     "key": "id",
                     "status": { "column": "status", "serving": ["active"] }
                 }
-            } }),
+            } })
+        };
+        // `workspace` carries the tenant column: each row runs as its own.
+        let md = metadata(cron(json!({ "invoke": i.clone() })), tenancy(json!([])));
+        assert_eq!(validate_invoke_targets(&md), Vec::<String>::new());
+        assert_eq!(
+            row_tenant_column(
+                &md,
+                "default",
+                &md.cron_triggers[0]
+                    .invoke
+                    .as_ref()
+                    .unwrap()
+                    .foreach
+                    .as_ref()
+                    .unwrap()
+                    .table
+            ),
+            Some("tenant_id")
+        );
+        // A shared table's rows have no tenant: the session must bind one.
+        let md = metadata(
+            cron(json!({ "invoke": i })),
+            tenancy(json!([{ "table": { "schema": "public", "name": "workspace" } }])),
         );
         let errors = validate_invoke_targets(&md);
         assert!(
