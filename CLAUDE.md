@@ -69,7 +69,7 @@ conformance harness (`crates/conformance`).
 | Authorize an OAuth2 connector instance, or an `mcp.yaml` upstream | `donat connector authorize --source <name> --instance <name>` (deploy-time only; needs `DONAT_CREDENTIAL_KEY`); for an upstream with `holder: person`, `... --holder <person> [--tenant <t>]` while that person signs in at the printed URL |
 | What agents stored through `store_query` | `donat memory list --source <name>` (read-only; `--subject`, `--role`, `--tenant`, `--include-superseded`, `--with-arguments`), `donat memory forget --source <name> --id <uuid>`, `--subject <id> --confirm <id>` or `--expired` (what the sweep removes, for a deployment that no longer declares `store_query` and so runs none), `donat memory dump --source <name> --out <dir>` (writes knowledge example files for review; shares nothing by itself, never rewrites a file a person wrote, and a dumped file does not load until its `source: stored query` is replaced) |
 | Inspect / remove stored credentials | `donat connector credentials list --source <name>` (read-only, non-zero exit when a configured instance has none), `... credentials revoke --source <name> --instance <name> --subject <id>` (or `--holder <person> [--tenant <t>]` for one person's upstream account) |
-| Keep the configuration in the deployment's own database (proposed ADR platform/010, spec 022, phase 1) | `donat migrate` (creates `donat_config`), then `donat config init --editor <role>` (the first release, once; idempotent), `donat config show`; `--config-source database` (or `DONAT_CONFIG_SOURCE=database`) on `serve`, `validate`, `migrate` and `dump-core-config` reads the current release instead of a metadata directory — deploy-time only, no HTTP surface |
+| Keep the configuration in the deployment's own database (ADR platform/010, spec 022, phases 1–2) | `donat migrate` (creates `donat_config`), then `donat config init --editor <role>` (the first release, once; idempotent), `donat config show`; `--config-source database` (or `DONAT_CONFIG_SOURCE=database`) on `serve`, `validate`, `migrate` and `dump-core-config` reads the current release instead of a metadata directory. Serving from it, the roles the release names as `editors` get the MCP tools `config_list_documents`, `config_read_document`, `config_write_document`, `config_delete_document`, `config_diff`, `config_add_table`, `config_grant_select`, `config_editors`, `config_set_editors` — they write a draft, never what is served |
 | Track an existing database's tables | `donat introspect --metadata-dir <dir> --source <name> [--schema <s>]... [--summary <file.json>]` (the source declared with `tables: "!include <name>/tables/tables.yaml"`; writes one tracking file per untracked table with relationships from its foreign keys and no permissions; never rewrites a file, never reads a row; `--check` writes nothing and exits non-zero on drift) |
 | Pin what a company's MCP server says, for review | `donat mcp pin --metadata-dir <dir> --upstream <name>` (writes `mcp_upstreams/<name>.yaml` with the published tools only; `--check` writes nothing and exits non-zero on drift) |
 | Inspect / remove calls that waited for approval | `donat approvals list --source <name>` (read-only; `--arguments` to print what each call was asked with), `donat approvals forget --source <name> --expired` (the engine's sweep, once), `... forget --source <name> --subject <id> --confirm <id> [--tenant <id>]` (one person, as requester and as decider; every tenant unless `--tenant` names one) |
@@ -132,8 +132,18 @@ role must be rejected. The change gate (`make gate`, CI job `change-gate`)
 rejects the retired names mechanically — `ADMIN_ROLE`,
 `DONAT_GRAPHQL_ADMIN_SECRET`, `X-Donat-Admin-Secret` in engine sources,
 `run_sql` in `crates/server/src` — so engine code does not spell them even in
-a comment. Configuration is deploy-time: `migrate` (DDL) + YAML metadata at
-boot.
+a comment.
+
+**The serving process never changes what it is; only the applier makes a
+release current; editors write a draft through tools the release grants
+them** (`knowledgebase/platform/decisions/010-*`). A deployment's
+configuration is either a metadata directory read at boot or releases kept in
+its own database (`donat_config`). The roles the current release names as
+`editors` — ordinary classic roles from a verified session, never built in —
+read and write its draft through the configuration tools; nobody else sees
+them, no GraphQL root or tracked table exposes `donat_config`, and nothing in
+the draft is served until a separate applier, outside the request path,
+makes it current. The serving process still runs no DDL.
 
 ## BLOCKING RULE: Knowledgebase First
 

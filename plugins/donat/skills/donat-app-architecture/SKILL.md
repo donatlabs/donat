@@ -29,6 +29,28 @@ constraint in the wrong layer either leaks (a role-specific rule in the
 database blocks a legitimate writer) or fails to hold (a universal rule in
 metadata is bypassed by any other role).
 
+## When the deployment keeps its configuration in its database
+
+A deployment may serve from releases kept in its own database instead of a
+metadata directory (`--config-source database`). Then there are no files to
+edit: if your MCP connection lists `config_list_documents`, the release names
+your role as one of its editors, and you change the deployment through those
+tools.
+
+- Change by meaning first: `config_add_table` tracks a table,
+  `config_grant_select` lets a role read columns. Use
+  `config_write_document` only for what no verb says yet — the document is the
+  same YAML a metadata directory holds, at the same path.
+- Everything you write lands in a **draft**. Nothing is served until the draft
+  is published, so a write that "did nothing" to the API is expected.
+- Before you say the change is done, show the person `config_diff`: every
+  document added, changed or deleted, with the text before and after.
+- A grant without a `filter` admits every row. Pass one, or say to the person
+  why every row is meant.
+
+If the tools are not listed, either the deployment serves a directory (edit
+its files) or your role is not an editor — say so; there is no other way in.
+
 ## Metadata directory layout
 
 This is the shape `--metadata-dir` expects. Files compose through the

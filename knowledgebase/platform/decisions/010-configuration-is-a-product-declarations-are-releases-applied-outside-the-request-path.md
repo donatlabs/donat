@@ -1,6 +1,6 @@
 ---
 type: decision
-status: proposed
+status: accepted
 date: 2026-12-01
 features:
   - "[[platform/decisions/001-the-admin-panel-is-a-role-rendered-not-a-surface-the-engine-grows]]"
@@ -9,6 +9,9 @@ features:
 ---
 
 # Configuration is a product: declarations are releases in the engine's database, applied outside the request path
+
+Accepted by the owner on 2026-12-01, together with the rewording of CLAUDE.md's
+"No Admin Role" rule that it asks for.
 
 ## Context
 
@@ -89,7 +92,13 @@ The running engine still never changes what it is by itself.
    (`configuration.yaml`: `editors: [<role>, …]`) — ordinary classic roles
    granted by a verified session, never a built-in or bypassing role. The
    first release is created at deploy time by `donat config init --editor
-   <role>`, as the first person is created by `donat auth user`. Editors get the engine's configuration tools (MCP) and
+   <role>`, as the first person is created by `donat auth user`; the hosted
+   service runs it when an organization is created, naming the creator's
+   role, so nobody types it. After that, who edits is chosen in the panel:
+   its screen for the configuration's editors writes `configuration.yaml` in
+   the draft like any other change, so it is published, journalled and
+   rolled back like one — a person who removes their own access gets it back
+   by publishing the earlier release again. Editors get the engine's configuration tools (MCP) and
    screens (panel): read, write and delete a draft document, diff against the
    current release, check, publish, publish an earlier release again. Nobody
    else sees them; no GraphQL root exposes `donat_config`.

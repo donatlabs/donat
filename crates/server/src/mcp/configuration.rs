@@ -1,0 +1,346 @@
+//! The configuration tools (ADR platform/010, spec 022 phase 2): the roles the
+//! current release names as `editors` read and write the deployment's draft.
+//!
+//! Nobody else sees them. `tools/list` leaves them out for every other role,
+//! and a call by another role is answered exactly as an unknown tool is — the
+//! caller learns nothing about the configuration, not even that it exists. A
+//! role comes from the verified session only, as for every other tool.
+//!
+//! The draft never changes what this process serves: these tools write rows
+//! in `donat_config`, and publishing a draft is phase 3.
+
+use donat_schema::Session;
+use serde_json::{Value as Json, json};
+
+use super::{tool_arguments, tool_err, tool_ok};
+use crate::config_store::{Editing, draft, verbs};
+use crate::state::SharedState;
+
+pub(crate) const LIST: &str = "config_list_documents";
+pub(crate) const READ: &str = "config_read_document";
+pub(crate) const WRITE: &str = "config_write_document";
+pub(crate) const DELETE: &str = "config_delete_document";
+pub(crate) const DIFF: &str = "config_diff";
+pub(crate) const ADD_TABLE: &str = "config_add_table";
+pub(crate) const GRANT_SELECT: &str = "config_grant_select";
+pub(crate) const EDITORS: &str = "config_editors";
+pub(crate) const SET_EDITORS: &str = "config_set_editors";
+
+const NAMES: [&str; 9] = [
+    LIST,
+    READ,
+    WRITE,
+    DELETE,
+    DIFF,
+    ADD_TABLE,
+    GRANT_SELECT,
+    EDITORS,
+    SET_EDITORS,
+];
+
+/// The tools, for a role the current release names as an editor; none for
+/// any other role, and none when the process does not serve from a release.
+pub(crate) fn tool_defs(state: &SharedState, session: &Session) -> Vec<Json> {
+    match editing_for(state, session) {
+        Some(_) => defs(),
+        None => Vec::new(),
+    }
+}
+
+/// What the caller may edit, when they are an editor: a role the current
+/// release names, reached through a verified session — never the role an
+/// unauthenticated request runs as, whatever the release says (boot refuses
+/// that release; this holds even if it did not).
+fn editing_for<'a>(state: &'a SharedState, session: &Session) -> Option<&'a Editing> {
+    let editing = state.configuration.as_ref()?;
+    let anonymous = state.unauthorized_role.as_deref() == Some(session.role.as_str());
+    (editing.admits(&session.role) && !anonymous).then_some(editing)
+}
+
+fn defs() -> Vec<Json> {
+    let annotations = |title: &str, read_only: bool, destructive: bool| {
+        json!({ "title": title, "readOnlyHint": read_only, "destructiveHint": destructive,
+                "idempotentHint": true, "openWorldHint": false })
+    };
+    let path = json!({ "type": "string", "description": "The document's path in the configuration, e.g. `databases/default/tables/tables.yaml`." });
+    let empty = json!({ "type": "object", "properties": {}, "additionalProperties": false });
+    vec![
+        json!({
+            "name": LIST,
+            "title": "List the configuration's documents",
+            "annotations": annotations("List the configuration's documents", true, false),
+            "description": "List the documents of this deployment's configuration draft — its databases, tables, permissions and the rest, one YAML document each — with their sizes. The draft starts as a copy of the configuration being served and changes only when you write it; nothing you write is served until the draft is published. Returns {\"documents\": [{\"path\", \"bytes\"}]}.",
+            "inputSchema": empty,
+        }),
+        json!({
+            "name": READ,
+            "title": "Read a configuration document",
+            "annotations": annotations("Read a configuration document", true, false),
+            "description": "Read one document of the configuration draft. Returns {\"path\", \"content\"}.",
+            "inputSchema": { "type": "object", "properties": { "path": path }, "required": ["path"], "additionalProperties": false },
+        }),
+        json!({
+            "name": WRITE,
+            "title": "Write a configuration document",
+            "annotations": annotations("Write a configuration document", false, false),
+            "description": format!("Write one document of the configuration draft, replacing what the draft has at that path. The content is YAML in the format of a donat metadata directory, at most {} bytes. Nothing is served until the draft is published; call config_diff to see what you changed.", draft::MAX_DOCUMENT_BYTES),
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": path, "content": { "type": "string", "description": "The whole document, as YAML." } },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": DELETE,
+            "title": "Delete a configuration document",
+            "annotations": annotations("Delete a configuration document", false, true),
+            "description": "Delete one document of the configuration draft. Nothing is served differently until the draft is published. Returns {\"deleted\": true} or {\"deleted\": false} when the draft has no such document.",
+            "inputSchema": { "type": "object", "properties": { "path": path }, "required": ["path"], "additionalProperties": false },
+        }),
+        json!({
+            "name": DIFF,
+            "title": "What the draft changes",
+            "annotations": annotations("What the draft changes", true, false),
+            "description": "Every document the draft has differently from the configuration being served: added, changed or deleted, with the text before and after. Show it to the person before they publish. Returns {\"release\", \"changes\": [{\"path\", \"kind\", \"before\", \"after\"}]}.",
+            "inputSchema": empty,
+        }),
+        json!({
+            "name": ADD_TABLE,
+            "title": "Track a table",
+            "annotations": annotations("Track a table", false, false),
+            "description": "Track a table of one of the deployment's databases in the configuration draft, so roles can be granted access to it: the table's own document and its line in the source's tables list. A table already tracked changes nothing. Nobody can read it until a role is granted columns (config_grant_select). Returns {\"edits\": [{\"path\", \"before\", \"after\"}]}, the documents it wrote.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "The database, as the configuration names it; `default` for the deployment's own." },
+                    "schema": { "type": "string", "description": "The table's Postgres schema, usually `public`." },
+                    "name": { "type": "string", "description": "The table's name." }
+                },
+                "required": ["source", "schema", "name"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": GRANT_SELECT,
+            "title": "Let a role read a table",
+            "annotations": annotations("Let a role read a table", false, false),
+            "description": "Let a role read some columns of a tracked table, in the configuration draft: a new select permission, or the columns added to the one the role has. `filter` limits the rows, in the metadata's boolean expression form (e.g. {\"owner_id\": {\"_eq\": \"X-Donat-User-Id\"}} for a person's own rows); without one a new permission admits every row, so say why when that is meant. Returns {\"edits\": [...]}, the documents it wrote.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "table": { "type": "string", "description": "`schema.name`, or a name in `public`." },
+                    "role": { "type": "string" },
+                    "columns": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "filter": { "type": "object" }
+                },
+                "required": ["source", "table", "role", "columns"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": EDITORS,
+            "title": "Who edits the configuration",
+            "annotations": annotations("Who edits the configuration", true, false),
+            "description": "The roles that may change this deployment's configuration: those the configuration being served names, and those the draft names, which become the editors once the draft is published. Returns {\"served\": [role], \"draft\": [role]}.",
+            "inputSchema": empty,
+        }),
+        json!({
+            "name": SET_EDITORS,
+            "title": "Choose who edits the configuration",
+            "annotations": annotations("Choose who edits the configuration", false, false),
+            "description": "Set the roles that may change this deployment's configuration, in the draft: they become the editors once the draft is published. At least one; a role left out loses these tools after publishing, so keep the person's own role unless they say otherwise. Returns {\"edits\": [...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "editors": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+                "required": ["editors"],
+                "additionalProperties": false
+            },
+        }),
+    ]
+}
+
+fn text<'a>(args: &'a Json, name: &str) -> Result<&'a str, String> {
+    args.get(name)
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("missing required argument '{name}' (a string)"))
+}
+
+/// Run a verb over the draft and write what it changed — the read, the verb
+/// and the writes in one transaction, so a concurrent edit is never lost.
+async fn edit(
+    url: &str,
+    session: &Session,
+    verb: impl FnOnce(&std::collections::BTreeMap<String, String>) -> Result<Vec<verbs::Edit>, String>,
+) -> Result<Json, String> {
+    let edits = draft::edit(url, &actor(session), verb)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({ "edits": edits }))
+}
+
+/// Who the journal names for a write: the person, when the session names one,
+/// and the role they act as.
+fn actor(session: &Session) -> String {
+    match session.var("x-donat-user-id") {
+        Some(person) => format!("{person} as {}", session.role),
+        None => session.role.clone(),
+    }
+}
+
+fn path_arg(args: &Json) -> Result<&str, String> {
+    args.get("path")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "missing required argument 'path' (a string)".to_string())
+}
+
+/// Answer a configuration tool; `None` when `name` is not one, or the caller
+/// is not an editor — the caller then answers as for an unknown tool.
+pub(crate) async fn call(
+    state: &SharedState,
+    session: &Session,
+    name: &str,
+    params: &Json,
+) -> Option<Json> {
+    if !NAMES.contains(&name) {
+        return None;
+    }
+    let editing = editing_for(state, session)?;
+    Some(match answer(editing, session, name, params).await {
+        Ok(result) => tool_ok(result),
+        Err(message) => tool_err(message, None),
+    })
+}
+
+async fn answer(
+    editing: &Editing,
+    session: &Session,
+    name: &str,
+    params: &Json,
+) -> Result<Json, String> {
+    let url = editing.database_url.as_str();
+    let failed = |error: anyhow::Error| format!("{error:#}");
+    match name {
+        LIST => {
+            tool_arguments(params, &[])?;
+            let documents = draft::list(url).await.map_err(failed)?;
+            Ok(
+                json!({ "documents": documents.iter().map(|(path, bytes)| json!({ "path": path, "bytes": bytes })).collect::<Vec<_>>() }),
+            )
+        }
+        READ => {
+            let args = tool_arguments(params, &["path"])?;
+            let path = path_arg(&args)?;
+            match draft::read(url, path).await.map_err(failed)? {
+                Some(content) => Ok(json!({ "path": path, "content": content })),
+                None => Err(format!(
+                    "the draft has no document `{path}`; config_list_documents lists those it has"
+                )),
+            }
+        }
+        WRITE => {
+            let args = tool_arguments(params, &["path", "content"])?;
+            let path = path_arg(&args)?;
+            let content = args
+                .get("content")
+                .and_then(Json::as_str)
+                .ok_or("missing required argument 'content' (a string)")?;
+            draft::write(url, path, content, &actor(session))
+                .await
+                .map_err(failed)?;
+            Ok(json!({ "written": path }))
+        }
+        DELETE => {
+            let args = tool_arguments(params, &["path"])?;
+            let path = path_arg(&args)?;
+            let deleted = draft::delete(url, path, &actor(session))
+                .await
+                .map_err(failed)?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        ADD_TABLE => {
+            let args = tool_arguments(params, &["source", "schema", "name"])?;
+            let (source, schema, table) = (
+                text(&args, "source")?,
+                text(&args, "schema")?,
+                text(&args, "name")?,
+            );
+            edit(url, session, |documents| {
+                verbs::add_table(documents, source, schema, table)
+            })
+            .await
+        }
+        GRANT_SELECT => {
+            let args = tool_arguments(params, &["source", "table", "role", "columns", "filter"])?;
+            let (source, table, role) = (
+                text(&args, "source")?,
+                text(&args, "table")?,
+                text(&args, "role")?,
+            );
+            let columns: Vec<String> = args
+                .get("columns")
+                .and_then(Json::as_array)
+                .and_then(|columns| {
+                    columns
+                        .iter()
+                        .map(|c| c.as_str().map(str::to_string))
+                        .collect()
+                })
+                .ok_or("'columns' must be a list of column names")?;
+            let filter = match args.get("filter") {
+                None | Some(Json::Null) => None,
+                Some(filter @ Json::Object(_)) => Some(filter),
+                Some(_) => return Err("'filter' must be an object".to_string()),
+            };
+            edit(url, session, |documents| {
+                verbs::grant_select(documents, source, table, role, &columns, filter)
+            })
+            .await
+        }
+        EDITORS => {
+            tool_arguments(params, &[])?;
+            let configuration: Vec<_> = draft::read(url, "configuration.yaml")
+                .await
+                .map_err(failed)?
+                .map(|content| crate::config_store::Document {
+                    path: "configuration.yaml".into(),
+                    content,
+                })
+                .into_iter()
+                .collect();
+            let draft_editors = crate::config_store::editors(&configuration).map_err(failed)?;
+            Ok(json!({ "served": editing.editors, "draft": draft_editors }))
+        }
+        SET_EDITORS => {
+            let args = tool_arguments(params, &["editors"])?;
+            let editors: Vec<String> = args
+                .get("editors")
+                .and_then(Json::as_array)
+                .and_then(|editors| {
+                    editors
+                        .iter()
+                        .map(|e| e.as_str().map(str::to_string))
+                        .collect()
+                })
+                .ok_or("'editors' must be a list of role names")?;
+            edit(url, session, |documents| {
+                verbs::set_editors(documents, &editors)
+            })
+            .await
+        }
+        _ => {
+            tool_arguments(params, &[])?;
+            let changes = draft::diff(url).await.map_err(failed)?;
+            Ok(json!({ "release": editing.release, "changes": changes }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_names_are_the_ones_the_loader_reserves() {
+        assert_eq!(super::NAMES, donat_metadata::CONFIGURATION_TOOL_NAMES);
+    }
+}

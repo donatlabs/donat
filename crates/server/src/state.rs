@@ -427,6 +427,9 @@ pub struct AppState {
     /// The calls waiting to be written to the journal, per replica. Empty and
     /// never written where the deployment keeps none. See `journal`.
     pub call_journal: Arc<crate::journal::CallJournal>,
+    /// Set when serving from the current release: the roles that release
+    /// names as editors get the configuration tools (spec 022 phase 2).
+    pub configuration: Option<crate::config_store::Editing>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -2436,6 +2439,7 @@ mod snapshot_tests {
         AppState {
             rate_limiter: Default::default(),
             call_journal: Default::default(),
+            configuration: None,
             engine: RwLock::new(Arc::new(engine)),
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: "sqlite::memory:".to_string(),

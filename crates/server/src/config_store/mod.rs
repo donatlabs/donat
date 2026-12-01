@@ -14,3 +14,22 @@ pub mod init;
 pub use db::{Current, Initialized, NO_CURRENT_RELEASE, current_release};
 pub use documents::{Document, PrivateDir, digest, is_document_path, write_dir};
 pub use init::{editors, first_release, is_role_name};
+pub mod draft;
+pub mod verbs;
+
+/// What a process serving from the current release keeps to let that
+/// release's editors write the draft: the database the release was read from,
+/// its number, and the roles its `configuration.yaml` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Editing {
+    pub database_url: String,
+    pub release: i64,
+    pub editors: Vec<String>,
+}
+
+impl Editing {
+    /// Whether `role` edits this release's configuration.
+    pub fn admits(&self, role: &str) -> bool {
+        self.editors.iter().any(|editor| editor == role)
+    }
+}

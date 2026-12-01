@@ -227,7 +227,7 @@ projects that already have them.
    naming the editor, the default source) and makes it current — the one
    deploy-time step, as `donat auth user` makes the first person; `serve`,
    `validate` and `migrate` run from the current release.
-2. **Editors write the draft.** MCP tools for the roles in `editors`: read,
+2. **Editors write the draft.** *Built (`specs/022-phase-2-plan.md`): `donat_config.draft_document`, seven MCP tools, the loader refuses tracking `donat_config`.* MCP tools for the roles in `editors`: read,
    write and delete a draft document, diff against the current release; the
    refusals (a non-editor sees no tool). Editing by meaning starts here with
    the first verbs: add a table, add a column, grant a role.

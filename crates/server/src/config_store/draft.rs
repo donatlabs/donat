@@ -1,0 +1,341 @@
+//! The draft an editor writes (spec 022 phase 2): one set of documents beside
+//! the current release. It is copied from the current release the first time
+//! it is touched after that release became current, and it never changes what
+//! the deployment serves — publishing it is phase 3.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, anyhow};
+use tokio_postgres::Transaction;
+
+use super::db::connect;
+use super::{NO_CURRENT_RELEASE, is_document_path};
+
+/// The largest document a draft keeps.
+/// Below the 64 KiB an MCP call's arguments may carry, so a document
+/// that is kept can always be written whole.
+pub const MAX_DOCUMENT_BYTES: usize = 60 * 1024;
+/// The most documents a draft keeps.
+pub const MAX_DOCUMENTS: i64 = 2_000;
+
+/// What is wrong with a document an editor wants to write, before any
+/// statement runs; `None` when nothing is.
+pub fn refusal(path: &str, content: &str) -> Option<String> {
+    if !is_document_path(path) {
+        return Some(format!(
+            "`{path}` is not a document path: `/`-separated names, none empty, `.` or `..`, \
+             with no leading or trailing `/` (e.g. `databases/default/tables/tables.yaml`)"
+        ));
+    }
+    if content.len() > MAX_DOCUMENT_BYTES {
+        return Some(format!(
+            "`{path}` is {} bytes; a document is at most {MAX_DOCUMENT_BYTES} bytes",
+            content.len()
+        ));
+    }
+    if let Err(error) = serde_yaml::from_str::<serde_yaml::Value>(content) {
+        return Some(format!("`{path}` is not YAML: {error}"));
+    }
+    None
+}
+
+/// How a document differs from the current release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Added,
+    Changed,
+    Deleted,
+}
+
+/// One document the draft has differently from the current release.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Change {
+    pub path: String,
+    pub kind: ChangeKind,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// Copy the current release into the draft unless the draft was already
+/// copied from it. Runs inside the caller's transaction, under a lock that
+/// makes two first touches copy once.
+async fn seed(transaction: &Transaction<'_>) -> anyhow::Result<i64> {
+    transaction
+        .batch_execute("LOCK TABLE donat_config.draft_seeded_from IN EXCLUSIVE MODE")
+        .await
+        .context("is `donat migrate` applied? the configuration draft is missing")?;
+    let current: i64 = transaction
+        .query_opt("SELECT release FROM donat_config.current", &[])
+        .await?
+        .ok_or_else(|| anyhow!(NO_CURRENT_RELEASE))?
+        .get(0);
+    let seeded: Option<i64> = transaction
+        .query_opt("SELECT release FROM donat_config.draft_seeded_from", &[])
+        .await?
+        .map(|row| row.get(0));
+    if seeded == Some(current) {
+        return Ok(current);
+    }
+    transaction
+        .execute("DELETE FROM donat_config.draft_document", &[])
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO donat_config.draft_document (path, content, updated_by)
+             SELECT d.path, d.content, r.created_by
+               FROM donat_config.release_document d
+               JOIN donat_config.release r ON r.number = d.release
+              WHERE d.release = $1",
+            &[&current],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO donat_config.draft_seeded_from (release) VALUES ($1)
+             ON CONFLICT (singleton) DO UPDATE SET release = EXCLUDED.release",
+            &[&current],
+        )
+        .await?;
+    Ok(current)
+}
+
+/// The draft's documents and their sizes in bytes, by path.
+pub async fn list(database_url: &str) -> anyhow::Result<Vec<(String, usize)>> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    let rows = transaction
+        .query(
+            "SELECT path, octet_length(content) FROM donat_config.draft_document ORDER BY path",
+            &[],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get(0), row.get::<_, i32>(1) as usize))
+        .collect())
+}
+
+/// One document of the draft, or `None` when it has none at `path`.
+pub async fn read(database_url: &str, path: &str) -> anyhow::Result<Option<String>> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    let row = transaction
+        .query_opt(
+            "SELECT content FROM donat_config.draft_document WHERE path = $1",
+            &[&path],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+/// Write one document of the draft, journalled under `actor`. Refused, with
+/// nothing written, when [`refusal`] says why or the draft is full.
+pub async fn write(
+    database_url: &str,
+    path: &str,
+    content: &str,
+    actor: &str,
+) -> anyhow::Result<()> {
+    write_all(
+        database_url,
+        &[(path.to_string(), content.to_string())],
+        actor,
+    )
+    .await
+}
+
+/// Write several documents of the draft in one transaction, each journalled
+/// under `actor`: all of them, or — when one is refused — none.
+pub async fn write_all(
+    database_url: &str,
+    documents: &[(String, String)],
+    actor: &str,
+) -> anyhow::Result<()> {
+    for (path, content) in documents {
+        if let Some(refusal) = refusal(path, content) {
+            anyhow::bail!(refusal);
+        }
+    }
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    write_in(&transaction, documents, actor).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Read the whole draft, let `verb` say what to change, and write that — in
+/// one transaction under the draft's lock, so an edit made at the same time
+/// waits for this one and reads what it wrote.
+pub async fn edit(
+    database_url: &str,
+    actor: &str,
+    verb: impl FnOnce(&BTreeMap<String, String>) -> Result<Vec<super::verbs::Edit>, String>,
+) -> anyhow::Result<Vec<super::verbs::Edit>> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    let documents: BTreeMap<String, String> = transaction
+        .query("SELECT path, content FROM donat_config.draft_document", &[])
+        .await?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let edits = verb(&documents).map_err(|refusal| anyhow!(refusal))?;
+    let writes: Vec<(String, String)> = edits
+        .iter()
+        .map(|edit| (edit.path.clone(), edit.after.clone()))
+        .collect();
+    for (path, content) in &writes {
+        if let Some(refusal) = refusal(path, content) {
+            anyhow::bail!(refusal);
+        }
+    }
+    write_in(&transaction, &writes, actor).await?;
+    transaction.commit().await?;
+    Ok(edits)
+}
+
+async fn write_in(
+    transaction: &Transaction<'_>,
+    documents: &[(String, String)],
+    actor: &str,
+) -> anyhow::Result<()> {
+    for (path, content) in documents {
+        let (documents, present): (i64, bool) = {
+            let row = transaction
+                .query_one(
+                    "SELECT count(*), bool_or(path = $1) IS TRUE FROM donat_config.draft_document",
+                    &[&path],
+                )
+                .await?;
+            (row.get(0), row.get(1))
+        };
+        if !present && documents >= MAX_DOCUMENTS {
+            anyhow::bail!(
+                "the draft already has {documents} documents, the most it keeps; \
+                 delete one before adding `{path}`"
+            );
+        }
+        transaction
+            .execute(
+                "INSERT INTO donat_config.draft_document (path, content, updated_by) VALUES ($1, $2, $3)
+                 ON CONFLICT (path) DO UPDATE
+                   SET content = EXCLUDED.content, updated_by = EXCLUDED.updated_by, updated_at = now()",
+                &[&path, &content, &actor],
+            )
+            .await?;
+        transaction
+            .execute(
+                "INSERT INTO donat_config.journal (actor, action, path) VALUES ($1, 'draft_written', $2)",
+                &[&actor, &path],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Delete one document of the draft, journalled under `actor`; `false` when
+/// the draft had none at `path`.
+pub async fn delete(database_url: &str, path: &str, actor: &str) -> anyhow::Result<bool> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    let deleted = transaction
+        .execute(
+            "DELETE FROM donat_config.draft_document WHERE path = $1",
+            &[&path],
+        )
+        .await?
+        > 0;
+    if deleted {
+        transaction
+            .execute(
+                "INSERT INTO donat_config.journal (actor, action, path) VALUES ($1, 'draft_deleted', $2)",
+                &[&actor, &path],
+            )
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(deleted)
+}
+
+/// Every document the draft has differently from the current release, by path.
+pub async fn diff(database_url: &str) -> anyhow::Result<Vec<Change>> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    let current = seed(&transaction).await?;
+    let rows = transaction
+        .query(
+            "SELECT coalesce(d.path, r.path), r.content, d.content
+               FROM donat_config.draft_document d
+               FULL JOIN (SELECT path, content FROM donat_config.release_document WHERE release = $1) r
+                 ON r.path = d.path
+              WHERE d.content IS DISTINCT FROM r.content
+              ORDER BY 1",
+            &[&current],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let before: Option<String> = row.get(1);
+            let after: Option<String> = row.get(2);
+            let kind = match (&before, &after) {
+                (None, _) => ChangeKind::Added,
+                (_, None) => ChangeKind::Deleted,
+                _ => ChangeKind::Changed,
+            };
+            Change {
+                path: row.get(0),
+                kind,
+                before,
+                after,
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_document_is_refused_for_its_path_its_size_or_its_yaml() {
+        assert_eq!(
+            refusal("databases/default/tables/tables.yaml", "[]\n"),
+            None
+        );
+        assert!(
+            refusal("../etc/passwd", "a: 1")
+                .unwrap()
+                .contains("not a document path")
+        );
+        assert!(
+            refusal("/version.yaml", "a: 1")
+                .unwrap()
+                .contains("not a document path")
+        );
+        assert!(
+            refusal("a//b.yaml", "a: 1")
+                .unwrap()
+                .contains("not a document path")
+        );
+        assert!(
+            refusal("big.yaml", &"#".repeat(MAX_DOCUMENT_BYTES + 1))
+                .unwrap()
+                .contains("at most 61440 bytes")
+        );
+        assert!(
+            refusal("bad.yaml", "a: [1, 2")
+                .unwrap()
+                .contains("is not YAML")
+        );
+    }
+}

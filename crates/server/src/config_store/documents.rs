@@ -105,7 +105,12 @@ fn sweep(base: &Path, prefix: &str, uid: u32) {
         return;
     };
     let own = std::process::id();
-    let live = LIVE.lock().map(|live| live.clone()).unwrap_or_default();
+    // Held for the whole sweep, as `new_in` holds it from creating a
+    // directory to listing it: a directory this process is creating is never
+    // taken for its leftover.
+    let Ok(live) = LIVE.lock() else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(rest) = name
@@ -177,11 +182,12 @@ impl PrivateDir {
         let mut last = None;
         for _ in 0..16 {
             let path = base.join(format!("{prefix}-{}", suffix()));
+            let mut live = LIVE
+                .lock()
+                .map_err(|_| anyhow!("the list of private directories is poisoned"))?;
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => {
-                    if let Ok(mut live) = LIVE.lock() {
-                        live.push(path.clone());
-                    }
+                    live.push(path.clone());
                     return Ok(Self { path });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

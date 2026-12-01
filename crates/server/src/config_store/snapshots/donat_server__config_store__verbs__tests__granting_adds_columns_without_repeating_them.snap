@@ -1,0 +1,16 @@
+---
+source: crates/server/src/config_store/verbs.rs
+expression: "second[0].after"
+---
+table:
+  schema: public
+  name: pets
+select_permissions:
+- role: customer
+  permission:
+    columns:
+    - name
+    - id
+    filter:
+      owner_id:
+        _eq: X-Donat-User-Id

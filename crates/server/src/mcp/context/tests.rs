@@ -3294,6 +3294,7 @@ fn state_of(
     std::sync::Arc::new(crate::state::AppState {
         rate_limiter: Default::default(),
         call_journal: Default::default(),
+        configuration: None,
         engine: tokio::sync::RwLock::new(std::sync::Arc::new(engine)),
         connectors: std::sync::Arc::new(crate::connectors::ConnectorRegistry::empty()),
         default_url: "postgres://unused".to_string(),

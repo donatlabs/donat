@@ -1,0 +1,550 @@
+//! Editing by meaning (spec 022 phase 2): an editor's agent says what it
+//! wants — track this table, let this role read these columns — and the verb
+//! writes it into the document that declares it. Pure functions from the
+//! draft's documents to the documents they change; nothing here touches the
+//! database.
+
+use std::collections::BTreeMap;
+
+use serde_yaml::{Mapping, Value};
+
+/// One document a verb writes: its text before (none when it is new) and
+/// after.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Edit {
+    pub path: String,
+    pub before: Option<String>,
+    pub after: String,
+}
+
+/// A schema, table, column or role name the verbs write into a document.
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 63
+        && chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+}
+
+fn checked<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
+    if is_name(name) {
+        Ok(name)
+    } else {
+        Err(format!(
+            "`{name}` is not a {what} name: letters, digits and `_`, starting with a letter or `_`, at most 63 characters"
+        ))
+    }
+}
+
+fn tables_path(source: &str) -> String {
+    format!("databases/{source}/tables/tables.yaml")
+}
+
+/// The sources the draft declares tables for, by the `tables.yaml` each has.
+fn sources(documents: &BTreeMap<String, String>) -> Vec<String> {
+    documents
+        .keys()
+        .filter_map(|path| {
+            path.strip_prefix("databases/")?
+                .strip_suffix("/tables/tables.yaml")
+                .filter(|source| !source.contains('/'))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn parse(path: &str, content: &str) -> Result<Value, String> {
+    serde_yaml::from_str(content).map_err(|error| format!("`{path}` is not YAML: {error}"))
+}
+
+fn render(value: &Value) -> String {
+    serde_yaml::to_string(value).expect("a YAML value renders")
+}
+
+/// The `schema.name` a table entry declares: `table: {schema, name}`, or
+/// `table: name` in `public`.
+fn table_of(entry: &Value) -> Option<(String, String)> {
+    match entry.get("table")? {
+        Value::String(name) => Some(("public".to_string(), name.clone())),
+        table => Some((
+            table
+                .get("schema")
+                .and_then(Value::as_str)
+                .unwrap_or("public")
+                .to_string(),
+            table.get("name")?.as_str()?.to_string(),
+        )),
+    }
+}
+
+/// Where one tracked table is declared: the document, and — when that is the
+/// source's `tables.yaml` itself — its place in the list.
+struct Declared {
+    path: String,
+    index: Option<usize>,
+}
+
+/// A table's `(schema, name)`, and where it is declared.
+type Tracked = ((String, String), Declared);
+
+/// Every table a source's `tables.yaml` declares, in its own entry or in a
+/// file it includes.
+fn declared(documents: &BTreeMap<String, String>, source: &str) -> Result<Vec<Tracked>, String> {
+    let path = tables_path(source);
+    let Some(content) = documents.get(&path) else {
+        return Ok(Vec::new());
+    };
+    let list = parse(&path, content)?;
+    let mut tables = Vec::new();
+    for (index, entry) in list.as_sequence().into_iter().flatten().enumerate() {
+        if let Some(include) = included_file(entry) {
+            let included = format!("databases/{source}/tables/{include}");
+            if let Some(table) = documents
+                .get(&included)
+                .and_then(|content| parse(&included, content).ok())
+                .as_ref()
+                .and_then(table_of)
+            {
+                tables.push((
+                    table,
+                    Declared {
+                        path: included,
+                        index: None,
+                    },
+                ));
+            }
+        } else if let Some(table) = table_of(entry) {
+            tables.push((
+                table,
+                Declared {
+                    path: path.clone(),
+                    index: Some(index),
+                },
+            ));
+        }
+    }
+    Ok(tables)
+}
+
+/// The file an entry of `tables.yaml` includes, in either spelling the loader
+/// reads: the quoted `"!include x.yaml"` or the tag `!include x.yaml`.
+fn included_file(entry: &Value) -> Option<String> {
+    match entry {
+        Value::String(text) => text
+            .strip_prefix("!include ")
+            .map(|file| file.trim().to_string()),
+        Value::Tagged(tagged) if tagged.tag == "include" => {
+            tagged.value.as_str().map(|file| file.trim().to_string())
+        }
+        _ => None,
+    }
+}
+
+fn unknown_source(documents: &BTreeMap<String, String>, source: &str) -> String {
+    format!(
+        "the configuration has no source `{source}`; its sources are: {}",
+        sources(documents).join(", ")
+    )
+}
+
+/// Track `schema.name` in `source`: its own document, and its line in the
+/// source's `tables.yaml`. A table already tracked there changes nothing.
+pub fn add_table(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    schema: &str,
+    name: &str,
+) -> Result<Vec<Edit>, String> {
+    let schema = checked("schema", schema)?;
+    let name = checked("table", name)?;
+    let list_path = tables_path(source);
+    let Some(list_text) = documents.get(&list_path) else {
+        return Err(unknown_source(documents, source));
+    };
+    if declared(documents, source)?
+        .iter()
+        .any(|((s, n), _)| s == schema && n == name)
+    {
+        return Ok(Vec::new());
+    }
+    let file = format!("{schema}_{name}.yaml");
+    let path = format!("databases/{source}/tables/{file}");
+    if documents.contains_key(&path) {
+        return Err(format!(
+            "`{path}` exists and declares another table; rename it before tracking `{schema}.{name}`"
+        ));
+    }
+    let mut table = Mapping::new();
+    table.insert("schema".into(), schema.into());
+    table.insert("name".into(), name.into());
+    let mut entry = Mapping::new();
+    entry.insert("table".into(), Value::Mapping(table));
+
+    let mut list = parse(&list_path, list_text)?;
+    let Some(items) = list.as_sequence_mut() else {
+        return Err(format!("`{list_path}` is not a list of tables"));
+    };
+    items.push(Value::String(format!("!include {file}")));
+    Ok(vec![
+        Edit {
+            path,
+            before: None,
+            after: render(&Value::Mapping(entry)),
+        },
+        Edit {
+            path: list_path,
+            before: Some(list_text.clone()),
+            after: render(&list),
+        },
+    ])
+}
+
+/// Let `role` read `columns` of `table` (`schema.name`, or a name in
+/// `public`), with `filter` as its row filter when one is given: a new select
+/// permission, or the columns added to the one the role has.
+pub fn grant_select(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    table: &str,
+    role: &str,
+    columns: &[String],
+    filter: Option<&serde_json::Value>,
+) -> Result<Vec<Edit>, String> {
+    let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+    let role = checked("role", role)?;
+    if columns.is_empty() {
+        return Err("name at least one column the role may read".to_string());
+    }
+    for column in columns {
+        checked("column", column)?;
+    }
+    if !documents.contains_key(&tables_path(source)) {
+        return Err(unknown_source(documents, source));
+    }
+    let tables = declared(documents, source)?;
+    let Some((_, at)) = tables.iter().find(|((s, n), _)| s == schema && n == name) else {
+        let known: Vec<String> = tables
+            .iter()
+            .map(|((s, n), _)| format!("{s}.{n}"))
+            .collect();
+        return Err(format!(
+            "source `{source}` tracks no table `{schema}.{name}`; it tracks: {}",
+            if known.is_empty() {
+                "none yet (config_add_table tracks one)".to_string()
+            } else {
+                known.join(", ")
+            }
+        ));
+    };
+    let before = documents[&at.path].clone();
+    let mut document = parse(&at.path, &before)?;
+    let entry = match at.index {
+        Some(index) => &mut document[index],
+        None => &mut document,
+    };
+    let Some(entry) = entry.as_mapping_mut() else {
+        return Err(format!(
+            "`{}` does not declare the table as a mapping",
+            at.path
+        ));
+    };
+    let filter = filter
+        .map(|filter| serde_yaml::to_value(filter).map_err(|error| error.to_string()))
+        .transpose()?;
+    let permissions = entry
+        .entry("select_permissions".into())
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    let Some(permissions) = permissions.as_sequence_mut() else {
+        return Err(format!("`{}`: select_permissions is not a list", at.path));
+    };
+    match permissions
+        .iter_mut()
+        .find(|permission| permission.get("role").and_then(Value::as_str) == Some(role))
+    {
+        Some(permission) => {
+            let Some(body) = permission
+                .get_mut("permission")
+                .and_then(Value::as_mapping_mut)
+            else {
+                return Err(format!(
+                    "`{}`: the permission of `{role}` has no body",
+                    at.path
+                ));
+            };
+            // `'*'` already admits every column; a permission with no list
+            // gets these.
+            if let Value::Sequence(granted) = body
+                .entry("columns".into())
+                .or_insert_with(|| Value::Sequence(Vec::new()))
+            {
+                for column in columns {
+                    if !granted.iter().any(|c| c.as_str() == Some(column)) {
+                        granted.push(column.as_str().into());
+                    }
+                }
+            }
+            if let Some(filter) = filter {
+                body.insert("filter".into(), filter);
+            }
+        }
+        None => {
+            let mut body = Mapping::new();
+            body.insert(
+                "columns".into(),
+                Value::Sequence(columns.iter().map(|c| c.as_str().into()).collect()),
+            );
+            body.insert(
+                "filter".into(),
+                filter.unwrap_or_else(|| Value::Mapping(Mapping::new())),
+            );
+            let mut permission = Mapping::new();
+            permission.insert("role".into(), role.into());
+            permission.insert("permission".into(), Value::Mapping(body));
+            permissions.push(Value::Mapping(permission));
+        }
+    }
+    let after = render(&document);
+    if after == before {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Edit {
+        path: at.path.clone(),
+        before: Some(before),
+        after,
+    }])
+}
+
+/// Make `editors` the roles that edit the configuration: `configuration.yaml`
+/// with its `editors` replaced and whatever else it says kept. The list is
+/// never empty — a configuration nobody may edit is one nobody can fix.
+pub fn set_editors(
+    documents: &BTreeMap<String, String>,
+    editors: &[String],
+) -> Result<Vec<Edit>, String> {
+    if editors.is_empty() {
+        return Err(
+            "name at least one editor: a configuration nobody may edit is one nobody can change again"
+                .to_string(),
+        );
+    }
+    let mut wanted: Vec<&str> = Vec::new();
+    for editor in editors {
+        if !super::is_role_name(editor) {
+            return Err(format!(
+                "`{editor}` is not a role name: lower-case letters, digits and `_`, starting with a letter"
+            ));
+        }
+        if !wanted.contains(&editor.as_str()) {
+            wanted.push(editor);
+        }
+    }
+    let path = "configuration.yaml";
+    let before = documents.get(path).cloned();
+    let mut document = match &before {
+        Some(text) => parse(path, text)?,
+        None => Value::Mapping(Mapping::new()),
+    };
+    let Some(mapping) = document.as_mapping_mut() else {
+        return Err(format!("`{path}` is not a mapping"));
+    };
+    mapping.insert(
+        "editors".into(),
+        Value::Sequence(wanted.iter().map(|editor| (*editor).into()).collect()),
+    );
+    let after = render(&document);
+    if before.as_deref() == Some(after.as_str()) {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Edit {
+        path: path.to_string(),
+        before,
+        after,
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_store::first_release;
+
+    fn draft() -> BTreeMap<String, String> {
+        first_release("owner", "default")
+            .unwrap()
+            .into_iter()
+            .map(|document| (document.path, document.content))
+            .collect()
+    }
+
+    fn applied(
+        mut documents: BTreeMap<String, String>,
+        edits: &[Edit],
+    ) -> BTreeMap<String, String> {
+        for edit in edits {
+            documents.insert(edit.path.clone(), edit.after.clone());
+        }
+        documents
+    }
+
+    #[test]
+    fn adding_a_table_writes_its_document_and_its_line_once() {
+        let edits = add_table(&draft(), "default", "public", "pets").unwrap();
+        insta::assert_yaml_snapshot!(edits);
+        let documents = applied(draft(), &edits);
+        assert_eq!(
+            add_table(&documents, "default", "public", "pets").unwrap(),
+            []
+        );
+        // What it wrote loads as metadata.
+        let dir = crate::config_store::PrivateDir::new("donat-test-verbs").unwrap();
+        let documents: Vec<_> = documents
+            .into_iter()
+            .map(|(path, content)| crate::config_store::Document { path, content })
+            .collect();
+        crate::config_store::write_dir(dir.path(), &documents).unwrap();
+        let metadata = donat_metadata::load_metadata_dir(dir.path()).unwrap();
+        assert_eq!(metadata.sources[0].tables.len(), 1);
+    }
+
+    #[test]
+    fn granting_adds_columns_without_repeating_them() {
+        let documents = applied(
+            draft(),
+            &add_table(&draft(), "default", "public", "pets").unwrap(),
+        );
+        let first = grant_select(
+            &documents,
+            "default",
+            "pets",
+            "customer",
+            &["name".into()],
+            None,
+        )
+        .unwrap();
+        let documents = applied(documents, &first);
+        let second = grant_select(
+            &documents,
+            "default",
+            "public.pets",
+            "customer",
+            &["name".into(), "id".into()],
+            Some(&serde_json::json!({ "owner_id": { "_eq": "X-Donat-User-Id" } })),
+        )
+        .unwrap();
+        insta::assert_snapshot!(second[0].after);
+        let documents = applied(documents, &second);
+        assert_eq!(
+            grant_select(
+                &documents,
+                "default",
+                "pets",
+                "customer",
+                &["id".into()],
+                None
+            )
+            .unwrap(),
+            []
+        );
+    }
+
+    #[test]
+    fn the_editors_are_replaced_and_never_emptied() {
+        let edits = set_editors(
+            &draft(),
+            &["owner".into(), "analyst".into(), "owner".into()],
+        )
+        .unwrap();
+        assert_eq!(edits[0].after, "editors:\n- owner\n- analyst\n");
+        let documents = applied(draft(), &edits);
+        assert_eq!(
+            crate::config_store::editors(&[crate::config_store::Document {
+                path: "configuration.yaml".into(),
+                content: documents["configuration.yaml"].clone(),
+            }])
+            .unwrap(),
+            ["owner", "analyst"]
+        );
+        assert_eq!(
+            set_editors(&documents, &["owner".into(), "analyst".into()]).unwrap(),
+            []
+        );
+        assert!(
+            set_editors(&documents, &[])
+                .unwrap_err()
+                .contains("at least one editor")
+        );
+        assert!(
+            set_editors(&documents, &["Owner".into()])
+                .unwrap_err()
+                .contains("not a role name")
+        );
+    }
+
+    #[test]
+    fn a_table_included_with_the_tag_is_found() {
+        let mut documents = draft();
+        documents.insert(
+            "databases/default/tables/tables.yaml".into(),
+            "- !include public_pets.yaml\n".into(),
+        );
+        documents.insert(
+            "databases/default/tables/public_pets.yaml".into(),
+            "table: { schema: public, name: pets }\n".into(),
+        );
+        assert_eq!(
+            add_table(&documents, "default", "public", "pets").unwrap(),
+            []
+        );
+        let edits = grant_select(
+            &documents,
+            "default",
+            "pets",
+            "customer",
+            &["id".into()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(edits[0].path, "databases/default/tables/public_pets.yaml");
+    }
+
+    #[test]
+    fn what_the_configuration_does_not_have_is_refused_with_what_it_has() {
+        let documents = applied(
+            draft(),
+            &add_table(&draft(), "default", "public", "pets").unwrap(),
+        );
+        assert_eq!(
+            grant_select(
+                &documents,
+                "default",
+                "owners",
+                "customer",
+                &["id".into()],
+                None
+            )
+            .unwrap_err(),
+            "source `default` tracks no table `public.owners`; it tracks: public.pets"
+        );
+        assert_eq!(
+            add_table(&documents, "shop", "public", "pets").unwrap_err(),
+            "the configuration has no source `shop`; its sources are: default"
+        );
+        assert!(
+            add_table(&documents, "default", "public", "pets; drop")
+                .unwrap_err()
+                .contains("is not a table name")
+        );
+        assert!(
+            grant_select(
+                &documents,
+                "default",
+                "pets",
+                "customer",
+                &["a b".into()],
+                None
+            )
+            .unwrap_err()
+            .contains("is not a column name")
+        );
+    }
+}
