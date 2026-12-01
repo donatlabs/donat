@@ -1,6 +1,8 @@
 # Configuration as a product — phase 2: editors write the draft
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Built** (December 2026). ADR platform/010 was accepted and CLAUDE.md reworded first. A document is at most 60 KiB, not 256 KiB: an MCP call's arguments carry at most 64 KiB, and a document the draft keeps must be writable whole. The loader refusal is a unit test in `crates/metadata` (`a_table_of_the_configuration_store_may_not_be_tracked`).
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** The roles a deployment's current release names as `editors` read and write that deployment's draft through MCP tools — documents, a diff against the current release, and the first verbs that edit by meaning — while every other role sees nothing.
 
@@ -43,8 +45,8 @@
 - `pub async fn list(database_url) -> Vec<(String, usize)>`, `read(database_url, path) -> Option<String>`, `write(database_url, path, content, actor)`, `delete(database_url, path, actor) -> bool`.
 - `pub struct Change { pub path: String, pub kind: Added | Changed | Deleted, pub before: Option<String>, pub after: Option<String> }`; `pub async fn diff(database_url) -> Vec<Change>` against the current release.
 
-- [ ] Failing conformance: after `config init`, the draft lists the release's five documents; a write shows one `Changed` in the diff; a delete one `Deleted`; the journal names the actor.
-- [ ] Implement; pass; commit `"An editor's draft is kept beside the release it starts from"`.
+- [x] Failing conformance: after `config init`, the draft lists the release's five documents; a write shows one `Changed` in the diff; a delete one `Deleted`; the journal names the actor.
+- [x] Implement; pass; commit `"An editor's draft is kept beside the release it starts from"`.
 
 ### Task 2: The editors gate and the document tools
 
@@ -52,20 +54,20 @@
 
 **Interfaces — produces:** `config_list_documents`, `config_read_document {path}`, `config_write_document {path, content}`, `config_delete_document {path}`, `config_diff` — published in `tools/list` only when the session's role is in the current release's `editors`; a call by any other role answers exactly as an unknown tool does.
 
-- [ ] Failing conformance, refusals first:
+- [x] Failing conformance, refusals first:
   - a role not in `editors` lists none of the five tools, and calling one answers "tool not found";
   - `X-Donat-Role: owner` with a token that does not grant `owner` is refused before any tool;
   - an editor writes `databases/default/tables/tables.yaml`, reads it back, sees it in `config_diff`;
   - a path that is not a document path, a document that is not YAML, a document over 256 KiB, and the 2 001st document are refused with what is wrong;
   - nothing a tool wrote changes what `/v1/graphql` serves.
-- [ ] Implement following `mcp/context/facts.rs`; pass; commit `"Editors read and write the draft through MCP; nobody else sees the tools"`.
+- [x] Implement following `mcp/context/facts.rs`; pass; commit `"Editors read and write the draft through MCP; nobody else sees the tools"`.
 
 ### Task 3: No table exposes the store
 
 **Files:** `crates/metadata/src/loader.rs`; conformance.
 
-- [ ] Failing case: metadata tracking `donat_config.draft_document` (or any `donat_config` table) is refused at load with the reason.
-- [ ] Implement beside the existing refusal for `donat.approval_request`; pass; commit.
+- [x] Failing case: metadata tracking `donat_config.draft_document` (or any `donat_config` table) is refused at load with the reason.
+- [x] Implement beside the existing refusal for `donat.approval_request`; pass; commit.
 
 ### Task 4: The first verbs
 
@@ -73,17 +75,17 @@
 
 **Interfaces — produces:** `config_add_table {source, schema, name}` (a tracking file `databases/<source>/tables/<schema>_<name>.yaml` and its line in `databases/<source>/tables/tables.yaml`, where the loader reads it), `config_grant_select {table, role, columns, filter?}` (a select permission, or the columns added to an existing one). Each returns the diff it made; neither publishes.
 
-- [ ] Failing unit tests: adding a table twice changes nothing the second time; granting adds columns without duplicating; an unknown table is refused naming the tables that exist.
-- [ ] Failing conformance: an editor's agent adds `public.pets` and grants `customer` its `name`; `config_diff` shows exactly those two documents.
-- [ ] Implement; pass; commit `"Editing by meaning starts with adding a table and granting a role"`.
+- [x] Failing unit tests: adding a table twice changes nothing the second time; granting adds columns without duplicating; an unknown table is refused naming the tables that exist.
+- [x] Failing conformance: an editor's agent adds `public.pets` and grants `customer` its `name`; `config_diff` shows exactly those two documents.
+- [x] Implement; pass; commit `"Editing by meaning starts with adding a table and granting a role"`.
 
 ### Task 5: Tell the agent
 
 **Files:** the donat skill that covers metadata (`plugins/donat/skills/donat-app-architecture` or a new `donat-configuration`), CLAUDE.md commands, spec 022 phase 2 marked built.
 
-- [ ] The skill says: on a deployment whose release names you as an editor, change it through the configuration tools; files are for projects that have them.
-- [ ] The pull request names the skill measurement (a paired arm where the benchmark corpus has a configuration task) or says why none exists yet.
-- [ ] `make conformance`, `make conformance-system`, fmt, clippy; commit.
+- [x] The skill says: on a deployment whose release names you as an editor, change it through the configuration tools; files are for projects that have them.
+- [x] The pull request names the skill measurement (a paired arm where the benchmark corpus has a configuration task) or says why none exists yet.
+- [x] `make conformance`, `make conformance-system`, fmt, clippy; commit.
 
 ---
 
