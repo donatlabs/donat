@@ -96,6 +96,7 @@ const MENU = [
   { label: "Use cases", href: "#/use-cases" },
   { label: "Security", href: "#/security" },
   { label: "Enterprise", href: "#/enterprise" },
+  { label: "Pricing", href: "#/pricing" },
   { label: "Docs", href: L.docs },
 ];
 function lpNavbar8(current) {
@@ -383,7 +384,7 @@ function ctaSection12(p) { // state = "success"
 }
 
 function footer4() {
-  const cols = [["Product", PAGES.slice(1, 5)], ["More", PAGES.slice(5)], ["Resources", [[L.docs, "Docs"], [L.examples, "Examples"], [L.skills, "Agent skills"], [L.releases, "Releases"]]], ["Company", [[L.contact, "Contact"], [L.security, "Security"], [L.github, "GitHub"]]]];
+  const cols = [["Product", PAGES.slice(1, 5)], ["More", PAGES.slice(5)], ["Resources", [[L.docs, "Docs"], [L.examples, "Examples"], [L.skills, "Agent skills"], [L.releases, "Releases"]]], ["Company", [["#/pricing", "Pricing"], [L.contact, "Contact"], [L.security, "Security"], [L.github, "GitHub"]]]];
   return `<footer class="relative bg-background text-sm" aria-label="Site footer">${tag("footer-4")}
   <div class="flex flex-col gap-12 lg:gap-16 wrapper">
     <div class="grid grid-cols-1 items-center gap-12 text-center lg:grid-cols-5 lg:items-start lg:gap-6 lg:text-left">
@@ -959,6 +960,39 @@ const pages = {
     comparisonSection6({ tagline: "Why it matters", title: "What usually goes wrong when agents act.", description: "Each of these is a structural guarantee, not a setting to remember.", ourTitle: "With Donat", theirTitle: "The usual way",
       items: [["zap", "An action nobody checked", "Risky calls wait for a second person and run once, as the requester.", "The agent calls the API directly; the first human to see it is the customer."], ["layers", "Approval fatigue", "Only the actions your rules name wait; everything else runs within permissions.", "Everything needs a click, so people click without reading."], ["user-x", "Acting for someone who left", "The requester is re-checked when the decision lands.", "The queued action runs with yesterday’s access."]] }),
     CTA_BOTTOM("Keep people on what matters."),
+  ],
+
+  "#/pricing": () => [
+    pricingSection1({ tagline: "Pricing", title: "Free to run. Simple to scale.", description: "The whole engine is open source. Pay when you want us to run it, or to stand behind it.",
+      plans: [
+        { name: "Open source", description: "Everything Donat does, on your own servers.", price: "$0", suffix: "/forever", cta: ["Start on GitHub", L.github], heading: "Includes:",
+          features: ["Every feature, nothing held back", "Apache-2.0, runs next to your database", "Your company login, roles and rules", "Docker Compose, Helm and Terraform", "Help from the community on GitHub"] },
+        { name: "Cloud" + RM, badge: "Easiest start", highlighted: true, description: "We run it for you, so your team only writes the rules.", price: "$15", suffix: "/seat a month", cta: ["Talk to us", L.contact], heading: "Everything in Open source, plus:",
+          features: ["Hosted, upgraded and backed up by us", "Our agent drafts your first setup", "Your company login from day one", "New versions the day they ship", "Support by email"] },
+        { name: "Enterprise", description: "For companies rolling assistants out to everyone.", price: "Custom", suffix: "", cta: ["Talk to us", L.contact], heading: "Everything in Cloud, plus:",
+          features: ["Self-hosted, in your cloud or ours", "Help through your security and procurement review", "An SLA and a named engineer" + RM, "Onboarding interviews by our agent" + RM, "A say in the roadmap"] },
+      ] }),
+    comparisonSection2({
+      tagline: "Compare plans", title: "The same engine in every plan.", description: "Plans differ in who runs Donat and who stands behind it, never in what it can do.",
+      ourColumnLabel: "Open source", competitorAColumnLabel: "Cloud", competitorBColumnLabel: "Enterprise",
+      rows: [
+        ["Knowledge, memory, data and metrics", true, true, true],
+        ["Actions, workflows and approvals", true, true, true],
+        ["Company login and roles", true, true, true],
+        ["Users and groups from your directory", true, true, true],
+        ["Who runs it", "you", "us", "you or us"],
+        ["Setup drafted by our agent", false, true, true],
+        ["Support", "community", "email", "SLA"],
+      ],
+      cta: ["Talk to us", L.contact],
+    }),
+    faqSection3({ tagline: "Pricing FAQ", title: "Questions about plans", description: "What usually comes up before choosing one.", items: [
+      ["Is the open source version limited?", "No. It is the same engine with every feature. Paid plans are about who runs it and who stands behind it."],
+      ["What is a seat?", "A person who works through Donat in a month, from an assistant or the panel."],
+      ["Can we move from Cloud to our own servers later?", "Yes. The configuration is the same files either way, and the data is in your Postgres."],
+      ["Do you see our data?", "Not when you run it yourself: nothing is sent back to us. In Cloud, each company gets a database of its own."],
+    ] }),
+    CTA_BOTTOM("Start free, grow when you need to."),
   ],
 
   "#/enterprise": () => [
