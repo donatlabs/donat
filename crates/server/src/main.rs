@@ -3436,6 +3436,7 @@ mod tests {
     ) -> Args {
         Args {
             metadata_dir,
+            config_source: super::ConfigSource::Dir,
             database_url: database_url.map(str::to_owned),
             metadata_database_url: metadata_database_url.map(str::to_owned),
             port: 8080,
