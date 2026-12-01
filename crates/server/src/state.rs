@@ -1397,6 +1397,33 @@ fn normalize_metadata_sources(metadata: &mut Metadata) {
 /// same database as the Process that uses it — so the connector registry
 /// resolves its pool through exactly this function rather than a second rule
 /// that could disagree with the one serving uses.
+/// The sources whose address names a variable that has no value — in the
+/// environment or among the secrets the editors keep — said one by one. Such
+/// a source would otherwise be served from the deployment's own database,
+/// which is never what connecting another one meant. The deployment's own
+/// variables (`DONAT_DATABASE_URL`, `DONAT_GRAPHQL_DATABASE_URL`) keep their
+/// fallback.
+pub fn unresolved_source_variables(metadata: &Metadata) -> Vec<String> {
+    metadata
+        .sources
+        .iter()
+        .filter_map(|source| {
+            let DatabaseUrl::FromEnv { from_env } =
+                &source.configuration.connection_info.as_ref()?.database_url
+            else {
+                return None;
+            };
+            let own = matches!(from_env.as_str(), "DONAT_DATABASE_URL" | "DONAT_GRAPHQL_DATABASE_URL");
+            (!own && crate::secrets::current(from_env).is_none()).then(|| {
+                format!(
+                    "source `{}` reads its address from `{from_env}`, which has no value in the environment or among the kept secrets",
+                    source.name
+                )
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn resolve_source_url(source: &Source, default_url: &str) -> String {
     if let Some(connection_info) = &source.configuration.connection_info {
         return match &connection_info.database_url {
@@ -2054,6 +2081,10 @@ impl AppState {
     /// be built, the snapshot being served left whole. What a serving process
     /// calls when the applier makes a new release current.
     pub async fn serve_metadata(&self, mut metadata: Metadata) -> anyhow::Result<()> {
+        let unresolved = unresolved_source_variables(&metadata);
+        if !unresolved.is_empty() {
+            anyhow::bail!("{}", unresolved.join("; "));
+        }
         ensure_default_source(&mut metadata);
         self.sync_candidate(metadata).await
     }
@@ -3322,5 +3353,29 @@ pub fn ensure_default_source(metadata: &mut Metadata) {
             tables: vec![],
             functions: vec![],
         });
+    }
+}
+
+#[cfg(test)]
+mod source_address_tests {
+    use super::*;
+
+    #[test]
+    fn a_connected_source_without_its_address_is_said_not_served_from_the_own_database() {
+        let metadata: Metadata = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "sources": [
+                { "name": "default", "kind": "postgres", "tables": [],
+                  "configuration": { "connection_info": { "database_url": { "from_env": "DONAT_DATABASE_URL" } } } },
+                { "name": "crm", "kind": "postgres", "tables": [],
+                  "configuration": { "connection_info": { "database_url": { "from_env": "APP_TEST_UNSET_CRM_URL" } } } }
+            ]
+        }))
+        .unwrap();
+        let unresolved = unresolved_source_variables(&metadata);
+        assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+        assert!(
+            unresolved[0].contains("source `crm` reads its address from `APP_TEST_UNSET_CRM_URL`")
+        );
     }
 }

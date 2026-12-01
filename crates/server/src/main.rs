@@ -637,8 +637,19 @@ async fn deploy_release(release: &CheckedRelease) -> Result<(), String> {
             .is_some_and(|source| {
                 processes::engine_schema_need(&release.metadata, source).is_some()
             });
+        // One that never had the engine's schema is only read: nothing to
+        // deploy or retire. One that had it is reconciled, so what is no
+        // longer declared there is taken away.
         if !needs_engine {
-            continue;
+            match donat_server::config_store::schema::has_engine_schema(&selection.database_url)
+                .await
+            {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(error) => {
+                    return Err(format!("source `{}`: {error:#}", selection.source_name));
+                }
+            }
         }
         let deployed = async {
             let deployment = validate::compile_source_process_deployment(
@@ -1891,6 +1902,19 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     } else {
         materialize_config_source(&mut args).await?
     };
+    // Serving from the database: the secrets the editors keep are held before
+    // anything reads a credential or opens a source, so a database connected
+    // through the configuration is reached from the first request.
+    if let Some(editing) = &args.editing
+        && let Ok(key) = donat_server::credentials::SealingKey::from_env()
+    {
+        let (opened, unopened) =
+            donat_server::config_store::secret::open_all(&editing.database_url, &key).await?;
+        for variable in unopened {
+            tracing::error!(%variable, "a kept secret did not open under DONAT_CREDENTIAL_KEY; it is not used");
+        }
+        donat_server::config_store::secret::hold(opened);
+    }
     let args = args;
     let serve = match &args.command {
         Some(Command::Serve(serve)) => Some(serve),
@@ -2286,6 +2310,14 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         anyhow::bail!("{problem}");
     }
 
+    // A release kept in the database never serves a connected source from the
+    // deployment's own database for want of its address.
+    if args.editing.is_some() {
+        let unresolved = donat_server::state::unresolved_source_variables(&metadata);
+        if !unresolved.is_empty() {
+            anyhow::bail!("{}", unresolved.join("\n"));
+        }
+    }
     ensure_default_source(&mut metadata);
 
     // What the refresh loop would read to no effect: references the engine

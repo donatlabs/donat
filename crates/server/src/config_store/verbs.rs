@@ -566,12 +566,11 @@ pub fn add_source(
             "`{name}` is not a source name: lower-case letters, digits and `_`, starting with a letter"
         ));
     }
-    if super::secret::variable_refusal(url_variable, None, false)
-        .is_some_and(|refusal| !refusal.contains("engine's own"))
-    {
-        return Err(format!(
-            "`{url_variable}` is not a variable name: upper-case letters, digits and `_`, starting with a letter"
-        ));
+    // The rules a kept secret follows: the engine's own settings and names
+    // outside the deployment's prefix are not the application's to name.
+    let prefix = std::env::var(crate::metadata_env::VARIABLE).ok();
+    if let Some(refusal) = super::secret::variable_refusal(url_variable, prefix.as_deref(), false) {
+        return Err(refusal);
     }
     let path = "databases/databases.yaml";
     let Some(text) = documents.get(path) else {
