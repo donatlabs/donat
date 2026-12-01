@@ -65,8 +65,8 @@ pub fn first_release(editor: &str, source: &str) -> anyhow::Result<Vec<Document>
 
 /// The editors a release's `configuration.yaml` names; none when it has none.
 pub fn editors(documents: &[Document]) -> anyhow::Result<Vec<String>> {
+    // Only `editors` is read here; the file may say more than this phase knows.
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Configuration {
         #[serde(default)]
         editors: Vec<String>,

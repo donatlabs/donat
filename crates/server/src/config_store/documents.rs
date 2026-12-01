@@ -91,6 +91,50 @@ pub fn digest(documents: &[Document]) -> String {
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// The directories this process holds now: never swept, whatever their pid.
+static LIVE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Remove what an earlier run left under `base`: `<prefix>-<pid>-…`
+/// directories owned by `uid` whose process is gone, or which carry this
+/// process's own pid without being one it holds — a container's pid 1 killed
+/// and restarted finds its last run's copy of the configuration there. A
+/// directory somebody else owns, or one a live process holds, is left alone.
+fn sweep(base: &Path, prefix: &str, uid: u32) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let own = std::process::id();
+    let live = LIVE.lock().map(|live| live.clone()).unwrap_or_default();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&format!("{prefix}-")))
+        else {
+            continue;
+        };
+        let Some(pid) = rest
+            .split('-')
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.uid() != uid || live.contains(&path) {
+            continue;
+        }
+        let gone = pid == own || !Path::new(&format!("/proc/{pid}")).exists();
+        if gone {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// A directory only this user can open, removed when dropped: where the
 /// current release is written for the loader to read.
 #[derive(Debug)]
@@ -104,13 +148,22 @@ impl PrivateDir {
     /// was killed, finds its last run's directory still there and must not be
     /// stopped by it.
     pub fn new(prefix: &str) -> anyhow::Result<Self> {
-        Self::new_in(&std::env::temp_dir(), prefix, || {
+        let base = std::env::temp_dir();
+        let dir = Self::new_in(&base, prefix, || {
             format!(
-                "{}-{}",
+                "{}-{}-{}",
+                std::process::id(),
                 uuid::Uuid::new_v4().simple(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             )
-        })
+        })?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(metadata) = std::fs::metadata(dir.path()) {
+                sweep(&base, prefix, metadata.uid());
+            }
+        }
+        Ok(dir)
     }
 
     /// The same, under `base`, naming candidates with `suffix` until one is
@@ -125,7 +178,12 @@ impl PrivateDir {
         for _ in 0..16 {
             let path = base.join(format!("{prefix}-{}", suffix()));
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self { path }),
+                Ok(()) => {
+                    if let Ok(mut live) = LIVE.lock() {
+                        live.push(path.clone());
+                    }
+                    return Ok(Self { path });
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     last = Some(path);
                 }
@@ -149,6 +207,9 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
+        if let Ok(mut live) = LIVE.lock() {
+            live.retain(|path| path != &self.path);
+        }
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -263,6 +324,33 @@ mod tests {
                 .symlink_metadata()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn what_an_earlier_run_left_is_swept_and_nothing_else() {
+        use std::os::unix::fs::MetadataExt;
+        let base = PrivateDir::new("donat-test-sweep-base").unwrap();
+        let uid = std::fs::metadata(base.path()).unwrap().uid();
+        let own = std::process::id();
+        // This process's pid, not held by it: a restarted pid 1's leftover.
+        let leftover = base.path().join(format!("donat-release-{own}-old-0"));
+        // A pid no process has.
+        let orphan = base.path().join("donat-release-4294967294-x-0");
+        // Held now by this process.
+        let held =
+            PrivateDir::new_in(base.path(), "donat-release", || format!("{own}-held-0")).unwrap();
+        // A live process's (this one's parent), and somebody else's name.
+        let parent = base.path().join(format!(
+            "donat-release-{}-y-0",
+            std::os::unix::process::parent_id()
+        ));
+        let unrelated = base.path().join("donat-other-1-z");
+        for dir in [&leftover, &orphan, &parent, &unrelated] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        sweep(base.path(), "donat-release", uid);
+        assert!(!leftover.exists() && !orphan.exists());
+        assert!(held.path().exists() && parent.exists() && unrelated.exists());
     }
 
     #[test]

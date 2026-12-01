@@ -306,6 +306,13 @@ fn petshop_loads_the_same_from_its_directory_and_from_its_release() {
         std::fs::read_to_string(&from_db).unwrap(),
         "the release loads as the directory it was made from"
     );
+    // The helper stored a made-up digest: what is served is named by the
+    // digest of what was read, and the difference is said.
+    assert!(
+        said(&db_run).contains("does not match the digest stored with it"),
+        "{}",
+        said(&db_run)
+    );
     let _ = std::fs::remove_dir_all(&out);
 }
 
@@ -528,4 +535,75 @@ fn a_release_in_the_database_composes_nothing_outside_itself() {
         "{}",
         said(&output)
     );
+}
+
+#[test]
+fn with_the_database_source_set_everywhere_migrate_and_auth_still_run_before_a_release() {
+    let suite = migrated("config_store_env_everywhere");
+    let everywhere = [("DONAT_CONFIG_SOURCE", "database")];
+    // No release yet: migrate applies the schema alone and says what is next.
+    let migrated = donat(
+        &suite,
+        &[
+            "migrate",
+            "--migrations-dir",
+            repository().join("migrations").to_str().unwrap(),
+        ],
+        &everywhere,
+    );
+    assert!(migrated.status.success(), "{}", said(&migrated));
+    assert!(
+        said(&migrated).contains("run `donat config init` next"),
+        "{}",
+        said(&migrated)
+    );
+    // The first person is made whatever the source: auth reads no metadata.
+    let person = donat(
+        &suite,
+        &[
+            "auth",
+            "user",
+            "--email",
+            "owner@example.com",
+            "--role",
+            "owner",
+        ],
+        &everywhere,
+    );
+    assert!(person.status.success(), "{}", said(&person));
+    let first = donat(
+        &suite,
+        &["config", "init", "--editor", "owner"],
+        &everywhere,
+    );
+    assert!(first.status.success(), "{}", said(&first));
+}
+
+#[test]
+fn init_writes_a_release_only_to_the_database_its_source_names() {
+    let suite = migrated("config_store_init_elsewhere");
+    let output = std::process::Command::new(donat_conformance::engine_binary())
+        .args([
+            "--database-url",
+            suite.db_url(),
+            "config",
+            "init",
+            "--editor",
+            "owner",
+        ])
+        .env_remove("DONAT_DATABASE_URL")
+        .env_remove("DONAT_CONFIG_SOURCE")
+        .output()
+        .expect("running donat config init");
+    assert!(!output.status.success(), "{}", said(&output));
+    assert!(
+        said(&output).contains("set DONAT_DATABASE_URL to the database the release is written to"),
+        "{}",
+        said(&output)
+    );
+    let count: i64 = db(&suite)
+        .query_one("SELECT count(*) FROM donat_config.release", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0);
 }

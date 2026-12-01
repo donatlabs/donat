@@ -9,8 +9,6 @@ CREATE TABLE donat_config.release (
     -- Not unique: publishing an earlier release again is a new release
     -- with the same content.
     digest     text NOT NULL,
-    status     text NOT NULL DEFAULT 'current'
-               CHECK (status IN ('current', 'superseded')),
     created_by text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );

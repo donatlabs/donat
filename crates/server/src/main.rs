@@ -217,6 +217,12 @@ async fn materialize_config_source(
         Some(Command::Validate(_)) => "validate",
         Some(Command::Migrate(_)) => "migrate",
         Some(Command::DumpCoreConfig(_)) => "dump-core-config",
+        // These read no metadata at all — the first person, this binary's
+        // surface, the store itself, an application's own stand — so the
+        // source is nothing to them, wherever the environment sets it.
+        Some(Command::Auth(_) | Command::Help(_) | Command::Config(_) | Command::Test(_)) => {
+            return Ok(None);
+        }
         Some(_) => anyhow::bail!(
             "--config-source database is read by serve, validate, migrate and \
              dump-core-config; this command reads a metadata directory (unset \
@@ -243,9 +249,24 @@ async fn materialize_config_source(
                  --metadata-database-url or DONAT_DATABASE_URL"
             )
         })?;
-    let current = config_store::current_release(&database_url)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+    // `migrate` creates the store, and `config init` its first release, after
+    // it: until both exist it applies the SQL migrations alone, as it would
+    // with no metadata directory.
+    let current = match config_store::current_release(&database_url).await {
+        Ok(Some(current)) => current,
+        Ok(None) if command == "migrate" => {
+            tracing::warn!(
+                "no current release yet: migrating the schema only; run `donat config init` next"
+            );
+            return Ok(None);
+        }
+        Err(error) if command == "migrate" => {
+            tracing::warn!(%error, "no configuration store yet: migrating the schema only");
+            return Ok(None);
+        }
+        Ok(None) => anyhow::bail!(config_store::NO_CURRENT_RELEASE),
+        Err(error) => return Err(error),
+    };
     // A release in the database is the whole configuration: it composes
     // nothing from a directory outside itself.
     if current
@@ -262,6 +283,15 @@ async fn materialize_config_source(
     tracing::debug!(command, "metadata from the current release");
     let dir = config_store::PrivateDir::new("donat-release")?;
     config_store::write_dir(dir.path(), &current.documents)?;
+    if let Some(stored) = &current.stored_digest {
+        tracing::warn!(
+            release = current.number,
+            stored = %stored,
+            computed = %current.digest,
+            "release {} does not match the digest stored with it: its documents were changed after it was made",
+            current.number
+        );
+    }
     tracing::info!(release = current.number, digest = %current.digest, "serving release {}", current.number);
     let path = dir.path().to_path_buf();
     args.metadata_dir = Some(path.clone());
@@ -2950,6 +2980,15 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
         .ok_or_else(|| anyhow::anyhow!("--database-url or --metadata-database-url is required"))?;
     match command {
         ConfigCommand::Init(init) => {
+            // The first release names its source `from_env: DONAT_DATABASE_URL`:
+            // that must be the database the release is written to, or serving
+            // from it would open another one, or none.
+            if std::env::var("DONAT_DATABASE_URL").ok().as_deref() != Some(database_url.as_str()) {
+                anyhow::bail!(
+                    "config init writes a release whose source is DONAT_DATABASE_URL; set \
+                     DONAT_DATABASE_URL to the database the release is written to"
+                );
+            }
             let documents = config_store::first_release(&init.editor, &init.source)?;
             match config_store::db::init(&database_url, &documents, &init.actor).await? {
                 config_store::Initialized::Created(number) => {

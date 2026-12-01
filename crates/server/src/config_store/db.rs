@@ -77,10 +77,13 @@ pub async fn init(
     Ok(Initialized::Created(number))
 }
 
-/// The current release: its number, digest and documents.
+/// The current release: its number, the digest of the documents read, the
+/// documents, and the digest stored with it when that is not the same — the
+/// documents were changed after the release was made.
 pub struct Current {
     pub number: i64,
     pub digest: String,
+    pub stored_digest: Option<String>,
     pub documents: Vec<Document>,
 }
 
@@ -99,7 +102,7 @@ pub async fn current_release(database_url: &str) -> anyhow::Result<Option<Curren
         return Ok(None);
     };
     let number: i64 = row.get(0);
-    let documents = client
+    let documents: Vec<Document> = client
         .query(
             "SELECT path, content FROM donat_config.release_document WHERE release = $1 ORDER BY path",
             &[&number],
@@ -108,9 +111,12 @@ pub async fn current_release(database_url: &str) -> anyhow::Result<Option<Curren
         .iter()
         .map(|row| Document { path: row.get(0), content: row.get(1) })
         .collect();
+    let computed = digest(&documents);
+    let stored: String = row.get(1);
     Ok(Some(Current {
         number,
-        digest: row.get(1),
+        stored_digest: (stored != computed).then_some(stored),
+        digest: computed,
         documents,
     }))
 }
