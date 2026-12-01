@@ -52,7 +52,13 @@ deployment of the stock engine; nothing in the engine names it; the engine
 owes a host that serves untrusted declarations a short list of refusals
 (env prefix, pool ceiling, loader containment, `lock_timeout`, bundle mode),
 each a test here. The service itself is the private `donatlabs/cloud`.
-**Status: draft, August 2026; 009 proposed November 2026.**
+[[platform/decisions/010-configuration-is-a-product-declarations-are-releases-applied-outside-the-request-path|010]]:
+configuration becomes a product — declarations are a draft and releases in
+the engine's own database, edited by the roles a release names as editors
+(panel, MCP); a table's shape is declared and migrations are derived; only a
+separate applier makes a release current, and serving swaps without a
+restart. Proposed; design in `specs/022`.
+**Status: draft, August 2026; 009 proposed November 2026; 010 proposed December 2026.**
 
 ### [[platform/research-multitenancy-elsewhere|Multitenancy elsewhere]]
 What Hasura, Supabase/PostgREST and Nile do about tenants, written to check the
