@@ -910,19 +910,30 @@ Connection: close\r\n\
 /// Every reverse proxy, load balancer and service mesh in front of an engine
 /// adds headers of its own: where the request came from, the scheme it
 /// arrived on, a trace id, the client certificate a mesh checked. `/mcp`
-/// reads none of them, so it answers through any of them exactly as it does
-/// without them; and a header naming a person signs nobody in.
+/// itself reads none of them, so it answers through any of them exactly as it
+/// does without them: a header naming a person or a role changes nothing about
+/// who the caller is. (An authentication hook, where one is configured, is
+/// sent the request's headers on `/mcp` as on `/v1/graphql`.)
 #[test]
 fn mcp_answers_through_a_reverse_proxy_and_trusts_none_of_its_headers() {
     let s = Suite::new("mcp_behind_a_reverse_proxy").start();
     s.setup_v1q(&format!("{MCP}/setup.yaml"));
+    // What `tools/list` answers depends on who asks: `pets_lookup` is the
+    // user's, so a header that changed who the caller is would change it.
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(
+            "table_tools:\n  - table: { schema: public, name: pet }\n    operations:\n      - { operation: query, name: pets_lookup, description: Search pets., permissions: [user] }\n",
+        )
+        .expect("mcp.yaml parses"),
+    );
 
     let list = |headers: &[(&str, &str)]| -> (u16, Json) {
         let mut request = reqwest::blocking::Client::new()
             .post(format!("{}/mcp", s.base_url()))
             .header("Accept", "application/json, text/event-stream")
             .header("Content-Type", "application/json")
-            .header("MCP-Protocol-Version", "2025-06-18");
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .header("X-Donat-Role", "viewer");
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -935,11 +946,15 @@ fn mcp_answers_through_a_reverse_proxy_and_trusts_none_of_its_headers() {
     };
     let direct = list(&[]);
     assert_eq!(direct.0, 200, "{}", direct.1);
+    assert_eq!(direct.1["result"]["tools"], json!([]), "{}", direct.1);
 
     for (proxy, headers) in [
         (
             "nginx",
             &[
+                // `proxy_set_header Connection "upgrade"` for the websocket
+                // the same host serves at /v1/graphql.
+                ("Connection", "upgrade"),
                 ("X-Real-IP", "203.0.113.7"),
                 ("X-Forwarded-For", "203.0.113.7"),
                 ("X-Forwarded-Proto", "https"),
@@ -1017,6 +1032,9 @@ fn mcp_answers_through_a_reverse_proxy_and_trusts_none_of_its_headers() {
         (
             "oauth2-proxy",
             &[
+                ("X-Forwarded-User", "user"),
+                ("X-Remote-User", "user"),
+                ("Remote-User", "user"),
                 ("X-Forwarded-User", "someone"),
                 ("X-Forwarded-Email", "someone@example.test"),
                 ("X-Auth-Request-User", "someone"),

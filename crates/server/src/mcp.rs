@@ -19,8 +19,9 @@
 //!
 //! Network admission (TLS, Host/Origin, rate limits) belongs to the reverse
 //! proxy, matching the GraphQL deployment model. The headers a proxy adds are
-//! ignored here, never refused and never trusted: who a caller is comes from
-//! its credential alone.
+//! never refused and never read here: who a caller is comes from its
+//! credential, or from an authentication hook, which is sent the request's
+//! headers on `/mcp` exactly as on `/v1/graphql`.
 
 use axum::{
     body::{Body, Bytes},
@@ -1083,9 +1084,10 @@ fn mcp_connection_headers(headers: &HeaderMap) -> Result<(), (StatusCode, i64, S
 fn mcp_post_connection_headers(headers: &HeaderMap) -> Result<(), (StatusCode, i64, String)> {
     // A reverse proxy, load balancer or mesh in front of the engine adds
     // headers of its own (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`,
-    // `CF-Connecting-IP`, `X-Forwarded-Client-Cert`, `traceparent`...). `/mcp`
-    // reads none of them, so it neither refuses nor trusts them: refusing
-    // them refused every deployment behind a proxy, which is every remote one.
+    // `CF-Connecting-IP`, `X-Forwarded-Client-Cert`, `traceparent`...) and
+    // `Connection: upgrade` where it also proxies a websocket. `/mcp` reads
+    // none of them, so it neither refuses nor trusts them: refusing them
+    // refused every deployment behind a proxy, which is every remote one.
     if let Err(msg) = mcp_protocol_version_header(headers) {
         return Err((StatusCode::BAD_REQUEST, -32602, msg));
     }
@@ -1219,7 +1221,6 @@ fn is_sensitive_mcp_connection_token(token: &str, custom_jwt_header: Option<&str
                 | "te"
                 | "trailer"
                 | "transfer-encoding"
-                | "upgrade"
         )
 }
 
@@ -7820,7 +7821,6 @@ mod tests {
             "TE",
             "Trailer",
             "Transfer-Encoding",
-            "Upgrade",
             "keep-alive, Authorization",
         ] {
             let mut headers = HeaderMap::new();
