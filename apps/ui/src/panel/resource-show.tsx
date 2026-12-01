@@ -1,5 +1,5 @@
 import { Fragment, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
 import { serializeResourceState, useApp, useList, useOne, useVisibilityCtx } from '@refinest/react';
 import { ChevronRightIcon, DatabaseIcon, EllipsisIcon, FileQuestionIcon, InboxIcon, PencilIcon, PlusIcon } from 'lucide-react';
@@ -77,7 +77,19 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const query = useOne(resource, { id });
   const single = singularLabel(def, resource);
   const listHref = hrefFor(app.registry, resource, { action: 'list' });
-  const [tab, setTab] = useState('overview');
+  // The open tab is in the address (`?tab=`), so the sidebar can link to one.
+  const [search, setSearch] = useSearchParams();
+  const tab = search.get('tab') || 'overview';
+  const setTab = (value: string) =>
+    setSearch(
+      (current) => {
+        const next = new URLSearchParams(current);
+        if (value === 'overview') next.delete('tab');
+        else next.set('tab', value);
+        return next;
+      },
+      { replace: true },
+    );
   // On a phone the tabs scroll sideways: the open one is brought into view,
   // and the strip starts on a whole tab — never on the tail of a cut one.
   const tabStrip = useRef<HTMLDivElement>(null);
@@ -455,7 +467,7 @@ interface Related {
 }
 
 /** Every resource with a relation field pointing at `resource`. */
-function relatedResources(defs: readonly ResourceDef[], resource: string): Related[] {
+export function relatedResources(defs: readonly ResourceDef[], resource: string): Related[] {
   const out: Related[] = [];
   for (const other of defs) {
     const via = fieldsOf(other).find((field) => field.kind === 'relation' && field.to === resource);

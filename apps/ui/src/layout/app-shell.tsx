@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { useApp, useDataRuntime } from '@refinest/react';
+import { useApp } from '@refinest/react';
 import {
   CheckIcon,
   ChevronsUpDownIcon,
@@ -9,7 +9,6 @@ import {
   MailIcon,
   MonitorIcon,
   MoonIcon,
-  RefreshCwIcon,
   Settings2Icon,
   ServerIcon,
   ShieldXIcon,
@@ -20,8 +19,6 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -59,10 +56,11 @@ import { OnboardYourAgent } from '../panel/assistant-onboarding';
 import { DonatMark, PRODUCT_NAME } from '../components/brand';
 import { useReadableResources } from '../panel/readable';
 import { pluralLabel } from '../panel/resource-meta';
-import { RefreshProvider, useRefreshBus } from '../panel/refresh';
+import { RefreshProvider } from '../panel/refresh';
 import { LoadingState } from '../panel/states';
 import { useStand } from '../stands/stand-context';
 import { AppBreadcrumbs } from './app-breadcrumbs';
+import { ContextNav, ContextSwitcher, useContextResource } from './context-nav';
 import { RESOURCE_ICON_NAMES, isResourceIconName } from './resource-icons';
 import { readTheme, saveTheme, type ThemeChoice } from './theme';
 
@@ -145,8 +143,10 @@ function StandSwitcher(): React.ReactElement | null {
  * gives this role, or nothing for a role it gives none.
  */
 function ResourceNav(): React.ReactElement {
+  const context = useContextResource();
   return (
     <>
+      {context ? <ContextNav resource={context} /> : null}
       <DataNav />
       <AgentNav />
       <WorkspaceNav />
@@ -219,8 +219,10 @@ function DataNav(): React.ReactElement | null {
   }
   const groups = new Map<string, ReturnType<typeof app.registry.list>>();
   for (const def of app.registry.list()) {
-    // A resource read only from the records it points at has no entry of its own.
-    if (!readable.includes(def.name) || navOf(def.name) === false) continue;
+    // A resource read only from the records it points at has no entry of its
+    // own, and the context's list is the switcher at the top.
+    const declared = stand.resources.find((entry) => entry.name === def.name);
+    if (!readable.includes(def.name) || navOf(def.name) === false || declared?.context) continue;
     const label = groupOf(def.name);
     groups.set(label, [...(groups.get(label) ?? []), def]);
   }
@@ -348,41 +350,6 @@ function UserMenu({
 }
 
 /**
- * Refreshes what the screen shows: every live data-runtime query (the record
- * lists) and every loader registered with the refresh bus (the agent and
- * settings screens). It spins while any of them is fetching.
- */
-function RefreshButton(): React.ReactElement {
-  const runtime = useDataRuntime();
-  const bus = useRefreshBus();
-  const [refreshing, setRefreshing] = useState(false);
-  return (
-    <Button
-      type="button"
-      size="icon-sm"
-      variant="ghost"
-      aria-label="Refresh"
-      data-testid="refresh"
-      aria-busy={refreshing || bus.busy || undefined}
-      disabled={refreshing}
-      onClick={async () => {
-        setRefreshing(true);
-        try {
-          bus.refreshAll();
-          await runtime.queryClient.invalidateQueries({
-            predicate: (q) => q.queryKey[0] === 'refinest-data' && q.queryKey[1] === 1,
-          });
-        } finally {
-          setRefreshing(false);
-        }
-      }}
-    >
-      <RefreshCwIcon className={refreshing || bus.busy ? 'animate-spin' : undefined} />
-    </Button>
-  );
-}
-
-/**
  * A signed-in account this panel's role was not granted to: a refusal, drawn
  * as every screen outside the shell is — AuthCard, through AuthOutcome (the
  * sign-in block's frame with sign-in-11's icon chip) — with one way on, a
@@ -437,16 +404,15 @@ function WrongRole({
 /**
  * The shell: app-shell-4 — the "Donat" Sidebar (stand, resources, the
  * agent and settings screens, the signed-in person) and a header with
- * breadcrumbs, "Onboard your agent", the active role and Refresh — and the
- * auth guard.
+ * breadcrumbs and "Onboard your agent" — and the auth guard.
  *
- * The header shows the active role because it is the only thing that decides
- * what this panel can do. There is no admin role in this engine — the panel is
- * that role and nothing more — so naming it in the chrome is honest rather
- * than decorative.
+ * The active role is still the only thing that decides what this panel can
+ * do (there is no admin role in this engine); it is said on the person's
+ * account page and in the stand switcher, not in the header.
  */
 export default function AppShell({ children }: { children: ReactNode }): React.ReactElement {
   const auth = useAuth();
+  const context = useContextResource();
   const { stand } = useStand();
   const location = useLocation();
   const [checked, setChecked] = useState(false);
@@ -522,9 +488,7 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
     <RefreshProvider>
       <SidebarProvider>
         <Sidebar collapsible="icon" variant="inset">
-          <SidebarHeader>
-            <Brand />
-          </SidebarHeader>
+          <SidebarHeader>{context ? <ContextSwitcher resource={context} /> : <Brand />}</SidebarHeader>
           <SidebarContent>
             <StandSwitcher />
             <ResourceNav />
@@ -544,9 +508,10 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
             <div className="min-w-0 flex-1">
               <AppBreadcrumbs />
             </div>
+            {/* No role badge and no refresh button: the role is on the
+                person's account page, and every screen reads again when it
+                is opened. */}
             <OnboardYourAgent />
-            <Badge variant="outline">role: {role || '—'}</Badge>
-            <RefreshButton />
           </header>
           {/* `min-w-0`: a screen never widens the window past its slot — a word
               too long to wrap (an address in a title) is cut or scrolls

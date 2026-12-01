@@ -52,6 +52,12 @@ export interface DeclaredResourceConfig {
   group?: string;
   /** The sidebar entry's icon, one of `layout/resource-icons.ts`'s names. */
   icon?: string;
+  /**
+   * The records everything else is about (a console's organizations): one is
+   * chosen at the top of the sidebar, and the resources that point at it are
+   * the sidebar's entries for that one record. At most one per stand.
+   */
+  context?: boolean;
   /** The list's columns; the first three fields when absent. */
   list?: string[];
   /** One sentence under the list's title. */
@@ -216,6 +222,9 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
       return `${c.name}: ${wanted} is written and never read, so it cannot be shown`;
     }
   }
+  if (c.context !== undefined && typeof c.context !== 'boolean') {
+    return `${c.name}: context is true or false`;
+  }
   if (c.icon !== undefined && !isResourceIconName(c.icon)) {
     return `${c.name}: there is no icon called ${String(c.icon)}`;
   }
@@ -261,6 +270,7 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
     name: config.name,
     ...(config.nav === false ? { nav: false as const } : config.group ? { nav: config.group } : {}),
     ...(config.icon ? { icon: config.icon } : {}),
+    ...(config.context ? { context: true } : {}),
     mapping: {
       table: config.table,
       // A key that is not `id` is selected twice, as `people.ts` does: the

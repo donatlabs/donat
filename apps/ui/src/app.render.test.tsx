@@ -143,10 +143,10 @@ describe('the panel', () => {
     expect(screen.getAllByText(/Users/i).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/Back office/i).length).toBeGreaterThan(0);
 
-    // The active role is named in the chrome, because it is the only thing
-    // that decides what this panel can do — and it is the stand's role, not a
-    // global one.
-    expect(screen.getByText('role: support')).toBeDefined();
+    // The header names no role and has no refresh button: the role is on the
+    // account page, and a screen reads again when it is opened.
+    expect(screen.queryByText(/^role:/)).toBeNull();
+    expect(screen.queryByTestId('refresh')).toBeNull();
 
     // The first call establishes who the caller is; the data plane is only
     // asked afterwards, and asked as the stand's role.
@@ -159,7 +159,7 @@ describe('the panel', () => {
     expect(dataCalls[0]?.[1]?.credentials).toBe('include');
   });
 
-  it('says where a settings screen is, and its Refresh reads the screen again', async () => {
+  it('says where a settings screen is', async () => {
     window.history.pushState({}, '', '/settings/provisioning');
     vi.stubGlobal('fetch', engineStub());
     render(<App />);
@@ -177,8 +177,6 @@ describe('the panel', () => {
         String(call[0]).includes('/scim/v2/ServiceProviderConfig'),
       ).length;
     await waitFor(() => expect(reads()).toBe(1));
-    fireEvent.click(screen.getByTestId('refresh'));
-    await waitFor(() => expect(reads()).toBe(2));
 
     // The sidebar says which screen is this one, to assistive technology too
     // (`isActive` alone only styles it), and says it of that one only.
@@ -201,12 +199,6 @@ describe('the panel', () => {
 
     getAllByText(/Back office/i)[0].click();
 
-    await waitFor(
-      () => {
-        expect(screen.getByText('role: operator')).toBeDefined();
-      },
-      { timeout: 5000 },
-    );
     // The other deployment's people are what the screen shows now.
     await waitFor(() => expect(screen.getAllByText('Morgan').length).toBeGreaterThan(0));
 
@@ -837,8 +829,8 @@ describe('the panel', () => {
       await waitFor(() =>
         expect(screen.getByTestId('account-email').textContent).toBe('olive@example.test'),
       );
-      // The shell is around it: the sidebar is there, and so is the role.
-      expect(screen.getByText('role: support')).toBeDefined();
+      // The shell is around it, and the role is said here, not in the header.
+      expect(screen.getByTestId('account').textContent).toContain('support');
       expect(screen.getByTestId('account-change-password')).toBeDefined();
     });
   });
