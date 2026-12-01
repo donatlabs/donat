@@ -434,3 +434,17 @@ bytes, so `context:` and `metrics:` together with the longest
 `context.instructions` was not lowered for deployments that publish both, and
 a client that cuts instructions at 2,000 bytes cuts the end of the
 deployment's own text there.
+
+## Amendment, 2026-12-01: a deployment may describe no table
+
+`context.data: false` keeps the rules, worked examples and skills, and makes
+`describe_schema` and `get_context` describe no table, column or relationship
+(an empty schema, served whole). It is for a deployment whose published tools
+are the whole contract and whose tables are its own workings, not its
+callers' data: the hosted cloud's console, where listing `organization`,
+`org_secret` or `provision_job` told a customer's agent how the control plane
+is built and helped it do nothing. What the role's tools reach is still worked
+out, so examples and rules are proven against it exactly as before; the tools
+stay listed, so a client that follows the `initialize` workflow is told there
+is nothing to describe rather than refused. The panel shows no Data view for
+such a deployment. Default `true`: every existing `mcp.yaml` is unchanged.

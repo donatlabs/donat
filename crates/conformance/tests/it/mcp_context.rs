@@ -1291,6 +1291,66 @@ fn context_tools_are_absent_without_a_context_section() {
     );
 }
 
+#[test]
+fn a_deployment_whose_tools_are_the_contract_describes_no_table() {
+    // The served deployment with `data: false` under `context:`: a hosted
+    // console's tables are its own workings, not its callers' data.
+    let s = Suite::new("mcp_context_without_data").start();
+    s.setup_v1q(&format!("{CONTEXT}/setup.yaml"));
+    let without_data = SERVED_MCP.replace(
+        "context:\n  permissions: [user, viewer]\n",
+        "context:\n  permissions: [user, viewer]\n  data: false\n",
+    );
+    assert_ne!(
+        without_data, SERVED_MCP,
+        "the served mcp.yaml names its context roles"
+    );
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&without_data).expect("mcp.yaml parses"),
+    );
+    for (rel, text) in SERVED_KNOWLEDGE {
+        s.add_knowledge_file(rel, text);
+    }
+
+    for role in ["user", "viewer"] {
+        // No model, column or relationship: not whole, not searched.
+        assert_eq!(
+            structured(&s, role, "describe_schema", json!({})),
+            json!({ "schema": "" }),
+            "{role}"
+        );
+        assert_eq!(
+            structured(
+                &s,
+                role,
+                "get_context",
+                json!({ "question": "which pets are sold" })
+            ),
+            json!({ "strategy": "full", "schema": "" }),
+            "{role}"
+        );
+    }
+    // The rules and the worked examples are served as before, and the
+    // published tools are still listed.
+    let rules = structured(&s, "user", "get_instructions", json!({}));
+    assert!(
+        rules.to_string().contains("Pets are identified by id"),
+        "{rules}"
+    );
+    let examples = structured(&s, "user", "list_stored_queries", json!({}));
+    assert!(
+        examples.to_string().contains("Which pets have we sold?"),
+        "{examples}"
+    );
+    assert!(
+        listed_tools(&s, "user")
+            .iter()
+            .any(|tool| tool == "pets_available")
+    );
+
+    s.teardown_v1q(&format!("{CONTEXT}/teardown.yaml"));
+}
+
 /// How many tables the large deployment has. Each is described in about 1,100
 /// characters, so together they are well over what is served whole.
 const WIDE_TABLES: usize = 40;

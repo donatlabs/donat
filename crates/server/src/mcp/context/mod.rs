@@ -319,6 +319,15 @@ pub(crate) fn compile(
     }
     let examples: Vec<StoredExample> = knowledge.examples.iter().map(StoredExample::new).collect();
     for view in views.values_mut() {
+        // A deployment whose tools are the whole contract describes none of
+        // the tables behind them (`context.data: false`). What the role's
+        // tools reach is still worked out above: examples and rules are
+        // proven against it all the same.
+        if !context.data {
+            view.schema_text = String::new();
+            view.schema_items.clear();
+            view.schema_whole = true;
+        }
         view.instructions = render_instructions(view.rules(metadata));
         let role = &view.role;
         // What is asked of each answer that grows with the deployment is

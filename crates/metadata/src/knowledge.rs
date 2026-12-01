@@ -2247,6 +2247,7 @@ source: analyst, interview with the shop manager
             instructions: Some(instructions.to_string()),
             store_query: None,
             unanswered: None,
+            data: true,
         };
         assert!(validate_context(&context("Prices are in dollars."), false).is_ok());
         assert_eq!(
@@ -2335,6 +2336,7 @@ source: analyst, interview with the shop manager
             instructions: Some(instructions),
             store_query: None,
             unanswered: None,
+            data: true,
         };
         assert!(validate_context(&context(e(750)), false).is_ok());
         assert_eq!(
