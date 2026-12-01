@@ -93,7 +93,23 @@ export interface Presentation {
    * (list-2) — a feed grouped by day, for records that are events in time
    * and are read rather than worked on. `activity` needs `at`.
    */
-  layout?: 'table' | 'activity';
+  layout?: 'table' | 'activity' | 'offers';
+  /**
+   * With `layout: 'offers'` (pricing-section-1): each record is a card
+   * somebody chooses between — a plan — with its title, the `subtitle` line,
+   * `price` large, `features` as a checked list (a number is said with its
+   * label, a yes/no only when yes) and the record's actions as its button.
+   * `current` names where the person's own choice is read — the first row
+   * of `resource`, its `field` — and marks that card with `label` instead of
+   * offering it again (`current.otherwise` when there is no such row yet: a
+   * new account is on Free). `otherwise` is said on a card with no action.
+   */
+  offer?: {
+    price: string;
+    features: string[];
+    current?: { resource: string; field: string; label: string; otherwise?: string };
+    otherwise?: string;
+  };
   /** With `layout: 'activity'`: the field holding when each record happened. */
   at?: string;
   /**
@@ -217,6 +233,8 @@ export interface StandResource {
    * that card's "View all", filtered to that record.
    */
   nav?: string | false;
+  /** The sidebar entry's icon, by name (`layout/resource-icons.ts`); a table when absent. */
+  icon?: string;
   mapping: ResourceMapping;
   presentation?: Presentation;
 }

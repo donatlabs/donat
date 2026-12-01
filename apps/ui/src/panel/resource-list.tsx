@@ -1,3 +1,4 @@
+import { OffersBody } from './offers';
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
@@ -164,12 +165,15 @@ function ListScreen({ resource, presentation }: { resource: string; presentation
     : visible
   ).filter((f) => !covered.has(f.name));
   const activity = presentation.layout === 'activity' && Boolean(presentation.at);
+  const offers = presentation.layout === 'offers' && Boolean(presentation.offer);
   // Delete is the one thing this panel does to several records at once; a
   // resource the role may not delete has no selection to make.
   const bulk = canDo(def, 'delete') && !activity;
   const [doomed, setDoomed] = useState<Doomed[] | null>(null);
 
-  const body = activity ? (
+  const body = offers ? (
+    <OffersBody resource={resource} rows={list.rows as Array<Record<string, unknown>>} loading={waiting(list)} presentation={presentation} />
+  ) : activity ? (
     <ActivityBody list={list} presentation={presentation} plural={plural} resource={resource} />
   ) : (
     <ListBody
@@ -200,17 +204,19 @@ function ListScreen({ resource, presentation }: { resource: string; presentation
           ) : null
         }
       />
-      <Toolbar
-        resource={resource}
-        list={list}
-        all={all}
-        named={named}
-        presentation={presentation}
-        columnsMenu={!activity}
-      />
-      {bulk ? <BulkBar list={list} presentation={presentation} onDelete={setDoomed} /> : null}
+      {offers ? null : (
+        <Toolbar
+          resource={resource}
+          list={list}
+          all={all}
+          named={named}
+          presentation={presentation}
+          columnsMenu={!activity}
+        />
+      )}
+      {bulk && !offers ? <BulkBar list={list} presentation={presentation} onDelete={setDoomed} /> : null}
       {body}
-      {!activity && (list.rows.length > 0 || list.pagination.page > 1) ? <ListPager list={list} bulk={bulk} /> : null}
+      {!activity && !offers && (list.rows.length > 0 || list.pagination.page > 1) ? <ListPager list={list} bulk={bulk} /> : null}
       {doomed ? (
         <DeleteRecordsDialog
           resource={resource}

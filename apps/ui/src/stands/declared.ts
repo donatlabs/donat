@@ -1,3 +1,4 @@
+import { isResourceIconName } from '../layout/resource-icons';
 import { defineResource } from '@refinest/field-types';
 import type { StandResource, StatusTone } from './types';
 
@@ -33,6 +34,24 @@ export interface DeclaredResourceConfig {
   byPk?: false;
   /** The columns, in the order the record page shows them. */
   fields: DeclaredField[];
+  /**
+   * The list as cards to choose between (pricing-section-1) instead of a
+   * table: `price` large, `features` listed, the record's actions as its
+   * button, and the person's own choice — the first row of `current.resource`,
+   * its `current.field` — marked with `current.label`.
+   */
+  offer?: {
+    price: string;
+    features: string[];
+    current?: { resource: string; field: string; label: string; otherwise?: string };
+    otherwise?: string;
+  };
+  /** The line under each record's name (an offer's card, a list's name cell). */
+  subtitle?: string;
+  /** The sidebar group it is listed under; `Data` when absent. */
+  group?: string;
+  /** The sidebar entry's icon, one of `layout/resource-icons.ts`'s names. */
+  icon?: string;
   /** The list's columns; the first three fields when absent. */
   list?: string[];
   /** One sentence under the list's title. */
@@ -160,7 +179,16 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
   if (!Array.isArray(c.fields) || c.fields.length === 0) return `${c.name}: no fields`;
   const names = new Set(c.fields.map((field) => field?.name));
   const writeOnly = new Set(c.fields.filter((field) => field?.writeOnly === true).map((field) => field.name));
-  for (const wanted of [c.displayField, ...(c.list ?? []), c.status?.field, ...(c.highlights ?? []), ...(c.related ?? [])]) {
+  for (const wanted of [
+    c.displayField,
+    c.subtitle,
+    ...(c.list ?? []),
+    c.status?.field,
+    ...(c.highlights ?? []),
+    ...(c.related ?? []),
+    c.offer?.price,
+    ...(c.offer?.features ?? []),
+  ]) {
     if (wanted !== undefined && !names.has(wanted)) return `${c.name}: ${wanted} is not one of its fields`;
   }
   // No role reads a write-only column back: a list, a title, an order or an
@@ -168,11 +196,14 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
   // (The order may name any other column, declared as a field or not.)
   for (const wanted of [
     c.displayField,
+    c.subtitle,
     ...(c.list ?? []),
     c.status?.field,
     ...(c.highlights ?? []),
     ...(c.related ?? []),
     c.defaultSort?.field,
+    c.offer?.price,
+    ...(c.offer?.features ?? []),
     ...(c.actions ?? []).flatMap((action) => [
       action?.typeField,
       action?.when?.field,
@@ -184,6 +215,12 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
     if (wanted !== undefined && writeOnly.has(wanted)) {
       return `${c.name}: ${wanted} is written and never read, so it cannot be shown`;
     }
+  }
+  if (c.icon !== undefined && !isResourceIconName(c.icon)) {
+    return `${c.name}: there is no icon called ${String(c.icon)}`;
+  }
+  if (c.offer !== undefined && (typeof c.offer.price !== 'string' || !Array.isArray(c.offer.features))) {
+    return `${c.name}: an offer names its price field and its features`;
   }
   for (const field of c.fields) {
     if (field?.to !== undefined && !earlier.includes(field.to)) {
@@ -222,7 +259,8 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
   const statusWords = (value: string): string => (Object.hasOwn(words, value) ? words[value] : value);
   return {
     name: config.name,
-    ...(config.nav === false ? { nav: false as const } : {}),
+    ...(config.nav === false ? { nav: false as const } : config.group ? { nav: config.group } : {}),
+    ...(config.icon ? { icon: config.icon } : {}),
     mapping: {
       table: config.table,
       // A key that is not `id` is selected twice, as `people.ts` does: the
@@ -243,6 +281,8 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
     },
     presentation: {
       title: displayField,
+      ...(config.subtitle ? { subtitle: config.subtitle } : {}),
+      ...(config.offer ? { layout: 'offers' as const, offer: config.offer } : {}),
       ...(config.description ? { description: config.description } : {}),
       ...(config.emptyDescription ? { emptyDescription: config.emptyDescription } : {}),
       ...(config.deleteDescription ? { deleteDescription: config.deleteDescription } : {}),
