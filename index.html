@@ -627,7 +627,7 @@ const pages = {
       title: "Where AI learns your business and gets real work done.",
       description: "Connectors tell an agent where your data lives. Donat tells it what your business means, what each person may see and what it may do, inside the assistants your people already use.",
       bullets: ["A knowledge base every assistant reads before it answers", "Your databases and metrics become tools, cut to each person", "65+ apps and your processes, with a second person where it matters", "Business logic in configuration, with no programmers"],
-      primary: ["Get started", "#/enterprise"], secondary: ["Let our agent set it up", "#/enterprise"],
+      primary: ["Get started", "#/enterprise"], secondary: ["Read the docs", L.docs],
       media: PANEL_KNOWLEDGE,
     }),
     logoSection8({ title: "Set up once in Donat. Used from the assistant each person already has.", logos: CLIENTS }),
@@ -646,10 +646,10 @@ const pages = {
     }),
 
     featureSection1({
-      tagline: "Onboarding by agent",
-      title: "Hand us your systems. Our agent builds the setup.",
-      description: "Point Donat at your database, your apps and your policy documents. An AI agent reads them, asks the people who own each process what it can’t infer, and drafts the whole setup (roles and permissions, metrics, knowledge, tools and approval rules) with a test proving every refusal. Your team reviews it in plain language. Nothing goes live until the engine says it holds.",
-      primary: ["Start onboarding", L.contact], secondary: ["How onboarding works", "#/enterprise"],
+      tagline: "Set up by your own agent",
+      title: "Say what the business needs. Your agent writes the setup.",
+      description: "Give Claude Code or Cursor Donat’s skills and describe your business in plain words. Your agent reads your database and policy documents, asks the people who own each process what it can’t infer, and drafts the whole setup (roles and permissions, metrics, knowledge, tools and approval rules) with a test proving every refusal. Your team reviews it in plain language. Nothing goes live until the engine says it holds.",
+      primary: ["Get the skills", L.skills], secondary: ["How setup works", "#/enterprise"],
       media: `<div class="card w-full gap-0 py-0 shadow-xs">
   <div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="flex items-center gap-2 font-medium">${ic("sparkles", "size-4 text-muted-foreground")}Draft setup · Acme</span><span class="badge badge-secondary">ready for review</span></div>
   <div class="flex flex-col divide-y text-sm">${[
@@ -718,7 +718,7 @@ const pages = {
       items: [
         ["Is Donat an AI model or a chatbot?", "Neither. Your people keep the assistant they already use. Donat is a layer behind it (the company’s knowledge, memory, data and rules), not another chat app to adopt."],
         ["Which assistants does it work with?", "Any client that speaks MCP: Claude, ChatGPT, Claude Code, Cursor and others. The setup is the same in each."],
-        ["Who sets it up, and who keeps it current?", "Our agent drafts the setup from your systems and short interviews with process owners; your team reviews it. After that, owners describe changes in plain words and the agent updates the configuration, checked before it goes live."],
+        ["Who sets it up, and who keeps it current?", "Your own agent. Give Claude Code or Cursor Donat’s skills, say what the business needs, and it drafts the setup for your team to review. Later, owners describe changes the same way, and the engine checks every change before it goes live."],
         ["Can one employee see another’s data or memory?", "No. Every answer is planned under the person’s own role, and a memory is recalled only for the person it was stored for."],
         ["What stops an assistant doing something costly?", "Only published tools exist, each within the person’s permissions. Your rules decide which calls wait for a second person."],
         ["Do we need developers?", "No. Process owners say what the business needs in plain words; the agent writes the setup and the engine checks it before it goes live."],
@@ -968,9 +968,9 @@ const pages = {
         { name: "Free" + RM, description: "For one person or a small team trying it out.", price: "$0", suffix: "/month", cta: ["Start free", L.contact], heading: "Includes:",
           features: ["Up to 5 people", "25,000 tool calls a month", "A Postgres database of your own: tables and migrations from day one", "Knowledge, memory, data and approvals", "Works in Claude, ChatGPT and Cursor", "Help from the community"] },
         { name: "Standard" + RM, badge: "Coming soon", highlighted: true, description: "For teams putting assistants to work every day.", price: "$15", suffix: "/seat a month", cta: ["Join the waitlist", L.contact], heading: "Everything in Free, plus:",
-          features: ["As many people as you need", "25,000 tool calls per seat, pooled", "Then $0.002 per call", "Nightly backups of your database", "Connect your existing database too", "Your company login and roles", "Our agent drafts your first setup", "Support by email"] },
+          features: ["As many people as you need", "25,000 tool calls per seat, pooled", "Then $0.002 per call", "Nightly backups of your database", "Connect your existing database too", "Your company login and roles", "Support by email"] },
         { name: "Enterprise", description: "For companies rolling assistants out to everyone.", price: "Custom", suffix: "", cta: ["Talk to us", L.contact], heading: "Everything in Standard, plus:",
-          features: ["Self-hosted, in your cloud or ours", "Users and groups from your directory", "Call volumes sized to you", "Help through your security and procurement review", "An SLA and a named engineer" + RM, "Onboarding interviews by our agent" + RM] },
+          features: ["Self-hosted, in your cloud or ours", "Users and groups from your directory", "Call volumes sized to you", "Help through your security and procurement review", "An SLA and a named engineer" + RM] },
       ] }),
     comparisonSection2({
       tagline: "Compare plans", title: "Every plan, side by side.", description: "The same engine everywhere. Plans differ in size, in who runs it and in who stands behind it.",
@@ -987,7 +987,7 @@ const pages = {
         ["Actions, workflows and approvals", true, true, true],
         ["Journal of every call", true, true, true],
         ["Company login and roles", false, true, true],
-        ["Setup drafted by our agent", false, true, true],
+        ["Setup written by your own agent", true, true, true],
         ["Users and groups from your directory", false, false, true],
         ["Self-hosted or in your cloud", false, false, true],
         ["Support", "community", "email", "SLA"],
@@ -1008,10 +1008,10 @@ const pages = {
 
   "#/enterprise": () => [
     heroSection6({ tagline: "Enterprise", title: "One setup for the whole company.", description: "Connect your company login, map your roles, publish one address. Each employee connects the assistant they already use, and gets exactly their role’s setup.", cta: ["Talk to us", L.contact] }),
-    featureSection24({ tagline: "How setup works", title: "You hand over access. We do the setup.", description: "Nobody on your side writes configuration. The agent drafts it, your people review it, the engine refuses anything that doesn’t hold.",
-      steps: [["Hand over access", "Read access to your database, the apps you use and your policy documents, plus your company login.", "Day one"], ["Agent drafts the setup", "Roles, permissions, metrics, knowledge, tools and approval rules, with a test for every refusal. It asks process owners what it can’t infer.", "First week"], ["Review and pilot", "Your team reads the draft in plain language; one team connects and tries it.", "Two weeks"], ["Roll out", "Share one address. Every new hire gets their role’s setup on first sign-in.", "Ongoing"]],
+    featureSection24({ tagline: "How setup works", title: "Your agent writes it. The engine checks it.", description: "Nobody writes code. Your own agent drafts the setup with Donat’s skills, your people review it, and the engine refuses anything that doesn’t hold.",
+      steps: [["Give your agent the skills", "Add Donat’s skills to Claude Code or Cursor and point it at your database, your apps and your policy documents.", "Day one"], ["Describe the business", "Say what each team needs in plain words. The agent drafts roles, permissions, metrics, knowledge, tools and approval rules, with a test for every refusal, and asks what it can’t infer.", "First week"], ["Review and pilot", "Your team reads the draft in plain language; one team connects and tries it.", "Two weeks"], ["Roll out", "Share one address. Every new hire gets their role’s setup on first sign-in.", "Ongoing"]],
       primary: ["Talk to us", L.contact], secondary: ["Read the docs", L.docs] }),
-    featureSection1({ tagline: "What the agent hands you", title: "A complete draft, not a blank page.", description: "The draft reads as the sentences it came from: “support may refund orders under $500”, “a customer sees only their own orders”. Every permission has a test proving what it refuses, and anything the agent could not declare is listed as an open question, never improvised.", primary: ["Start onboarding", L.contact], media: `<div class="card w-full gap-0 py-0 shadow-xs">
+    featureSection1({ tagline: "What your agent hands you", title: "A complete draft, not a blank page.", description: "The draft reads as the sentences it came from: “support may refund orders under $500”, “a customer sees only their own orders”. Every permission has a test proving what it refuses, and anything the agent could not declare is listed as an open question, never improvised.", primary: ["Get the skills", L.skills], media: `<div class="card w-full gap-0 py-0 shadow-xs">
   <div class="flex items-center justify-between border-b px-4 py-2.5 text-sm"><span class="flex items-center gap-2 font-medium">${ic("sparkles", "size-4 text-muted-foreground")}Draft setup · Acme</span><span class="badge badge-secondary">ready for review</span></div>
   <div class="flex flex-col divide-y text-sm">${[
     ["users", "Roles proposed", "Support · Sales · Finance · Manager"],
