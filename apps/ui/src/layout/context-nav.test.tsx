@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { BrowserRouter, useLocation } from 'react-router';
 import { AppRoutes } from '../app';
@@ -173,6 +173,19 @@ describe('a stand about one record at a time', () => {
     expect(screen.queryByRole('columnheader', { name: /organization/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /stop showing only those for this organization/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /^reset/i })).toBeNull();
+  });
+
+  it('makes a section’s new row inside the chosen organization, and closes back to that section', async () => {
+    window.localStorage.setItem('donat.context.console', ORGANIZATIONS[1].id);
+    mount('/releases/create');
+    const dialog = await screen.findByTestId('pageCreate', undefined, { timeout: 5000 });
+    fireEvent.click(within(dialog).getByRole('button', { name: /cancel/i }));
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toMatch(/^\/releases\?/));
+    const href = new URL(screen.getByTestId('where').textContent!, 'http://panel.test');
+    const state = href.searchParams.get('releases.filters')!;
+    expect(JSON.parse(atob(state.replace(/-/g, '+').replace(/_/g, '/'))).filters).toEqual([
+      { field: 'organization_id', op: 'eq', value: ORGANIZATIONS[1].id },
+    ]);
   });
 
   it('opens on the one last chosen in this browser', async () => {

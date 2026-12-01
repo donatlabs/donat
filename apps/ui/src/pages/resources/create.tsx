@@ -5,6 +5,7 @@ import { createDialog } from '../../panel/actions';
 import { usePresentation } from '../../panel/presentation';
 import { RecordFormDialog } from '../../panel/record-dialog';
 import { ResourceList } from '../../panel/resource-list';
+import { useSectionScope } from '../../layout/context-nav';
 
 /**
  * Creating a record: the create dialog (dialog-1) over the resource's list.
@@ -24,7 +25,10 @@ export function ResourceCreateBody({ resource }: { resource: string }): React.Re
   const navigate = useNavigate();
   const app = useApp();
   const presentation = usePresentation(resource);
-  const listHref = hrefFor(app.registry, resource, { action: 'list' });
+  // A section of the record the stand is about (a console's organization's
+  // draft) is made in that record, and its form closes back to that section.
+  const scope = useSectionScope(resource);
+  const listHref = scope?.href ?? hrefFor(app.registry, resource, { action: 'list' });
   const onClose = () => navigate(listHref);
   const onDone = ({ id, shown }: { id: string; shown?: boolean }) =>
     navigate(shown ? listHref : hrefFor(app.registry, resource, { action: 'show', id }));
@@ -35,7 +39,14 @@ export function ResourceCreateBody({ resource }: { resource: string }): React.Re
       {Own ? (
         <Own open onClose={onClose} onDone={onDone} />
       ) : (
-        <RecordFormDialog resource={resource} mode="create" open onClose={onClose} onDone={onDone} />
+        <RecordFormDialog
+          resource={resource}
+          mode="create"
+          open
+          onClose={onClose}
+          onDone={onDone}
+          {...(scope ? { defaults: { [scope.field]: scope.id } } : {})}
+        />
       )}
     </>
   );

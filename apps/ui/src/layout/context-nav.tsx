@@ -69,7 +69,11 @@ interface Choice {
 }
 
 /** The context's records, and which one is chosen. */
-export function useContextChoice(resource: StandResource): {
+export function useContextChoice(
+  resource: StandResource,
+  /** `false` asks the engine nothing: a hook that has no context to choose in. */
+  enabled = true,
+): {
   loading: boolean;
   choices: Choice[];
   current?: Choice;
@@ -81,7 +85,7 @@ export function useContextChoice(resource: StandResource): {
   const name = resource.name;
   const def = app.registry.get(name);
   const base = (def?.basePath ?? `/${name}`).replace(/\/$/, '');
-  const list = useList(name, { pagination: { kind: 'offset', page: 1, pageSize: 50 } } as never);
+  const list = useList(name, { pagination: { kind: 'offset', page: 1, pageSize: 50 }, enabled } as never);
   const rows = ((list.data?.data ?? []) as Record<string, unknown>[]).filter((row) => row.id !== undefined && row.id !== null);
   const choices = rows.map((row) => {
     const { title, subtitle } = recordTitles(row, def, resource.presentation ?? {});
@@ -96,6 +100,30 @@ export function useContextChoice(resource: StandResource): {
   // opened the list instead of the organization wherever nothing else had
   // asked for it first (a phone, whose sidebar is not drawn until opened).
   return { loading: list.isPending, choices, current, base };
+}
+
+/**
+ * Where `resource` sits inside the chosen record, when it is one of that
+ * record's sections: the relation that points at it, the chosen record, and
+ * the section's page — what a new row of it is made in, and where closing
+ * its form goes back to. `undefined` outside a context stand, for a resource
+ * that is not a section, and until the chosen record is known.
+ */
+export function useSectionScope(resource: string): { field: string; id: string; href: string } | undefined {
+  const app = useApp();
+  const context = useContextResource();
+  const section = context
+    ? relatedResources(app.registry.list(), context.name).find(({ def }) => def.name === resource)
+    : undefined;
+  const choice = useContextChoice(context ?? ({ name: resource } as StandResource), Boolean(section));
+  if (!context || !section || !choice.current) return undefined;
+  const via = section.via;
+  const list = hrefFor(app.registry, resource, { action: 'list' });
+  return {
+    field: via,
+    id: choice.current.id,
+    href: filteredListHref(list, resource, { field: via, op: 'eq', value: choice.current.id }),
+  };
 }
 
 /** The sidebar's header: the chosen record, and the others to switch to. */
