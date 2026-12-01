@@ -192,7 +192,9 @@ function WorkspaceNav(): React.ReactElement {
  * opened. Grouped by the label each resource declares (`nav`), in the order
  * the groups first appear — an application's own tables under Data, the
  * engine's people under Access — and a group none of whose tables the role
- * reads is not drawn at all. Skeleton rows while the schema is read.
+ * reads is not drawn at all. One entry alone needs no heading over it (the
+ * console's Organizations): the label sorts entries, and there is nothing to
+ * sort. Skeleton rows while the schema is read.
  */
 function DataNav(): React.ReactElement | null {
   const app = useApp();
@@ -230,7 +232,7 @@ function DataNav(): React.ReactElement | null {
     <>
       {[...groups].map(([group, defs]) => (
         <SidebarGroup key={group} data-testid={`nav-${group.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
-          <SidebarGroupLabel>{group}</SidebarGroupLabel>
+          {groups.size > 1 || defs.length > 1 ? <SidebarGroupLabel>{group}</SidebarGroupLabel> : null}
           <SidebarGroupContent>
             <SidebarMenu>
               {defs.map((def) => {
