@@ -4043,6 +4043,7 @@ mod tests {
             "auth_login",
             "column_masks",
             "commands",
+            "config_store",
             "connector_person_accounts",
             "connectors",
             "cron_triggers",
