@@ -1,3 +1,4 @@
+import { isResourceIconName } from '../layout/resource-icons';
 import { defineResource } from '@refinest/field-types';
 import type { StandResource, StatusTone } from './types';
 
@@ -49,6 +50,8 @@ export interface DeclaredResourceConfig {
   subtitle?: string;
   /** The sidebar group it is listed under; `Data` when absent. */
   group?: string;
+  /** The sidebar entry's icon, one of `layout/resource-icons.ts`'s names. */
+  icon?: string;
   /** The list's columns; the first three fields when absent. */
   list?: string[];
   /** One sentence under the list's title. */
@@ -213,6 +216,9 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
       return `${c.name}: ${wanted} is written and never read, so it cannot be shown`;
     }
   }
+  if (c.icon !== undefined && !isResourceIconName(c.icon)) {
+    return `${c.name}: there is no icon called ${String(c.icon)}`;
+  }
   if (c.offer !== undefined && (typeof c.offer.price !== 'string' || !Array.isArray(c.offer.features))) {
     return `${c.name}: an offer names its price field and its features`;
   }
@@ -254,6 +260,7 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
   return {
     name: config.name,
     ...(config.nav === false ? { nav: false as const } : config.group ? { nav: config.group } : {}),
+    ...(config.icon ? { icon: config.icon } : {}),
     mapping: {
       table: config.table,
       // A key that is not `id` is selected twice, as `people.ts` does: the

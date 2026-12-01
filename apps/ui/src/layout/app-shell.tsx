@@ -63,6 +63,7 @@ import { RefreshProvider, useRefreshBus } from '../panel/refresh';
 import { LoadingState } from '../panel/states';
 import { useStand } from '../stands/stand-context';
 import { AppBreadcrumbs } from './app-breadcrumbs';
+import { RESOURCE_ICON_NAMES, isResourceIconName } from './resource-icons';
 import { readTheme, saveTheme, type ThemeChoice } from './theme';
 
 /** The icon a resource's sidebar entry carries; a table for one it does not know. */
@@ -235,7 +236,11 @@ function DataNav(): React.ReactElement | null {
               {defs.map((def) => {
                 const href = (def.basePath ?? `/${def.name}`).replace(/\/$/, '');
                 const label = pluralLabel(def, def.name);
-                const Icon = RESOURCE_ICONS[def.name] ?? TableIcon;
+                const declared = stand.resources.find((entry) => entry.name === def.name)?.icon;
+                const Icon =
+                  (isResourceIconName(declared) ? RESOURCE_ICON_NAMES[declared] : undefined) ??
+                  RESOURCE_ICONS[def.name] ??
+                  TableIcon;
                 const active = pathname === href || pathname.startsWith(`${href}/`);
                 return (
                   <SidebarMenuItem key={def.name}>

@@ -181,3 +181,12 @@ legible; the border and the badge say it).
 A declared resource may also name its sidebar `group`; the shell already
 groups by first appearance, so a console of eighteen tables reads as
 Organizations, Releases and Billing instead of one "Data" list.
+
+A declared resource may also name its `icon`, from a closed set the panel
+draws (`layout/resource-icons.ts`; an unknown name refuses the declaration).
+It marks the sidebar entry and the record page's header, where every record
+had carried the same database glyph. With `nav: false` on the resources
+that only make sense inside one record — and the record page already giving
+each a tab — a stand's sidebar can be a handful of entries rather than one
+per table: the hosted console's is Organizations, with everything about an
+organization as its tabs.

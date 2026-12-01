@@ -40,4 +40,10 @@ describe('an offer card', () => {
     expect(declaredResourceProblem({ ...base, offer: { price: 'price_label', features: ['secret'] } })).toContain('written and never read');
     expect(declaredResourceProblem({ ...base, offer: { features: [] } })).toContain('names its price field');
   });
+
+  it('names a sidebar icon from the panel\'s own set, and nothing else', () => {
+    const base = { name: 'orgs', table: 'organization', label: { single: 'Org', plural: 'Orgs' }, fields: [{ name: 'name', label: 'Name' }] };
+    expect(declaredResourceProblem({ ...base, icon: 'building' })).toBeNull();
+    expect(declaredResourceProblem({ ...base, icon: 'rocket-ship' })).toContain('there is no icon called rocket-ship');
+  });
 });

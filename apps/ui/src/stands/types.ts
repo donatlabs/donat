@@ -233,6 +233,8 @@ export interface StandResource {
    * that card's "View all", filtered to that record.
    */
   nav?: string | false;
+  /** The sidebar entry's icon, by name (`layout/resource-icons.ts`); a table when absent. */
+  icon?: string;
   mapping: ResourceMapping;
   presentation?: Presentation;
 }
