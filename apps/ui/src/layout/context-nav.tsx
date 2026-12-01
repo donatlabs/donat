@@ -90,7 +90,11 @@ export function useContextChoice(resource: StandResource): {
   const wanted = onPage ?? remembered(stand.id);
   const current = choices.find((choice) => choice.id === wanted) ?? choices[0];
   if (current && onPage === current.id) remember(stand.id, current.id);
-  return { loading: list.isLoading, choices, current, base };
+  // Not loaded yet is loading, whether or not the request has started: a
+  // list that has not been asked for has no rows, and landing on "none" then
+  // opened the list instead of the organization wherever nothing else had
+  // asked for it first (a phone, whose sidebar is not drawn until opened).
+  return { loading: list.isPending, choices, current, base };
 }
 
 /** The sidebar's header: the chosen record, and the others to switch to. */
