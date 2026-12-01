@@ -332,6 +332,8 @@ pub fn create_table(
     name: &str,
     columns: &[donat_metadata::DeclaredColumn],
     primary_key: &[String],
+    unique: &[Vec<String>],
+    indexes: &[Vec<String>],
 ) -> Result<Vec<Edit>, String> {
     if columns.is_empty() {
         return Err("declare at least one column".to_string());
@@ -340,11 +342,13 @@ pub fn create_table(
         .iter()
         .map(checked_column)
         .collect::<Result<Vec<_>, _>>()?;
-    for key in primary_key {
+    for key in primary_key
+        .iter()
+        .chain(unique.iter().flatten())
+        .chain(indexes.iter().flatten())
+    {
         if !columns.iter().any(|column| &column.name == key) {
-            return Err(format!(
-                "primary key column `{key}` is not one of the columns"
-            ));
+            return Err(format!("`{key}` is not one of the columns"));
         }
     }
     if declared(documents, source)?
@@ -363,10 +367,30 @@ pub fn create_table(
     let mut entry = parse(&file.path, &file.after)?;
     if let Some(mapping) = entry.as_mapping_mut() {
         mapping.insert("columns".into(), Value::Sequence(declared_columns));
+        let names =
+            |list: &[String]| Value::Sequence(list.iter().map(|c| c.as_str().into()).collect());
         if !primary_key.is_empty() {
+            mapping.insert("primary_key".into(), names(primary_key));
+        }
+        if !unique.is_empty() {
             mapping.insert(
-                "primary_key".into(),
-                Value::Sequence(primary_key.iter().map(|key| key.as_str().into()).collect()),
+                "unique".into(),
+                Value::Sequence(unique.iter().map(|set| names(set)).collect()),
+            );
+        }
+        if !indexes.is_empty() {
+            mapping.insert(
+                "indexes".into(),
+                Value::Sequence(
+                    indexes
+                        .iter()
+                        .map(|columns| {
+                            let mut index = Mapping::new();
+                            index.insert("columns".into(), names(columns));
+                            Value::Mapping(index)
+                        })
+                        .collect(),
+                ),
             );
         }
     }
@@ -433,6 +457,80 @@ pub fn add_column(
         }
         None => columns.push(value),
     }
+    let after = render(&document);
+    Ok(vec![Edit {
+        path: at.path.clone(),
+        before: Some(before),
+        after,
+    }])
+}
+
+/// Add an index on `columns` of a table the configuration owns; the same
+/// index declared again changes nothing.
+pub fn add_index(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    table: &str,
+    columns: &[String],
+) -> Result<Vec<Edit>, String> {
+    let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+    if columns.is_empty() {
+        return Err("name the columns the index is on".to_string());
+    }
+    if !documents.contains_key(&tables_path(source)) {
+        return Err(unknown_source(documents, source));
+    }
+    let tables = declared(documents, source)?;
+    let Some((_, at)) = tables.iter().find(|((s, n), _)| s == schema && n == name) else {
+        return Err(format!("source `{source}` has no table `{schema}.{name}`"));
+    };
+    let before = documents[&at.path].clone();
+    let mut document = parse(&at.path, &before)?;
+    let entry = match at.index {
+        Some(index) => &mut document[index],
+        None => &mut document,
+    };
+    let Some(entry) = entry.as_mapping_mut() else {
+        return Err(format!(
+            "`{}` does not declare the table as a mapping",
+            at.path
+        ));
+    };
+    let declared_columns: Vec<String> = match entry.get("columns") {
+        Some(Value::Sequence(declared)) => declared
+            .iter()
+            .filter_map(|column| {
+                column
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect(),
+        _ => {
+            return Err(format!(
+                "`{schema}.{name}`'s shape is the database's: the configuration tracks it and declares no columns, so it adds no index"
+            ));
+        }
+    };
+    if let Some(missing) = columns.iter().find(|c| !declared_columns.contains(c)) {
+        return Err(format!("`{schema}.{name}` declares no column `{missing}`"));
+    }
+    let mut index = Mapping::new();
+    index.insert(
+        "columns".into(),
+        Value::Sequence(columns.iter().map(|c| c.as_str().into()).collect()),
+    );
+    let index = Value::Mapping(index);
+    let indexes = entry
+        .entry("indexes".into())
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    let Some(indexes) = indexes.as_sequence_mut() else {
+        return Err(format!("`{}`: indexes is not a list", at.path));
+    };
+    if indexes.contains(&index) {
+        return Ok(Vec::new());
+    }
+    indexes.push(index);
     let after = render(&document);
     Ok(vec![Edit {
         path: at.path.clone(),
@@ -589,6 +687,8 @@ mod tests {
                 column("{ name: total, type: 'numeric(10,2)', required: true }"),
             ],
             &["id".into()],
+            &[],
+            &[],
         )
         .unwrap();
         insta::assert_snapshot!(edits[0].after);
@@ -618,6 +718,8 @@ mod tests {
                 "public",
                 "orders",
                 std::slice::from_ref(&note),
+                &[],
+                &[],
                 &[]
             )
             .unwrap_err()
@@ -630,10 +732,47 @@ mod tests {
                 "public",
                 "x",
                 &[column("{ name: a, type: money }")],
+                &[],
+                &[],
                 &[]
             )
             .unwrap_err()
             .contains("is not a type")
+        );
+    }
+
+    #[test]
+    fn an_index_is_added_once_on_declared_columns() {
+        let edits = create_table(
+            &draft(),
+            "default",
+            "public",
+            "orders",
+            &[
+                column("{ name: id, type: bigint }"),
+                column("{ name: placed, type: date }"),
+            ],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let documents = applied(draft(), &edits);
+        let added = add_index(&documents, "default", "orders", &["placed".into()]).unwrap();
+        assert!(
+            added[0].after.contains("indexes:\n- columns:\n  - placed"),
+            "{}",
+            added[0].after
+        );
+        let documents = applied(documents, &added);
+        assert_eq!(
+            add_index(&documents, "default", "orders", &["placed".into()]).unwrap(),
+            []
+        );
+        assert!(
+            add_index(&documents, "default", "orders", &["nope".into()])
+                .unwrap_err()
+                .contains("no column `nope`")
         );
     }
 

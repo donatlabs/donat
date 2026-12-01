@@ -11,7 +11,7 @@ use serde_json::{Value as Json, json};
 
 const KEY: &str = "config-editors-test-key-of-at-least-32-bytes";
 
-const TOOLS: [&str; 17] = [
+const TOOLS: [&str; 18] = [
     "config_list_documents",
     "config_read_document",
     "config_write_document",
@@ -29,6 +29,7 @@ const TOOLS: [&str; 17] = [
     "config_set_secret",
     "config_secrets",
     "config_delete_secret",
+    "config_add_index",
 ];
 
 /// A deployment serving its first release, which names `owner` its editor.

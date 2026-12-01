@@ -269,7 +269,15 @@ projects that already have them.
    NULL` — and refuses every other difference (a type change, a column made
    required, a column in the database and not declared) with the reason;
    `config_create_table` and `config_add_column` write the declaration.
-   *Not yet:* `unique`, `checks`, `indexes`, foreign keys, renames,
+   *Part 4b built (branch `feature/config-schema-keys`):* a column's
+   `unique` and `references: {table, column, on_delete: restrict | cascade |
+   set_null}`, a table's `unique: [[columns]]` and `indexes: [{columns}]`;
+   the applier adds the keys it lacks in the publication's transaction (named
+   as Postgres names them, `<table>_<columns>_key` / `_fkey`; one over rows
+   that break it is refused with what Postgres said) and builds the indexes
+   `CONCURRENTLY` after it (one that fails to build is dropped and said; the
+   release stays applied); `config_add_index`, and `unique` / `indexes` on
+   `config_create_table`. *Not yet:* `checks`, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or
    columns that the serving release does not read. Every check that does not

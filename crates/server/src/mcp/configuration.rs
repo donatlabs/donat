@@ -33,8 +33,9 @@ pub(crate) const ADD_COLUMN: &str = "config_add_column";
 pub(crate) const SET_SECRET: &str = "config_set_secret";
 pub(crate) const SECRETS: &str = "config_secrets";
 pub(crate) const DELETE_SECRET: &str = "config_delete_secret";
+pub(crate) const ADD_INDEX: &str = "config_add_index";
 
-const NAMES: [&str; 17] = [
+const NAMES: [&str; 18] = [
     LIST,
     READ,
     WRITE,
@@ -52,6 +53,7 @@ const NAMES: [&str; 17] = [
     SET_SECRET,
     SECRETS,
     DELETE_SECRET,
+    ADD_INDEX,
 ];
 
 /// The tools, for a role the current release names as an editor; none for
@@ -215,7 +217,9 @@ fn defs() -> Vec<Json> {
                     "schema": { "type": "string", "description": "Usually `public`." },
                     "name": { "type": "string", "description": "Lower-case letters, digits and `_`." },
                     "columns": { "type": "array", "minItems": 1, "items": column_schema() },
-                    "primary_key": { "type": "array", "items": { "type": "string" } }
+                    "primary_key": { "type": "array", "items": { "type": "string" } },
+                    "unique": { "type": "array", "description": "Sets of columns no two rows share.", "items": { "type": "array", "items": { "type": "string" } } },
+                    "indexes": { "type": "array", "description": "The column lists the table is looked up by; each becomes an index.", "items": { "type": "array", "items": { "type": "string" } } }
                 },
                 "required": ["source", "schema", "name", "columns"],
                 "additionalProperties": false
@@ -271,7 +275,27 @@ fn defs() -> Vec<Json> {
                 "additionalProperties": false
             },
         }),
+        add_index_def(),
     ]
+}
+
+fn add_index_def() -> Json {
+    json!({
+        "name": ADD_INDEX,
+        "title": "Add an index",
+        "annotations": { "title": "Add an index", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+        "description": "Add an index to a table the configuration created, in the draft, for a lookup it is read by often (a column people filter or sort on). The applier builds it without blocking reads or writes when the draft is published. Returns {\"edits\": [...]}.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": { "type": "string" },
+                "table": { "type": "string", "description": "`schema.name`, or a name in `public`." },
+                "columns": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            },
+            "required": ["source", "table", "columns"],
+            "additionalProperties": false
+        },
+    })
 }
 
 fn column_schema() -> Json {
@@ -282,7 +306,19 @@ fn column_schema() -> Json {
             "type": { "type": "string" },
             "required": { "type": "boolean" },
             "default": {},
-            "generated": { "type": "string", "enum": ["identity"] }
+            "generated": { "type": "string", "enum": ["identity"] },
+            "unique": { "type": "boolean", "description": "No two rows share a value." },
+            "references": {
+                "type": "object",
+                "description": "The value is a row of another table: {table, column, on_delete: restrict | cascade | set_null}.",
+                "properties": {
+                    "table": { "type": "string" },
+                    "column": { "type": "string" },
+                    "on_delete": { "type": "string", "enum": ["restrict", "cascade", "set_null"] }
+                },
+                "required": ["table", "column"],
+                "additionalProperties": false
+            }
         },
         "required": ["name", "type"],
         "additionalProperties": false
@@ -487,8 +523,38 @@ async fn answer(
         CREATE_TABLE => {
             let args = tool_arguments(
                 params,
-                &["source", "schema", "name", "columns", "primary_key"],
+                &[
+                    "source",
+                    "schema",
+                    "name",
+                    "columns",
+                    "primary_key",
+                    "unique",
+                    "indexes",
+                ],
             )?;
+            let sets = |key: &str| -> Result<Vec<Vec<String>>, String> {
+                match args.get(key) {
+                    None | Some(Json::Null) => Ok(Vec::new()),
+                    Some(value) => value
+                        .as_array()
+                        .and_then(|sets| {
+                            sets.iter()
+                                .map(|set| {
+                                    set.as_array().and_then(|columns| {
+                                        columns
+                                            .iter()
+                                            .map(|c| c.as_str().map(str::to_string))
+                                            .collect()
+                                    })
+                                })
+                                .collect()
+                        })
+                        .ok_or_else(|| format!("'{key}' must be a list of lists of column names")),
+                }
+            };
+            let unique = sets("unique")?;
+            let indexes = sets("indexes")?;
             let (source, schema, table) = (
                 text(&args, "source")?,
                 text(&args, "schema")?,
@@ -513,7 +579,16 @@ async fn answer(
                     .ok_or("'primary_key' must be a list of column names")?,
             };
             edit(url, session, |documents| {
-                verbs::create_table(documents, source, schema, table, &columns, &primary_key)
+                verbs::create_table(
+                    documents,
+                    source,
+                    schema,
+                    table,
+                    &columns,
+                    &primary_key,
+                    &unique,
+                    &indexes,
+                )
             })
             .await
         }
@@ -568,6 +643,24 @@ async fn answer(
                 secret::let_go(variable);
             }
             Ok(json!({ "deleted": deleted }))
+        }
+        ADD_INDEX => {
+            let args = tool_arguments(params, &["source", "table", "columns"])?;
+            let (source, table) = (text(&args, "source")?, text(&args, "table")?);
+            let columns: Vec<String> = args
+                .get("columns")
+                .and_then(Json::as_array)
+                .and_then(|columns| {
+                    columns
+                        .iter()
+                        .map(|c| c.as_str().map(str::to_string))
+                        .collect()
+                })
+                .ok_or("'columns' must be a list of column names")?;
+            edit(url, session, |documents| {
+                verbs::add_index(documents, source, table, &columns)
+            })
+            .await
         }
         PUBLISH => {
             tool_arguments(params, &[])?;

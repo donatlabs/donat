@@ -1680,6 +1680,8 @@ impl Running {
                 attachments: vec![],
                 columns: Vec::new(),
                 primary_key: Vec::new(),
+                unique: Vec::new(),
+                indexes: Vec::new(),
             });
         }
         let entry = source
