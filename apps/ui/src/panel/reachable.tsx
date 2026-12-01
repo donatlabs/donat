@@ -8,6 +8,7 @@ import { Page, PageHeader } from './page';
 import { useCanRead, useReadableResources } from './readable';
 import { pluralLabel } from './resource-meta';
 import { EmptyState } from './states';
+import { ContextLanding, useContextResource } from '../layout/context-nav';
 
 /**
  * Where a role may go, decided from what the engine says it may do — the
@@ -30,7 +31,8 @@ function Working({ testId }: { testId: string }): ReactElement {
 }
 
 /**
- * The panel's first screen for this role: the first resource it may read,
+ * The panel's first screen for this role: the chosen record's page when the
+ * stand is about one record at a time (`context`), else the first resource it may read,
  * else the first agent screen it is offered — the agent overview, when the
  * role has any of the tools behind its cards — else the person's own account.
  */
@@ -39,7 +41,13 @@ export function Landing(): ReactElement {
   const { stand } = useStand();
   const readable = useReadableResources();
   const tools = useAgentTools();
+  const context = useContextResource();
   if (readable === undefined) return <Working testId="landing-loading" />;
+  // A stand about one record at a time opens on the chosen one's page, or on
+  // the list when there is none yet.
+  if (context && readable.includes(context.name)) {
+    return <ContextLanding resource={context} loading={<Working testId="landing-loading" />} />;
+  }
   // Never a resource the sidebar does not list (`nav: false`): it is read from the records it points at.
   const listed = (name: string) => stand.resources.find((entry) => entry.name === name)?.nav !== false;
   const first = app.registry.list().find((def) => readable.includes(def.name) && listed(def.name));

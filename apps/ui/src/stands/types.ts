@@ -235,6 +235,14 @@ export interface StandResource {
   nav?: string | false;
   /** The sidebar entry's icon, by name (`layout/resource-icons.ts`); a table when absent. */
   icon?: string;
+  /**
+   * The records the rest of the stand is about (a console's organizations).
+   * One of them is chosen at the top of the sidebar, its own entries under it
+   * — its overview and every resource that points at it, each a tab of its
+   * page — and the list itself is not a sidebar entry. The first one so
+   * marked counts.
+   */
+  context?: boolean;
   mapping: ResourceMapping;
   presentation?: Presentation;
 }
