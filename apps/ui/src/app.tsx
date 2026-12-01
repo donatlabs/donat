@@ -37,6 +37,7 @@ import { KnowledgeScreen } from './panel/agent-knowledge';
 import { MemoryScreen } from './panel/agent-memory';
 import { NumbersScreen } from './panel/agent-numbers';
 import { OverviewScreen } from './panel/agent-overview';
+import { ConnectYourAgent } from './panel/connect-your-agent';
 
 /**
  * Routing. The hand-written routes are the ones about a session — signing in,
@@ -138,6 +139,7 @@ export function AppRoutes(): ReactElement {
           lands, when it has any of the tools behind its cards.
         */}
         <Route path="/agent" element={<OverviewScreen />} />
+        <Route path="/agent/connect" element={<ConnectYourAgent />} />
         <Route path="/agent/knowledge" element={<KnowledgeScreen />} />
         <Route path="/agent/memory" element={<MemoryScreen />} />
         <Route path="/agent/numbers" element={<NumbersScreen />} />

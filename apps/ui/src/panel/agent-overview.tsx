@@ -32,6 +32,7 @@ import {
   type WorkedExample,
 } from './agent';
 import { OUTCOME_SERIES } from './call-outcomes';
+import { ConnectYourAgent, useConnectedAssistants } from './connect-your-agent';
 import { formatCount, formatNumber, toDate } from './format';
 import { ButtonLink, TextLink } from './link';
 import { PageHeader, Page } from './page';
@@ -108,6 +109,11 @@ interface Question {
 }
 
 export function OverviewScreen(): ReactElement {
+  const connected = useConnectedAssistants();
+  const [skipped, setSkipped] = useState(false);
+  // Until any assistant of theirs is connected, a person is shown how to
+  // connect one (as Composio's Connect does), not an overview of nothing.
+  if (connected === 'none' && !skipped) return <ConnectYourAgent onSkip={() => setSkipped(true)} />;
   return (
     <AgentGate screen="overview" title={TITLE} description={DESCRIPTION} testId="agent-overview">
       {(tools) => <Overview tools={tools} />}
