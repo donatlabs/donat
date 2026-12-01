@@ -317,8 +317,8 @@ jobs:
       # the way it needs a database.
       - name: Start Postgres and the object store
         run: |
-          docker compose -f docker-compose.conformance.yml up -d --wait postgres minio
-          docker compose -f docker-compose.conformance.yml run --rm minio-init
+          docker compose -f docker-compose.conformance.yml up -d --wait postgres files
+          docker compose -f docker-compose.conformance.yml run --rm files-init
       - name: Full Postgres reference conformance
         run: python3 scripts/conformance_shard.py --shard ${{ matrix.shard }}/4 --threads 4 dist/it dist/system
 
@@ -514,8 +514,8 @@ jobs:
     # deploy failure by design, so a step that forgets them fails for a reason
     # that has nothing to do with what it was testing.
     env:
-      LENDING_S3_KEY: minioadmin
-      LENDING_S3_SECRET: minioadmin
+      LENDING_S3_KEY: lendingkey
+      LENDING_S3_SECRET: lendingsecret
       LENDING_SIGNING_SECRET: dev-signing-secret
     services:
       postgres:

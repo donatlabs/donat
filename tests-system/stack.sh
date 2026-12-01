@@ -62,8 +62,8 @@ engine_env() {
   export PETSHOP_PAYOUT_API_TOKEN="petshop-payout-token"
   # File attachments: the object store the engine presigns against, and the
   # secret those signatures are made with.
-  export PETSHOP_S3_KEY="petshopminio"
-  export PETSHOP_S3_SECRET="petshopminiosecret"
+  export PETSHOP_S3_KEY="petshopfiles"
+  export PETSHOP_S3_SECRET="petshopfilessecret"
   export PETSHOP_FILE_SIGNING_SECRET="petshop-file-signing-secret"
   # Durable-queue tuning, forwarded when the caller sets it. Unset is the
   # engine's own answer: half the source's connection pool.
@@ -120,8 +120,8 @@ cmd_up() {
   echo "==> database, object storage and mock providers"
   # The bucket initializer is a one-shot container: `--wait` reads its exit as
   # a failure, so the long-running services are waited for and it is run after.
-  compose up -d --wait postgres minio mock-providers
-  compose up minio-init >/dev/null 2>&1
+  compose up -d --wait postgres files mock-providers
+  compose run --rm files-init >/dev/null || { echo "object store: bucket setup failed" >&2; exit 1; }
 
   echo "==> building the engine from this working tree"
   cargo build --manifest-path "$repo/Cargo.toml" -p donat-server --bin donat
@@ -184,7 +184,7 @@ cmd_down() {
     kill -9 "$pid" 2>/dev/null || true
   done
   rm -f "$pidfile"
-  # Postgres, MinIO and the provider stand-ins are shared with the fast stand.
+  # Postgres, the object store and the provider stand-ins are shared with the fast stand.
   # Tearing them down while it is serving takes its database and its scripted
   # providers with it, and its suites then fail on a stand that looks up.
   if pgrep -f "target/debug/donat --metadata-dir $FAST_METADATA\$" >/dev/null 2>&1; then
@@ -226,8 +226,8 @@ cmd_up_fast() {
   echo "==> rewriting declared periods"
   python3 "$here/fast_metadata.py" "$example/metadata" "$FAST_METADATA"
 
-  compose up -d --wait postgres minio mock-providers mock-providers-fast
-  compose up minio-init >/dev/null 2>&1
+  compose up -d --wait postgres files mock-providers mock-providers-fast
+  compose run --rm files-init >/dev/null || { echo "object store: bucket setup failed" >&2; exit 1; }
   cargo build --manifest-path "$repo/Cargo.toml" -p donat-server --bin donat
   binary="$repo/target/debug/donat"
 

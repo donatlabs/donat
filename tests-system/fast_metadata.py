@@ -36,7 +36,7 @@ DELAY_SECONDS = re.compile(r"delay_seconds:\s*(?P<value>[0-9]{2,})")
 #: object-storage addresses have to name the published ports instead of compose
 #: hostnames. The URLs a client is handed must resolve from the host too.
 STORAGE_ADDRESSES = [
-    ("http://minio:9000", "http://127.0.0.1:9100"),
+    ("http://files:9000", "http://127.0.0.1:9100"),
     ("http://127.0.0.1:9000/petshop-media", "http://127.0.0.1:9100/petshop-media"),
 ]
 

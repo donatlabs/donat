@@ -1,0 +1,13 @@
+{
+  "identities": [
+    {
+      "name": "conformance",
+      "credentials": [{ "accessKey": "donatconformance", "secretKey": "donatconformancesecret" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    },
+    {
+      "name": "anonymous",
+      "actions": ["Read:donat-public"]
+    }
+  ]
+}

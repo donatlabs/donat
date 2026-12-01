@@ -128,7 +128,7 @@ CONFORMANCE_BACKENDS ?= postgres sqlite mysql clickhouse
 CONFORMANCE_PG_URL ?= $(if $(PG_URL),$(PG_URL),postgresql://postgres:postgres@127.0.0.1:15432/postgres)
 CONFORMANCE_MYSQL_URL ?= $(if $(MYSQL_URL),$(MYSQL_URL),mysql://root:root@127.0.0.1:13306/donat)
 CONFORMANCE_CLICKHOUSE_URL ?= $(if $(CLICKHOUSE_URL),$(CLICKHOUSE_URL),http://donat:donat@127.0.0.1:18123)
-# File attachments need an S3-compatible store; the compose file runs MinIO.
+# File attachments need an S3-compatible store; the compose file runs SeaweedFS (any S3-compatible store works).
 CONFORMANCE_S3_URL ?= $(if $(S3_URL),$(S3_URL),http://127.0.0.1:19000)
 
 # Export indirection variables so recipes never expand credential-bearing URLs
@@ -142,7 +142,7 @@ export CONFORMANCE_CLICKHOUSE_URL
 # is a separate step because a one-shot container cannot satisfy `--wait`.
 db-up:
 	$(CONFORMANCE_COMPOSE) up -d --wait
-	$(CONFORMANCE_COMPOSE) run --rm minio-init
+	$(CONFORMANCE_COMPOSE) run --rm files-init
 
 db-down:
 	$(CONFORMANCE_COMPOSE) down --remove-orphans

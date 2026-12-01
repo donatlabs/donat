@@ -3826,7 +3826,7 @@ impl StorageBackend {
     }
 }
 
-/// An S3-compatible bucket. `endpoint` and `path_style` cover MinIO and the
+/// An S3-compatible bucket. `endpoint` and `path_style` cover SeaweedFS, Ceph RGW and the
 /// other compatible hosts; credentials are [`SecretRef`] only, never literals.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
