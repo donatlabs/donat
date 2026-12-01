@@ -136,7 +136,7 @@ function EditorsCard({ onSaved }: { onSaved: () => void }): ReactElement {
     >
       <CardContent className="flex flex-col gap-4 py-4">
         <div className="overflow-x-auto">
-          <Table className="w-full min-w-[420px]">
+          <Table className="w-full">
             <TableHeader>
               <TableRow>
                 <TableHead>Role</TableHead>
@@ -193,25 +193,27 @@ function EditorsCard({ onSaved }: { onSaved: () => void }): ReactElement {
             </TableBody>
           </Table>
         </div>
-        <form onSubmit={add} className="flex max-w-md flex-col gap-2 sm:flex-row sm:items-end">
-          <Field className="flex-1" data-invalid={problem ? true : undefined}>
+        <form onSubmit={add} className="max-w-md">
+          <Field data-invalid={problem ? true : undefined}>
             <FieldLabel htmlFor="configuration-add-editor">Add a role</FieldLabel>
-            <InputGroup>
-              <InputGroupInput
-                id="configuration-add-editor"
-                value={adding}
-                placeholder="analyst"
-                autoComplete="off"
-                aria-invalid={problem ? true : undefined}
-                onChange={(event) => setAdding(event.target.value)}
-              />
-            </InputGroup>
+            <div className="flex gap-2">
+              <InputGroup className="flex-1">
+                <InputGroupInput
+                  id="configuration-add-editor"
+                  value={adding}
+                  placeholder="analyst"
+                  autoComplete="off"
+                  aria-invalid={problem ? true : undefined}
+                  onChange={(event) => setAdding(event.target.value)}
+                />
+              </InputGroup>
+              <Button type="submit" variant="outline" disabled={!adding.trim()}>
+                <PlusIcon />
+                Add
+              </Button>
+            </div>
             {problem ? <FieldError>{problem}</FieldError> : null}
           </Field>
-          <Button type="submit" variant="outline" disabled={!adding.trim()}>
-            <PlusIcon />
-            Add
-          </Button>
         </form>
         {losesOwnAccess ? (
           <FieldDescription className="text-destructive" data-testid="configuration-own-access">
@@ -275,7 +277,7 @@ function DraftCard({ saved }: { saved: number }): ReactElement {
           <p className="text-sm text-muted-foreground">The draft is the same as what is served.</p>
         ) : (
           <div className="overflow-x-auto">
-            <Table className="w-full min-w-[420px]">
+            <Table className="w-full">
               <TableHeader>
                 <TableRow>
                   <TableHead>Document</TableHead>
@@ -285,7 +287,7 @@ function DraftCard({ saved }: { saved: number }): ReactElement {
               <TableBody>
                 {changes.map((change) => (
                   <TableRow key={change.path}>
-                    <TableCell className="font-mono text-sm">{change.path}</TableCell>
+                    <TableCell className="font-mono text-sm whitespace-normal break-all">{change.path}</TableCell>
                     <TableCell className="text-right">
                       <StatusBadge label={KIND_LABEL[change.kind]} tone="info" />
                     </TableCell>

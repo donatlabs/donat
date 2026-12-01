@@ -4,6 +4,7 @@
 #   e2e/stack.sh up             # the default deployment: password only, registration closed
 #   e2e/stack.sh up open        # the same with registration and recovery open and a provider named
 #   e2e/stack.sh up open agent  # the same, with the agent features beside it (what the screenshots walk)
+#   e2e/stack.sh up open release  # the default deployment served from a release in its database, operator its editor
 #   e2e/stack.sh down
 #
 # It is what `make up` gives the suite, assembled from parts already on this
@@ -23,6 +24,13 @@
 # is a publication list: composed in, it publishes the operator no MCP tool,
 # where the default deployment's generic tools are what the connecting case
 # opens /mcp with.
+#
+# `release` keeps the default deployment's metadata in the database instead
+# (ADR platform/010): the directory is stored as release 1 with a
+# configuration.yaml naming `operator` its editor — the test's own import,
+# since importing a directory is not a product command yet — and the engine
+# serves with DONAT_CONFIG_SOURCE=database, so the Configuration settings
+# screen has editors and a draft to show.
 #
 # The two shapes exist because a deployment either offers registration,
 # recovery and a provider or it does not, and the cases about each are skipped
@@ -136,6 +144,30 @@ case "${1:-}" in
     printf '%s\n' "$password" \
       | DONAT_DATABASE_URL="$url" "$engine" auth set-password --email firstday@example.com >/dev/null
 
+    source_env=(DONAT_METADATA_DIR="$metadata")
+    if [ "${2:-}" = "release" ] || [ "${3:-}" = "release" ]; then
+      release_sql="${TMPDIR:-/tmp}/donat-e2e-release-$port.sql"
+      python3 -I - "$metadata" >"$release_sql" <<'PY'
+import os, sys
+root = sys.argv[1]
+def quoted(text):
+    assert "$release$" not in text
+    return "$release$" + text + "$release$"
+print("insert into donat_config.release (digest, created_by) values ('e2e', 'e2e');")
+documents = []
+for folder, _, files in os.walk(root):
+    for name in files:
+        path = os.path.join(folder, name)
+        documents.append((os.path.relpath(path, root), open(path).read()))
+documents.append(("configuration.yaml", "editors:\n- operator\n"))
+for path, content in sorted(documents):
+    print(f"insert into donat_config.release_document (release, path, content) values (1, {quoted(path)}, {quoted(content)});")
+print("insert into donat_config.current (release) values (1);")
+PY
+      seed "$release_sql" >/dev/null
+      source_env=(DONAT_CONFIG_SOURCE=database DONAT_DATABASE_URL="$url")
+    fi
+
     extra=()
     if [ "${2:-}" = "open" ]; then
       # The provider's addresses are never reached: the cases about it only
@@ -156,7 +188,7 @@ case "${1:-}" in
     # A clean environment: whatever this shell has configured for another
     # engine must not reach this one.
     env -i PATH="$PATH" HOME="$HOME" \
-      DONAT_METADATA_DIR="$metadata" \
+      "${source_env[@]}" \
       DONAT_PORT="$port" \
       DONAT_GRAPHQL_DATABASE_URL="$url" \
       DONAT_AUTH_PUBLIC_URL="http://localhost:$port" \
