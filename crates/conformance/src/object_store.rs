@@ -1,6 +1,7 @@
 //! The S3-compatible object store the file-attachment suites run against.
 //!
-//! It is a real MinIO from `docker-compose.conformance.yml`, not a double. The
+//! It is a real S3-compatible store (SeaweedFS) from
+//! `docker-compose.conformance.yml`, not a double. The
 //! engine has no local-disk backend, so "the upload worked" has to mean an
 //! actual S3 implementation accepted our presigned URL — a hand-written stub
 //! could only prove the signature is canonical by our own reading of the spec.
@@ -34,16 +35,18 @@ pub fn public_base_url() -> String {
 /// case needs it, and a connection error inside a round trip reads like an
 /// engine bug.
 pub fn require_running() {
-    let url = format!("{}/minio/health/live", endpoint());
+    // Any answer at all: an S3-compatible store answers its root, though
+    // stores differ in what (MinIO, SeaweedFS, Garage, S3 itself).
+    let url = format!("{}/", endpoint());
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .expect("http client");
     match client.get(&url).send() {
-        Ok(response) if response.status().is_success() => {}
+        Ok(_) => {}
         other => panic!(
             "the conformance object store is not reachable at {} ({other:?}).\n\
-             Start it with: docker compose -f docker-compose.conformance.yml up -d minio minio-init",
+             Start it with: make db-up (docker compose -f docker-compose.conformance.yml up -d files, then run --rm files-init)",
             endpoint()
         ),
     }

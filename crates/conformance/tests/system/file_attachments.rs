@@ -6,7 +6,7 @@
 //! store, report the upload finished, store the id in an ordinary insert, read
 //! the column back, and follow the download URL.
 //!
-//! The store is a real MinIO from `docker-compose.conformance.yml`, not a
+//! The store is a real S3-compatible one (SeaweedFS) from `docker-compose.conformance.yml`, not a
 //! double. The engine has no local-disk backend, so "the upload worked" has to
 //! mean an actual S3 implementation accepted our presigned URL — and "a forged
 //! URL is refused" has to mean it rejected one.

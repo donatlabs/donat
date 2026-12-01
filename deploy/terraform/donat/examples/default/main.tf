@@ -12,7 +12,7 @@
 #     --from-literal=DONAT_FILE_SIGNING_SECRET="$(openssl rand -base64 48)" \
 #     --from-literal=DONAT_S3_KEY=… --from-literal=DONAT_S3_SECRET=…
 #
-# deploy/metadata/storage.yaml points at the compose stack's MinIO; point its
+# deploy/metadata/storage.yaml points at the compose stack's object store; point its
 # `endpoint` at your bucket first. Then the first operator, from the cluster:
 #
 #   kubectl -n donat exec -it deploy/donat -- \

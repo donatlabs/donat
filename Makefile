@@ -142,7 +142,7 @@ export CONFORMANCE_CLICKHOUSE_URL
 # is a separate step because a one-shot container cannot satisfy `--wait`.
 db-up:
 	$(CONFORMANCE_COMPOSE) up -d --wait
-	$(CONFORMANCE_COMPOSE) run --rm minio-init
+	$(CONFORMANCE_COMPOSE) run --rm files-init
 
 db-down:
 	$(CONFORMANCE_COMPOSE) down --remove-orphans

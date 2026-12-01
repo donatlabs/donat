@@ -48,6 +48,12 @@ a body-streaming limiter and a traversal guard — all to reimplement what an
 object store already does, and none of it reusable for the store that a real
 deployment uses anyway.
 
+Which store is the deployment's. The examples, the compose files and the
+conformance suites run SeaweedFS (Apache-2.0); until 2026-12-01 they ran
+MinIO, which is AGPL-3.0 and which a team with a licence policy could not
+deploy, and which read as if donat required it. Nothing in the engine names a
+store: the file-attachment suite passes unchanged against either.
+
 URLs are signed **in SQL**. The engine derives, once per request, the material
 that is constant for a statement — a day-scoped subkey for engine-served URLs,
 the `kDate → kRegion → kService → kSigning` chain for S3 — and passes it into

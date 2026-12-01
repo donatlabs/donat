@@ -311,8 +311,8 @@ for what is deliberately refused instead of enforced.
 
 `customer.avatar` is declared as a file column in
 [`public_customer.yaml`](metadata/databases/default/tables/public_customer.yaml),
-backed by the object store in [`storage.yaml`](metadata/storage.yaml) — MinIO
-in this compose, any S3 in production. It carries
+backed by the object store in [`storage.yaml`](metadata/storage.yaml) —
+SeaweedFS (Apache-2.0) in this compose, any S3-compatible store in production. It carries
 no role list: a customer may upload one because the table's update permission
 lets it write that column, and may read one back because its select permission
 exposes it.
