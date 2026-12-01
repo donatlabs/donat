@@ -768,13 +768,11 @@ fn a_deploy_script_issues_a_key_once_or_replaces_it() {
     let first = key_of(&first).unwrap_or_else(|| panic!("a key in {first:?}"));
     assert!(answers(&base, &first));
 
-    // Again: nothing issued, said so, and the key in use goes on working.
+    // Again: nothing issued — stdout is empty, so a script capturing it
+    // gets no key — and the key in use goes on working.
     let again = donat_auth(&s, &[&args[..], &["--if-missing"]].concat(), None);
     assert_eq!(key_of(&again), None, "{again}");
-    assert!(
-        again.contains("already has a live key named `deploy`; nothing issued"),
-        "{again}"
-    );
+    assert!(again.trim().is_empty(), "{again}");
     assert!(answers(&base, &first));
 
     // Replaced: a new key, and the old one refused from now on.
