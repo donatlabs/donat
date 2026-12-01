@@ -7,6 +7,10 @@
 //! current one by writing it into a private directory and handing that to the
 //! existing loader, so every reader the loader has keeps working unchanged.
 
+pub mod db;
 pub mod documents;
+pub mod init;
 
+pub use db::{Current, Initialized, NO_CURRENT_RELEASE, current_release};
 pub use documents::{Document, PrivateDir, digest, write_dir};
+pub use init::{editors, first_release, is_role_name};

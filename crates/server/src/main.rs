@@ -179,6 +179,37 @@ enum Command {
     /// Deploy-time side of the engine's own login: the first users.
     #[command(subcommand)]
     Auth(AuthCommand),
+    /// A deployment's configuration kept in its own database
+    /// (knowledgebase/platform/decisions/010): the first release and its
+    /// editor, and what is current.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+}
+
+/// The deploy-time side of configuration kept in the database. Somebody has
+/// to name the first editor, as somebody creates the first person; after that
+/// the configuration is written by that role, not by a file.
+#[derive(clap::Subcommand, Debug)]
+enum ConfigCommand {
+    /// Write the first release — this database as the one source, no tables
+    /// yet, `--editor` as the role that edits the configuration — and make it
+    /// current. Running it again changes nothing.
+    Init(ConfigInitArgs),
+    /// Say which release is current: its number, digest, documents and editors.
+    Show,
+}
+
+#[derive(clap::Args, Debug)]
+struct ConfigInitArgs {
+    /// The role that edits this deployment's configuration.
+    #[arg(long)]
+    editor: String,
+    /// The name of the Postgres source this database becomes.
+    #[arg(long, default_value = "default")]
+    source: String,
+    /// Who ran it, for the journal.
+    #[arg(long, default_value = "deploy")]
+    actor: String,
 }
 
 /// The people a deployment lets in, created from where the database already
@@ -1563,6 +1594,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         Some(Command::Auth(command)) => {
             return run_auth_command(&args, command).await;
         }
+        Some(Command::Config(command)) => {
+            return run_config_command(&args, command).await;
+        }
         Some(Command::Memory(command)) => {
             return run_memory_command(&args, command).await;
         }
@@ -2813,6 +2847,44 @@ fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> axum::respo
         })),
     )
         .into_response()
+}
+
+async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Result<()> {
+    use donat_server::config_store;
+    let database_url = resolve_global_database_url(args, &|name| std::env::var(name))?
+        .ok_or_else(|| anyhow::anyhow!("--database-url or --metadata-database-url is required"))?;
+    match command {
+        ConfigCommand::Init(init) => {
+            let documents = config_store::first_release(&init.editor, &init.source)?;
+            match config_store::db::init(&database_url, &documents, &init.actor).await? {
+                config_store::Initialized::Created(number) => {
+                    println!("release {number} is current (created)");
+                }
+                config_store::Initialized::AlreadyCurrent(number) => {
+                    println!("release {number} is current (already current)");
+                }
+            }
+            Ok(())
+        }
+        ConfigCommand::Show => {
+            let current = config_store::current_release(&database_url)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+            let editors = config_store::editors(&current.documents)?;
+            println!("release {}", current.number);
+            println!("digest: {}", current.digest);
+            println!("documents: {}", current.documents.len());
+            println!(
+                "editors: {}",
+                if editors.is_empty() {
+                    "none".to_string()
+                } else {
+                    editors.join(", ")
+                }
+            );
+            Ok(())
+        }
+    }
 }
 
 async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<()> {
