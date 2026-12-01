@@ -3303,6 +3303,35 @@ pub struct TableEntry {
     /// signing, and collector windows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// The table's shape, when the configuration owns it (spec 022 phase 4):
+    /// the applier creates the table and adds what is missing. With no
+    /// columns the table is tracked, and its shape is the database's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<DeclaredColumn>,
+    /// The primary key a table the configuration creates is given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_key: Vec<String>,
+}
+
+/// One column of a table the configuration owns.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredColumn {
+    pub name: String,
+    /// A Postgres type: `text`, `integer`, `bigint`, `boolean`, `numeric(10,2)`,
+    /// `varchar(80)`, `uuid`, `jsonb`, `date`, `timestamptz`, `double precision`.
+    #[serde(rename = "type")]
+    pub column_type: String,
+    /// Every row has a value (`NOT NULL`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    /// The value a row gets when none is given: a literal, or
+    /// `{ function: now | gen_random_uuid | current_date }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+    /// `identity`: the database numbers the rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<String>,
 }
 
 impl TableEntry {

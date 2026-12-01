@@ -28,8 +28,10 @@ pub(crate) const SET_EDITORS: &str = "config_set_editors";
 pub(crate) const PUBLISH: &str = "config_publish";
 pub(crate) const RELEASES: &str = "config_releases";
 pub(crate) const REPUBLISH: &str = "config_republish";
+pub(crate) const CREATE_TABLE: &str = "config_create_table";
+pub(crate) const ADD_COLUMN: &str = "config_add_column";
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 14] = [
     LIST,
     READ,
     WRITE,
@@ -42,6 +44,8 @@ const NAMES: [&str; 12] = [
     PUBLISH,
     RELEASES,
     REPUBLISH,
+    CREATE_TABLE,
+    ADD_COLUMN,
 ];
 
 /// The tools, for a role the current release names as an editor; none for
@@ -193,7 +197,62 @@ fn defs() -> Vec<Json> {
                 "additionalProperties": false
             },
         }),
+        json!({
+            "name": CREATE_TABLE,
+            "title": "Create a table",
+            "annotations": annotations("Create a table", false, false),
+            "description": "Create a new table in one of the deployment's databases, in the configuration draft: its columns, its primary key. The applier creates it in the database when the draft is published; nobody can read it until a role is granted columns (config_grant_select). Column types: text, integer, bigint, smallint, boolean, uuid, jsonb, date, timestamptz, double precision, numeric, numeric(p,s), varchar(n). `required: true` means every row has a value; `default` is a literal or {\"function\": \"now\" | \"gen_random_uuid\" | \"current_date\"}; `generated: \"identity\"` numbers the rows (an integer key). Returns {\"edits\": [...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "The database; `default` for the deployment's own." },
+                    "schema": { "type": "string", "description": "Usually `public`." },
+                    "name": { "type": "string", "description": "Lower-case letters, digits and `_`." },
+                    "columns": { "type": "array", "minItems": 1, "items": column_schema() },
+                    "primary_key": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["source", "schema", "name", "columns"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": ADD_COLUMN,
+            "title": "Add a column",
+            "annotations": annotations("Add a column", false, false),
+            "description": "Add a column to a table the configuration created (config_create_table), in the draft; the applier adds it when the draft is published. A required column needs a default, since the rows already there need a value. Columns of a table whose shape is the database's are not changed here. Returns {\"edits\": [...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "table": { "type": "string", "description": "`schema.name`, or a name in `public`." },
+                    "column": column_schema()
+                },
+                "required": ["source", "table", "column"],
+                "additionalProperties": false
+            },
+        }),
     ]
+}
+
+fn column_schema() -> Json {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "type": { "type": "string" },
+            "required": { "type": "boolean" },
+            "default": {},
+            "generated": { "type": "string", "enum": ["identity"] }
+        },
+        "required": ["name", "type"],
+        "additionalProperties": false
+    })
+}
+
+fn column_arg(value: Option<&Json>) -> Result<donat_metadata::DeclaredColumn, String> {
+    serde_json::from_value(value.cloned().ok_or("missing required argument 'column'")?).map_err(
+        |error| format!("a column is {{name, type, required?, default?, generated?}}: {error}"),
+    )
 }
 
 /// What the draft must be before it is queued: documents the loader reads,
@@ -382,6 +441,48 @@ async fn answer(
                 .ok_or("'editors' must be a list of role names")?;
             edit(url, session, |documents| {
                 verbs::set_editors(documents, &editors)
+            })
+            .await
+        }
+        CREATE_TABLE => {
+            let args = tool_arguments(
+                params,
+                &["source", "schema", "name", "columns", "primary_key"],
+            )?;
+            let (source, schema, table) = (
+                text(&args, "source")?,
+                text(&args, "schema")?,
+                text(&args, "name")?,
+            );
+            let columns = args
+                .get("columns")
+                .and_then(Json::as_array)
+                .ok_or("'columns' must be a list of columns")?
+                .iter()
+                .map(|column| column_arg(Some(column)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let primary_key: Vec<String> = match args.get("primary_key") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(keys) => keys
+                    .as_array()
+                    .and_then(|keys| {
+                        keys.iter()
+                            .map(|k| k.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .ok_or("'primary_key' must be a list of column names")?,
+            };
+            edit(url, session, |documents| {
+                verbs::create_table(documents, source, schema, table, &columns, &primary_key)
+            })
+            .await
+        }
+        ADD_COLUMN => {
+            let args = tool_arguments(params, &["source", "table", "column"])?;
+            let (source, table) = (text(&args, "source")?, text(&args, "table")?);
+            let column = column_arg(args.get("column"))?;
+            edit(url, session, |documents| {
+                verbs::add_column(documents, source, table, &column)
             })
             .await
         }

@@ -259,7 +259,27 @@ projects that already have them.
    part-way puts back the current release's processes and event triggers and
    refuses the release. Originally: `donat apply`, queue, scratch check,
    `NOTIFY`, swap without restart; publish an earlier release again.
-4. **Declared schema.** `columns` and friends, the plan, confirmations, data
+4. **Declared schema.** *Part 4a built (branch `feature/config-declared-schema`):*
+   a table file's `columns` (name, type from an allowlist, `required`,
+   `default` as a literal or `{function: now | gen_random_uuid |
+   current_date}`, `generated: identity`) and `primary_key` make the table
+   owned; the applier, before it checks a release, plans and runs the
+   additive steps in one transaction under `lock_timeout` — create a schema
+   and table, add a column (a required one only with a default), drop `NOT
+   NULL` — and refuses every other difference (a type change, a column made
+   required, a column in the database and not declared) with the reason;
+   `config_create_table` and `config_add_column` write the declaration.
+   *Not yet:* `unique`, `checks`, `indexes`, foreign keys, renames,
+   confirmed destructive steps, data changes, the scratch check. Because only
+   additive steps run, a release refused after them leaves new tables or
+   columns that the serving release does not read. Every check that does not
+   need the new tables (the environment, the session settings, the plan of
+   every source) runs before anything is changed; a column the database has
+   and the declaration does not is left alone (nothing is dropped, so an
+   earlier release still checks and is published again); a key column is
+   required whatever it says; a lock not granted in time or a lost
+   connection leaves the release queued; a column whose default would
+   rewrite the table (`gen_random_uuid()`) is not added. Originally: `columns` and friends, the plan, confirmations, data
    changes.
 5. **Panel.** Configuration screens from the Donat design system blocks.
 6. **Secrets and sources.** `value_from_secret`, adding a database and a
