@@ -14,7 +14,7 @@
 - A role comes from a verified token only; `X-Donat-Role` picks among granted roles. An editor is an ordinary classic role, never built in, never a bypass.
 - The draft never changes what the deployment serves. Phase 2 has no publish.
 - No GraphQL, REST or MCP *table* tool exposes `donat_config`; tracking one of its tables is refused when metadata loads.
-- Document paths: `config_store::is_document_path`; a document is valid YAML and at most 256 KiB; a draft has at most 2 000 documents.
+- Document paths: `config_store::is_document_path` (built in phase 1, and the same rule as the `release_document.path` CHECK); a document is valid YAML and at most 256 KiB; a draft has at most 2 000 documents.
 - Repo content in English; `cargo fmt --check`, `clippy -D warnings`, `make conformance`, `make conformance-system` green.
 
 ---
@@ -23,7 +23,7 @@
 
 | File | Responsibility |
 |---|---|
-| `migrations/V…__donat_config_draft.sql` | `draft_document(path PK, content, updated_by, updated_at)`; journal actions `draft_written`, `draft_deleted` |
+| `migrations/V…__donat_config_draft.sql` | `draft_document(path PK, content, updated_by, updated_at)`; `draft_seeded_from(release)`; journal actions `draft_written`, `draft_deleted` |
 | `crates/server/src/config_store/draft.rs` | seed from current, read, write, delete, list, diff — SQL only |
 | `crates/server/src/config_store/verbs.rs` | editing by meaning: pure functions from (documents, request) to changed documents |
 | `crates/server/src/mcp/configuration.rs` | tool definitions, the editors gate, dispatch, argument limits |
@@ -39,7 +39,7 @@
 **Files:** migration; `config_store/draft.rs`; conformance `config_editors.rs`.
 
 **Interfaces — produces:**
-- `pub async fn seeded(database_url) -> anyhow::Result<()>` — when `draft_document` is empty, copy the current release's documents into it (one transaction, `LOCK TABLE draft_document`).
+- `pub async fn seeded(database_url) -> anyhow::Result<()>` — once per current release: when `donat_config.draft_seeded_from` does not name the current release, copy its documents into `draft_document` and record it (one transaction, `LOCK TABLE draft_document`). Emptiness is not the signal: an editor who deletes every document keeps an empty draft.
 - `pub async fn list(database_url) -> Vec<(String, usize)>`, `read(database_url, path) -> Option<String>`, `write(database_url, path, content, actor)`, `delete(database_url, path, actor) -> bool`.
 - `pub struct Change { pub path: String, pub kind: Added | Changed | Deleted, pub before: Option<String>, pub after: Option<String> }`; `pub async fn diff(database_url) -> Vec<Change>` against the current release.
 
@@ -71,7 +71,7 @@
 
 **Files:** `config_store/verbs.rs` (pure, unit-tested with insta snapshots of the documents they write); `mcp/configuration.rs`.
 
-**Interfaces — produces:** `config_add_table {schema, name}` (a tracking file `tables/<schema>_<name>.yaml` and its line in `tables.yaml`), `config_grant_select {table, role, columns, filter?}` (a select permission, or the columns added to an existing one). Each returns the diff it made; neither publishes.
+**Interfaces — produces:** `config_add_table {source, schema, name}` (a tracking file `databases/<source>/tables/<schema>_<name>.yaml` and its line in `databases/<source>/tables/tables.yaml`, where the loader reads it), `config_grant_select {table, role, columns, filter?}` (a select permission, or the columns added to an existing one). Each returns the diff it made; neither publishes.
 
 - [ ] Failing unit tests: adding a table twice changes nothing the second time; granting adds columns without duplicating; an unknown table is refused naming the tables that exist.
 - [ ] Failing conformance: an editor's agent adds `public.pets` and grants `customer` its `name`; `config_diff` shows exactly those two documents.

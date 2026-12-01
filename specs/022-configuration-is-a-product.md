@@ -30,8 +30,9 @@ it, in seconds.
 | A role named in `configuration.yaml` `editors` (the owner, their agent) | read, write, delete draft documents; diff; check; publish; publish an earlier release again; write a secret | configuration MCP tools and panel screens |
 | Any person whose role the release allows to connect an upstream | connect or disconnect their own account | existing `/connect/<upstream>` (api-surfaces/033) |
 | Everyone else | nothing; the tools and screens do not exist for them | — |
-| The serving process | read the current release and the secrets it names | database grants, no code path that writes |
-| The applier | make a release current, run the schema plan and data changes | its own database role and the credential key |
+| The serving process | read the current release and unseal the secrets it names (it holds `DONAT_CREDENTIAL_KEY`, as it does today for connector credentials); write the draft and queue a release for an editor | `donat_serving` grants: no `UPDATE` of `release` beyond queueing, nothing on `current` |
+| The applier, schema step | run the plan's DDL, move the current pointer | `donat_applier`: DDL on the application's schemas, the only writer of `donat_config.current` |
+| The applier, data step | run a release's data changes | `donat_data_change`: DML and DDL on the application's schemas only — no grant on `donat_config` or the secret table, so an editor's SQL can touch neither the pointer nor a secret |
 
 `configuration.yaml` in a release:
 
@@ -47,10 +48,10 @@ changed by importing a directory, as today.
 | Table | Holds | Serving role | Applier role |
 |---|---|---|---|
 | `draft_document` | `path` (unique), `content text`, `updated_by`, `updated_at` | read, write through the configuration tools only | read |
-| `release` | `number` (serial), `digest`, `status` (`queued`, `checking`, `refused`, `current`, `superseded`), `check_output`, `plan jsonb`, `confirmed_steps`, `created_by`, `created_at`, `applied_at` | insert (`queued`) through publish; read | update status, output, plan |
+| `release` | `number` (serial), `digest` (not unique: publishing an earlier release again repeats it), `state` (`queued`, `checking`, `refused`, `applied`) — which release is current is `current`'s alone, `check_output`, `plan jsonb`, `confirmed_steps`, `created_by`, `created_at`, `applied_at` | insert with `state = queued` (a column default and a CHECK the serving role cannot change); read | update `state`, output, plan |
 | `release_document` | `release`, `path`, `content` — frozen copy | read | read |
 | `current` | one row: `release` | read | **only writer** |
-| `secret` | `name`, sealed value (AES-GCM, `DONAT_CREDENTIAL_KEY`), `set_by`, `set_at` | insert/replace through `set_secret`; no read of the value | read |
+| `secret` | `name`, sealed value (AES-GCM, `DONAT_CREDENTIAL_KEY`), `set_by`, `set_at` | insert/replace through `set_secret`; read of the sealed value, unsealed only inside the snapshot build — no surface returns it | read |
 | `journal` | every write, check and publish with actor | insert | insert |
 
 No GraphQL, REST or MCP table tool exposes `donat_config`; tracking one of its
@@ -92,11 +93,19 @@ declared tables, and writes an ordered plan:
 
 | Step | Safe | Needs confirmation |
 |---|---|---|
-| create table, add nullable column, add column with default, add index (`CONCURRENTLY`), add check `NOT VALID` then validate | ✓ | |
+| create table, add nullable column, add column with default, add check `NOT VALID` then validate | ✓ (in the publication's transaction) | |
+| add index | ✓ — built `CONCURRENTLY` *after* the transaction commits, one statement each; an index left `INVALID` by a failed build is dropped and the release says so (the schema is otherwise applied, and an index is never what a query's correctness needs) | |
 | widen a type (`varchar(20)` → `text`, `int` → `bigint`) | ✓ | |
-| rename (declared `renamed_from`) | ✓ | |
 | make required, add unique, add foreign key over existing rows | ✓ when the check finds no violating row | ✗ otherwise — refused, with the count |
-| drop column, drop table, narrow a type | | ✓ with the number of non-null values / rows it destroys |
+| rename a column (declared `renamed_from`) | expand and contract, never in place: this release adds the new column and copies the data (a generated data change); the old one stays until a later release no longer serves it | |
+| drop column, drop table, narrow a type | only for what the **currently serving** release no longer reads — so the snapshot still serving never names a column that is gone | ✓ with the number of non-null values / rows it destroys |
+
+The ordering rule behind the last two rows: every step a serving snapshot
+could notice is one that snapshot does not use. A release that renames
+`code` to `sku` adds `sku` and keeps `code`; the release after it, once
+`sku` is what is served, drops `code`. A plan that would drop or narrow
+something the serving release reads is refused with the release that must
+come first.
 
 A column or table present in the database and absent from an *owned* table's
 declaration is a drop, shown as such — never applied silently. A table not
@@ -107,8 +116,12 @@ declared at all is left alone.
 `data/<n>-<slug>.sql` in a release: SQL run once, in the publication's
 transaction after the schema plan, recorded in `donat_config.journal` with
 its digest so it never runs twice. It is for moving data and for what the
-declaration cannot say (an extension, a view, a trigger). The check runs it
-against the scratch copy first.
+declaration cannot say (an extension, a view, a trigger). It runs as
+`donat_data_change` — a role with rights on the application's schemas and
+none on `donat_config` or the secret table — so an editor's SQL cannot move
+the current pointer, grant itself a role, or read a secret: the refusals
+hold whatever the SQL says (a conformance case runs exactly that SQL). The
+check runs it against the scratch database first.
 
 ### Existing projects (phase 7)
 
@@ -137,25 +150,31 @@ against the current release.
    (One tool may do both; the panel shows Check, then Publish.)
 2. The applier (`donat apply`, `LISTEN donat_config_queue`) claims it
    (`queued → checking`, conditional update).
-3. Scratch: clone the schema (`CREATE DATABASE … TEMPLATE` of a schema-only
-   copy, or a schema in the same database for a small one), apply the plan
-   and data changes, `validate` the release against it, run the release's
-   `*_test.yaml` (the `donat test` runner, in process).
+3. Scratch: always a separate database (`CREATE DATABASE … TEMPLATE` of a
+   schema-only copy of the live one) — never a schema beside live data, where
+   schema-qualified SQL in a data change or a test would reach real rows.
+   Apply the plan and data changes, `validate` the release against it, build
+   the serving candidate from it, run the release's `*_test.yaml` (the
+   `donat test` runner, in process).
 4. Refused → `status = refused`, output verbatim, nothing else changes.
-5. Admitted and every destructive step confirmed → apply the plan and data
-   changes to the live database under `lock_timeout`, set `current`,
-   `status = current`, previous → `superseded`, `NOTIFY donat_config_current`.
+5. Admitted and every destructive step confirmed → in one transaction under
+   `lock_timeout`: the plan's transactional steps, the data changes (as
+   `donat_data_change`), `current` moved, `state = applied`; then the
+   concurrent index builds; then `NOTIFY donat_config_current`.
 6. Each `donat serve` hears it, builds a candidate from `release_document`
-   and the named secrets, `publish_candidate`. A failure to build keeps the
-   old snapshot and writes the error to the release
-   (`applied_but_not_served`) — the database already has the new shape, which
-   is always additive or confirmed, so the old snapshot still serves.
+   and the named secrets, `publish_candidate`. The check built the same
+   candidate against the same schema, so a failure here is the
+   environment's, not the release's (a secret missing, a source down): the
+   old snapshot keeps serving — the ordering rule above means it reads
+   nothing the plan removed — and the release says `applied_but_not_served`
+   with the error.
 
 ### Roll back
 
 `config_publish_again(release)` copies an earlier release into a new one and
-publishes it. A schema step it would reverse is planned like any other (a
-column added since is a confirmed drop).
+publishes it. A schema step it would reverse is planned like any other, so
+the ordering rule holds: a column the serving release reads is not dropped by
+the rollback; it goes in the release after, once nothing served reads it.
 
 ### Secrets
 
@@ -186,6 +205,13 @@ checked by connecting to it in the applier before publishing.
 - A destructive step without confirmation is refused, with the row count.
 - A required column over null rows is refused with the count.
 - A data change runs once, however many times the release is applied.
+- A data change that updates `donat_config.current`, reads
+  `donat_config.secret` or grants a role is refused by the database: it runs
+  as `donat_data_change`.
+- A plan that drops or narrows a column the serving release reads is refused
+  and names the release that must come first.
+- A release that adds an index is applied; the index is built after the
+  transaction, and an index whose build failed is dropped and reported.
 - A release that does not build leaves the old snapshot serving.
 - Tracking a `donat_config` table is refused at load.
 - `X-Donat-Role` naming an editor role the token did not grant is refused, as
@@ -196,7 +222,10 @@ checked by connecting to it in the applier before publishing.
 Writing straight into the deployment comes first; files come last, for the
 projects that already have them.
 
-1. **Store, first editor, boot.** `donat_config`; `donat config init
+1. **Store, first editor, boot.** Phase 1 has one database role for every
+   command, as today; the roles above (`donat_serving`, `donat_applier`,
+   `donat_data_change`) arrive with the applier in phase 3, because before it
+   nothing writes `donat_config` except deploy-time commands. `donat_config`; `donat config init
    --editor <role>` writes release 1 (`version.yaml`, `configuration.yaml`
    naming the editor, the default source) and makes it current — the one
    deploy-time step, as `donat auth user` makes the first person; `serve`,

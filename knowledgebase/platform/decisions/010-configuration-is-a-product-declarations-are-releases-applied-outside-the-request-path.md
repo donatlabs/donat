@@ -74,7 +74,7 @@ The running engine still never changes what it is by itself.
    destructive step (dropping a column or table, narrowing a type, making a
    column required over rows that are null) is never taken silently: the
    check counts the rows it touches and publishing it needs that step
-   confirmed. A rename is declared (`renamed_from:`), never guessed. What a
+   confirmed. A rename is declared (`renamed_from:`), never guessed, and applied as expand and contract: the new column is added and filled, the old one dropped by a later release. Nothing is dropped or narrowed while the serving release still reads it, so the snapshot that keeps serving through a publication never names what is gone; an index is built concurrently after the publication's transaction. What a
    declaration cannot say — moving data, an extension, a view the schema
    language does not have — is an optional *data change* document of SQL in
    the release, run once by the applier after the schema plan. A project
@@ -94,16 +94,23 @@ The running engine still never changes what it is by itself.
    current release, check, publish, publish an earlier release again. Nobody
    else sees them; no GraphQL root exposes `donat_config`.
 5. **What the request path cannot do.** It cannot move the current pointer,
-   run DDL, or read a secret's value. The serving role has no grant on
-   `donat_config.release`, `donat_config.current` or the secret values beyond
-   what the swap reads; the database refuses what the code does not offer.
-6. **The applier.** `donat apply` runs beside `donat serve` and holds the DDL
-   role and `DONAT_CREDENTIAL_KEY`. For a queued publication it checks the
-   release against a scratch copy of the schema (the schema plan and any
-   data change, `validate`, the release's own `*_test.yaml`), applies the
-   same plan to the live database under `lock_timeout`, writes the current pointer and the
-   journal, and notifies the serving processes (`NOTIFY`). A refused check
-   changes nothing and says why on the release.
+   run DDL, or read a secret's value: what it may write is the draft and a
+   release *queued* for the applier (a column default the serving role cannot
+   change). The serving role may insert a queued release and read releases
+   and sealed secrets; it has no grant to change a release's state and none
+   on `donat_config.current` — the database refuses what the code does not
+   offer.
+6. **The applier.** `donat apply` runs beside `donat serve`. For a queued
+   publication it checks the release in a separate scratch database (the
+   schema plan and any data change, `validate`, the serving candidate, the
+   release's own `*_test.yaml`); then, in one transaction under
+   `lock_timeout`, applies the plan as `donat_applier` and the data changes
+   as `donat_data_change`, a role with rights on the application's schemas
+   and none on `donat_config` or the secrets — so an editor's SQL cannot move
+   the pointer, grant a role or read a secret — and moves the current
+   pointer; builds indexes concurrently after it; and notifies the serving
+   processes (`NOTIFY`). A refused check changes nothing and says why on the
+   release.
 7. **The swap.** Each serving process listens, builds a candidate from the
    current release, and calls `publish_candidate`. A candidate that fails to
    build keeps the old snapshot and reports the failure on the release, so
@@ -112,8 +119,12 @@ The running engine still never changes what it is by itself.
 8. **Secrets.** A connector's or source's secret is written once through the
    configuration tools, sealed under `DONAT_CREDENTIAL_KEY`, and never read
    back by any surface. A declaration names it (`value_from_secret: <name>`)
-   as it names an environment variable today. What boot needs — the database
-   address, the session key, the credential key itself — stays environment.
+   as it names an environment variable today. The serving process unseals
+   what the current release names while it builds its snapshot — it holds
+   the key already, for connector credentials — and the applier while it
+   checks; no tool, route or role returns a value. What boot needs — the
+   database address, the session key, the credential key itself — stays
+   environment.
 9. **Personal connections are not configuration.** A person connecting their
    own account to an upstream the release declares stays what it is
    (api-surfaces/033): a credential, not a declaration. The owner declares
