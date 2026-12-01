@@ -347,7 +347,7 @@ fn editors_problem(release: i64, editors: &[String]) -> Option<String> {
 /// What the applier makes of a queued release.
 enum Verdict {
     /// Checked and deployed: make it current.
-    Apply,
+    Apply(Vec<String>),
     /// What stops it being served, said on the release.
     Refuse(String),
     /// Nothing about the release: a database that could not be reached, say.
@@ -375,8 +375,11 @@ async fn run_apply_command(args: &Args, apply: &ApplyArgs) -> anyhow::Result<()>
         let mut retry = None;
         while let Some((number, documents)) = applier::queued(&database_url).await? {
             match check_and_deploy(args, &database_url, number, &documents).await {
-                Verdict::Apply => {
+                Verdict::Apply(notes) => {
                     applier::decide(&database_url, number, None).await?;
+                    if !notes.is_empty() {
+                        applier::note(&database_url, number, &notes.join("\n")).await?;
+                    }
                     tracing::info!(release = number, "release {number} applied");
                 }
                 Verdict::Refuse(reason) => {
@@ -446,7 +449,7 @@ async fn check_and_deploy(
         Err(verdict) => return verdict,
     };
     let Err(problem) = deploy_release(&checked).await else {
-        return Verdict::Apply;
+        return Verdict::Apply(checked.notes);
     };
     // Put back the current release's deployment.
     let restored = async {
@@ -471,6 +474,8 @@ struct CheckedRelease {
     _dir: donat_server::config_store::PrivateDir,
     metadata: donat_metadata::Metadata,
     sources: Vec<MetadataSourceSelection>,
+    /// What is worth saying on an applied release: an index not built.
+    notes: Vec<String>,
 }
 
 /// What stops a release from being served, as `validate` finds it for each of
@@ -536,9 +541,10 @@ async fn check_release(
     use config_store::schema::{self, Applied};
     let mut plans = Vec::new();
     let mut refusals = Vec::new();
+    let mut notes = Vec::new();
     for (source, selection) in postgres.iter().zip(&sources) {
         match schema::plan_for(&selection.database_url, &source.tables).await {
-            Ok(Applied::Done(steps)) => plans.push((selection, steps)),
+            Ok(Applied::Done { steps, .. }) => plans.push((selection, steps)),
             Ok(Applied::Refused(found)) => refusals.extend(found),
             Ok(Applied::Retry(reason)) => return Err(Verdict::Retry(reason)),
             Err(error) => {
@@ -556,7 +562,11 @@ async fn check_release(
     // table or a column the serving release does not read.
     for (selection, steps) in &plans {
         match schema::execute(&selection.database_url, steps).await {
-            Ok(Applied::Done(done)) => {
+            Ok(Applied::Done {
+                steps: done,
+                notes: said,
+            }) => {
+                notes.extend(said);
                 for step in &done {
                     tracing::info!(release = number, source = %selection.source_name, "{step}");
                 }
@@ -596,6 +606,7 @@ async fn check_release(
         _dir: dir,
         metadata,
         sources,
+        notes,
     })
 }
 

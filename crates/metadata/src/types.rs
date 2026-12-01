@@ -3311,6 +3311,32 @@ pub struct TableEntry {
     /// The primary key a table the configuration creates is given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub primary_key: Vec<String>,
+    /// Sets of columns no two rows share, beyond single `unique` columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique: Vec<Vec<String>>,
+    /// Indexes the applier builds, for the lookups the table is read by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<DeclaredIndex>,
+}
+
+/// An index on a table the configuration owns.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredIndex {
+    pub columns: Vec<String>,
+}
+
+/// The row a column's value points at, in another table.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnReference {
+    /// `schema.name`, or a name in `public`.
+    pub table: String,
+    pub column: String,
+    /// What happens to this row when the one it points at is deleted:
+    /// `restrict` (the default), `cascade`, `set_null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<String>,
 }
 
 /// One column of a table the configuration owns.
@@ -3332,6 +3358,12 @@ pub struct DeclaredColumn {
     /// `identity`: the database numbers the rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated: Option<String>,
+    /// No two rows share a value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unique: bool,
+    /// The value is a row of another table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<ColumnReference>,
 }
 
 impl TableEntry {

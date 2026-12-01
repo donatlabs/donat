@@ -327,3 +327,129 @@ fn a_release_from_before_a_column_was_added_is_published_again() {
     );
     assert_eq!(columns_of(&s, "orders").len(), 5, "nothing was dropped");
 }
+
+fn constraints_of(s: &Running, table: &str) -> Vec<String> {
+    db(s)
+        .query(
+            "SELECT conname::text FROM pg_constraint WHERE conrelid = ('public.' || $1)::regclass
+             UNION SELECT indexname::text FROM pg_indexes WHERE schemaname = 'public' AND tablename = $1
+             ORDER BY 1",
+            &[&table],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[test]
+fn unique_keys_foreign_keys_and_indexes_are_created_and_hold() {
+    let s = deployment("config_schema_keys");
+    let owner = person("ann", "owner");
+    answered(call(
+        &s,
+        &owner,
+        "config_create_table",
+        json!({
+            "source": "default", "schema": "public", "name": "owners",
+            "columns": [
+                { "name": "id", "type": "bigint", "generated": "identity" },
+                { "name": "email", "type": "text", "required": true, "unique": true }
+            ],
+            "primary_key": ["id"]
+        }),
+    ));
+    answered(call(
+        &s,
+        &owner,
+        "config_create_table",
+        json!({
+            "source": "default", "schema": "public", "name": "visits",
+            "columns": [
+                { "name": "id", "type": "bigint", "generated": "identity" },
+                { "name": "owner_id", "type": "bigint", "required": true,
+                  "references": { "table": "owners", "column": "id", "on_delete": "cascade" } },
+                { "name": "day", "type": "date", "required": true }
+            ],
+            "primary_key": ["id"],
+            "unique": [["owner_id", "day"]]
+        }),
+    ));
+    answered(call(
+        &s,
+        &owner,
+        "config_add_index",
+        json!({ "source": "default", "table": "visits", "columns": ["day"] }),
+    ));
+    answered(call(&s, &owner, "config_publish", json!({})));
+    let said = apply(&s);
+    assert_eq!(release(&s, &owner, 2)["current"], json!(true), "{said}");
+    assert_eq!(
+        constraints_of(&s, "visits"),
+        [
+            "visits_day_idx",
+            "visits_owner_id_day_key",
+            "visits_owner_id_fkey",
+            "visits_pkey"
+        ]
+    );
+    assert!(constraints_of(&s, "owners").contains(&"owners_email_key".to_string()));
+
+    let mut db = db(&s);
+    db.batch_execute(
+        "INSERT INTO public.owners (email) VALUES ('a@example.com');
+         INSERT INTO public.visits (owner_id, day) VALUES (1, '2026-12-01');",
+    )
+    .unwrap();
+    let duplicate = db
+        .batch_execute("INSERT INTO public.owners (email) VALUES ('a@example.com')")
+        .unwrap_err();
+    assert_eq!(
+        duplicate.code(),
+        Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
+    );
+    db.batch_execute("DELETE FROM public.owners").unwrap();
+    let left: i64 = db
+        .query_one("SELECT count(*) FROM public.visits", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(left, 0, "on_delete: cascade");
+}
+
+#[test]
+fn a_unique_key_over_rows_that_share_a_value_is_refused() {
+    let s = deployment("config_schema_unique_refused");
+    let owner = person("ann", "owner");
+    orders(&s, &owner);
+    answered(call(&s, &owner, "config_publish", json!({})));
+    apply(&s);
+    db(&s)
+        .batch_execute("INSERT INTO public.orders (owner, total) VALUES ('bob', 1), ('bob', 2)")
+        .unwrap();
+    let file = "databases/default/tables/public_orders.yaml";
+    let read = answered(call(
+        &s,
+        &owner,
+        "config_read_document",
+        json!({ "path": file }),
+    ));
+    let content = format!("{}unique:\n- - owner\n", read["content"].as_str().unwrap());
+    answered(call(
+        &s,
+        &owner,
+        "config_write_document",
+        json!({ "path": file, "content": content }),
+    ));
+    answered(call(&s, &owner, "config_publish", json!({})));
+    apply(&s);
+    let refused = release(&s, &owner, 3);
+    assert_eq!(refused["state"], json!("refused"), "{refused}");
+    assert!(
+        refused["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("orders_owner_key"),
+        "{refused}"
+    );
+    assert!(!constraints_of(&s, "orders").contains(&"orders_owner_key".to_string()));
+}

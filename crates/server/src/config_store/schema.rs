@@ -295,10 +295,265 @@ pub fn plan(
     }
 }
 
+/// The name the applier gives a constraint or an index it makes: the table,
+/// the columns, what it is (`key`, `fkey`, `idx`) — Postgres's own spelling
+/// for a unique key — shortened with a hash past 63 bytes.
+fn object_name(table: &str, columns: &[String], suffix: &str) -> String {
+    let name = format!("{table}_{}_{suffix}", columns.join("_"));
+    if name.len() <= 63 {
+        return name;
+    }
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(name.as_bytes());
+    let short: String = hash
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{}_{short}", &name[..54])
+}
+
+/// What a table already has of what the applier makes: its constraints, with
+/// the declaration the applier wrote on each it made (`COMMENT ON
+/// CONSTRAINT`), and its indexes, with whether each is valid.
+#[derive(Debug, Default, Clone)]
+pub struct Existing {
+    pub constraints: std::collections::BTreeMap<String, Option<String>>,
+    pub indexes: std::collections::BTreeMap<String, bool>,
+}
+
+/// How the applier marks a constraint it made with what it was declared as.
+fn mark(spec: &str) -> String {
+    format!("donat: {spec}")
+}
+
+/// The unique keys, foreign keys and indexes of every owned table, as the
+/// statements that add those the database lacks: every unique key first, then
+/// every foreign key (one may point at a column another table makes unique),
+/// then the indexes. A key the applier made and the release now declares
+/// differently is refused — keys are not changed in place. A key over rows
+/// that break it fails when it is added, and the release is refused with what
+/// Postgres said; an index is built `CONCURRENTLY` after the publication's
+/// transaction, and one left invalid by an earlier failure is dropped first.
+pub fn keys_plan(
+    tables: &[TableEntry],
+    existing: &HashMap<(String, String), Existing>,
+) -> Result<Vec<String>, Vec<String>> {
+    let mut uniques = Vec::new();
+    let mut foreign = Vec::new();
+    let mut indexes = Vec::new();
+    let mut refusals = Vec::new();
+    // Constraint and index names share a schema's namespace.
+    let mut taken: HashMap<(String, String), String> = HashMap::new();
+    for entry in tables {
+        let (schema, name) = (
+            entry.table.schema().to_string(),
+            entry.table.name().to_string(),
+        );
+        let qualified = format!("{schema}.{name}");
+        if entry.columns.is_empty() {
+            if !entry.unique.is_empty() || !entry.indexes.is_empty() {
+                refusals.push(format!(
+                    "`{qualified}`: unique keys and indexes are declared on a table the configuration owns — this one declares no columns, so its shape is the database's"
+                ));
+            }
+            continue;
+        }
+        let table_sql = format!("{}.{}", ident(&schema), ident(&name));
+        let here = existing.get(&(schema.clone(), name.clone()));
+        let mut claim = |object: &str, refusals: &mut Vec<String>| match taken
+            .insert((schema.clone(), object.to_string()), qualified.clone())
+        {
+            Some(other) => {
+                refusals.push(format!(
+                        "`{qualified}`: `{object}` is the name of another key or index of `{other}`; rename a column so the two differ"
+                    ));
+                false
+            }
+            None => true,
+        };
+        // A key the applier made, declared now as `spec`: nothing to do when it
+        // matches, a refusal when it does not; absent, the statements to add it.
+        let constraint = |object: &str,
+                          spec: String,
+                          add: String,
+                          out: &mut Vec<String>,
+                          refusals: &mut Vec<String>| {
+            match here.and_then(|existing| existing.constraints.get(object)) {
+                Some(Some(marked)) if *marked != mark(&spec) => refusals.push(format!(
+                    "`{qualified}`: `{object}` is `{}` in the database and declared `{spec}`; changing a key is not done by the applier yet",
+                    marked.trim_start_matches("donat: ")
+                )),
+                // Made by the applier as declared, or made by hand: left alone.
+                Some(_) => {}
+                None => {
+                    out.push(add);
+                    out.push(format!(
+                        "COMMENT ON CONSTRAINT {} ON {table_sql} IS '{}'",
+                        ident(object),
+                        mark(&spec).replace('\'', "''")
+                    ));
+                }
+            }
+        };
+        let declared = |column: &str| entry.columns.iter().any(|c| c.name == column);
+        let list = |columns: &[String]| {
+            columns
+                .iter()
+                .map(|c| ident(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut unique: Vec<Vec<String>> = entry
+            .columns
+            .iter()
+            .filter(|column| column.unique)
+            .map(|column| vec![column.name.clone()])
+            .collect();
+        unique.extend(entry.unique.iter().cloned());
+        for columns in &unique {
+            if columns.is_empty() || columns.iter().any(|c| !declared(c)) {
+                refusals.push(format!(
+                    "`{qualified}`: unique {columns:?} names a column the table does not declare"
+                ));
+                continue;
+            }
+            let object = object_name(&name, columns, "key");
+            if !claim(&object, &mut refusals) {
+                continue;
+            }
+            constraint(
+                &object,
+                format!("unique ({})", columns.join(", ")),
+                format!(
+                    "ALTER TABLE {table_sql} ADD CONSTRAINT {} UNIQUE ({})",
+                    ident(&object),
+                    list(columns)
+                ),
+                &mut uniques,
+                &mut refusals,
+            );
+        }
+        for column in &entry.columns {
+            let Some(reference) = &column.references else {
+                continue;
+            };
+            let (target_schema, target) = reference
+                .table
+                .split_once('.')
+                .unwrap_or(("public", &reference.table));
+            if !is_name(target_schema) || !is_name(target) || !is_name(&reference.column) {
+                refusals.push(format!(
+                    "`{qualified}`: column `{}` references `{}.{}`, which is not a table and column name",
+                    column.name, reference.table, reference.column
+                ));
+                continue;
+            }
+            let required = is_required(column, entry.primary_key.contains(&column.name));
+            let on_delete = match reference.on_delete.as_deref() {
+                None | Some("restrict") => "RESTRICT",
+                Some("cascade") => "CASCADE",
+                Some("set_null") if !required => "SET NULL",
+                Some("set_null") => {
+                    refusals.push(format!(
+                        "`{qualified}`: column `{}` is required, so its row cannot be kept with an empty reference (`on_delete: set_null`)",
+                        column.name
+                    ));
+                    continue;
+                }
+                Some(other) => {
+                    refusals.push(format!(
+                        "`{qualified}`: column `{}`: `on_delete: {other}` — restrict, cascade or set_null",
+                        column.name
+                    ));
+                    continue;
+                }
+            };
+            let object = object_name(&name, std::slice::from_ref(&column.name), "fkey");
+            if !claim(&object, &mut refusals) {
+                continue;
+            }
+            constraint(
+                &object,
+                format!(
+                    "{} references {target_schema}.{target} ({}) on delete {}",
+                    column.name,
+                    reference.column,
+                    on_delete.to_ascii_lowercase()
+                ),
+                format!(
+                    "ALTER TABLE {table_sql} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}.{} ({}) ON DELETE {on_delete}",
+                    ident(&object),
+                    ident(&column.name),
+                    ident(target_schema),
+                    ident(target),
+                    ident(&reference.column)
+                ),
+                &mut foreign,
+                &mut refusals,
+            );
+        }
+        for index in &entry.indexes {
+            if index.columns.is_empty() || index.columns.iter().any(|c| !declared(c)) {
+                refusals.push(format!(
+                    "`{qualified}`: index {:?} names a column the table does not declare",
+                    index.columns
+                ));
+                continue;
+            }
+            let object = object_name(&name, &index.columns, "idx");
+            if !claim(&object, &mut refusals) {
+                continue;
+            }
+            match here.and_then(|existing| existing.indexes.get(&object)) {
+                Some(true) => {}
+                found => {
+                    if found == Some(&false) {
+                        indexes.push(format!(
+                            "{DROP_INDEX} {}.{}",
+                            ident(&schema),
+                            ident(&object)
+                        ));
+                    }
+                    indexes.push(format!(
+                        "{CONCURRENT_INDEX} {} ON {table_sql} ({})",
+                        ident(&object),
+                        list(&index.columns)
+                    ));
+                }
+            }
+        }
+    }
+    if !refusals.is_empty() {
+        return Err(refusals);
+    }
+    uniques.extend(foreign);
+    uniques.extend(indexes);
+    Ok(uniques)
+}
+
+/// How an index step starts: it runs after the publication's transaction,
+/// one statement at a time, and a failure to build one refuses nothing.
+const CONCURRENT_INDEX: &str = "CREATE INDEX CONCURRENTLY IF NOT EXISTS";
+/// An index left invalid, dropped before it is built again.
+const DROP_INDEX: &str = "DROP INDEX CONCURRENTLY IF EXISTS";
+
+/// The schema-qualified name of the index an index step builds.
+fn index_of(step: &str) -> Option<String> {
+    let rest = step.strip_prefix(CONCURRENT_INDEX)?.trim_start();
+    let (name, rest) = rest.split_once(" ON ")?;
+    let schema = rest.split('.').next()?;
+    Some(format!("{schema}.{name}"))
+}
+
 /// What applying the declared schema came to.
 pub enum Applied {
-    /// The statements run, in order (none when nothing differed).
-    Done(Vec<String>),
+    /// The statements run, in order (none when nothing differed), and what is
+    /// worth saying on the release: an index that was not built.
+    Done {
+        steps: Vec<String>,
+        notes: Vec<String>,
+    },
     /// What the declaration asks that the applier does not take.
     Refused(Vec<String>),
     /// Nothing about the release: a lock not granted in time, a deadlock, a
@@ -332,10 +587,19 @@ pub async fn plan_for(database_url: &str, tables: &[TableEntry]) -> anyhow::Resu
         .filter(|entry| !entry.columns.is_empty())
         .collect();
     if owned.is_empty() {
-        return Ok(Applied::Done(Vec::new()));
+        // Nothing owned; a key or index declared on a tracked table is still
+        // said, not ignored.
+        return Ok(match keys_plan(tables, &HashMap::new()) {
+            Err(refusals) => Applied::Refused(refusals),
+            Ok(_) => Applied::Done {
+                steps: Vec::new(),
+                notes: Vec::new(),
+            },
+        });
     }
     let client = super::db::connect(database_url).await?;
     let mut live: HashMap<(String, String), Vec<LiveColumn>> = HashMap::new();
+    let mut existing: HashMap<(String, String), Existing> = HashMap::new();
     for entry in &owned {
         let (schema, name) = (
             entry.table.schema().to_string(),
@@ -368,6 +632,37 @@ pub async fn plan_for(database_url: &str, tables: &[TableEntry]) -> anyhow::Resu
             )]));
         }
         if exists == Some(true) {
+            let constraints = client
+                .query(
+                    "SELECT con.conname::text, obj_description(con.oid, 'pg_constraint')
+                       FROM pg_catalog.pg_constraint con
+                       JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                      WHERE n.nspname = $1 AND c.relname = $2",
+                    &[&schema, &name],
+                )
+                .await?;
+            let indexes = client
+                .query(
+                    "SELECT ic.relname::text, i.indisvalid
+                       FROM pg_catalog.pg_index i
+                       JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+                       JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                      WHERE n.nspname = $1 AND c.relname = $2",
+                    &[&schema, &name],
+                )
+                .await?;
+            existing.insert(
+                (schema.clone(), name.clone()),
+                Existing {
+                    constraints: constraints
+                        .iter()
+                        .map(|row| (row.get(0), row.get(1)))
+                        .collect(),
+                    indexes: indexes.iter().map(|row| (row.get(0), row.get(1))).collect(),
+                },
+            );
             live.insert(
                 (schema, name),
                 rows.iter()
@@ -381,23 +676,40 @@ pub async fn plan_for(database_url: &str, tables: &[TableEntry]) -> anyhow::Resu
         }
     }
     let owned: Vec<TableEntry> = owned.into_iter().cloned().collect();
-    Ok(match plan(&owned, &live) {
-        Ok(steps) => Applied::Done(steps),
-        Err(refusals) => Applied::Refused(refusals),
+    Ok(match (plan(&owned, &live), keys_plan(tables, &existing)) {
+        (Ok(mut steps), Ok(keys)) => {
+            steps.extend(keys);
+            Applied::Done {
+                steps,
+                notes: Vec::new(),
+            }
+        }
+        (Err(mut refusals), Err(more)) => {
+            refusals.extend(more);
+            Applied::Refused(refusals)
+        }
+        (Err(refusals), _) | (_, Err(refusals)) => Applied::Refused(refusals),
     })
 }
 
 /// Run planned statements in one transaction: all of them, or none.
 pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<Applied> {
     if steps.is_empty() {
-        return Ok(Applied::Done(Vec::new()));
+        return Ok(Applied::Done {
+            steps: Vec::new(),
+            notes: Vec::new(),
+        });
     }
+    let concurrent =
+        |step: &&String| step.starts_with(CONCURRENT_INDEX) || step.starts_with(DROP_INDEX);
+    let (indexes, in_transaction): (Vec<&String>, Vec<&String>) =
+        steps.iter().partition(concurrent);
     let mut client = super::db::connect(database_url).await?;
     let transaction = client.transaction().await?;
     transaction
         .batch_execute("SET LOCAL lock_timeout = '5s'")
         .await?;
-    for step in steps {
+    for step in &in_transaction {
         if let Err(error) = transaction.batch_execute(step).await {
             return Ok(if is_passing(&error) {
                 Applied::Retry(format!("`{step}`: {error}"))
@@ -409,7 +721,30 @@ pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<App
     if let Err(error) = transaction.commit().await {
         return Ok(Applied::Retry(format!("committing the schema: {error}")));
     }
-    Ok(Applied::Done(steps.to_vec()))
+    let mut done: Vec<String> = in_transaction.into_iter().cloned().collect();
+    let mut notes = Vec::new();
+    // Each index on its own, outside a transaction, without blocking writes.
+    // One that fails to build is dropped, not kept invalid, and said on the
+    // release; the release is still applied — no query's correctness needs an
+    // index, and the next release builds it again.
+    for step in indexes {
+        match client.batch_execute(step).await {
+            Ok(()) => done.push(step.clone()),
+            Err(error) => {
+                let index = index_of(step).unwrap_or_else(|| step.clone());
+                let dropped = client
+                    .batch_execute(&format!("{DROP_INDEX} {index}"))
+                    .await
+                    .map(|()| "dropped".to_string())
+                    .unwrap_or_else(|drop| format!("could not be dropped: {drop}"));
+                tracing::warn!(%error, %index, "an index was not built");
+                notes.push(format!(
+                    "index {index} was not built ({error}); it {dropped}, and the next release builds it again"
+                ));
+            }
+        }
+    }
+    Ok(Applied::Done { steps: done, notes })
 }
 
 #[cfg(test)]
@@ -532,6 +867,139 @@ primary_key: [id]
             refusals[0].contains("rewrites the whole table"),
             "{refusals:?}"
         );
+    }
+
+    #[test]
+    fn unique_keys_foreign_keys_and_indexes_are_added_once() {
+        let orders = table(
+            "table: { schema: public, name: orders }
+columns:
+  - { name: id, type: bigint, generated: identity }
+  - { name: number, type: text, required: true, unique: true }
+  - { name: pet_id, type: bigint, references: { table: pets, column: id, on_delete: cascade } }
+  - { name: placed, type: date }
+primary_key: [id]
+unique: [[pet_id, placed]]
+indexes:
+  - { columns: [placed] }
+",
+        );
+        let steps = keys_plan(std::slice::from_ref(&orders), &HashMap::new()).unwrap();
+        insta::assert_snapshot!(steps.join("\n"));
+        let made = |spec: &str| Some(mark(spec));
+        let there = HashMap::from([(
+            ("public".to_string(), "orders".to_string()),
+            Existing {
+                constraints: [
+                    ("orders_number_key".to_string(), made("unique (number)")),
+                    (
+                        "orders_pet_id_placed_key".to_string(),
+                        made("unique (pet_id, placed)"),
+                    ),
+                    (
+                        "orders_pet_id_fkey".to_string(),
+                        made("pet_id references public.pets (id) on delete cascade"),
+                    ),
+                ]
+                .into(),
+                indexes: [("orders_placed_idx".to_string(), true)].into(),
+            },
+        )]);
+        assert_eq!(
+            keys_plan(std::slice::from_ref(&orders), &there).unwrap(),
+            Vec::<String>::new()
+        );
+        // A key declared differently from how it was made is refused; an
+        // index left invalid is dropped and built again.
+        let mut changed = there.clone();
+        let orders_there = changed
+            .get_mut(&("public".to_string(), "orders".to_string()))
+            .unwrap();
+        orders_there.constraints.insert(
+            "orders_pet_id_fkey".to_string(),
+            made("pet_id references public.pets (id) on delete restrict"),
+        );
+        orders_there
+            .indexes
+            .insert("orders_placed_idx".to_string(), false);
+        let refusals = keys_plan(std::slice::from_ref(&orders), &changed).unwrap_err();
+        assert!(
+            refusals[0].contains("changing a key is not done"),
+            "{refusals:?}"
+        );
+        let orders_there = changed
+            .get_mut(&("public".to_string(), "orders".to_string()))
+            .unwrap();
+        orders_there.constraints.insert(
+            "orders_pet_id_fkey".to_string(),
+            made("pet_id references public.pets (id) on delete cascade"),
+        );
+        assert_eq!(
+            keys_plan(&[orders], &changed).unwrap(),
+            [
+                r#"DROP INDEX CONCURRENTLY IF EXISTS "public"."orders_placed_idx""#,
+                r#"CREATE INDEX CONCURRENTLY IF NOT EXISTS "orders_placed_idx" ON "public"."orders" ("placed")"#,
+            ]
+        );
+        assert_eq!(
+            index_of(r#"CREATE INDEX CONCURRENTLY IF NOT EXISTS "orders_placed_idx" ON "shop"."orders" ("placed")"#)
+                .unwrap(),
+            r#""shop"."orders_placed_idx""#
+        );
+    }
+
+    #[test]
+    fn every_unique_key_comes_before_any_foreign_key() {
+        let visits = table(
+            "table: { schema: public, name: visits }\ncolumns:\n  - { name: owner_email, type: text, references: { table: owners, column: email } }\n",
+        );
+        let owners = table(
+            "table: { schema: public, name: owners }\ncolumns:\n  - { name: email, type: text, unique: true }\n",
+        );
+        let steps = keys_plan(&[visits, owners], &HashMap::new()).unwrap();
+        let unique = steps.iter().position(|s| s.contains("UNIQUE")).unwrap();
+        let foreign = steps
+            .iter()
+            .position(|s| s.contains("FOREIGN KEY"))
+            .unwrap();
+        assert!(unique < foreign, "{steps:?}");
+    }
+
+    #[test]
+    fn names_that_meet_and_keys_on_a_tracked_table_are_refused() {
+        let clash = table(
+            "table: { schema: public, name: orders }\ncolumns:\n  - { name: a_b, type: text, unique: true }\n  - { name: a, type: text }\n  - { name: b, type: text }\nunique: [[a, b]]\n",
+        );
+        assert!(
+            keys_plan(&[clash], &HashMap::new()).unwrap_err()[0].contains("name of another key")
+        );
+        let tracked =
+            table("table: { schema: public, name: legacy }\nindexes:\n  - { columns: [x] }\n");
+        assert!(
+            keys_plan(&[tracked], &HashMap::new()).unwrap_err()[0]
+                .contains("shape is the database's")
+        );
+        let keyed = table(
+            "table: { schema: public, name: t }\ncolumns:\n  - { name: id, type: bigint, references: { table: u, column: id, on_delete: set_null } }\nprimary_key: [id]\n",
+        );
+        assert!(keys_plan(&[keyed], &HashMap::new()).unwrap_err()[0].contains("set_null"));
+    }
+
+    #[test]
+    fn a_key_over_an_undeclared_column_or_an_impossible_delete_is_refused() {
+        let bad = table(
+            "table: { schema: public, name: orders }
+columns:
+  - { name: pet_id, type: bigint, required: true, references: { table: pets, column: id, on_delete: set_null } }
+unique: [[nope]]
+indexes:
+  - { columns: [missing] }
+",
+        );
+        let refusals = keys_plan(&[bad], &HashMap::new()).unwrap_err();
+        assert_eq!(refusals.len(), 3, "{refusals:?}");
+        assert!(refusals.iter().any(|r| r.contains("set_null")));
+        assert!(object_name(&"t".repeat(40), &["c".repeat(40)], "key").len() <= 63);
     }
 
     #[test]
