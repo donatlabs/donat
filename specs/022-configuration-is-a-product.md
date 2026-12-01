@@ -110,8 +110,10 @@ its digest so it never runs twice. It is for moving data and for what the
 declaration cannot say (an extension, a view, a trigger). The check runs it
 against the scratch copy first.
 
-### Existing projects
+### Existing projects (phase 7)
 
+A new deployment never needs a file: `donat config init` and then the
+editors' tools. A project that already has files is loaded once:
 `donat config import --metadata-dir <dir> [--migrations-dir <dir>]`: the
 migrations run as they do today (refinery, history kept); the release is the
 metadata directory; tables without `columns` stay tracked. `donat config
@@ -191,18 +193,29 @@ checked by connecting to it in the applier before publishing.
 
 ## Phases
 
-1. **Store and boot.** `donat_config`, `config import/export`, boot from the
-   current release. Equivalence test: petshop booted from a directory and from
-   an imported release serve the same schema.
-2. **Applier and swap.** `donat apply`, queue, scratch check, `NOTIFY`, swap
-   without restart; rollback.
-3. **Declared schema.** `columns` and friends, the plan, confirmations, data
-   changes, `adopt`.
-4. **Editors' tools.** MCP tools and the refusals above.
+Writing straight into the deployment comes first; files come last, for the
+projects that already have them.
+
+1. **Store, first editor, boot.** `donat_config`; `donat config init
+   --editor <role>` writes release 1 (`version.yaml`, `configuration.yaml`
+   naming the editor, the default source) and makes it current — the one
+   deploy-time step, as `donat auth user` makes the first person; `serve`,
+   `validate` and `migrate` run from the current release.
+2. **Editors write the draft.** MCP tools for the roles in `editors`: read,
+   write and delete a draft document, diff against the current release; the
+   refusals (a non-editor sees no tool). Editing by meaning starts here with
+   the first verbs: add a table, add a column, grant a role.
+3. **Applier, publish, swap.** `donat apply`, queue, scratch check,
+   `NOTIFY`, swap without restart; publish an earlier release again.
+4. **Declared schema.** `columns` and friends, the plan, confirmations, data
+   changes.
 5. **Panel.** Configuration screens from the Donat design system blocks.
 6. **Secrets and sources.** `value_from_secret`, adding a database and a
    connector from the panel.
-7. **Hosted service.** The control plane stops holding drafts; the console
+7. **Files, for those who have them.** `donat config import` for an existing
+   metadata directory (petshop, pethub, a customer's repository), `export`
+   for review and backup, `adopt` for a table whose shape the database holds.
+8. **Hosted service.** The control plane stops holding drafts; the console
    is each organization's panel; the provisioner runs `serve` and `apply`.
 
 Each phase is its own pull request with its conformance cases first.
