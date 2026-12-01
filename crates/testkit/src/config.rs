@@ -141,25 +141,31 @@ fn walk_bases(dir: &Path, found: &mut Vec<Base>, seen: &mut Vec<PathBuf>) -> Res
         }
         seen.push(base.clone());
         walk_bases(&base, found, seen)?;
-        let (migrations, engine_env, source) = base_application(&base)?;
+        let application = base_application(&base)?;
         found.push(Base {
-            migrations,
-            engine_env,
-            source,
+            migrations: application.migrations,
+            engine_env: application.engine_env,
+            source: application.source,
             metadata: base,
         });
     }
     Ok(())
 }
 
+/// What a base's own application says about testing it.
+#[derive(Default)]
+struct BaseApplication {
+    migrations: Option<PathBuf>,
+    engine_env: BTreeMap<String, String>,
+    source: Option<String>,
+}
+
 /// A base's migrations and engine environment: what its application's
 /// `donat.test.yaml` names, or else the `migrations/` beside its metadata
 /// directory and no environment.
-fn base_application(
-    metadata: &Path,
-) -> Result<(Option<PathBuf>, BTreeMap<String, String>, Option<String>)> {
+fn base_application(metadata: &Path) -> Result<BaseApplication> {
     let Some(app_dir) = metadata.parent() else {
-        return Ok((None, BTreeMap::new(), None));
+        return Ok(BaseApplication::default());
     };
     if app_dir.join(FILE_NAME).exists() {
         let text = std::fs::read_to_string(app_dir.join(FILE_NAME))
@@ -172,9 +178,16 @@ fn base_application(
                 .migrations
                 .map(|m| app_dir.join(m))
                 .or(beside.is_dir().then_some(beside));
-            return Ok((migrations, cfg.engine_env, Some(cfg.source)));
+            return Ok(BaseApplication {
+                migrations,
+                engine_env: cfg.engine_env,
+                source: Some(cfg.source),
+            });
         }
     }
     let beside = app_dir.join("migrations");
-    Ok((beside.is_dir().then_some(beside), BTreeMap::new(), None))
+    Ok(BaseApplication {
+        migrations: beside.is_dir().then_some(beside),
+        ..BaseApplication::default()
+    })
 }
