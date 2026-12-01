@@ -60,10 +60,12 @@ The running engine still never changes what it is by itself.
    the draft (one set of `path → text` documents in the layout a metadata
    directory has today), releases (frozen sets with a digest, the check's
    verbatim output, the schema plan, author and time), and the pointer to
-   the current release. YAML is the format of every document. A metadata
-   directory is a release: `donat config import` loads one, `donat config
-   export` writes the current release back to files. Exported v2 metadata
-   still loads without conversion.
+   the current release. YAML is the format of every document. A new
+   deployment never needs a file: everything is written straight into the
+   draft. For projects that already have files, a metadata directory is a
+   release — `donat config import` loads one, `donat config export` writes
+   the current release back — and exported v2 metadata still loads without
+   conversion.
 2. **The schema is declared, and migrations are derived.** A table's file
    declares its desired shape — columns, types, keys, uniqueness, checks,
    indexes, foreign keys — beside its permissions. The applier compares it
@@ -86,8 +88,8 @@ The running engine still never changes what it is by itself.
 4. **Who edits.** The release itself declares its editors
    (`configuration.yaml`: `editors: [<role>, …]`) — ordinary classic roles
    granted by a verified session, never a built-in or bypassing role. The
-   first release is imported at deploy time, as the first user is created by
-   `donat auth`. Editors get the engine's configuration tools (MCP) and
+   first release is created at deploy time by `donat config init --editor
+   <role>`, as the first person is created by `donat auth user`. Editors get the engine's configuration tools (MCP) and
    screens (panel): read, write and delete a draft document, diff against the
    current release, check, publish, publish an earlier release again. Nobody
    else sees them; no GraphQL root exposes `donat_config`.
