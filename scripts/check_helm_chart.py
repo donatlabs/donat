@@ -282,6 +282,7 @@ RENDERS: list[tuple[list[str], str]] = [
     # pod the chart makes takes service links.
     (["--show-only", "templates/deployment.yaml"], "enableServiceLinks: false"),
     (["--show-only", "templates/migrations-job.yaml"], "enableServiceLinks: false"),
+    (["--show-only", "templates/tests/test-readyz.yaml"], "enableServiceLinks: false"),
 ]
 # Text a render must NOT contain.
 ABSENT: list[tuple[list[str], str]] = [

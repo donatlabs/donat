@@ -35,31 +35,48 @@ const REQUEST_STEP: CompiledStepId = CompiledStepId::literal("request");
 pub(super) fn compile_stripe_checkout_completed_trigger_spec(
     metadata: &Metadata,
     definition: ConnectorDefinition,
+    with_payment: bool,
 ) -> Result<TriggerSpec, String> {
     let declarations = ContractDeclarations::new(metadata)?;
     let event_id = declarations.contract([("provider_event_id", "string!")].into_iter())?;
     let event_type = declarations.contract([("event_type", "string!")].into_iter())?;
-    let output = declarations.contract(
-        [
-            ("provider_event_id", "string!"),
-            ("event_type", "string!"),
-            ("checkout_session_id", "string!"),
-            ("client_reference_id", "uuid!"),
-            ("payment_status", "string!"),
+    // 1.0.0's fields exactly, so a process deployed against them recompiles
+    // to its own revision; the payment's details only for an instance that
+    // asked for them.
+    let mut fields = vec![
+        ("provider_event_id", "string!"),
+        ("event_type", "string!"),
+        ("checkout_session_id", "string!"),
+        ("client_reference_id", "uuid!"),
+        ("payment_status", "string!"),
+    ];
+    if with_payment {
+        fields.extend([
             ("payment_link", "string!"),
             ("amount_total", "bigint!"),
             ("currency", "string!"),
-        ]
-        .into_iter(),
-    )?;
+        ]);
+    }
+    let output = declarations.contract(fields.into_iter())?;
+    let (trigger_version, event_version) = if with_payment {
+        (
+            super::stripe::STRIPE_TRIGGER_WITH_PAYMENT_VERSION,
+            StableSemver::new(1, 1, 0),
+        )
+    } else {
+        (
+            super::stripe::STRIPE_TRIGGER_VERSION,
+            StableSemver::new(1, 0, 0),
+        )
+    };
     Ok(TriggerSpec::Webhook {
         connector: ConnectorId::parse(definition.module_name)
             .map_err(|_| "Stripe connector name is not a canonical ABI ID".to_owned())?,
         connector_version: parse_stable_semver(definition.semantic_version)?,
         trigger: TriggerId::parse(super::stripe::COMPLETED_WEBHOOK_TRIGGER)
             .map_err(|_| "Stripe webhook trigger is not a canonical ABI ID".to_owned())?,
-        trigger_version: parse_stable_semver(super::stripe::STRIPE_TRIGGER_VERSION)?,
-        event_version: StableSemver::new(1, 1, 0),
+        trigger_version: parse_stable_semver(trigger_version)?,
+        event_version,
         runtime_abi_epoch: definition.runtime_abi,
         authenticator: VersionedProcessorRef {
             id: AuthenticatorId::literal("stripe.webhook.signature"),

@@ -76,7 +76,10 @@ pub fn problems(
             .and_then(serde_json::Value::as_u64)
             .filter(|asked| *asked > 0)
             .unwrap_or(default_pool);
-        let their_own = own_prefix.is_some_and(|prefix| {
+        // Never the deployment's own source: whatever variable names its
+        // address, its pool is the role's.
+        let their_own = source.name != "default"
+            && own_prefix.is_some_and(|prefix| {
             source
                 .configuration
                 .connection_info
@@ -281,5 +284,18 @@ mod tests {
         }))
         .expect("metadata parses");
         assert_eq!(problems(&greedy, 12, 30, 12, Some("APP_")).len(), 2);
+        // The deployment's own source is counted whatever its variable is
+        // called: a declaration cannot move it out of the role's pool.
+        let renamed: Metadata = serde_json::from_value(json!({
+            "version": 3,
+            "sources": [
+                { "name": "default", "kind": "postgres", "configuration": { "connection_info": {
+                    "database_url": { "from_env": "APP_OWN_URL" }, "pool_settings": { "max_connections": 12 } } }, "tables": [] },
+                { "name": "shop", "kind": "postgres", "configuration": { "connection_info": {
+                    "database_url": { "from_env": "DONAT_GRAPHQL_DATABASE_URL" }, "pool_settings": { "max_connections": 12 } } }, "tables": [] }
+            ]
+        }))
+        .expect("metadata parses");
+        assert_eq!(problems(&renamed, 12, 30, 12, Some("APP_")).len(), 1);
     }
 }

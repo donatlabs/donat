@@ -160,6 +160,12 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
   if (!Array.isArray(c.fields) || c.fields.length === 0) return `${c.name}: no fields`;
   const names = new Set(c.fields.map((field) => field?.name));
   const writeOnly = new Set(c.fields.filter((field) => field?.writeOnly === true).map((field) => field.name));
+  for (const wanted of [c.displayField, ...(c.list ?? []), c.status?.field, ...(c.highlights ?? []), ...(c.related ?? [])]) {
+    if (wanted !== undefined && !names.has(wanted)) return `${c.name}: ${wanted} is not one of its fields`;
+  }
+  // No role reads a write-only column back: a list, a title, an order or an
+  // action that asked for it would be refused, or get nothing, every time.
+  // (The order may name any other column, declared as a field or not.)
   for (const wanted of [
     c.displayField,
     ...(c.list ?? []),
@@ -167,13 +173,14 @@ export function declaredResourceProblem(config: unknown, earlier: readonly strin
     ...(c.highlights ?? []),
     ...(c.related ?? []),
     c.defaultSort?.field,
+    ...(c.actions ?? []).flatMap((action) => [
+      action?.typeField,
+      action?.when?.field,
+      ...Object.values(action?.variables ?? {}).map((source) =>
+        source && typeof source === 'object' && 'field' in source ? source.field : undefined,
+      ),
+    ]),
   ]) {
-    // The key is read whether or not it is declared as a field.
-    if (wanted !== undefined && wanted !== (c.idField ?? 'id') && !names.has(wanted)) {
-      return `${c.name}: ${wanted} is not one of its fields`;
-    }
-    // No role reads such a column back; a list or a title that asked for it
-    // would be refused by the engine on every page.
     if (wanted !== undefined && writeOnly.has(wanted)) {
       return `${c.name}: ${wanted} is written and never read, so it cannot be shown`;
     }
@@ -275,7 +282,12 @@ export function declaredResource(config: DeclaredResourceConfig): StandResource 
 export function declaredDefinitionOptions(config: DeclaredResourceConfig) {
   const idField = config.idField ?? 'id';
   const displayField = config.displayField ?? idField;
-  const columns = config.list ?? config.fields.slice(0, 3).map((field) => field.name);
+  const columns =
+    config.list ??
+    config.fields
+      .filter((field) => !field.writeOnly)
+      .slice(0, 3)
+      .map((field) => field.name);
   return {
     basePath: `/${config.name}`,
     label: config.label,
@@ -335,7 +347,14 @@ export function declaredDefinitionOptions(config: DeclaredResourceConfig) {
         };
         fields[field.name] = field.to
           ? f.relation({ to: field.to, system, label: field.label, required: field.required ?? false })
-          : field.kind === 'dateTime'
+          : // Written and never read: a password input whatever kind it was
+            // given, so a number or an address is not shown as it is typed.
+            field.writeOnly
+            ? f.string({
+                ...common,
+                meta: { ...(field.options ? { options: field.options } : {}), kind: 'secret', writeOnly: true },
+              })
+            : field.kind === 'dateTime'
             ? f.dateTime({ system: true, label: field.label })
             : field.kind === 'number'
               ? f.number(common)
@@ -345,12 +364,7 @@ export function declaredDefinitionOptions(config: DeclaredResourceConfig) {
                   ? f.email(common)
                   : field.kind === 'text'
                     ? f.textarea(common)
-                    : field.writeOnly
-                      ? f.string({
-                          ...common,
-                          meta: { ...(field.options ? { options: field.options } : {}), kind: 'secret', writeOnly: true },
-                        })
-                      : field.kind === 'link'
+                    : field.kind === 'link'
                       ? f.string({ ...common, meta: { ...(field.options ? { options: field.options } : {}), kind: 'link' } })
                       : f.string(common);
       }

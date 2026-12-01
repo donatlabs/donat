@@ -428,6 +428,43 @@ describe('resources a stand declares', () => {
         fields: [{ name: 'label', label: 'Plan' }],
       }),
     ).toBeNull();
+    // Any column may order the list, declared or not; never a write-only one.
+    expect(declaredResourceProblem({ ...base, defaultSort: { field: 'created_at', direction: 'desc' } })).toBeNull();
+    expect(declaredResourceProblem({ ...base, defaultSort: { field: 'url', direction: 'asc' } })).toContain(
+      'url is written and never read',
+    );
+    // The key is not a column to show unless declared as one.
+    expect(declaredResourceProblem({ ...base, list: ['id'] })).toContain('id is not one of its fields');
+    // An action cannot read what is never fetched.
+    expect(
+      declaredResourceProblem({
+        ...base,
+        actions: [
+          {
+            name: 'test',
+            label: 'Test',
+            mutation: 'mutation ($u: String!) { test(u: $u) { ok } }',
+            variables: { u: { field: 'url' } },
+            confirm: { title: 't', description: 'd' },
+            done: 'ok',
+          },
+        ],
+      }),
+    ).toContain('url is written and never read');
+    // With no list declared, the first columns skip a write-only field.
+    const first = declaredDefinitionOptions({
+      ...base,
+      fields: [{ name: 'url', label: 'Address', writeOnly: true as const }, { name: 'name', label: 'Name' }],
+    }) as unknown as { views: { list: { columns: string[] } } };
+    expect(first.views.list.columns).toEqual(['name']);
+    // A write-only field is a password input whatever kind it was given.
+    const numberSecret = declaredDefinitionOptions({
+      name: 'pins',
+      table: 'pin',
+      label: { single: 'Pin', plural: 'Pins' },
+      fields: [{ name: 'pin', label: 'PIN', kind: 'number', writeOnly: true }],
+    }).fields({ string: (o: unknown) => ({ kind: 'string', ...(o as object) }), number: (o: unknown) => ({ kind: 'number', ...(o as object) }) }) as Record<string, unknown>;
+    expect(fieldMeta('pin', numberSecret.pin as never).writeOnly).toBe(true);
     expect(declaredResourceProblem({ ...base, list: ['name', 'url'] })).toContain('url is written and never read');
     expect(declaredResourceProblem({ ...base, displayField: 'url' })).toContain('url is written and never read');
     expect(

@@ -33,6 +33,23 @@ import { isEmpty, type FieldMeta } from './resource-meta';
  *   a create-only field (an email that names the account) is shown, read-only,
  *   instead of offered and then silently dropped.
  */
+/**
+ * What an edit sends for one field: a field somebody changed, or one the
+ * record came with, cleared to null (false for a yes/no). A write-only value
+ * left empty is not sent at all: it was never read, so empty means "keep
+ * what was written", never "erase it".
+ */
+export function editedValue(
+  field: Pick<FieldMeta, 'kind' | 'writeOnly'>,
+  value: unknown,
+  touched: boolean,
+  inRecord: boolean,
+): { send: boolean; value?: unknown } {
+  if (field.writeOnly && isEmpty(value)) return { send: false };
+  if (!touched && !inRecord) return { send: false };
+  return { send: true, value: isEmpty(value) ? (field.kind === 'boolean' ? false : null) : value };
+}
+
 export function ResourceForm({
   mode,
   fields,
@@ -129,8 +146,9 @@ export function ResourceForm({
       const value = values[field.name];
       if (mode === 'create') {
         if (!isEmpty(value)) out[field.name] = value;
-      } else if (touched.has(field.name) || (record !== undefined && field.name in record)) {
-        out[field.name] = isEmpty(value) ? (field.kind === 'boolean' ? false : null) : value;
+      } else {
+        const sent = editedValue(field, value, touched.has(field.name), record !== undefined && field.name in record);
+        if (sent.send) out[field.name] = sent.value;
       }
     }
     return out;

@@ -201,6 +201,7 @@ connector's `webhook_secret`, and advances a parked process.
 # connector
 config:
   webhook_secret: { value_from_env: STRIPE_WEBHOOK_SECRET }
+  settings: { checkout_event: with_payment }   # the event also says what was paid
 ```
 
 ```yaml
@@ -213,8 +214,11 @@ config:
       correlate:
         client_reference_id: { input: order_id }
       guard:
-        rule: payment_is_paid
-        with: { payment_status: { event: payment_status } }
+        rule: paid_through_the_link              # paid, and through this order's own link
+        with:
+          payment_status: { event: payment_status }
+          payment_link: { event: payment_link }
+          expected_link: { input: payment_link_id }
     deadline: 1h
     next: confirmed
     on_timeout: timed_out
@@ -222,8 +226,14 @@ config:
 
 - The Stripe module reads one event, `checkout.session.completed`, and gives
   a process `checkout_session_id`, `client_reference_id` (a uuid) and
-  `payment_status`. Other Stripe events are verified, audited and refused;
-  a process cannot wait on them.
+  `payment_status`; with `settings: { checkout_event: with_payment }` also
+  `payment_link`, `amount_total` and `currency`. Other Stripe events are
+  verified, audited and refused; a process cannot wait on them.
+- `client_reference_id` is a parameter the buyer can put on *any* Payment
+  Link of the account: correlating on it says which order a buyer claims to
+  pay for, not what was paid. Guard on `payment_link` (or `amount_total` and
+  `currency`) being the order's own, or a cheap link pays for an expensive
+  order.
 - `correlate` binds the delivery to **this** instance by a domain key. Without
   it, an authentic webhook advances the wrong order.
 - `guard` is a rule over the event's own fields — an authentic, correlated
