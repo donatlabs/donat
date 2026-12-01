@@ -173,7 +173,7 @@ fn the_digest_names_the_set_not_the_order_it_was_read_in() {
 ### Task 4: Serving, validating and migrating from the current release
 
 **Files:**
-- Modify: `crates/server/src/config_store/mod.rs` (add `materialize`), `crates/server/src/main.rs` (`--config-source <dir|database>` on `serve`, `validate`, `migrate`; env `DONAT_CONFIG_SOURCE`)
+- Modify: `crates/server/Cargo.toml` (`tempfile` moves from dev-dependencies to dependencies, or is added from the workspace), `crates/server/src/config_store/mod.rs` (add `materialize`), `crates/server/src/main.rs` (`--config-source <dir|database>` on `serve`, `validate`, `migrate`; env `DONAT_CONFIG_SOURCE`)
 - Test: `crates/conformance/tests/it/config_store.rs`
 
 **Interfaces:**
