@@ -53,8 +53,28 @@ fn the_store_has_releases_their_documents_and_one_current_pointer() {
         "{error}"
     );
 
-    // A document's path never leaves the configuration.
-    for path in ["../escape.yaml", "/etc/passwd", "a/../b.yaml"] {
+    // A document's path has one spelling and never leaves the configuration:
+    // the same rule the engine's writer applies.
+    for path in ["version.yaml", "a/b.yaml", ".hidden"] {
+        db.execute(
+            "INSERT INTO donat_config.release_document (release, path, content) VALUES (1, $1, '')",
+            &[&path],
+        )
+        .unwrap_or_else(|error| panic!("{path}: {error}"));
+    }
+    for path in [
+        "",
+        "/a",
+        "a/",
+        "a//b",
+        "./a",
+        "a/./b",
+        "a/.",
+        "..",
+        "a/../b",
+        "x.yaml/.",
+        "../escape.yaml",
+    ] {
         let error = db
             .execute(
                 "INSERT INTO donat_config.release_document (release, path, content) VALUES (1, $1, '')",
@@ -418,5 +438,69 @@ fn migrate_from_the_database_deploys_the_release_processes() {
     assert!(
         active > 0,
         "petshop's processes are deployed from the release"
+    );
+}
+
+#[test]
+fn init_never_changes_the_editor_of_a_release_that_is_current() {
+    let suite = migrated("config_store_init_other_editor");
+    donat_config(&suite, &["init", "--editor", "owner"]).expect("init");
+    let error = donat_config(&suite, &["init", "--editor", "manager"]).expect_err("refused");
+    assert!(
+        error.contains("its editors are [owner], not `manager`"),
+        "{error}"
+    );
+    let shown = donat_config(&suite, &["show"]).expect("show");
+    assert!(shown.contains("editors: owner"), "{shown}");
+}
+
+#[test]
+fn a_command_that_reads_a_directory_refuses_the_database_source() {
+    let suite = migrated("config_store_other_command");
+    donat_config(&suite, &["init", "--editor", "owner"]).expect("init");
+    let output = donat(
+        &suite,
+        &[
+            "--config-source",
+            "database",
+            "codegen",
+            "go",
+            "--out",
+            "/tmp/x",
+        ],
+        &[],
+    );
+    assert!(!output.status.success());
+    assert!(
+        said(&output).contains(
+            "--config-source database is read by serve, validate, migrate and dump-core-config"
+        ),
+        "{}",
+        said(&output)
+    );
+    // `config` itself never needs the source.
+    let shown = donat(
+        &suite,
+        &["--config-source", "database", "config", "show"],
+        &[],
+    );
+    assert!(shown.status.success(), "{}", said(&shown));
+}
+
+#[test]
+fn a_release_in_the_database_composes_nothing_outside_itself() {
+    let suite = migrated("config_store_extends");
+    let dir = std::env::temp_dir().join(format!("donat-config-extends-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("version.yaml"), "version: 3\n").unwrap();
+    std::fs::write(dir.join("extends.yaml"), "extends:\n  - path: /etc\n").unwrap();
+    store_directory_as_current_release(&suite, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let output = donat(&suite, &["--config-source", "database", "validate"], &[]);
+    assert!(!output.status.success());
+    assert!(
+        said(&output).contains("release 1 has extends.yaml"),
+        "{}",
+        said(&output)
     );
 }

@@ -16,26 +16,37 @@ pub struct Document {
     pub content: String,
 }
 
-/// Where a document lands under `root`, or why it may not: only plain names,
-/// never a leading `/`, `..`, `.` or a prefix — a release cannot place a file
-/// outside the configuration.
+/// Whether `path` is a document path: `/`-separated segments, none of them
+/// empty, `.` or `..` — so no leading or trailing `/` and no `//`. One
+/// spelling per file: two documents can never land on the same one, and none
+/// outside the configuration. The `release_document.path` CHECK refuses the
+/// same set.
+pub fn is_document_path(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// Where a document lands under `root`, or why it may not.
 fn place(root: &Path, path: &str) -> anyhow::Result<PathBuf> {
     let relative = Path::new(path);
-    let plain = !path.is_empty()
+    let plain = is_document_path(path)
         && relative
             .components()
             .all(|component| matches!(component, Component::Normal(_)));
     if !plain {
         return Err(anyhow!(
-            "document `{path}` would be written outside the configuration"
+            "`{path}` is not a document path: it would be written outside the configuration, \
+             or under a second spelling of another document's"
         ));
     }
     Ok(root.join(relative))
 }
 
 /// Write `documents` under `dir`: parents created, each file readable by this
-/// user alone. Refuses a document whose path leaves `dir`, before writing
-/// anything.
+/// user alone. Refuses a document whose path is not a document path, before
+/// writing anything.
 pub fn write_dir(dir: &Path, documents: &[Document]) -> anyhow::Result<()> {
     let placed = documents
         .iter()
@@ -88,17 +99,47 @@ pub struct PrivateDir {
 }
 
 impl PrivateDir {
+    /// A fresh directory under the system's temporary directory. Its name is
+    /// random: a process that is pid 1 in every container, restarted after it
+    /// was killed, finds its last run's directory still there and must not be
+    /// stopped by it.
     pub fn new(prefix: &str) -> anyhow::Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .with_context(|| format!("creating {}", path.display()))?;
-        Ok(Self { path })
+        Self::new_in(&std::env::temp_dir(), prefix, || {
+            format!(
+                "{}-{}",
+                uuid::Uuid::new_v4().simple(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )
+        })
+    }
+
+    /// The same, under `base`, naming candidates with `suffix` until one is
+    /// free. A name somebody else holds — a leftover, a planted directory or
+    /// link — is skipped, never entered and never removed.
+    fn new_in(
+        base: &Path,
+        prefix: &str,
+        mut suffix: impl FnMut() -> String,
+    ) -> anyhow::Result<Self> {
+        let mut last = None;
+        for _ in 0..16 {
+            let path = base.join(format!("{prefix}-{}", suffix()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last = Some(path);
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("creating {}", path.display()));
+                }
+            }
+        }
+        Err(anyhow!(
+            "no free directory name under {} (last tried {})",
+            base.display(),
+            last.map(|path| path.display().to_string())
+                .unwrap_or_default()
+        ))
     }
 
     pub fn path(&self) -> &Path {
@@ -148,8 +189,33 @@ mod tests {
     }
 
     #[test]
-    fn a_path_out_of_the_configuration_is_refused_and_nothing_is_written() {
-        for path in ["../escape.yaml", "/etc/passwd", "a/../../b", "./x.yaml", ""] {
+    fn a_document_path_has_one_spelling() {
+        for path in [
+            "version.yaml",
+            "databases/default/tables/tables.yaml",
+            "a\\b",
+            ".hidden",
+        ] {
+            assert!(is_document_path(path), "{path}");
+        }
+        for path in [
+            "", "/a", "a/", "a//b", "./a", "a/./b", "a/.", "..", "a/../b", "x.yaml/.",
+        ] {
+            assert!(!is_document_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_document_path_is_refused_and_nothing_is_written() {
+        for path in [
+            "../escape.yaml",
+            "/etc/passwd",
+            "a/../../b",
+            "./x.yaml",
+            "",
+            "a//b",
+            "x.yaml/.",
+        ] {
             let dir = PrivateDir::new("donat-test-release").unwrap();
             let error = write_dir(
                 dir.path(),
@@ -157,7 +223,7 @@ mod tests {
             )
             .expect_err(path);
             assert!(
-                error.to_string().contains("outside the configuration"),
+                error.to_string().contains("not a document path"),
                 "{path}: {error}"
             );
             assert!(
@@ -177,6 +243,26 @@ mod tests {
         assert_ne!(digest(&set), digest(&[doc("a", "2"), doc("b", "2")]));
         // A path and its content are not confused for another split of the same bytes.
         assert_ne!(digest(&[doc("ab", "")]), digest(&[doc("a", "b")]));
+    }
+
+    #[test]
+    fn a_taken_name_is_skipped_never_entered_or_removed() {
+        let base = PrivateDir::new("donat-test-base").unwrap();
+        // What a killed run left behind, and what somebody planted.
+        std::fs::create_dir(base.path().join("donat-release-taken")).unwrap();
+        std::os::unix::fs::symlink("/", base.path().join("donat-release-link")).unwrap();
+        let mut names = ["taken", "link", "free"].into_iter().map(String::from);
+        let dir =
+            PrivateDir::new_in(base.path(), "donat-release", || names.next().unwrap()).unwrap();
+        assert_eq!(dir.path(), base.path().join("donat-release-free"));
+        drop(dir);
+        assert!(base.path().join("donat-release-taken").exists());
+        assert!(
+            base.path()
+                .join("donat-release-link")
+                .symlink_metadata()
+                .is_ok()
+        );
     }
 
     #[test]

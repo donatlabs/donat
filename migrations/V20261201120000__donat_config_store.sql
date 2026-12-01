@@ -6,18 +6,25 @@ CREATE SCHEMA donat_config;
 
 CREATE TABLE donat_config.release (
     number     bigserial PRIMARY KEY,
-    digest     text NOT NULL UNIQUE,
+    -- Not unique: publishing an earlier release again is a new release
+    -- with the same content.
+    digest     text NOT NULL,
     status     text NOT NULL DEFAULT 'current'
                CHECK (status IN ('current', 'superseded')),
     created_by text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- A document's path is relative and stays inside the configuration: no
--- leading slash, no `..` component.
+-- A document's path has one spelling and stays inside the configuration:
+-- `/`-separated segments, none empty, `.` or `..` (so no leading or trailing
+-- `/`, no `//`). The engine's `config_store::is_document_path` is the same
+-- rule.
 CREATE TABLE donat_config.release_document (
     release bigint NOT NULL REFERENCES donat_config.release (number),
-    path    text NOT NULL CHECK (path <> '' AND path !~ '(^/|(^|/)\.\.(/|$))'),
+    path    text NOT NULL CHECK (
+                path ~ '^[^/]+(/[^/]+)*$'
+                AND path !~ '(^|/)\.\.?(/|$)'
+            ),
     content text NOT NULL,
     PRIMARY KEY (release, path)
 );

@@ -210,6 +210,19 @@ async fn materialize_config_source(
     if args.config_source == ConfigSource::Dir {
         return Ok(None);
     }
+    // The commands that read their metadata from the current release. Every
+    // other one is refused rather than quietly reading a directory instead.
+    let command = match &args.command {
+        None | Some(Command::Serve(_)) => "serve",
+        Some(Command::Validate(_)) => "validate",
+        Some(Command::Migrate(_)) => "migrate",
+        Some(Command::DumpCoreConfig(_)) => "dump-core-config",
+        Some(_) => anyhow::bail!(
+            "--config-source database is read by serve, validate, migrate and \
+             dump-core-config; this command reads a metadata directory (unset \
+             DONAT_CONFIG_SOURCE for it)"
+        ),
+    };
     let named_elsewhere = args.metadata_dir.is_some()
         || match &args.command {
             Some(Command::Migrate(m)) => m.metadata_dir.is_some(),
@@ -223,11 +236,30 @@ async fn materialize_config_source(
              do not also give a metadata directory (--metadata-dir or DONAT_METADATA_DIR)"
         );
     }
-    let database_url = resolve_global_database_url(args, &|name| std::env::var(name))?
-        .ok_or_else(|| anyhow::anyhow!("--config-source database needs --database-url"))?;
+    let database_url =
+        resolve_global_database_url(args, &|name| std::env::var(name))?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--config-source database needs the database: --database-url, \
+                 --metadata-database-url or DONAT_DATABASE_URL"
+            )
+        })?;
     let current = config_store::current_release(&database_url)
         .await?
         .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+    // A release in the database is the whole configuration: it composes
+    // nothing from a directory outside itself.
+    if current
+        .documents
+        .iter()
+        .any(|document| document.path == "extends.yaml")
+    {
+        anyhow::bail!(
+            "release {} has extends.yaml: a release kept in the database composes nothing \
+             outside itself",
+            current.number
+        );
+    }
+    tracing::debug!(command, "metadata from the current release");
     let dir = config_store::PrivateDir::new("donat-release")?;
     config_store::write_dir(dir.path(), &current.documents)?;
     tracing::info!(release = current.number, digest = %current.digest, "serving release {}", current.number);
@@ -2924,6 +2956,20 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
                     println!("release {number} is current (created)");
                 }
                 config_store::Initialized::AlreadyCurrent(number) => {
+                    // `init` names the first editor; it never changes one.
+                    let current = config_store::current_release(&database_url)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+                    let editors = config_store::editors(&current.documents)?;
+                    if !editors.iter().any(|editor| editor == &init.editor) {
+                        anyhow::bail!(
+                            "release {number} is already current and its editors are [{}], \
+                             not `{}`: init names the first editor only, and changing editors \
+                             is an edit to the configuration",
+                            editors.join(", "),
+                            init.editor
+                        );
+                    }
                     println!("release {number} is current (already current)");
                 }
             }

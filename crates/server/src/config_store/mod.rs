@@ -12,5 +12,5 @@ pub mod documents;
 pub mod init;
 
 pub use db::{Current, Initialized, NO_CURRENT_RELEASE, current_release};
-pub use documents::{Document, PrivateDir, digest, write_dir};
+pub use documents::{Document, PrivateDir, digest, is_document_path, write_dir};
 pub use init::{editors, first_release, is_role_name};
