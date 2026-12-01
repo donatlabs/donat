@@ -1401,8 +1401,11 @@ pub(crate) fn resolve_source_url(source: &Source, default_url: &str) -> String {
     if let Some(connection_info) = &source.configuration.connection_info {
         return match &connection_info.database_url {
             DatabaseUrl::Url(url) => url.clone(),
+            // Through the secrets the editors keep too (`secrets::current`
+            // falls back to the environment), so a database connected from the
+            // configuration is reached by the release that declares it.
             DatabaseUrl::FromEnv { from_env } => {
-                std::env::var(from_env).unwrap_or_else(|_| default_url.to_string())
+                crate::secrets::current(from_env).unwrap_or_else(|| default_url.to_string())
             }
         };
     }

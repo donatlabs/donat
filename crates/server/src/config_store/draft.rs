@@ -396,6 +396,19 @@ pub async fn replace(
     Ok(changed)
 }
 
+/// Every document of the draft, by path.
+pub async fn read_all(database_url: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    let documents = draft_documents(&transaction).await?;
+    transaction.commit().await?;
+    Ok(documents
+        .into_iter()
+        .map(|document| (document.path, document.content))
+        .collect())
+}
+
 /// The channel the applier listens on for a release to decide.
 pub const QUEUED_CHANNEL: &str = "donat_config_queued";
 
