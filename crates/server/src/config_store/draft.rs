@@ -33,7 +33,10 @@ pub fn refusal(path: &str, content: &str) -> Option<String> {
             content.len()
         ));
     }
-    if let Err(error) = serde_yaml::from_str::<serde_yaml::Value>(content) {
+    // A metadata directory also holds text that is not YAML — knowledge
+    // written as Markdown — so only a `.yaml` document must parse as one.
+    let yaml = path.ends_with(".yaml") || path.ends_with(".yml");
+    if yaml && let Err(error) = serde_yaml::from_str::<serde_yaml::Value>(content) {
         return Some(format!("`{path}` is not YAML: {error}"));
     }
     None
@@ -324,6 +327,73 @@ pub async fn diff(database_url: &str) -> anyhow::Result<Vec<Change>> {
             }
         })
         .collect())
+}
+
+/// What stops a set of documents from being stored, as the draft would
+/// refuse each one: one bad document, or more than a draft keeps.
+pub fn refusal_of_set(documents: &[super::Document]) -> Option<String> {
+    if documents.len() as i64 > MAX_DOCUMENTS {
+        return Some(format!(
+            "{} documents; a configuration keeps at most {MAX_DOCUMENTS}",
+            documents.len()
+        ));
+    }
+    documents
+        .iter()
+        .find_map(|document| refusal(&document.path, &document.content))
+}
+
+/// Make the draft `documents` and nothing else (phase 7: a directory brought
+/// in to be published), journalled under `actor` per document written or
+/// deleted. Refused while a release waits, or when a document is.
+pub async fn replace(
+    database_url: &str,
+    documents: &[super::Document],
+    actor: &str,
+) -> anyhow::Result<usize> {
+    if documents.len() as i64 > MAX_DOCUMENTS {
+        anyhow::bail!(
+            "{} documents; a draft keeps at most {MAX_DOCUMENTS}",
+            documents.len()
+        );
+    }
+    for document in documents {
+        if let Some(refusal) = refusal(&document.path, &document.content) {
+            anyhow::bail!(refusal);
+        }
+    }
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    refuse_while_queued(&transaction).await?;
+    let before = draft_documents(&transaction).await?;
+    let mut changed = 0;
+    for old in &before {
+        if !documents.iter().any(|document| document.path == old.path) {
+            transaction
+                .execute(
+                    "DELETE FROM donat_config.draft_document WHERE path = $1",
+                    &[&old.path],
+                )
+                .await?;
+            transaction
+                .execute(
+                    "INSERT INTO donat_config.journal (actor, action, path) VALUES ($1, 'draft_deleted', $2)",
+                    &[&actor, &old.path],
+                )
+                .await?;
+            changed += 1;
+        }
+    }
+    let written: Vec<(String, String)> = documents
+        .iter()
+        .filter(|document| !before.contains(document))
+        .map(|document| (document.path.clone(), document.content.clone()))
+        .collect();
+    changed += written.len();
+    write_in(&transaction, &written, actor).await?;
+    transaction.commit().await?;
+    Ok(changed)
 }
 
 /// The channel the applier listens on for a release to decide.
