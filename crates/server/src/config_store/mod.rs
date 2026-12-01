@@ -10,6 +10,7 @@
 pub mod db;
 pub mod documents;
 pub mod init;
+pub mod schema;
 
 pub use db::{Current, Initialized, Listener, NO_CURRENT_RELEASE, current_release, listen};
 pub use documents::{Document, PrivateDir, digest, is_document_path, read_dir, write_dir};

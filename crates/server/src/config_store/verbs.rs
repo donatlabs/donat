@@ -315,6 +315,132 @@ pub fn grant_select(
     }])
 }
 
+/// A column the verbs write, checked before it is: its name and its type.
+fn checked_column(column: &donat_metadata::DeclaredColumn) -> Result<Value, String> {
+    checked("column", &column.name)?;
+    super::schema::canonical_type(&column.column_type)?;
+    serde_yaml::to_value(column).map_err(|error| error.to_string())
+}
+
+/// Create a table the configuration owns: tracked in `source` like
+/// [`add_table`], with its `columns` and `primary_key` declared, so the applier
+/// creates it when the release is published.
+pub fn create_table(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    schema: &str,
+    name: &str,
+    columns: &[donat_metadata::DeclaredColumn],
+    primary_key: &[String],
+) -> Result<Vec<Edit>, String> {
+    if columns.is_empty() {
+        return Err("declare at least one column".to_string());
+    }
+    let declared_columns = columns
+        .iter()
+        .map(checked_column)
+        .collect::<Result<Vec<_>, _>>()?;
+    for key in primary_key {
+        if !columns.iter().any(|column| &column.name == key) {
+            return Err(format!(
+                "primary key column `{key}` is not one of the columns"
+            ));
+        }
+    }
+    if declared(documents, source)?
+        .iter()
+        .any(|((s, n), _)| s == schema && n == name)
+    {
+        return Err(format!(
+            "`{schema}.{name}` is already in the configuration; add a column to it with config_add_column"
+        ));
+    }
+    let mut edits = add_table(documents, source, schema, name)?;
+    let file = edits
+        .iter_mut()
+        .find(|edit| edit.before.is_none())
+        .ok_or("the table's document was not written")?;
+    let mut entry = parse(&file.path, &file.after)?;
+    if let Some(mapping) = entry.as_mapping_mut() {
+        mapping.insert("columns".into(), Value::Sequence(declared_columns));
+        if !primary_key.is_empty() {
+            mapping.insert(
+                "primary_key".into(),
+                Value::Sequence(primary_key.iter().map(|key| key.as_str().into()).collect()),
+            );
+        }
+    }
+    file.after = render(&entry);
+    Ok(edits)
+}
+
+/// Add a column to a table the configuration owns. The same column declared
+/// the same way changes nothing; a table whose shape is the database's —
+/// tracked, with no columns declared — is refused.
+pub fn add_column(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    table: &str,
+    column: &donat_metadata::DeclaredColumn,
+) -> Result<Vec<Edit>, String> {
+    let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+    let value = checked_column(column)?;
+    if !documents.contains_key(&tables_path(source)) {
+        return Err(unknown_source(documents, source));
+    }
+    let tables = declared(documents, source)?;
+    let Some((_, at)) = tables.iter().find(|((s, n), _)| s == schema && n == name) else {
+        let known: Vec<String> = tables
+            .iter()
+            .map(|((s, n), _)| format!("{s}.{n}"))
+            .collect();
+        return Err(format!(
+            "source `{source}` has no table `{schema}.{name}`; it has: {}",
+            if known.is_empty() {
+                "none yet (config_create_table creates one)".to_string()
+            } else {
+                known.join(", ")
+            }
+        ));
+    };
+    let before = documents[&at.path].clone();
+    let mut document = parse(&at.path, &before)?;
+    let entry = match at.index {
+        Some(index) => &mut document[index],
+        None => &mut document,
+    };
+    let Some(entry) = entry.as_mapping_mut() else {
+        return Err(format!(
+            "`{}` does not declare the table as a mapping",
+            at.path
+        ));
+    };
+    let Some(Value::Sequence(columns)) = entry.get_mut("columns") else {
+        return Err(format!(
+            "`{schema}.{name}`'s shape is the database's: the configuration tracks it and declares no columns, so it adds none"
+        ));
+    };
+    match columns
+        .iter()
+        .find(|existing| existing.get("name").and_then(Value::as_str) == Some(column.name.as_str()))
+    {
+        Some(existing) if existing == &value => return Ok(Vec::new()),
+        Some(_) => {
+            return Err(format!(
+                "`{schema}.{name}` already declares a column `{}`, declared differently; changing a column is not done yet",
+                column.name
+            ));
+        }
+        None => columns.push(value),
+    }
+    let after = render(&document);
+    Ok(vec![Edit {
+        path: at.path.clone(),
+        before: Some(before),
+        after,
+    }])
+}
+
 /// Make `editors` the roles that edit the configuration: `configuration.yaml`
 /// with its `editors` replaced and whatever else it says kept. The list is
 /// never empty — a configuration nobody may edit is one nobody can fix.
@@ -444,6 +570,88 @@ mod tests {
             )
             .unwrap(),
             []
+        );
+    }
+
+    fn column(yaml: &str) -> donat_metadata::DeclaredColumn {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn a_table_is_created_with_its_columns_and_a_column_added_once() {
+        let edits = create_table(
+            &draft(),
+            "default",
+            "public",
+            "orders",
+            &[
+                column("{ name: id, type: bigint, generated: identity }"),
+                column("{ name: total, type: 'numeric(10,2)', required: true }"),
+            ],
+            &["id".into()],
+        )
+        .unwrap();
+        insta::assert_snapshot!(edits[0].after);
+        let documents = applied(draft(), &edits);
+        let note = column("{ name: note, type: text }");
+        let added = add_column(&documents, "default", "orders", &note).unwrap();
+        assert!(added[0].after.contains("name: note"), "{}", added[0].after);
+        let documents = applied(documents, &added);
+        assert_eq!(
+            add_column(&documents, "default", "orders", &note).unwrap(),
+            []
+        );
+        assert!(
+            add_column(
+                &documents,
+                "default",
+                "orders",
+                &column("{ name: note, type: integer }")
+            )
+            .unwrap_err()
+            .contains("declared differently")
+        );
+        assert!(
+            create_table(
+                &documents,
+                "default",
+                "public",
+                "orders",
+                std::slice::from_ref(&note),
+                &[]
+            )
+            .unwrap_err()
+            .contains("already in the configuration")
+        );
+        assert!(
+            create_table(
+                &documents,
+                "default",
+                "public",
+                "x",
+                &[column("{ name: a, type: money }")],
+                &[]
+            )
+            .unwrap_err()
+            .contains("is not a type")
+        );
+    }
+
+    #[test]
+    fn a_tracked_table_gets_no_column_from_the_configuration() {
+        let documents = applied(
+            draft(),
+            &add_table(&draft(), "default", "public", "pets").unwrap(),
+        );
+        assert!(
+            add_column(
+                &documents,
+                "default",
+                "pets",
+                &column("{ name: a, type: text }")
+            )
+            .unwrap_err()
+            .contains("shape is the database's")
         );
     }
 
