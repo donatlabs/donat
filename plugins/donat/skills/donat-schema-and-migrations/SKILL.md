@@ -32,10 +32,11 @@ sides.
 
 ## Two sets of migrations, one history table
 
-**The image ships the binary and nothing else** — the Dockerfile's only `COPY`
-into the runtime stage is `/usr/local/bin/donat`. There is no `/migrations`
-inside the container, and pointing `--migrations-dir` at one is a hard error
-("reading migrations directory"), not a silent no-op.
+**The image ships the binary and the engine's migrations** — the runtime
+stage copies `/usr/local/bin/donat`, the repository's `migrations/` to
+`/usr/share/donat/migrations`, and the panel. Your application's migrations
+are not in it: mount them. A `--migrations-dir` that does not exist is a hard
+error ("reading migrations directory"), not a silent no-op.
 
 What the binary *does* carry is a two-file bootstrap: cron state and the event
 log are compiled in with `include_str!` and applied by every `migrate` run

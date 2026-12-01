@@ -17,7 +17,8 @@
 //! command-only permission is not reachable by a generic write, which is why
 //! it is the honest way to declare a supervised table write. Only the surfaces
 //! the deployment serves count: GraphQL and REST as
-//! `DONAT_GRAPHQL_ENABLED_APIS` says, MCP tools always.
+//! `DONAT_GRAPHQL_ENABLED_APIS` says, and never for a role `mcp.yaml`
+//! `mcp_only_roles` serves through MCP only; MCP tools always.
 //!
 //! What it does not see: a command's own steps are not followed, so another
 //! command that writes the same column is not named; nor is an edit of a
@@ -366,10 +367,16 @@ pub fn second_routes(metadata: &Metadata, graphql: bool, rest: bool) -> Vec<Stri
                         }
                     }
                 }
-                if graphql && let Some(both) = reachable(metadata, &write, role) {
+                // A role `mcp_only_roles` names has no GraphQL or REST to go
+                // round the approval by: those surfaces refuse its sessions.
+                let off_mcp = !metadata.is_mcp_only_role(role);
+                if graphql
+                    && off_mcp
+                    && let Some(both) = reachable(metadata, &write, role)
+                {
                     routes.push(("GraphQL".to_string(), both));
                 }
-                if rest {
+                if rest && off_mcp {
                     for endpoint in &metadata.rest_endpoints {
                         let query = metadata
                             .query_collections

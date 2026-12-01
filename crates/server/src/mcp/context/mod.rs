@@ -712,7 +712,7 @@ impl<'a> Surface<'a> {
                 .applies_to
                 .tools
                 .iter()
-                .all(|tool| view.tools.contains(tool))
+                .all(|tool| view.tools.contains(tool) || self.metric_tool_for(tool, &view.role))
             && rule
                 .applies_to
                 .tables
@@ -725,6 +725,17 @@ impl<'a> Surface<'a> {
                         .is_some_and(|table| table.has_column(column))
                 })
             })
+    }
+
+    /// Whether `tool` is `query_cube` and `metrics:` publishes it to `role`.
+    fn metric_tool_for(&self, tool: &str, role: &str) -> bool {
+        tool == donat_metadata::cubes::QUERY_CUBE
+            && self
+                .metadata
+                .mcp
+                .metrics
+                .as_ref()
+                .is_some_and(|metrics| self.admits(&metrics.permissions, role))
     }
 
     /// Refuse a rule that names a role it could not be served to: one of the

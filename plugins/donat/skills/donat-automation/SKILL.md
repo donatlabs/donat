@@ -108,15 +108,21 @@ gets. No receiver, no minted token, no request back to `/v1/graphql`.
       command: ingest_linear_issue
       arguments: { identifier: { item: identifier }, title: { item: title } }
 
-# a schedule that starts a flow: the command carries start_process
+# a schedule that starts a flow: the command carries start_process, and the
+# occurrence's own due time is its idempotency key
 - name: nightly_settlement
   schedule: "0 3 * * *"
   invoke:
     command: start_settlement
     session: { role: operator, vars: { x-donat-tenant-id: { column: id } } }
     foreach: { table: { schema: public, name: store }, where: { status: { _eq: active } } }
-    arguments: { store_id: { column: id } }
+    arguments:
+      store_id: { column: id }
+      occurrence: { occurrence: scheduled_time }
 ```
+
+`examples/petshop/metadata/cron_triggers.yaml` is a whole one with its test
+beside it: every morning each active subscription starts its renewal.
 
 On an event trigger the same block has no `foreach`: the row is the one that
 changed (NEW on insert/update, OLD on delete).
@@ -127,8 +133,12 @@ changed (NEW on insert/update, OLD on delete).
 - **The session is declared, never implied.** `role` must be on the target's
   permissions; `vars` are `x-donat-*` / `x-hasura-*` only, and each should be
   `{ column: … }` — a `literal` user id runs every row as that one person. On a tenanted
-  source a command target (or a `then` command) must bind the tenant
-  variable — otherwise the writes have no tenant, and validate refuses.
+  source a command target (or a `then` command) runs as a tenant: the one
+  the session binds, or else — when the row's table is tenant-scoped by a
+  key column — the row's own, so a domain's triggers composed under a
+  tenancy overlay run per tenant without naming it. A row with no tenant
+  fails its work item; a table that is not scoped by a column must bind
+  the variable, or validate refuses.
 - **`foreach.where` is closed:** `_is_null`, `_eq` against a literal, `_and`.
   It is a cross-tenant, permission-free read, which is why it stays small.
   `unnest: [{ column: team_ids, as: team_id }]` fans one row out per array
@@ -136,6 +146,18 @@ changed (NEW on insert/update, OLD on delete).
 - **A bound secret is never journaled.** `donat.trigger_invocations.input`
   shows `***` for any column the role cannot select. That is the contract a
   write-only token was declared under.
+- **`{ occurrence: scheduled_time }` is the occurrence's due time** — the
+  same on every retry and on every replica, so it is the idempotency key of
+  a scheduled command (`idempotency: { key: { argument: … } }`). Cron only:
+  an event trigger has no occurrence, and validate refuses it there.
+- **Two engines may share one database.** Each delivers only the cron
+  occurrences, events and work items of the triggers its own metadata
+  declares; another engine's are left for it, and what no engine has
+  delivered or retried in a day is dropped (a trigger removed everywhere) —
+  so a trigger removed and restored within a day delivers its backlog. Event
+  triggers are installed by `donat migrate` from one metadata, which removes
+  the ones it does not declare: two engines that both have event triggers
+  declare the same ones.
 - **At-least-once, per work item.** The occurrence expands into one journal
   row per work item; each is retried on its own under the trigger's
   `retry_conf`. The handler and the `then` command must be idempotent —

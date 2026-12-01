@@ -854,8 +854,8 @@ fn metric_zone_error(
 /// A knowledge file names roles, and the engine either serves it to every one
 /// of them or does not start: a rule about a table a named role cannot reach,
 /// or a worked example its tool would refuse, is a declaration the runtime
-/// would otherwise quietly drop. `donat validate` reports every such reason;
-/// a boot needs only one to stop.
+/// would otherwise quietly drop. The boot says every such reason at once, as
+/// `donat validate` does: one per restart is a deploy per mistake.
 fn compile_mcp_context(
     metadata: &Metadata,
     catalogs: &HashMap<String, Catalog>,
@@ -867,17 +867,11 @@ fn compile_mcp_context(
     }
     crate::mcp::compile_context(metadata, catalogs)
         .map(Arc::new)
-        .map_err(|problems| {
-            PlanError::validation(
-                "$.knowledge",
-                problems.into_iter().next().unwrap_or_default(),
-            )
-        })
+        .map_err(|problems| PlanError::validation("$.knowledge", problems.join("\n")))
 }
 
-/// What the snapshot supervises — or the first reason the deployment cannot be
-/// supervised as it declares. `donat validate` reports every such reason; a
-/// boot needs only one to stop.
+/// What the snapshot supervises — or every reason the deployment cannot be
+/// supervised as it declares, as `donat validate` reports them.
 fn compile_mcp_supervision(
     metadata: &Metadata,
     catalogs: &HashMap<String, Catalog>,
@@ -887,8 +881,19 @@ fn compile_mcp_supervision(
     crate::mcp::compile_supervision(metadata, catalogs, rule_catalog, compiled)
         .map(Arc::new)
         .map_err(|problems| {
-            let (path, message) = problems.into_iter().next().unwrap_or_default();
-            PlanError::validation(path, message)
+            let path = problems
+                .first()
+                .map(|(path, _)| path.to_string())
+                .unwrap_or_default();
+            let message = match problems.as_slice() {
+                [(_, message)] => message.clone(),
+                _ => problems
+                    .iter()
+                    .map(|(path, message)| format!("{path}: {message}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            PlanError::validation(&path, message)
         })
 }
 
@@ -1166,6 +1171,68 @@ fn url_sets_options(url: &str) -> bool {
     query.split('&').any(|pair| {
         pair.split_once('=')
             .is_some_and(|(key, _)| key == "options")
+    })
+}
+
+/// A database the engine cannot use yet, though it may in a moment: one
+/// that is starting, or a schema `donat migrate` is still applying. The boot
+/// waits for it; it never waits for metadata that is wrong.
+#[derive(Debug)]
+pub struct DatabaseNotReady(pub String);
+
+impl std::fmt::Display for DatabaseNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DatabaseNotReady {}
+
+/// Whether the first sync failed on a database that may yet come up, rather
+/// than on what the deployment declares. Only the first is worth retrying:
+/// metadata a database already refused stays refused, and retrying it hides
+/// the error behind "database not ready" until the attempts run out.
+/// A Postgres error from a server not up yet: no answer at all (the
+/// connection was refused or closed), or one saying it cannot take the
+/// connection yet — class 08 (connection exception) or 57 (operator
+/// intervention: starting up, shutting down).
+fn postgres_not_ready(error: &tokio_postgres::Error) -> bool {
+    match error.as_db_error() {
+        None => {
+            error.is_closed()
+                || std::error::Error::source(error).is_some_and(|s| s.is::<std::io::Error>())
+        }
+        Some(db) => {
+            let code = db.code().code();
+            code.starts_with("08") || code.starts_with("57")
+        }
+    }
+}
+
+pub fn is_database_not_ready(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if cause.is::<DatabaseNotReady>() || cause.is::<std::io::Error>() {
+            return true;
+        }
+        if let Some(error) = cause.downcast_ref::<deadpool_postgres::PoolError>() {
+            // A server that answered "wrong password" or "no such database"
+            // will say so again: only an unanswered or refused connection
+            // is worth waiting for.
+            return match error {
+                deadpool_postgres::PoolError::Backend(error) => postgres_not_ready(error),
+                _ => true,
+            };
+        }
+        if let Some(error) = cause.downcast_ref::<tokio_postgres::Error>() {
+            return postgres_not_ready(error);
+        }
+        if let Some(error) = cause.downcast_ref::<mysql::Error>() {
+            return matches!(
+                error,
+                mysql::Error::IoError(_) | mysql::Error::DriverError(_)
+            );
+        }
+        cause.to_string().starts_with(CLICKHOUSE_UNREACHABLE)
     })
 }
 
@@ -2167,6 +2234,10 @@ fn clickhouse_database(url: &str) -> anyhow::Result<String> {
         .unwrap_or_else(|| "default".to_string()))
 }
 
+/// How a ClickHouse request that reached no server begins its error, so the
+/// boot can tell a server still starting from a refusal.
+const CLICKHOUSE_UNREACHABLE: &str = "ClickHouse is not reachable: ";
+
 async fn clickhouse_post(
     client: &reqwest::Client,
     url: &str,
@@ -2181,7 +2252,13 @@ async fn clickhouse_post(
         .timeout(std::time::Duration::from_secs(300))
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            if error.is_connect() || error.is_timeout() {
+                format!("{CLICKHOUSE_UNREACHABLE}{error}")
+            } else {
+                error.to_string()
+            }
+        })?;
     let status = response.status();
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
@@ -2249,6 +2326,28 @@ async fn clickhouse_post_data(
 
 #[cfg(test)]
 mod snapshot_tests {
+    #[test]
+    fn only_a_database_that_may_come_up_is_waited_for() {
+        let not_ready = |error: anyhow::Error| super::is_database_not_ready(&error);
+        assert!(not_ready(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        ))));
+        assert!(not_ready(
+            anyhow::Error::new(super::DatabaseNotReady("migrating".into())).context("boot")
+        ));
+        assert!(!not_ready(anyhow::anyhow!(
+            "example:x: tool `t` refuses these arguments for role `r`"
+        )));
+        // A ClickHouse that is not up yet, as its catalog read says so.
+        assert!(not_ready(anyhow::Error::msg(format!(
+            "{}error sending request",
+            super::CLICKHOUSE_UNREACHABLE
+        ))));
+        assert!(!not_ready(anyhow::Error::msg(
+            "ClickHouse returned 404 Not Found: Unknown table"
+        )));
+    }
+
     use super::{DEFAULT_STATEMENT_TIMEOUT_SECONDS, url_sets_options};
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;

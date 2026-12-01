@@ -1,0 +1,19 @@
+# Every morning, each active subscription starts its renewal. The command runs
+# in the engine as the subscription worker, one work item per subscription,
+# with the occurrence's own time as the idempotency key: a retried or replayed
+# occurrence charges nobody twice (see start-subscription-renewal.yaml).
+- name: renew_subscriptions
+  schedule: "0 6 * * *"
+  retry_conf:
+    num_retries: 3
+    retry_interval_seconds: 60
+  invoke:
+    command: start_subscription_renewal
+    session:
+      role: subscription_worker
+    foreach:
+      table: { schema: public, name: subscription }
+      where: { status: { _eq: active } }
+    arguments:
+      subscription_id: { column: id }
+      cron_occurrence: { occurrence: scheduled_time }

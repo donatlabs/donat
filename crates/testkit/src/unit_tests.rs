@@ -624,3 +624,46 @@ fn a_held_await_waits_for_as_many_parked_requests_as_it_counts() {
     assert!(first.join().unwrap().unwrap().status().is_success());
     assert!(second.join().unwrap().unwrap().status().is_success());
 }
+
+/// An application test's `response:` keeps its exact shape and takes the
+/// value patterns too: an MCP tool's result carries an id the test cannot
+/// know (`transaction_id: "@number"`). A conformance fixture does not.
+#[test]
+fn an_app_response_takes_value_patterns_and_stays_exact() {
+    use crate::matching::{app_response_matches, response_matches};
+    let exp = json!({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"transaction_id": "@number", "status": "placed"}, "isError": false}});
+    let act = json!({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"transaction_id": 1, "status": "placed"}, "isError": false}});
+    assert!(app_response_matches(&exp, &act, None));
+    assert!(!response_matches(&exp, &act, None));
+    // Still exact: a key the expectation leaves out fails it.
+    let more = json!({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"transaction_id": 1, "status": "placed", "extra": true}, "isError": false}});
+    assert!(!app_response_matches(&exp, &more, None));
+    // A pattern still checks the type.
+    let text = json!({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"transaction_id": "1", "status": "placed"}, "isError": false}});
+    assert!(!app_response_matches(&exp, &text, None));
+    // A string that only starts with `@` is a literal.
+    assert!(app_response_matches(
+        &json!({"handle": "@donat"}),
+        &json!({"handle": "@donat"}),
+        None
+    ));
+}
+
+/// Every kind of step may carry a `description` for the reader; it changes
+/// nothing about the step.
+#[test]
+fn any_step_may_say_what_it_is_for() {
+    use crate::model::Step;
+    for raw in [
+        json!({"description": "Seed a pet", "sql": "insert into pet (name) values ('Rex')"}),
+        json!({"description": "As the clerk", "as": {"role": "clerk"}}),
+        json!({"description": "List", "url": "/mcp", "body": {}, "response": {}}),
+    ] {
+        Step::parse(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
+    }
+    let wrong = Step::parse(json!({"description": 1, "sql": "select 1"})).unwrap_err();
+    assert_eq!(
+        wrong.to_string(),
+        "a step's `description` is a sentence, a string"
+    );
+}

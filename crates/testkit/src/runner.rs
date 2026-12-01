@@ -9,7 +9,7 @@ use serde_json::Value as Json;
 
 use crate::config::AppTestConfig;
 use crate::fixture::load_fixture;
-use crate::matching::{response_matches, strip_mcp_content, subset_matches};
+use crate::matching::{app_response_matches, strip_mcp_content, subset_matches};
 use std::collections::BTreeMap;
 
 use crate::model::{
@@ -413,6 +413,15 @@ impl CaseContext {
             }
             return Ok(());
         }
+        // A step's `description` is words for the reader, never substituted:
+        // `${x}` in it is not a reference to a value.
+        let mut raw = raw.clone();
+        if let Some(map) = raw.as_object_mut()
+            && map.get("description").is_some_and(Json::is_string)
+        {
+            map.remove("description");
+        }
+        let raw = &raw;
         // An HTTP step may capture a value the engine chooses and match it
         // in its own response, so those references wait for the response.
         let substituted = if raw.get("url").is_some() {
@@ -973,7 +982,7 @@ impl CaseContext {
             let ok = allowed.iter().any(|a| {
                 a.get("response")
                     .map(normalize)
-                    .is_some_and(|exp| response_matches(&exp, &resp, query_text))
+                    .is_some_and(|exp| app_response_matches(&exp, &resp, query_text))
             });
             if !ok {
                 return Err(anyhow!(
@@ -983,7 +992,7 @@ impl CaseContext {
             }
         } else if let Some(exp) = &response {
             let exp = normalize(exp);
-            if !response_matches(&exp, &resp, query_text) {
+            if !app_response_matches(&exp, &resp, query_text) {
                 return Err(anyhow!(
                     "{method} {url}: response mismatch\nexpected:\n{}\nactual:\n{}",
                     pretty(&exp),

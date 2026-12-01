@@ -76,7 +76,14 @@ pub fn sel_tree_from_query(query: &str) -> Option<SelMap> {
 /// the tree (and everything once `sel` is None) compare order-insensitively.
 /// Numbers compare by value (1 == 1.0), like Python.
 pub fn json_matches(exp: &Json, act: &Json, sel: Option<&SelMap>) -> bool {
+    matches_with(exp, act, sel, false)
+}
+
+/// [`json_matches`], where `patterns` also lets an expected `"@number"`,
+/// `"@uuid"`... string match as [`subset_matches`] documents.
+fn matches_with(exp: &Json, act: &Json, sel: Option<&SelMap>, patterns: bool) -> bool {
     match (exp, act) {
+        (Json::String(spec), _) if patterns && is_matcher(spec) => matcher(spec, act),
         (Json::Object(e), Json::Object(a)) => {
             if e.len() != a.len() || !e.keys().all(|k| a.contains_key(k)) {
                 return false;
@@ -90,11 +97,14 @@ pub fn json_matches(exp: &Json, act: &Json, sel: Option<&SelMap>) -> bool {
             }
             e.iter().all(|(k, ve)| {
                 let child = sel.and_then(|t| t.get(k)).and_then(|c| c.as_ref());
-                json_matches(ve, &a[k], child)
+                matches_with(ve, &a[k], child, patterns)
             })
         }
         (Json::Array(e), Json::Array(a)) => {
-            e.len() == a.len() && e.iter().zip(a.iter()).all(|(x, y)| json_matches(x, y, sel))
+            e.len() == a.len()
+                && e.iter()
+                    .zip(a.iter())
+                    .all(|(x, y)| matches_with(x, y, sel, patterns))
         }
         (Json::Number(e), Json::Number(a)) => {
             e == a || (e.as_f64().zip(a.as_f64()).is_some_and(|(x, y)| x == y))
@@ -106,6 +116,18 @@ pub fn json_matches(exp: &Json, act: &Json, sel: Option<&SelMap>) -> bool {
 /// Compare a full HTTP-level response: top-level object unordered, the
 /// `data` subtree governed by the query's selection tree.
 pub fn response_matches(exp: &Json, act: &Json, query_text: Option<&str>) -> bool {
+    response_matches_with(exp, act, query_text, false)
+}
+
+/// [`response_matches`] for an application test's `response:`: the same
+/// exact shape, and the value patterns (`"@number"`, `"@uuid"`, `"@gt 0"`...)
+/// an application test may write anywhere. A conformance fixture pins a
+/// contract byte for byte and keeps [`response_matches`].
+pub fn app_response_matches(exp: &Json, act: &Json, query_text: Option<&str>) -> bool {
+    response_matches_with(exp, act, query_text, true)
+}
+
+fn response_matches_with(exp: &Json, act: &Json, query_text: Option<&str>, patterns: bool) -> bool {
     let tree = query_text.and_then(sel_tree_from_query);
     match (exp, act) {
         (Json::Object(e), Json::Object(a)) => {
@@ -114,10 +136,10 @@ pub fn response_matches(exp: &Json, act: &Json, query_text: Option<&str>) -> boo
             }
             e.iter().all(|(k, ve)| {
                 let sel = if k == "data" { tree.as_ref() } else { None };
-                json_matches(ve, &a[k], sel)
+                matches_with(ve, &a[k], sel, patterns)
             })
         }
-        _ => json_matches(exp, act, None),
+        _ => matches_with(exp, act, None, patterns),
     }
 }
 
@@ -142,6 +164,26 @@ pub fn strip_mcp_content(v: &Json) -> Json {
         }
     }
     out
+}
+
+/// Whether `spec` names one of the value patterns [`matcher`] knows.
+fn is_matcher(spec: &str) -> bool {
+    let name = spec.split_once(' ').map_or(spec, |(name, _)| name);
+    matches!(
+        name,
+        "@any"
+            | "@present"
+            | "@uuid"
+            | "@number"
+            | "@string"
+            | "@bool"
+            | "@gt"
+            | "@gte"
+            | "@lt"
+            | "@lte"
+            | "@regex"
+            | "@len"
+    )
 }
 
 /// The comparison an application test's `expect` uses: the expected value

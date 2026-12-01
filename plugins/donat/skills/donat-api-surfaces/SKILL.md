@@ -31,8 +31,15 @@ curl -s localhost:8080/v1/graphql \
   -d '{"query":"{ orders { id order_status total_minor } }"}'
 ```
 
-In production those headers come from a JWT rather than by hand — the secret
-only marks a request as *trusted to assert a role*, and is never a permission.
+In production the role comes from a verified token, never from a header:
+`x-donat-role` only picks between roles the token already grants.
+
+**A refusal is an HTTP 200 with `errors` in the body**, on GraphQL and on
+REST endpoints alike — a missing permission, a failed check, an invalid
+token (`extensions.code: invalid-jwt`, `access-denied`, `validation-failed`).
+That is the GraphQL convention and the Donat v2 contract, so a client and a
+`*_test.yaml` read `errors`, not the status. Only the transport says
+otherwise (a malformed body, a refused MCP request).
 
 ## Saved operations: `query_collections.yaml`
 
@@ -153,6 +160,24 @@ table_tools:
   another silently drops the tool.
 
 Served at `/mcp` (streamable HTTP).
+
+### A role served through MCP only: `mcp_only_roles`
+
+An approval supervises a published tool, not a permission: a role that can
+make the same write through GraphQL or a RESTified endpoint has a way round
+it, and `donat validate` warns so. When the role is an agent's and nothing
+but its tools should reach the business, say so in `mcp.yaml`:
+
+```yaml
+mcp_only_roles: [agent]
+```
+
+GraphQL, relay, subscriptions and RESTified endpoints then refuse a session
+for `agent` — or for a role that inherits it — with `access-denied`, and a
+REST endpoint may not `authenticate.run_as` it; its
+published tools, and an approved call that runs as the person who asked,
+work as before, and the warning goes. One engine serves both: no second
+deployment with its own signing key.
 
 ### Who an MCP client is
 
@@ -670,7 +695,9 @@ What holds for a cube:
 - **A dimension through a relationship must be an object relationship.** An
   array relationship would multiply rows and inflate every sum; it is refused.
 - **Names are letters, digits and `_`**, at most 64, and a member name has no
-  `__`: a time bucket comes back under the key `<name>__<grain>`.
+  `__`: a time bucket comes back under the key `<name>__<grain>`
+  (`ordered_at__month`), and its value is the bucket's start as a timestamp
+  (`2026-11-01T00:00:00`), not a month name — a test matches it as written.
 
 What the agent sends `query_cube` is names and short strings, never a query:
 `cube`, `measures`, `dimensions`, `time_dimension` as
@@ -682,8 +709,9 @@ dimension or time dimension. While the query allowlist is on, `query_cube`
 refuses every call.
 
 Where the deployment also has `context:`, `describe_schema` and `get_context`
-describe each role's cubes after its tables, and a worked example — or a pair
-`store_query` keeps — may name `query_cube`.
+describe each role's cubes after its tables, a worked example — or a pair
+`store_query` keeps — may name `query_cube`, and so may a rule's
+`applies_to.tools` (a rule about how numbers are counted).
 
 **The test is `cubes_test.yaml`**, beside `cubes.yaml`, and the cases that
 matter are the two refusals: the same request giving a narrower role its own

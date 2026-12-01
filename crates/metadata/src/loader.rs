@@ -55,6 +55,11 @@ pub enum LoadError {
         target: PathBuf,
         root: PathBuf,
     },
+    #[error(
+        "{path} is missing: a metadata directory declares its sources there, unless it extends \
+         a base that does (extends.yaml)"
+    )]
+    NoDatabases { path: PathBuf },
     #[error("unsupported metadata version {0} (only version 3 is supported)")]
     UnsupportedVersion(u32),
     #[error("invalid MCP metadata in {path}: {message}")]
@@ -272,12 +277,29 @@ fn load_one_metadata_dir(
         return Err(LoadError::UnsupportedVersion(version.version));
     }
 
+    // An overlay with no tables of its own leaves `databases.yaml` out:
+    // every source it serves comes from the base it extends.
     let databases_path = dir.join("databases").join("databases.yaml");
-    let sources_value = load_yaml_resolved(dir, &databases_path)?;
-    let sources = serde_yaml::from_value(sources_value).map_err(|source| LoadError::Yaml {
-        path: databases_path,
-        source,
-    })?;
+    // An overlay that has table files of its own but no `databases.yaml`
+    // forgot it: those tables would be dropped without a word.
+    let has_table_files = dir.join("databases").is_dir()
+        && std::fs::read_dir(dir.join("databases"))
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+    let sources =
+        if !databases_path.exists() && dir.join("extends.yaml").exists() && !has_table_files {
+            Vec::new()
+        } else if !databases_path.exists() {
+            return Err(LoadError::NoDatabases {
+                path: databases_path,
+            });
+        } else {
+            let sources_value = load_yaml_resolved(dir, &databases_path)?;
+            serde_yaml::from_value(sources_value).map_err(|source| LoadError::Yaml {
+                path: databases_path,
+                source,
+            })?
+        };
 
     // Actions and their custom type system live together in `actions.yaml`,
     // which has two top-level keys: `actions:` (a list) and `custom_types:`
@@ -426,6 +448,37 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
         path: dir.join("mcp.yaml"),
         message,
     })?;
+    // A role served through MCP only is one the deployment declares.
+    if let Some(role) = metadata
+        .mcp
+        .mcp_only_roles
+        .iter()
+        .find(|role| !crate::roles::declared_roles(metadata).contains(*role))
+    {
+        return Err(LoadError::Mcp {
+            path: dir.join("mcp.yaml"),
+            message: format!(
+                "mcp_only_roles names `{role}`, which holds no permission anywhere in this deployment"
+            ),
+        });
+    }
+    // A RESTified endpoint that verifies its own caller runs as the role it
+    // names, past the session check `mcp_only_roles` is enforced at; it may
+    // not name a role served through MCP only.
+    if let Some((endpoint, role)) = metadata.rest_endpoints.iter().find_map(|endpoint| {
+        endpoint
+            .authenticate
+            .as_ref()
+            .filter(|auth| metadata.is_mcp_only_role(&auth.run_as))
+            .map(|auth| (endpoint.name.clone(), auth.run_as.clone()))
+    }) {
+        return Err(LoadError::Mcp {
+            path: dir.join("mcp.yaml"),
+            message: format!(
+                "mcp_only_roles names `{role}`, which rest endpoint `{endpoint}` runs as (authenticate.run_as); a role served through MCP only has no REST endpoint"
+            ),
+        });
+    }
     // Knowledge is served by `mcp.yaml`'s `context:` and either may come from
     // a base, so the pair is judged here and not while a directory is read.
     crate::knowledge::validate_knowledge(metadata)?;
@@ -2157,6 +2210,100 @@ table_tools:
                 "invalid knowledge file {}: roles must name at least one role",
                 root.join("knowledge/rules/nobody.md").display()
             )
+        );
+    }
+
+    /// An overlay with no tables of its own needs no `databases.yaml`: every
+    /// source comes from its base. A directory that extends nothing still
+    /// does, and is told so in words.
+    #[test]
+    fn an_overlay_without_tables_needs_no_databases_file() {
+        let root = tempdir("extends_no_databases");
+        let base = root.join("base");
+        let overlay = root.join("overlay");
+        app_dir(&base, CONTEXT, &[]);
+        metadata_dir(
+            &overlay,
+            &[
+                ("extends.yaml", "extends:\n  - path: ../base\n"),
+                ("knowledge/rules/a-first-rule.md", RULE),
+            ],
+        );
+        std::fs::remove_file(overlay.join("databases/databases.yaml")).unwrap();
+        let metadata = load_metadata_dir(&overlay).expect("the composition loads");
+        assert_eq!(metadata.sources.len(), 1);
+        assert_eq!(metadata.sources[0].name, "default");
+
+        // Table files of its own and no databases.yaml: forgotten, refused.
+        write(
+            &overlay,
+            "databases/default/tables/invoice.yaml",
+            "table: { schema: public, name: invoice }\n",
+        );
+        let error = load_metadata_dir(&overlay).expect_err("tables without databases.yaml");
+        assert!(
+            error.to_string().contains("databases.yaml is missing"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(overlay.join("databases/default")).unwrap();
+
+        let alone = root.join("alone");
+        metadata_dir(&alone, &[]);
+        std::fs::remove_file(alone.join("databases/databases.yaml")).unwrap();
+        let error = load_metadata_dir(&alone).expect_err("nothing declares a source");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{} is missing: a metadata directory declares its sources there, unless it extends a base that does (extends.yaml)",
+                alone.join("databases/databases.yaml").display()
+            )
+        );
+    }
+
+    /// A role served through MCP only has no REST endpoint, including one
+    /// that verifies its own caller and runs as the role.
+    #[test]
+    fn an_mcp_only_role_is_no_endpoints_run_as() {
+        let root = tempdir("mcp_only_run_as");
+        let endpoint = "\
+- name: callback
+  url: callback
+  methods: [POST]
+  definition:
+    query:
+      collection_name: hooks
+      query_name: Search
+  authenticate:
+    signature:
+      header: X-Signature
+      algorithm: hmac_sha256
+      encoding: hex
+      signed_payload: \"{body}\"
+      secret:
+        value_from_env: HOOK_SECRET
+    run_as: staff
+";
+        let collections = "\
+- name: hooks
+  definition:
+    queries:
+      - name: Search
+        query: \"query { pet { id } }\"
+";
+        app_dir(
+            &root,
+            &format!("{CONTEXT}mcp_only_roles: [staff]\n"),
+            &[
+                ("rest_endpoints.yaml", endpoint),
+                ("query_collections.yaml", collections),
+            ],
+        );
+        let error = load_metadata_dir(&root).expect_err("an MCP-only role runs an endpoint");
+        assert!(
+            error.to_string().contains(
+                "mcp_only_roles names `staff`, which rest endpoint `callback` runs as (authenticate.run_as)"
+            ),
+            "{error}"
         );
     }
 

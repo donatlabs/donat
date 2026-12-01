@@ -222,6 +222,13 @@ struct AuthKeyArgs {
     /// How long the key lives: 1 to 365 days, 90 unless given.
     #[arg(long, allow_negative_numbers = true)]
     expires_in_days: Option<i64>,
+    /// When a live key of this name exists, issue nothing and succeed: a
+    /// deploy script may run the command every time.
+    #[arg(long, conflicts_with = "replace")]
+    if_missing: bool,
+    /// When a live key of this name exists, revoke it and issue a new one.
+    #[arg(long)]
+    replace: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1798,7 +1805,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         loop {
             match state.sync_sources().await {
                 Ok(()) => break,
-                Err(e) if attempt < 30 => {
+                // Only a database that may still come up is waited for;
+                // metadata it refused is said at once.
+                Err(e) if attempt < 30 && donat_server::state::is_database_not_ready(&e) => {
                     attempt += 1;
                     tracing::warn!(attempt, error = %e, "database not ready, retrying");
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -2889,8 +2898,25 @@ async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<
                 tenancy_variable
                     .as_ref()
                     .map(|variable| variable.as_deref()),
+                if key.replace {
+                    cli::WhenNamed::Replace
+                } else if key.if_missing {
+                    cli::WhenNamed::Keep
+                } else {
+                    cli::WhenNamed::Refuse
+                },
             )
             .await?;
+            let Some(issued) = issued else {
+                // On stderr: stdout carries a key or nothing, so a script that
+                // captures it never mistakes this notice for one.
+                eprintln!(
+                    "`{}` already has a live key named `{}`; nothing issued",
+                    key.email.trim(),
+                    key.name.trim()
+                );
+                return Ok(());
+            };
             println!("user: {}", issued.user_id);
             println!("key id: {}", issued.key_id);
             println!("expires at: {}", issued.expires_at);
@@ -2944,7 +2970,7 @@ async fn graphql(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let started = donat_server::journal::CallStart::now();
-    let session = match gql::resolve_session(&state, &headers).await {
+    let session = match gql::resolve_data_session(&state, &headers).await {
         Ok(s) => s,
         Err((status, errors)) => return (status, Json(errors)),
     };
@@ -2963,7 +2989,7 @@ async fn graphql_legacy(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let started = donat_server::journal::CallStart::now();
-    let session = match gql::resolve_session(&state, &headers).await {
+    let session = match gql::resolve_data_session(&state, &headers).await {
         Ok(s) => s,
         Err((_, errors)) => return (StatusCode::BAD_REQUEST, Json(errors)),
     };
@@ -2981,7 +3007,7 @@ async fn relay(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let started = donat_server::journal::CallStart::now();
-    let session = match gql::resolve_session(&state, &headers).await {
+    let session = match gql::resolve_data_session(&state, &headers).await {
         Ok(s) => s,
         Err((status, errors)) => return (status, Json(errors)),
     };
