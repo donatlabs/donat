@@ -390,6 +390,9 @@ function useSectionInView(ids: readonly string[]): [string, (id: string) => void
       if (list.includes(named)) setActive(named);
     };
     window.addEventListener('hashchange', onHash);
+    // An address that changed between the render and this listener — the
+    // sections arrive with the session — is read now, not missed.
+    onHash();
     let observer: IntersectionObserver | undefined;
     if (typeof IntersectionObserver !== 'undefined') {
       const visible = new Map<string, boolean>();
