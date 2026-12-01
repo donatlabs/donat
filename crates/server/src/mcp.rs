@@ -1109,6 +1109,16 @@ fn mcp_post_connection_headers(headers: &HeaderMap) -> Result<(), (StatusCode, i
     if let Err(msg) = mcp_method_override_headers(headers) {
         return Err((StatusCode::BAD_REQUEST, -32600, msg));
     }
+    // `Connection: upgrade` is what a proxy that also carries websockets
+    // sends on every request, and is accepted; asking to switch protocol on
+    // /mcp is not.
+    if headers.contains_key("upgrade") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            -32600,
+            "forbidden MCP upgrade header".to_string(),
+        ));
+    }
     if let Err(msg) = mcp_url_override_headers(headers) {
         return Err((StatusCode::BAD_REQUEST, -32600, msg));
     }
@@ -7745,6 +7755,16 @@ mod tests {
             assert_eq!(err.0, StatusCode::FORBIDDEN);
             assert_eq!(err.1, "forbidden MCP CORS preflight header");
         }
+    }
+
+    #[test]
+    fn mcp_takes_connection_upgrade_but_no_upgrade() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION_HEADER, "upgrade".parse().unwrap());
+        mcp_connection_header(&headers, None).unwrap();
+        headers.insert("Upgrade", "h2c".parse().unwrap());
+        let err = mcp_post_connection_headers(&headers).unwrap_err();
+        assert_eq!(err.2, "forbidden MCP upgrade header");
     }
 
     #[test]

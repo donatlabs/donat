@@ -497,18 +497,24 @@ pub fn host_of(url: &str) -> Option<String> {
     Some(host)
 }
 
-/// The caller's trace a request continues, if any. An MCP request always
-/// starts the engine's own: its caller is an assistant's client, and the
-/// trace context in front of it is whatever a proxy or mesh on the way set,
-/// which `/mcp` ignores rather than refuses (ADR operations/013).
-fn continued_trace(route: &str, headers: &axum::http::HeaderMap) -> Option<Traceparent> {
-    if route == "/mcp" {
-        return None;
-    }
-    headers
+/// What the caller's `traceparent` decides: whether this request is
+/// recorded at all (a caller that is not sampling is not recorded here
+/// either), and the trace it continues. An MCP request never continues the
+/// caller's trace — its caller is an assistant's client, and the context in
+/// front of it is whatever a proxy or mesh on the way set, which `/mcp`
+/// ignores rather than refuses — but a mesh's choice not to sample it is
+/// honoured like anyone's (ADR operations/013).
+fn continued_trace(
+    route: &str,
+    headers: &axum::http::HeaderMap,
+) -> (bool, Option<Traceparent>) {
+    let caller = headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_traceparent)
+        .and_then(parse_traceparent);
+    let recorded = !caller.is_some_and(|parent| !parent.sampled);
+    let continued = if route == "/mcp" { None } else { caller };
+    (recorded, continued)
 }
 
 /// The axum middleware that gives every request its span.
@@ -537,8 +543,8 @@ pub async fn trace_request(
         // made out of a bounded queue.
         return next.run(request).await;
     };
-    let incoming = continued_trace(&route, request.headers());
-    if incoming.is_some_and(|parent| !parent.sampled) {
+    let (recorded, incoming) = continued_trace(&route, request.headers());
+    if !recorded {
         return next.run(request).await;
     }
     // An orchestrator's probes arrive every few seconds on every replica: a
@@ -626,19 +632,23 @@ impl Drop for ServerSpan {
 mod tests {
     #[test]
     fn an_mcp_request_starts_its_own_trace_whatever_a_proxy_set() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            "traceparent",
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(continued_trace("/mcp", &headers), None);
-        let continued = continued_trace("/v1/graphql", &headers).unwrap();
+        let header = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("traceparent", value.parse().unwrap());
+            headers
+        };
+        let sampled = header("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        assert_eq!(continued_trace("/mcp", &sampled), (true, None));
+        let (recorded, continued) = continued_trace("/v1/graphql", &sampled);
+        assert!(recorded);
         assert_eq!(
-            continued.parent_span_id,
+            continued.unwrap().parent_span_id,
             [0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7]
         );
+        // A mesh that is not sampling the request is honoured on /mcp too.
+        let unsampled = header("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00");
+        assert_eq!(continued_trace("/mcp", &unsampled), (false, None));
+        assert!(!continued_trace("/v1/graphql", &unsampled).0);
     }
 
     use super::*;

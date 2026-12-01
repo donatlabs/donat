@@ -915,7 +915,7 @@ Connection: close\r\n\
 /// who the caller is. (An authentication hook, where one is configured, is
 /// sent the request's headers on `/mcp` as on `/v1/graphql`.)
 #[test]
-fn mcp_answers_through_a_reverse_proxy_and_trusts_none_of_its_headers() {
+fn mcp_answers_through_a_reverse_proxy_as_it_does_directly() {
     let s = Suite::new("mcp_behind_a_reverse_proxy").start();
     s.setup_v1q(&format!("{MCP}/setup.yaml"));
     // What `tools/list` answers depends on who asks: `pets_lookup` is the
@@ -1035,7 +1035,8 @@ fn mcp_answers_through_a_reverse_proxy_and_trusts_none_of_its_headers() {
                 ("X-Forwarded-User", "user"),
                 ("X-Remote-User", "user"),
                 ("Remote-User", "user"),
-                ("X-Forwarded-User", "someone"),
+                ("X-Authenticated-User", "user"),
+                ("SSL-Client-Cert", "-----BEGIN CERTIFICATE-----"),
                 ("X-Forwarded-Email", "someone@example.test"),
                 ("X-Auth-Request-User", "someone"),
                 ("X-Auth-Request-Email", "someone@example.test"),
@@ -1049,6 +1050,11 @@ fn mcp_answers_through_a_reverse_proxy_and_trusts_none_of_its_headers() {
                 ("X-Forwarded-Ssl", "on"),
                 ("X-Forwarded-Scheme", "https"),
                 ("Front-End-Https", "on"),
+                ("X-Url-Scheme", "https"),
+                ("X-Host", "ops.example.com"),
+                ("X-HTTP-Host-Override", "ops.example.com"),
+                ("Client-IP", "203.0.113.7"),
+                ("X-Client-IP", "203.0.113.7"),
             ][..],
         ),
     ] {
