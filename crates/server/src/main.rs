@@ -595,6 +595,35 @@ enum ConfigCommand {
     Init(ConfigInitArgs),
     /// Say which release is current: its number, digest, documents and editors.
     Show,
+    /// Bring a metadata directory in: the first release when there is none
+    /// (it must name an editor, or `--editor` does), otherwise the draft, for
+    /// an editor to publish. Its SQL migrations are run as before, by
+    /// `donat migrate`.
+    Import(ConfigImportArgs),
+    /// Write the current release into a new directory, as a metadata
+    /// directory: for review, for a backup, for a repository.
+    Export(ConfigExportArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct ConfigImportArgs {
+    /// The metadata directory to bring in.
+    #[arg(long)]
+    metadata_dir: PathBuf,
+    /// A role to edit the configuration, added to configuration.yaml's
+    /// editors (required when the directory names none).
+    #[arg(long)]
+    editor: Option<String>,
+    /// Who ran it, for the journal.
+    #[arg(long, default_value = "deploy")]
+    actor: String,
+}
+
+#[derive(clap::Args, Debug)]
+struct ConfigExportArgs {
+    /// The directory to write; it must not hold any of the files.
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(clap::Args, Debug)]
@@ -3300,6 +3329,87 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
                     println!("release {number} is current (already current)");
                 }
             }
+            Ok(())
+        }
+        ConfigCommand::Import(import) => {
+            let mut documents = config_store::read_dir(&import.metadata_dir)?;
+            if documents
+                .iter()
+                .any(|document| document.path == "extends.yaml")
+            {
+                anyhow::bail!(
+                    "{} has extends.yaml: a release kept in the database composes nothing \
+                     outside itself — import the composed directory",
+                    import.metadata_dir.display()
+                );
+            }
+            donat_metadata::load_metadata_dir(&import.metadata_dir).map_err(|error| {
+                anyhow::anyhow!("{} does not load: {error}", import.metadata_dir.display())
+            })?;
+            if let Some(editor) = &import.editor {
+                if !config_store::is_role_name(editor) {
+                    anyhow::bail!("`{editor}` is not a role name");
+                }
+                let mut editors = config_store::editors(&documents)?;
+                if !editors.contains(editor) {
+                    editors.push(editor.clone());
+                }
+                let by_path = documents
+                    .iter()
+                    .map(|document| (document.path.clone(), document.content.clone()))
+                    .collect();
+                for edit in config_store::verbs::set_editors(&by_path, &editors)
+                    .map_err(anyhow::Error::msg)?
+                {
+                    documents.retain(|document| document.path != edit.path);
+                    documents.push(config_store::Document {
+                        path: edit.path,
+                        content: edit.after,
+                    });
+                }
+            }
+            if config_store::editors(&documents)?.is_empty() {
+                anyhow::bail!(
+                    "{} names no editor in configuration.yaml: name one with --editor",
+                    import.metadata_dir.display()
+                );
+            }
+            match config_store::current_release(&database_url).await? {
+                None => {
+                    match config_store::db::init(&database_url, &documents, &import.actor).await? {
+                        config_store::Initialized::Created(number)
+                        | config_store::Initialized::AlreadyCurrent(number) => {
+                            println!(
+                                "release {number} is current ({} documents)",
+                                documents.len()
+                            );
+                        }
+                    }
+                }
+                Some(current) => {
+                    let changed =
+                        config_store::draft::replace(&database_url, &documents, &import.actor)
+                            .await?;
+                    println!(
+                        "release {} is current; the draft is now {} ({changed} documents changed) — an editor publishes it",
+                        current.number,
+                        import.metadata_dir.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        ConfigCommand::Export(export) => {
+            let current = config_store::current_release(&database_url)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!(config_store::NO_CURRENT_RELEASE))?;
+            config_store::write_dir(&export.out, &current.documents)?;
+            println!(
+                "release {} written to {} ({} documents)",
+                current.number,
+                export.out.display(),
+                current.documents.len()
+            );
             Ok(())
         }
         ConfigCommand::Show => {

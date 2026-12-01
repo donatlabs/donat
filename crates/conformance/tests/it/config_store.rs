@@ -607,3 +607,138 @@ fn init_writes_a_release_only_to_the_database_its_source_names() {
         .get(0);
     assert_eq!(count, 0);
 }
+
+#[test]
+fn export_writes_the_current_release_as_a_metadata_directory() {
+    let suite = migrated("config_store_export");
+    donat_config(&suite, &["init", "--editor", "owner"]).expect("init");
+    let out = std::env::temp_dir().join(format!("donat-config-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let exported =
+        donat_config(&suite, &["export", "--out", out.to_str().unwrap()]).expect("export");
+    assert!(exported.contains("release 1 written"), "{exported}");
+    assert!(
+        std::fs::read_to_string(out.join("configuration.yaml"))
+            .unwrap()
+            .contains("editors: [owner]")
+    );
+    let validated = donat(
+        &suite,
+        &["--metadata-dir", out.to_str().unwrap(), "validate"],
+        &[("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")],
+    );
+    assert!(
+        validated.status.success(),
+        "the export is a metadata directory: {}",
+        said(&validated)
+    );
+    // Never over files that are there.
+    let again = donat_config(&suite, &["export", "--out", out.to_str().unwrap()]).unwrap_err();
+    assert!(again.contains("writing"), "{again}");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn import_makes_a_directory_the_first_release_naming_its_editor() {
+    let suite = migrated("config_store_import_first");
+    let petshop = repository().join("examples/petshop/metadata");
+    let refused = donat_config(
+        &suite,
+        &["import", "--metadata-dir", petshop.to_str().unwrap()],
+    )
+    .unwrap_err();
+    assert!(refused.contains("names no editor"), "{refused}");
+
+    let said = donat_config(
+        &suite,
+        &[
+            "import",
+            "--metadata-dir",
+            petshop.to_str().unwrap(),
+            "--editor",
+            "owner",
+        ],
+    )
+    .expect("import");
+    assert!(said.contains("release 1 is current"), "{said}");
+    let shown = donat_config(&suite, &["show"]).expect("show");
+    assert!(shown.contains("editors: owner"), "{shown}");
+    let stored: i64 = db(&suite)
+        .query_one(
+            "SELECT count(*) FROM donat_config.release_document WHERE release = 1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let files = walk_count(&petshop);
+    assert_eq!(
+        stored as usize,
+        files + 1,
+        "every file, and configuration.yaml"
+    );
+}
+
+fn walk_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .map(|path| if path.is_dir() { walk_count(&path) } else { 1 })
+        .sum()
+}
+
+#[test]
+fn import_into_a_deployment_with_a_release_replaces_the_draft_only() {
+    let suite = migrated("config_store_import_draft");
+    donat_config(&suite, &["init", "--editor", "owner"]).expect("init");
+    let dir = std::env::temp_dir().join(format!("donat-config-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("databases/default/tables")).unwrap();
+    std::fs::write(dir.join("version.yaml"), "version: 3\n").unwrap();
+    std::fs::write(dir.join("configuration.yaml"), "editors:\n- owner\n").unwrap();
+    std::fs::write(
+        dir.join("databases/databases.yaml"),
+        "- name: default\n  kind: postgres\n  configuration:\n    connection_info:\n      database_url:\n        from_env: DONAT_DATABASE_URL\n  tables: \"!include default/tables/tables.yaml\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("databases/default/tables/tables.yaml"), "[]\n").unwrap();
+
+    let said =
+        donat_config(&suite, &["import", "--metadata-dir", dir.to_str().unwrap()]).expect("import");
+    assert!(said.contains("the draft is now"), "{said}");
+    let draft: Vec<String> = db(&suite)
+        .query(
+            "SELECT path FROM donat_config.draft_document ORDER BY path",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        draft,
+        [
+            "configuration.yaml",
+            "databases/databases.yaml",
+            "databases/default/tables/tables.yaml",
+            "version.yaml"
+        ]
+    );
+    let current: i64 = db(&suite)
+        .query_one("SELECT release FROM donat_config.current", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        current, 1,
+        "what is served is unchanged until an editor publishes"
+    );
+    let deleted: i64 = db(&suite)
+        .query_one(
+            "SELECT count(*) FROM donat_config.journal WHERE action = 'draft_deleted' AND path = 'permissions.yaml'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(deleted, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -326,6 +326,59 @@ pub async fn diff(database_url: &str) -> anyhow::Result<Vec<Change>> {
         .collect())
 }
 
+/// Make the draft `documents` and nothing else (phase 7: a directory brought
+/// in to be published), journalled under `actor` per document written or
+/// deleted. Refused while a release waits, or when a document is.
+pub async fn replace(
+    database_url: &str,
+    documents: &[super::Document],
+    actor: &str,
+) -> anyhow::Result<usize> {
+    if documents.len() as i64 > MAX_DOCUMENTS {
+        anyhow::bail!(
+            "{} documents; a draft keeps at most {MAX_DOCUMENTS}",
+            documents.len()
+        );
+    }
+    for document in documents {
+        if let Some(refusal) = refusal(&document.path, &document.content) {
+            anyhow::bail!(refusal);
+        }
+    }
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    seed(&transaction).await?;
+    refuse_while_queued(&transaction).await?;
+    let before = draft_documents(&transaction).await?;
+    let mut changed = 0;
+    for old in &before {
+        if !documents.iter().any(|document| document.path == old.path) {
+            transaction
+                .execute(
+                    "DELETE FROM donat_config.draft_document WHERE path = $1",
+                    &[&old.path],
+                )
+                .await?;
+            transaction
+                .execute(
+                    "INSERT INTO donat_config.journal (actor, action, path) VALUES ($1, 'draft_deleted', $2)",
+                    &[&actor, &old.path],
+                )
+                .await?;
+            changed += 1;
+        }
+    }
+    let written: Vec<(String, String)> = documents
+        .iter()
+        .filter(|document| !before.contains(document))
+        .map(|document| (document.path.clone(), document.content.clone()))
+        .collect();
+    changed += written.len();
+    write_in(&transaction, &written, actor).await?;
+    transaction.commit().await?;
+    Ok(changed)
+}
+
 /// The channel the applier listens on for a release to decide.
 pub const QUEUED_CHANNEL: &str = "donat_config_queued";
 

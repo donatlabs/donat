@@ -72,6 +72,56 @@ pub fn write_dir(dir: &Path, documents: &[Document]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Every file under `dir` as a document, by its path inside `dir` (phase 7:
+/// a project that has a metadata directory brings it in once). A hidden file
+/// or directory is skipped; a symbolic link, a file that is not UTF-8 text or
+/// a name that is not a document path is refused, naming it.
+pub fn read_dir(dir: &Path) -> anyhow::Result<Vec<Document>> {
+    fn walk(root: &Path, at: &Path, out: &mut Vec<Document>) -> anyhow::Result<()> {
+        let mut entries = std::fs::read_dir(at)
+            .with_context(|| format!("reading {}", at.display()))?
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                anyhow::bail!(
+                    "{} is a symbolic link; a configuration is its own files",
+                    path.display()
+                );
+            }
+            if kind.is_dir() {
+                walk(root, &path, out)?;
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .expect("under the root")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !is_document_path(&relative) {
+                anyhow::bail!("`{relative}` is not a document path");
+            }
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("{} is not UTF-8 text", path.display()))?;
+            out.push(Document {
+                path: relative,
+                content,
+            });
+        }
+        Ok(())
+    }
+    let mut documents = Vec::new();
+    walk(dir, dir, &mut documents)?;
+    Ok(documents)
+}
+
 /// The name of a set of documents, whatever order it was read in:
 /// `sha256:` and the hex of `path \0 content \0` over the set sorted by path.
 pub fn digest(documents: &[Document]) -> String {
@@ -357,6 +407,25 @@ mod tests {
         sweep(base.path(), "donat-release", uid);
         assert!(!leftover.exists() && !orphan.exists());
         assert!(held.path().exists() && parent.exists() && unrelated.exists());
+    }
+
+    #[test]
+    fn a_directory_reads_back_as_the_documents_written_to_it() {
+        let dir = PrivateDir::new("donat-test-read").unwrap();
+        let documents = vec![
+            doc("a/b.yaml", "x: 1\n"),
+            doc("version.yaml", "version: 3\n"),
+        ];
+        write_dir(dir.path(), &documents).unwrap();
+        std::fs::write(dir.path().join(".hidden"), "skipped").unwrap();
+        assert_eq!(read_dir(dir.path()).unwrap(), documents);
+        std::os::unix::fs::symlink("/etc/passwd", dir.path().join("link.yaml")).unwrap();
+        assert!(
+            read_dir(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link")
+        );
     }
 
     #[test]

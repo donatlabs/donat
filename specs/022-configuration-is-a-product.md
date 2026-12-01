@@ -264,7 +264,14 @@ projects that already have them.
 5. **Panel.** Configuration screens from the Donat design system blocks.
 6. **Secrets and sources.** `value_from_secret`, adding a database and a
    connector from the panel.
-7. **Files, for those who have them.** `donat config import` for an existing
+7. **Files, for those who have them.** *Import and export built (branch
+   `feature/config-import-export`): `donat config import --metadata-dir
+   <dir> [--editor <role>]` makes a directory the first release, or the
+   draft when one is current (journalled per document; refused while a
+   release waits, for `extends.yaml`, for a directory that does not load or
+   names no editor); `donat config export --out <dir>` writes the current
+   release, never over a file. Migrations still run with `donat migrate`.
+   Not yet: `adopt`.* `donat config import` for an existing
    metadata directory (petshop, pethub, a customer's repository), `export`
    for review and backup, `adopt` for a table whose shape the database holds.
 8. **Hosted service.** The control plane stops holding drafts; the console
