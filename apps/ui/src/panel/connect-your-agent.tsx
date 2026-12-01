@@ -231,11 +231,11 @@ export function ConnectYourAgent({ onSkip }: { onSkip?: () => void }): ReactElem
                 <CardTitle>{family.title}</CardTitle>
               </CardHeader>
               <CardContent>
-                <ItemGroup>
+                <ItemGroup className="gap-2">
                   {family.clients.map((client, index) => (
                     <Fragment key={client.id}>
                       {index > 0 && <ItemSeparator />}
-                      <Item className="px-0" role="listitem">
+                      <Item className="px-0 py-2" role="listitem">
                         <ItemMedia>{client.mark}</ItemMedia>
                         <ItemContent>
                           <ItemTitle>{client.name}</ItemTitle>
