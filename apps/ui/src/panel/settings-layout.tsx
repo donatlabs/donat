@@ -1,7 +1,7 @@
 import type { ReactElement, ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { cn } from '@/lib/utils';
-import { ScreenTabs } from './agent';
+import { ScreenTabs, useAgentTools } from './agent';
 import { SETTINGS_SCREENS } from './provisioning';
 
 /**
@@ -14,12 +14,17 @@ import { SETTINGS_SCREENS } from './provisioning';
 export function SettingsLayout({ children }: { children: ReactNode }): ReactElement {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const current = SETTINGS_SCREENS.find((screen) => screen.path === pathname) ?? SETTINGS_SCREENS[0];
+  const tools = useAgentTools();
+  // A section that needs a tool is listed once `tools/list` gives it.
+  const screens = SETTINGS_SCREENS.filter(
+    (screen) => !screen.tool || (tools.status === 'ready' && tools.tools.has(screen.tool)),
+  );
+  const current = screens.find((screen) => screen.path === pathname) ?? SETTINGS_SCREENS.find((screen) => screen.path === pathname) ?? screens[0];
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col md:flex-row" data-testid="settings-layout">
       <nav aria-label="Settings" className="hidden w-52 shrink-0 py-6 pl-6 md:block lg:pl-8" data-testid="settings-sections">
         <ul className="flex flex-col gap-1">
-          {SETTINGS_SCREENS.map((screen) => {
+          {screens.map((screen) => {
             const active = screen.path === current.path;
             const Icon = screen.icon;
             return (
@@ -44,7 +49,7 @@ export function SettingsLayout({ children }: { children: ReactNode }): ReactElem
       <div className="min-w-0 flex-1">
         <div className="px-4 pt-6 sm:px-6 md:hidden">
           <ScreenTabs
-            tabs={SETTINGS_SCREENS.map((screen) => ({ value: screen.path, label: screen.label }))}
+            tabs={screens.map((screen) => ({ value: screen.path, label: screen.label }))}
             value={current.path}
             onChange={(path) => navigate(path)}
             label="Settings"

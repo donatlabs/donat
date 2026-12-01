@@ -22,6 +22,7 @@ import { UnansweredScreen } from './panel/agent-unanswered';
 import { ProvisioningScreen } from './panel/provisioning';
 import { AssistantsSettingsScreen } from './panel/settings-assistants';
 import { SignInSettingsScreen } from './panel/settings-sign-in';
+import { ConfigurationSettingsScreen } from './panel/settings-configuration';
 import { SettingsLayout } from './panel/settings-layout';
 import { Page } from './panel/page';
 import { NotFound, RecordSkeleton } from './panel/resource-show';
@@ -158,6 +159,7 @@ export function AppRoutes(): ReactElement {
           <Route path="/settings/assistants" element={<AssistantsSettingsScreen />} />
           <Route path="/settings/sign-in" element={<SignInSettingsScreen />} />
           <Route path="/settings/provisioning" element={<ProvisioningScreen />} />
+          <Route path="/settings/configuration" element={<ConfigurationSettingsScreen />} />
         </Route>
 
         <Route path="/agent/servers" element={<ServersScreen />} />

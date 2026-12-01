@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
-import { BotIcon, KeyRoundIcon, LinkIcon, UsersRoundIcon, type LucideIcon } from 'lucide-react';
+import { BotIcon, KeyRoundIcon, LinkIcon, SlidersHorizontalIcon, UsersRoundIcon, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   CodeBlock,
@@ -744,8 +744,14 @@ function Groups({ groups }: { groups: DeclaredGroup[] }): ReactElement {
  * The settings sections, in the order the Settings page lists them and the
  * breadcrumbs name them: Assistants first, the one every person has a use for.
  */
-export const SETTINGS_SCREENS: { path: string; label: string; icon: LucideIcon }[] = [
+/**
+ * The settings sections. One with a `tool` is offered only to a role
+ * `tools/list` gives that tool — Configuration, to the configuration's
+ * editors.
+ */
+export const SETTINGS_SCREENS: { path: string; label: string; icon: LucideIcon; tool?: string }[] = [
   { path: '/settings/assistants', label: 'Assistants', icon: BotIcon },
   { path: '/settings/sign-in', label: 'Sign-in', icon: KeyRoundIcon },
   { path: '/settings/provisioning', label: TITLE, icon: UsersRoundIcon },
+  { path: '/settings/configuration', label: 'Configuration', icon: SlidersHorizontalIcon, tool: 'config_editors' },
 ];
