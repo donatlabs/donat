@@ -666,7 +666,7 @@ async fn shared_state(metadata: Metadata, connectors: Arc<ConnectorRegistry>) ->
     let state = Arc::new(AppState {
         rate_limiter: Default::default(),
         call_journal: Default::default(),
-        configuration: None,
+        configuration: Default::default(),
         engine: tokio::sync::RwLock::new(Arc::new(
             Engine::bootstrap_checked(metadata).expect("initial metadata compiles"),
         )),

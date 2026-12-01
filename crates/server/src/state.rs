@@ -429,7 +429,8 @@ pub struct AppState {
     pub call_journal: Arc<crate::journal::CallJournal>,
     /// Set when serving from the current release: the roles that release
     /// names as editors get the configuration tools (spec 022 phase 2).
-    pub configuration: Option<crate::config_store::Editing>,
+    /// Replaced when a serving process swaps to a new current release.
+    pub configuration: std::sync::RwLock<Option<crate::config_store::Editing>>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -2045,6 +2046,15 @@ impl AppState {
         self.sync_candidate(metadata).await
     }
 
+    /// Serve `metadata` from now on: a whole new candidate built from it —
+    /// its catalogs read again — and swapped in atomically, or, when it cannot
+    /// be built, the snapshot being served left whole. What a serving process
+    /// calls when the applier makes a new release current.
+    pub async fn serve_metadata(&self, mut metadata: Metadata) -> anyhow::Result<()> {
+        ensure_default_source(&mut metadata);
+        self.sync_candidate(metadata).await
+    }
+
     async fn sync_candidate(&self, mut metadata: Metadata) -> anyhow::Result<()> {
         normalize_metadata_sources(&mut metadata);
         let existing_runtimes = self.engine_snapshot().await.runtimes.clone();
@@ -2439,7 +2449,7 @@ mod snapshot_tests {
         AppState {
             rate_limiter: Default::default(),
             call_journal: Default::default(),
-            configuration: None,
+            configuration: Default::default(),
             engine: RwLock::new(Arc::new(engine)),
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: "sqlite::memory:".to_string(),

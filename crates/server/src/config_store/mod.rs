@@ -11,10 +11,12 @@ pub mod db;
 pub mod documents;
 pub mod init;
 
-pub use db::{Current, Initialized, NO_CURRENT_RELEASE, current_release};
+pub use db::{Current, Initialized, Listener, NO_CURRENT_RELEASE, current_release, listen};
 pub use documents::{Document, PrivateDir, digest, is_document_path, write_dir};
 pub use init::{editors, first_release, is_role_name};
+pub mod apply;
 pub mod draft;
+pub mod follow;
 pub mod verbs;
 
 /// What a process serving from the current release keeps to let that
@@ -32,4 +34,22 @@ impl Editing {
     pub fn admits(&self, role: &str) -> bool {
         self.editors.iter().any(|editor| editor == role)
     }
+}
+
+/// Why a release's editors cannot edit it, if they cannot: an editor is a role
+/// a verified session grants, and the role a request nobody authenticated runs
+/// as (`unauthorized`) would hand the configuration to anyone.
+pub fn anonymous_editor(
+    release: i64,
+    editors: &[String],
+    unauthorized: Option<&str>,
+) -> Option<String> {
+    let anonymous = unauthorized?;
+    editors.iter().any(|editor| editor == anonymous).then(|| {
+        format!(
+            "release {release} names `{anonymous}` as an editor, and DONAT_GRAPHQL_UNAUTHORIZED_ROLE \
+             makes every unauthenticated request `{anonymous}`: an editor must be a role a \
+             verified session grants"
+        )
+    })
 }

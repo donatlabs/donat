@@ -96,7 +96,7 @@ down() {
   # The pid file before it was named by the port, for a stand an older copy
   # of this script started on the default port.
   local legacy="${TMPDIR:-/tmp}/donat-e2e-engine.pid"
-  for file in "$pidfile" $([ "$port" = 5180 ] && echo "$legacy"); do
+  for file in "$pidfile" "$pidfile.apply" $([ "$port" = 5180 ] && echo "$legacy"); do
     if [ -f "$file" ]; then
       kill "$(cat "$file")" 2>/dev/null || true
       rm -f "$file"
@@ -153,7 +153,7 @@ root = sys.argv[1]
 def quoted(text):
     assert "$release$" not in text
     return "$release$" + text + "$release$"
-print("insert into donat_config.release (digest, created_by) values ('e2e', 'e2e');")
+print("insert into donat_config.release (digest, created_by, state) values ('e2e', 'e2e', 'applied');")
 documents = []
 for folder, _, files in os.walk(root):
     for name in files:
@@ -186,19 +186,29 @@ PY
       )
     fi
     # A clean environment: whatever this shell has configured for another
-    # engine must not reach this one.
-    env -i PATH="$PATH" HOME="$HOME" \
-      "${source_env[@]}" \
-      DONAT_PORT="$port" \
-      DONAT_GRAPHQL_DATABASE_URL="$url" \
-      DONAT_AUTH_PUBLIC_URL="http://localhost:$port" \
-      DONAT_AUTH_SESSION_KEY="e2e-session-signing-key-0123456789abcdef0123" \
-      DONAT_S3_KEY=e2e-key DONAT_S3_SECRET=e2e-secret \
-      DONAT_FILE_SIGNING_SECRET=e2e-file-signing-secret \
-      DONAT_UI_DIR="$here/dist" \
-      "${extra[@]}" \
-      "$engine" serve >"$log" 2>&1 &
+    # engine must not reach this one. The applier, when there is one, gets
+    # the same environment as `serve`: it decides what `serve` will serve.
+    # Only ever run in the background: it `exec`s, so `$!` is the engine.
+    engine_env() {
+      exec env -i PATH="$PATH" HOME="$HOME" \
+        "${source_env[@]}" \
+        DONAT_PORT="$port" \
+        DONAT_GRAPHQL_DATABASE_URL="$url" \
+        DONAT_AUTH_PUBLIC_URL="http://localhost:$port" \
+        DONAT_AUTH_SESSION_KEY="e2e-session-signing-key-0123456789abcdef0123" \
+        DONAT_S3_KEY=e2e-key DONAT_S3_SECRET=e2e-secret \
+        DONAT_FILE_SIGNING_SECRET=e2e-file-signing-secret \
+        DONAT_UI_DIR="$here/dist" \
+        "${extra[@]}" \
+        "$engine" "$@"
+    }
+    engine_env serve >"$log" 2>&1 &
     echo $! >"$pidfile"
+    if [ "${source_env[0]}" = DONAT_CONFIG_SOURCE=database ]; then
+      # Beside `serve`, the applier that decides what editors publish.
+      engine_env apply >"$log.apply" 2>&1 &
+      echo $! >"$pidfile.apply"
+    fi
     for _ in $(seq 1 120); do
       if curl -sf "http://localhost:$port/healthz" >/dev/null; then
         echo "panel at http://localhost:$port — operator@example.com / $password"

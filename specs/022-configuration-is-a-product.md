@@ -231,7 +231,33 @@ projects that already have them.
    write and delete a draft document, diff against the current release; the
    refusals (a non-editor sees no tool). Editing by meaning starts here with
    the first verbs: add a table, add a column, grant a role.
-3. **Applier, publish, swap.** `donat apply`, queue, scratch check,
+3. **Applier, publish, swap.** *Built (branch `feature/config-publish-and-apply`):*
+   `config_publish` queues the draft (one release waits at a time; the draft
+   is not written while it waits; a draft that does not load or names no
+   editor is refused at once); `donat apply` checks the queued release in
+   process with `validate`'s and `migrate --metadata-dir`'s code for each
+   Postgres source, deploys its processes and event triggers, and makes it
+   current (`NOTIFY donat_config_current`) or refuses it with the reason on
+   the release; each serving process listens, builds a candidate and swaps it
+   in, keeping the old snapshot and saying why on the release when it cannot;
+   `config_republish` publishes an earlier release again. *Not yet:* the
+   check runs against the live database, not a scratch copy (nothing in a
+   release runs DDL until phase 4, so there is nothing to rehearse); the
+   database roles `donat_serving`/`donat_applier` are not created by the
+   engine — a deployment that wants the database to refuse the pointer to
+   the serving process grants them itself; background loops a release turns
+   on that were not running at boot (cron, event delivery, sweeps) start at
+   the next restart; a release that adds a connector instance or a file
+   column needs the serving processes restarted, since those registries are
+   built at boot (a process that cannot build the release keeps the one
+   before, retries, and says why on the release once); only Postgres sources
+   are checked by the applier; the applier must run with the serving
+   environment (`DONAT_GRAPHQL_UNAUTHORIZED_ROLE`, session settings), or a
+   release it accepts may be one the serving processes refuse. One applier
+   runs at a time (a session advisory lock); a release whose source cannot be
+   reached is not decided but looked at again; a deployment that fails
+   part-way puts back the current release's processes and event triggers and
+   refuses the release. Originally: `donat apply`, queue, scratch check,
    `NOTIFY`, swap without restart; publish an earlier release again.
 4. **Declared schema.** `columns` and friends, the plan, confirmations, data
    changes.

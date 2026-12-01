@@ -92,7 +92,7 @@ pub use types::*;
 /// The engine's configuration tools, given to the roles a release names as
 /// its editors (ADR platform/010). Reserved: no tool `mcp.yaml` publishes may
 /// take one of these names.
-pub const CONFIGURATION_TOOL_NAMES: [&str; 9] = [
+pub const CONFIGURATION_TOOL_NAMES: [&str; 12] = [
     "config_list_documents",
     "config_read_document",
     "config_write_document",
@@ -102,4 +102,7 @@ pub const CONFIGURATION_TOOL_NAMES: [&str; 9] = [
     "config_grant_select",
     "config_editors",
     "config_set_editors",
+    "config_publish",
+    "config_releases",
+    "config_republish",
 ];

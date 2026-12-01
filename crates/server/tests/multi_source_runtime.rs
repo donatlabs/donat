@@ -111,7 +111,7 @@ fn state(fixtures: &SqliteFixtures) -> Arc<AppState> {
     Arc::new(AppState {
         rate_limiter: Default::default(),
         call_journal: Default::default(),
-        configuration: None,
+        configuration: Default::default(),
         engine: tokio::sync::RwLock::new(Arc::new(Engine::bootstrap(metadata(fixtures)))),
         connectors: Arc::new(donat_server::connectors::ConnectorRegistry::empty()),
         default_url: "postgres://unused".to_string(),
@@ -488,7 +488,7 @@ async fn secondary_mysql_mutation_never_falls_back_to_default_source() {
     let state = Arc::new(AppState {
         rate_limiter: Default::default(),
         call_journal: Default::default(),
-        configuration: None,
+        configuration: Default::default(),
         engine: tokio::sync::RwLock::new(Arc::new(Engine::bootstrap(metadata))),
         connectors: Arc::new(donat_server::connectors::ConnectorRegistry::empty()),
         default_url: "postgres://unused".to_string(),

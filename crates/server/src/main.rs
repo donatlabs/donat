@@ -196,6 +196,18 @@ enum Command {
     /// editor, and what is current.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// The applier: decide the releases editors publish — check each one as
+    /// `validate` and `migrate --metadata-dir` would, then make it current or
+    /// refuse it with the reason. Runs beside `serve`, outside the request
+    /// path, with the database role that may deploy (ADR platform/010).
+    Apply(ApplyArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct ApplyArgs {
+    /// Decide the release waiting now, if any, and exit.
+    #[arg(long)]
+    once: bool,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,7 +237,13 @@ async fn materialize_config_source(
         // These read no metadata at all — the first person, this binary's
         // surface, the store itself, an application's own stand — so the
         // source is nothing to them, wherever the environment sets it.
-        Some(Command::Auth(_) | Command::Help(_) | Command::Config(_) | Command::Test(_)) => {
+        Some(
+            Command::Auth(_)
+            | Command::Help(_)
+            | Command::Config(_)
+            | Command::Test(_)
+            | Command::Apply(_),
+        ) => {
             return Ok(None);
         }
         Some(_) => anyhow::bail!(
@@ -300,17 +318,8 @@ async fn materialize_config_source(
     tracing::info!(release = current.number, digest = %current.digest, "serving release {}", current.number);
     let editors = config_store::editors(&current.documents)
         .with_context(|| format!("release {}", current.number))?;
-    // An editor is a role a verified session grants. The role a request
-    // nobody authenticated runs as would hand the configuration to anyone.
-    if let Ok(anonymous) = std::env::var("DONAT_GRAPHQL_UNAUTHORIZED_ROLE")
-        && editors.contains(&anonymous)
-    {
-        anyhow::bail!(
-            "release {} names `{anonymous}` as an editor, and DONAT_GRAPHQL_UNAUTHORIZED_ROLE \
-             makes every unauthenticated request `{anonymous}`: an editor must be a role a \
-             verified session grants",
-            current.number
-        );
+    if let Some(problem) = editors_problem(current.number, &editors) {
+        anyhow::bail!(problem);
     }
     args.editing = Some(config_store::Editing {
         database_url: database_url.clone(),
@@ -325,6 +334,254 @@ async fn materialize_config_source(
         _ => {}
     }
     Ok(Some(dir))
+}
+
+/// Why a release's editors cannot edit it, if they cannot: an editor is a
+/// role a verified session grants, and the role a request nobody
+/// authenticated runs as would hand the configuration to anyone.
+fn editors_problem(release: i64, editors: &[String]) -> Option<String> {
+    let anonymous = std::env::var("DONAT_GRAPHQL_UNAUTHORIZED_ROLE").ok();
+    donat_server::config_store::anonymous_editor(release, editors, anonymous.as_deref())
+}
+
+/// What the applier makes of a queued release.
+enum Verdict {
+    /// Checked and deployed: make it current.
+    Apply,
+    /// What stops it being served, said on the release.
+    Refuse(String),
+    /// Nothing about the release: a database that could not be reached, say.
+    /// Nothing is decided, and it is looked at again.
+    Retry(String),
+}
+
+/// The applier's loop: decide every queued release, then wait for the next
+/// one to be published (or, with `--once`, stop). One applier at a time: the
+/// lock is held for as long as this process runs.
+async fn run_apply_command(args: &Args, apply: &ApplyArgs) -> anyhow::Result<()> {
+    use donat_server::config_store::{self, apply as applier, draft};
+    let database_url =
+        resolve_global_database_url(args, &|name| std::env::var(name))?.ok_or_else(|| {
+            anyhow::anyhow!("donat apply needs the database: --database-url or DONAT_DATABASE_URL")
+        })?;
+    let _lock = applier::hold_applier_lock(&database_url).await?;
+    let stopping = stop_signal();
+    tokio::pin!(stopping);
+    let mut listener = None;
+    loop {
+        if !apply.once && listener.is_none() {
+            listener = Some(config_store::listen(&database_url, draft::QUEUED_CHANNEL).await?);
+        }
+        let mut retry = None;
+        while let Some((number, documents)) = applier::queued(&database_url).await? {
+            match check_and_deploy(args, &database_url, number, &documents).await {
+                Verdict::Apply => {
+                    applier::decide(&database_url, number, None).await?;
+                    tracing::info!(release = number, "release {number} applied");
+                }
+                Verdict::Refuse(reason) => {
+                    tracing::warn!(release = number, %reason, "release {number} refused");
+                    applier::decide(&database_url, number, Some(&reason)).await?;
+                }
+                Verdict::Retry(reason) => {
+                    tracing::warn!(release = number, %reason, "release {number} not decided; looking again");
+                    retry = Some(reason);
+                    break;
+                }
+            }
+        }
+        if apply.once {
+            return match retry {
+                Some(reason) => Err(anyhow::anyhow!(
+                    "the queued release was not decided: {reason}"
+                )),
+                None => Ok(()),
+            };
+        }
+        let notifications = &mut listener.as_mut().expect("listening").notifications;
+        tokio::select! {
+            heard = notifications.recv() => {
+                if heard.is_none() {
+                    tracing::warn!("the database stopped telling the applier about releases; listening again");
+                    listener = None;
+                }
+            }
+            // A notification missed while reconnecting, or a release left to
+            // look at again, is found on the next look.
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            _ = &mut stopping => return Ok(()),
+        }
+    }
+}
+
+/// SIGTERM or Ctrl-C: the applier stops between releases, never inside one.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async { match terminate.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Check a queued release for every Postgres source, and — only when nothing
+/// stops it — deploy its processes and event triggers. A deployment that fails
+/// part-way puts back what the current release deployed, so what is served
+/// keeps matching the database, and the release is refused.
+async fn check_and_deploy(
+    args: &Args,
+    database_url: &str,
+    number: i64,
+    documents: &[donat_server::config_store::Document],
+) -> Verdict {
+    let checked = match check_release(args, number, documents).await {
+        Ok(checked) => checked,
+        Err(verdict) => return verdict,
+    };
+    let Err(problem) = deploy_release(&checked).await else {
+        return Verdict::Apply;
+    };
+    // Put back the current release's deployment.
+    let restored = async {
+        let current = donat_server::config_store::current_release(database_url)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no current release"))?;
+        let current = match check_release(args, current.number, &current.documents).await {
+            Ok(checked) => checked,
+            Err(_) => anyhow::bail!("the current release no longer checks"),
+        };
+        deploy_release(&current).await.map_err(anyhow::Error::msg)
+    }
+    .await;
+    if let Err(error) = restored {
+        tracing::error!(error = %format!("{error:#}"), "could not put back the current release's processes and event triggers after release {number} failed to deploy");
+    }
+    Verdict::Refuse(problem)
+}
+
+/// A release that checked: its files, its metadata, and its Postgres sources.
+struct CheckedRelease {
+    _dir: donat_server::config_store::PrivateDir,
+    metadata: donat_metadata::Metadata,
+    sources: Vec<MetadataSourceSelection>,
+}
+
+/// What stops a release from being served, as `validate` finds it for each of
+/// its Postgres sources — or, when a source cannot be reached at all, that it
+/// must be looked at again.
+async fn check_release(
+    args: &Args,
+    number: i64,
+    documents: &[donat_server::config_store::Document],
+) -> Result<CheckedRelease, Verdict> {
+    use donat_server::config_store;
+    if documents
+        .iter()
+        .any(|document| document.path == "extends.yaml")
+    {
+        return Err(Verdict::Refuse(format!(
+            "release {number} has extends.yaml: a release kept in the database composes nothing outside itself"
+        )));
+    }
+    match config_store::editors(documents) {
+        Err(error) => return Err(Verdict::Refuse(format!("{error:#}"))),
+        Ok(editors) if editors.is_empty() => {
+            return Err(Verdict::Refuse(
+                "configuration.yaml names no editor: nobody could change it again".into(),
+            ));
+        }
+        Ok(editors) => {
+            if let Some(problem) = editors_problem(number, &editors) {
+                return Err(Verdict::Refuse(problem));
+            }
+        }
+    }
+    let dir = config_store::PrivateDir::new("donat-apply")
+        .map_err(|e| Verdict::Retry(format!("{e:#}")))?;
+    config_store::write_dir(dir.path(), documents).map_err(|e| Verdict::Retry(format!("{e:#}")))?;
+    let metadata = donat_metadata::load_metadata_dir(dir.path())
+        .map_err(|error| Verdict::Refuse(format!("the release does not load: {error}")))?;
+    let mut problems = metadata_env_problems(dir.path());
+    problems.extend(serve_session_problems(dir.path()));
+    let mut sources = Vec::new();
+    for source in metadata
+        .sources
+        .iter()
+        .filter(|source| source.kind == donat_metadata::SourceKind::Postgres)
+    {
+        let selection = resolve_metadata_source(
+            args,
+            dir.path().to_path_buf(),
+            Some(&source.name),
+            &|name| std::env::var(name),
+        )
+        .map_err(|error| Verdict::Refuse(format!("source `{}`: {error:#}", source.name)))?;
+        match validate::check_source_consistency(
+            &selection.database_url,
+            &selection.metadata_dir,
+            &selection.source_name,
+        )
+        .await
+        {
+            Ok(found) => problems.extend(found),
+            // Not the release's fault: the source could not be read.
+            Err(error) => {
+                return Err(Verdict::Retry(format!(
+                    "source `{}`: {error:#}",
+                    source.name
+                )));
+            }
+        }
+        sources.push(selection);
+    }
+    if !problems.is_empty() {
+        return Err(Verdict::Refuse(problems.join("\n")));
+    }
+    Ok(CheckedRelease {
+        _dir: dir,
+        metadata,
+        sources,
+    })
+}
+
+/// What `migrate --metadata-dir` deploys for each source of a checked release:
+/// its processes and the triggers its event triggers read from.
+async fn deploy_release(release: &CheckedRelease) -> Result<(), String> {
+    for selection in &release.sources {
+        let deployed = async {
+            let deployment = validate::compile_source_process_deployment(
+                &selection.database_url,
+                &selection.metadata_dir,
+                &selection.source_name,
+            )
+            .await?;
+            processes::reconcile(
+                &selection.source_name,
+                &selection.database_url,
+                &deployment.source_catalog,
+                &deployment.processes,
+            )
+            .await?;
+            let mut metadata = release.metadata.clone();
+            metadata
+                .sources
+                .retain(|source| source.name == selection.source_name);
+            events::reconcile(&selection.database_url, &metadata).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(error) = deployed {
+            return Err(format!("source `{}`: {error:#}", selection.source_name));
+        }
+    }
+    Ok(())
 }
 
 /// The deploy-time side of configuration kept in the database. Somebody has
@@ -1746,6 +2003,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         Some(Command::Config(command)) => {
             return run_config_command(&args, command).await;
         }
+        Some(Command::Apply(apply)) => {
+            return run_apply_command(&args, apply).await;
+        }
         Some(Command::Memory(command)) => {
             return run_memory_command(&args, command).await;
         }
@@ -1949,7 +2209,7 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         jwt.spawn_refresher(reqwest::Client::new());
     }
     let state: SharedState = Arc::new(AppState {
-        configuration: args.editing.clone(),
+        configuration: std::sync::RwLock::new(args.editing.clone()),
         rate_limiter: Default::default(),
         call_journal: Default::default(),
         engine: tokio::sync::RwLock::new(Arc::new(Engine::bootstrap_checked(metadata)?)),
@@ -2036,6 +2296,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     // request: a mutation stores an id, and the bytes it orphans are collected
     // here, on the deployment's own schedule.
     donat_server::files::spawn(state.clone(), shutdown.stopping.clone(), &workers);
+    // Serving from the database: follow the current release, and swap to a
+    // new one the applier makes current without a restart.
+    donat_server::config_store::follow::spawn(state.clone(), shutdown.stopping.clone(), &workers);
     // What agents stored expires. Reads never serve an expired pair; this
     // removes it, and runs only where a role may store.
     donat_server::mcp::spawn_stored_query_sweep(state.clone(), shutdown.stopping.clone(), &workers)
