@@ -35,7 +35,7 @@ afterEach(() => {
 describe('Onboard your agent', () => {
   it('copies the onboarding prompt with this deployment’s MCP address, and shows the assistants it is for', async () => {
     const writeText = vi.fn(() => Promise.resolve());
-    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     show(SERVED);
     const button = await screen.findByTestId('onboard-your-agent');
     expect(button.textContent).toContain('Onboard your agent');
@@ -45,7 +45,7 @@ describe('Onboard your agent', () => {
     const prompt = (writeText.mock.calls[0] as unknown as [string])[0];
     expect(prompt).toContain(`Read ${GUIDE_URL} and follow it.`);
     expect(prompt).toContain('https://app.example.com/mcp');
-    await waitFor(() => expect(button.getAttribute('aria-label')).toBe('Copied'));
+    await waitFor(() => expect(button.querySelector('.lucide-check')).not.toBeNull());
   });
 
   it('is not drawn where no assistant can sign in', async () => {

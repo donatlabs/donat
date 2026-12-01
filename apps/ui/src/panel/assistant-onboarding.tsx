@@ -17,8 +17,8 @@ import { onboardPrompt } from './starter-prompts';
  * ChatGPT, Gemini), which sends it to the onboarding instruction and names
  * this deployment's MCP address. An outline button with an avatar group of
  * the assistants' marks and the copy icon at its end, which turns into a
- * check (the copy button of `ids.tsx`). Below `sm` it keeps the marks and
- * the icon and drops the words.
+ * check; the toast says it was copied. Below `sm` it is one mark and the
+ * icon, so the header keeps room for the breadcrumbs, the role and Refresh.
  *
  * Drawn only where an assistant can sign in: the engine serves the document
  * an assistant's client reads first. Settings › Assistants keeps the longer
@@ -49,14 +49,14 @@ export function OnboardYourAgent(): ReactElement | null {
           <Button
             type="button"
             variant="outline"
-            className="h-8 rounded-full pr-2.5 pl-1"
-            aria-label={copied ? 'Copied' : 'Onboard your agent: copy a prompt for your assistant'}
+            className="h-8 rounded-full pl-1"
+            aria-label="Onboard your agent: copy a prompt for your assistant"
             onClick={() => void copy()}
             data-testid="onboard-your-agent"
           />
         }
       >
-        <AvatarGroup className="-space-x-1.5">
+        <AvatarGroup className="-space-x-1.5 max-sm:[&>*:not(:first-child)]:hidden">
           {ASSISTANT_MARKS.map((mark) => (
             <Avatar key={mark.id} size="sm" data-testid={`onboard-mark-${mark.id}`}>
               <AvatarFallback className="bg-muted text-foreground">
@@ -67,9 +67,6 @@ export function OnboardYourAgent(): ReactElement | null {
         </AvatarGroup>
         <span className="hidden sm:inline">Onboard your agent</span>
         {copied ? <CheckIcon data-icon="inline-end" /> : <CopyIcon data-icon="inline-end" className="text-muted-foreground" />}
-        <span className="sr-only" aria-live="polite">
-          {copied ? 'Copied' : ''}
-        </span>
       </TooltipTrigger>
       <TooltipContent>Copies a prompt for Claude, ChatGPT or any assistant</TooltipContent>
     </Tooltip>
