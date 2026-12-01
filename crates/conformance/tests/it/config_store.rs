@@ -231,7 +231,7 @@ fn store_directory_as_current_release(suite: &Running, dir: &std::path::Path) {
     let mut db = db(suite);
     let mut tx = db.transaction().unwrap();
     tx.execute(
-        "INSERT INTO donat_config.release (digest, created_by) VALUES ('sha256:test', 'test')",
+        "INSERT INTO donat_config.release (digest, created_by, state) VALUES ('sha256:test', 'test', 'applied')",
         &[],
     )
     .unwrap();

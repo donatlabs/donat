@@ -201,11 +201,34 @@ pub async fn edit(
     Ok(edits)
 }
 
+/// A release waiting for the applier was copied from the draft: the draft is
+/// not written until the applier has decided, so what it decides about is
+/// what the editor saw.
+async fn refuse_while_queued(transaction: &Transaction<'_>) -> anyhow::Result<()> {
+    if let Some(row) = transaction
+        .query_opt(
+            "SELECT number FROM donat_config.release WHERE state = 'queued'",
+            &[],
+        )
+        .await?
+    {
+        let number: i64 = row.get(0);
+        anyhow::bail!(
+            "release {number} is waiting for the applier; the draft changes again once it is \
+             applied or refused (config_releases says which)"
+        );
+    }
+    Ok(())
+}
+
 async fn write_in(
     transaction: &Transaction<'_>,
     documents: &[(String, String)],
     actor: &str,
 ) -> anyhow::Result<()> {
+    if !documents.is_empty() {
+        refuse_while_queued(transaction).await?;
+    }
     for (path, content) in documents {
         let (documents, present): (i64, bool) = {
             let row = transaction
@@ -246,6 +269,7 @@ pub async fn delete(database_url: &str, path: &str, actor: &str) -> anyhow::Resu
     let mut client = connect(database_url).await?;
     let transaction = client.transaction().await?;
     seed(&transaction).await?;
+    refuse_while_queued(&transaction).await?;
     let deleted = transaction
         .execute(
             "DELETE FROM donat_config.draft_document WHERE path = $1",
@@ -298,6 +322,185 @@ pub async fn diff(database_url: &str) -> anyhow::Result<Vec<Change>> {
                 before,
                 after,
             }
+        })
+        .collect())
+}
+
+/// The channel the applier listens on for a release to decide.
+pub const QUEUED_CHANNEL: &str = "donat_config_queued";
+
+async fn queue(
+    transaction: &Transaction<'_>,
+    documents: &[super::Document],
+    actor: &str,
+) -> anyhow::Result<i64> {
+    let number: i64 = transaction
+        .query_one(
+            "INSERT INTO donat_config.release (digest, created_by, state) VALUES ($1, $2, 'queued') RETURNING number",
+            &[&super::digest(documents), &actor],
+        )
+        .await?
+        .get(0);
+    for document in documents {
+        transaction
+            .execute(
+                "INSERT INTO donat_config.release_document (release, path, content) VALUES ($1, $2, $3)",
+                &[&number, &document.path, &document.content],
+            )
+            .await?;
+    }
+    transaction
+        .execute(
+            "INSERT INTO donat_config.journal (actor, action, release) VALUES ($1, 'published', $2)",
+            &[&actor, &number],
+        )
+        .await?;
+    transaction
+        .execute(
+            "SELECT pg_notify($1, $2)",
+            &[&QUEUED_CHANNEL, &number.to_string()],
+        )
+        .await?;
+    Ok(number)
+}
+
+async fn draft_documents(transaction: &Transaction<'_>) -> anyhow::Result<Vec<super::Document>> {
+    Ok(transaction
+        .query(
+            "SELECT path, content FROM donat_config.draft_document ORDER BY path",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| super::Document {
+            path: row.get(0),
+            content: row.get(1),
+        })
+        .collect())
+}
+
+async fn release_documents(
+    transaction: &Transaction<'_>,
+    release: i64,
+) -> anyhow::Result<Vec<super::Document>> {
+    Ok(transaction
+        .query(
+            "SELECT path, content FROM donat_config.release_document WHERE release = $1 ORDER BY path",
+            &[&release],
+        )
+        .await?
+        .iter()
+        .map(|row| super::Document { path: row.get(0), content: row.get(1) })
+        .collect())
+}
+
+/// Queue the draft as a release for the applier, journalled under `actor`.
+/// `check` sees the documents first and may refuse them with a reason, so a
+/// draft that does not even load is said at once rather than by the applier.
+pub async fn publish(
+    database_url: &str,
+    actor: &str,
+    check: impl FnOnce(&[super::Document]) -> Result<(), String>,
+) -> anyhow::Result<i64> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    let current = seed(&transaction).await?;
+    refuse_while_queued(&transaction).await?;
+    let documents = draft_documents(&transaction).await?;
+    if documents == release_documents(&transaction, current).await? {
+        anyhow::bail!(
+            "the draft is the same as release {current}, which is served: there is nothing to publish"
+        );
+    }
+    check(&documents).map_err(|refusal| anyhow!(refusal))?;
+    let number = queue(&transaction, &documents, actor).await?;
+    transaction.commit().await?;
+    Ok(number)
+}
+
+/// Queue an earlier release again, as a new release, for the applier. Refused
+/// while the draft has changes that are not published, unless
+/// `discard_draft`: once the earlier release is applied, the draft is it.
+pub async fn republish(
+    database_url: &str,
+    release: i64,
+    discard_draft: bool,
+    actor: &str,
+) -> anyhow::Result<i64> {
+    let mut client = connect(database_url).await?;
+    let transaction = client.transaction().await?;
+    let current = seed(&transaction).await?;
+    refuse_while_queued(&transaction).await?;
+    let state: Option<String> = transaction
+        .query_opt(
+            "SELECT state FROM donat_config.release WHERE number = $1",
+            &[&release],
+        )
+        .await?
+        .map(|row| row.get(0));
+    match state.as_deref() {
+        None => anyhow::bail!("there is no release {release}; config_releases lists them"),
+        Some(_) if release == current => {
+            anyhow::bail!("release {release} is the one served: there is nothing to publish")
+        }
+        Some("applied") => {}
+        Some(other) => anyhow::bail!(
+            "release {release} was {other}, never served: only a release that was served is published again"
+        ),
+    }
+    if !discard_draft {
+        let changed = draft_documents(&transaction).await?
+            != release_documents(&transaction, current).await?;
+        if changed {
+            anyhow::bail!(
+                "the draft has changes that are not published, and they are lost once release \
+                 {release} is applied: publish them, or ask again with discard_draft"
+            );
+        }
+    }
+    let documents = release_documents(&transaction, release).await?;
+    let number = queue(&transaction, &documents, actor).await?;
+    transaction.commit().await?;
+    Ok(number)
+}
+
+/// One release, as the configuration tools list it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Release {
+    pub number: i64,
+    pub state: String,
+    pub current: bool,
+    pub outcome: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+}
+
+/// The latest releases, newest first.
+pub async fn releases(database_url: &str, limit: i64) -> anyhow::Result<Vec<Release>> {
+    let client = connect(database_url).await?;
+    let rows = client
+        .query(
+            "SELECT r.number, r.state, r.number = c.release, r.outcome, r.created_by,
+                    to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                    to_char(r.decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+               FROM donat_config.release r
+               LEFT JOIN donat_config.current c ON true
+              ORDER BY r.number DESC
+              LIMIT $1",
+            &[&limit],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| Release {
+            number: row.get(0),
+            state: row.get(1),
+            current: row.get::<_, Option<bool>>(2).unwrap_or(false),
+            outcome: row.get(3),
+            created_by: row.get(4),
+            created_at: row.get(5),
+            decided_at: row.get(6),
         })
         .collect())
 }

@@ -738,12 +738,17 @@ pub async fn dispatch(
                 // The six generic tools are the same for every caller — and,
                 // for a role the current release names as an editor, the
                 // configuration tools after them.
-                let editor_tools = match &state.configuration {
-                    Some(_) => match gql::resolve_session(&state, &headers).await {
+                let serving_a_release = state
+                    .configuration
+                    .read()
+                    .map(|editing| editing.is_some())
+                    .unwrap_or(false);
+                let editor_tools = match serving_a_release {
+                    true => match gql::resolve_session(&state, &headers).await {
                         Ok(session) => configuration::tool_defs(&state, &session),
                         Err(_) => Vec::new(),
                     },
-                    None => Vec::new(),
+                    false => Vec::new(),
                 };
                 let private = !editor_tools.is_empty();
                 let mut tools = tool_defs();
@@ -5227,7 +5232,7 @@ mod tests {
         Arc::new(crate::state::AppState {
             rate_limiter: Default::default(),
             call_journal: Default::default(),
-            configuration: None,
+            configuration: Default::default(),
             engine: tokio::sync::RwLock::new(Arc::new(engine)),
             connectors: Arc::new(crate::connectors::ConnectorRegistry::empty()),
             default_url: url,

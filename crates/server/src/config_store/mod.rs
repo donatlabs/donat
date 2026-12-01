@@ -11,10 +11,12 @@ pub mod db;
 pub mod documents;
 pub mod init;
 
-pub use db::{Current, Initialized, NO_CURRENT_RELEASE, current_release};
+pub use db::{Current, Initialized, Listener, NO_CURRENT_RELEASE, current_release, listen};
 pub use documents::{Document, PrivateDir, digest, is_document_path, write_dir};
 pub use init::{editors, first_release, is_role_name};
+pub mod apply;
 pub mod draft;
+pub mod follow;
 pub mod verbs;
 
 /// What a process serving from the current release keeps to let that

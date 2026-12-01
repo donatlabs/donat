@@ -196,6 +196,18 @@ enum Command {
     /// editor, and what is current.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// The applier: decide the releases editors publish — check each one as
+    /// `validate` and `migrate --metadata-dir` would, then make it current or
+    /// refuse it with the reason. Runs beside `serve`, outside the request
+    /// path, with the database role that may deploy (ADR platform/010).
+    Apply(ApplyArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct ApplyArgs {
+    /// Decide the release waiting now, if any, and exit.
+    #[arg(long)]
+    once: bool,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,7 +237,13 @@ async fn materialize_config_source(
         // These read no metadata at all — the first person, this binary's
         // surface, the store itself, an application's own stand — so the
         // source is nothing to them, wherever the environment sets it.
-        Some(Command::Auth(_) | Command::Help(_) | Command::Config(_) | Command::Test(_)) => {
+        Some(
+            Command::Auth(_)
+            | Command::Help(_)
+            | Command::Config(_)
+            | Command::Test(_)
+            | Command::Apply(_),
+        ) => {
             return Ok(None);
         }
         Some(_) => anyhow::bail!(
@@ -300,17 +318,8 @@ async fn materialize_config_source(
     tracing::info!(release = current.number, digest = %current.digest, "serving release {}", current.number);
     let editors = config_store::editors(&current.documents)
         .with_context(|| format!("release {}", current.number))?;
-    // An editor is a role a verified session grants. The role a request
-    // nobody authenticated runs as would hand the configuration to anyone.
-    if let Ok(anonymous) = std::env::var("DONAT_GRAPHQL_UNAUTHORIZED_ROLE")
-        && editors.contains(&anonymous)
-    {
-        anyhow::bail!(
-            "release {} names `{anonymous}` as an editor, and DONAT_GRAPHQL_UNAUTHORIZED_ROLE \
-             makes every unauthenticated request `{anonymous}`: an editor must be a role a \
-             verified session grants",
-            current.number
-        );
+    if let Some(problem) = editors_problem(current.number, &editors) {
+        anyhow::bail!(problem);
     }
     args.editing = Some(config_store::Editing {
         database_url: database_url.clone(),
@@ -325,6 +334,164 @@ async fn materialize_config_source(
         _ => {}
     }
     Ok(Some(dir))
+}
+
+/// Why a release's editors cannot edit it, if they cannot: an editor is a
+/// role a verified session grants, and the role a request nobody
+/// authenticated runs as would hand the configuration to anyone.
+fn editors_problem(release: i64, editors: &[String]) -> Option<String> {
+    let anonymous = std::env::var("DONAT_GRAPHQL_UNAUTHORIZED_ROLE").ok()?;
+    editors.contains(&anonymous).then(|| {
+        format!(
+            "release {release} names `{anonymous}` as an editor, and DONAT_GRAPHQL_UNAUTHORIZED_ROLE \
+             makes every unauthenticated request `{anonymous}`: an editor must be a role a \
+             verified session grants"
+        )
+    })
+}
+
+/// The applier's loop: decide every queued release, then wait for the next
+/// one to be published (or, with `--once`, stop).
+async fn run_apply_command(args: &Args, apply: &ApplyArgs) -> anyhow::Result<()> {
+    use donat_server::config_store::{self, apply as applier, draft};
+    let database_url =
+        resolve_global_database_url(args, &|name| std::env::var(name))?.ok_or_else(|| {
+            anyhow::anyhow!("donat apply needs the database: --database-url or DONAT_DATABASE_URL")
+        })?;
+    let mut listener = None;
+    loop {
+        if !apply.once && listener.is_none() {
+            listener = Some(config_store::listen(&database_url, draft::QUEUED_CHANNEL).await?);
+        }
+        while let Some((number, documents)) = applier::queued(&database_url).await? {
+            let refusal = check_release(args, number, &documents).await;
+            match &refusal {
+                None => tracing::info!(release = number, "release {number} applied"),
+                Some(reason) => {
+                    tracing::warn!(release = number, %reason, "release {number} refused")
+                }
+            }
+            applier::decide(&database_url, number, refusal.as_deref()).await?;
+        }
+        if apply.once {
+            return Ok(());
+        }
+        let notifications = &mut listener.as_mut().expect("listening").notifications;
+        tokio::select! {
+            heard = notifications.recv() => {
+                if heard.is_none() {
+                    tracing::warn!("the database stopped telling the applier about releases; listening again");
+                    listener = None;
+                }
+            }
+            // A notification missed while reconnecting is found on the next look.
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        }
+    }
+}
+
+/// What stops a release from being served, as `validate` and `migrate
+/// --metadata-dir` find it for each of its Postgres sources; `None` once its
+/// processes and event triggers are deployed and it may be made current.
+async fn check_release(
+    args: &Args,
+    number: i64,
+    documents: &[donat_server::config_store::Document],
+) -> Option<String> {
+    use donat_server::config_store;
+    if documents
+        .iter()
+        .any(|document| document.path == "extends.yaml")
+    {
+        return Some(format!(
+            "release {number} has extends.yaml: a release kept in the database composes nothing outside itself"
+        ));
+    }
+    match config_store::editors(documents) {
+        Err(error) => return Some(format!("{error:#}")),
+        Ok(editors) if editors.is_empty() => {
+            return Some("configuration.yaml names no editor: nobody could change it again".into());
+        }
+        Ok(editors) => {
+            if let Some(problem) = editors_problem(number, &editors) {
+                return Some(problem);
+            }
+        }
+    }
+    let dir = match config_store::PrivateDir::new("donat-apply") {
+        Ok(dir) => dir,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    if let Err(error) = config_store::write_dir(dir.path(), documents) {
+        return Some(format!("{error:#}"));
+    }
+    let metadata = match donat_metadata::load_metadata_dir(dir.path()) {
+        Ok(metadata) => metadata,
+        Err(error) => return Some(format!("the release does not load: {error}")),
+    };
+    let sources: Vec<String> = metadata
+        .sources
+        .iter()
+        .filter(|source| source.kind == donat_metadata::SourceKind::Postgres)
+        .map(|source| source.name.clone())
+        .collect();
+    let mut problems = metadata_env_problems(dir.path());
+    problems.extend(serve_session_problems(dir.path()));
+    let mut selected = Vec::new();
+    for source in &sources {
+        match resolve_metadata_source(args, dir.path().to_path_buf(), Some(source), &|name| {
+            std::env::var(name)
+        }) {
+            Err(error) => problems.push(format!("source `{source}`: {error:#}")),
+            Ok(selection) => {
+                match validate::check_source_consistency(
+                    &selection.database_url,
+                    &selection.metadata_dir,
+                    &selection.source_name,
+                )
+                .await
+                {
+                    Ok(found) => problems.extend(found),
+                    Err(error) => problems.push(format!("source `{source}`: {error:#}")),
+                }
+                selected.push(selection);
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Some(problems.join("\n"));
+    }
+    // What `migrate --metadata-dir` deploys for a source: its processes and
+    // the triggers its event triggers read from.
+    for selection in &selected {
+        let deployed = async {
+            let deployment = validate::compile_source_process_deployment(
+                &selection.database_url,
+                &selection.metadata_dir,
+                &selection.source_name,
+            )
+            .await?;
+            processes::reconcile(
+                &selection.source_name,
+                &selection.database_url,
+                &deployment.source_catalog,
+                &deployment.processes,
+            )
+            .await?;
+            let mut metadata = metadata.clone();
+            metadata
+                .sources
+                .retain(|source| source.name == selection.source_name);
+            events::reconcile(&selection.database_url, &metadata).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(error) = deployed {
+            return Some(format!("source `{}`: {error:#}", selection.source_name));
+        }
+    }
+    None
 }
 
 /// The deploy-time side of configuration kept in the database. Somebody has
@@ -1746,6 +1913,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         Some(Command::Config(command)) => {
             return run_config_command(&args, command).await;
         }
+        Some(Command::Apply(apply)) => {
+            return run_apply_command(&args, apply).await;
+        }
         Some(Command::Memory(command)) => {
             return run_memory_command(&args, command).await;
         }
@@ -1949,7 +2119,7 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         jwt.spawn_refresher(reqwest::Client::new());
     }
     let state: SharedState = Arc::new(AppState {
-        configuration: args.editing.clone(),
+        configuration: std::sync::RwLock::new(args.editing.clone()),
         rate_limiter: Default::default(),
         call_journal: Default::default(),
         engine: tokio::sync::RwLock::new(Arc::new(Engine::bootstrap_checked(metadata)?)),
@@ -2036,6 +2206,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     // request: a mutation stores an id, and the bytes it orphans are collected
     // here, on the deployment's own schedule.
     donat_server::files::spawn(state.clone(), shutdown.stopping.clone(), &workers);
+    // Serving from the database: follow the current release, and swap to a
+    // new one the applier makes current without a restart.
+    donat_server::config_store::follow::spawn(state.clone(), shutdown.stopping.clone(), &workers);
     // What agents stored expires. Reads never serve an expired pair; this
     // removes it, and runs only where a role may store.
     donat_server::mcp::spawn_stored_query_sweep(state.clone(), shutdown.stopping.clone(), &workers)

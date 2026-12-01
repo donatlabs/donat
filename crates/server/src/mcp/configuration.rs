@@ -25,8 +25,11 @@ pub(crate) const ADD_TABLE: &str = "config_add_table";
 pub(crate) const GRANT_SELECT: &str = "config_grant_select";
 pub(crate) const EDITORS: &str = "config_editors";
 pub(crate) const SET_EDITORS: &str = "config_set_editors";
+pub(crate) const PUBLISH: &str = "config_publish";
+pub(crate) const RELEASES: &str = "config_releases";
+pub(crate) const REPUBLISH: &str = "config_republish";
 
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 12] = [
     LIST,
     READ,
     WRITE,
@@ -36,6 +39,9 @@ const NAMES: [&str; 9] = [
     GRANT_SELECT,
     EDITORS,
     SET_EDITORS,
+    PUBLISH,
+    RELEASES,
+    REPUBLISH,
 ];
 
 /// The tools, for a role the current release names as an editor; none for
@@ -51,8 +57,8 @@ pub(crate) fn tool_defs(state: &SharedState, session: &Session) -> Vec<Json> {
 /// release names, reached through a verified session — never the role an
 /// unauthenticated request runs as, whatever the release says (boot refuses
 /// that release; this holds even if it did not).
-fn editing_for<'a>(state: &'a SharedState, session: &Session) -> Option<&'a Editing> {
-    let editing = state.configuration.as_ref()?;
+fn editing_for(state: &SharedState, session: &Session) -> Option<Editing> {
+    let editing = state.configuration.read().ok()?.clone()?;
     let anonymous = state.unauthorized_role.as_deref() == Some(session.role.as_str());
     (editing.admits(&session.role) && !anonymous).then_some(editing)
 }
@@ -158,7 +164,57 @@ fn defs() -> Vec<Json> {
                 "additionalProperties": false
             },
         }),
+        json!({
+            "name": PUBLISH,
+            "title": "Publish the draft",
+            "annotations": annotations("Publish the draft", false, false),
+            "description": "Publish the configuration draft: it becomes a release waiting for the applier, which checks it against the database and makes it the configuration being served, or refuses it and says why (config_releases). Show the person config_diff and have them agree before you publish. While the release waits, the draft cannot be changed. Returns {\"release\", \"state\": \"queued\"}.",
+            "inputSchema": empty,
+        }),
+        json!({
+            "name": RELEASES,
+            "title": "Releases of the configuration",
+            "annotations": annotations("Releases of the configuration", true, false),
+            "description": "The latest releases of the configuration, newest first: which one is served (`current`), which waits for the applier (`queued`), which were refused and why (`outcome`). Returns {\"releases\": [{\"number\", \"state\", \"current\", \"outcome\", \"created_by\", \"created_at\", \"decided_at\"}]}.",
+            "inputSchema": empty,
+        }),
+        json!({
+            "name": REPUBLISH,
+            "title": "Publish an earlier release again",
+            "annotations": annotations("Publish an earlier release again", false, true),
+            "description": "Undo a change by publishing an earlier release again: a new release with that release's documents, decided by the applier like any other. Refused while the draft has changes that are not published, unless `discard_draft` is true — once applied, the draft is that release. Returns {\"release\", \"state\": \"queued\"}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "release": { "type": "integer", "description": "The number of a release that was served once." },
+                    "discard_draft": { "type": "boolean" }
+                },
+                "required": ["release"],
+                "additionalProperties": false
+            },
+        }),
     ]
+}
+
+/// What the draft must be before it is queued: documents the loader reads,
+/// and at least one editor, so the configuration can be changed again.
+fn publishable(documents: &[crate::config_store::Document]) -> Result<(), String> {
+    match crate::config_store::editors(documents) {
+        Err(error) => return Err(format!("{error:#}")),
+        Ok(editors) if editors.is_empty() => {
+            return Err(
+                "configuration.yaml names no editor: nobody could change the configuration again"
+                    .to_string(),
+            );
+        }
+        Ok(_) => {}
+    }
+    let dir = crate::config_store::PrivateDir::new("donat-publish")
+        .map_err(|error| format!("{error:#}"))?;
+    crate::config_store::write_dir(dir.path(), documents).map_err(|error| format!("{error:#}"))?;
+    donat_metadata::load_metadata_dir(dir.path())
+        .map(|_| ())
+        .map_err(|error| format!("the draft does not load, so it was not published: {error}"))
 }
 
 fn text<'a>(args: &'a Json, name: &str) -> Result<&'a str, String> {
@@ -207,7 +263,7 @@ pub(crate) async fn call(
         return None;
     }
     let editing = editing_for(state, session)?;
-    Some(match answer(editing, session, name, params).await {
+    Some(match answer(&editing, session, name, params).await {
         Ok(result) => tool_ok(result),
         Err(message) => tool_err(message, None),
     })
@@ -328,6 +384,33 @@ async fn answer(
                 verbs::set_editors(documents, &editors)
             })
             .await
+        }
+        PUBLISH => {
+            tool_arguments(params, &[])?;
+            let release = draft::publish(url, &actor(session), publishable)
+                .await
+                .map_err(failed)?;
+            Ok(json!({ "release": release, "state": "queued" }))
+        }
+        RELEASES => {
+            tool_arguments(params, &[])?;
+            let releases = draft::releases(url, 50).await.map_err(failed)?;
+            Ok(json!({ "releases": releases }))
+        }
+        REPUBLISH => {
+            let args = tool_arguments(params, &["release", "discard_draft"])?;
+            let release = args
+                .get("release")
+                .and_then(Json::as_i64)
+                .ok_or("missing required argument 'release' (a release number)")?;
+            let discard = args
+                .get("discard_draft")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            let queued = draft::republish(url, release, discard, &actor(session))
+                .await
+                .map_err(failed)?;
+            Ok(json!({ "release": queued, "state": "queued" }))
         }
         _ => {
             tool_arguments(params, &[])?;

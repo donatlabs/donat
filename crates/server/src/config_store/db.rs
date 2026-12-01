@@ -47,7 +47,7 @@ pub async fn init(
     }
     let number: i64 = transaction
         .query_one(
-            "INSERT INTO donat_config.release (digest, created_by) VALUES ($1, $2) RETURNING number",
+            "INSERT INTO donat_config.release (digest, created_by, state, decided_at) VALUES ($1, $2, 'applied', now()) RETURNING number",
             &[&digest(documents), &actor],
         )
         .await?
@@ -124,3 +124,38 @@ pub async fn current_release(database_url: &str) -> anyhow::Result<Option<Curren
 /// What to say when a command needs a release and there is none.
 pub const NO_CURRENT_RELEASE: &str =
     "no current release: run `donat config init --editor <role>` first";
+
+/// Notifications on one channel, for as long as the connection holds: when
+/// it ends, `notifications` yields `None` and the caller listens again.
+pub struct Listener {
+    _client: tokio_postgres::Client,
+    pub notifications: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+/// Listen on `channel` (one of the store's own channel names).
+pub async fn listen(database_url: &str, channel: &str) -> anyhow::Result<Listener> {
+    let (client, mut connection) = tokio_postgres::connect(database_url, crate::pgtls::connector())
+        .await
+        .context("connecting to the deployment's database")?;
+    let (sender, notifications) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            match futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
+                Some(Ok(tokio_postgres::AsyncMessage::Notification(notification))) => {
+                    if sender.send(notification.payload().to_string()).is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(_)) => {}
+                _ => break,
+            }
+        }
+    });
+    client
+        .batch_execute(&format!("LISTEN \"{}\"", channel.replace('"', "")))
+        .await?;
+    Ok(Listener {
+        _client: client,
+        notifications,
+    })
+}

@@ -130,7 +130,7 @@ fn app_state(db_url: &str) -> Arc<AppState> {
     Arc::new(AppState {
         rate_limiter: Default::default(),
         call_journal: Default::default(),
-        configuration: None,
+        configuration: Default::default(),
         engine: tokio::sync::RwLock::new(Arc::new(Engine::bootstrap(metadata(db_url)))),
         connectors: Arc::new(donat_server::connectors::ConnectorRegistry::empty()),
         default_url: "postgres://unused".to_string(),

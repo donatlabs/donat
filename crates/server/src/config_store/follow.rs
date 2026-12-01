@@ -1,0 +1,114 @@
+//! A serving process follows the current release (spec 022 phase 3): when the
+//! applier makes another release current it says so on
+//! [`CURRENT_CHANNEL`](super::apply::CURRENT_CHANNEL), and every process
+//! serving from the database builds a candidate from that release and swaps
+//! it in without a restart. A candidate that cannot be built leaves the
+//! snapshot being served whole, and the release says why.
+//!
+//! What the swap does not restart: background loops a release turns on that
+//! were not running at boot — cron triggers, event delivery, sweeps — start
+//! with the next restart of the process; the swap logs which.
+
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use super::apply::{CURRENT_CHANNEL, report_unserved};
+use super::{Editing, PrivateDir, current_release, editors, listen, write_dir};
+use crate::state::SharedState;
+
+/// How long a process waits for a notification before it looks anyway: one
+/// missed while the connection was down is found on the next look.
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
+
+/// Follow the current release, when this process serves from one.
+pub fn spawn(state: SharedState, shutdown: CancellationToken, tasks: &TaskTracker) {
+    let Some(editing) = state.configuration.read().ok().and_then(|e| e.clone()) else {
+        return;
+    };
+    tasks.spawn(async move { run(state, editing.database_url, shutdown).await });
+}
+
+async fn run(state: SharedState, database_url: String, shutdown: CancellationToken) {
+    let mut listener = None;
+    loop {
+        if listener.is_none() {
+            match listen(&database_url, CURRENT_CHANNEL).await {
+                Ok(found) => listener = Some(found),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot listen for new releases; looking again later")
+                }
+            }
+        }
+        if let Err(error) = follow_once(&state, &database_url).await {
+            tracing::warn!(error = %format!("{error:#}"), "could not read the current release");
+        }
+        let heard = async {
+            match listener.as_mut() {
+                Some(listener) => listener.notifications.recv().await.is_some(),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            still = heard => if !still { listener = None; },
+            more = crate::shutdown::idle(LOOK_AGAIN, &shutdown) => if !more { return; },
+            _ = shutdown.cancelled() => return,
+        }
+    }
+}
+
+/// Serve the current release if it is not the one served.
+async fn follow_once(state: &SharedState, database_url: &str) -> anyhow::Result<()> {
+    let serving = state
+        .configuration
+        .read()
+        .ok()
+        .and_then(|editing| editing.as_ref().map(|editing| editing.release));
+    let Some(current) = current_release(database_url).await? else {
+        return Ok(());
+    };
+    if serving == Some(current.number) {
+        return Ok(());
+    }
+    let number = current.number;
+    let built = async {
+        let editors = editors(&current.documents)?;
+        let dir = PrivateDir::new("donat-release")?;
+        write_dir(dir.path(), &current.documents)?;
+        let metadata = donat_metadata::load_metadata_dir(dir.path())
+            .map_err(|error| anyhow::anyhow!("release {number} does not load: {error}"))?;
+        state.serve_metadata(metadata).await?;
+        anyhow::Ok(editors)
+    }
+    .await;
+    match built {
+        Ok(editors) => {
+            if let Ok(mut editing) = state.configuration.write()
+                && let Some(editing) = editing.as_mut()
+            {
+                *editing = Editing {
+                    database_url: editing.database_url.clone(),
+                    release: number,
+                    editors,
+                };
+            }
+            tracing::info!(release = number, "serving release {number}");
+        }
+        Err(error) => {
+            let problem = format!(
+                "a serving process could not serve release {number}, and serves the one before: {error:#}"
+            );
+            tracing::error!(release = number, "{problem}");
+            // The process keeps the release it serves, and does not try this
+            // one again until another is made current.
+            if let Ok(mut editing) = state.configuration.write()
+                && let Some(editing) = editing.as_mut()
+            {
+                editing.release = number;
+            }
+            report_unserved(database_url, number, &problem).await?;
+        }
+    }
+    Ok(())
+}

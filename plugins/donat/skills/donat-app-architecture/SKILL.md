@@ -42,9 +42,17 @@ tools.
   `config_write_document` only for what no verb says yet — the document is the
   same YAML a metadata directory holds, at the same path.
 - Everything you write lands in a **draft**. Nothing is served until the draft
-  is published, so a write that "did nothing" to the API is expected.
-- Before you say the change is done, show the person `config_diff`: every
-  document added, changed or deleted, with the text before and after.
+  is published and applied, so a write that "did nothing" to the API is
+  expected until then.
+- Before you publish, show the person `config_diff`: every document added,
+  changed or deleted, with the text before and after — and publish
+  (`config_publish`) only once they agree.
+- Publishing queues a release for the applier, which checks it against the
+  database. The change is done only when `config_releases` says the release
+  is `applied` and `current`; when it says `refused`, read its `outcome` to
+  the person, fix the draft and publish again.
+- To undo a change, publish the release before it again
+  (`config_republish`).
 - A grant without a `filter` admits every row. Pass one, or say to the person
   why every row is meant.
 

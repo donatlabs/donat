@@ -4062,6 +4062,7 @@ mod tests {
             "column_masks",
             "commands",
             "config_editors",
+            "config_publish",
             "config_store",
             "connector_person_accounts",
             "connectors",
