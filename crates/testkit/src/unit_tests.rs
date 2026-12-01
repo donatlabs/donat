@@ -691,6 +691,12 @@ fn an_overlay_brings_its_bases_tests_and_migrations() {
         ],
         "core once, before billing; each with its own migrations"
     );
-    assert_eq!(app.bases[1].engine_env.get("BILLING_URL").map(String::as_str), Some("x"));
+    assert_eq!(
+        app.bases[1]
+            .engine_env
+            .get("BILLING_URL")
+            .map(String::as_str),
+        Some("x")
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

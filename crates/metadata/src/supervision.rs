@@ -790,7 +790,10 @@ preview:
     #[test]
     fn approvals_and_the_supervised_tools_may_come_from_two_directories() {
         let base = deployment(&[]);
-        assert!(!MCP.contains("approvals:"), "the base keeps no approvals: section");
+        assert!(
+            !MCP.contains("approvals:"),
+            "the base keeps no approvals: section"
+        );
         let overlay = base.with_extension("overlay");
         let _ = std::fs::remove_dir_all(&overlay);
         for (rel, content) in [

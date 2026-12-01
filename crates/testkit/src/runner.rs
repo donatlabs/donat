@@ -199,7 +199,10 @@ pub fn run_all(app: &AppTestConfig, run: &RunConfig) -> Result<Report> {
     let mut files = Vec::new();
     // A base may contain the application (an overlay nested in its base's
     // directory): those files are the application's, found below, once.
-    let own = app.metadata.canonicalize().unwrap_or_else(|_| app.metadata.clone());
+    let own = app
+        .metadata
+        .canonicalize()
+        .unwrap_or_else(|_| app.metadata.clone());
     for base in app.bases.iter().filter(|_| app.base_tests) {
         files.extend(discover(&base.metadata)?.into_iter().filter(|file| {
             !file

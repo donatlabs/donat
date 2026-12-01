@@ -135,9 +135,7 @@ fn walk_bases(dir: &Path, found: &mut Vec<Base>, seen: &mut Vec<PathBuf>) -> Res
 /// A base's migrations and engine environment: what its application's
 /// `donat.test.yaml` names, or else the `migrations/` beside its metadata
 /// directory and no environment.
-fn base_application(
-    metadata: &Path,
-) -> Result<(Option<PathBuf>, BTreeMap<String, String>)> {
+fn base_application(metadata: &Path) -> Result<(Option<PathBuf>, BTreeMap<String, String>)> {
     let Some(app_dir) = metadata.parent() else {
         return Ok((None, BTreeMap::new()));
     };
