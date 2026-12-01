@@ -197,8 +197,16 @@ pub fn run_all(app: &AppTestConfig, run: &RunConfig) -> Result<Report> {
     // A package's tests beside its metadata run against the composition that
     // extends it, base first: what it promises must still hold on top.
     let mut files = Vec::new();
+    // A base may contain the application (an overlay nested in its base's
+    // directory): those files are the application's, found below, once.
+    let own = app.metadata.canonicalize().unwrap_or_else(|_| app.metadata.clone());
     for base in app.bases.iter().filter(|_| app.base_tests) {
-        files.extend(discover(&base.metadata)?);
+        files.extend(discover(&base.metadata)?.into_iter().filter(|file| {
+            !file
+                .canonicalize()
+                .unwrap_or_else(|_| file.clone())
+                .starts_with(&own)
+        }));
     }
     files.extend(discover(&app.metadata)?);
     let mut jobs = Vec::new();
@@ -351,22 +359,38 @@ fn run_case(
         name: stem.to_string(),
         engine_binary: run.engine_binary.clone(),
         engine_migrations_dir: run.engine_migrations_dir.clone(),
-        app_migrations_dirs: app
-            .bases
-            .iter()
-            .filter_map(|base| base.migrations.clone())
-            .chain(app.migrations.clone())
-            .collect(),
+        // Each directory once, in order: two bases (or a base and the
+        // application) may share one, and its files are applied raw.
+        app_migrations_dirs: {
+            let mut seen = Vec::new();
+            app.bases
+                .iter()
+                .filter_map(|base| base.migrations.clone())
+                .chain(app.migrations.clone())
+                .filter(|dir| {
+                    let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                    let fresh = !seen.contains(&key);
+                    seen.push(key);
+                    fresh
+                })
+                .collect()
+        },
         metadata_dir: app.metadata.clone(),
         base_metadata_dirs: app.bases.iter().map(|base| base.metadata.clone()).collect(),
         source: app.source.clone(),
         admin_database_url: run.admin_database_url.clone(),
         log_dir: run.log_dir.clone(),
-        env: app
-            .engine_env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        // The bases' environment underneath the application's own: a base's
+        // tests need what its `donat.test.yaml` gave it, and the overlay
+        // decides where both say something.
+        env: {
+            let mut env = std::collections::BTreeMap::new();
+            for base in &app.bases {
+                env.extend(base.engine_env.clone());
+            }
+            env.extend(app.engine_env.clone());
+            env.into_iter().collect()
+        },
     };
     let stand = Stand::boot_with(&config, providers, auth).context("booting the stand")?;
     let mut cx = CaseContext {

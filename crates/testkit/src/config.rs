@@ -51,6 +51,9 @@ pub struct AppTestConfig {
 pub struct Base {
     pub metadata: PathBuf,
     pub migrations: Option<PathBuf>,
+    /// The engine environment the base's own `donat.test.yaml` gives it; the
+    /// application's own wins where both name a variable.
+    pub engine_env: BTreeMap<String, String>,
 }
 
 fn default_metadata() -> PathBuf {
@@ -110,26 +113,33 @@ fn walk_bases(dir: &Path, found: &mut Vec<Base>, seen: &mut Vec<PathBuf>) -> Res
     let file: ExtendsFile =
         serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     for entry in file.extends {
+        // Resolved, so `..` in a path is the directory it names and the
+        // base's application directory is its real parent.
         let base = dir.join(&entry.path);
-        let canonical = base.canonicalize().unwrap_or_else(|_| base.clone());
-        if seen.contains(&canonical) {
+        let base = base.canonicalize().unwrap_or(base);
+        if seen.contains(&base) {
             continue;
         }
-        seen.push(canonical);
+        seen.push(base.clone());
         walk_bases(&base, found, seen)?;
+        let (migrations, engine_env) = base_application(&base)?;
         found.push(Base {
-            migrations: base_migrations(&base)?,
+            migrations,
+            engine_env,
             metadata: base,
         });
     }
     Ok(())
 }
 
-/// A base's migrations: what its application's `donat.test.yaml` names, or
-/// the `migrations/` beside its metadata directory, or none.
-fn base_migrations(metadata: &Path) -> Result<Option<PathBuf>> {
+/// A base's migrations and engine environment: what its application's
+/// `donat.test.yaml` names, or else the `migrations/` beside its metadata
+/// directory and no environment.
+fn base_application(
+    metadata: &Path,
+) -> Result<(Option<PathBuf>, BTreeMap<String, String>)> {
     let Some(app_dir) = metadata.parent() else {
-        return Ok(None);
+        return Ok((None, BTreeMap::new()));
     };
     if app_dir.join(FILE_NAME).exists() {
         let text = std::fs::read_to_string(app_dir.join(FILE_NAME))
@@ -137,9 +147,9 @@ fn base_migrations(metadata: &Path) -> Result<Option<PathBuf>> {
         let cfg: AppTestConfig = serde_yaml::from_str(&text)
             .with_context(|| format!("parsing {}", app_dir.join(FILE_NAME).display()))?;
         if app_dir.join(&cfg.metadata).canonicalize().ok() == metadata.canonicalize().ok() {
-            return Ok(cfg.migrations.map(|m| app_dir.join(m)));
+            return Ok((cfg.migrations.map(|m| app_dir.join(m)), cfg.engine_env));
         }
     }
     let beside = app_dir.join("migrations");
-    Ok(beside.is_dir().then_some(beside))
+    Ok((beside.is_dir().then_some(beside), BTreeMap::new()))
 }

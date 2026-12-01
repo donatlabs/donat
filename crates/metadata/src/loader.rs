@@ -422,6 +422,17 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
             message,
         });
     }
+    // What each directory's `mcp.yaml` was held to, held again over the
+    // composition: a tool name unique in each may collide across them (an
+    // upstream's tool and the other's saved query), and a limit that depends
+    // on two sections — `context` beside `metrics` — can only be judged with
+    // both in hand.
+    validate_mcp(&metadata.mcp)
+        .and_then(|()| crate::supervision::approvals_used(&metadata.mcp))
+        .map_err(|message| LoadError::Mcp {
+            path: dir.join("mcp.yaml"),
+            message,
+        })?;
     validate_mcp_references(metadata).map_err(|message| LoadError::Mcp {
         path: dir.join("mcp.yaml"),
         message,

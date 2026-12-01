@@ -645,7 +645,10 @@ fn an_overlay_brings_its_bases_tests_and_migrations() {
     write("core/metadata/version.yaml", "version: 3\n");
     write("core/migrations/V1__core.sql", "create table core ();\n");
     write("core/metadata/core_test.yaml", "tests: []\n");
-    write("billing/donat.test.yaml", "migrations: schema\n");
+    write(
+        "billing/donat.test.yaml",
+        "migrations: schema\nengine_env:\n  BILLING_URL: x\n",
+    );
     write(
         "billing/schema/V2__billing.sql",
         "create table billing ();\n",
@@ -660,6 +663,7 @@ fn an_overlay_brings_its_bases_tests_and_migrations() {
         "extends:\n  - path: ../../billing/metadata\n  - path: ../../core/metadata\n",
     );
     write("app/donat.test.yaml", "migrations: migrations\n");
+    let root = root.canonicalize().unwrap();
     let app = crate::config::AppTestConfig::load(&root.join("app")).unwrap();
     let names: Vec<_> = app
         .bases
@@ -677,17 +681,16 @@ fn an_overlay_brings_its_bases_tests_and_migrations() {
         names,
         [
             (
-                PathBuf::from("app/metadata/../../billing/metadata/../../core/metadata"),
-                Some(PathBuf::from(
-                    "app/metadata/../../billing/metadata/../../core/migrations"
-                ))
+                PathBuf::from("core/metadata"),
+                Some(PathBuf::from("core/migrations"))
             ),
             (
-                PathBuf::from("app/metadata/../../billing/metadata"),
-                Some(PathBuf::from("app/metadata/../../billing/schema"))
+                PathBuf::from("billing/metadata"),
+                Some(PathBuf::from("billing/schema"))
             ),
         ],
         "core once, before billing; each with its own migrations"
     );
+    assert_eq!(app.bases[1].engine_env.get("BILLING_URL").map(String::as_str), Some("x"));
     let _ = std::fs::remove_dir_all(&root);
 }

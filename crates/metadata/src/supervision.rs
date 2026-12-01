@@ -91,10 +91,24 @@ pub fn supervised_tools(
     saved.chain(table).chain(upstream)
 }
 
+/// `approvals:` names how requests are kept, so it needs a tool that
+/// declares `approval:` — judged over the composition, since the section and
+/// the tools may come from different directories of one (`extends`). A
+/// declaration the runtime would ignore is a defect.
+pub(crate) fn approvals_used(mcp: &McpMetadata) -> Result<(), String> {
+    if mcp.approvals.is_some() && supervised_tools(mcp).next().is_none() {
+        return Err(
+            "approvals: says how requests for approval are kept, but no tool declares approval:"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// What one `mcp.yaml` says about supervision that it can be refused for on
 /// its own: an approver list that names nobody, a block on an action or a
-/// condition on a table tool, an empty `preview:`, an `approvals:` section
-/// nothing uses, and a subject that is not a person.
+/// condition on a table tool, an empty `preview:`, and a subject that is not
+/// a person. An `approvals:` section nothing uses is [`approvals_used`]'s.
 pub(crate) fn validate_supervision(mcp: &McpMetadata) -> Result<(), String> {
     for tool in &mcp.tools {
         let Some(approval) = &tool.approval else {
@@ -176,13 +190,6 @@ pub(crate) fn validate_supervision(mcp: &McpMetadata) -> Result<(), String> {
         return Err("preview.permissions must name at least one role".to_string());
     }
     if let Some(approvals) = &mcp.approvals {
-        // A declaration the runtime would ignore is a defect.
-        if supervised_tools(mcp).next().is_none() {
-            return Err(
-                "approvals: says how requests for approval are kept, but no tool declares approval:"
-                    .to_string(),
-            );
-        }
         let subject = &approvals.subject;
         if !crate::knowledge::is_session_variable(subject) {
             return Err(format!(
@@ -776,6 +783,31 @@ preview:
             &[],
             "preview role `x` holds no permission anywhere in this deployment",
         );
+    }
+
+    /// The section that says how requests are kept and the tools that make
+    /// them may live in different directories of one composition.
+    #[test]
+    fn approvals_and_the_supervised_tools_may_come_from_two_directories() {
+        let base = deployment(&[]);
+        assert!(!MCP.contains("approvals:"), "the base keeps no approvals: section");
+        let overlay = base.with_extension("overlay");
+        let _ = std::fs::remove_dir_all(&overlay);
+        for (rel, content) in [
+            ("version.yaml", "version: 3\n"),
+            ("databases/databases.yaml", "[]\n"),
+            (
+                "extends.yaml",
+                &format!("extends:\n  - path: {}\n", base.display()),
+            ),
+            ("mcp.yaml", "approvals:\n  subject: X-Donat-User-Id\n"),
+        ] {
+            let path = overlay.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let metadata = load_metadata_dir(&overlay).expect("the composition loads");
+        assert!(metadata.mcp.approvals.is_some());
     }
 
     #[test]
