@@ -12,7 +12,7 @@
 
 - Design: `specs/022-configuration-is-a-product.md`; decision: `knowledgebase/platform/decisions/010-*` (proposed). Phase 1 only — no applier, no swap, no editors' tools, no declared schema, no secrets table.
 - No admin role, no runtime configuration surface: nothing in this phase is reachable from an HTTP route; `donat config` subcommands are deploy-time, like `migrate` and `auth`.
-- The serving binary never runs DDL: `--config-source database` only reads `donat_config`.
+- The serving binary never runs DDL: `--config-source database` only reads `donat_config`. Phase 1 keeps one database role for every command, as today; separate serving, applier and data-change roles arrive with the applier (phase 3), when something other than a deploy-time command first writes `donat_config`.
 - What `init` writes is ordinary v2 metadata: the same documents placed in a directory load with `load_metadata_dir`.
 - Repo content in English. `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` stay green.
 - Conformance Postgres for this machine: `PG_URL=postgresql://postgres:postgres@127.0.0.1:15442/postgres`. Rebuild `cargo build -p donat-server --bin donat` before running conformance.
@@ -41,9 +41,9 @@
 - Test: `crates/conformance/tests/it/config_store.rs` (new module; add `mod config_store;` to `crates/conformance/tests/it/main.rs` and `"config_store"` to `POSTGRES_REFERENCE` in `crates/conformance/src/lib.rs`)
 
 **Interfaces:**
-- Produces: tables `donat_config.release(number bigint PK, digest text unique, status text, created_by text, created_at timestamptz)`, `donat_config.release_document(release bigint FK, path text, content text, PK(release, path))`, `donat_config.current(singleton boolean PK default true check (singleton), release bigint FK)`, `donat_config.journal(id bigserial, at timestamptz, actor text, action text, release bigint)`.
+- Produces: tables `donat_config.release(number bigint PK, digest text, created_by text, created_at timestamptz)` — the digest is not unique (publishing an earlier release again repeats it) and there is no status column: which release is current is `current`'s alone, `donat_config.release_document(release bigint FK, path text, content text, PK(release, path))`, `donat_config.current(singleton boolean PK default true check (singleton), release bigint FK)`, `donat_config.journal(id bigserial, at timestamptz, actor text, action text, release bigint)`.
 
-- [ ] **Step 1: Write the failing test** — a suite `.with_migrations()` then `SELECT to_regclass('donat_config.release') IS NOT NULL, to_regclass('donat_config.current') IS NOT NULL`; both true. And `INSERT INTO donat_config.current (singleton, release) VALUES (false, NULL)` fails with a check violation (one current, ever).
+- [ ] **Step 1: Write the failing test** — a suite `.with_migrations()` then `SELECT to_regclass('donat_config.release') IS NOT NULL, to_regclass('donat_config.current') IS NOT NULL`; both true. And, with release 1 present, `INSERT INTO donat_config.current (singleton, release) VALUES (false, 1)` fails with a check violation (one current, ever) — a `NULL` release would fail on `NOT NULL` first and prove nothing about the singleton.
 - [ ] **Step 2: Run it** — `cargo test -p donat-conformance --test it config_store::` → FAIL (relation does not exist).
 - [ ] **Step 3: Write the migration**
 
@@ -55,16 +55,14 @@ CREATE SCHEMA donat_config;
 
 CREATE TABLE donat_config.release (
     number     bigserial PRIMARY KEY,
-    digest     text NOT NULL UNIQUE,
-    status     text NOT NULL DEFAULT 'current'
-               CHECK (status IN ('current', 'superseded')),
+    digest     text NOT NULL,
     created_by text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE donat_config.release_document (
     release bigint NOT NULL REFERENCES donat_config.release (number),
-    path    text NOT NULL CHECK (path !~ '(^/|(^|/)\.\.(/|$))'),
+    path    text NOT NULL CHECK (path ~ '^[^/]+(/[^/]+)*$' AND path !~ '(^|/)\.\.?(/|$)'),
     content text NOT NULL,
     PRIMARY KEY (release, path)
 );
