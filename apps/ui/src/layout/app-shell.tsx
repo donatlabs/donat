@@ -55,7 +55,7 @@ import { useAuth } from '../auth/auth-context';
 import { AuthOutcome } from '../components/auth-card';
 import type { SessionUser } from '../auth/session';
 import { AgentNav } from '../panel/agent';
-import { AssistantOnboardingItem } from '../panel/assistant-onboarding';
+import { OnboardYourAgent } from '../panel/assistant-onboarding';
 import { DonatMark, PRODUCT_NAME } from '../components/brand';
 import { useReadableResources } from '../panel/readable';
 import { pluralLabel } from '../panel/resource-meta';
@@ -155,9 +155,7 @@ function ResourceNav(): React.ReactElement {
 
 /**
  * The sidebar's last group, at its foot (app-shell-5's secondary navigation):
- * the one Settings entry, whose sections the Settings page lists itself, and,
- * until the person's assistant has made its first request, the entry that
- * gets them there.
+ * the one Settings entry, whose sections the Settings page lists itself.
  */
 function WorkspaceNav(): React.ReactElement {
   const { pathname } = useLocation();
@@ -166,7 +164,6 @@ function WorkspaceNav(): React.ReactElement {
     <SidebarGroup className="mt-auto" data-testid="workspace-nav">
       <SidebarGroupContent>
         <SidebarMenu>
-          <AssistantOnboardingItem />
           <SidebarMenuItem>
             <SidebarMenuButton
               isActive={inSettings}
@@ -433,7 +430,8 @@ function WrongRole({
 /**
  * The shell: app-shell-4 — the "Donat" Sidebar (stand, resources, the
  * agent and settings screens, the signed-in person) and a header with
- * breadcrumbs, the active role and Refresh — and the auth guard.
+ * breadcrumbs, "Onboard your agent", the active role and Refresh — and the
+ * auth guard.
  *
  * The header shows the active role because it is the only thing that decides
  * what this panel can do. There is no admin role in this engine — the panel is
@@ -539,6 +537,7 @@ export default function AppShell({ children }: { children: ReactNode }): React.R
             <div className="min-w-0 flex-1">
               <AppBreadcrumbs />
             </div>
+            <OnboardYourAgent />
             <Badge variant="outline">role: {role || '—'}</Badge>
             <RefreshButton />
           </header>

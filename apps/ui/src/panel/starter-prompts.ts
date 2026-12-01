@@ -52,3 +52,13 @@ export const STARTER_PROMPTS: readonly StarterPrompt[] = [
     text: `${READ_FIRST} My donat application's metadata is <where it is: a repository, a folder>. I want to change this: <what should be different, and for whom>. Write the change with its tests and have the engine check it. Do not change a database I already run: if it needs to change, show me the SQL instead.`,
   },
 ];
+
+/**
+ * What the header's "Onboard your agent" copies: the onboarding instruction
+ * and this deployment's MCP address, which is public (an assistant still
+ * signs in through the deployment's own login), and nothing that says what
+ * to build. The assistant asks that itself.
+ */
+export function onboardPrompt(mcpUrl: string): string {
+  return `${READ_FIRST} This donat deployment's MCP server is ${mcpUrl}: connect to it if you can, and let me sign in when it asks. Then ask me what I want to build or change.`;
+}
