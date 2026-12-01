@@ -277,7 +277,13 @@ projects that already have them.
    that break it is refused with what Postgres said) and builds the indexes
    `CONCURRENTLY` after it (one that fails to build is dropped and said; the
    release stays applied); `config_add_index`, and `unique` / `indexes` on
-   `config_create_table`. *Not yet:* `checks`, renames,
+   `config_create_table`. Every unique key is added before any foreign key;
+   each key the applier makes carries its declaration (`COMMENT ON
+   CONSTRAINT`), and one declared differently later is refused rather than
+   skipped; an index left invalid is dropped and built again, and one that
+   fails to build is said on the applied release; two declared objects that
+   would share a name, and keys or indexes on a tracked table, are refused.
+   *Not yet:* `checks`, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or
    columns that the serving release does not read. Every check that does not

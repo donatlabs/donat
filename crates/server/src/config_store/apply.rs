@@ -146,3 +146,16 @@ pub async fn hold_applier_lock(database_url: &str) -> anyhow::Result<tokio_postg
     }
     Ok(client)
 }
+
+/// Say on an applied release what the applier wants known about it — an
+/// index it did not build — without changing what it decided.
+pub async fn note(database_url: &str, number: i64, text: &str) -> anyhow::Result<()> {
+    let client = connect(database_url).await?;
+    client
+        .execute(
+            "UPDATE donat_config.release SET outcome = $2 WHERE number = $1",
+            &[&number, &text],
+        )
+        .await?;
+    Ok(())
+}

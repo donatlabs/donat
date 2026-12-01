@@ -1,0 +1,11 @@
+---
+source: crates/server/src/config_store/schema.rs
+expression: "steps.join(\"\\n\")"
+---
+ALTER TABLE "public"."orders" ADD CONSTRAINT "orders_number_key" UNIQUE ("number")
+COMMENT ON CONSTRAINT "orders_number_key" ON "public"."orders" IS 'donat: unique (number)'
+ALTER TABLE "public"."orders" ADD CONSTRAINT "orders_pet_id_placed_key" UNIQUE ("pet_id", "placed")
+COMMENT ON CONSTRAINT "orders_pet_id_placed_key" ON "public"."orders" IS 'donat: unique (pet_id, placed)'
+ALTER TABLE "public"."orders" ADD CONSTRAINT "orders_pet_id_fkey" FOREIGN KEY ("pet_id") REFERENCES "public"."pets" ("id") ON DELETE CASCADE
+COMMENT ON CONSTRAINT "orders_pet_id_fkey" ON "public"."orders" IS 'donat: pet_id references public.pets (id) on delete cascade'
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "orders_placed_idx" ON "public"."orders" ("placed")
