@@ -158,3 +158,26 @@ only in the frame outside the shell, `role="alert"` only in `FormError` and
 screen titled with its nav label. A rule written while screens still broke it
 lists them, with a count, as an allowlist the rebuild empties; the comparison
 is exact, so a fixed screen must leave the list in the same change.
+
+## Amendment, 2026-12-01: a list of things to choose between is cards, and a stand groups its screens
+
+A hosted console showed its plans as a table — the list block, with a
+"Bought here" column — when what the person does there is choose one. A
+declared resource may now say `offer` (`stands/declared.ts`): its list is
+the pricing block (pricing-section-1) — each record a card with its name,
+the `subtitle` line, its price large, its `features` as a checked list (a
+number with its label, a yes/no only when yes), and its declared actions as
+the card's button. `offer.current` names where the person's own choice is
+read (the first row of another declared resource, with `otherwise` for a
+person who has no row yet) and marks that card instead of offering it.
+Nothing about plans is named in the panel: the console declares it in
+`stands.json`, and the role's permissions decide every row and action as
+they do for the table.
+
+Not taken from the block: the monthly/annual switch (a plan here has one
+price) and the coloured name of the highlighted plan (lime on white is not
+legible; the border and the badge say it).
+
+A declared resource may also name its sidebar `group`; the shell already
+groups by first appearance, so a console of eighteen tables reads as
+Organizations, Releases and Billing instead of one "Data" list.

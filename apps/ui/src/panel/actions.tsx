@@ -271,16 +271,19 @@ export function ActionButton({
   action,
   record,
   className,
+  variant = 'outline',
 }: {
   resource: string;
   action: ItemAction;
   record: Record<string, unknown>;
   className?: string;
+  /** `default` where the action is the one thing the surface is for (an offer's button). */
+  variant?: 'outline' | 'default';
 }): ReactElement {
   const { run, isRunning } = useRun(resource, action, record);
   const Icon = action.icon ? ACTION_ICONS[action.icon] : undefined;
   return (
-    <Button variant="outline" className={className} disabled={isRunning} onClick={() => void run()}>
+    <Button variant={variant} className={className} disabled={isRunning} onClick={() => void run()}>
       {Icon ? <Icon data-icon="inline-start" /> : null}
       {action.label ?? action.name}
     </Button>
