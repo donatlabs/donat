@@ -332,35 +332,60 @@ fn a_first_release_validates_and_serves_from_the_database() {
         .env("DONAT_DATABASE_URL", suite.db_url())
         .env("DONAT_GRAPHQL_DATABASE_URL", suite.db_url())
         .env("DONAT_GRAPHQL_UNAUTHORIZED_ROLE", "anonymous")
+        .env("DONAT_LOG_FORMAT", "text")
         .env_remove("DONAT_METADATA_DIR")
+        .env_remove("DONAT_CONFIG_SOURCE")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("serving from the database");
+
+    // Wait on the engine saying it listens — an event, not the clock — with
+    // every log line kept for the failure message.
+    let (lines, heard) = std::sync::mpsc::channel::<String>();
+    for stream in [
+        Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+        Box::new(child.stderr.take().unwrap()),
+    ] {
+        let lines = lines.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stream)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(lines);
+    let mut log = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let healthy = loop {
-        if let Ok(response) = reqwest::blocking::get(format!("http://127.0.0.1:{port}/healthz"))
-            && response.status().is_success()
-        {
-            break true;
+    let listening = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match heard.recv_timeout(left) {
+            Ok(line) => {
+                let listens = line.contains("listening");
+                log.push(line);
+                if listens {
+                    break true;
+                }
+            }
+            Err(_) => break false,
         }
-        if std::time::Instant::now() > deadline || child.try_wait().unwrap().is_some() {
-            break false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    let health = listening
+        .then(|| reqwest::blocking::get(format!("http://127.0.0.1:{port}/healthz")).ok())
+        .flatten()
+        .map(|response| response.status().is_success());
     child.kill().ok();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        healthy,
-        "the engine never became healthy:\n{}",
-        said(&output)
-    );
-    assert!(
-        said(&output).contains("serving release 1"),
-        "{}",
-        said(&output)
-    );
+    child.wait().ok();
+    let log = log.join("\n");
+    assert!(listening, "the engine never said it listens:\n{log}");
+    assert_eq!(health, Some(true), "{log}");
+    assert!(log.contains("serving release 1"), "{log}");
 }
 
 #[test]
