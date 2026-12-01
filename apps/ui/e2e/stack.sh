@@ -153,7 +153,7 @@ root = sys.argv[1]
 def quoted(text):
     assert "$release$" not in text
     return "$release$" + text + "$release$"
-print("insert into donat_config.release (digest, created_by) values ('e2e', 'e2e');")
+print("insert into donat_config.release (digest, created_by, state) values ('e2e', 'e2e', 'applied');")
 documents = []
 for folder, _, files in os.walk(root):
     for name in files:

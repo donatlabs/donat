@@ -9,6 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { useAuth } from '@/auth/auth-context';
 import { mcpErrorMessage } from '../data/mcp-client';
 import { useMcpClient, useToolCall } from './agent';
+import { ConfirmDialog } from './confirm';
 import { notify } from './notify';
 import { Page, PageHeader, SectionCard } from './page';
 import { StatusBadge } from './presentation';
@@ -28,6 +29,12 @@ import { ErrorState, RetryButton } from './states';
  * `config_editors` and `config_set_editors` for the editors, `config_diff`
  * for what the draft changes. Saving writes the draft; nothing is served
  * differently until the draft is published.
+ *
+ * Publishing (`config_publish`) queues the draft as a release for the
+ * applier, which checks it against the database and makes it current or
+ * refuses it with the reason; the Releases card (`config_releases`, the same
+ * settings-7 table) says which, and publishes an earlier release again
+ * (`config_republish`) behind dialog-1's confirmation.
  */
 
 const TITLE = 'Configuration';
@@ -52,16 +59,34 @@ interface Change {
 
 const KIND_LABEL: Record<Change['kind'], string> = { added: 'Added', changed: 'Changed', deleted: 'Deleted' };
 
+interface Release {
+  number: number;
+  state: 'queued' | 'applied' | 'refused';
+  current: boolean;
+  outcome: string | null;
+  created_by: string;
+  created_at: string;
+}
+
 export function ConfigurationSettingsScreen(): ReactElement {
-  // A save changes the draft: the draft card reads it again.
-  const [saved, setSaved] = useState(0);
+  // A save, a publication: the cards below read the draft and the releases again.
+  const [changed, setChanged] = useState(0);
+  const touched = () => setChanged((n) => n + 1);
   return (
     <Page testId="settings-configuration">
       <PageHeader title={TITLE} description={DESCRIPTION} />
-      <EditorsCard onSaved={() => setSaved((n) => n + 1)} />
-      <DraftCard saved={saved} />
+      <EditorsCard onSaved={touched} />
+      <DraftCard changed={changed} onPublished={touched} />
+      <ReleasesCard changed={changed} onPublished={touched} />
     </Page>
   );
+}
+
+/** Read `call` again whenever `changed` moves past its first value. */
+function useReloadOn(changed: number, reload: () => void): void {
+  useEffect(() => {
+    if (changed > 0) reload();
+  }, [changed, reload]);
 }
 
 function EditorsCard({ onSaved }: { onSaved: () => void }): ReactElement {
@@ -248,12 +273,13 @@ function useOwnRole(): string | null {
   return role;
 }
 
-function DraftCard({ saved }: { saved: number }): ReactElement {
+function DraftCard({ changed, onPublished }: { changed: number; onPublished: () => void }): ReactElement {
   const diff = useToolCall<{ changes: Change[] }>('config_diff', {});
-  const { reload } = diff;
-  useEffect(() => {
-    if (saved > 0) reload();
-  }, [saved, reload]);
+  const releases = useToolCall<{ releases: Release[] }>('config_releases', {});
+  const client = useMcpClient();
+  const [publishing, setPublishing] = useState(false);
+  useReloadOn(changed, diff.reload);
+  useReloadOn(changed, releases.reload);
   if (diff.status === 'failed') {
     return (
       <ErrorState
@@ -264,6 +290,22 @@ function DraftCard({ saved }: { saved: number }): ReactElement {
     );
   }
   const changes = diff.status === 'ready' ? diff.data.changes : null;
+  const waiting =
+    releases.status === 'ready' ? releases.data.releases.find((release) => release.state === 'queued') : undefined;
+
+  const publish = async () => {
+    setPublishing(true);
+    try {
+      const queued = await client.callTool<{ release: number }>('config_publish', {});
+      notify.success(`Published as release ${queued.release}`, 'The applier checks it against the database, then it is served.');
+      onPublished();
+    } catch (error) {
+      notify.error('The draft could not be published', mcpErrorMessage(error));
+    } finally {
+      setPublishing(false);
+    }
+  };
+
   return (
     <SectionCard
       title="Draft"
@@ -298,6 +340,123 @@ function DraftCard({ saved }: { saved: number }): ReactElement {
           </div>
         )}
       </CardContent>
+      <CardFooter className="flex flex-col items-start justify-between gap-3 border-t md:flex-row md:items-center">
+        <p className="text-sm text-muted-foreground" data-testid="configuration-publish-note">
+          {waiting
+            ? `Release ${waiting.number} is waiting for the applier; the draft can change again once it is decided.`
+            : 'Publishing hands the draft to the applier, which checks it against the database before it is served.'}
+        </p>
+        <Button onClick={publish} disabled={!changes || changes.length === 0 || Boolean(waiting) || publishing}>
+          Publish
+        </Button>
+      </CardFooter>
+    </SectionCard>
+  );
+}
+
+const STATE_BADGE: Record<Release['state'], { label: string; tone: 'positive' | 'waiting' | 'negative' | 'neutral' }> = {
+  queued: { label: 'Waiting for the applier', tone: 'waiting' },
+  applied: { label: 'Applied', tone: 'neutral' },
+  refused: { label: 'Refused', tone: 'negative' },
+};
+
+function ReleasesCard({ changed, onPublished }: { changed: number; onPublished: () => void }): ReactElement {
+  const releases = useToolCall<{ releases: Release[] }>('config_releases', {});
+  const diff = useToolCall<{ changes: Change[] }>('config_diff', {});
+  const client = useMcpClient();
+  const [again, setAgain] = useState<Release | null>(null);
+  useReloadOn(changed, releases.reload);
+  useReloadOn(changed, diff.reload);
+  if (releases.status === 'failed') {
+    return (
+      <ErrorState
+        title="The releases could not be read"
+        description={releases.message}
+        action={<RetryButton onRetry={releases.reload} />}
+      />
+    );
+  }
+  const rows = releases.status === 'ready' ? releases.data.releases : null;
+  const waiting = rows?.some((release) => release.state === 'queued') ?? false;
+  const unpublished = diff.status === 'ready' ? diff.data.changes.length : 0;
+
+  const republish = async (release: Release) => {
+    const queued = await client.callTool<{ release: number }>('config_republish', {
+      release: release.number,
+      discard_draft: unpublished > 0,
+    });
+    notify.success(`Release ${release.number} published again`, `As release ${queued.release}, waiting for the applier.`);
+    setAgain(null);
+    onPublished();
+  };
+
+  return (
+    <SectionCard
+      title="Releases"
+      description="Each publication, newest first: the one served, the one waiting for the applier, and what the applier refused and why."
+      testId="configuration-releases"
+    >
+      <CardContent className="py-4">
+        {rows === null ? (
+          <Skeleton className="h-5 w-56" aria-busy="true" />
+        ) : (
+          <div className="overflow-x-auto">
+            <Table className="w-full">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Release</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>By</TableHead>
+                  <TableHead className="text-right">
+                    <span className="sr-only">Publish again</span>
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((release) => {
+                  const badge = release.current ? { label: 'Served', tone: 'positive' as const } : STATE_BADGE[release.state];
+                  return (
+                    <TableRow key={release.number} data-testid={`release-${release.number}`}>
+                      <TableCell className="font-medium">
+                        {release.number}
+                        <div className="text-xs text-muted-foreground">{release.created_at.replace('T', ' ').replace('Z', ' UTC')}</div>
+                      </TableCell>
+                      <TableCell className="whitespace-normal">
+                        <StatusBadge label={badge.label} tone={badge.tone} />
+                        {release.state === 'refused' && release.outcome ? (
+                          <p className="mt-1 max-w-prose text-sm break-words text-destructive">{release.outcome}</p>
+                        ) : null}
+                      </TableCell>
+                      <TableCell className="text-sm text-muted-foreground">{release.created_by}</TableCell>
+                      <TableCell className="text-right">
+                        {release.state === 'applied' && !release.current ? (
+                          <Button variant="outline" size="sm" disabled={waiting} onClick={() => setAgain(release)}>
+                            Publish again
+                          </Button>
+                        ) : null}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </CardContent>
+      <ConfirmDialog
+        open={again !== null}
+        onOpenChange={(open) => !open && setAgain(null)}
+        title={again ? `Publish release ${again.number} again?` : ''}
+        description={
+          unpublished > 0
+            ? `The applier serves release ${again?.number ?? ''} again once it has checked it. The draft has ${unpublished} unpublished change${unpublished === 1 ? '' : 's'}, which will be discarded.`
+            : `The applier serves release ${again?.number ?? ''} again once it has checked it. The release served now stays in the list, to publish again later.`
+        }
+        actionLabel={`Publish release ${again?.number ?? ''} again`}
+        destructive={unpublished > 0}
+        onConfirm={() => (again ? republish(again) : undefined)}
+        testId="configuration-republish"
+      />
     </SectionCard>
   );
 }
