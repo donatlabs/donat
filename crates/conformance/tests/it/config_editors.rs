@@ -11,7 +11,7 @@ use serde_json::{Value as Json, json};
 
 const KEY: &str = "config-editors-test-key-of-at-least-32-bytes";
 
-const TOOLS: [&str; 7] = [
+const TOOLS: [&str; 9] = [
     "config_list_documents",
     "config_read_document",
     "config_write_document",
@@ -19,6 +19,8 @@ const TOOLS: [&str; 7] = [
     "config_diff",
     "config_add_table",
     "config_grant_select",
+    "config_editors",
+    "config_set_editors",
 ];
 
 /// A deployment serving its first release, which names `owner` its editor.
@@ -496,4 +498,33 @@ fn a_release_whose_editor_is_the_unauthenticated_role_does_not_serve() {
         ),
         "{said}"
     );
+}
+
+#[test]
+fn an_editor_chooses_the_editors_in_the_draft() {
+    let s = deployment("config_editors_choose");
+    let owner = person("ann", &["owner"], None);
+    assert_eq!(
+        answered(&call(&s, &owner, "config_editors", json!({}))),
+        json!({ "served": ["owner"], "draft": ["owner"] })
+    );
+    answered(&call(
+        &s,
+        &owner,
+        "config_set_editors",
+        json!({ "editors": ["owner", "analyst"] }),
+    ));
+    assert_eq!(
+        answered(&call(&s, &owner, "config_editors", json!({}))),
+        json!({ "served": ["owner"], "draft": ["owner", "analyst"] })
+    );
+    // Until the draft is published, the served release decides.
+    let analyst = person("cid", &["analyst"], None);
+    assert!(
+        !listed(&s, &analyst)
+            .iter()
+            .any(|tool| tool.starts_with("config_"))
+    );
+    let empty = call(&s, &owner, "config_set_editors", json!({ "editors": [] }));
+    assert!(refusal(&empty).contains("name at least one editor"));
 }

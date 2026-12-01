@@ -315,6 +315,54 @@ pub fn grant_select(
     }])
 }
 
+/// Make `editors` the roles that edit the configuration: `configuration.yaml`
+/// with its `editors` replaced and whatever else it says kept. The list is
+/// never empty — a configuration nobody may edit is one nobody can fix.
+pub fn set_editors(
+    documents: &BTreeMap<String, String>,
+    editors: &[String],
+) -> Result<Vec<Edit>, String> {
+    if editors.is_empty() {
+        return Err(
+            "name at least one editor: a configuration nobody may edit is one nobody can change again"
+                .to_string(),
+        );
+    }
+    let mut wanted: Vec<&str> = Vec::new();
+    for editor in editors {
+        if !super::is_role_name(editor) {
+            return Err(format!(
+                "`{editor}` is not a role name: lower-case letters, digits and `_`, starting with a letter"
+            ));
+        }
+        if !wanted.contains(&editor.as_str()) {
+            wanted.push(editor);
+        }
+    }
+    let path = "configuration.yaml";
+    let before = documents.get(path).cloned();
+    let mut document = match &before {
+        Some(text) => parse(path, text)?,
+        None => Value::Mapping(Mapping::new()),
+    };
+    let Some(mapping) = document.as_mapping_mut() else {
+        return Err(format!("`{path}` is not a mapping"));
+    };
+    mapping.insert(
+        "editors".into(),
+        Value::Sequence(wanted.iter().map(|editor| (*editor).into()).collect()),
+    );
+    let after = render(&document);
+    if before.as_deref() == Some(after.as_str()) {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Edit {
+        path: path.to_string(),
+        before,
+        after,
+    }])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +444,39 @@ mod tests {
             )
             .unwrap(),
             []
+        );
+    }
+
+    #[test]
+    fn the_editors_are_replaced_and_never_emptied() {
+        let edits = set_editors(
+            &draft(),
+            &["owner".into(), "analyst".into(), "owner".into()],
+        )
+        .unwrap();
+        assert_eq!(edits[0].after, "editors:\n- owner\n- analyst\n");
+        let documents = applied(draft(), &edits);
+        assert_eq!(
+            crate::config_store::editors(&[crate::config_store::Document {
+                path: "configuration.yaml".into(),
+                content: documents["configuration.yaml"].clone(),
+            }])
+            .unwrap(),
+            ["owner", "analyst"]
+        );
+        assert_eq!(
+            set_editors(&documents, &["owner".into(), "analyst".into()]).unwrap(),
+            []
+        );
+        assert!(
+            set_editors(&documents, &[])
+                .unwrap_err()
+                .contains("at least one editor")
+        );
+        assert!(
+            set_editors(&documents, &["Owner".into()])
+                .unwrap_err()
+                .contains("not a role name")
         );
     }
 

@@ -23,8 +23,20 @@ pub(crate) const DELETE: &str = "config_delete_document";
 pub(crate) const DIFF: &str = "config_diff";
 pub(crate) const ADD_TABLE: &str = "config_add_table";
 pub(crate) const GRANT_SELECT: &str = "config_grant_select";
+pub(crate) const EDITORS: &str = "config_editors";
+pub(crate) const SET_EDITORS: &str = "config_set_editors";
 
-const NAMES: [&str; 7] = [LIST, READ, WRITE, DELETE, DIFF, ADD_TABLE, GRANT_SELECT];
+const NAMES: [&str; 9] = [
+    LIST,
+    READ,
+    WRITE,
+    DELETE,
+    DIFF,
+    ADD_TABLE,
+    GRANT_SELECT,
+    EDITORS,
+    SET_EDITORS,
+];
 
 /// The tools, for a role the current release names as an editor; none for
 /// any other role, and none when the process does not serve from a release.
@@ -124,6 +136,25 @@ fn defs() -> Vec<Json> {
                     "filter": { "type": "object" }
                 },
                 "required": ["source", "table", "role", "columns"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": EDITORS,
+            "title": "Who edits the configuration",
+            "annotations": annotations("Who edits the configuration", true, false),
+            "description": "The roles that may change this deployment's configuration: those the configuration being served names, and those the draft names, which become the editors once the draft is published. Returns {\"served\": [role], \"draft\": [role]}.",
+            "inputSchema": empty,
+        }),
+        json!({
+            "name": SET_EDITORS,
+            "title": "Choose who edits the configuration",
+            "annotations": annotations("Choose who edits the configuration", false, false),
+            "description": "Set the roles that may change this deployment's configuration, in the draft: they become the editors once the draft is published. At least one; a role left out loses these tools after publishing, so keep the person's own role unless they say otherwise. Returns {\"edits\": [...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "editors": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+                "required": ["editors"],
                 "additionalProperties": false
             },
         }),
@@ -264,6 +295,37 @@ async fn answer(
             };
             edit(url, session, |documents| {
                 verbs::grant_select(documents, source, table, role, &columns, filter)
+            })
+            .await
+        }
+        EDITORS => {
+            tool_arguments(params, &[])?;
+            let configuration: Vec<_> = draft::read(url, "configuration.yaml")
+                .await
+                .map_err(failed)?
+                .map(|content| crate::config_store::Document {
+                    path: "configuration.yaml".into(),
+                    content,
+                })
+                .into_iter()
+                .collect();
+            let draft_editors = crate::config_store::editors(&configuration).map_err(failed)?;
+            Ok(json!({ "served": editing.editors, "draft": draft_editors }))
+        }
+        SET_EDITORS => {
+            let args = tool_arguments(params, &["editors"])?;
+            let editors: Vec<String> = args
+                .get("editors")
+                .and_then(Json::as_array)
+                .and_then(|editors| {
+                    editors
+                        .iter()
+                        .map(|e| e.as_str().map(str::to_string))
+                        .collect()
+                })
+                .ok_or("'editors' must be a list of role names")?;
+            edit(url, session, |documents| {
+                verbs::set_editors(documents, &editors)
             })
             .await
         }
