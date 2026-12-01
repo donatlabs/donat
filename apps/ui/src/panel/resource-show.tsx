@@ -1,4 +1,4 @@
-import { Fragment, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
 import { serializeResourceState, useApp, useList, useOne, useVisibilityCtx } from '@refinest/react';
@@ -77,6 +77,11 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
   const query = useOne(resource, { id });
   const single = singularLabel(def, resource);
   const listHref = hrefFor(app.registry, resource, { action: 'list' });
+  // The record a stand is about (`context`, a console's organization) has its
+  // sections as pages of their own in the sidebar: its page is its overview
+  // and its details, not a strip of tabs repeating the sidebar.
+  const { stand } = useStand();
+  const sectionsArePages = stand.resources.some((entry) => entry.context && entry.name === resource);
   // The open tab is in the address (`?tab=`), so the sidebar can link to one.
   const [search, setSearch] = useSearchParams();
   const tab = search.get('tab') || 'overview';
@@ -90,6 +95,27 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
       },
       { replace: true },
     );
+  // An address from before the sections were pages (`?tab=releases`) opens
+  // that section's page, scoped to this record, rather than an empty tab.
+  const strayTab =
+    sectionsArePages && !['overview', 'details', 'calls'].includes(tab) ? tab : undefined;
+  useEffect(() => {
+    if (!strayTab) return;
+    const via = relatedResources(app.registry.list(), resource).find(({ def: other }) => other.name === strayTab)?.via;
+    if (!via) {
+      setSearch(
+        (current) => {
+          const next = new URLSearchParams(current);
+          next.delete('tab');
+          return next;
+        },
+        { replace: true },
+      );
+      return;
+    }
+    const list = hrefFor(app.registry, strayTab, { action: 'list' });
+    navigate(filteredListHref(list, strayTab, { field: via, op: 'eq', value: id }), { replace: true });
+  }, [strayTab, app.registry, resource, id, navigate, setSearch]);
   // On a phone the tabs scroll sideways: the open one is brought into view,
   // and the strip starts on a whole tab — never on the tail of a cut one.
   const tabStrip = useRef<HTMLDivElement>(null);
@@ -307,12 +333,19 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
         ) : null}
 
         <Tabs value={tab} onValueChange={(value) => setTab(String(value))} className="mt-5 gap-0">
-          <div ref={tabStrip} className="overflow-x-auto border-b px-4 sm:px-6" data-testid="record-tab-strip">
+          <div
+            ref={tabStrip}
+            // With its sections in the sidebar, the record's page is its
+            // overview: from `lg` up, where its details are a column, there
+            // is no other tab to choose.
+            className={cn('overflow-x-auto border-b px-4 sm:px-6', sectionsArePages && !calls && 'lg:hidden')}
+            data-testid="record-tab-strip"
+          >
             <TabsList variant="line" className="justify-start gap-4 sm:gap-5">
               <TabsTrigger value="overview" className="flex-none px-0">
                 Overview
               </TabsTrigger>
-              {related.map(({ def: other }) => (
+              {(sectionsArePages ? [] : related).map(({ def: other }) => (
                 <TabsTrigger key={other.name} value={other.name} className="flex-none px-0">
                   {pluralLabel(other, other.name)}
                 </TabsTrigger>
@@ -365,7 +398,7 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
               <RelatedCard key={entry.def.name} entry={entry} id={id} limit={5} />
             ))}
           </TabsContent>
-          {related.map((entry) => (
+          {(sectionsArePages ? [] : related).map((entry) => (
             <TabsContent key={entry.def.name} value={entry.def.name} className="flex flex-col gap-4 p-4 sm:p-6">
               <RelatedCard entry={entry} id={id} limit={25} />
             </TabsContent>

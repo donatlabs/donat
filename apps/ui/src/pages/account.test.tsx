@@ -387,7 +387,8 @@ describe('AccountScreen', () => {
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     });
 
-    expect(current()).toBe('Access keys');
+    // On the event, not the tick: the marker follows once React has rendered.
+    await waitFor(() => expect(current()).toBe('Access keys'));
   });
 
   /** account-1 below `lg`: the side navigation is hidden, so the sections are listed, ending with Sign out. */

@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router';
-import { useApp, useList } from '@refinest/react';
+import { hrefFor } from '@refinest/core';
+import { useApp } from '@refinest/react';
 import { CheckIcon, ChevronsUpDownIcon, LayoutDashboardIcon, TableIcon } from 'lucide-react';
 import {
   DropdownMenu,
@@ -19,11 +20,13 @@ import {
   SidebarMenuSkeleton,
 } from '@/components/ui/sidebar';
 import { DonatMark } from '../components/brand';
-import { recordTitles } from '../panel/presentation';
 import { useReadableResources } from '../panel/readable';
-import { relatedResources } from '../panel/resource-show';
+import { filteredListHref, relatedResources } from '../panel/resource-show';
 import { pluralLabel, singularLabel } from '../panel/resource-meta';
 import { useStand } from '../stands/stand-context';
+import { useContextChoice, useContextResource } from './context-choice';
+
+export { useContextChoice, useContextResource } from './context-choice';
 import type { StandResource } from '../stands/types';
 import { RESOURCE_ICON_NAMES, isResourceIconName } from './resource-icons';
 
@@ -39,62 +42,42 @@ import { RESOURCE_ICON_NAMES, isResourceIconName } from './resource-icons';
  * in this browser, else the first.
  */
 
-/** The stand's context resource, when it declares one. */
-export function useContextResource(): StandResource | undefined {
-  const { stand } = useStand();
-  return stand.resources.find((entry) => entry.context);
-}
-
-const remembered = (stand: string): string | undefined => {
-  try {
-    return window.localStorage.getItem(`donat.context.${stand}`) ?? undefined;
-  } catch {
-    return undefined;
-  }
-};
-
-const remember = (stand: string, id: string) => {
-  try {
-    window.localStorage.setItem(`donat.context.${stand}`, id);
-  } catch {
-    // A browser that keeps nothing chooses the first one next time.
-  }
-};
-
-interface Choice {
+/** Where a section's rows are made and listed: the relation, the chosen record, its page. */
+export interface SectionScope {
+  field: string;
   id: string;
-  title: string;
-  subtitle?: string;
+  href: string;
 }
 
-/** The context's records, and which one is chosen. */
-export function useContextChoice(resource: StandResource): {
-  loading: boolean;
-  choices: Choice[];
-  current?: Choice;
-  base: string;
-} {
+/**
+ * Where `resource` sits inside the chosen record, when it is one of that
+ * record's sections: the relation that points at it, the chosen record, and
+ * the section's page — what a new row of it is made in, and where closing
+ * its form goes back to. `pending` while the chosen record is not known yet,
+ * so a form is not drawn without it; no `scope` outside a context stand or for
+ * a resource that is not a section.
+ */
+export function useSectionScope(resource: string): { pending: boolean; scope?: SectionScope } {
   const app = useApp();
-  const { stand } = useStand();
-  const { pathname } = useLocation();
-  const name = resource.name;
-  const def = app.registry.get(name);
-  const base = (def?.basePath ?? `/${name}`).replace(/\/$/, '');
-  const list = useList(name, { pagination: { kind: 'offset', page: 1, pageSize: 50 } } as never);
-  const rows = ((list.data?.data ?? []) as Record<string, unknown>[]).filter((row) => row.id !== undefined && row.id !== null);
-  const choices = rows.map((row) => {
-    const { title, subtitle } = recordTitles(row, def, resource.presentation ?? {});
-    return { id: String(row.id), title, ...(subtitle ? { subtitle } : {}) };
-  });
-  const onPage = pathname.startsWith(`${base}/`) ? pathname.slice(base.length + 1).split('/')[0] : undefined;
-  const wanted = onPage ?? remembered(stand.id);
-  const current = choices.find((choice) => choice.id === wanted) ?? choices[0];
-  if (current && onPage === current.id) remember(stand.id, current.id);
-  // Not loaded yet is loading, whether or not the request has started: a
-  // list that has not been asked for has no rows, and landing on "none" then
-  // opened the list instead of the organization wherever nothing else had
-  // asked for it first (a phone, whose sidebar is not drawn until opened).
-  return { loading: list.isPending, choices, current, base };
+  const context = useContextResource();
+  const section = context
+    ? relatedResources(app.registry.list(), context.name).find(
+        ({ def }) => def.name === resource && def.name !== context.name,
+      )
+    : undefined;
+  const choice = useContextChoice(context ?? ({ name: resource } as StandResource), Boolean(section));
+  if (!context || !section) return { pending: false };
+  if (choice.loading) return { pending: true };
+  if (!choice.current) return { pending: false };
+  const list = hrefFor(app.registry, resource, { action: 'list' });
+  return {
+    pending: false,
+    scope: {
+      field: section.via,
+      id: choice.current.id,
+      href: filteredListHref(list, resource, { field: section.via, op: 'eq', value: choice.current.id }),
+    },
+  };
 }
 
 /** The sidebar's header: the chosen record, and the others to switch to. */
@@ -156,7 +139,7 @@ export function ContextSwitcher({ resource }: { resource: StandResource }): Reac
 export function ContextNav({ resource }: { resource: StandResource }): ReactElement | null {
   const app = useApp();
   const { stand } = useStand();
-  const { pathname, search } = useLocation();
+  const { pathname } = useLocation();
   const readable = useReadableResources();
   const { loading, current, base } = useContextChoice(resource);
   if (loading || readable === undefined) {
@@ -177,17 +160,23 @@ export function ContextNav({ resource }: { resource: StandResource }): ReactElem
   if (!current) return null;
   const page = `${base}/${current.id}`;
   const onPage = pathname === page;
-  const tab = new URLSearchParams(search).get('tab') ?? 'overview';
-  const related = relatedResources(app.registry.list(), resource.name).filter(({ def }) => readable.includes(def.name));
+  // A record that points at its own kind (a parent organization) is not a
+  // section of itself: its list is the switcher's.
+  const related = relatedResources(app.registry.list(), resource.name).filter(
+    ({ def }) => def.name !== resource.name && readable.includes(def.name),
+  );
   const single = singularLabel(app.registry.get(resource.name), resource.name);
   const entries = [
-    { key: 'overview', label: 'Overview', href: page, Icon: LayoutDashboardIcon },
-    ...related.map(({ def }) => {
+    { key: 'overview', label: 'Overview', href: page, section: page, Icon: LayoutDashboardIcon },
+    ...related.map(({ def, via }) => {
       const declared = stand.resources.find((entry) => entry.name === def.name)?.icon;
+      const list = hrefFor(app.registry, def.name, { action: 'list' });
       return {
         key: def.name,
         label: pluralLabel(def, def.name),
-        href: `${page}?tab=${encodeURIComponent(def.name)}`,
+        // A page of its own: the section's list, showing only this record's rows.
+        href: filteredListHref(list, def.name, { field: via, op: 'eq', value: current.id }),
+        section: list.replace(/\/$/, ''),
         Icon: (isResourceIconName(declared) ? RESOURCE_ICON_NAMES[declared] : undefined) ?? TableIcon,
       };
     }),
@@ -196,8 +185,10 @@ export function ContextNav({ resource }: { resource: StandResource }): ReactElem
     <SidebarGroup data-testid="context-nav" aria-label={`${single}: ${current.title}`}>
       <SidebarGroupContent>
         <SidebarMenu>
-          {entries.map(({ key, label, href, Icon }) => {
-            const active = onPage && tab === key;
+          {entries.map(({ key, label, href, section, Icon }) => {
+            // The overview is the record's own page; a section is its list
+            // and every record opened from it.
+            const active = key === 'overview' ? onPage : pathname === section || pathname.startsWith(`${section}/`);
             return (
               <SidebarMenuItem key={key}>
                 <SidebarMenuButton
