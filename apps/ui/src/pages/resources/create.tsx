@@ -27,12 +27,16 @@ export function ResourceCreateBody({ resource }: { resource: string }): React.Re
   const presentation = usePresentation(resource);
   // A section of the record the stand is about (a console's organization's
   // draft) is made in that record, and its form closes back to that section.
-  const scope = useSectionScope(resource);
+  const { pending, scope } = useSectionScope(resource);
   const listHref = scope?.href ?? hrefFor(app.registry, resource, { action: 'list' });
   const onClose = () => navigate(listHref);
   const onDone = ({ id, shown }: { id: string; shown?: boolean }) =>
     navigate(shown ? listHref : hrefFor(app.registry, resource, { action: 'show', id }));
   const Own = createDialog(presentation.create?.dialog);
+  // Until the chosen organization is known the form is not drawn: one filled
+  // in before it would make the row nowhere, and closing it would land on
+  // every organization's rows.
+  if (pending) return <ResourceList resource={resource} />;
   return (
     <>
       <ResourceList resource={resource} />

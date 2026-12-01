@@ -403,15 +403,6 @@ function WrongRole({
 }
 
 /**
- * The shell: app-shell-4 — the "Donat" Sidebar (stand, resources, the
- * agent and settings screens, the signed-in person) and a header with
- * breadcrumbs and "Onboard your agent" — and the auth guard.
- *
- * The active role is still the only thing that decides what this panel can
- * do (there is no admin role in this engine); it is said on the person's
- * account page and in the stand switcher, not in the header.
- */
-/**
  * On a phone the sidebar is a sheet over the page: a link chosen in it goes
  * somewhere, and the sheet closes so the person sees where.
  */
@@ -424,6 +415,15 @@ function CloseOnNavigate(): null {
   return null;
 }
 
+/**
+ * The shell: app-shell-4 — the "Donat" Sidebar (stand, resources, the
+ * agent and settings screens, the signed-in person) and a header with
+ * breadcrumbs and "Onboard your agent" — and the auth guard.
+ *
+ * The active role is still the only thing that decides what this panel can
+ * do (there is no admin role in this engine); it is said on the person's
+ * account page and in the stand switcher, not in the header.
+ */
 export default function AppShell({ children }: { children: ReactNode }): React.ReactElement {
   const auth = useAuth();
   const context = useContextResource();

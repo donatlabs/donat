@@ -188,6 +188,30 @@ describe('a stand about one record at a time', () => {
     ]);
   });
 
+  it('draws a section’s create form only once the chosen organization is known', async () => {
+    let answer: (response: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      answer = resolve;
+    });
+    const fetchStub = mount('/releases/create');
+    const original = fetchStub.getMockImplementation()!;
+    fetchStub.mockImplementation(async (input, init) => {
+      const query = (JSON.parse((init?.body as string) ?? '{}') as { query?: string }).query ?? '';
+      if (query.includes('organization(')) return pending;
+      return original(input, init);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // A form filled in now would make the row in no organization.
+    expect(screen.queryByTestId('pageCreate')).toBeNull();
+    answer(json({ data: { items: ORGANIZATIONS } }));
+    await screen.findByTestId('pageCreate', undefined, { timeout: 5000 });
+  });
+
+  it('opens a section’s page from an address made when sections were tabs', async () => {
+    mount(`/organizations/${ORGANIZATIONS[0].id}?tab=releases`);
+    await waitFor(() => expect(screen.getByTestId('where').textContent).toMatch(/^\/releases\?/), { timeout: 5000 });
+  });
+
   it('opens on the one last chosen in this browser', async () => {
     window.localStorage.setItem('donat.context.console', ORGANIZATIONS[1].id);
     mount('/');

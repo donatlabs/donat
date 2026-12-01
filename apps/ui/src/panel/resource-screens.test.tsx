@@ -9,7 +9,7 @@ import { EVENTS as JOURNAL_EVENTS } from '../stands/people';
 import type { StatusOption } from '../stands/types';
 import { MASK } from './ids';
 import { recordTitles } from './presentation';
-import { contextScope, dayLabel, optionFacetFields, sameCondition, statusSelection, withStatus } from './resource-list';
+import { atDefaultView, contextScope, dayLabel, optionFacetFields, sameCondition, statusSelection, withStatus } from './resource-list';
 import { fieldMeta, formatDateTime, recordName } from './resource-meta';
 
 /**
@@ -748,13 +748,30 @@ describe('the declarations the screens read', () => {
 
 
 describe('the scope of a section of the record a stand is about', () => {
-  it('is a relation to that resource equal to one record, and nothing else', () => {
+  it('is a relation to that resource equal to the chosen record, and nothing else', () => {
     const org = fieldMeta('organization_id', { kind: 'relation', meta: { to: 'organizations' } } as never);
     const author = fieldMeta('created_by', { kind: 'relation', meta: { to: 'people' } } as never);
     const scope = { field: 'organization_id', op: 'eq', value: 'o-1' };
-    const chosen = { field: 'created_by', op: 'eq', value: 'u-1' };
-    expect(contextScope([scope, chosen], [org, author], 'organizations')).toEqual([scope]);
-    expect(contextScope([scope, chosen], [org, author], undefined)).toEqual([]);
-    expect(contextScope([{ ...scope, op: 'in', value: ['o-1'] }], [org, author], 'organizations')).toEqual([]);
+    const picked = { field: 'created_by', op: 'eq', value: 'u-1' };
+    expect(contextScope([scope, picked], [org, author], 'organizations', 'o-1')).toEqual([scope]);
+    expect(contextScope([scope, picked], [org, author], undefined, 'o-1')).toEqual([]);
+    expect(contextScope([{ ...scope, op: 'in', value: ['o-1'] }], [org, author], 'organizations', 'o-1')).toEqual([]);
+    // Another organization than the chosen one — an old link, a choice in
+    // the relation facet — stays a chip the person can see and remove.
+    expect(contextScope([scope], [org, author], 'organizations', 'o-2')).toEqual([]);
+    // Until the chosen one is known, nothing is hidden.
+    expect(contextScope([scope], [org, author], 'organizations', undefined)).toEqual([]);
+  });
+});
+
+describe('a section with a default view', () => {
+  it('is at its default view with the scope there, so Reset is not offered', () => {
+    const scope = { field: 'organization_id', op: 'eq', value: 'o-1' };
+    const open = { field: 'status', op: 'eq', value: 'queued' };
+    const presentation = { defaultView: { filters: () => [open], empty: '' } } as never;
+    const list = (value: unknown[]) => ({ filters: { search: '', value } }) as never;
+    expect(atDefaultView(list([scope, open]), presentation, [scope])).toBe(true);
+    expect(atDefaultView(list([scope, open]), presentation)).toBe(false);
+    expect(atDefaultView(list([scope]), presentation, [scope])).toBe(false);
   });
 });

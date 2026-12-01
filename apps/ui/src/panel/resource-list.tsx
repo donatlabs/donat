@@ -50,6 +50,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { useAuth } from '../auth/auth-context';
 import { useStand } from '../stands/stand-context';
+import { useChosenContextId } from '../layout/context-choice';
 import type { ListFilter, Presentation, StatusOption, StatusTone } from '../stands/types';
 import {
   ActionMenuItem,
@@ -160,11 +161,7 @@ function ListScreen({ resource, presentation }: { resource: string; presentation
   // would say the same thing twice.
   const named = Boolean(presentation.title || presentation.subtitle || presentation.avatar);
   const covered = new Set(presentation.status?.covers ?? []);
-  const { stand } = useStand();
-  const context = stand.resources.find((entry) => entry.context)?.name;
-  const scopedBy = new Set(
-    contextScope(list.filters.value as readonly unknown[], fieldsOf(def), context).map((node) => node.field),
-  );
+  const scopedBy = new Set(useListScope(resource, list).map((node) => node.field));
   const columns = (named
     ? visible.filter((f) => f.name !== presentation.title && f.name !== presentation.subtitle)
     : visible
@@ -274,10 +271,28 @@ export function narrowed(list: ListController): boolean {
 }
 
 /** Whether the list shows exactly what it opens with. */
-export function atDefaultView(list: ListController, presentation: Presentation): boolean {
+export function atDefaultView(
+  list: ListController,
+  presentation: Presentation,
+  /** The section's scope (`contextScope`): there in every view, so not compared. */
+  scope: readonly unknown[] = [],
+): boolean {
   const view = presentation.defaultView;
   if (!view || list.filters.search.trim()) return false;
-  return sameCondition(list.filters.value, view.filters(EPOCH));
+  const chosen = (list.filters.value as readonly unknown[]).filter((node) => !scope.includes(node));
+  return sameCondition(chosen, view.filters(EPOCH));
+}
+
+/** The filters that make this list a section of the chosen record (`contextScope`). */
+function useListScope(resource: string, list: ListController): Leaf[] {
+  const { stand } = useStand();
+  const chosen = useChosenContextId(resource);
+  return contextScope(
+    list.filters.value as readonly unknown[],
+    fieldsOf(list.def),
+    stand.resources.find((entry) => entry.context)?.name,
+    chosen,
+  );
 }
 
 /**
@@ -384,21 +399,24 @@ const EPOCH = new Date(0);
 
 /**
  * The filters that put a list inside the record a stand is about (`context`,
- * a console's organization): a relation to it, equal to one record. The list
- * is that record's section, so they are its scope rather than a choice the
- * person made — not a chip to remove, not a column repeating one name on
- * every row, and kept by Reset.
+ * a console's organization): a relation to it, equal to the chosen record.
+ * The list is that record's section, so they are its scope rather than a
+ * choice the person made — not a chip to remove, not a column repeating one
+ * name on every row, and kept by Reset. A filter naming another record (an
+ * old link, a choice in the relation facet) is an ordinary chip.
  */
 export function contextScope(
   filters: readonly unknown[],
   fields: readonly FieldMeta[],
   context: string | undefined,
+  chosen: string | undefined,
 ): Leaf[] {
-  if (!context) return [];
+  if (!context || chosen === undefined) return [];
   return filters.filter(
     (node): node is Leaf =>
       isLeaf(node) &&
       node.op === 'eq' &&
+      String(node.value) === chosen &&
       fields.some((field) => field.name === node.field && field.kind === 'relation' && field.to === context),
   );
 }
@@ -483,15 +501,14 @@ function Toolbar({
     // purpose — not an address with no filters, which would open filtered.
     list.filters.set((real.length || !presentation.defaultView ? real : [ALL_ROWS]) as never);
   };
-  const atDefault = atDefaultView(list, presentation);
   // A yes/no field the declared status already filters by ("Blocked" is the
   // status "Blocked") is not offered twice.
   const booleans = fields.filter(
     (field) => field.kind === 'boolean' && !(statusOptions.length && covered.has(field.name)),
   );
   const optioned = optionFacetFields(fields, statusOptions.length ? covered : new Set());
-  const { stand } = useStand();
-  const scope = contextScope(filters, fields, stand.resources.find((entry) => entry.context)?.name);
+  const scope = useListScope(resource, list);
+  const atDefault = atDefaultView(list, presentation, scope);
   const relations = filters.filter(
     (node): node is Leaf =>
       isLeaf(node) &&
@@ -1274,6 +1291,7 @@ function ListBody({
   /** Each row is a person whose calls the role may read. */
   calls: boolean;
 }): ReactElement {
+  const scope = useListScope(resource, list);
   const navigate = useNavigate();
   const empty = emptyList(list, plural, single, presentation);
   if (empty) return empty;
@@ -1433,7 +1451,7 @@ function ListBody({
       }}
       phoneRow={phoneRow}
       empty={
-        atDefaultView(list, presentation) ? (
+        atDefaultView(list, presentation, scope) ? (
           {
             title: 'Nothing here right now',
             description: presentation.defaultView!.empty,

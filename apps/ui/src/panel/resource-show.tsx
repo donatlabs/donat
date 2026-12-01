@@ -1,4 +1,4 @@
-import { Fragment, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { hrefFor, type ResourceDef } from '@refinest/core';
 import { serializeResourceState, useApp, useList, useOne, useVisibilityCtx } from '@refinest/react';
@@ -95,6 +95,27 @@ export function ResourceShow({ resource }: { resource: string }): ReactElement {
       },
       { replace: true },
     );
+  // An address from before the sections were pages (`?tab=releases`) opens
+  // that section's page, scoped to this record, rather than an empty tab.
+  const strayTab =
+    sectionsArePages && !['overview', 'details', 'calls'].includes(tab) ? tab : undefined;
+  useEffect(() => {
+    if (!strayTab) return;
+    const via = relatedResources(app.registry.list(), resource).find(({ def: other }) => other.name === strayTab)?.via;
+    if (!via) {
+      setSearch(
+        (current) => {
+          const next = new URLSearchParams(current);
+          next.delete('tab');
+          return next;
+        },
+        { replace: true },
+      );
+      return;
+    }
+    const list = hrefFor(app.registry, strayTab, { action: 'list' });
+    navigate(filteredListHref(list, strayTab, { field: via, op: 'eq', value: id }), { replace: true });
+  }, [strayTab, app.registry, resource, id, navigate, setSearch]);
   // On a phone the tabs scroll sideways: the open one is brought into view,
   // and the strip starts on a whole tab — never on the tail of a cut one.
   const tabStrip = useRef<HTMLDivElement>(null);
