@@ -478,6 +478,147 @@ pub fn add_column(
     }])
 }
 
+/// The table document a column verb edits, parsed, with the entry found:
+/// `(path, before, document, index of the entry in the document or None)`.
+fn owned_table(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    table: &str,
+) -> Result<(String, String, Value, Option<usize>), String> {
+    let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+    if !documents.contains_key(&tables_path(source)) {
+        return Err(unknown_source(documents, source));
+    }
+    let tables = declared(documents, source)?;
+    let Some((_, at)) = tables.iter().find(|((s, n), _)| s == schema && n == name) else {
+        return Err(format!("source `{source}` has no table `{schema}.{name}`"));
+    };
+    let before = documents[&at.path].clone();
+    let document = parse(&at.path, &before)?;
+    Ok((at.path.clone(), before, document, at.index))
+}
+
+fn entry_of(document: &mut Value, index: Option<usize>) -> Option<&mut Mapping> {
+    match index {
+        Some(index) => document[index].as_mapping_mut(),
+        None => document.as_mapping_mut(),
+    }
+}
+
+/// Rename a column of a table the configuration owns: the declaration
+/// carries the new name and `renamed_from`, and the applier adds the new
+/// column, copies the values and keeps the old one until it is dropped.
+pub fn rename_column(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    table: &str,
+    from: &str,
+    to: &str,
+) -> Result<Vec<Edit>, String> {
+    checked("column", to)?;
+    let (path, before, mut document, index) = owned_table(documents, source, table)?;
+    let entry = entry_of(&mut document, index).ok_or("the table is not declared as a mapping")?;
+    let Some(Value::Sequence(columns)) = entry.get_mut("columns") else {
+        return Err(format!(
+            "`{table}`'s shape is the database's: the configuration renames none of its columns"
+        ));
+    };
+    if columns
+        .iter()
+        .any(|c| c.get("name").and_then(Value::as_str) == Some(to))
+    {
+        return Err(format!("`{table}` already declares a column `{to}`"));
+    }
+    let Some(column) = columns
+        .iter_mut()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(from))
+        .and_then(Value::as_mapping_mut)
+    else {
+        return Err(format!("`{table}` declares no column `{from}`"));
+    };
+    // Renamed twice before it is published: the database still has the
+    // first name, so that is the one the values come from.
+    let original = column
+        .get("renamed_from")
+        .and_then(Value::as_str)
+        .unwrap_or(from)
+        .to_string();
+    column.insert("name".into(), to.into());
+    column.insert("renamed_from".into(), original.into());
+    let after = render(&document);
+    Ok(vec![Edit {
+        path,
+        before: Some(before),
+        after,
+    }])
+}
+
+/// Drop a column of a table the configuration owns: it leaves the
+/// declaration and is listed in `drop_columns` with `confirm`, the number of
+/// values it destroys — the applier says that number when it differs.
+pub fn drop_column(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    table: &str,
+    column: &str,
+    confirm: i64,
+) -> Result<Vec<Edit>, String> {
+    let (path, before, mut document, index) = owned_table(documents, source, table)?;
+    let entry = entry_of(&mut document, index).ok_or("the table is not declared as a mapping")?;
+    let Some(Value::Sequence(columns)) = entry.get_mut("columns") else {
+        return Err(format!(
+            "`{table}`'s shape is the database's: the configuration drops none of its columns"
+        ));
+    };
+    let declared = columns.len();
+    columns.retain(|c| c.get("name").and_then(Value::as_str) != Some(column));
+    let removed = columns.len() < declared;
+    if columns.is_empty() {
+        return Err(format!(
+            "`{table}` would declare no column; a table keeps at least one"
+        ));
+    }
+    // Not declared any more: dropped already in this draft (its count is
+    // corrected, as the applier said it), or never there.
+    let already = entry
+        .get("drop_columns")
+        .and_then(Value::as_sequence)
+        .is_some_and(|drops| {
+            drops
+                .iter()
+                .any(|d| d.get("name").and_then(Value::as_str) == Some(column))
+        });
+    // The old name of a renamed column: no longer declared, still in the
+    // database until it is dropped.
+    let renamed_away = entry
+        .get("columns")
+        .and_then(Value::as_sequence)
+        .is_some_and(|columns| {
+            columns
+                .iter()
+                .any(|c| c.get("renamed_from").and_then(Value::as_str) == Some(column))
+        });
+    if !removed && !already && !renamed_away {
+        return Err(format!("`{table}` declares no column `{column}`"));
+    }
+    let mut dropped = Mapping::new();
+    dropped.insert("name".into(), column.into());
+    dropped.insert("confirm".into(), confirm.into());
+    let drops = entry
+        .entry("drop_columns".into())
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    if let Some(drops) = drops.as_sequence_mut() {
+        drops.retain(|d| d.get("name").and_then(Value::as_str) != Some(column));
+        drops.push(Value::Mapping(dropped));
+    }
+    let after = render(&document);
+    Ok(vec![Edit {
+        path,
+        before: Some(before),
+        after,
+    }])
+}
+
 /// Add an index on `columns` of a table the configuration owns; the same
 /// index declared again changes nothing.
 pub fn add_index(
@@ -859,6 +1000,58 @@ mod tests {
             )
             .unwrap_err()
             .contains("is not a type")
+        );
+    }
+
+    #[test]
+    fn a_column_is_renamed_by_its_declaration_and_dropped_with_a_confirmed_count() {
+        let edits = create_table(
+            &draft(),
+            "default",
+            NewTable {
+                schema: "public",
+                name: "orders",
+                columns: &[
+                    column("{ name: id, type: bigint }"),
+                    column("{ name: code, type: text }"),
+                    column("{ name: note, type: text }"),
+                ],
+                primary_key: &[],
+                unique: &[],
+                indexes: &[],
+            },
+        )
+        .unwrap();
+        let documents = applied(draft(), &edits);
+        let renamed = rename_column(&documents, "default", "orders", "code", "sku").unwrap();
+        assert!(
+            renamed[0].after.contains("name: sku"),
+            "{}",
+            renamed[0].after
+        );
+        assert!(
+            renamed[0].after.contains("renamed_from: code"),
+            "{}",
+            renamed[0].after
+        );
+        let documents = applied(documents, &renamed);
+        let dropped = drop_column(&documents, "default", "orders", "note", 3).unwrap();
+        assert!(
+            dropped[0]
+                .after
+                .contains("drop_columns:\n- name: note\n  confirm: 3"),
+            "{}",
+            dropped[0].after
+        );
+        assert!(
+            !dropped[0].after.contains("- name: note\n  type"),
+            "{}",
+            dropped[0].after
+        );
+        assert!(
+            rename_column(&documents, "default", "orders", "nope", "x")
+                .unwrap_err()
+                .contains("no column `nope`")
         );
     }
 

@@ -235,6 +235,59 @@ pub fn plan(
             }
             Some(existing) => {
                 for (column, sql) in &definitions {
+                    // Renamed: the old column is in the database and the new
+                    // one is not. Expand: add the new one and copy the values;
+                    // the old one stays until a release drops it.
+                    let renamed = column.renamed_from.as_ref().and_then(|old| {
+                        existing
+                            .iter()
+                            .find(|live| &live.name == old)
+                            .filter(|_| !existing.iter().any(|live| live.name == column.name))
+                    });
+                    if let Some(old) = renamed {
+                        let declared = canonical_type(&column.column_type).unwrap_or_default();
+                        if !is_name(&old.name) {
+                            refusals.push(format!(
+                                "`{qualified}`: column `{}` is renamed from `{}`, which is not a column name the configuration renames",
+                                column.name, old.name
+                            ));
+                        } else if column.generated.is_some()
+                            || is_required(column, entry.primary_key.contains(&column.name))
+                        {
+                            refusals.push(format!(
+                                "`{qualified}`: column `{}` is renamed from `{}` and declared required or generated; the release that renames a column keeps it optional, as the release being served writes only the old one",
+                                column.name, old.name
+                            ));
+                        } else if old.data_type != declared {
+                            refusals.push(format!(
+                                "`{qualified}`: column `{}` is renamed from `{}`, which is {} in the database and declared {declared}; a rename keeps the type",
+                                column.name, old.name, old.data_type
+                            ));
+                        } else {
+                            let default = match &column.default {
+                                Some(value) => match default_sql(&column.name, value) {
+                                    Ok(sql) => format!(" DEFAULT {sql}"),
+                                    Err(problem) => {
+                                        refusals.push(format!("`{qualified}`: {problem}"));
+                                        continue;
+                                    }
+                                },
+                                None => String::new(),
+                            };
+                            steps.push(format!(
+                                "ALTER TABLE {table_sql} ADD COLUMN {} {declared}{default}",
+                                ident(&column.name)
+                            ));
+                            // After the transaction: rows are copied under row
+                            // locks, not under the lock that adds the column.
+                            steps.push(format!(
+                                "{COPY_VALUES} {table_sql} SET {} = {}",
+                                ident(&column.name),
+                                ident(&old.name)
+                            ));
+                        }
+                        continue;
+                    }
                     match existing.iter().find(|live| live.name == column.name) {
                         None if column
                             .default
@@ -313,6 +366,143 @@ fn object_name(table: &str, columns: &[String], suffix: &str) -> String {
     format!("{}_{short}", &name[..54])
 }
 
+/// A literal of a check, rendered: a number as it is, a string quoted.
+fn check_literal(value: &serde_json::Value) -> Result<String, String> {
+    match value {
+        serde_json::Value::Number(number) => Ok(number.to_string()),
+        serde_json::Value::String(text) => Ok(format!("'{}'", text.replace('\'', "''"))),
+        other => Err(format!("`{other}` is neither a number nor text")),
+    }
+}
+
+/// A column's check as the applier marks it and as the SQL it adds: built
+/// from the declared bounds only, never from text the declaration wrote.
+pub fn check_expression(
+    column: &str,
+    check: &donat_metadata::ColumnCheck,
+) -> Result<(String, String), String> {
+    let name = ident(column);
+    let mut parts = Vec::new();
+    let mut spec = Vec::new();
+    if let Some(min) = &check.min {
+        parts.push(format!("{name} >= {min}"));
+        spec.push(format!("min {min}"));
+    }
+    if let Some(max) = &check.max {
+        parts.push(format!("{name} <= {max}"));
+        spec.push(format!("max {max}"));
+    }
+    if let Some(min) = check.min_length {
+        parts.push(format!("char_length({name}) >= {min}"));
+        spec.push(format!("min_length {min}"));
+    }
+    if let Some(max) = check.max_length {
+        parts.push(format!("char_length({name}) <= {max}"));
+        spec.push(format!("max_length {max}"));
+    }
+    if let Some(values) = &check.one_of {
+        if values.is_empty() {
+            return Err(format!("column `{column}`: `one_of` names no value"));
+        }
+        let rendered = values
+            .iter()
+            .map(check_literal)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|problem| format!("column `{column}`: one_of: {problem}"))?;
+        parts.push(format!("{name} IN ({})", rendered.join(", ")));
+        spec.push(format!("one_of {}", rendered.join(" ")));
+    }
+    if parts.is_empty() {
+        return Err(format!(
+            "column `{column}`: `check` says nothing (min, max, min_length, max_length, one_of)"
+        ));
+    }
+    Ok((
+        format!("check {column}: {}", spec.join(", ")),
+        parts.join(" AND "),
+    ))
+}
+
+/// The columns a release drops, as the statements that drop them, and what
+/// is worth saying on the release. A column the release being served still
+/// names anywhere (`serving`, from [`names_used`]) is kept for now and
+/// dropped by the next release; one the published release itself names, one
+/// whose name the configuration does not write, a drop on a tracked table, or
+/// a count that is not the one confirmed is refused.
+pub fn drop_plan(
+    tables: &[TableEntry],
+    live: &HashMap<(String, String), Vec<LiveColumn>>,
+    counts: &HashMap<(String, String, String), i64>,
+    serving: Option<&str>,
+    publishing: &str,
+) -> Result<(Vec<String>, Vec<String>), Vec<String>> {
+    let mut steps = Vec::new();
+    let mut notes = Vec::new();
+    let mut refusals = Vec::new();
+    let named = |text: &str, column: &str| text.contains(&format!("\"{column}\""));
+    for entry in tables.iter().filter(|entry| !entry.drop_columns.is_empty()) {
+        let (schema, name) = (
+            entry.table.schema().to_string(),
+            entry.table.name().to_string(),
+        );
+        let qualified = format!("{schema}.{name}");
+        if entry.columns.is_empty() {
+            refusals.push(format!(
+                "`{qualified}`: columns are dropped from a table the configuration owns — this one declares no columns"
+            ));
+            continue;
+        }
+        let Some(existing) = live.get(&(schema.clone(), name.clone())) else {
+            continue;
+        };
+        for dropped in &entry.drop_columns {
+            let column = &dropped.name;
+            if !existing.iter().any(|live| &live.name == column) {
+                continue;
+            }
+            if !is_name(column) {
+                refusals.push(format!(
+                    "`{qualified}`: `{column}` is not a column name the configuration drops"
+                ));
+                continue;
+            }
+            if named(publishing, column) {
+                refusals.push(format!(
+                    "`{qualified}`: the release names column `{column}`, which it drops; take it out of the declaration, the grants and every rule that names it"
+                ));
+                continue;
+            }
+            let values = counts
+                .get(&(schema.clone(), name.clone(), column.clone()))
+                .copied()
+                .unwrap_or(0);
+            if values != dropped.confirm {
+                refusals.push(format!(
+                    "`{qualified}`: dropping column `{column}` destroys {values} values; to drop it, confirm {values}"
+                ));
+                continue;
+            }
+            if serving.is_some_and(|serving| named(serving, column)) {
+                notes.push(format!(
+                    "`{qualified}`: column `{column}` is dropped once this release is served — the release being served still names it"
+                ));
+                continue;
+            }
+            steps.push(format!(
+                "ALTER TABLE {}.{} DROP COLUMN {}",
+                ident(&schema),
+                ident(&name),
+                ident(column)
+            ));
+        }
+    }
+    if refusals.is_empty() {
+        Ok((steps, notes))
+    } else {
+        Err(refusals)
+    }
+}
+
 /// What a table already has of what the applier makes: its constraints, with
 /// the declaration the applier wrote on each it made (`COMMENT ON
 /// CONSTRAINT`), and its indexes, with whether each is valid.
@@ -340,6 +530,7 @@ pub fn keys_plan(
     existing: &HashMap<(String, String), Existing>,
 ) -> Result<Vec<String>, Vec<String>> {
     let mut uniques = Vec::new();
+    let mut validations = Vec::new();
     let mut foreign = Vec::new();
     let mut indexes = Vec::new();
     let mut refusals = Vec::new();
@@ -435,6 +626,38 @@ pub fn keys_plan(
             );
         }
         for column in &entry.columns {
+            let Some(check) = &column.check else {
+                continue;
+            };
+            match check_expression(&column.name, check) {
+                Err(problem) => refusals.push(format!("`{qualified}`: {problem}")),
+                Ok((spec, expression)) => {
+                    let object = object_name(&name, std::slice::from_ref(&column.name), "check");
+                    if !claim(&object, &mut refusals) {
+                        continue;
+                    }
+                    if here.is_none_or(|existing| !existing.constraints.contains_key(&object)) {
+                        // Validated after the transaction, under a lock that
+                        // lets the table be read and written meanwhile.
+                        validations.push(format!(
+                            "ALTER TABLE {table_sql} VALIDATE CONSTRAINT {}",
+                            ident(&object)
+                        ));
+                    }
+                    constraint(
+                        &object,
+                        spec,
+                        format!(
+                            "ALTER TABLE {table_sql} ADD CONSTRAINT {} CHECK ({expression}) NOT VALID",
+                            ident(&object)
+                        ),
+                        &mut uniques,
+                        &mut refusals,
+                    );
+                }
+            }
+        }
+        for column in &entry.columns {
             let Some(reference) = &column.references else {
                 continue;
             };
@@ -528,6 +751,7 @@ pub fn keys_plan(
         return Err(refusals);
     }
     uniques.extend(foreign);
+    uniques.extend(validations);
     uniques.extend(indexes);
     Ok(uniques)
 }
@@ -537,6 +761,36 @@ pub fn keys_plan(
 const CONCURRENT_INDEX: &str = "CREATE INDEX CONCURRENTLY IF NOT EXISTS";
 /// An index left invalid, dropped before it is built again.
 const DROP_INDEX: &str = "DROP INDEX CONCURRENTLY IF EXISTS";
+/// Values copied into a renamed column, after the transaction.
+const COPY_VALUES: &str = "UPDATE";
+
+/// Whether a step runs after the publication's transaction.
+fn after_commit(step: &str) -> bool {
+    step.starts_with(CONCURRENT_INDEX)
+        || step.starts_with(DROP_INDEX)
+        || step.starts_with(&format!("{COPY_VALUES} "))
+        || step.contains(" VALIDATE CONSTRAINT ")
+}
+
+/// Whether a step destroys data: run last, after the release is checked.
+pub fn destroys(step: &str) -> bool {
+    step.contains(" DROP COLUMN ")
+}
+
+/// A release's metadata as the text the drop rule searches: every name it
+/// uses, but not the columns it drops or the names it renames from.
+pub fn names_used(metadata: &donat_metadata::Metadata) -> String {
+    let mut metadata = metadata.clone();
+    for source in &mut metadata.sources {
+        for table in &mut source.tables {
+            table.drop_columns.clear();
+            for column in &mut table.columns {
+                column.renamed_from = None;
+            }
+        }
+    }
+    serde_json::to_string(&metadata).unwrap_or_default()
+}
 
 /// The schema-qualified name of the index an index step builds.
 fn index_of(step: &str) -> Option<String> {
@@ -594,7 +848,12 @@ fn is_passing(error: &tokio_postgres::Error) -> bool {
 
 /// Read what the database holds of the owned tables and plan, changing
 /// nothing: `Done` carries the statements [`execute`] runs.
-pub async fn plan_for(database_url: &str, tables: &[TableEntry]) -> anyhow::Result<Applied> {
+pub async fn plan_for(
+    database_url: &str,
+    tables: &[TableEntry],
+    serving: Option<&str>,
+    publishing: &str,
+) -> anyhow::Result<Applied> {
     let owned: Vec<&TableEntry> = tables
         .iter()
         .filter(|entry| !entry.columns.is_empty())
@@ -689,19 +948,60 @@ pub async fn plan_for(database_url: &str, tables: &[TableEntry]) -> anyhow::Resu
         }
     }
     let owned: Vec<TableEntry> = owned.into_iter().cloned().collect();
-    Ok(match (plan(&owned, &live), keys_plan(tables, &existing)) {
-        (Ok(mut steps), Ok(keys)) => {
-            steps.extend(keys);
-            Applied::Done {
-                steps,
-                notes: Vec::new(),
+    // How many values each column a release drops still holds.
+    let mut counts: HashMap<(String, String, String), i64> = HashMap::new();
+    for entry in &owned {
+        let (schema, name) = (
+            entry.table.schema().to_string(),
+            entry.table.name().to_string(),
+        );
+        let Some(existing) = live.get(&(schema.clone(), name.clone())) else {
+            continue;
+        };
+        for dropped in &entry.drop_columns {
+            if !is_name(&dropped.name) || !existing.iter().any(|live| live.name == dropped.name) {
+                continue;
             }
+            let values: i64 = client
+                .query_one(
+                    &format!(
+                        "SELECT count({}) FROM {}.{}",
+                        ident(&dropped.name),
+                        ident(&schema),
+                        ident(&name)
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            counts.insert((schema.clone(), name.clone(), dropped.name.clone()), values);
         }
-        (Err(mut refusals), Err(more)) => {
-            refusals.extend(more);
-            Applied::Refused(refusals)
+    }
+    let mut steps = Vec::new();
+    let mut notes = Vec::new();
+    let mut refusals = Vec::new();
+    for planned in [plan(&owned, &live), keys_plan(tables, &existing)] {
+        match planned {
+            Ok(more) => steps.extend(more),
+            Err(more) => refusals.extend(more),
         }
-        (Err(refusals), _) | (_, Err(refusals)) => Applied::Refused(refusals),
+    }
+    match drop_plan(tables, &live, &counts, serving, publishing) {
+        Ok((drops, said)) => {
+            steps.extend(drops);
+            notes.extend(said);
+        }
+        Err(more) => refusals.extend(more),
+    }
+    // Indexes are built after the transaction: whatever the plans put
+    // where, they go last.
+    let (later, mut steps): (Vec<String>, Vec<String>) =
+        steps.into_iter().partition(|step| after_commit(step));
+    steps.extend(later);
+    Ok(if refusals.is_empty() {
+        Applied::Done { steps, notes }
+    } else {
+        Applied::Refused(refusals)
     })
 }
 
@@ -713,10 +1013,8 @@ pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<App
             notes: Vec::new(),
         });
     }
-    let concurrent =
-        |step: &&String| step.starts_with(CONCURRENT_INDEX) || step.starts_with(DROP_INDEX);
-    let (indexes, in_transaction): (Vec<&String>, Vec<&String>) =
-        steps.iter().partition(concurrent);
+    let (later, in_transaction): (Vec<&String>, Vec<&String>) =
+        steps.iter().partition(|step| after_commit(step));
     let mut client = super::db::connect(database_url).await?;
     let transaction = client.transaction().await?;
     transaction
@@ -736,25 +1034,60 @@ pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<App
     }
     let mut done: Vec<String> = in_transaction.into_iter().cloned().collect();
     let mut notes = Vec::new();
-    // Each index on its own, outside a transaction, without blocking writes.
-    // One that fails to build is dropped, not kept invalid, and said on the
-    // release; the release is still applied — no query's correctness needs an
-    // index, and the next release builds it again.
-    for step in indexes {
-        match client.batch_execute(step).await {
-            Ok(()) => done.push(step.clone()),
-            Err(error) => {
-                let index = index_of(step).unwrap_or_else(|| step.clone());
-                let dropped = client
-                    .batch_execute(&format!("{DROP_INDEX} {index}"))
-                    .await
-                    .map(|()| "dropped".to_string())
-                    .unwrap_or_else(|drop| format!("could not be dropped: {drop}"));
-                tracing::warn!(%error, %index, "an index was not built");
-                notes.push(format!(
-                    "index {index} was not built ({error}); it {dropped}, and the next release builds it again"
-                ));
+    // After the transaction, each on its own: values copied into a renamed
+    // column, then checks validated (a check rows break is taken off again,
+    // and the release refused), then indexes built without blocking writes.
+    // An index that fails is dropped and said; no query's correctness needs
+    // one, and the next release builds it again.
+    for step in later {
+        let outcome = client.batch_execute(step).await;
+        if step.contains(" VALIDATE CONSTRAINT ") {
+            if let Err(error) = outcome {
+                let (table, constraint) = step
+                    .split_once(" VALIDATE CONSTRAINT ")
+                    .map(|(head, name)| {
+                        (
+                            head.trim_start_matches("ALTER TABLE ").to_string(),
+                            name.to_string(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let _ = client
+                    .batch_execute(&format!(
+                        "ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {constraint}"
+                    ))
+                    .await;
+                return Ok(Applied::Refused(vec![format!(
+                    "the check {constraint} on {table} is broken by rows already there ({error}); it was not added"
+                )]));
             }
+            done.push(step.clone());
+            continue;
+        }
+        if step.starts_with(CONCURRENT_INDEX) || step.starts_with(DROP_INDEX) {
+            match outcome {
+                Ok(()) => done.push(step.clone()),
+                Err(error) => {
+                    let index = index_of(step).unwrap_or_else(|| step.clone());
+                    let dropped = client
+                        .batch_execute(&format!("{DROP_INDEX} {index}"))
+                        .await
+                        .map(|()| "dropped".to_string())
+                        .unwrap_or_else(|drop| format!("could not be dropped: {drop}"));
+                    tracing::warn!(%error, %index, "an index was not built");
+                    notes.push(format!(
+                        "index {index} was not built ({error}); it {dropped}, and the next release builds it again"
+                    ));
+                }
+            }
+            continue;
+        }
+        match outcome {
+            Ok(()) => done.push(step.clone()),
+            Err(error) if is_passing(&error) => {
+                return Ok(Applied::Retry(format!("`{step}`: {error}")));
+            }
+            Err(error) => return Ok(Applied::Refused(vec![format!("`{step}` failed: {error}")])),
         }
     }
     Ok(Applied::Done { steps: done, notes })
@@ -1013,6 +1346,125 @@ indexes:
         assert_eq!(refusals.len(), 3, "{refusals:?}");
         assert!(refusals.iter().any(|r| r.contains("set_null")));
         assert!(object_name(&"t".repeat(40), &["c".repeat(40)], "key").len() <= 63);
+    }
+
+    #[test]
+    fn a_check_is_built_from_its_bounds_and_never_from_text() {
+        let check: donat_metadata::ColumnCheck =
+            serde_yaml::from_str("{ min: 0, max_length: 5, one_of: [a, \"b'c\", 3] }").unwrap();
+        let (spec, sql) = check_expression("price", &check).unwrap();
+        assert_eq!(
+            sql,
+            r#""price" >= 0 AND char_length("price") <= 5 AND "price" IN ('a', 'b''c', 3)"#
+        );
+        assert!(spec.starts_with("check price: min 0"), "{spec}");
+        assert!(check_expression("x", &donat_metadata::ColumnCheck::default()).is_err());
+    }
+
+    #[test]
+    fn a_renamed_column_is_added_and_filled_and_the_old_one_kept() {
+        let renamed = table(
+            "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\n  - { name: sku, type: text, default: none, renamed_from: code }\n",
+        );
+        let steps = plan(
+            std::slice::from_ref(&renamed),
+            &live(&[("id", "bigint", true), ("code", "text", false)]),
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                r#"ALTER TABLE "public"."pets" ADD COLUMN "sku" text DEFAULT 'none'"#,
+                r#"UPDATE "public"."pets" SET "sku" = "code""#,
+            ]
+        );
+        assert!(
+            after_commit(&steps[1]),
+            "the copy runs after the transaction"
+        );
+        // Done once: both are there, nothing more.
+        assert_eq!(
+            plan(
+                &[renamed],
+                &live(&[
+                    ("id", "bigint", true),
+                    ("code", "text", false),
+                    ("sku", "text", true)
+                ])
+            )
+            .unwrap(),
+            Vec::<String>::new()
+        );
+        // The release that renames keeps the new column optional.
+        let required = table(
+            "table: { schema: public, name: pets }\ncolumns:\n  - { name: sku, type: text, required: true, renamed_from: code }\n",
+        );
+        assert!(
+            plan(&[required], &live(&[("code", "text", false)])).unwrap_err()[0]
+                .contains("keeps it optional")
+        );
+    }
+
+    #[test]
+    fn a_column_is_dropped_only_confirmed_and_once_nothing_served_names_it() {
+        let dropping = table(
+            "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\ndrop_columns:\n  - { name: note, confirm: 2 }\n",
+        );
+        let there = live(&[
+            ("id", "bigint", false),
+            ("note", "text", true),
+            ("Mixed", "text", true),
+        ]);
+        let counts = HashMap::from([(("public".into(), "pets".into(), "note".into()), 3)]);
+        let refused =
+            drop_plan(std::slice::from_ref(&dropping), &there, &counts, None, "{}").unwrap_err();
+        assert!(
+            refused[0].contains("destroys 3 values; to drop it, confirm 3"),
+            "{refused:?}"
+        );
+        let counts = HashMap::from([(("public".into(), "pets".into(), "note".into()), 2)]);
+        assert_eq!(
+            drop_plan(std::slice::from_ref(&dropping), &there, &counts, None, "{}").unwrap(),
+            (
+                vec![r#"ALTER TABLE "public"."pets" DROP COLUMN "note""#.to_string()],
+                vec![]
+            )
+        );
+        // Named by the release being served: kept for now, and said.
+        let (steps, notes) = drop_plan(
+            std::slice::from_ref(&dropping),
+            &there,
+            &counts,
+            Some(r#"{"columns":["id","note"]}"#),
+            "{}",
+        )
+        .unwrap();
+        assert!(steps.is_empty());
+        assert!(
+            notes[0].contains("dropped once this release is served"),
+            "{notes:?}"
+        );
+        // Named by the release that drops it: refused.
+        let refused = drop_plan(
+            std::slice::from_ref(&dropping),
+            &there,
+            &counts,
+            None,
+            r#"{"filter":{"note":1}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            refused[0].contains("the release names column `note`"),
+            "{refused:?}"
+        );
+        // A name the configuration does not write is not dropped.
+        let mixed = table(
+            "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\ndrop_columns:\n  - { name: Mixed, confirm: 0 }\n",
+        );
+        assert!(
+            drop_plan(&[mixed], &there, &counts, None, "{}").unwrap_err()[0]
+                .contains("not a column name")
+        );
     }
 
     #[test]

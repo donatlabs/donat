@@ -36,8 +36,10 @@ pub(crate) const DELETE_SECRET: &str = "config_delete_secret";
 pub(crate) const ADD_INDEX: &str = "config_add_index";
 pub(crate) const ADD_SOURCE: &str = "config_add_source";
 pub(crate) const TABLES: &str = "config_tables";
+pub(crate) const RENAME_COLUMN: &str = "config_rename_column";
+pub(crate) const DROP_COLUMN: &str = "config_drop_column";
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 22] = [
     LIST,
     READ,
     WRITE,
@@ -58,6 +60,8 @@ const NAMES: [&str; 20] = [
     ADD_INDEX,
     ADD_SOURCE,
     TABLES,
+    RENAME_COLUMN,
+    DROP_COLUMN,
 ];
 
 /// The tools, for a role the current release names as an editor; none for
@@ -283,6 +287,7 @@ fn defs() -> Vec<Json> {
     ]
     .into_iter()
     .chain(source_defs())
+    .chain(column_change_defs())
     .collect::<Vec<_>>()
 }
 
@@ -317,6 +322,46 @@ fn source_defs() -> Vec<Json> {
     ]
 }
 
+fn column_change_defs() -> Vec<Json> {
+    let annotations = |title: &str, destructive: bool| {
+        json!({ "title": title, "readOnlyHint": false, "destructiveHint": destructive,
+                "idempotentHint": false, "openWorldHint": false })
+    };
+    vec![
+        json!({
+            "name": RENAME_COLUMN,
+            "title": "Rename a column",
+            "annotations": annotations("Rename a column", false),
+            "description": "Rename a column of a table the configuration created, in the draft. When the draft is published the applier adds the column under its new name and copies the values over; the old column stays, unread, until it is dropped (config_drop_column) in a later release. Returns {\"edits\": [...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" }, "table": { "type": "string" },
+                    "from": { "type": "string" }, "to": { "type": "string" }
+                },
+                "required": ["source", "table", "from", "to"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": DROP_COLUMN,
+            "title": "Drop a column",
+            "annotations": annotations("Drop a column", true),
+            "description": "Drop a column of a table the configuration created, in the draft, destroying its values. `confirm` is how many values it destroys: publish with your best count and the applier refuses with the real number if it differs — say that number to the person, and drop only once they agree. A column the release being served still reads is refused: publish a release without it first. Returns {\"edits\": [...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" }, "table": { "type": "string" },
+                    "column": { "type": "string" },
+                    "confirm": { "type": "integer", "minimum": 0, "description": "The number of values it destroys." }
+                },
+                "required": ["source", "table", "column", "confirm"],
+                "additionalProperties": false
+            },
+        }),
+    ]
+}
+
 fn add_index_def() -> Json {
     json!({
         "name": ADD_INDEX,
@@ -346,6 +391,16 @@ fn column_schema() -> Json {
             "default": {},
             "generated": { "type": "string", "enum": ["identity"] },
             "unique": { "type": "boolean", "description": "No two rows share a value." },
+            "check": {
+                "type": "object",
+                "description": "What every value must be: {min, max} for a number, {min_length, max_length} for text, {one_of: [values]}.",
+                "properties": {
+                    "min": { "type": "number" }, "max": { "type": "number" },
+                    "min_length": { "type": "integer", "minimum": 0 }, "max_length": { "type": "integer", "minimum": 0 },
+                    "one_of": { "type": "array", "items": { "type": ["string", "number"] } }
+                },
+                "additionalProperties": false
+            },
             "references": {
                 "type": "object",
                 "description": "The value is a row of another table: {table, column, on_delete: restrict | cascade | set_null}.",
@@ -699,6 +754,36 @@ async fn answer(
                 .ok_or("'columns' must be a list of column names")?;
             edit(url, session, |documents| {
                 verbs::add_index(documents, source, table, &columns)
+            })
+            .await
+        }
+        RENAME_COLUMN => {
+            let args = tool_arguments(params, &["source", "table", "from", "to"])?;
+            let (source, table, from, to) = (
+                text(&args, "source")?,
+                text(&args, "table")?,
+                text(&args, "from")?,
+                text(&args, "to")?,
+            );
+            edit(url, session, |documents| {
+                verbs::rename_column(documents, source, table, from, to)
+            })
+            .await
+        }
+        DROP_COLUMN => {
+            let args = tool_arguments(params, &["source", "table", "column", "confirm"])?;
+            let (source, table, column) = (
+                text(&args, "source")?,
+                text(&args, "table")?,
+                text(&args, "column")?,
+            );
+            let confirm = args
+                .get("confirm")
+                .and_then(Json::as_i64)
+                .filter(|n| *n >= 0)
+                .ok_or("'confirm' must be the number of values the column holds")?;
+            edit(url, session, |documents| {
+                verbs::drop_column(documents, source, table, column, confirm)
             })
             .await
         }

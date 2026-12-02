@@ -1682,6 +1682,7 @@ impl Running {
                 primary_key: Vec::new(),
                 unique: Vec::new(),
                 indexes: Vec::new(),
+                drop_columns: Vec::new(),
             });
         }
         let entry = source

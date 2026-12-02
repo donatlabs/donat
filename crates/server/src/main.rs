@@ -368,6 +368,7 @@ async fn run_apply_command(args: &Args, apply: &ApplyArgs) -> anyhow::Result<()>
     let stopping = stop_signal();
     tokio::pin!(stopping);
     let mut listener = None;
+    let mut dropped_said = std::collections::HashSet::new();
     loop {
         if !apply.once && listener.is_none() {
             listener = Some(config_store::listen(&database_url, draft::QUEUED_CHANNEL).await?);
@@ -384,6 +385,9 @@ async fn run_apply_command(args: &Args, apply: &ApplyArgs) -> anyhow::Result<()>
                 }
             }
         }
+        // Columns the current release drops that were kept while the release
+        // before it was served: dropped now that it is not.
+        finish_drops(args, &database_url, &mut dropped_said).await;
         let mut retry = None;
         while let Some((number, documents)) = applier::queued(&database_url).await? {
             match check_and_deploy(args, &database_url, number, &documents).await {
@@ -481,6 +485,81 @@ async fn check_and_deploy(
     Verdict::Refuse(problem)
 }
 
+/// Drop what the current release drops and could not drop while the release
+/// before it was served. Its count is checked again; a column whose values
+/// changed since is kept, and said once.
+async fn finish_drops(
+    args: &Args,
+    database_url: &str,
+    said: &mut std::collections::HashSet<String>,
+) {
+    use donat_server::config_store::{self, schema};
+    let finished = async {
+        let Some(current) = config_store::current_release(database_url).await? else {
+            return anyhow::Ok(());
+        };
+        if !current.documents.iter().any(|d| d.content.contains("drop_columns")) {
+            return Ok(());
+        }
+        let dir = config_store::PrivateDir::new("donat-finish")?;
+        config_store::write_dir(dir.path(), &current.documents)?;
+        let metadata = donat_metadata::load_metadata_dir(dir.path())?;
+        let names = schema::names_used(&metadata);
+        for source in metadata
+            .sources
+            .iter()
+            .filter(|source| source.kind == donat_metadata::SourceKind::Postgres)
+        {
+            let selection = resolve_metadata_source(args, dir.path().to_path_buf(), Some(&source.name), &|name| {
+                donat_server::secrets::current(name).ok_or(std::env::VarError::NotPresent)
+            })?;
+            match schema::plan_for(&selection.database_url, &source.tables, None, &names).await? {
+                schema::Applied::Done { steps, .. } => {
+                    let drops: Vec<String> = steps.into_iter().filter(|step| schema::destroys(step)).collect();
+                    if let schema::Applied::Done { steps: done, .. } =
+                        schema::execute(&selection.database_url, &drops).await?
+                    {
+                        for step in done {
+                            tracing::info!(release = current.number, "{step}");
+                        }
+                    }
+                }
+                schema::Applied::Refused(found) => {
+                    for problem in found {
+                        if said.insert(problem.clone()) {
+                            tracing::warn!(release = current.number, %problem, "a column the release drops is kept");
+                        }
+                    }
+                }
+                schema::Applied::Retry(_) => {}
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = finished {
+        tracing::warn!(error = %format!("{error:#}"), "could not finish the current release's drops; looking again later");
+    }
+}
+
+/// The metadata of the release being served, if there is one.
+async fn serving_metadata(args: &Args) -> anyhow::Result<Option<donat_metadata::Metadata>> {
+    use donat_server::config_store;
+    let Some(database_url) = resolve_global_database_url(args, &|name| std::env::var(name))? else {
+        return Ok(None);
+    };
+    let Some(current) = config_store::current_release(&database_url).await? else {
+        return Ok(None);
+    };
+    let dir = config_store::PrivateDir::new("donat-serving")?;
+    config_store::write_dir(dir.path(), &current.documents)?;
+    // A served release that does not load is not "nothing served": the
+    // applier looks again rather than drop a column it might read.
+    donat_metadata::load_metadata_dir(dir.path())
+        .map(Some)
+        .map_err(|error| anyhow::anyhow!("release {} does not load: {error}", current.number))
+}
+
 /// A release that checked: its files, its metadata, and its Postgres sources.
 struct CheckedRelease {
     _dir: donat_server::config_store::PrivateDir,
@@ -549,15 +628,41 @@ async fn check_release(
         .map_err(|error| Verdict::Refuse(format!("source `{}`: {error:#}", source.name)))?;
         sources.push(selection);
     }
+    // What the release being served declares: a column it still reads is
+    // not dropped from under it.
+    let serving = match serving_metadata(args).await {
+        Ok(serving) => serving.map(|metadata| config_store::schema::names_used(&metadata)),
+        Err(error) => {
+            return Err(Verdict::Retry(format!(
+                "reading the release being served: {error:#}"
+            )));
+        }
+    };
+    let publishing = config_store::schema::names_used(&metadata);
     // The declared schema (spec 022 phase 4), planned for every source before
     // any is changed: a refusal anywhere changes nothing anywhere.
     use config_store::schema::{self, Applied};
     let mut plans = Vec::new();
+    let mut drop_plans = Vec::new();
     let mut refusals = Vec::new();
     let mut notes = Vec::new();
     for (source, selection) in postgres.iter().zip(&sources) {
-        match schema::plan_for(&selection.database_url, &source.tables).await {
-            Ok(Applied::Done { steps, .. }) => plans.push((selection, steps)),
+        match schema::plan_for(
+            &selection.database_url,
+            &source.tables,
+            serving.as_deref(),
+            &publishing,
+        )
+        .await
+        {
+            Ok(Applied::Done { steps, notes: said }) => {
+                notes.extend(said);
+                // What destroys data runs last, once the release has checked.
+                let (drops, steps): (Vec<String>, Vec<String>) =
+                    steps.into_iter().partition(|step| schema::destroys(step));
+                plans.push((selection, steps));
+                drop_plans.push((selection, drops));
+            }
             Ok(Applied::Refused(found)) => refusals.extend(found),
             Ok(Applied::Retry(reason)) => return Err(Verdict::Retry(reason)),
             Err(error) => {
@@ -571,8 +676,8 @@ async fn check_release(
     if !refusals.is_empty() {
         return Err(Verdict::Refuse(refusals.join("\n")));
     }
-    // Only additive steps are planned: a release refused after them leaves a
-    // table or a column the serving release does not read.
+    // Additive steps first: a release refused after them leaves a table or a
+    // column the serving release does not read.
     for (selection, steps) in &plans {
         match schema::execute(&selection.database_url, steps).await {
             Ok(Applied::Done {
@@ -614,6 +719,24 @@ async fn check_release(
     }
     if !problems.is_empty() {
         return Err(Verdict::Refuse(problems.join("\n")));
+    }
+    // Then, the release checked, what destroys data: the columns it drops.
+    for (selection, drops) in &drop_plans {
+        match schema::execute(&selection.database_url, drops).await {
+            Ok(Applied::Done { steps: done, .. }) => {
+                for step in &done {
+                    tracing::info!(release = number, source = %selection.source_name, "{step}");
+                }
+            }
+            Ok(Applied::Refused(found)) => return Err(Verdict::Refuse(found.join("\n"))),
+            Ok(Applied::Retry(reason)) => return Err(Verdict::Retry(reason)),
+            Err(error) => {
+                return Err(Verdict::Retry(format!(
+                    "source `{}`: {error:#}",
+                    selection.source_name
+                )));
+            }
+        }
     }
     Ok(CheckedRelease {
         _dir: dir,

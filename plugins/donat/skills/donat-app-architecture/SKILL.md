@@ -37,6 +37,16 @@ edit: if your MCP connection lists `config_list_documents`, the release names
 your role as one of its editors, and you change the deployment through those
 tools.
 
+- Change a table by meaning too: `check` on a column (`{min, max}`,
+  `{min_length, max_length}`, `{one_of}` — never SQL), `config_rename_column`
+  (the values are copied; the old column stays until dropped),
+  `config_drop_column` with `confirm`, the number of values it destroys — the
+  applier says the real number when yours differs; say it to the person and
+  drop only once they agree. A column the served release still grants is not
+  dropped: take it out of the grants in one release, drop it in the next.
+- A connector (an outside API) is declared as in a metadata directory —
+  `config_write_document` for its declaration — with its credentials kept as
+  secrets (`config_set_secret APP_…`) and named by `value_from_env`.
 - Change by meaning first: `config_create_table` creates a new table and
   `config_add_column` adds a column to it — no SQL migration, the applier
   creates them on publish; `config_add_table` tracks a table the database
