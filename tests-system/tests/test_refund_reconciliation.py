@@ -134,11 +134,17 @@ def test_a_refund_that_did_go_through_is_recorded_not_repeated(
     """The refund call failed; the lookup says the money already went back."""
 
     order, returned, item = walk_to_inspection(shopper, support, fulfilment, settle_timeout)
+    # A scripted answer goes to whichever call comes first: the durable work
+    # earlier scenarios left must have finished before this one steers.
+    providers.await_quiet()
     providers.fail(P.REFUND, status=500, times=10)
     lookup_answers(providers, "refunded")
 
     accept(fulfilment, returned, item).unwrap()
 
+    # Each step waited on as it happens, so a miss says which one: the refund
+    # call failing, then the lookup the failure leads to.
+    providers.await_call(P.REFUND, timeout=settle_timeout)
     providers.await_call(P.LOOKUP, timeout=settle_timeout)
     recorded = until(
         lambda: refund_state(support, returned),
@@ -165,6 +171,9 @@ def test_a_refund_the_provider_refused_pays_nobody(
     """A successful call whose answer is a refusal is not a refund."""
 
     order, returned, item = walk_to_inspection(shopper, support, fulfilment, settle_timeout)
+    # A scripted answer goes to whichever call comes first: the durable work
+    # earlier scenarios left must have finished before this one steers.
+    providers.await_quiet()
     providers.script(P.REFUND, times=5, patch={"status": "failed"})
 
     accept(fulfilment, returned, item).unwrap()
@@ -184,6 +193,9 @@ def test_a_refund_nobody_can_account_for_waits_for_a_person(
     """Neither confirmed nor proven absent: the store stops and asks."""
 
     order, returned, item = walk_to_inspection(shopper, support, fulfilment, settle_timeout)
+    # A scripted answer goes to whichever call comes first: the durable work
+    # earlier scenarios left must have finished before this one steers.
+    providers.await_quiet()
     providers.fail(P.REFUND, status=500, times=10)
     providers.script(
         P.LOOKUP,
