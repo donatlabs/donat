@@ -288,10 +288,16 @@ projects that already have them.
    `one_of` — rendered by the applier, never SQL from the declaration), added
    `NOT VALID` then validated, marked and refused when changed; `renamed_from`
    (expand: the new column added and filled from the old, the old kept);
-   `drop_columns: [{name, confirm}]` dropped only when the count of values
-   matches and no permission, relationship or event trigger of the release
-   being served names the column; `config_rename_column`,
-   `config_drop_column`. *Not yet:* table drops, type changes, data changes,
+   `drop_columns: [{name, confirm}]`, dropped last — after the release has
+   checked — and only when the count of values matches the confirm, the
+   release itself names the column nowhere, and the release being served
+   names it nowhere either; while it still does, the drop waits and the
+   applier makes it on its next look once the release is served (expand and
+   contract); `config_rename_column`, `config_drop_column`. Checks are
+   validated, and renamed values copied, after the publication's
+   transaction, so the table stays served; a check rows break is taken off
+   again and the release refused. Values written to the old column between
+   the copy and the swap are not copied. *Not yet:* table drops, type changes, data changes,
    the scratch check. Formerly not yet: `checks`, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or

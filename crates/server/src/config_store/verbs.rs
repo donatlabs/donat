@@ -536,8 +536,15 @@ pub fn rename_column(
     else {
         return Err(format!("`{table}` declares no column `{from}`"));
     };
+    // Renamed twice before it is published: the database still has the
+    // first name, so that is the one the values come from.
+    let original = column
+        .get("renamed_from")
+        .and_then(Value::as_str)
+        .unwrap_or(from)
+        .to_string();
     column.insert("name".into(), to.into());
-    column.insert("renamed_from".into(), from.into());
+    column.insert("renamed_from".into(), original.into());
     let after = render(&document);
     Ok(vec![Edit {
         path,
@@ -581,7 +588,17 @@ pub fn drop_column(
                 .iter()
                 .any(|d| d.get("name").and_then(Value::as_str) == Some(column))
         });
-    if !removed && !already {
+    // The old name of a renamed column: no longer declared, still in the
+    // database until it is dropped.
+    let renamed_away = entry
+        .get("columns")
+        .and_then(Value::as_sequence)
+        .is_some_and(|columns| {
+            columns
+                .iter()
+                .any(|c| c.get("renamed_from").and_then(Value::as_str) == Some(column))
+        });
+    if !removed && !already && !renamed_away {
         return Err(format!("`{table}` declares no column `{column}`"));
     }
     let mut dropped = Mapping::new();

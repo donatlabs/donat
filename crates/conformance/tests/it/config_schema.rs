@@ -529,11 +529,43 @@ fn checks_renames_and_confirmed_drops_change_a_table_safely() {
         "config_drop_column",
         json!({ "source": "default", "table": "items", "column": "note", "confirm": 2 }),
     ));
-    assert_eq!(publish_and_apply(&s, &owner)["current"], json!(true));
+    // The release being served still declares `note`: the release that drops
+    // it is applied, and the column goes once that release is served — the
+    // applier's next look.
+    let applied = publish_and_apply(&s, &owner);
+    assert_eq!(applied["current"], json!(true), "{applied}");
+    assert!(
+        applied["outcome"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("dropped once this release is served"),
+        "{applied}"
+    );
+    assert!(
+        columns_of(&s, "items")
+            .iter()
+            .any(|(name, _, _)| name == "note")
+    );
+    apply(&s);
     assert!(
         !columns_of(&s, "items")
             .iter()
             .any(|(name, _, _)| name == "note")
+    );
+
+    // The old column of the rename is dropped the same way.
+    answered(call(
+        &s,
+        &owner,
+        "config_drop_column",
+        json!({ "source": "default", "table": "items", "column": "code", "confirm": 3 }),
+    ));
+    assert_eq!(publish_and_apply(&s, &owner)["current"], json!(true));
+    apply(&s);
+    assert!(
+        !columns_of(&s, "items")
+            .iter()
+            .any(|(name, _, _)| name == "code")
     );
 
     // A check over rows that break it is refused, naming the constraint.
