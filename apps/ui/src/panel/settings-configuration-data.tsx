@@ -3,6 +3,7 @@ import { Trash2Icon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { CardContent, CardFooter } from '@/components/ui/card';
 import { Field, FieldError, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
 import { InputGroup, InputGroupInput } from '@/components/ui/input-group';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -22,8 +23,9 @@ import { ErrorState, RetryButton } from './states';
  * card above them is.
  *
  * Through the engine's configuration tools only, as the editor's own agent
- * would call them: `config_tables` and `config_add_source` for databases
- * (written to the draft, served once published), `config_secrets`,
+ * would call them: `config_tables`, `config_add_source` and
+ * `config_drop_table` for databases (written to the draft, served once
+ * published; a drop asks first in dialog-1, with the rows it destroys), `config_secrets`,
  * `config_set_secret` and `config_delete_secret` for secrets (kept at once,
  * sealed, never shown again — not even here).
  */
@@ -62,6 +64,8 @@ export function DatabasesCard({ changed, onChanged }: { changed: number; onChang
   const [variable, setVariable] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [dropping, setDropping] = useState<{ source: string; table: string } | null>(null);
+  const [rows, setRows] = useState('');
 
   if (tables.status === 'failed') {
     return (
@@ -99,6 +103,21 @@ export function DatabasesCard({ changed, onChanged }: { changed: number; onChang
     }
   };
 
+  const drop = async () => {
+    if (!dropping) return;
+    const confirm = Number(rows);
+    if (!Number.isInteger(confirm) || confirm < 0) {
+      throw new Error('Say how many rows the table holds — a whole number, 0 or more.');
+    }
+    await client.callTool('config_drop_table', { source: dropping.source, table: dropping.table, confirm });
+    notify.success(
+      `${dropping.table} is dropped in the draft`,
+      'Publish it: the table goes once its row count is still what you said.',
+    );
+    setDropping(null);
+    onChanged();
+  };
+
   return (
     <SectionCard
       title="Databases"
@@ -116,12 +135,15 @@ export function DatabasesCard({ changed, onChanged }: { changed: number; onChang
                   <TableHead>Table</TableHead>
                   <TableHead>Kind</TableHead>
                   <TableHead className="hidden sm:table-cell">Columns</TableHead>
+                  <TableHead className="text-right">
+                    <span className="sr-only">Drop</span>
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {sources.flatMap((source) => [
                   <TableRow key={`source-${source.source}`} data-testid={`source-${source.source}`}>
-                    <TableCell colSpan={3} className="bg-muted/40 text-sm font-medium whitespace-normal">
+                    <TableCell colSpan={4} className="bg-muted/40 text-sm font-medium whitespace-normal">
                       {source.source}
                       <span className="ml-2 text-muted-foreground">
                         {source.tables.length === 1 ? '1 table' : `${source.tables.length} tables`}
@@ -136,6 +158,22 @@ export function DatabasesCard({ changed, onChanged }: { changed: number; onChang
                       </TableCell>
                       <TableCell className="hidden text-sm whitespace-normal text-muted-foreground sm:table-cell">
                         {table.owned ? table.columns.join(', ') : 'As the database has them'}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {/* Only what the configuration created is dropped from here. */}
+                        {table.owned ? (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Drop ${table.table}`}
+                            onClick={() => {
+                              setRows('');
+                              setDropping({ source: source.source, table: table.table });
+                            }}
+                          >
+                            <Trash2Icon />
+                          </Button>
+                        ) : null}
                       </TableCell>
                     </TableRow>
                   )),
@@ -180,6 +218,27 @@ export function DatabasesCard({ changed, onChanged }: { changed: number; onChang
           A database is only read until a table there is granted more. Nothing is installed in it.
         </p>
       </CardFooter>
+      <ConfirmDialog
+        open={dropping !== null}
+        onOpenChange={(open) => !open && setDropping(null)}
+        title={dropping ? `Drop ${dropping.table}?` : ''}
+        description="Its rows are destroyed when the draft is published and cannot be brought back. Say how many it holds: if the database says another number, publishing is refused and tells you the real one."
+        actionLabel={dropping ? `Drop ${dropping.table}` : 'Drop'}
+        confirmText={dropping?.table}
+        onConfirm={drop}
+        testId="configuration-drop-table"
+      >
+        <Field>
+          <FieldLabel htmlFor="configuration-drop-rows">Rows it holds</FieldLabel>
+          <Input
+            id="configuration-drop-rows"
+            inputMode="numeric"
+            value={rows}
+            autoComplete="off"
+            onChange={(event) => setRows(event.target.value)}
+          />
+        </Field>
+      </ConfirmDialog>
     </SectionCard>
   );
 }
