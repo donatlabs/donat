@@ -481,6 +481,20 @@ async fn check_and_deploy(
     Verdict::Refuse(problem)
 }
 
+/// The metadata of the release being served, if there is one.
+async fn serving_metadata(args: &Args) -> anyhow::Result<Option<donat_metadata::Metadata>> {
+    use donat_server::config_store;
+    let Some(database_url) = resolve_global_database_url(args, &|name| std::env::var(name))? else {
+        return Ok(None);
+    };
+    let Some(current) = config_store::current_release(&database_url).await? else {
+        return Ok(None);
+    };
+    let dir = config_store::PrivateDir::new("donat-serving")?;
+    config_store::write_dir(dir.path(), &current.documents)?;
+    Ok(donat_metadata::load_metadata_dir(dir.path()).ok())
+}
+
 /// A release that checked: its files, its metadata, and its Postgres sources.
 struct CheckedRelease {
     _dir: donat_server::config_store::PrivateDir,
@@ -549,6 +563,16 @@ async fn check_release(
         .map_err(|error| Verdict::Refuse(format!("source `{}`: {error:#}", source.name)))?;
         sources.push(selection);
     }
+    // What the release being served declares: a column it still reads is
+    // not dropped from under it.
+    let serving = match serving_metadata(args).await {
+        Ok(serving) => serving,
+        Err(error) => {
+            return Err(Verdict::Retry(format!(
+                "reading the release being served: {error:#}"
+            )));
+        }
+    };
     // The declared schema (spec 022 phase 4), planned for every source before
     // any is changed: a refusal anywhere changes nothing anywhere.
     use config_store::schema::{self, Applied};
@@ -556,7 +580,12 @@ async fn check_release(
     let mut refusals = Vec::new();
     let mut notes = Vec::new();
     for (source, selection) in postgres.iter().zip(&sources) {
-        match schema::plan_for(&selection.database_url, &source.tables).await {
+        let serving_tables: &[donat_metadata::TableEntry] = serving
+            .as_ref()
+            .and_then(|metadata| metadata.sources.iter().find(|s| s.name == source.name))
+            .map(|s| s.tables.as_slice())
+            .unwrap_or(&[]);
+        match schema::plan_for(&selection.database_url, &source.tables, serving_tables).await {
             Ok(Applied::Done { steps, .. }) => plans.push((selection, steps)),
             Ok(Applied::Refused(found)) => refusals.extend(found),
             Ok(Applied::Retry(reason)) => return Err(Verdict::Retry(reason)),

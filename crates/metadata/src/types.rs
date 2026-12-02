@@ -3317,6 +3317,36 @@ pub struct TableEntry {
     /// Indexes the applier builds, for the lookups the table is read by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indexes: Vec<DeclaredIndex>,
+    /// Columns the database has that this release drops, each with the
+    /// number of values it destroys as the editor confirmed it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop_columns: Vec<DroppedColumn>,
+}
+
+/// A column a release drops, confirmed by the number of values it destroys.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DroppedColumn {
+    pub name: String,
+    /// How many rows hold a value in it: the applier drops it only when the
+    /// database still says the same.
+    pub confirm: i64,
+}
+
+/// What every value of a column must be, said as data, never as SQL.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnCheck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_of: Option<Vec<serde_json::Value>>,
 }
 
 /// An index on a table the configuration owns.
@@ -3364,6 +3394,13 @@ pub struct DeclaredColumn {
     /// The value is a row of another table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<ColumnReference>,
+    /// What every value must be: a range, a length, one of a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<ColumnCheck>,
+    /// The column this one was called before: the applier adds it and copies
+    /// the values over; the old one stays until a release drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
 }
 
 impl TableEntry {

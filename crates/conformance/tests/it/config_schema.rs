@@ -453,3 +453,114 @@ fn a_unique_key_over_rows_that_share_a_value_is_refused() {
     );
     assert!(!constraints_of(&s, "orders").contains(&"orders_owner_key".to_string()));
 }
+
+fn publish_and_apply(s: &Running, owner: &[(String, String)]) -> Json {
+    let queued = answered(call(s, owner, "config_publish", json!({})));
+    apply(s);
+    release(s, owner, queued["release"].as_i64().unwrap())
+}
+
+#[test]
+fn checks_renames_and_confirmed_drops_change_a_table_safely() {
+    let s = deployment("config_schema_change");
+    let owner = person("ann", "owner");
+    answered(call(
+        &s,
+        &owner,
+        "config_create_table",
+        json!({
+            "source": "default", "schema": "public", "name": "items",
+            "columns": [
+                { "name": "id", "type": "bigint", "generated": "identity" },
+                { "name": "code", "type": "text" },
+                { "name": "qty", "type": "integer", "check": { "min": 0 } },
+                { "name": "note", "type": "text" }
+            ],
+            "primary_key": ["id"]
+        }),
+    ));
+    assert_eq!(publish_and_apply(&s, &owner)["current"], json!(true));
+    let refused = db(&s)
+        .batch_execute("INSERT INTO public.items (code, qty) VALUES ('a', -1)")
+        .unwrap_err();
+    assert_eq!(
+        refused.code(),
+        Some(&postgres::error::SqlState::CHECK_VIOLATION)
+    );
+    db(&s)
+        .batch_execute(
+            "INSERT INTO public.items (code, qty, note) VALUES ('a', 1, 'x'), ('b', 2, 'y'), ('c', 3, NULL)",
+        )
+        .unwrap();
+
+    // A rename adds the new column and copies the values; the old one stays.
+    answered(call(
+        &s,
+        &owner,
+        "config_rename_column",
+        json!({ "source": "default", "table": "items", "from": "code", "to": "sku" }),
+    ));
+    assert_eq!(publish_and_apply(&s, &owner)["current"], json!(true));
+    let copied: Vec<(Option<String>, Option<String>)> = db(&s)
+        .query("SELECT code, sku FROM public.items ORDER BY id", &[])
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(copied[0], (Some("a".into()), Some("a".into())));
+
+    // A drop with the wrong count is refused with the right one, and then made.
+    answered(call(
+        &s,
+        &owner,
+        "config_drop_column",
+        json!({ "source": "default", "table": "items", "column": "note", "confirm": 0 }),
+    ));
+    let refused = publish_and_apply(&s, &owner);
+    assert_eq!(refused["state"], json!("refused"), "{refused}");
+    let outcome = refused["outcome"].as_str().unwrap();
+    assert!(
+        outcome.contains("destroys 2 values; to drop it, confirm 2"),
+        "{outcome}"
+    );
+    answered(call(
+        &s,
+        &owner,
+        "config_drop_column",
+        json!({ "source": "default", "table": "items", "column": "note", "confirm": 2 }),
+    ));
+    assert_eq!(publish_and_apply(&s, &owner)["current"], json!(true));
+    assert!(
+        !columns_of(&s, "items")
+            .iter()
+            .any(|(name, _, _)| name == "note")
+    );
+
+    // A check over rows that break it is refused, naming the constraint.
+    let file = "databases/default/tables/public_items.yaml";
+    let read = answered(call(
+        &s,
+        &owner,
+        "config_read_document",
+        json!({ "path": file }),
+    ));
+    let content = read["content"]
+        .as_str()
+        .unwrap()
+        .replace("check:\n    min: 0", "check:\n    min: 2");
+    answered(call(
+        &s,
+        &owner,
+        "config_write_document",
+        json!({ "path": file, "content": content }),
+    ));
+    let refused = publish_and_apply(&s, &owner);
+    assert_eq!(refused["state"], json!("refused"), "{refused}");
+    assert!(
+        refused["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("changing a key is not done"),
+        "{refused}"
+    );
+}

@@ -235,6 +235,46 @@ pub fn plan(
             }
             Some(existing) => {
                 for (column, sql) in &definitions {
+                    // Renamed: the old column is in the database and the new
+                    // one is not. Expand: add the new one and copy the values;
+                    // the old one stays until a release drops it.
+                    let renamed = column.renamed_from.as_ref().and_then(|old| {
+                        existing
+                            .iter()
+                            .find(|live| &live.name == old)
+                            .filter(|_| !existing.iter().any(|live| live.name == column.name))
+                    });
+                    if let Some(old) = renamed {
+                        let declared = canonical_type(&column.column_type).unwrap_or_default();
+                        if column.generated.is_some() || !is_name(&old.name) {
+                            refusals.push(format!(
+                                "`{qualified}`: column `{}` is renamed from `{}`; a generated column is not renamed",
+                                column.name, old.name
+                            ));
+                        } else if old.data_type != declared {
+                            refusals.push(format!(
+                                "`{qualified}`: column `{}` is renamed from `{}`, which is {} in the database and declared {declared}; a rename keeps the type",
+                                column.name, old.name, old.data_type
+                            ));
+                        } else {
+                            steps.push(format!(
+                                "ALTER TABLE {table_sql} ADD COLUMN {} {declared}",
+                                ident(&column.name)
+                            ));
+                            steps.push(format!(
+                                "UPDATE {table_sql} SET {} = {}",
+                                ident(&column.name),
+                                ident(&old.name)
+                            ));
+                            if is_required(column, entry.primary_key.contains(&column.name)) {
+                                steps.push(format!(
+                                    "ALTER TABLE {table_sql} ALTER COLUMN {} SET NOT NULL",
+                                    ident(&column.name)
+                                ));
+                            }
+                        }
+                        continue;
+                    }
                     match existing.iter().find(|live| live.name == column.name) {
                         None if column
                             .default
@@ -311,6 +351,157 @@ fn object_name(table: &str, columns: &[String], suffix: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     format!("{}_{short}", &name[..54])
+}
+
+/// A literal of a check, rendered: a number as it is, a string quoted.
+fn check_literal(value: &serde_json::Value) -> Result<String, String> {
+    match value {
+        serde_json::Value::Number(number) => Ok(number.to_string()),
+        serde_json::Value::String(text) => Ok(format!("'{}'", text.replace('\'', "''"))),
+        other => Err(format!("`{other}` is neither a number nor text")),
+    }
+}
+
+/// A column's check as the applier marks it and as the SQL it adds: built
+/// from the declared bounds only, never from text the declaration wrote.
+pub fn check_expression(
+    column: &str,
+    check: &donat_metadata::ColumnCheck,
+) -> Result<(String, String), String> {
+    let name = ident(column);
+    let mut parts = Vec::new();
+    let mut spec = Vec::new();
+    if let Some(min) = &check.min {
+        parts.push(format!("{name} >= {min}"));
+        spec.push(format!("min {min}"));
+    }
+    if let Some(max) = &check.max {
+        parts.push(format!("{name} <= {max}"));
+        spec.push(format!("max {max}"));
+    }
+    if let Some(min) = check.min_length {
+        parts.push(format!("char_length({name}) >= {min}"));
+        spec.push(format!("min_length {min}"));
+    }
+    if let Some(max) = check.max_length {
+        parts.push(format!("char_length({name}) <= {max}"));
+        spec.push(format!("max_length {max}"));
+    }
+    if let Some(values) = &check.one_of {
+        if values.is_empty() {
+            return Err(format!("column `{column}`: `one_of` names no value"));
+        }
+        let rendered = values
+            .iter()
+            .map(check_literal)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|problem| format!("column `{column}`: one_of: {problem}"))?;
+        parts.push(format!("{name} IN ({})", rendered.join(", ")));
+        spec.push(format!("one_of {}", rendered.join(" ")));
+    }
+    if parts.is_empty() {
+        return Err(format!(
+            "column `{column}`: `check` says nothing (min, max, min_length, max_length, one_of)"
+        ));
+    }
+    Ok((
+        format!("check {column}: {}", spec.join(", ")),
+        parts.join(" AND "),
+    ))
+}
+
+/// The columns a release drops: each in the database, not declared any more,
+/// not read by the release being served, and confirmed by the number of
+/// values it destroys (`counts`, read from the database). Anything else is
+/// refused with what it would take.
+pub fn drop_plan(
+    tables: &[TableEntry],
+    live: &HashMap<(String, String), Vec<LiveColumn>>,
+    counts: &HashMap<(String, String, String), i64>,
+    serving: &[TableEntry],
+) -> Result<Vec<String>, Vec<String>> {
+    let mut steps = Vec::new();
+    let mut refusals = Vec::new();
+    for entry in tables.iter().filter(|entry| !entry.drop_columns.is_empty()) {
+        let (schema, name) = (
+            entry.table.schema().to_string(),
+            entry.table.name().to_string(),
+        );
+        let qualified = format!("{schema}.{name}");
+        if entry.columns.is_empty() {
+            refusals.push(format!(
+                "`{qualified}`: columns are dropped from a table the configuration owns — this one declares no columns"
+            ));
+            continue;
+        }
+        let Some(existing) = live.get(&(schema.clone(), name.clone())) else {
+            continue;
+        };
+        let served = serving
+            .iter()
+            .find(|served| served.table.schema() == schema && served.table.name() == name)
+            // What it serves the column through: its permissions, its
+            // relationships, its event triggers — not the declaration of
+            // the column itself.
+            .map(|served| {
+                serde_json::to_string(&(
+                    &served.select_permissions,
+                    &served.insert_permissions,
+                    &served.update_permissions,
+                    &served.delete_permissions,
+                    &served.object_relationships,
+                    &served.array_relationships,
+                    &served.event_triggers,
+                ))
+                .unwrap_or_default()
+            });
+        for dropped in &entry.drop_columns {
+            let column = &dropped.name;
+            if !existing.iter().any(|live| &live.name == column) {
+                continue;
+            }
+            if entry
+                .columns
+                .iter()
+                .any(|declared| &declared.name == column)
+            {
+                refusals.push(format!(
+                    "`{qualified}`: column `{column}` is declared and dropped"
+                ));
+                continue;
+            }
+            if let Some(served) = &served
+                && (served.contains(&format!("\"{column}\""))
+                    || served.contains("\"columns\":\"*\""))
+            {
+                refusals.push(format!(
+                    "`{qualified}`: the release being served still reads column `{column}`; publish a release that no longer names it, then drop it"
+                ));
+                continue;
+            }
+            let values = counts
+                .get(&(schema.clone(), name.clone(), column.clone()))
+                .copied()
+                .unwrap_or(0);
+            if values != dropped.confirm {
+                refusals.push(format!(
+                    "`{qualified}`: dropping column `{column}` destroys {values} values; to drop it, confirm {values}"
+                ));
+                continue;
+            }
+            steps.push(format!(
+                "ALTER TABLE {}.{} DROP COLUMN {}",
+                ident(&schema),
+                ident(&name),
+                ident(column)
+            ));
+        }
+    }
+    if refusals.is_empty() {
+        Ok(steps)
+    } else {
+        Err(refusals)
+    }
 }
 
 /// What a table already has of what the applier makes: its constraints, with
@@ -433,6 +624,31 @@ pub fn keys_plan(
                 &mut uniques,
                 &mut refusals,
             );
+        }
+        for column in &entry.columns {
+            let Some(check) = &column.check else {
+                continue;
+            };
+            match check_expression(&column.name, check) {
+                Err(problem) => refusals.push(format!("`{qualified}`: {problem}")),
+                Ok((spec, expression)) => {
+                    let object = object_name(&name, std::slice::from_ref(&column.name), "check");
+                    if !claim(&object, &mut refusals) {
+                        continue;
+                    }
+                    constraint(
+                        &object,
+                        spec,
+                        format!(
+                            "ALTER TABLE {table_sql} ADD CONSTRAINT {} CHECK ({expression}) NOT VALID; ALTER TABLE {table_sql} VALIDATE CONSTRAINT {}",
+                            ident(&object),
+                            ident(&object)
+                        ),
+                        &mut uniques,
+                        &mut refusals,
+                    );
+                }
+            }
         }
         for column in &entry.columns {
             let Some(reference) = &column.references else {
@@ -594,7 +810,11 @@ fn is_passing(error: &tokio_postgres::Error) -> bool {
 
 /// Read what the database holds of the owned tables and plan, changing
 /// nothing: `Done` carries the statements [`execute`] runs.
-pub async fn plan_for(database_url: &str, tables: &[TableEntry]) -> anyhow::Result<Applied> {
+pub async fn plan_for(
+    database_url: &str,
+    tables: &[TableEntry],
+    serving: &[TableEntry],
+) -> anyhow::Result<Applied> {
     let owned: Vec<&TableEntry> = tables
         .iter()
         .filter(|entry| !entry.columns.is_empty())
@@ -689,19 +909,60 @@ pub async fn plan_for(database_url: &str, tables: &[TableEntry]) -> anyhow::Resu
         }
     }
     let owned: Vec<TableEntry> = owned.into_iter().cloned().collect();
-    Ok(match (plan(&owned, &live), keys_plan(tables, &existing)) {
-        (Ok(mut steps), Ok(keys)) => {
-            steps.extend(keys);
-            Applied::Done {
-                steps,
-                notes: Vec::new(),
+    // How many values each column a release drops still holds.
+    let mut counts: HashMap<(String, String, String), i64> = HashMap::new();
+    for entry in &owned {
+        let (schema, name) = (
+            entry.table.schema().to_string(),
+            entry.table.name().to_string(),
+        );
+        let Some(existing) = live.get(&(schema.clone(), name.clone())) else {
+            continue;
+        };
+        for dropped in &entry.drop_columns {
+            if !is_name(&dropped.name) || !existing.iter().any(|live| live.name == dropped.name) {
+                continue;
             }
+            let values: i64 = client
+                .query_one(
+                    &format!(
+                        "SELECT count({}) FROM {}.{}",
+                        ident(&dropped.name),
+                        ident(&schema),
+                        ident(&name)
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            counts.insert((schema.clone(), name.clone(), dropped.name.clone()), values);
         }
-        (Err(mut refusals), Err(more)) => {
-            refusals.extend(more);
-            Applied::Refused(refusals)
+    }
+    let mut steps = Vec::new();
+    let mut refusals = Vec::new();
+    for planned in [
+        plan(&owned, &live),
+        keys_plan(tables, &existing),
+        drop_plan(&owned, &live, &counts, serving),
+    ] {
+        match planned {
+            Ok(more) => steps.extend(more),
+            Err(more) => refusals.extend(more),
         }
-        (Err(refusals), _) | (_, Err(refusals)) => Applied::Refused(refusals),
+    }
+    // Indexes are built after the transaction: whatever the plans put
+    // where, they go last.
+    let (indexes, mut steps): (Vec<String>, Vec<String>) = steps
+        .into_iter()
+        .partition(|step| step.starts_with(CONCURRENT_INDEX) || step.starts_with(DROP_INDEX));
+    steps.extend(indexes);
+    Ok(if refusals.is_empty() {
+        Applied::Done {
+            steps,
+            notes: Vec::new(),
+        }
+    } else {
+        Applied::Refused(refusals)
     })
 }
 
@@ -1013,6 +1274,79 @@ indexes:
         assert_eq!(refusals.len(), 3, "{refusals:?}");
         assert!(refusals.iter().any(|r| r.contains("set_null")));
         assert!(object_name(&"t".repeat(40), &["c".repeat(40)], "key").len() <= 63);
+    }
+
+    #[test]
+    fn a_check_is_built_from_its_bounds_and_never_from_text() {
+        let check: donat_metadata::ColumnCheck =
+            serde_yaml::from_str("{ min: 0, max_length: 5, one_of: [a, \"b'c\", 3] }").unwrap();
+        let (spec, sql) = check_expression("price", &check).unwrap();
+        assert_eq!(
+            sql,
+            r#""price" >= 0 AND char_length("price") <= 5 AND "price" IN ('a', 'b''c', 3)"#
+        );
+        assert!(spec.starts_with("check price: min 0"), "{spec}");
+        assert!(check_expression("x", &donat_metadata::ColumnCheck::default()).is_err());
+    }
+
+    #[test]
+    fn a_renamed_column_is_added_and_filled_and_the_old_one_kept() {
+        let renamed = table(
+            "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\n  - { name: sku, type: text, required: true, renamed_from: code }\n",
+        );
+        let steps = plan(
+            std::slice::from_ref(&renamed),
+            &live(&[("id", "bigint", true), ("code", "text", false)]),
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                r#"ALTER TABLE "public"."pets" ADD COLUMN "sku" text"#,
+                r#"UPDATE "public"."pets" SET "sku" = "code""#,
+                r#"ALTER TABLE "public"."pets" ALTER COLUMN "sku" SET NOT NULL"#,
+            ]
+        );
+        // Done once: both are there, nothing more.
+        assert_eq!(
+            plan(
+                &[renamed],
+                &live(&[
+                    ("id", "bigint", true),
+                    ("code", "text", false),
+                    ("sku", "text", false)
+                ])
+            )
+            .unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_column_is_dropped_only_confirmed_and_once_nothing_served_reads_it() {
+        let dropping = table(
+            "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\ndrop_columns:\n  - { name: note, confirm: 2 }\n",
+        );
+        let there = live(&[("id", "bigint", false), ("note", "text", true)]);
+        let counts = HashMap::from([(("public".into(), "pets".into(), "note".into()), 3)]);
+        let refused = drop_plan(std::slice::from_ref(&dropping), &there, &counts, &[]).unwrap_err();
+        assert!(
+            refused[0].contains("destroys 3 values; to drop it, confirm 3"),
+            "{refused:?}"
+        );
+        let counts = HashMap::from([(("public".into(), "pets".into(), "note".into()), 2)]);
+        assert_eq!(
+            drop_plan(std::slice::from_ref(&dropping), &there, &counts, &[]).unwrap(),
+            [r#"ALTER TABLE "public"."pets" DROP COLUMN "note""#]
+        );
+        let serving = table(
+            "table: { schema: public, name: pets }\nselect_permissions:\n  - role: owner\n    permission: { columns: [id, note], filter: {} }\n",
+        );
+        let refused = drop_plan(&[dropping], &there, &counts, &[serving]).unwrap_err();
+        assert!(
+            refused[0].contains("still reads column `note`"),
+            "{refused:?}"
+        );
     }
 
     #[test]
