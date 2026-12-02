@@ -599,6 +599,10 @@ describe('ApprovalsScreen, stepping through the inbox', () => {
     );
     await screen.findByTestId('approvals-inspector');
     await waitFor(() => expect(screen.getByTestId('approvals-inspector').textContent).toContain('"price": 100'));
+    // The keys step through the inbox as it is listed: the inspector can
+    // open from the address before the list has arrived, so wait for the
+    // list, not only the open call.
+    await waitFor(() => within(inboxNow()).getByText('300'));
     fireEvent.keyDown(window, { key: 'k' });
     expect(where()).toBe('?request=first');
     fireEvent.keyDown(window, { key: 'j' });
