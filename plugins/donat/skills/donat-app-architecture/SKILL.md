@@ -45,6 +45,12 @@ tools.
   drop only once they agree. The release that drops a column must name it
   nowhere else; if the release being served still does, the drop waits and
   is made once the new release is served — nothing to do but say so.
+- A type is changed by writing the new type in the table's document: a
+  widening (`integer` → `bigint`, `varchar(20)` → `text`, more digits in a
+  `numeric`) is applied; a narrowing is refused — add a column of the new
+  type `renamed_from` the old one instead. `required: true` on a column that
+  has empty rows is refused with their count: fill them first, then publish
+  again.
 - `config_drop_table` drops a table the configuration created, the same
   way: `confirm` is its row count, and every relationship or grant naming
   it goes first. A table the database already had (tracked with

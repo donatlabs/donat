@@ -234,13 +234,13 @@ fn a_change_that_is_not_additive_is_refused_with_the_reason() {
     let s = deployment("config_schema_refused");
     let owner = person("ann", "owner");
     // pets exists in the database with an integer id; declaring it owned with
-    // a bigint id asks for a type change.
+    // a smallint id narrows it, which could lose values.
     answered(call(
         &s,
         &owner,
         "config_write_document",
         json!({ "path": "databases/default/tables/public_pets.yaml",
-                "content": "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\n  - { name: name, type: text, required: true }\n  - { name: owner, type: text, required: true }\n" }),
+                "content": "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: smallint }\n  - { name: name, type: text, required: true }\n  - { name: owner, type: text, required: true }\n" }),
     ));
     answered(call(
         &s,
@@ -255,7 +255,7 @@ fn a_change_that_is_not_additive_is_refused_with_the_reason() {
     assert_eq!(refused["state"], json!("refused"));
     let outcome = refused["outcome"].as_str().unwrap();
     assert!(
-        outcome.contains("column `id` is integer in the database and declared bigint"),
+        outcome.contains("column `id` is integer in the database and declared smallint"),
         "{outcome}"
     );
     assert_eq!(
@@ -745,4 +745,106 @@ fn a_table_the_configuration_made_is_dropped_confirmed_and_one_it_did_not_never(
         "{refused}"
     );
     assert!(table_exists(&s, "ledger"));
+}
+
+#[test]
+fn a_type_is_widened_and_a_column_made_required_once_every_row_has_a_value() {
+    let s = deployment("config_schema_widen");
+    let owner = person("ann", "owner");
+    answered(call(
+        &s,
+        &owner,
+        "config_create_table",
+        json!({
+            "source": "default", "schema": "public", "name": "parcels",
+            "columns": [
+                { "name": "id", "type": "bigint", "generated": "identity" },
+                { "name": "grams", "type": "integer" },
+                { "name": "label", "type": "varchar(10)" }
+            ],
+            "primary_key": ["id"]
+        }),
+    ));
+    assert_eq!(publish_and_apply(&s, &owner)["current"], json!(true));
+    db(&s)
+        .batch_execute("INSERT INTO public.parcels (grams, label) VALUES (5, 'a'), (7, NULL)")
+        .unwrap();
+
+    let file = "databases/default/tables/public_parcels.yaml";
+    let read = answered(call(
+        &s,
+        &owner,
+        "config_read_document",
+        json!({ "path": file }),
+    ));
+    let widened = read["content"]
+        .as_str()
+        .unwrap()
+        .replace("type: integer", "type: bigint")
+        .replace("type: varchar(10)\n", "type: text\n  required: true\n");
+    assert!(widened.contains("required: true"), "{widened}");
+    answered(call(
+        &s,
+        &owner,
+        "config_write_document",
+        json!({ "path": file, "content": widened }),
+    ));
+    // A row without a label: refused, saying how many, nothing changed.
+    let refused = publish_and_apply(&s, &owner);
+    assert_eq!(refused["state"], json!("refused"), "{refused}");
+    assert!(
+        refused["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("1 rows of parcels have no value in label"),
+        "{refused}"
+    );
+    assert!(columns_of(&s, "parcels").contains(&("grams".into(), "integer".into(), "YES".into())));
+
+    // Given one, the same draft is applied: wider types, a required label.
+    db(&s)
+        .batch_execute("UPDATE public.parcels SET label = 'b' WHERE label IS NULL")
+        .unwrap();
+    let applied = publish_and_apply(&s, &owner);
+    assert_eq!(applied["current"], json!(true), "{applied}");
+    let columns = columns_of(&s, "parcels");
+    assert!(
+        columns.contains(&("grams".into(), "bigint".into(), "YES".into())),
+        "{columns:?}"
+    );
+    assert!(
+        columns.contains(&("label".into(), "text".into(), "NO".into())),
+        "{columns:?}"
+    );
+
+    // Narrowing back is refused, saying what to do instead.
+    let read = answered(call(
+        &s,
+        &owner,
+        "config_read_document",
+        json!({ "path": file }),
+    ));
+    let narrowed = read["content"].as_str().unwrap().replace(
+        "name: grams\n  type: bigint",
+        "name: grams\n  type: integer",
+    );
+    assert!(
+        narrowed.contains("name: grams\n  type: integer"),
+        "{narrowed}"
+    );
+    answered(call(
+        &s,
+        &owner,
+        "config_write_document",
+        json!({ "path": file, "content": narrowed }),
+    ));
+    let refused = publish_and_apply(&s, &owner);
+    assert_eq!(refused["state"], json!("refused"), "{refused}");
+    assert!(
+        refused["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("renamed_from"),
+        "{refused}"
+    );
 }

@@ -322,8 +322,18 @@ projects that already have them.
    statement that locks the table, counts again and reads the mark again,
    and drops only if nothing changed since the count (otherwise SQLSTATE
    `DN001`: the release is refused, or a waiting drop kept and said). `DROP
-   TABLE` without `CASCADE`: a foreign key from another table refuses it. *Not yet:* type changes, data
-   changes, the scratch check. Formerly not yet: `checks`, renames,
+   TABLE` without `CASCADE`: a foreign key from another table refuses it. *Widened types and required
+   columns (built after table drops):* a column whose declared type holds
+   every value its type in the database may hold is altered (`smallint` →
+   `integer` → `bigint`, an integer → `numeric`, `varchar(n)` → a longer
+   `varchar` or `text`, `numeric(p,s)` → more digits before the point or an
+   unbounded `numeric`); any other type change — a narrowing — is refused
+   with what to do instead (a new column `renamed_from` the old one). A
+   column declared required that may be empty in the database is made
+   required in one statement that counts the rows without a value and
+   refuses, with the count (SQLSTATE `DN002`), unless there are none. A
+   refusal now quotes the database's own message. *Not yet:* data changes,
+   the scratch check. Formerly not yet: `checks`, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or
    columns that the serving release does not read. Every check that does not
