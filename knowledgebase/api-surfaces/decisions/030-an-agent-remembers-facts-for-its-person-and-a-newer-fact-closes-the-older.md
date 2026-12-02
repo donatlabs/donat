@@ -48,7 +48,9 @@ may keep the other.
   running an agent for an owner found 90 days too short for what the agent
   learns about customers and suppliers, and the only way out was a manual
   dump into knowledge. Ten years, not "never": a bound keeps the sweep and the
-  promise to the person meaningful.) `donat memory forget --subject` erases a person's facts,
+  promise to the person meaningful. Shortening it brings forward the expiry of
+what is already kept, on the sweep's next pass; lengthening it applies to what
+is written from then on.) `donat memory forget --subject` erases a person's facts,
   and tenant export and erase include `donat.agent_fact` by name.
 - `store_problem` requires both engine tables. A database migrated before
   this one is told to run `donat migrate`.

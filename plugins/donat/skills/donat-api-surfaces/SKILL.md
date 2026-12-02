@@ -480,7 +480,9 @@ What the block means, none of which you declare:
 - **It expires** `retention_days` after it was last stored — ninety when the
   block leaves it out, at most 3650 (ten years). "Keep what the agent learns
   for two years" is `retention_days: 730` in `context.store_query`; the tool
-  descriptions tell the agent the number. There is no "never": a person's
+  descriptions tell the agent the number. Lowering it shortens what is
+  already kept, from the sweep's next pass (at boot, then hourly); raising it
+  lengthens only what is stored from then on. There is no "never": a person's
   memory that outlives them is what `donat memory dump` turns into reviewed
   knowledge instead. The other ceilings (200 pairs per person) are the
   engine's.

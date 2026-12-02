@@ -211,7 +211,10 @@ impl StoreConfig {
             read_statement: read_statement(gate.as_ref()),
             remember_fact_statement: super::facts::remember_statement(gate.as_ref()),
             recall_facts_statement: super::facts::recall_statement(gate.as_ref()),
-            retention_days: i32::try_from(store.retention_days).unwrap_or(i32::MAX),
+            // `validate_context` holds it to 1..=3650 at load.
+            retention_days: i32::try_from(store.retention_days).map_err(|_| {
+                "context.store_query.retention_days must be from 1 to 3650".to_string()
+            })?,
         }))
     }
 
@@ -1087,6 +1090,40 @@ where id in (
     limit $1
 )";
 
+/// Bring forward every expiry later than `days` after the row was written:
+/// a stored pair from when it was last stored, a fact from when it was
+/// remembered. Rows that then expired are what the sweep removes next.
+pub(crate) async fn shorten_to(
+    client: &impl tokio_postgres::GenericClient,
+    days: i32,
+) -> Result<u64, tokio_postgres::Error> {
+    let pairs = client
+        .execute(
+            "update donat.stored_query \
+             set expires_at = stored_at + make_interval(days => $1::int) \
+             where expires_at > stored_at + make_interval(days => $1::int)",
+            &[&days],
+        )
+        .await?;
+    let present: bool = client
+        .query_one("select to_regclass('donat.agent_fact') is not null", &[])
+        .await?
+        .get(0);
+    let facts = if present {
+        client
+            .execute(
+                "update donat.agent_fact \
+                 set expires_at = valid_at + make_interval(days => $1::int) \
+                 where expires_at > valid_at + make_interval(days => $1::int)",
+                &[&days],
+            )
+            .await?
+    } else {
+        0
+    };
+    Ok(pairs + facts)
+}
+
 /// One pass: batches until one is short, or until the deployment is
 /// stopping. Returns how many rows it removed.
 async fn sweep(state: &SharedState, shutdown: &CancellationToken) -> Result<u64, String> {
@@ -1100,6 +1137,13 @@ async fn sweep(state: &SharedState, shutdown: &CancellationToken) -> Result<u64,
         .get()
         .await
         .map_err(|error| error.to_string())?;
+    // A deployment that shortened `retention_days` keeps no memory longer
+    // than it now says: what was written under the longer period expires as
+    // if written under this one. A longer period lengthens only what is
+    // written from now on.
+    shorten_to(&**client, store.retention_days)
+        .await
+        .map_err(database_error)?;
     let pairs = remove_expired(&**client, || shutdown.is_cancelled())
         .await
         .map_err(database_error)?;
