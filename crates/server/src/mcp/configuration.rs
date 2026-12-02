@@ -38,8 +38,9 @@ pub(crate) const ADD_SOURCE: &str = "config_add_source";
 pub(crate) const TABLES: &str = "config_tables";
 pub(crate) const RENAME_COLUMN: &str = "config_rename_column";
 pub(crate) const DROP_COLUMN: &str = "config_drop_column";
+pub(crate) const DROP_TABLE: &str = "config_drop_table";
 
-const NAMES: [&str; 22] = [
+const NAMES: [&str; 23] = [
     LIST,
     READ,
     WRITE,
@@ -62,6 +63,7 @@ const NAMES: [&str; 22] = [
     TABLES,
     RENAME_COLUMN,
     DROP_COLUMN,
+    DROP_TABLE,
 ];
 
 /// The tools, for a role the current release names as an editor; none for
@@ -347,7 +349,7 @@ fn column_change_defs() -> Vec<Json> {
             "name": DROP_COLUMN,
             "title": "Drop a column",
             "annotations": annotations("Drop a column", true),
-            "description": "Drop a column of a table the configuration created, in the draft, destroying its values. `confirm` is how many values it destroys: publish with your best count and the applier refuses with the real number if it differs — say that number to the person, and drop only once they agree. A column the release being served still reads is refused: publish a release without it first. Returns {\"edits\": [...]}.",
+            "description": "Drop a column of a table the configuration created, in the draft, destroying its values. `confirm` is how many values it destroys: publish with your best count and the applier refuses with the real number if it differs — say that number to the person, and drop only once they agree. The release that drops it must name it nowhere else; if the release being served still does, the column goes once the new release is served. Returns {\"edits\": [...]}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -356,6 +358,22 @@ fn column_change_defs() -> Vec<Json> {
                     "confirm": { "type": "integer", "minimum": 0, "description": "The number of values it destroys." }
                 },
                 "required": ["source", "table", "column", "confirm"],
+                "additionalProperties": false
+            },
+        }),
+        json!({
+            "name": DROP_TABLE,
+            "title": "Drop a table",
+            "annotations": annotations("Drop a table", true),
+            "description": "Drop a table the configuration created, in the draft, destroying its rows: it leaves the source's tables and `drop_tables` names it. `confirm` is how many rows it destroys: publish with your best count and the applier refuses with the real number if it differs — say that number to the person, and drop only once they agree. Take out every relationship and grant that names it first; a table the database had before the configuration is never dropped. If the release being served still names it, the table goes once the new release is served. Returns {\"edits\": [...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "table": { "type": "string", "description": "`schema.name`, or `name` in public." },
+                    "confirm": { "type": "integer", "minimum": 0, "description": "The number of rows it destroys." }
+                },
+                "required": ["source", "table", "confirm"],
                 "additionalProperties": false
             },
         }),
@@ -784,6 +802,19 @@ async fn answer(
                 .ok_or("'confirm' must be the number of values the column holds")?;
             edit(url, session, |documents| {
                 verbs::drop_column(documents, source, table, column, confirm)
+            })
+            .await
+        }
+        DROP_TABLE => {
+            let args = tool_arguments(params, &["source", "table", "confirm"])?;
+            let (source, table) = (text(&args, "source")?, text(&args, "table")?);
+            let confirm = args
+                .get("confirm")
+                .and_then(Json::as_i64)
+                .filter(|n| *n >= 0)
+                .ok_or("'confirm' must be the number of rows the table holds")?;
+            edit(url, session, |documents| {
+                verbs::drop_table(documents, source, table, confirm)
             })
             .await
         }

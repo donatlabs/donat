@@ -232,6 +232,7 @@ pub fn plan(
                 }
                 steps.push(format!("CREATE SCHEMA IF NOT EXISTS {}", ident(&schema)));
                 steps.push(format!("CREATE TABLE {table_sql} ({})", body.join(", ")));
+                steps.push(format!("COMMENT ON TABLE {table_sql} IS '{OWNED_MARK}'"));
             }
             Some(existing) => {
                 for (column, sql) in &definitions {
@@ -488,11 +489,18 @@ pub fn drop_plan(
                 ));
                 continue;
             }
-            steps.push(format!(
-                "ALTER TABLE {}.{} DROP COLUMN {}",
-                ident(&schema),
-                ident(&name),
-                ident(column)
+            steps.push(guarded_drop(
+                &schema,
+                &name,
+                &format!("count({})", ident(column)),
+                values,
+                None,
+                &format!(
+                    "ALTER TABLE {}.{} DROP COLUMN {}",
+                    ident(&schema),
+                    ident(&name),
+                    ident(column)
+                ),
             ));
         }
     }
@@ -774,7 +782,118 @@ fn after_commit(step: &str) -> bool {
 
 /// Whether a step destroys data: run last, after the release is checked.
 pub fn destroys(step: &str) -> bool {
-    step.contains(" DROP COLUMN ")
+    step.starts_with(GUARDED)
+}
+
+/// How a destructive step starts: one statement that locks the table, counts
+/// again what the editor confirmed, and drops only if it is still that — so
+/// nothing written between the count and the drop is destroyed unconfirmed.
+const GUARDED: &str = "DO $donat$ BEGIN LOCK TABLE ";
+
+/// The SQLSTATE a guarded drop raises when the table changed since it was
+/// counted: the release is refused (or, finishing a drop, the table kept).
+pub const CHANGED_SINCE_COUNTED: &str = "DN001";
+
+/// A drop that holds only if `measure` of `schema.name` is still `expected`
+/// (and, for a table, it still carries `mark`), checked under an exclusive
+/// lock in the statement that drops.
+fn guarded_drop(
+    schema: &str,
+    name: &str,
+    measure: &str,
+    expected: i64,
+    mark: Option<&str>,
+    drop: &str,
+) -> String {
+    let table = format!("{}.{}", ident(schema), ident(name));
+    let marked = match mark {
+        Some(mark) => format!(
+            " OR coalesce(obj_description('{table}'::regclass, 'pg_class'), '') <> '{mark}'"
+        ),
+        None => String::new(),
+    };
+    format!(
+        "{GUARDED}{table} IN ACCESS EXCLUSIVE MODE; \
+         IF (SELECT {measure} FROM {table}) <> {expected}{marked} THEN \
+         RAISE EXCEPTION USING ERRCODE = '{CHANGED_SINCE_COUNTED}', MESSAGE = '{name} changed since it was counted; confirm again'; \
+         END IF; {drop}; END $donat$"
+    )
+}
+
+/// What the applier writes on a table it made (`COMMENT ON TABLE`): the only
+/// tables a release may drop.
+pub const OWNED_MARK: &str = "donat: made by the configuration";
+
+/// A table as the metadata spells it, serialized: how a release names one.
+fn table_named(schema: &str, name: &str) -> String {
+    serde_json::to_string(&serde_json::json!({ "schema": schema, "name": name }))
+        .unwrap_or_default()
+}
+
+/// The tables a release drops: each made by the configuration, named
+/// nowhere in the release, holding the confirmed number of rows — and
+/// dropped once the release being served names it no more (`serving`),
+/// meanwhile said in a note. `owned` is whether the database carries the
+/// applier's mark on it, `rows` how many rows it holds; a table not in
+/// `rows` is not there (dropped already).
+pub fn table_drop_plan(
+    drops: &[donat_metadata::DroppedTable],
+    rows: &HashMap<(String, String), (bool, i64)>,
+    serving: Option<&str>,
+    publishing: &str,
+) -> Result<(Vec<String>, Vec<String>), Vec<String>> {
+    let mut steps = Vec::new();
+    let mut notes = Vec::new();
+    let mut refusals = Vec::new();
+    for dropped in drops {
+        let (schema, name) = (&dropped.schema, &dropped.name);
+        if !is_name(schema) || !is_name(name) {
+            refusals.push(format!(
+                "`{schema}.{name}` is not a table name the configuration drops"
+            ));
+            continue;
+        }
+        if publishing.contains(&table_named(schema, name)) {
+            refusals.push(format!(
+                "the release names table `{schema}.{name}`, which it drops; take it out of the tables and every relationship that names it"
+            ));
+            continue;
+        }
+        let Some(&(owned, held)) = rows.get(&(schema.clone(), name.clone())) else {
+            continue;
+        };
+        if !owned {
+            refusals.push(format!(
+                "`{schema}.{name}` was not made by the configuration, so no release drops it"
+            ));
+            continue;
+        }
+        if held != dropped.confirm {
+            refusals.push(format!(
+                "dropping table `{schema}.{name}` destroys {held} rows; to drop it, confirm {held}"
+            ));
+            continue;
+        }
+        if serving.is_some_and(|serving| serving.contains(&table_named(schema, name))) {
+            notes.push(format!(
+                "table `{schema}.{name}` is dropped once this release is served — the release being served still names it"
+            ));
+            continue;
+        }
+        steps.push(guarded_drop(
+            schema,
+            name,
+            "count(*)",
+            held,
+            Some(OWNED_MARK),
+            &format!("DROP TABLE {}.{}", ident(schema), ident(name)),
+        ));
+    }
+    if refusals.is_empty() {
+        Ok((steps, notes))
+    } else {
+        Err(refusals)
+    }
 }
 
 /// A release's metadata as the text the drop rule searches: every name it
@@ -782,6 +901,7 @@ pub fn destroys(step: &str) -> bool {
 pub fn names_used(metadata: &donat_metadata::Metadata) -> String {
     let mut metadata = metadata.clone();
     for source in &mut metadata.sources {
+        source.drop_tables.clear();
         for table in &mut source.tables {
             table.drop_columns.clear();
             for column in &mut table.columns {
@@ -789,7 +909,72 @@ pub fn names_used(metadata: &donat_metadata::Metadata) -> String {
             }
         }
     }
-    serde_json::to_string(&metadata).unwrap_or_default()
+    let value = serde_json::to_value(&metadata).unwrap_or_default();
+    // Every table the release refers to, however it spells it (`notes`,
+    // `public.notes`, `[public, notes]`, `{schema, name}`), said again in one
+    // spelling — what a table drop searches for.
+    let mut tables = std::collections::BTreeSet::new();
+    tables_referred(&value, &mut tables);
+    let mut text = value.to_string();
+    for (schema, name) in tables {
+        text.push('\n');
+        text.push_str(&table_named(&schema, &name));
+    }
+    text
+}
+
+/// Collect the tables a metadata value names under a `table` or
+/// `remote_table` key.
+fn tables_referred(
+    value: &serde_json::Value,
+    out: &mut std::collections::BTreeSet<(String, String)>,
+) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                if key == "table" || key == "remote_table" {
+                    let named = match inner {
+                        Value::String(text) => Some(match text.split_once('.') {
+                            Some((schema, name)) => (schema.to_string(), name.to_string()),
+                            None => ("public".to_string(), text.clone()),
+                        }),
+                        Value::Array(parts) if parts.len() == 2 => {
+                            match (parts[0].as_str(), parts[1].as_str()) {
+                                (Some(schema), Some(name)) => {
+                                    Some((schema.to_string(), name.to_string()))
+                                }
+                                _ => None,
+                            }
+                        }
+                        Value::Object(table) => {
+                            table.get("name").and_then(Value::as_str).map(|name| {
+                                (
+                                    table
+                                        .get("schema")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("public")
+                                        .to_string(),
+                                    name.to_string(),
+                                )
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(named) = named {
+                        out.insert(named);
+                    }
+                }
+                tables_referred(inner, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                tables_referred(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The schema-qualified name of the index an index step builds.
@@ -849,6 +1034,74 @@ fn is_passing(error: &tokio_postgres::Error) -> bool {
 /// Read what the database holds of the owned tables and plan, changing
 /// nothing: `Done` carries the statements [`execute`] runs.
 pub async fn plan_for(
+    database_url: &str,
+    source: &donat_metadata::Source,
+    serving: Option<&str>,
+    publishing: &str,
+) -> anyhow::Result<Applied> {
+    let tables = source.tables.as_slice();
+    // The tables the release drops: whether each is there, made by the
+    // configuration, and how many rows it holds.
+    let (mut table_steps, mut table_notes) = (Vec::new(), Vec::new());
+    let mut table_refusals = Vec::new();
+    if !source.drop_tables.is_empty() {
+        let client = super::db::connect(database_url).await?;
+        let mut rows = HashMap::new();
+        for dropped in &source.drop_tables {
+            if !is_name(&dropped.schema) || !is_name(&dropped.name) {
+                continue;
+            }
+            let found = client
+                .query_opt(
+                    "SELECT coalesce(obj_description(c.oid, 'pg_class'), '') = $3
+                       FROM pg_catalog.pg_class c
+                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                      WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')",
+                    &[&dropped.schema, &dropped.name, &OWNED_MARK],
+                )
+                .await?;
+            let Some(found) = found else { continue };
+            let held: i64 = client
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM {}.{}",
+                        ident(&dropped.schema),
+                        ident(&dropped.name)
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            rows.insert(
+                (dropped.schema.clone(), dropped.name.clone()),
+                (found.get::<_, bool>(0), held),
+            );
+        }
+        match table_drop_plan(&source.drop_tables, &rows, serving, publishing) {
+            Ok((steps, notes)) => (table_steps, table_notes) = (steps, notes),
+            Err(refusals) => table_refusals = refusals,
+        }
+    }
+    let planned = plan_tables(database_url, tables, serving, publishing).await?;
+    Ok(match planned {
+        Applied::Done { .. } if !table_refusals.is_empty() => Applied::Refused(table_refusals),
+        Applied::Done {
+            mut steps,
+            mut notes,
+        } => {
+            steps.extend(table_steps);
+            notes.extend(table_notes);
+            Applied::Done { steps, notes }
+        }
+        Applied::Refused(mut found) => {
+            found.extend(table_refusals);
+            Applied::Refused(found)
+        }
+        other => other,
+    })
+}
+
+async fn plan_tables(
     database_url: &str,
     tables: &[TableEntry],
     serving: Option<&str>,
@@ -1005,6 +1258,17 @@ pub async fn plan_for(
     })
 }
 
+/// A step as a person reads it: a guarded drop by the drop it makes.
+pub fn shown(step: &str) -> &str {
+    if destroys(step) {
+        step.rsplit_once("END IF; ")
+            .and_then(|(_, rest)| rest.strip_suffix("; END $donat$"))
+            .unwrap_or(step)
+    } else {
+        step
+    }
+}
+
 /// Run planned statements in one transaction: all of them, or none.
 pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<Applied> {
     if steps.is_empty() {
@@ -1023,9 +1287,9 @@ pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<App
     for step in &in_transaction {
         if let Err(error) = transaction.batch_execute(step).await {
             return Ok(if is_passing(&error) {
-                Applied::Retry(format!("`{step}`: {error}"))
+                Applied::Retry(format!("`{}`: {error}", shown(step)))
             } else {
-                Applied::Refused(vec![format!("`{step}` failed: {error}")])
+                Applied::Refused(vec![format!("`{}` failed: {error}", shown(step))])
             });
         }
     }
@@ -1085,9 +1349,14 @@ pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<App
         match outcome {
             Ok(()) => done.push(step.clone()),
             Err(error) if is_passing(&error) => {
-                return Ok(Applied::Retry(format!("`{step}`: {error}")));
+                return Ok(Applied::Retry(format!("`{}`: {error}", shown(step))));
             }
-            Err(error) => return Ok(Applied::Refused(vec![format!("`{step}` failed: {error}")])),
+            Err(error) => {
+                return Ok(Applied::Refused(vec![format!(
+                    "`{}` failed: {error}",
+                    shown(step)
+                )]));
+            }
         }
     }
     Ok(Applied::Done { steps: done, notes })
@@ -1133,6 +1402,7 @@ primary_key: [id]
             [
                 r#"CREATE SCHEMA IF NOT EXISTS "public""#,
                 r#"CREATE TABLE "public"."pets" ("id" bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL, "name" text NOT NULL, "price" numeric(10,2) DEFAULT 0, "born" timestamp with time zone DEFAULT now(), PRIMARY KEY ("id"))"#,
+                r#"COMMENT ON TABLE "public"."pets" IS 'donat: made by the configuration'"#,
             ]
         );
     }
@@ -1406,6 +1676,66 @@ indexes:
     }
 
     #[test]
+    fn a_table_is_dropped_only_made_here_confirmed_and_named_nowhere() {
+        let drops: Vec<donat_metadata::DroppedTable> =
+            serde_yaml::from_str("- { name: notes, confirm: 2 }\n").unwrap();
+        let rows =
+            |owned, held| HashMap::from([(("public".into(), "notes".into()), (owned, held))]);
+        let (steps, notes) = table_drop_plan(&drops, &rows(true, 2), None, "{}").unwrap();
+        assert!(notes.is_empty());
+        // Counted again, and the mark read again, under the lock that drops.
+        assert!(destroys(&steps[0]));
+        assert_eq!(shown(&steps[0]), r#"DROP TABLE "public"."notes""#);
+        assert!(
+            steps[0].contains(r#"IF (SELECT count(*) FROM "public"."notes") <> 2 OR"#),
+            "{}",
+            steps[0]
+        );
+        assert!(
+            steps[0].contains("'donat: made by the configuration'"),
+            "{}",
+            steps[0]
+        );
+        // A table named in any spelling the metadata allows is named.
+        let mut metadata: donat_metadata::Metadata = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "sources": [{ "name": "default", "kind": "postgres", "configuration": {},
+                          "tables": [{ "table": "notes" }] }]
+        }))
+        .unwrap();
+        assert!(table_drop_plan(&drops, &rows(true, 2), None, &names_used(&metadata)).is_err());
+        metadata.sources[0].tables.clear();
+        assert!(table_drop_plan(&drops, &rows(true, 2), None, &names_used(&metadata)).is_ok());
+        let refused = table_drop_plan(&drops, &rows(true, 5), None, "{}").unwrap_err();
+        assert!(
+            refused[0].contains("destroys 5 rows; to drop it, confirm 5"),
+            "{refused:?}"
+        );
+        let refused = table_drop_plan(&drops, &rows(false, 2), None, "{}").unwrap_err();
+        assert!(
+            refused[0].contains("was not made by the configuration"),
+            "{refused:?}"
+        );
+        let named = r#"{"remote_table":{"schema":"public","name":"notes"}}"#;
+        let refused = table_drop_plan(&drops, &rows(true, 2), None, named).unwrap_err();
+        assert!(
+            refused[0].contains("the release names table"),
+            "{refused:?}"
+        );
+        let (steps, notes) = table_drop_plan(&drops, &rows(true, 2), Some(named), "{}").unwrap();
+        assert!(steps.is_empty());
+        assert!(
+            notes[0].contains("dropped once this release is served"),
+            "{notes:?}"
+        );
+        // Gone already: nothing to do.
+        assert_eq!(
+            table_drop_plan(&drops, &HashMap::new(), None, "{}").unwrap(),
+            (vec![], vec![])
+        );
+    }
+
+    #[test]
     fn a_column_is_dropped_only_confirmed_and_once_nothing_served_names_it() {
         let dropping = table(
             "table: { schema: public, name: pets }\ncolumns:\n  - { name: id, type: bigint }\ndrop_columns:\n  - { name: note, confirm: 2 }\n",
@@ -1423,12 +1753,17 @@ indexes:
             "{refused:?}"
         );
         let counts = HashMap::from([(("public".into(), "pets".into(), "note".into()), 2)]);
+        let (steps, notes) =
+            drop_plan(std::slice::from_ref(&dropping), &there, &counts, None, "{}").unwrap();
+        assert!(notes.is_empty());
         assert_eq!(
-            drop_plan(std::slice::from_ref(&dropping), &there, &counts, None, "{}").unwrap(),
-            (
-                vec![r#"ALTER TABLE "public"."pets" DROP COLUMN "note""#.to_string()],
-                vec![]
-            )
+            shown(&steps[0]),
+            r#"ALTER TABLE "public"."pets" DROP COLUMN "note""#
+        );
+        assert!(
+            steps[0].contains(r#"IF (SELECT count("note") FROM "public"."pets") <> 2 THEN"#),
+            "{}",
+            steps[0]
         );
         // Named by the release being served: kept for now, and said.
         let (steps, notes) = drop_plan(

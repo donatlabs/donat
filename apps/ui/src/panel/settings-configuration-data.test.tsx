@@ -105,4 +105,44 @@ describe('DatabasesCard', () => {
     });
     expect(changed).toHaveBeenCalled();
   });
+
+  it('drops a table it created, asking for the rows it destroys, and never a tracked one', async () => {
+    const { sent } = stubMcp({
+      tools: ['config_tables', 'config_drop_table'],
+      calls: {
+        config_tables: () =>
+          ok({
+            sources: [
+              {
+                source: 'default',
+                tables: [
+                  { table: 'public.notes', owned: true, columns: ['id', 'body'] },
+                  { table: 'public.ledger', owned: false, columns: [] },
+                ],
+              },
+            ],
+          }),
+        config_drop_table: () => ok({ edits: [] }),
+      },
+    });
+    const changed = vi.fn();
+    renderAgent(<DatabasesCard changed={0} onChanged={changed} />, '/settings/configuration');
+    const card = await screen.findByTestId('configuration-databases');
+    await within(card).findByTestId('table-default-public.notes');
+    expect(within(card).queryByRole('button', { name: 'Drop public.ledger' })).toBeNull();
+    fireEvent.click(within(card).getByRole('button', { name: 'Drop public.notes' }));
+    const dialog = await screen.findByTestId('configuration-drop-table');
+    fireEvent.change(within(dialog).getByLabelText('Rows it holds'), { target: { value: '3' } });
+    fireEvent.change(within(dialog).getByRole('textbox', { name: /To confirm, type/ }), {
+      target: { value: 'public.notes' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Drop public.notes' }));
+    await waitFor(() => expect(callsOf(sent, 'config_drop_table')).toHaveLength(1));
+    expect(callsOf(sent, 'config_drop_table')[0].arguments).toEqual({
+      source: 'default',
+      table: 'public.notes',
+      confirm: 3,
+    });
+    expect(changed).toHaveBeenCalled();
+  });
 });

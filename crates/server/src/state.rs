@@ -3415,6 +3415,7 @@ pub fn ensure_default_source(metadata: &mut Metadata) {
             .expect("static source configuration"),
             tables: vec![],
             functions: vec![],
+            drop_tables: vec![],
         });
     }
 }

@@ -596,3 +596,153 @@ fn checks_renames_and_confirmed_drops_change_a_table_safely() {
         "{refused}"
     );
 }
+
+fn table_exists(s: &Running, table: &str) -> bool {
+    db(s)
+        .query_one(
+            "SELECT to_regclass($1) IS NOT NULL",
+            &[&format!("public.{table}")],
+        )
+        .unwrap()
+        .get(0)
+}
+
+#[test]
+fn a_table_the_configuration_made_is_dropped_confirmed_and_one_it_did_not_never() {
+    let s = deployment("config_schema_drop_table");
+    let owner = person("ann", "owner");
+    answered(call(
+        &s,
+        &owner,
+        "config_create_table",
+        json!({
+            "source": "default", "schema": "public", "name": "notes",
+            "columns": [
+                { "name": "id", "type": "bigint", "generated": "identity" },
+                { "name": "body", "type": "text" }
+            ],
+            "primary_key": ["id"]
+        }),
+    ));
+    assert_eq!(publish_and_apply(&s, &owner)["current"], json!(true));
+    db(&s)
+        .batch_execute("INSERT INTO public.notes (body) VALUES ('a'), ('b'), ('c')")
+        .unwrap();
+
+    // The wrong count: refused with the right one, nothing dropped.
+    answered(call(
+        &s,
+        &owner,
+        "config_drop_table",
+        json!({ "source": "default", "table": "notes", "confirm": 2 }),
+    ));
+    let refused = publish_and_apply(&s, &owner);
+    assert_eq!(refused["state"], json!("refused"), "{refused}");
+    assert!(
+        refused["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("destroys 3 rows; to drop it, confirm 3"),
+        "{refused}"
+    );
+    assert!(table_exists(&s, "notes"));
+
+    // Confirmed: the release that drops it is applied; the release being
+    // served still names the table, so it goes once that one is not served.
+    answered(call(
+        &s,
+        &owner,
+        "config_drop_table",
+        json!({ "source": "default", "table": "notes", "confirm": 3 }),
+    ));
+    let applied = publish_and_apply(&s, &owner);
+    assert_eq!(applied["current"], json!(true), "{applied}");
+    assert!(
+        applied["outcome"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("dropped once this release is served"),
+        "{applied}"
+    );
+    assert!(table_exists(&s, "notes"));
+    apply(&s);
+    assert!(!table_exists(&s, "notes"));
+
+    // A table the database had before the configuration: tracked, never
+    // dropped from here.
+    db(&s)
+        .batch_execute("CREATE TABLE public.ledger (id integer PRIMARY KEY)")
+        .unwrap();
+    answered(call(
+        &s,
+        &owner,
+        "config_add_table",
+        json!({ "source": "default", "schema": "public", "name": "ledger" }),
+    ));
+    let result = call(
+        &s,
+        &owner,
+        "config_drop_table",
+        json!({ "source": "default", "table": "ledger", "confirm": 0 }),
+    );
+    assert_eq!(result["isError"], json!(true), "{result}");
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("only tables it made"),
+        "{result}"
+    );
+    // Nor by writing drop_tables by hand: the database's table carries no
+    // mark of the configuration.
+    let databases = answered(call(
+        &s,
+        &owner,
+        "config_read_document",
+        json!({ "path": "databases/databases.yaml" }),
+    ));
+    let content = databases["content"]
+        .as_str()
+        .unwrap()
+        .replace(
+            "  - schema: public\n    name: notes\n    confirm: 3\n",
+            "  - schema: public\n    name: notes\n    confirm: 3\n  - schema: public\n    name: ledger\n    confirm: 0\n",
+        );
+    assert!(content.contains("ledger"), "{content}");
+    answered(call(
+        &s,
+        &owner,
+        "config_write_document",
+        json!({ "path": "databases/databases.yaml", "content": content }),
+    ));
+    let tables = answered(call(
+        &s,
+        &owner,
+        "config_read_document",
+        json!({ "path": "databases/default/tables/tables.yaml" }),
+    ));
+    let without = tables["content"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("ledger"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    answered(call(
+        &s,
+        &owner,
+        "config_write_document",
+        json!({ "path": "databases/default/tables/tables.yaml", "content": without }),
+    ));
+    let refused = publish_and_apply(&s, &owner);
+    assert_eq!(refused["state"], json!("refused"), "{refused}");
+    assert!(
+        refused["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("was not made by the configuration"),
+        "{refused}"
+    );
+    assert!(table_exists(&s, "ledger"));
+}

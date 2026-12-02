@@ -893,6 +893,7 @@ fn default_metadata_with_configuration(
             configuration,
             tables: vec![],
             functions: vec![],
+            drop_tables: vec![],
         }],
         inherited_roles: vec![],
         query_collections: vec![],

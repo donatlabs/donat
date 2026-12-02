@@ -308,8 +308,22 @@ projects that already have them.
    validated, and renamed values copied, after the publication's
    transaction, so the table stays served; a check rows break is taken off
    again and the release refused. Values written to the old column between
-   the copy and the swap are not copied. *Not yet:* table drops, type changes, data changes,
-   the scratch check. Formerly not yet: `checks`, renames,
+   the copy and the swap are not copied. *Table drops (built after 4c):*
+   `drop_tables: [{schema, name, confirm}]` on a source in `databases.yaml`,
+   written by `config_drop_table` (the table leaves the source's tables, its
+   file deleted). The applier marks every table it creates (`COMMENT ON
+   TABLE … 'donat: made by the configuration'`) and drops only a marked
+   table — one made before the mark existed, or one migrations made and the
+   configuration later declared columns for, is never dropped from here —
+   only when its row count matches the confirm and the release names it
+   nowhere, in any spelling (`notes`, `public.notes`, `[public, notes]`,
+   `{schema, name}`); while the release being served still names it, the
+   drop waits as a column's does. Every drop, of a column or a table, is one
+   statement that locks the table, counts again and reads the mark again,
+   and drops only if nothing changed since the count (otherwise SQLSTATE
+   `DN001`: the release is refused, or a waiting drop kept and said). `DROP
+   TABLE` without `CASCADE`: a foreign key from another table refuses it. *Not yet:* type changes, data
+   changes, the scratch check. Formerly not yet: `checks`, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or
    columns that the serving release does not read. Every check that does not

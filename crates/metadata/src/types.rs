@@ -3118,6 +3118,26 @@ pub struct Source {
     pub tables: Vec<TableEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<FunctionEntry>,
+    /// Tables the configuration made that this release drops, each with the
+    /// number of rows it destroys as the editor confirmed it (spec 022).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop_tables: Vec<DroppedTable>,
+}
+
+/// A table a release drops, confirmed by the number of rows it destroys.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DroppedTable {
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    pub name: String,
+    /// How many rows it holds: the applier drops it only when the database
+    /// still says the same.
+    pub confirm: i64,
+}
+
+fn default_schema() -> String {
+    "public".to_string()
 }
 
 /// A tracked SQL function exposed as a root field.
