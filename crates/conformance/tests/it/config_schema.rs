@@ -799,7 +799,12 @@ fn a_type_is_widened_and_a_column_made_required_once_every_row_has_a_value() {
             .contains("1 rows of parcels have no value in label"),
         "{refused}"
     );
-    assert!(columns_of(&s, "parcels").contains(&("grams".into(), "integer".into(), "YES".into())));
+    // The widening is additive and stays; the label is still optional.
+    let columns = columns_of(&s, "parcels");
+    assert!(
+        columns.contains(&("label".into(), "text".into(), "YES".into())),
+        "{columns:?}"
+    );
 
     // Given one, the same draft is applied: wider types, a required label.
     db(&s)
@@ -812,6 +817,21 @@ fn a_type_is_widened_and_a_column_made_required_once_every_row_has_a_value() {
         columns.contains(&("grams".into(), "bigint".into(), "YES".into())),
         "{columns:?}"
     );
+    // Required once this release is served — the release before it may
+    // still insert a parcel without a label: the applier's next look.
+    assert!(
+        applied["outcome"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SET NOT NULL once this release is served"),
+        "{applied}"
+    );
+    assert!(
+        columns.contains(&("label".into(), "text".into(), "YES".into())),
+        "{columns:?}"
+    );
+    apply(&s);
+    let columns = columns_of(&s, "parcels");
     assert!(
         columns.contains(&("label".into(), "text".into(), "NO".into())),
         "{columns:?}"

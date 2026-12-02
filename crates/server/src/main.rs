@@ -499,7 +499,11 @@ async fn finish_drops(
         let Some(current) = config_store::current_release(database_url).await? else {
             return anyhow::Ok(());
         };
-        if !current.documents.iter().any(|d| d.content.contains("drop_columns") || d.content.contains("drop_tables")) {
+        if !current.documents.iter().any(|d| {
+            d.content.contains("drop_columns")
+                || d.content.contains("drop_tables")
+                || d.content.contains("required")
+        }) {
             return Ok(());
         }
         let dir = config_store::PrivateDir::new("donat-finish")?;
@@ -522,9 +526,10 @@ async fn finish_drops(
             tables_only.tables.clear();
             for part in [columns_only, tables_only] {
                 let drops = match schema::plan_for(&selection.database_url, &part, None, &names).await? {
-                    schema::Applied::Done { steps, .. } => {
-                        steps.into_iter().filter(|step| schema::destroys(step)).collect()
-                    }
+                    schema::Applied::Done { steps, .. } => steps
+                        .into_iter()
+                        .filter(|step| schema::destroys(step) || schema::makes_required(step))
+                        .collect(),
                     schema::Applied::Refused(found) => {
                         for problem in found {
                             if said.insert(problem.clone()) {
@@ -682,6 +687,7 @@ async fn check_release(
     use config_store::schema::{self, Applied};
     let mut plans = Vec::new();
     let mut drop_plans = Vec::new();
+    let mut counts = Vec::new();
     let mut refusals = Vec::new();
     let mut notes = Vec::new();
     for (source, selection) in postgres.iter().zip(&sources) {
@@ -695,11 +701,17 @@ async fn check_release(
         {
             Ok(Applied::Done { steps, notes: said }) => {
                 notes.extend(said);
-                // What destroys data runs last, once the release has checked.
+                // What destroys data runs last, once the release has checked;
+                // a column made required, once the release is served — here
+                // it is only counted.
                 let (drops, steps): (Vec<String>, Vec<String>) =
                     steps.into_iter().partition(|step| schema::destroys(step));
+                let (required, steps): (Vec<String>, Vec<String>) = steps
+                    .into_iter()
+                    .partition(|step| schema::makes_required(step));
                 plans.push((selection, steps));
                 drop_plans.push((selection, drops));
+                counts.push((selection, required));
             }
             Ok(Applied::Refused(found)) => refusals.extend(found),
             Ok(Applied::Retry(reason)) => return Err(Verdict::Retry(reason)),
@@ -737,18 +749,6 @@ async fn check_release(
             }
         }
     }
-    // Then the data changes, once each, as the role that cannot reach the
-    // store: after the schema they may fill, before the check reads it.
-    match config_store::data_change::run(store_url, number, &data_changes).await {
-        Ok(config_store::data_change::Ran::Done(ran)) => {
-            for path in ran {
-                tracing::info!(release = number, "data change {path} ran");
-                notes.push(format!("data change `{path}` ran"));
-            }
-        }
-        Ok(config_store::data_change::Ran::Refused(why)) => return Err(Verdict::Refuse(why)),
-        Err(error) => return Err(Verdict::Retry(format!("{error:#}"))),
-    }
     for selection in &sources {
         match validate::check_source_consistency(
             &selection.database_url,
@@ -769,6 +769,36 @@ async fn check_release(
     }
     if !problems.is_empty() {
         return Err(Verdict::Refuse(problems.join("\n")));
+    }
+    // The release checked: its data changes, once each, as the role that
+    // cannot reach the store — after the schema they fill.
+    match config_store::data_change::run(store_url, number, &data_changes).await {
+        Ok(config_store::data_change::Ran::Done(ran)) => {
+            for path in ran {
+                tracing::info!(release = number, "data change {path} ran");
+                notes.push(format!("data change `{path}` ran"));
+            }
+        }
+        Ok(config_store::data_change::Ran::Refused(why)) => return Err(Verdict::Refuse(why)),
+        Err(error) => return Err(Verdict::Retry(format!("{error:#}"))),
+    }
+    // Columns made required: counted now, the data changes having run; made
+    // required once this release is served.
+    for (selection, required) in &counts {
+        for step in required {
+            let Some(count) = schema::count_only(step) else {
+                continue;
+            };
+            match schema::execute(&selection.database_url, std::slice::from_ref(&count)).await {
+                Ok(Applied::Done { .. }) => notes.push(format!(
+                    "{} once this release is served",
+                    schema::shown(step)
+                )),
+                Ok(Applied::Refused(found)) => return Err(Verdict::Refuse(found.join("\n"))),
+                Ok(Applied::Retry(reason)) => return Err(Verdict::Retry(reason)),
+                Err(error) => return Err(Verdict::Retry(format!("{error:#}"))),
+            }
+        }
     }
     // Then, the release checked, what destroys data: the columns it drops.
     for (selection, drops) in &drop_plans {

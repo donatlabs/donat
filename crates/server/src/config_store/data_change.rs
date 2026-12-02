@@ -99,6 +99,35 @@ pub async fn pending(
     })
 }
 
+/// What makes a role more than the application's tables' writer — for it or
+/// any role it is a member of, inherited or not (`SET ROLE` reaches every
+/// one): superuser, bypassing row security, reading or writing the server's
+/// files or running its programs, any use of the engine's own schemas
+/// (`donat_config`, `donat`), creating anything in any schema (a function a
+/// trigger runs as whoever writes the table next).
+const REACHES: &str = "
+WITH member AS (
+    SELECT r.oid, r.rolname, r.rolsuper, r.rolbypassrls
+      FROM pg_catalog.pg_roles r
+     WHERE pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')
+)
+SELECT m.rolname || ' is a superuser' FROM member m WHERE m.rolsuper
+UNION ALL
+SELECT m.rolname || ' bypasses row security' FROM member m WHERE m.rolbypassrls
+UNION ALL
+SELECT 'it is a member of ' || m.rolname FROM member m
+ WHERE m.rolname IN ('pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
+UNION ALL
+SELECT m.rolname || ' may use schema ' || n.nspname
+  FROM member m, pg_catalog.pg_namespace n
+ WHERE n.nspname IN ('donat_config', 'donat')
+   AND pg_catalog.has_schema_privilege(m.oid, n.oid, 'USAGE')
+UNION ALL
+SELECT m.rolname || ' may create in schema ' || n.nspname
+  FROM member m, pg_catalog.pg_namespace n
+ WHERE pg_catalog.has_schema_privilege(m.oid, n.oid, 'CREATE')
+";
+
 /// What running the data changes came to.
 #[derive(Debug)]
 pub enum Ran {
@@ -121,16 +150,26 @@ pub async fn run(store_url: &str, release: i64, pending: &[Pending]) -> anyhow::
         .with_context(|| format!("connecting over {VARIABLE}"))?;
     // The bound is the database's: a role that reaches the store could move
     // the current release or read what the store keeps.
-    let reaches: bool = data
-        .query_one(
-            "SELECT has_schema_privilege(current_user, 'donat_config', 'USAGE')",
-            &[],
-        )
-        .await?
-        .get(0);
-    if reaches {
+    let reaches: Vec<String> = data
+        .query(REACHES, &[])
+        .await
+        .context("reading what the data-change role may do")?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !reaches.is_empty() {
+        let more = match reaches.len() {
+            0..=3 => String::new(),
+            n => format!(" (and {} more)", n - 3),
+        };
         return Ok(Ran::Refused(format!(
-            "{VARIABLE} names a role that can reach donat_config; data changes run as one that cannot (no USAGE on the schema)"
+            "{VARIABLE} names a role that is not bounded to the application's tables: {}{more}; data changes run as a role with none of that",
+            reaches
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
         )));
     }
     let mut done = Vec::new();
@@ -145,9 +184,18 @@ pub async fn run(store_url: &str, release: i64, pending: &[Pending]) -> anyhow::
         transaction
             .batch_execute("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '300s'")
             .await?;
+        // The transaction it runs in, to ask afterwards whether anything of
+        // it committed: SQL that says COMMIT ends it part-way.
+        let xid: String = transaction
+            .query_one("SELECT pg_catalog.pg_current_xact_id()::text", &[])
+            .await?
+            .get(0);
         let outcome = match transaction.batch_execute(&change.sql).await {
             Ok(()) => transaction.commit().await,
-            Err(error) => Err(error),
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                Err(error)
+            }
         };
         match outcome {
             Ok(()) => {
@@ -160,6 +208,26 @@ pub async fn run(store_url: &str, release: i64, pending: &[Pending]) -> anyhow::
                 done.push(change.path.clone());
             }
             Err(error) => {
+                // Did any of it commit? Asked on a connection of its own.
+                let committed = match super::db::connect(&data_url).await {
+                    Ok(asker) => asker
+                        .query_one(
+                            "SELECT pg_catalog.pg_xact_status($1::text::xid8) = 'committed'",
+                            &[&xid],
+                        )
+                        .await
+                        .map(|row| row.get::<_, bool>(0))
+                        .ok(),
+                    Err(_) => None,
+                };
+                if committed != Some(false) || error.as_db_error().is_none() {
+                    // Part of it may have run: left `started`, never run
+                    // again until a person has looked.
+                    return Ok(Ran::Refused(format!(
+                        "data change `{}` stopped part-way and may have changed data ({}); check, then run `donat config data-change --forget {}` and publish again",
+                        change.path, error, change.path
+                    )));
+                }
                 // Rolled back: it did not run, and may run again once fixed.
                 store
                     .execute(

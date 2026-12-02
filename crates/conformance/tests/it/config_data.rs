@@ -232,7 +232,7 @@ fn a_data_change_cannot_reach_the_store_whatever_it_says() {
     apply(&s, Some(s.db_url()));
     let (state, outcome) = release(&s, number);
     assert_eq!(state, "refused", "{outcome}");
-    assert!(outcome.contains("can reach donat_config"), "{outcome}");
+    assert!(outcome.contains("is a superuser"), "{outcome}");
 }
 
 /// Publish the draft again after a refusal: the same documents, a new
@@ -244,4 +244,82 @@ fn publish_again(s: &Running) -> i64 {
         json!({ "path": "notes.md", "content": "again" }),
     );
     publish(s)
+}
+
+#[test]
+fn a_data_change_that_commits_part_way_is_never_run_again_blindly() {
+    let (s, data_url) = deployment("config_data_part_way");
+    call(
+        &s,
+        "config_write_document",
+        json!({ "path": "data/001-half.sql",
+                "content": "UPDATE public.labels SET text = 'half' WHERE text IS NULL; COMMIT; SELECT 1/0;" }),
+    );
+    let number = publish(&s);
+    apply(&s, Some(&data_url));
+    let (state, outcome) = release(&s, number);
+    assert_eq!(state, "refused", "{outcome}");
+    assert!(
+        outcome.contains("stopped part-way and may have changed data"),
+        "{outcome}"
+    );
+    // Its first half did commit; it is left started, and the next release
+    // that carries it is refused until a person says.
+    assert_eq!(empty_labels(&s), 0);
+    let again = publish_again(&s);
+    apply(&s, Some(&data_url));
+    let (state, outcome) = release(&s, again);
+    assert_eq!(state, "refused", "{outcome}");
+    assert!(
+        outcome.contains("was started and not seen to finish"),
+        "{outcome}"
+    );
+    let forgot = std::process::Command::new(donat_conformance::engine_binary())
+        .args(["config", "data-change", "--forget", "data/001-half.sql"])
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .output()
+        .unwrap();
+    assert!(
+        forgot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forgot.stderr)
+    );
+}
+
+#[test]
+fn a_column_is_filled_and_made_required_in_one_release() {
+    let (s, data_url) = deployment("config_data_fill_required");
+    call(
+        &s,
+        "config_write_document",
+        json!({ "path": "databases/default/tables/public_labels.yaml",
+                "content": "table: { schema: public, name: labels }\ncolumns:\n  - { name: id, type: integer }\n  - { name: text, type: text, required: true }\nprimary_key: [id]\n" }),
+    );
+    call(
+        &s,
+        "config_write_document",
+        json!({ "path": "databases/default/tables/tables.yaml",
+                "content": "- \"!include public_labels.yaml\"\n" }),
+    );
+    call(
+        &s,
+        "config_write_document",
+        json!({ "path": "data/001-fill-labels.sql",
+                "content": "UPDATE public.labels SET text = 'none' WHERE text IS NULL;" }),
+    );
+    let number = publish(&s);
+    apply(&s, Some(&data_url));
+    let (state, outcome) = release(&s, number);
+    assert_eq!(state, "applied", "{outcome}");
+    assert_eq!(empty_labels(&s), 0);
+    // Required on the applier's next look, the release being served.
+    apply(&s, Some(&data_url));
+    let nullable: String = db(&s)
+        .query_one(
+            "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'labels' AND column_name = 'text'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(nullable, "NO");
 }
