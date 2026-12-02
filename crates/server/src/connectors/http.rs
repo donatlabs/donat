@@ -1120,8 +1120,12 @@ impl HttpConnector {
         validate_http_config_metadata(config)?;
         let base_url = match config.base_url.as_ref() {
             Some(ConnectorBaseUrl::Literal(value)) => value.clone(),
-            Some(ConnectorBaseUrl::FromEnv(reference)) => std::env::var(&reference.value_from_env)
-                .map_err(|_| HttpConfigError::new("base_url environment value is unavailable"))?,
+            // The environment, or a secret the editors keep (spec 022).
+            Some(ConnectorBaseUrl::FromEnv(reference)) => {
+                crate::secrets::current(&reference.value_from_env).ok_or_else(|| {
+                    HttpConfigError::new("base_url environment value is unavailable")
+                })?
+            }
             None => {
                 return Err(HttpConfigError::new(
                     "base_url is required for the http connector",

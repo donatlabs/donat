@@ -42,11 +42,16 @@ tools.
   (the values are copied; the old column stays until dropped),
   `config_drop_column` with `confirm`, the number of values it destroys — the
   applier says the real number when yours differs; say it to the person and
-  drop only once they agree. A column the served release still grants is not
-  dropped: take it out of the grants in one release, drop it in the next.
+  drop only once they agree. The release that drops a column must name it
+  nowhere else; if the release being served still does, the drop waits and
+  is made once the new release is served — nothing to do but say so.
 - A connector (an outside API) is declared as in a metadata directory —
   `config_write_document` for its declaration — with its credentials kept as
-  secrets (`config_set_secret APP_…`) and named by `value_from_env`.
+  secrets (`config_set_secret APP_…`) and named by `value_from_env` —
+  address and token both. Keep the secrets before publishing: a release whose
+  connector names a variable nothing sets is refused, naming it. Publishing
+  it restarts the serving process (connectors are built at start-up); that
+  is expected, not a failure.
 - Change by meaning first: `config_create_table` creates a new table and
   `config_add_column` adds a column to it — no SQL migration, the applier
   creates them on publish; `config_add_table` tracks a table the database

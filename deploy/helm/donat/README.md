@@ -213,6 +213,42 @@ variable its `from_env` names belongs in the Secret. An entry without a name,
 a name twice, a relative path, a name missing from `metadata.sources`, or a
 list with no metadata to resolve it against is refused at render time.
 
+## Configuration kept in the database
+
+With `configuration.fromDatabase: true` the deployment's configuration lives
+in its own database (ADR platform/010). Its editors change it from the panel
+(Settings → Configuration) or through the `config_*` MCP tools, and each
+published release is applied without a `helm upgrade`:
+
+```sh
+helm upgrade --install shop deploy/helm/donat \
+  --set configuration.fromDatabase=true \
+  --set configuration.firstEditor=owner
+```
+
+- The migration Job creates the first release. With `metadata.source: none`
+  that is an empty one (`donat config init`) naming `firstEditor` as the
+  role that edits. With `configMap` or `bundle` the metadata is imported as
+  the first release (`donat config import --first-only`). The import happens only while
+  no release is current: after that the editors own the configuration, and
+  an upgrade never brings the seed back.
+- The engine reads the current release (`DONAT_CONFIG_SOURCE=database`) and
+  is never given the metadata directory as well.
+- `<fullname>-applier` is a one-replica Deployment running `donat apply` with
+  the engine's environment. It checks each published release, makes the
+  schema changes the release declares, and makes the release current; the
+  engine pods follow it without restarting.
+- A release that changes what the engine builds at start-up (connectors,
+  `mcp.yaml` upstreams, storage, processes, cron and event triggers) is
+  served by the engine pods starting again, one at a time: a pod stops,
+  drained, with exit code 75, only while another pod is ready (or when it is
+  the only one), and Kubernetes restarts its container. Before stopping, a
+  pod checks that it could start on the release; if it could not, it keeps
+  serving the one before and says why on the release. With one replica the
+  restart is a short gap; run two for none.
+- Secrets the editors keep are sealed with `DONAT_CREDENTIAL_KEY`, which must
+  then be in the Secret.
+
 ## The engine's own login
 
 Set `login.enabled: true` when the Secret holds `DONAT_AUTH_SESSION_KEY`. The

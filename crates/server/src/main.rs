@@ -608,6 +608,13 @@ async fn check_release(
     // is changed in the database for a release refused anyway.
     let mut problems = metadata_env_problems(dir.path());
     problems.extend(serve_session_problems(dir.path()));
+    if let Ok(metadata) = donat_metadata::load_metadata_dir(dir.path()) {
+        problems.extend(
+            donat_server::state::start_up_refusals(&metadata)
+                .into_iter()
+                .map(|problem| format!("serve would refuse to start: {problem}")),
+        );
+    }
     if !problems.is_empty() {
         return Err(Verdict::Refuse(problems.join("\n")));
     }
@@ -836,6 +843,11 @@ struct ConfigImportArgs {
     /// Who ran it, for the journal.
     #[arg(long, default_value = "deploy")]
     actor: String,
+    /// Bring it in only as the first release: when a release is already
+    /// current, change nothing — not even the draft. What a deploy that
+    /// seeds a deployment runs on every upgrade.
+    #[arg(long)]
+    first_only: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -2336,33 +2348,15 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     let mut metadata = match &args.metadata_dir {
         Some(dir) if dir.exists() => {
             let md = donat_metadata::load_metadata_dir(dir)?;
-            let in_process = donat_server::action::actions_without_a_handler(&md);
-            if !in_process.is_empty() {
-                anyhow::bail!(
-                    "actions {:?} declare no handler. A handler-less action is resolved \
-                     in-process by an embedded host that registers a function for it, and \
-                     this server has no such registry — give each one a `handler`, or serve \
-                     the metadata from an embedded host",
-                    in_process
-                );
-            }
-            let bad_templates: Vec<String> = md
-                .actions
-                .iter()
-                .flat_map(|action| {
-                    donat_server::transform::unparsable_templates(
-                        action.definition.request_transform.as_ref(),
-                        action.definition.response_transform.as_ref(),
-                    )
-                    .into_iter()
-                    .map(move |problem| format!("{}: {problem}", action.name))
-                })
+            // Refused here as the applier refuses a release and a serving
+            // process refuses to swap or restart onto one.
+            let refused: Vec<String> = donat_server::state::start_up_refusals(&md)
+                .into_iter()
+                // An unset address is said below, with the kept secrets held.
+                .filter(|problem| !problem.contains("reads its address from"))
                 .collect();
-            if !bad_templates.is_empty() {
-                anyhow::bail!(
-                    "these action transforms do not parse: {}",
-                    bad_templates.join("; ")
-                );
+            if !refused.is_empty() {
+                anyhow::bail!("{}", refused.join("\n"));
             }
             tracing::info!(dir = %dir.display(), "metadata loaded");
             md
@@ -2567,7 +2561,7 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     donat_server::files::spawn(state.clone(), shutdown.stopping.clone(), &workers);
     // Serving from the database: follow the current release, and swap to a
     // new one the applier makes current without a restart.
-    donat_server::config_store::follow::spawn(state.clone(), shutdown.stopping.clone(), &workers);
+    donat_server::config_store::follow::spawn(state.clone(), shutdown.clone(), &workers);
     // What agents stored expires. Reads never serve an expired pair; this
     // removes it, and runs only where a role may store.
     donat_server::mcp::spawn_stored_query_sweep(state.clone(), shutdown.stopping.clone(), &workers)
@@ -2924,7 +2918,12 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         // every blocking task still running (a SQLite or MySQL query, a
         // password hash). The grace is the bound an orchestrator was sized
         // to, so the process leaves now, as it said it would.
-        std::process::exit(0);
+        std::process::exit(donat_server::shutdown::exit_code());
+    }
+    // Stopped to start again on a release (spec 022): said in the exit code,
+    // so a supervisor that restarts only on failure starts it again too.
+    if donat_server::shutdown::exit_code() != 0 {
+        std::process::exit(donat_server::shutdown::exit_code());
     }
     Ok(())
 }
@@ -3634,6 +3633,11 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
                         }
                         // Another run made the first release in between:
                         // nothing was imported, and saying otherwise lies.
+                        config_store::Initialized::AlreadyCurrent(number) if import.first_only => {
+                            println!(
+                                "release {number} is current; nothing was brought in (--first-only)"
+                            );
+                        }
                         config_store::Initialized::AlreadyCurrent(number) => {
                             anyhow::bail!(
                                 "release {number} became current while this ran; nothing was \
@@ -3641,6 +3645,12 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
                             );
                         }
                     }
+                }
+                Some(current) if import.first_only => {
+                    println!(
+                        "release {} is current; nothing was brought in (--first-only)",
+                        current.number
+                    );
                 }
                 Some(current) => {
                     let changed =

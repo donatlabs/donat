@@ -245,12 +245,23 @@ projects that already have them.
    release runs DDL until phase 4, so there is nothing to rehearse); the
    database roles `donat_serving`/`donat_applier` are not created by the
    engine — a deployment that wants the database to refuse the pointer to
-   the serving process grants them itself; background loops a release turns
-   on that were not running at boot (cron, event delivery, sweeps) start at
-   the next restart; a release that adds a connector instance or a file
-   column needs the serving processes restarted, since those registries are
-   built at boot (a process that cannot build the release keeps the one
-   before, retries, and says why on the release once); only Postgres sources
+   the serving process grants them itself; a release that changes what is built
+   once at start-up — connector instances, `mcp.yaml`'s upstreams, storage,
+   processes, cron triggers, event triggers — is served by the process
+   starting again: it first builds what start-up builds from the release —
+   the connector and storage registries, and the whole engine against them —
+   so a restart is known to serve it; then it waits its turn — processes
+   stop one at a time (an advisory lock), and one stops only while another
+   process says it is ready (`donat_config.serving_process`, refreshed every
+   five seconds) or when no other is there — and stops the way `SIGTERM`
+   stops it, drained, with exit code 75, and its supervisor (the Docker
+   cell's, Kubernetes', a compose `restart:` policy, `on-failure` included)
+   starts it on the current release. A process run by hand with no
+   supervisor stays stopped. What `serve` refuses about the metadata alone
+   (an unset source address, an action with no handler, a transform that
+   does not parse) the applier refuses at its check. A
+   process that cannot build the release keeps the one before, retries, and
+   says why on the release once; only Postgres sources
    are checked by the applier; the applier must run with the serving
    environment (`DONAT_GRAPHQL_UNAUTHORIZED_ROLE`, session settings), or a
    release it accepts may be one the serving processes refuse. One applier
@@ -321,7 +332,10 @@ projects that already have them.
    `value_from_secret` key was needed. Never returned (`config_secrets`
    lists names), never a `DONAT_` variable, never one the environment sets,
    within `DONAT_METADATA_ENV_PREFIX` when that is set. What is read once at
-   start-up (a database URL, an OAuth2 client identity) takes a restart.
+   start-up (a database URL, an OAuth2 client identity, a connector's
+   `base_url`) is read from the kept secrets too, and a release that adds a
+   connector or a source is served by the restart above; rotating a kept
+   secret that only start-up reads takes effect at the next start.
    What the environment sets stays the environment's on every process (a
    kept secret it also sets is not used, and said); a secret let go on one
    process is let go on every other at its next look. Rotating

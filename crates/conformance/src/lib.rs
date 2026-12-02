@@ -2642,6 +2642,30 @@ impl Running {
             .expect("wait for the engine")
     }
 
+    /// Wait for the running engine to leave by itself, at most `within`:
+    /// `Some` with how it exited — the next request starts it again, as an
+    /// orchestrator would — or `None` if it is still running.
+    pub fn wait_engine_exit(&self, within: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            {
+                let mut engine = self.engine.borrow_mut();
+                let proc = engine
+                    .as_mut()
+                    .expect("wait_engine_exit requires a running engine");
+                if let Some(status) = proc.child.try_wait().expect("wait for the engine") {
+                    engine.take();
+                    return Some(status);
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                return None;
+            }
+            // gate:timing polls a child process for an exit it cannot be told of
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Stop the current child, if one is running, and redeploy what it served
     /// with one change: `edit` is applied to the metadata the engine was
     /// started with, and the knowledge files beside it are kept. The next
@@ -4066,6 +4090,7 @@ mod tests {
             "auth_login",
             "column_masks",
             "commands",
+            "config_connectors",
             "config_editors",
             "config_publish",
             "config_schema",

@@ -151,7 +151,9 @@ impl CredentialRuntime {
         source: &str,
         pool: deadpool_postgres::Pool,
     ) -> Result<Option<Self>, CredentialRuntimeError> {
-        Self::resolve_with(metadata, source, pool, &|name| std::env::var(name).ok())
+        Self::resolve_with(metadata, source, pool, &|name| {
+            crate::secrets::current(name)
+        })
     }
 
     /// [`CredentialRuntime::resolve`] with an explicit environment reader, so a
