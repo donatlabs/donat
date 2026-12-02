@@ -248,11 +248,18 @@ projects that already have them.
    the serving process grants them itself; a release that changes what is built
    once at start-up — connector instances, `mcp.yaml`'s upstreams, storage,
    processes, cron triggers, event triggers — is served by the process
-   starting again: it first builds the connector and storage registries from
-   the release (so a restart is known to serve it), then stops the way
-   `SIGTERM` stops it, drained, and its supervisor (the Docker cell's,
-   Kubernetes', a compose `restart:` policy) starts it on the current
-   release. A process run by hand with no supervisor stays stopped. A
+   starting again: it first builds what start-up builds from the release —
+   the connector and storage registries, and the whole engine against them —
+   so a restart is known to serve it; then it waits its turn — processes
+   stop one at a time (an advisory lock), and one stops only while another
+   process says it is ready (`donat_config.serving_process`, refreshed every
+   five seconds) or when no other is there — and stops the way `SIGTERM`
+   stops it, drained, with exit code 75, and its supervisor (the Docker
+   cell's, Kubernetes', a compose `restart:` policy, `on-failure` included)
+   starts it on the current release. A process run by hand with no
+   supervisor stays stopped. What `serve` refuses about the metadata alone
+   (an unset source address, an action with no handler, a transform that
+   does not parse) the applier refuses at its check. A
    process that cannot build the release keeps the one before, retries, and
    says why on the release once; only Postgres sources
    are checked by the applier; the applier must run with the serving

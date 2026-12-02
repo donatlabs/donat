@@ -115,13 +115,10 @@ spec:
               donat config init --editor {{ squote .Values.configuration.firstEditor }}
               {{- else }}
               # The metadata seeds the first release only: once there is one,
-              # the editors own the configuration and an upgrade leaves it be.
-              if donat config show >/dev/null 2>&1; then
-                echo "donat: a release is current; the seed is not brought in again"
-              else
-                echo "donat: the first release, from the metadata"
-                donat config import --metadata-dir {{ squote .Values.metadata.path }} --editor {{ squote .Values.configuration.firstEditor }}
-              fi
+              # the editors own the configuration and an upgrade leaves it —
+              # and their draft — be.
+              echo "donat: the first release, from the metadata, unless there is one"
+              donat config import --first-only --metadata-dir {{ squote .Values.metadata.path }} --editor {{ squote .Values.configuration.firstEditor }}
               {{- end }}
               {{- if .Values.migrations.processRevisions }}
               echo "donat: Process revisions and event-trigger DDL of the current release"

@@ -1378,7 +1378,7 @@ fn stage_sqlite_runtime(
     }
 }
 
-fn normalize_metadata_sources(metadata: &mut Metadata) {
+pub(crate) fn normalize_metadata_sources(metadata: &mut Metadata) {
     let mut indexes = HashMap::<String, usize>::new();
     let mut normalized = Vec::with_capacity(metadata.sources.len());
     for source in std::mem::take(&mut metadata.sources) {
@@ -1390,6 +1390,42 @@ fn normalize_metadata_sources(metadata: &mut Metadata) {
         }
     }
     metadata.sources = normalized;
+}
+
+/// What `serve` refuses to start on, about the metadata alone: a database
+/// address no variable sets, an action no handler resolves here, a transform
+/// that does not parse. The same refusal at boot, at the applier's check and
+/// before a process swaps or restarts onto a release.
+pub fn start_up_refusals(metadata: &Metadata) -> Vec<String> {
+    let mut refused = unresolved_source_variables(metadata);
+    let in_process = crate::action::actions_without_a_handler(metadata);
+    if !in_process.is_empty() {
+        refused.push(format!(
+            "actions {in_process:?} declare no handler. A handler-less action is resolved \
+             in-process by an embedded host that registers a function for it, and \
+             this server has no such registry — give each one a `handler`, or serve \
+             the metadata from an embedded host"
+        ));
+    }
+    let bad_templates: Vec<String> = metadata
+        .actions
+        .iter()
+        .flat_map(|action| {
+            crate::transform::unparsable_templates(
+                action.definition.request_transform.as_ref(),
+                action.definition.response_transform.as_ref(),
+            )
+            .into_iter()
+            .map(move |problem| format!("{}: {problem}", action.name))
+        })
+        .collect();
+    if !bad_templates.is_empty() {
+        refused.push(format!(
+            "these action transforms do not parse: {}",
+            bad_templates.join("; ")
+        ));
+    }
+    refused
 }
 
 /// The database URL one metadata source resolves to.
@@ -2082,15 +2118,43 @@ impl AppState {
     /// be built, the snapshot being served left whole. What a serving process
     /// calls when the applier makes a new release current.
     pub async fn serve_metadata(&self, mut metadata: Metadata) -> anyhow::Result<()> {
-        let unresolved = unresolved_source_variables(&metadata);
-        if !unresolved.is_empty() {
-            anyhow::bail!("{}", unresolved.join("; "));
+        let refused = start_up_refusals(&metadata);
+        if !refused.is_empty() {
+            anyhow::bail!("{}", refused.join("; "));
         }
         ensure_default_source(&mut metadata);
         self.sync_candidate(metadata).await
     }
 
-    async fn sync_candidate(&self, mut metadata: Metadata) -> anyhow::Result<()> {
+    /// Build what serving `metadata` would serve — its catalogs read, its
+    /// engine compiled against `connectors` — and drop it, swapping nothing:
+    /// whether a process started on it would serve it.
+    pub async fn check_candidate(
+        &self,
+        mut metadata: Metadata,
+        connectors: &crate::connectors::ConnectorRegistry,
+    ) -> anyhow::Result<()> {
+        let refused = start_up_refusals(&metadata);
+        if !refused.is_empty() {
+            anyhow::bail!("{}", refused.join("; "));
+        }
+        ensure_default_source(&mut metadata);
+        self.build_candidate(metadata, connectors).await.map(drop)
+    }
+
+    async fn sync_candidate(&self, metadata: Metadata) -> anyhow::Result<()> {
+        let candidate = self
+            .build_candidate(metadata, self.connectors.as_ref())
+            .await?;
+        self.publish_candidate(Ok(candidate)).await?;
+        Ok(())
+    }
+
+    async fn build_candidate(
+        &self,
+        mut metadata: Metadata,
+        connectors: &crate::connectors::ConnectorRegistry,
+    ) -> anyhow::Result<Engine> {
         normalize_metadata_sources(&mut metadata);
         let existing_runtimes = self.engine_snapshot().await.runtimes.clone();
         let sources: Vec<(String, SourceKind, String, Vec<String>, RuntimePoolSettings)> = metadata
@@ -2249,7 +2313,7 @@ impl AppState {
         let pure = compile_pure_engine_candidate(
             &metadata,
             &new_catalogs,
-            self.connectors.as_ref(),
+            connectors,
             self.infer_function_permissions,
         )?;
         let deployed_process_catalog = crate::processes::validate_serving_catalogs(
@@ -2258,18 +2322,16 @@ impl AppState {
             pure.rule_catalog(),
             pure.process_catalog.as_ref(),
             pure.command_catalog.as_ref(),
-            self.connectors.as_ref(),
+            connectors,
         )
         .await?;
-        let candidate = Engine::from_pure_candidate(
+        Ok(Engine::from_pure_candidate(
             metadata,
             new_catalogs,
             new_runtimes,
             pure,
             deployed_process_catalog,
-        );
-        self.publish_candidate(Ok(candidate)).await?;
-        Ok(())
+        ))
     }
 }
 

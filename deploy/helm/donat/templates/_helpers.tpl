@@ -167,6 +167,9 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- if not .Values.migrations.enabled -}}
 {{- fail "configuration.fromDatabase needs migrations.enabled: the migration Job creates the first release" -}}
 {{- end -}}
+{{- if eq .Values.validate.where "initContainer" -}}
+{{- fail "configuration.fromDatabase validates the current release in the migration Job; set validate.where to job, both or none (each release after it is checked by the applier)" -}}
+{{- end -}}
 {{- end -}}
 {{- if not (has .Values.validate.where (list "job" "initContainer" "both" "none")) -}}
 {{- fail (printf "validate.where must be one of job, initContainer, both, none (got %q)" .Values.validate.where) -}}

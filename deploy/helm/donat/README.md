@@ -229,7 +229,7 @@ helm upgrade --install shop deploy/helm/donat \
 - The migration Job creates the first release. With `metadata.source: none`
   that is an empty one (`donat config init`) naming `firstEditor` as the
   role that edits. With `configMap` or `bundle` the metadata is imported as
-  the first release (`donat config import`). The import happens only while
+  the first release (`donat config import --first-only`). The import happens only while
   no release is current: after that the editors own the configuration, and
   an upgrade never brings the seed back.
 - The engine reads the current release (`DONAT_CONFIG_SOURCE=database`) and
@@ -240,10 +240,12 @@ helm upgrade --install shop deploy/helm/donat \
   engine pods follow it without restarting.
 - A release that changes what the engine builds at start-up (connectors,
   `mcp.yaml` upstreams, storage, processes, cron and event triggers) is
-  served by the engine pods stopping, drained, and the Deployment starting
-  them again. Before stopping, a pod checks that it could start on the
-  release; if it could not, it keeps serving the one before and says why on
-  the release.
+  served by the engine pods starting again, one at a time: a pod stops,
+  drained, with exit code 75, only while another pod is ready (or when it is
+  the only one), and Kubernetes restarts its container. Before stopping, a
+  pod checks that it could start on the release; if it could not, it keeps
+  serving the one before and says why on the release. With one replica the
+  restart is a short gap; run two for none.
 - Secrets the editors keep are sealed with `DONAT_CREDENTIAL_KEY`, which must
   then be in the Secret.
 

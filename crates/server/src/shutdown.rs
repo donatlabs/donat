@@ -89,6 +89,25 @@ pub fn drain_grace() -> Duration {
     )
 }
 
+/// Set when the process stops to start again on a release that changes what
+/// start-up builds (spec 022): it then exits with [`RESTART_EXIT_CODE`], so
+/// a supervisor that restarts only on failure starts it again too.
+pub static RESTART_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `EX_TEMPFAIL`: stopped on purpose, to be started again.
+pub const RESTART_EXIT_CODE: i32 = 75;
+
+/// The exit code of a process that stopped: [`RESTART_EXIT_CODE`] when it
+/// stopped to start again, `0` otherwise.
+pub fn exit_code() -> i32 {
+    if RESTART_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+        RESTART_EXIT_CODE
+    } else {
+        0
+    }
+}
+
 /// The two phases of stopping.
 ///
 /// `draining` is cancelled the moment the signal arrives, and is what the

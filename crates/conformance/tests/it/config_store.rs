@@ -703,6 +703,29 @@ fn import_into_a_deployment_with_a_release_replaces_the_draft_only() {
     .unwrap();
     std::fs::write(dir.join("databases/default/tables/tables.yaml"), "[]\n").unwrap();
 
+    // A deploy that seeds on every upgrade: with a release current it
+    // changes nothing, the draft included.
+    let draft_before: i64 = db(&suite)
+        .query_one("SELECT count(*) FROM donat_config.draft_document", &[])
+        .unwrap()
+        .get(0);
+    let said = donat_config(
+        &suite,
+        &[
+            "import",
+            "--first-only",
+            "--metadata-dir",
+            dir.to_str().unwrap(),
+        ],
+    )
+    .expect("import --first-only");
+    assert!(said.contains("nothing was brought in"), "{said}");
+    let draft_after: i64 = db(&suite)
+        .query_one("SELECT count(*) FROM donat_config.draft_document", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(draft_before, draft_after);
+
     let said =
         donat_config(&suite, &["import", "--metadata-dir", dir.to_str().unwrap()]).expect("import");
     assert!(said.contains("the draft is now"), "{said}");

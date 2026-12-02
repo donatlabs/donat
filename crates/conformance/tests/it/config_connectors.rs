@@ -174,7 +174,9 @@ fn a_connector_on_kept_secrets_is_served_by_starting_the_process_again() {
     let exit = s
         .wait_engine_exit(Duration::from_secs(30))
         .expect("the engine stops to serve a release that adds a connector");
-    assert!(exit.success(), "{exit:?}");
+    // 75 (EX_TEMPFAIL): stopped on purpose, to be started again — so a
+    // supervisor that restarts only on failure starts it too.
+    assert_eq!(exit.code(), Some(75), "{exit:?}");
 
     // Started again (as its supervisor would), it serves release 2: the
     // connector resolved from secrets the environment does not set.
@@ -239,4 +241,124 @@ fn a_release_whose_connector_a_restart_could_not_build_keeps_the_one_before() {
     assert!(outcome.contains("unavailable"), "{outcome}");
     // Still serving: the tools answer.
     call(&s, "config_releases", json!({}));
+}
+
+#[test]
+fn processes_serving_one_deployment_start_again_one_at_a_time() {
+    let s = deployment("config_connectors_one_at_a_time");
+    call(
+        &s,
+        "config_set_secret",
+        json!({ "variable": "APP_CARRIER_URL", "value": "http://127.0.0.1:9/" }),
+    );
+    call(
+        &s,
+        "config_set_secret",
+        json!({ "variable": "APP_CARRIER_TOKEN", "value": "Bearer carrier-secret" }),
+    );
+    // A second process serving the same deployment, which takes two seconds
+    // to leave once it starts to.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut second = std::process::Command::new(donat_conformance::engine_binary())
+        .arg("serve")
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_GRAPHQL_DATABASE_URL", s.db_url())
+        .env("DONAT_CONFIG_SOURCE", "database")
+        .env("DONAT_PORT", port.to_string())
+        .env(
+            "DONAT_GRAPHQL_JWT_SECRET",
+            json!({ "type": "HS256", "key": KEY }).to_string(),
+        )
+        .env("DONAT_CREDENTIAL_KEY", CREDENTIAL_KEY)
+        .env("DONAT_SHUTDOWN_READINESS_DELAY_SECONDS", "2")
+        .env_remove("DONAT_METADATA_DIR")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while reqwest::blocking::get(format!("http://127.0.0.1:{port}/readyz"))
+        .map(|r| r.status().as_u16())
+        .unwrap_or(0)
+        != 200
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second process did not start"
+        );
+        // gate:timing polls a process's readiness route until it answers
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The turn to start again is a lock: held here, no process leaves.
+    let mut holder = postgres::Client::connect(s.db_url(), postgres::NoTls).unwrap();
+    holder
+        .execute("SELECT pg_advisory_lock($1)", &[&0x646f_6e61_7472_7374_i64])
+        .unwrap();
+    call(
+        &s,
+        "config_write_document",
+        json!({ "path": "connectors.yaml", "content": CONNECTORS }),
+    );
+    call(&s, "config_publish", json!({}));
+    let said = apply(&s);
+    assert!(said.contains("release 2 applied"), "{said}");
+    assert!(
+        s.wait_engine_exit(Duration::from_secs(5)).is_none(),
+        "a process left without its turn"
+    );
+    assert!(
+        second.try_wait().unwrap().is_none(),
+        "a process left without its turn"
+    );
+    drop(holder);
+
+    // The lock let go, each takes its turn — the one left alone too — and
+    // leaves to start again.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let (mut harness, mut other) = (None, None);
+    while harness.is_none() || other.is_none() {
+        if harness.is_none() {
+            harness = s.wait_engine_exit(Duration::from_millis(50));
+        }
+        if other.is_none() {
+            other = second.try_wait().unwrap();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{harness:?} {other:?}"
+        );
+    }
+    assert_eq!(harness.unwrap().code(), Some(75));
+    assert_eq!(other.unwrap().code(), Some(75));
+    let _ = second.kill();
+}
+
+#[test]
+fn a_release_serve_would_not_start_on_is_refused_before_any_process_sees_it() {
+    let s = deployment("config_connectors_refused_at_check");
+    call(
+        &s,
+        "config_write_document",
+        json!({ "path": "actions.yaml", "content": "actions:\n- name: echo\n  definition:\n    kind: synchronous\n    type: mutation\n    arguments: []\n    output_type: String\ncustom_types: {}\n" }),
+    );
+    call(&s, "config_publish", json!({}));
+    apply(&s);
+    let (state, outcome) = release_state(&s, 2);
+    assert_eq!(state, "refused", "{outcome:?}");
+    assert!(
+        outcome
+            .as_deref()
+            .unwrap_or_default()
+            .contains("declare no handler"),
+        "{outcome:?}"
+    );
+    assert!(
+        s.wait_engine_exit(Duration::from_secs(2)).is_none(),
+        "the serving process is untouched"
+    );
 }
