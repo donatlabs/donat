@@ -546,6 +546,19 @@ fn index_of(step: &str) -> Option<String> {
     Some(format!("{schema}.{name}"))
 }
 
+/// Whether a database holds the engine's own schema (`donat.*`): one that
+/// never did is only read, and nothing is deployed or retired in it.
+pub async fn has_engine_schema(database_url: &str) -> anyhow::Result<bool> {
+    let client = super::db::connect(database_url).await?;
+    Ok(client
+        .query_one(
+            "SELECT to_regclass('donat.process_definition_versions') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .get(0))
+}
+
 /// What applying the declared schema came to.
 pub enum Applied {
     /// The statements run, in order (none when nothing differed), and what is

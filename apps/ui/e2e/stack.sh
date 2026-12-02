@@ -165,7 +165,8 @@ for path, content in sorted(documents):
 print("insert into donat_config.current (release) values (1);")
 PY
       seed "$release_sql" >/dev/null
-      source_env=(DONAT_CONFIG_SOURCE=database DONAT_DATABASE_URL="$url")
+      # A sealing key, so the editors can keep secrets (a test value).
+      source_env=(DONAT_CONFIG_SOURCE=database DONAT_DATABASE_URL="$url" DONAT_CREDENTIAL_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=)
     fi
 
     extra=()

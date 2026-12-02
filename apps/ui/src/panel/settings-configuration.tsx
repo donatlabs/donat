@@ -10,6 +10,7 @@ import { useAuth } from '@/auth/auth-context';
 import { mcpErrorMessage } from '../data/mcp-client';
 import { useMcpClient, useToolCall } from './agent';
 import { ConfirmDialog } from './confirm';
+import { DatabasesCard, SecretsCard } from './settings-configuration-data';
 import { notify } from './notify';
 import { Page, PageHeader, SectionCard } from './page';
 import { StatusBadge } from './presentation';
@@ -35,6 +36,9 @@ import { ErrorState, RetryButton } from './states';
  * refuses it with the reason; the Releases card (`config_releases`, the same
  * settings-7 table) says which, and publishes an earlier release again
  * (`config_republish`) behind dialog-1's confirmation.
+ *
+ * Between them, the databases and their tables and the kept secrets
+ * (`settings-configuration-data.tsx`).
  */
 
 const TITLE = 'Configuration';
@@ -76,6 +80,8 @@ export function ConfigurationSettingsScreen(): ReactElement {
     <Page testId="settings-configuration">
       <PageHeader title={TITLE} description={DESCRIPTION} />
       <EditorsCard onSaved={touched} />
+      <DatabasesCard changed={changed} onChanged={touched} />
+      <SecretsCard />
       <DraftCard changed={changed} onPublished={touched} />
       <ReleasesCard changed={changed} onPublished={touched} />
     </Page>

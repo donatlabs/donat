@@ -167,3 +167,95 @@ fn without_a_sealing_key_no_secret_is_kept() {
         "{result}"
     );
 }
+
+#[test]
+fn a_database_connected_through_the_tools_is_read_once_published() {
+    let s = deployment("config_secrets_source", true);
+    // The company's database: another database on the same server.
+    let crm = format!("{}_crm", s.db_url().rsplit('/').next().unwrap());
+    let server = s.db_url().rsplit_once('/').unwrap().0.to_string();
+    let mut admin = db(&s);
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {crm}"), &[])
+        .unwrap();
+    admin
+        .execute(&format!("CREATE DATABASE {crm}"), &[])
+        .unwrap();
+    let crm_url = format!("{server}/{crm}");
+    postgres::Client::connect(&crm_url, postgres::NoTls)
+        .unwrap()
+        .batch_execute(
+            "CREATE TABLE public.accounts (id integer PRIMARY KEY, name text NOT NULL, manager text NOT NULL);
+             INSERT INTO public.accounts VALUES (1, 'Acme', 'ann'), (2, 'Globex', 'bob');",
+        )
+        .unwrap();
+
+    let ok = |result: Json| {
+        assert_eq!(result["isError"], json!(false), "{result}");
+        result["structuredContent"].clone()
+    };
+    ok(call(
+        &s,
+        "config_set_secret",
+        json!({ "variable": "APP_CRM_DATABASE_URL", "value": crm_url }),
+    ));
+    ok(call(
+        &s,
+        "config_add_source",
+        json!({ "name": "crm", "url_variable": "APP_CRM_DATABASE_URL" }),
+    ));
+    ok(call(
+        &s,
+        "config_add_table",
+        json!({ "source": "crm", "schema": "public", "name": "accounts" }),
+    ));
+    ok(call(
+        &s,
+        "config_grant_select",
+        json!({ "source": "crm", "table": "accounts", "role": "owner", "columns": ["name"],
+                "filter": { "manager": { "_eq": "X-Donat-User-Id" } } }),
+    ));
+    let tables = ok(call(&s, "config_tables", json!({})));
+    assert_eq!(tables["sources"][0]["source"], json!("crm"), "{tables}");
+    ok(call(&s, "config_publish", json!({})));
+
+    // The applier reads the address from the kept secret, as serving does.
+    let applied = std::process::Command::new(donat_conformance::engine_binary())
+        .args(["apply", "--once"])
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_GRAPHQL_DATABASE_URL", s.db_url())
+        .env(
+            "DONAT_GRAPHQL_JWT_SECRET",
+            json!({ "type": "HS256", "key": KEY }).to_string(),
+        )
+        .env("DONAT_CREDENTIAL_KEY", CREDENTIAL_KEY)
+        .env_remove("DONAT_METADATA_DIR")
+        .env_remove("DONAT_CONFIG_SOURCE")
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&applied.stdout),
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(said.contains("release 2 applied"), "{said}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let served = loop {
+        let (_, response) = s.post(
+            "/v1/graphql",
+            &json!({ "query": "{ accounts { name } }" }),
+            &owner(),
+        );
+        if response["data"].is_object() || std::time::Instant::now() > deadline {
+            break response;
+        }
+        // gate:timing polls the engine for the swap the applier announced
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(
+        served,
+        json!({ "data": { "accounts": [{ "name": "Acme" }] } })
+    );
+    let _ = admin.execute(&format!("DROP DATABASE IF EXISTS {crm} WITH (FORCE)"), &[]);
+}
