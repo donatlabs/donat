@@ -34,12 +34,9 @@ import tempfile
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-STANDS = [
-    "docker-compose.yml",
-    "examples/petshop/docker-compose.yml",
-    "examples/petshop-mcp/docker-compose.yml",
-    "examples/petshop-rest/docker-compose.yml",
-]
+# Every stand: the root one and each example's. A stand that does not run the
+# engine (an embedding program's) is held to nothing.
+STANDS = ("docker-compose.yml", "examples/*/docker-compose.yml")
 # What says how the engine listens or what it serves, not what it would
 # refuse: `validate` has no use for them.
 LISTENING_ONLY = {"DONAT_PORT", "DONAT_METADATA_DIR", "DONAT_UI_DIR", "DONAT_GRAPHQL_ENABLED_APIS"}
@@ -57,6 +54,18 @@ def _command(service: dict) -> list[str]:
 def _is_donat(service: dict) -> bool:
     image = str(service.get("image") or "")
     return "donat" in image
+
+
+def _serves(service: dict) -> bool:
+    """The engine: the donat image with no command or `serve`, however it is
+    started — directly, or through an entrypoint that ends in `donat serve`."""
+    if not _is_donat(service):
+        return False
+    entrypoint = service.get("entrypoint")
+    if entrypoint:
+        text = entrypoint if isinstance(entrypoint, str) else " ".join(str(p) for p in entrypoint)
+        return text.rstrip().endswith("donat serve") or text.strip() in ("donat", "/usr/local/bin/donat")
+    return _command(service)[:1] in ([], ["serve"])
 
 
 def _environment(service: dict) -> dict[str, str]:
@@ -81,11 +90,7 @@ def problems(path: Path) -> list[str]:
     data = yaml.safe_load(path.read_text())
     services = data.get("services") or {}
     found = []
-    engines = [
-        name
-        for name, service in services.items()
-        if _is_donat(service) and not service.get("entrypoint") and _command(service)[:1] in ([], ["serve"])
-    ]
+    engines = [name for name, service in services.items() if _serves(service)]
     for name in engines:
         engine = services[name]
         depends = engine.get("depends_on") or {}
@@ -103,24 +108,40 @@ def problems(path: Path) -> list[str]:
                 "(depends_on: {<service running validate>: {condition: service_completed_successfully}})"
             )
             continue
-        gate = services[gates[0]]
+        found += _held(path, name, engine, gates, services)
+    return found
+
+
+def _held(path: Path, name: str, engine: dict, gates: list[str], services: dict) -> list[str]:
+    """What each check before `name` sees less of, or differently, than it."""
+    found = []
+    for gate_name in gates:
+        gate = services[gate_name]
+        if gate.get("image") != engine.get("image"):
+            found.append(f"{path}: `{gate_name}` runs {gate.get('image')!r}, `{name}` runs {engine.get('image')!r}")
+        env_files = lambda service: sorted(  # noqa: E731
+            [service["env_file"]] if isinstance(service.get("env_file"), str) else (service.get("env_file") or []),
+            key=str,
+        )
+        if env_files(gate) != env_files(engine):
+            found.append(f"{path}: `{gate_name}` and `{name}` read different env_file lists")
         missing_volumes = _volumes(engine) - _volumes(gate)
         if missing_volumes:
             found.append(
-                f"{path}: `{gates[0]}` does not mount what `{name}` serves: {', '.join(sorted(missing_volumes))}"
+                f"{path}: `{gate_name}` does not mount what `{name}` serves: {', '.join(sorted(missing_volumes))}"
             )
         engine_env, gate_env = _environment(engine), _environment(gate)
         missing_env = sorted(k for k in engine_env if k not in gate_env and k not in LISTENING_ONLY)
         if missing_env:
             found.append(
-                f"{path}: `{gates[0]}` is not given what `{name}` is, so it cannot refuse what serve would: "
+                f"{path}: `{gate_name}` is not given what `{name}` is, so it cannot refuse what serve would: "
                 + ", ".join(missing_env)
             )
         differing = sorted(
             k for k in engine_env if k in gate_env and k not in LISTENING_ONLY and engine_env[k] != gate_env[k]
         )
         if differing:
-            found.append(f"{path}: `{gates[0]}` and `{name}` disagree on {', '.join(differing)}")
+            found.append(f"{path}: `{gate_name}` and `{name}` disagree on {', '.join(differing)}")
     return found
 
 
@@ -151,6 +172,9 @@ services:
         "started, not finished": (good.replace("service_completed_successfully", "service_started"), 1),
         "other metadata": (good.replace('volumes: ["./metadata:/metadata:ro"]\n  engine', 'volumes: ["./old:/metadata:ro"]\n  engine'), 1),
         "less environment": (good.replace("    environment: *env\n", "    environment: { DONAT_DATABASE_URL: postgresql://db/app }\n"), 1),
+        "other image": (good.replace("  check:\n    image: donat:local", "  check:\n    image: donat:0.13"), 1),
+        "env_file only on the engine": (good.replace('      DONAT_PORT: "8080"\n', '      DONAT_PORT: "8080"\n    env_file: .env\n'), 1),
+        "started through an entrypoint": (good.replace("  engine:\n    image: donat:local\n    depends_on:\n      check: { condition: service_completed_successfully }\n", "  engine:\n    image: donat:local\n    entrypoint: [\"/bin/sh\", \"-c\", \"donat serve\"]\n"), 1),
         "other value": (good.replace("    environment: *env\n", "    environment: { DONAT_DATABASE_URL: postgresql://db/app, DONAT_AUTH_SESSION_KEY: other }\n"), 1),
     }
     with tempfile.TemporaryDirectory() as tmp:
@@ -176,7 +200,7 @@ services:
 def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
-    paths = [Path(p) for p in argv] or [ROOT / p for p in STANDS]
+    paths = [Path(p) for p in argv] or sorted(p for pattern in STANDS for p in ROOT.glob(pattern))
     found = [p for path in paths for p in problems(path)]
     for line in found:
         print(line, file=sys.stderr)

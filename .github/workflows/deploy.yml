@@ -1,8 +1,8 @@
 # Contains adapted third-party material; see THIRD_PARTY_NOTICES.md.
 #
 # The Helm chart, the Terraform module and the compose stands are declarations
-# too, and a broken one is refused here rather than on somebody's cluster. Neither needs Rust or
-# Postgres, so this is its own workflow, run only when they change.
+# too, and a broken one is refused here rather than on somebody's cluster. None
+# needs Rust or Postgres, so this is its own workflow, run only when they change.
 name: Deploy artifacts
 
 on:

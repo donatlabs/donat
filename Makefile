@@ -286,14 +286,16 @@ up: .env
 #
 # Not `docker compose up -d --force-recreate engine` and not `restart`: both
 # stop the running engine first, and a change it then refuses leaves nothing
-# serving. Here the migrations and `check` (`donat validate` with everything
-# the engine is started with) run on their own; only when both pass is the
-# engine replaced, and a refusal leaves the old one serving.
+# serving. Here `check` (`donat validate` with everything the engine is started
+# with) runs first, with the one-shots it depends on — the migrations, the
+# first person — and starts the database if it is down; only when it passes
+# is the engine replaced (`--no-deps`: nothing it depends on is recreated),
+# and a refusal leaves the old one serving. `--wait` is the proof the new
+# engine started: `validate` checks the declarations, not the network.
 .PHONY: apply
 apply: .env
 	docker compose build engine
-	docker compose run --rm --no-deps migrate
-	docker compose run --rm --no-deps check
+	docker compose run --rm check
 	docker compose up -d --no-deps --force-recreate --wait engine
 
 .PHONY: down

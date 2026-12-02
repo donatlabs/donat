@@ -74,28 +74,39 @@ the old one (measured: the old container was gone while the check was still
 failing).
 
 Give the stand a one-shot `check` that runs `donat validate --metadata-dir
-/metadata` with **the engine's whole environment** (one YAML anchor for both)
-and the same metadata mount, make the engine `depends_on` it with
-`condition: service_completed_successfully`, and apply a change in this order:
+/metadata` with **the engine's whole environment** (one YAML anchor for both),
+the same image and the same metadata mount; make it `depends_on` every
+one-shot that prepares the database (the migrations, a `deploy` step that
+activates Process revisions), and make the engine `depends_on` it with
+`condition: service_completed_successfully`. Then apply a change in this
+order:
 
 ```sh
-docker compose run --rm --no-deps migrate    # the application's migrations, if any
-docker compose run --rm --no-deps check      # stop here on any refusal
+docker compose run --rm check      # re-runs the one-shots it depends on, then validates
 docker compose up -d --no-deps --force-recreate --wait engine
 ```
 
-In this repository that is `make apply`; `examples/petshop` and the root
-`docker-compose.yml` are the pattern, and `scripts/check_compose_gate.py`
-refuses a stand whose engine does not wait on such a check or whose check sees
-less than the engine. A refusal leaves the old engine serving; read the
-`check` output, fix the declaration, run the three lines again. This is the
-compose twin of the Helm chart's pre-upgrade Job. Migrations still run
-against the live database before the swap, and the old engine keeps serving
-the schema they leave behind: add a column or table in one release and drop
-or rename what the old metadata names only in a later one.
+`run` (without `--no-deps`) starts what `check` depends on — the database if
+it is down, and every migration or deploy one-shot again — but never the
+engine, which nothing it depends on names. Stop at a refusal: the old engine
+is still serving; read the `check` output, fix the declaration, run the first
+line again. The second line replaces only the engine (`--no-deps`), and
+`--wait` is the proof it started.
 
-`validate` refuses everything `serve` refuses at start-up, so a change that
-passes `check` starts. `donat test` belongs before this, in CI: it needs a
+In this repository that is `make apply`; `examples/petshop` (with its
+`deploy` step) and the root `docker-compose.yml` are the pattern, and
+`scripts/check_compose_gate.py` refuses a stand whose engine does not wait on
+such a check or whose check sees less than the engine. It is the compose twin
+of the Helm chart's pre-upgrade Job. Migrations run against the live database
+before the swap, and the old engine keeps serving the schema they leave
+behind: add a column or table in one release and drop or rename what the old
+metadata names only in a later one.
+
+What `check` proves is what `validate` checks — the metadata against the
+schema, every credential the metadata names, how sessions are resolved, what
+agents are told. It does not reach the object store, a provider or the port:
+those are `serve`'s, and `--wait` (or `/healthz`) is how you know the new
+engine is up. `donat test` belongs before all of this, in CI: it needs a
 database of its own, not the deployment's.
 
 ## Local stand
