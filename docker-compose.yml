@@ -41,6 +41,42 @@
 #
 # `deploy/metadata` is what this stack mounts; it is small enough to read in a
 # sitting.
+# What the engine is started with, and so what the check before it is given:
+# `donat validate` refuses what `serve` would — an unset credential, a session
+# key it cannot use — only for the variables it can see.
+x-engine-environment: &engine-environment
+  # One variable, not two: the engine reads `DONAT_DATABASE_URL` and falls
+  # back to this one, so naming both said the same thing twice.
+  DONAT_GRAPHQL_DATABASE_URL: postgresql://postgres:${DONAT_DB_PASSWORD:?see .env.example}@postgres:5432/donat
+
+  # The engine's own login. The key is what turns it on, and it only ever
+  # signs: nothing a request carries is compared against it. The public
+  # URL is the address a browser uses — it is the issuer of every session,
+  # and its scheme decides whether the cookies are `Secure` (not here: this
+  # stand is plain HTTP on localhost).
+  #
+  # With no single sign-on provider named, a password is the way in. Add
+  # one and both work — see plugins/donat/skills/donat-authentication:
+  #
+  #   DONAT_SSO_GOOGLE_CLIENT_ID / _CLIENT_SECRET
+  #   DONAT_SSO_MICROSOFT_CLIENT_ID / _CLIENT_SECRET / _TENANT
+  #   DONAT_SSO_GENERIC_CLIENT_ID / … (any OpenID Connect provider)
+  #   DONAT_AUTH_PASSWORD: "true"     # keep the password beside it
+  #
+  # and register http://localhost:5180/sso/callback with the provider.
+  DONAT_AUTH_PUBLIC_URL: http://localhost:${DONAT_ADMIN_PORT:-5180}
+  DONAT_AUTH_SESSION_KEY: ${DONAT_AUTH_SESSION_KEY:?see .env.example}
+
+  # A role comes from a verified token and from nothing else. No
+  # unauthorized role is set, so a request with no session is refused
+  # outright — this deployment has nothing public to show.
+
+  # The store in deploy/metadata/storage.yaml, and the secret its signed
+  # URLs are minted with.
+  DONAT_S3_KEY: ${DONAT_S3_KEY:?see .env.example}
+  DONAT_S3_SECRET: ${DONAT_S3_SECRET:?see .env.example}
+  DONAT_FILE_SIGNING_SECRET: ${DONAT_FILE_SIGNING_SECRET:?see .env.example}
+
 services:
   postgres:
     image: postgres:16
@@ -175,6 +211,22 @@ services:
         printf '%s\n' "$$DONAT_ADMIN_PASSWORD" | donat auth set-password --email operator@example.com --no-change-required > /dev/null
     restart: "no"
 
+  # The check before the engine is replaced: the metadata it will read,
+  # against the schema as it now is, with everything it is started with.
+  # The engine waits for it, so a change that would stop the engine from
+  # starting fails here instead — and `make apply` runs it before the
+  # running engine is touched, which keeps the old one serving.
+  check:
+    image: donat:local
+    depends_on:
+      operator:
+        condition: service_completed_successfully
+    environment: *engine-environment
+    command: ["validate", "--metadata-dir", "/metadata"]
+    volumes:
+      - ./deploy/metadata:/metadata:ro
+    restart: "no"
+
   engine:
     # The same image the migration ran, built once from this tree — and the
     # panel is inside it. `DONAT_UI_DIR` is set in the image, so the engine
@@ -188,44 +240,14 @@ services:
     ports:
       - "${DONAT_ADMIN_PORT:-5180}:8080"
     depends_on:
-      operator:
+      check:
         condition: service_completed_successfully
       files-init:
         condition: service_completed_successfully
     environment:
+      <<: *engine-environment
       DONAT_METADATA_DIR: /metadata
       DONAT_PORT: "8080"
-      # One variable, not two: the engine reads `DONAT_DATABASE_URL` and falls
-      # back to this one, so naming both said the same thing twice.
-      DONAT_GRAPHQL_DATABASE_URL: postgresql://postgres:${DONAT_DB_PASSWORD:?see .env.example}@postgres:5432/donat
-
-      # The engine's own login. The key is what turns it on, and it only ever
-      # signs: nothing a request carries is compared against it. The public
-      # URL is the address a browser uses — it is the issuer of every session,
-      # and its scheme decides whether the cookies are `Secure` (not here: this
-      # stand is plain HTTP on localhost).
-      #
-      # With no single sign-on provider named, a password is the way in. Add
-      # one and both work — see plugins/donat/skills/donat-authentication:
-      #
-      #   DONAT_SSO_GOOGLE_CLIENT_ID / _CLIENT_SECRET
-      #   DONAT_SSO_MICROSOFT_CLIENT_ID / _CLIENT_SECRET / _TENANT
-      #   DONAT_SSO_GENERIC_CLIENT_ID / … (any OpenID Connect provider)
-      #   DONAT_AUTH_PASSWORD: "true"     # keep the password beside it
-      #
-      # and register http://localhost:5180/sso/callback with the provider.
-      DONAT_AUTH_PUBLIC_URL: http://localhost:${DONAT_ADMIN_PORT:-5180}
-      DONAT_AUTH_SESSION_KEY: ${DONAT_AUTH_SESSION_KEY:?see .env.example}
-
-      # A role comes from a verified token and from nothing else. No
-      # unauthorized role is set, so a request with no session is refused
-      # outright — this deployment has nothing public to show.
-
-      # The store in deploy/metadata/storage.yaml, and the secret its signed
-      # URLs are minted with.
-      DONAT_S3_KEY: ${DONAT_S3_KEY:?see .env.example}
-      DONAT_S3_SECRET: ${DONAT_S3_SECRET:?see .env.example}
-      DONAT_FILE_SIGNING_SECRET: ${DONAT_FILE_SIGNING_SECRET:?see .env.example}
     volumes:
       - ./deploy/metadata:/metadata:ro
 

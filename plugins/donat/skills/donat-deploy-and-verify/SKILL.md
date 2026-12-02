@@ -62,6 +62,42 @@ remember, it also checks that the engine's own `donat.stored_query` is in the
 database — the engine's migrations create it — and says which command does
 when it is not.
 
+## Changing a running compose deployment
+
+A compose deployment changes by replacing the engine container, and the
+obvious commands replace it **before** anything checks the change:
+`docker compose restart engine` and `docker compose up -d --force-recreate
+engine` both stop the running engine first. If the new metadata is wrong, the
+new engine refuses to start and nothing is serving. Compose's `depends_on`
+does not help here — it orders the start of the new container, not the stop of
+the old one (measured: the old container was gone while the check was still
+failing).
+
+Give the stand a one-shot `check` that runs `donat validate --metadata-dir
+/metadata` with **the engine's whole environment** (one YAML anchor for both)
+and the same metadata mount, make the engine `depends_on` it with
+`condition: service_completed_successfully`, and apply a change in this order:
+
+```sh
+docker compose run --rm --no-deps migrate    # the application's migrations, if any
+docker compose run --rm --no-deps check      # stop here on any refusal
+docker compose up -d --no-deps --force-recreate --wait engine
+```
+
+In this repository that is `make apply`; `examples/petshop` and the root
+`docker-compose.yml` are the pattern, and `scripts/check_compose_gate.py`
+refuses a stand whose engine does not wait on such a check or whose check sees
+less than the engine. A refusal leaves the old engine serving; read the
+`check` output, fix the declaration, run the three lines again. This is the
+compose twin of the Helm chart's pre-upgrade Job. Migrations still run
+against the live database before the swap, and the old engine keeps serving
+the schema they leave behind: add a column or table in one release and drop
+or rename what the old metadata names only in a later one.
+
+`validate` refuses everything `serve` refuses at start-up, so a change that
+passes `check` starts. `donat test` belongs before this, in CI: it needs a
+database of its own, not the deployment's.
+
 ## Local stand
 
 ```sh

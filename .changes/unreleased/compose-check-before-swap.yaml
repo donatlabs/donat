@@ -1,0 +1,11 @@
+kind: added
+area: deploy
+body: >
+  The compose stands check a change before they replace the engine: a one-shot
+  `check` runs `donat validate` with the engine's whole environment and
+  metadata, and `make apply` runs the migrations and that check before
+  recreating the engine, so a declaration the engine would refuse leaves the
+  running one serving instead of stopping it. `docker compose restart engine`
+  and `up -d --force-recreate engine` stop the old engine before anything is
+  checked; the deploy skill says so and shows the three commands for any
+  compose deployment.
