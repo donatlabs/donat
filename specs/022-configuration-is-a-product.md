@@ -332,8 +332,20 @@ projects that already have them.
    column declared required that may be empty in the database is made
    required in one statement that counts the rows without a value and
    refuses, with the count (SQLSTATE `DN002`), unless there are none. A
-   refusal now quotes the database's own message. *Not yet:* data changes,
-   the scratch check. Formerly not yet: `checks`, renames,
+   refusal now quotes the database's own message. *Data changes (built):*
+   `data/<n>-<slug>.sql` documents run once each, in path order, after the
+   schema's additive steps and before the release is checked, over
+   `DONAT_DATA_CHANGE_DATABASE_URL` — a login role the deployment creates
+   with rights on the application's tables and no `USAGE` on `donat_config`
+   (the applier refuses one that has it). Not `SET ROLE` inside the
+   applier's session, which the SQL could `RESET`: the bound is the
+   database's whatever the SQL says. Each is recorded in
+   `donat_config.data_change`, `started` before and `done` after its
+   transaction committed; a failed one is rolled back and forgotten, one
+   left `started` refuses the release until `donat config data-change
+   --forget <path>`, and one that ran and changed is refused (add a new
+   one). A release with data changes and no such role is refused. *Not
+   yet:* the scratch check. Formerly not yet: `checks`, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or
    columns that the serving release does not read. Every check that does not

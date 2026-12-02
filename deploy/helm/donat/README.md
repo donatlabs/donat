@@ -248,6 +248,12 @@ helm upgrade --install shop deploy/helm/donat \
   restart is a short gap; run two for none.
 - Secrets the editors keep are sealed with `DONAT_CREDENTIAL_KEY`, which must
   then be in the Secret.
+- A release's data changes (`data/*.sql`) run over
+  `DONAT_DATA_CHANGE_DATABASE_URL`, which must be in the Secret: a login
+  role with rights on the application's tables and no `USAGE` on the
+  `donat_config` schema. For example, as the database owner:
+  `CREATE ROLE app_data_change LOGIN PASSWORD '…'; GRANT USAGE ON SCHEMA public TO app_data_change; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_data_change; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_data_change;`
+  Without it, a release that carries data changes is refused.
 
 ## The engine's own login
 

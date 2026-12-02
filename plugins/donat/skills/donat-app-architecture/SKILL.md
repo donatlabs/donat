@@ -51,6 +51,13 @@ tools.
   type `renamed_from` the old one instead. `required: true` on a column that
   has empty rows is refused with their count: fill them first, then publish
   again.
+- Moving data the declaration cannot say (filling a new column, splitting
+  one into two) is a data change: `config_write_document` of
+  `data/<NNN>-<what-it-does>.sql`. It runs once, as a role that can change
+  the application's tables only, after the release's new columns exist.
+  Never edit one that ran — add the next number. The deployment must have
+  `DONAT_DATA_CHANGE_DATABASE_URL`; if publishing says it is missing, tell
+  the person, it is theirs to set.
 - `config_drop_table` drops a table the configuration created, the same
   way: `confirm` is its row count, and every relationship or grant naming
   it goes first. A table the database already had (tracked with

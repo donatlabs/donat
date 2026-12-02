@@ -460,7 +460,7 @@ async fn check_and_deploy(
     number: i64,
     documents: &[donat_server::config_store::Document],
 ) -> Verdict {
-    let checked = match check_release(args, number, documents).await {
+    let checked = match check_release(args, database_url, number, documents).await {
         Ok(checked) => checked,
         Err(verdict) => return verdict,
     };
@@ -472,10 +472,11 @@ async fn check_and_deploy(
         let current = donat_server::config_store::current_release(database_url)
             .await?
             .ok_or_else(|| anyhow::anyhow!("no current release"))?;
-        let current = match check_release(args, current.number, &current.documents).await {
-            Ok(checked) => checked,
-            Err(_) => anyhow::bail!("the current release no longer checks"),
-        };
+        let current =
+            match check_release(args, database_url, current.number, &current.documents).await {
+                Ok(checked) => checked,
+                Err(_) => anyhow::bail!("the current release no longer checks"),
+            };
         deploy_release(&current).await.map_err(anyhow::Error::msg)
     }
     .await;
@@ -593,6 +594,7 @@ struct CheckedRelease {
 /// must be looked at again.
 async fn check_release(
     args: &Args,
+    store_url: &str,
     number: i64,
     documents: &[donat_server::config_store::Document],
 ) -> Result<CheckedRelease, Verdict> {
@@ -634,6 +636,16 @@ async fn check_release(
                 .map(|problem| format!("serve would refuse to start: {problem}")),
         );
     }
+    // The release's data changes: which still run, or why it is refused —
+    // said before anything in the database changes.
+    let data_changes = match config_store::data_change::pending(store_url, documents).await {
+        Ok(Ok(pending)) => pending,
+        Ok(Err(refusals)) => {
+            problems.extend(refusals);
+            Vec::new()
+        }
+        Err(error) => return Err(Verdict::Retry(format!("{error:#}"))),
+    };
     if !problems.is_empty() {
         return Err(Verdict::Refuse(problems.join("\n")));
     }
@@ -724,6 +736,18 @@ async fn check_release(
                 )));
             }
         }
+    }
+    // Then the data changes, once each, as the role that cannot reach the
+    // store: after the schema they may fill, before the check reads it.
+    match config_store::data_change::run(store_url, number, &data_changes).await {
+        Ok(config_store::data_change::Ran::Done(ran)) => {
+            for path in ran {
+                tracing::info!(release = number, "data change {path} ran");
+                notes.push(format!("data change `{path}` ran"));
+            }
+        }
+        Ok(config_store::data_change::Ran::Refused(why)) => return Err(Verdict::Refuse(why)),
+        Err(error) => return Err(Verdict::Retry(format!("{error:#}"))),
     }
     for selection in &sources {
         match validate::check_source_consistency(
@@ -845,6 +869,11 @@ enum ConfigCommand {
     /// an editor to publish. Its SQL migrations are run as before, by
     /// `donat migrate`.
     Import(ConfigImportArgs),
+    /// A data change left `started` (the applier stopped while it ran):
+    /// once a person has checked whether it changed the data, forget it, so
+    /// the release that carries it runs it again — or remove it from the
+    /// draft first if it did.
+    DataChange(ConfigDataChangeArgs),
     /// Write the current release into a new directory, as a metadata
     /// directory: for review, for a backup, for a repository.
     Export(ConfigExportArgs),
@@ -867,6 +896,13 @@ struct ConfigImportArgs {
     /// seeds a deployment runs on every upgrade.
     #[arg(long)]
     first_only: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ConfigDataChangeArgs {
+    /// The data change, as its path in the release (`data/001-fill.sql`).
+    #[arg(long)]
+    forget: String,
 }
 
 #[derive(clap::Args, Debug)]
@@ -3681,6 +3717,14 @@ async fn run_config_command(args: &Args, command: &ConfigCommand) -> anyhow::Res
                         import.metadata_dir.display()
                     );
                 }
+            }
+            Ok(())
+        }
+        ConfigCommand::DataChange(change) => {
+            if config_store::data_change::forget_started(&database_url, &change.forget).await? {
+                println!("{} is forgotten; publish again to run it", change.forget);
+            } else {
+                anyhow::bail!("{} is not a data change left started", change.forget);
             }
             Ok(())
         }
