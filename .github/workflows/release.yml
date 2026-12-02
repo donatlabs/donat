@@ -372,8 +372,9 @@ jobs:
 
   # The SBOMs as files on the GitHub release, and the verification command in
   # its notes. A release a person already wrote keeps its text and gains the
-  # verification section once; a tag with no release gets a draft, because
-  # publishing release notes stays a person's decision (see cut-release.yml).
+  # verification section once; a tag with no release gets a draft whose text is
+  # `.changes/<version>.md` (scripts/release_notes.py), because publishing
+  # release notes stays a person's decision (see cut-release.yml).
   release-assets:
     name: Attach the SBOMs to the GitHub release
     needs: [manifest, sign]
@@ -414,9 +415,15 @@ jobs:
             fi
             gh release upload "$tag" sbom/*.spdx.json --clobber
           else
-            # `--notes` with `--generate-notes` prepends to the generated text.
-            gh release create "$tag" --verify-tag --draft --generate-notes \
-              --notes "$(cat verify.md)" sbom/*.spdx.json
+            # The text is the version's section of the changelog, assembled
+            # from the fragments its pull requests carried, then how to
+            # upgrade and how to verify. A version with no section is refused
+            # rather than released with an empty or generated description.
+            python3 -m pip install --quiet pyyaml==6.0.2
+            python3 scripts/release_notes.py notes "$tag" > notes.md
+            { echo; cat verify.md; } >> notes.md
+            gh release create "$tag" --verify-tag --draft \
+              --title "$tag" --notes-file notes.md sbom/*.spdx.json
           fi
 
   # The published artifact, exercised the way a user meets it: `docker compose

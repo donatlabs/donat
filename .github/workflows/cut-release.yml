@@ -98,9 +98,15 @@ jobs:
             echo "::error file=$chart::appVersion is $found, releasing $bare"
             fail=1
           fi
+          # The release's text: the fragments rendered by the release commit.
+          if [[ ! -f ".changes/$bare.md" ]]; then
+            echo "::error file=.changes/$bare.md::missing — the release commit runs" \
+              "python3 scripts/release_notes.py render $bare"
+            fail=1
+          fi
           if [[ "$fail" == 1 ]]; then
             echo "::error::Bump the plugin manifests and the chart's appVersion" \
-              "to $bare on main first, then dispatch again."
+              "to $bare and render the release notes on main first, then dispatch again."
             exit 1
           fi
 
