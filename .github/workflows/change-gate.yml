@@ -31,6 +31,9 @@ jobs:
         with:
           # The gate diffs against the merge base with the target branch.
           fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: PyYAML, to read release-notes fragments
         run: python3 -m pip install --quiet pyyaml==6.0.2
       - name: Gate self-test

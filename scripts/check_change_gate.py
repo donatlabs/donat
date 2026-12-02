@@ -63,6 +63,8 @@ SERVER_SRC = "crates/server/src/"
 UNRELEASED = ".changes/unreleased/"
 USER_VISIBLE = ("crates/", "plugins/donat/", "apps/ui/src/", "sdk/", "deploy/", "Dockerfile")
 NOT_USER_VISIBLE = (CONFORMANCE_ROOT,)
+TEST_FILE = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$")
+RELEASE_SECTION = re.compile(r"^\.changes/\d+\.\d+\.\d+\.md$")
 
 # Names the BLOCKING RULE "No Admin Role" retired. Engine sources may not
 # mention them again; tests that prove they are ignored, and the conformance
@@ -107,7 +109,8 @@ class FileChange:
 @dataclass
 class Diff:
     files: list[FileChange] = field(default_factory=list)
-    root: Path | None = None  # the checkout, to read added files from
+    root: Path | None = None  # the repository, to read added files from
+    head: str = "HEAD"  # the commit under review
     added: dict[str, list[str]] = field(default_factory=dict)
     removed: dict[str, list[str]] = field(default_factory=dict)
 
@@ -142,7 +145,7 @@ def collect(repo: Path, base: str, head: str) -> Diff:
     `base...head` diffs against the merge base, which is what a pull request
     is: the branch's own changes, not whatever landed on the base since.
     """
-    diff = Diff(root=repo)
+    diff = Diff(root=repo, head=head)
     status_out = _git(repo, "diff", "--name-status", "-M", f"{base}...{head}")
     for line in status_out.splitlines():
         if not line.strip():
@@ -170,17 +173,19 @@ def collect(repo: Path, base: str, head: str) -> Diff:
     return diff
 
 
-def _fragment_problem(path: Path) -> str | None:
-    """Why the release could not render this fragment, or None."""
+def _fragment_problem(repo: Path, head: str, path: str) -> str | None:
+    """Why the release could not render this fragment as committed, or None."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         import release_notes
     except ImportError as error:  # PyYAML missing: say so rather than pass
         return f"cannot check the fragment: {error}"
-    if not path.exists():
-        return None
     try:
-        release_notes.load(path)
+        text = _git(repo, "show", f"{head}:{path}")
+    except RuntimeError as error:
+        return f"cannot read the committed fragment: {error}"
+    try:
+        release_notes.parse(Path(path).name, text, path)
     except release_notes.Refused as error:
         return f"release notes fragment refused: {error}"
     return None
@@ -260,7 +265,19 @@ def evaluate(diff: Diff) -> list[Finding]:
 
     # Excusable: a change people would notice, with no fragment saying so.
     # Hard: a fragment the release could not render.
-    fragments = [f.path for f in present if f.path.startswith(UNRELEASED) and f.path.endswith(".yaml")]
+    # Only a fragment this branch added counts: editing another pull
+    # request's pending one says nothing about this change.
+    fragments = [
+        f.path
+        for f in diff.files
+        if f.status in "AR" and f.path.startswith(UNRELEASED) and f.path.endswith(".yaml")
+        and not (f.old_path or "").startswith(UNRELEASED)
+    ]
+    # A release commit consumes the fragments into .changes/<version>.md; its
+    # version bumps are what those fragments already described.
+    releases = [
+        f.path for f in diff.files if f.status == "A" and RELEASE_SECTION.match(f.path)
+    ]
     noticed = [
         f.path
         for f in diff.files
@@ -268,14 +285,15 @@ def evaluate(diff: Diff) -> list[Finding]:
         and not f.path.startswith(NOT_USER_VISIBLE)
         and "/tests/" not in f.path
         and "/snapshots/" not in f.path
+        and not TEST_FILE.search(f.path)
     ]
-    if noticed and not fragments:
+    if noticed and not fragments and not releases:
         findings.append(
             Finding("changelog", noticed[0], f"{len(noticed)} user-visible file(s) changed and no {UNRELEASED}*.yaml added")
         )
     if diff.root is not None:
         for path in fragments:
-            problem = _fragment_problem(diff.root / path)
+            problem = _fragment_problem(diff.root, diff.head, path)
             if problem:
                 findings.append(Finding("hard", path, problem))
 
@@ -447,6 +465,47 @@ def self_test() -> int:
             not [f for f in evaluate(collect(repo, "base", "HEAD")) if f.kind == "changelog"],
             "a harness- or test-only change asked for a fragment",
         )
+        _write(repo, "apps/ui/src/inbox.test.tsx", "// a UI test only\n")
+        _commit(repo, "ui test")
+        expect(
+            not [f for f in evaluate(collect(repo, "base", "HEAD")) if f.kind == "changelog"],
+            "a UI test file asked for a fragment",
+        )
+        # Editing a fragment that is already pending does not count as this
+        # change's own.
+        _git(repo, "checkout", "-q", "-b", "edits-pending", "base")
+        _write(repo, f"{UNRELEASED}pending.yaml", "kind: fixed\narea: mcp\nbody: Pending.\n")
+        _commit(repo, "a pending fragment")
+        _git(repo, "branch", "-f", "pending-base")
+        _write(repo, f"{UNRELEASED}pending.yaml", "kind: fixed\narea: mcp\nbody: Pending, edited.\n")
+        _write(repo, "crates/schema/src/lib.rs", "pub fn schema() { /* changed */ }\n")
+        _commit(repo, "edit someone else's fragment")
+        expect(
+            [f.kind for f in evaluate(collect(repo, "pending-base", "HEAD")) if f.kind == "changelog"] == ["changelog"],
+            "an edited pending fragment counted as this change's",
+        )
+        # A release commit: version bumps, the fragment consumed into the
+        # version's section. Nothing more to declare.
+        _git(repo, "checkout", "-q", "pending-base")
+        _git(repo, "checkout", "-q", "-b", "release")
+        _git(repo, "rm", "-q", f"{UNRELEASED}pending.yaml")
+        _write(repo, ".changes/1.2.0.md", "## 1.2.0 — 2026-12-02\n\n### Fixed\n\n- **mcp** — Pending.\n")
+        _write(repo, "plugins/donat/plugin.json", '{"version": "1.2.0"}\n')
+        _commit(repo, "release 1.2.0")
+        expect(
+            not [f for f in evaluate(collect(repo, "pending-base", "HEAD")) if f.kind == "changelog"],
+            "a release commit asked for a fragment",
+        )
+        # The committed fragment is what is checked, not the working tree.
+        _git(repo, "checkout", "-q", "-b", "fixed-on-disk", "base")
+        _write(repo, f"{UNRELEASED}late.yaml", "kind: never\narea: mcp\nbody: x\n")
+        _commit(repo, "a broken fragment")
+        _write(repo, f"{UNRELEASED}late.yaml", "kind: fixed\narea: mcp\nbody: x\n")  # not committed
+        expect(
+            any(f.kind == "hard" and f.path.endswith("late.yaml") for f in evaluate(collect(repo, "base", "HEAD"))),
+            "an uncommitted fix to a fragment hid the committed one",
+        )
+        _git(repo, "checkout", "-q", "-f", "harness-only")
         _git(repo, "checkout", "-q", "-")
         findings = [f for f in findings if f.kind != "changelog"] + unnoted
 
