@@ -41,6 +41,7 @@ mod auth_keys;
 mod auth_login;
 mod column_masks;
 mod commands;
+mod config_connectors;
 mod config_editors;
 mod config_publish;
 mod config_schema;

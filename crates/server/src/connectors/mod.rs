@@ -1350,8 +1350,9 @@ impl ConnectorRegistry {
             ))
             .map_err(|_| CredentialRuntimeError::StoreUnreachable)
         };
+        // The environment, or a secret the editors keep (spec 022).
         let runtimes = CredentialRuntime::resolve_upstreams_with(metadata, &pool_of, &|name| {
-            std::env::var(name).ok()
+            crate::secrets::current(name)
         })
         .map_err(ConnectorRegistryError::Credentials)?;
         for runtime in runtimes {

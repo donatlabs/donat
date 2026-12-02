@@ -162,8 +162,9 @@ pub fn validate_connector_startup(metadata: &Metadata) -> Result<(), ConnectorSt
 
     for connector in &metadata.connectors {
         for (_, variable) in connector_environment_variables(&connector.config) {
-            let available = std::env::var_os(variable)
-                .is_some_and(|value| !value.as_encoded_bytes().is_empty());
+            // The environment, or a secret the editors keep (spec 022).
+            let available =
+                crate::secrets::current(variable).is_some_and(|value| !value.is_empty());
             if !available {
                 return Err(ConnectorStartupError::MissingEnvironment {
                     instance: connector.name.clone(),

@@ -2567,7 +2567,7 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     donat_server::files::spawn(state.clone(), shutdown.stopping.clone(), &workers);
     // Serving from the database: follow the current release, and swap to a
     // new one the applier makes current without a restart.
-    donat_server::config_store::follow::spawn(state.clone(), shutdown.stopping.clone(), &workers);
+    donat_server::config_store::follow::spawn(state.clone(), shutdown.clone(), &workers);
     // What agents stored expires. Reads never serve an expired pair; this
     // removes it, and runs only where a role may store.
     donat_server::mcp::spawn_stored_query_sweep(state.clone(), shutdown.stopping.clone(), &workers)

@@ -17,7 +17,7 @@ stops the release before any running replica is replaced.
 {{- if .Values.migrations.enabled -}}
 {{- $hooked := include "donat.migrations.hooked" . -}}
 {{- $app := .Values.migrations.application -}}
-{{- $metadata := ne .Values.metadata.source "none" -}}
+{{- $metadata := and (ne .Values.metadata.source "none") (not .Values.configuration.fromDatabase) -}}
 {{- $validate := contains "job" (include "donat.validateWanted" .) -}}
 apiVersion: batch/v1
 kind: Job
@@ -85,7 +85,7 @@ spec:
               # is given, and would then check the metadata against a schema it
               # has not applied yet. The chart never sets it here; a Secret or
               # ConfigMap wired in whole might.
-              unset DONAT_METADATA_DIR
+              unset DONAT_METADATA_DIR DONAT_CONFIG_SOURCE
               echo "donat: the engine's own schema"
               donat migrate --migrations-dir {{ squote .Values.migrations.engineDir }}
               {{- if ne $app.source "none" }}
@@ -107,6 +107,29 @@ spec:
               {{- end }}
               {{- else }}
               donat migrate --migrations-dir {{ squote .Values.migrations.engineDir }} --metadata-dir {{ squote .Values.metadata.path }}
+              {{- end }}
+              {{- end }}
+              {{- if .Values.configuration.fromDatabase }}
+              {{- if eq .Values.metadata.source "none" }}
+              echo "donat: the first release, unless there is one"
+              donat config init --editor {{ squote .Values.configuration.firstEditor }}
+              {{- else }}
+              # The metadata seeds the first release only: once there is one,
+              # the editors own the configuration and an upgrade leaves it be.
+              if donat config show >/dev/null 2>&1; then
+                echo "donat: a release is current; the seed is not brought in again"
+              else
+                echo "donat: the first release, from the metadata"
+                donat config import --metadata-dir {{ squote .Values.metadata.path }} --editor {{ squote .Values.configuration.firstEditor }}
+              fi
+              {{- end }}
+              {{- if .Values.migrations.processRevisions }}
+              echo "donat: Process revisions and event-trigger DDL of the current release"
+              DONAT_CONFIG_SOURCE=database donat migrate --migrations-dir {{ squote .Values.migrations.engineDir }}
+              {{- end }}
+              {{- if has .Values.validate.where (list "job" "both") }}
+              echo "donat: validate the current release"
+              DONAT_CONFIG_SOURCE=database donat validate
               {{- end }}
               {{- end }}
               {{- if $validate }}

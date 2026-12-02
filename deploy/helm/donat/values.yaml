@@ -117,6 +117,41 @@ login:
   publicUrl: ""
 
 # ---------------------------------------------------------------------------
+# Configuration kept in the database (ADR platform/010, spec 022)
+# ---------------------------------------------------------------------------
+configuration:
+  # Serve the deployment's current release from its own database instead of
+  # a metadata directory: the editors change it from the panel or through
+  # the `config_*` MCP tools, and an applier publishes each release without
+  # a deploy. The migration Job creates the first release:
+  #
+  #   1. the engine's schema (and the application's, when configured),
+  #   2. with `metadata.source: none`, `donat config init --editor
+  #      <firstEditor>` — an empty first release naming the role that may
+  #      edit; with `configMap` or `bundle`, `donat config import` of that
+  #      metadata as the first release — only while there is none: once a
+  #      release is current the editors own the configuration, and an upgrade
+  #      never brings the seed in again (`image` is not readable by the Job),
+  #   3. Process revisions and event-trigger DDL for the current release,
+  #   4. `donat validate` of the current release.
+  #
+  # Then a second Deployment, `<fullname>-applier`, runs `donat apply` with
+  # the engine's environment: one at a time (an advisory lock holds that),
+  # no port, nothing routed to it. A release that changes what the engine
+  # builds at start-up (connectors, storage, processes, triggers) is served
+  # by the engine pods starting again, which the Deployment does.
+  fromDatabase: false
+  # The role `donat config init` names as editor of the first release.
+  firstEditor: ""
+  applier:
+    resources:
+      requests:
+        cpu: 20m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+
+# ---------------------------------------------------------------------------
 # Metadata: what the engine serves
 # ---------------------------------------------------------------------------
 metadata:

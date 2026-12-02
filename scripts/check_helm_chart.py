@@ -40,6 +40,13 @@ BUNDLE = [
 ]
 # (arguments, words the failure message must contain)
 REFUSALS: list[tuple[list[str], str]] = [
+    # Configuration kept in the database (spec 022): the database is the
+    # metadata, the first release names an editor, the Job creates it.
+    (["--set", "configuration.fromDatabase=true"], "needs configuration.firstEditor"),
+    (["--set", "configuration.fromDatabase=true", "--set", "configuration.firstEditor=owner",
+      "--set", "metadata.source=image"], "image is not read by the migration Job"),
+    (["--set", "configuration.fromDatabase=true", "--set", "configuration.firstEditor=owner",
+      "--set", "migrations.enabled=false"], "needs migrations.enabled"),
     (["--set", "env.DONAT_AUTH_SESSION_KEY=x"], "looks like a credential"),
     (["--set", "env.DONAT_DATABASE_URL=postgresql://x"], "looks like a credential"),
     (["--set", "env.DONAT_GRAPHQL_JWT_SECRET=x"], "looks like a credential"),
@@ -172,6 +179,23 @@ REFUSALS: list[tuple[list[str], str]] = [
 
 # (arguments, text the rendered output must contain)
 RENDERS: list[tuple[list[str], str]] = [
+    # Kept in the database: the engine reads its current release, the Job
+    # creates the first one, and an applier runs beside the engine.
+    (["--set", "configuration.fromDatabase=true", "--set", "configuration.firstEditor=owner",
+      "--show-only", "templates/deployment.yaml"],
+     "name: DONAT_CONFIG_SOURCE\n              value: database"),
+    (["--set", "configuration.fromDatabase=true", "--set", "configuration.firstEditor=owner",
+      "--show-only", "templates/migrations-job.yaml"],
+     "donat config init --editor 'owner'"),
+    # Seeded from metadata, once: imported only while no release is current,
+    # and the engine is never also pointed at the directory.
+    (["--set", "configuration.fromDatabase=true", "--set", "configuration.firstEditor=owner",
+      "--set", "metadata.source=configMap", "--set", "metadata.files.version\\.yaml=version: 3",
+      "--show-only", "templates/migrations-job.yaml"],
+     "if donat config show >/dev/null 2>&1; then"),
+    (["--set", "configuration.fromDatabase=true", "--set", "configuration.firstEditor=owner",
+      "--show-only", "templates/applier.yaml"],
+     "args:\n            - apply"),
     # What the engine counts is on its own port, and only when asked for.
     (["--set", "metrics.enabled=true"], "name: DONAT_METRICS_PORT"),
     (["--set", "metrics.enabled=true", "--set", "metrics.serviceMonitor.enabled=true"], "kind: ServiceMonitor"),
@@ -286,6 +310,13 @@ RENDERS: list[tuple[list[str], str]] = [
 ]
 # Text a render must NOT contain.
 ABSENT: list[tuple[list[str], str]] = [
+    # Kept in the database and seeded from metadata: the engine is never
+    # also given the directory (it would refuse both), and no applier
+    # without it.
+    (["--set", "configuration.fromDatabase=true", "--set", "configuration.firstEditor=owner",
+      "--set", "metadata.source=configMap", "--set", "metadata.files.version\\.yaml=version: 3",
+      "--show-only", "templates/deployment.yaml"], "DONAT_METADATA_DIR"),
+    ([], "component: applier"),
     # No policy, quota or limit range unless asked for: a self-hosted network is its own.
     ([], "kind: NetworkPolicy"),
     ([], "kind: ResourceQuota"),

@@ -157,6 +157,17 @@ the Deployment, so a wrong value stops the render before anything is applied.
 {{- fail "migrations.application.files and migrations.application.existingConfigMap are two answers to one question; set one" -}}
 {{- end -}}
 {{- include "donat.extraSourcesCheck" . -}}
+{{- if .Values.configuration.fromDatabase -}}
+{{- if eq .Values.metadata.source "image" -}}
+{{- fail "configuration.fromDatabase seeds the first release from metadata.source configMap or bundle, or none for an empty one; image is not read by the migration Job" -}}
+{{- end -}}
+{{- if not .Values.configuration.firstEditor -}}
+{{- fail "configuration.fromDatabase needs configuration.firstEditor: the role the first release lets edit" -}}
+{{- end -}}
+{{- if not .Values.migrations.enabled -}}
+{{- fail "configuration.fromDatabase needs migrations.enabled: the migration Job creates the first release" -}}
+{{- end -}}
+{{- end -}}
 {{- if not (has .Values.validate.where (list "job" "initContainer" "both" "none")) -}}
 {{- fail (printf "validate.where must be one of job, initContainer, both, none (got %q)" .Values.validate.where) -}}
 {{- end -}}
@@ -344,9 +355,13 @@ not finished applying.
   value: {{ $v.shutdown.readinessDelaySeconds | int | quote }}
 - name: DONAT_SHUTDOWN_GRACE_SECONDS
   value: {{ $v.shutdown.graceSeconds | int | quote }}
-{{- if ne $v.metadata.source "none" }}
+{{- if and (ne $v.metadata.source "none") (not $v.configuration.fromDatabase) }}
 - name: DONAT_METADATA_DIR
   value: {{ $v.metadata.path | quote }}
+{{- end }}
+{{- if $v.configuration.fromDatabase }}
+- name: DONAT_CONFIG_SOURCE
+  value: database
 {{- end }}
 {{- if not $v.panel.enabled }}
 - name: DONAT_UI_DIR
@@ -619,7 +634,7 @@ upgrade the apiserver refuses.
 {{- end -}}
 
 {{- define "donat.validateWanted" -}}
-{{- if ne .Values.metadata.source "none" -}}
+{{- if and (ne .Values.metadata.source "none") (not .Values.configuration.fromDatabase) -}}
 {{- if has .Values.validate.where (list "job" "both") -}}job {{ end -}}
 {{- if has .Values.validate.where (list "initContainer" "both") -}}init{{- end -}}
 {{- end -}}
