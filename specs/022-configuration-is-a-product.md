@@ -356,8 +356,12 @@ projects that already have them.
    database by transaction id), when it stays `started`; one left `started`
    refuses the release until `donat config data-change
    --forget <path>`, and one that ran and changed is refused (add a new
-   one). A release with data changes and no such role is refused. *Not
-   yet:* the scratch check. Formerly not yet: `checks`, renames,
+   one). A release with data changes and no such role is refused. *The scratch check:* not
+   built, by decision — platform/011: every refusal is planned before
+   anything changes, what runs before the check is additive, data changes
+   roll back, destructive and contract steps run after it under their lock;
+   a scratch copy would need `CREATEDB` and `pg_dump`, which hosted roles do
+   not have, and would add only running the release's tests first. Formerly not yet: `checks`, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or
    columns that the serving release does not read. Every check that does not
