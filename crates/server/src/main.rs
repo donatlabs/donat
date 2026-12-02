@@ -498,7 +498,7 @@ async fn finish_drops(
         let Some(current) = config_store::current_release(database_url).await? else {
             return anyhow::Ok(());
         };
-        if !current.documents.iter().any(|d| d.content.contains("drop_columns")) {
+        if !current.documents.iter().any(|d| d.content.contains("drop_columns") || d.content.contains("drop_tables")) {
             return Ok(());
         }
         let dir = config_store::PrivateDir::new("donat-finish")?;
@@ -513,25 +513,44 @@ async fn finish_drops(
             let selection = resolve_metadata_source(args, dir.path().to_path_buf(), Some(&source.name), &|name| {
                 donat_server::secrets::current(name).ok_or(std::env::VarError::NotPresent)
             })?;
-            match schema::plan_for(&selection.database_url, &source.tables, None, &names).await? {
-                schema::Applied::Done { steps, .. } => {
-                    let drops: Vec<String> = steps.into_iter().filter(|step| schema::destroys(step)).collect();
-                    if let schema::Applied::Done { steps: done, .. } =
-                        schema::execute(&selection.database_url, &drops).await?
-                    {
-                        for step in done {
-                            tracing::info!(release = current.number, "{step}");
+            // Columns and tables apart: a table kept for a reason does not
+            // keep the columns the release drops, nor the other way round.
+            let mut columns_only = source.clone();
+            columns_only.drop_tables.clear();
+            let mut tables_only = source.clone();
+            tables_only.tables.clear();
+            for part in [columns_only, tables_only] {
+                let drops = match schema::plan_for(&selection.database_url, &part, None, &names).await? {
+                    schema::Applied::Done { steps, .. } => {
+                        steps.into_iter().filter(|step| schema::destroys(step)).collect()
+                    }
+                    schema::Applied::Refused(found) => {
+                        for problem in found {
+                            if said.insert(problem.clone()) {
+                                tracing::warn!(release = current.number, %problem, "what the release drops is kept");
+                            }
                         }
+                        Vec::new()
+                    }
+                    schema::Applied::Retry(_) => Vec::new(),
+                };
+                // One at a time: a drop the database refuses (a foreign key
+                // from another table) keeps that one only, said once.
+                for step in drops {
+                    match schema::execute(&selection.database_url, std::slice::from_ref(&step)).await? {
+                        schema::Applied::Done { .. } => {
+                            tracing::info!(release = current.number, "{}", schema::shown(&step));
+                        }
+                        schema::Applied::Refused(found) => {
+                            for problem in found {
+                                if said.insert(problem.clone()) {
+                                    tracing::warn!(release = current.number, %problem, "what the release drops is kept");
+                                }
+                            }
+                        }
+                        schema::Applied::Retry(_) => {}
                     }
                 }
-                schema::Applied::Refused(found) => {
-                    for problem in found {
-                        if said.insert(problem.clone()) {
-                            tracing::warn!(release = current.number, %problem, "a column the release drops is kept");
-                        }
-                    }
-                }
-                schema::Applied::Retry(_) => {}
             }
         }
         Ok(())
@@ -656,7 +675,7 @@ async fn check_release(
     for (source, selection) in postgres.iter().zip(&sources) {
         match schema::plan_for(
             &selection.database_url,
-            &source.tables,
+            source,
             serving.as_deref(),
             &publishing,
         )
@@ -693,7 +712,7 @@ async fn check_release(
             }) => {
                 notes.extend(said);
                 for step in &done {
-                    tracing::info!(release = number, source = %selection.source_name, "{step}");
+                    tracing::info!(release = number, source = %selection.source_name, "{}", schema::shown(step));
                 }
             }
             Ok(Applied::Refused(found)) => return Err(Verdict::Refuse(found.join("\n"))),
@@ -732,7 +751,7 @@ async fn check_release(
         match schema::execute(&selection.database_url, drops).await {
             Ok(Applied::Done { steps: done, .. }) => {
                 for step in &done {
-                    tracing::info!(release = number, source = %selection.source_name, "{step}");
+                    tracing::info!(release = number, source = %selection.source_name, "{}", schema::shown(step));
                 }
             }
             Ok(Applied::Refused(found)) => return Err(Verdict::Refuse(found.join("\n"))),

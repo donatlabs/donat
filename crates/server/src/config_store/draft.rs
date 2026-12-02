@@ -190,7 +190,29 @@ pub async fn edit(
         .map(|row| (row.get(0), row.get(1)))
         .collect();
     let edits = verb(&documents).map_err(|refusal| anyhow!(refusal))?;
-    let writes: Vec<(String, String)> = edits
+    // An edit that leaves nothing deletes the document.
+    let (deletes, edits_kept): (Vec<_>, Vec<_>) =
+        edits.iter().partition(|edit| edit.after.is_empty());
+    if !deletes.is_empty() {
+        refuse_while_queued(&transaction).await?;
+    }
+    for edit in deletes {
+        let deleted = transaction
+            .execute(
+                "DELETE FROM donat_config.draft_document WHERE path = $1",
+                &[&edit.path],
+            )
+            .await?;
+        if deleted > 0 {
+            transaction
+                .execute(
+                    "INSERT INTO donat_config.journal (actor, action, path) VALUES ($1, 'draft_deleted', $2)",
+                    &[&actor, &edit.path],
+                )
+                .await?;
+        }
+    }
+    let writes: Vec<(String, String)> = edits_kept
         .iter()
         .map(|edit| (edit.path.clone(), edit.after.clone()))
         .collect();

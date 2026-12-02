@@ -748,6 +748,107 @@ pub fn add_source(
     Ok(edits)
 }
 
+/// Drop a table the configuration made: it leaves the source's tables (its
+/// file goes too) and `drop_tables` in `databases.yaml` names it with the
+/// rows it destroys. The applier drops it only when the database says the
+/// same number, the release names it nowhere else, and the configuration
+/// made it; while the release being served still names it, the drop waits.
+pub fn drop_table(
+    documents: &BTreeMap<String, String>,
+    source: &str,
+    table: &str,
+    confirm: i64,
+) -> Result<Vec<Edit>, String> {
+    let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+    let mut edits = Vec::new();
+    match owned_table(documents, source, table) {
+        Ok((path, before, document, index)) => {
+            let entry = match index {
+                Some(index) => document[index].clone(),
+                None => document.clone(),
+            };
+            if entry.get("columns").and_then(Value::as_sequence).is_none() {
+                return Err(format!(
+                    "`{schema}.{name}` is the database's, tracked as it is: the configuration drops only tables it made — take it out with config_write_document instead"
+                ));
+            }
+            let list_path = tables_path(source);
+            let mut list = parse(&list_path, &documents[&list_path])?;
+            let file = path
+                .strip_prefix(&format!("databases/{source}/tables/"))
+                .map(str::to_string);
+            if let Some(entries) = list.as_sequence_mut() {
+                entries.retain(|entry| match index {
+                    Some(_) => table_of(entry) != Some((schema.to_string(), name.to_string())),
+                    None => included_file(entry) != file,
+                });
+            }
+            edits.push(Edit {
+                path: list_path.clone(),
+                before: Some(documents[&list_path].clone()),
+                after: render(&list),
+            });
+            if index.is_none() {
+                // The table's own file: deleted (an empty `after`).
+                edits.push(Edit {
+                    path,
+                    before: Some(before),
+                    after: String::new(),
+                });
+            }
+        }
+        // Not declared any more: dropped already in this draft, its count
+        // corrected below.
+        Err(refusal) => {
+            if !documents.contains_key(&tables_path(source)) {
+                return Err(refusal);
+            }
+        }
+    }
+    let path = "databases/databases.yaml";
+    let Some(text) = documents.get(path) else {
+        return Err(format!("the configuration has no `{path}`"));
+    };
+    let mut list = parse(path, text)?;
+    let entry = list
+        .as_sequence_mut()
+        .and_then(|sources| {
+            sources
+                .iter_mut()
+                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(source))
+        })
+        .and_then(Value::as_mapping_mut)
+        .ok_or_else(|| unknown_source(documents, source))?;
+    let drops = entry
+        .entry("drop_tables".into())
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    let Some(drops) = drops.as_sequence_mut() else {
+        return Err(format!("`{path}`: drop_tables is not a list"));
+    };
+    let already = drops.iter().any(|d| {
+        d.get("name").and_then(Value::as_str) == Some(name)
+            && d.get("schema").and_then(Value::as_str).unwrap_or("public") == schema
+    });
+    if edits.is_empty() && !already {
+        return Err(format!("source `{source}` has no table `{schema}.{name}`"));
+    }
+    drops.retain(|d| {
+        !(d.get("name").and_then(Value::as_str) == Some(name)
+            && d.get("schema").and_then(Value::as_str).unwrap_or("public") == schema)
+    });
+    let mut dropped = Mapping::new();
+    dropped.insert("schema".into(), schema.into());
+    dropped.insert("name".into(), name.into());
+    dropped.insert("confirm".into(), confirm.into());
+    drops.push(Value::Mapping(dropped));
+    edits.push(Edit {
+        path: path.to_string(),
+        before: Some(text.clone()),
+        after: render(&list),
+    });
+    Ok(edits)
+}
+
 /// The tables each source declares, as `config_tables` lists them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SourceTables {
@@ -929,6 +1030,73 @@ mod tests {
 
     fn column(yaml: &str) -> donat_metadata::DeclaredColumn {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn a_made_table_is_dropped_with_its_file_and_a_tracked_one_is_not() {
+        let edits = create_table(
+            &draft(),
+            "default",
+            NewTable {
+                schema: "public",
+                name: "notes",
+                columns: &[column("{ name: id, type: bigint, generated: identity }")],
+                primary_key: &["id".into()],
+                unique: &[],
+                indexes: &[],
+            },
+        )
+        .unwrap();
+        let documents = applied(draft(), &edits);
+        let dropped = drop_table(&documents, "default", "notes", 3).unwrap();
+        let file = "databases/default/tables/public_notes.yaml";
+        assert!(
+            dropped.iter().any(|e| e.path == file && e.after.is_empty()),
+            "{dropped:?}"
+        );
+        let databases = dropped
+            .iter()
+            .find(|e| e.path == "databases/databases.yaml")
+            .unwrap();
+        assert!(
+            databases.after.contains("drop_tables"),
+            "{}",
+            databases.after
+        );
+        let mut after = documents.clone();
+        for edit in &dropped {
+            if edit.after.is_empty() {
+                after.remove(&edit.path);
+            } else {
+                after.insert(edit.path.clone(), edit.after.clone());
+            }
+        }
+        assert!(!after["databases/default/tables/tables.yaml"].contains("notes"));
+        // Asked again, the count is corrected, not added twice.
+        let again = drop_table(&after, "default", "notes", 4).unwrap();
+        let databases = &again.last().unwrap().after;
+        assert_eq!(databases.matches("name: notes").count(), 1, "{databases}");
+        assert!(databases.contains("confirm: 4"), "{databases}");
+        // And what it wrote loads.
+        let dir = crate::config_store::PrivateDir::new("donat-test-drop-table").unwrap();
+        let docs: Vec<_> = after
+            .into_iter()
+            .map(|(path, content)| crate::config_store::Document { path, content })
+            .collect();
+        crate::config_store::write_dir(dir.path(), &docs).unwrap();
+        let metadata = donat_metadata::load_metadata_dir(dir.path()).unwrap();
+        assert_eq!(metadata.sources[0].drop_tables[0].name, "notes");
+
+        // A table tracked as the database has it is never dropped from here.
+        let tracked = applied(
+            draft(),
+            &add_table(&draft(), "default", "public", "pets").unwrap(),
+        );
+        assert!(
+            drop_table(&tracked, "default", "pets", 0)
+                .unwrap_err()
+                .contains("only tables it made")
+        );
     }
 
     #[test]

@@ -45,6 +45,11 @@ tools.
   drop only once they agree. The release that drops a column must name it
   nowhere else; if the release being served still does, the drop waits and
   is made once the new release is served — nothing to do but say so.
+- `config_drop_table` drops a table the configuration created, the same
+  way: `confirm` is its row count, and every relationship or grant naming
+  it goes first. A table the database already had (tracked with
+  `config_add_table`) is never dropped from the configuration — say so, and
+  untrack it instead if that is what the person means.
 - A connector (an outside API) is declared as in a metadata directory —
   `config_write_document` for its declaration — with its credentials kept as
   secrets (`config_set_secret APP_…`) and named by `value_from_env` —
