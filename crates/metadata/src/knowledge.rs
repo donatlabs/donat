@@ -71,6 +71,11 @@ pub const CONTEXT_TOOL_NAMES: [&str; 5] = [
 /// roles that block names. Reserved like the five above, and kept out of
 /// their list, whose length and order are how the read tools are listed.
 pub const STORE_QUERY_TOOL: &str = "store_query";
+/// How many days an agent's memory is kept when
+/// `context.store_query.retention_days` does not say.
+pub const DEFAULT_MEMORY_RETENTION_DAYS: u32 = 90;
+/// The most days `context.store_query.retention_days` may say: ten years.
+pub const MAX_MEMORY_RETENTION_DAYS: u32 = 3_650;
 /// The source every pair an agent stored is served under. No knowledge file
 /// may claim it: the label is how a reader tells what a person wrote from what
 /// an agent did.
@@ -731,6 +736,11 @@ pub(crate) fn validate_context(
             return Err(format!(
                 "context.store_query.subject `{}` names a role, not a person: everyone acting in the role would share one memory",
                 store.subject
+            ));
+        }
+        if !(1..=MAX_MEMORY_RETENTION_DAYS).contains(&store.retention_days) {
+            return Err(format!(
+                "context.store_query.retention_days must be from 1 to {MAX_MEMORY_RETENTION_DAYS}"
             ));
         }
     }

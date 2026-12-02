@@ -400,3 +400,62 @@ fn two_facts_on_one_topic_at_once_leave_one_live() {
         .get(0);
     assert_eq!(total, 20, "every fact is kept, all but one closed");
 }
+
+/// `context.store_query.retention_days` is how long both kinds of memory are
+/// kept, and what the two writing tools tell the agent.
+#[test]
+fn memory_is_kept_as_many_days_as_the_deployment_declares() {
+    let declared = MCP.replace(
+        "  store_query:\n    permissions: [user]\n",
+        "  store_query:\n    permissions: [user]\n    retention_days: 730\n",
+    );
+    let s = served("agent_facts_retention", &declared);
+    structured(&call(
+        &s,
+        "user",
+        Some("alice"),
+        "remember_fact",
+        remember("customer 42", "payment", "pays by card"),
+    ));
+    structured(&call(
+        &s,
+        "user",
+        Some("alice"),
+        "store_query",
+        json!({ "nl_query": "Which pets are available?",
+                "tool": "pets_available", "arguments": { "limit": 5 } }),
+    ));
+    let mut database =
+        postgres::Client::connect(s.db_url(), postgres::NoTls).expect("connect to suite db");
+    for table in ["agent_fact", "stored_query"] {
+        let days: i32 = database
+            .query_one(
+                &format!(
+                    "select round(extract(epoch from expires_at - now()) / 86400)::int \
+                     from donat.{table} where subject = 'alice'"
+                ),
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("{table}: {error}"))
+            .get(0);
+        assert_eq!(days, 730, "{table}");
+    }
+    let (status, listed) = s.post(
+        "/mcp",
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        &as_person("user", Some("alice")),
+    );
+    assert_eq!(status, 200, "{listed}");
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    for name in ["store_query", "remember_fact"] {
+        let description = tools
+            .iter()
+            .find(|tool| tool["name"] == json!(name))
+            .and_then(|tool| tool["description"].as_str())
+            .unwrap_or_else(|| panic!("{name} is listed"));
+        assert!(
+            description.contains("expires 730 days"),
+            "{name}: {description}"
+        );
+    }
+}

@@ -45,7 +45,8 @@
 //! reader is not told of a call its role may no longer make. Nothing is
 //! deleted for failing: a redeploy back serves the pair again.
 //!
-//! A pair expires ninety days after it was last stored. No read waits for
+//! A pair expires `context.store_query.retention_days` (ninety unless it says)
+//! days after it was last stored. No read waits for
 //! that to be acted on — every statement leaves an expired pair out — and a
 //! drainable sweep removes what expired, so that what a person asked does not
 //! outlive its use. The sweep runs only where a role may store.
@@ -84,8 +85,6 @@ const FACT_TABLE: &str = "agent_fact";
 /// The most live pairs one caller holds. A store leaves the caller with no
 /// more than this: what it finds beyond it, stored longest ago, is evicted.
 const MAX_PAIRS_PER_CALLER: i64 = 200;
-/// How long a pair is kept after it was last stored.
-pub(super) const EXPIRY_DAYS: i32 = 90;
 /// What a served pair's `path` starts with. There is no file behind it: it is
 /// the pair's handle, stable for as long as the question is the caller's.
 const PATH_PREFIX: &str = "stored_queries/";
@@ -153,6 +152,9 @@ pub(crate) struct StoreConfig {
     /// The statements `remember_fact` and `recall_facts` are (ADR 030).
     pub(super) remember_fact_statement: String,
     pub(super) recall_facts_statement: String,
+    /// How many days a pair is kept after it was last stored, and a fact
+    /// after it was remembered: `context.store_query.retention_days`.
+    pub(super) retention_days: i32,
 }
 
 impl StoreConfig {
@@ -209,6 +211,7 @@ impl StoreConfig {
             read_statement: read_statement(gate.as_ref()),
             remember_fact_statement: super::facts::remember_statement(gate.as_ref()),
             recall_facts_statement: super::facts::recall_statement(gate.as_ref()),
+            retention_days: i32::try_from(store.retention_days).unwrap_or(i32::MAX),
         }))
     }
 
@@ -442,10 +445,10 @@ pub(super) fn split_tags(tags: &str) -> Vec<String> {
 /// The definition of `store_query` as `tools/list` gives it to a role that may
 /// store: after the five context tools that read, before the metric tools and
 /// the published ones.
-pub(crate) fn store_query_def() -> Json {
+pub(crate) fn store_query_def(retention_days: u32) -> Json {
     json!({
         "name": STORE_QUERY_TOOL,
-        "description": "Store a question you answered and the tool call that answered it, so that recall_queries and list_stored_queries return it to you next time. Store by default once a call answered a clear question and the user confirmed the answer, went on to a follow-up, or said nothing against it. Do not store when the call failed, the user said the answer is wrong, the call was exploratory with no question behind it, or the user asked you not to. `nl_query` is the user's original question, not a paraphrase. The call is checked as if you made it now and is refused if your role could not make it. Only a call that reads can be stored: a tool that inserts, updates, deletes or runs an action is refused. What you store is yours alone: no other person, role or tenant is shown it, and it expires 90 days after you last stored it. Storing the same question again replaces the call paired with it. Returns {\"path\": \"...\"}.",
+        "description": format!("Store a question you answered and the tool call that answered it, so that recall_queries and list_stored_queries return it to you next time. Store by default once a call answered a clear question and the user confirmed the answer, went on to a follow-up, or said nothing against it. Do not store when the call failed, the user said the answer is wrong, the call was exploratory with no question behind it, or the user asked you not to. `nl_query` is the user's original question, not a paraphrase. The call is checked as if you made it now and is refused if your role could not make it. Only a call that reads can be stored: a tool that inserts, updates, deletes or runs an action is refused. What you store is yours alone: no other person, role or tenant is shown it, and it expires {retention_days} days after you last stored it. Storing the same question again replaces the call paired with it. Returns {{\"path\": \"...\"}}."),
         "annotations": {
             "title": "Store Query",
             "readOnlyHint": false,
@@ -919,7 +922,7 @@ async fn write(
         &arguments,
         &pair.tags,
         &MAX_PAIRS_PER_CALLER,
-        &EXPIRY_DAYS,
+        &store.retention_days,
     ];
     if let Some(serving) = &store.serving {
         values.push(serving);

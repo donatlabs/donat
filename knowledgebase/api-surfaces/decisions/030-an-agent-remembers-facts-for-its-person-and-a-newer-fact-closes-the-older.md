@@ -43,7 +43,12 @@ may keep the other.
 - `recall_facts` returns live, unexpired facts, newest first, optionally about
   one thing, with `since`.
 - Facts expire 90 days after they were remembered, like pairs. The memory
-  sweep removes them. `donat memory forget --subject` erases a person's facts,
+  sweep removes them. (Amended 2026-12-02: both expire after
+  `context.store_query.retention_days`, 90 when left out, 1 to 3650. A team
+  running an agent for an owner found 90 days too short for what the agent
+  learns about customers and suppliers, and the only way out was a manual
+  dump into knowledge. Ten years, not "never": a bound keeps the sweep and the
+  promise to the person meaningful.) `donat memory forget --subject` erases a person's facts,
   and tenant export and erase include `donat.agent_fact` by name.
 - `store_problem` requires both engine tables. A database migrated before
   this one is told to run `donat migrate`.
