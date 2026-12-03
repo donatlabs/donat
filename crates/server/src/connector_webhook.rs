@@ -86,7 +86,15 @@ pub async fn receive(
         // there is nowhere to put it: nothing is parsed beyond what the
         // signature needed, nothing is stored, and the answer is the one the
         // route matrix names.
-        Ok(VerifiedDelivery::Unacknowledged) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        //
+        // The one exception is a person binding a chat: a `/start <code>`
+        // to the bot of a notification channel (spec 023).
+        Ok(VerifiedDelivery::Unacknowledged) => {
+            match crate::notifications::receive_binding(&state, &instance, &raw_body).await {
+                Some(response) => response,
+                None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        }
         Ok(VerifiedDelivery::Correlated(event)) => {
             let event = *event;
             let Some(trigger) = trigger_id.and_then(|trigger_id| {

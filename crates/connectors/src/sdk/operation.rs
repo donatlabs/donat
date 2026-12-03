@@ -221,6 +221,13 @@ pub enum JsonTemplate {
     Input(String),
     Object(Vec<(String, JsonTemplate)>),
     Array(Vec<JsonTemplate>),
+    /// An object field that is sent only when the named input is given and
+    /// not null; left out of the body otherwise. Valid only as the value of
+    /// an object field.
+    WhenGiven {
+        input: String,
+        value: Box<JsonTemplate>,
+    },
 }
 
 impl JsonTemplate {
@@ -245,6 +252,15 @@ impl JsonTemplate {
         Self::Array(values.into_iter().collect())
     }
 
+    /// An object field sent only when `input` is given: `value` is rendered
+    /// then, and the field is left out of the body otherwise.
+    pub fn when_given(input: &str, value: JsonTemplate) -> Self {
+        Self::WhenGiven {
+            input: input.to_owned(),
+            value: Box::new(value),
+        }
+    }
+
     fn validate(&self) -> Result<(), OperationError> {
         match self {
             Self::Literal(_) => Ok(()),
@@ -253,10 +269,48 @@ impl JsonTemplate {
                 if name.is_empty() || name.contains(['{', '}']) {
                     return Err(OperationError::new("body keys must be static"));
                 }
-                value.validate()
+                match value {
+                    Self::WhenGiven { input, value } => {
+                        validate_input_name(input)?;
+                        value.validate()
+                    }
+                    value => value.validate(),
+                }
             }),
             Self::Array(values) => values.iter().try_for_each(Self::validate),
+            Self::WhenGiven { .. } => Err(OperationError::new(
+                "a field sent only when its input is given must be an object field",
+            )),
         }
+    }
+
+    /// The inputs that are sent only when given: an operation's contract
+    /// declares them optional.
+    pub(in crate::sdk) fn optional_input_names(&self) -> Vec<String> {
+        fn visit(template: &JsonTemplate, names: &mut Vec<String>) {
+            match template {
+                JsonTemplate::Literal(_) | JsonTemplate::Input(_) => {}
+                JsonTemplate::Object(fields) => {
+                    for (_, value) in fields {
+                        visit(value, names);
+                    }
+                }
+                JsonTemplate::Array(values) => {
+                    for value in values {
+                        visit(value, names);
+                    }
+                }
+                JsonTemplate::WhenGiven { input, .. } => {
+                    if !names.iter().any(|seen| seen == input) {
+                        names.push(input.clone());
+                    }
+                }
+            }
+        }
+
+        let mut names = Vec::new();
+        visit(self, &mut names);
+        names
     }
 
     /// The named input slots this template reads, in declaration order and
@@ -280,6 +334,12 @@ impl JsonTemplate {
                         visit(value, names);
                     }
                 }
+                JsonTemplate::WhenGiven { input, value } => {
+                    if !names.iter().any(|seen| seen == input) {
+                        names.push(input.clone());
+                    }
+                    visit(value, names);
+                }
             }
         }
 
@@ -297,6 +357,17 @@ impl JsonTemplate {
             Self::Object(fields) => {
                 let mut object = JsonMap::new();
                 for (name, value) in fields {
+                    if let Self::WhenGiven {
+                        input: given,
+                        value,
+                    } = value
+                    {
+                        if input.get(given).is_none_or(JsonValue::is_null) {
+                            continue;
+                        }
+                        object.insert(name.clone(), value.render(input)?);
+                        continue;
+                    }
                     object.insert(name.clone(), value.render(input)?);
                 }
                 Ok(JsonValue::Object(object))
@@ -306,6 +377,9 @@ impl JsonTemplate {
                 .map(|value| value.render(input))
                 .collect::<Result<Vec<_>, _>>()
                 .map(JsonValue::Array),
+            Self::WhenGiven { .. } => Err(ConnectorFailure::invariant(
+                "a field sent only when its input is given is not an object field",
+            )),
         }
     }
 }
@@ -1388,8 +1462,10 @@ impl OperationBuilder {
             }
         }
         if let BodySource::Json(template) = &body {
+            let optional = template.optional_input_names();
             for name in template.input_names() {
-                inputs.entry(name).or_insert((ValueScalar::Json, true));
+                let required = !optional.contains(&name);
+                inputs.entry(name).or_insert((ValueScalar::Json, required));
             }
         }
         for (name, scalar, required) in &self.declared_inputs {

@@ -32,6 +32,8 @@ pub mod mcp;
 pub mod memory_cli;
 pub mod metadata_env;
 pub mod migrate;
+pub mod notifications;
+pub mod notifications_cli;
 pub mod otlp;
 pub mod panel;
 pub mod pgtls;

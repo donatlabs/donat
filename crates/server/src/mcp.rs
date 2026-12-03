@@ -2464,6 +2464,13 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
     // Then the unanswered-question tools, for a role `context.unanswered`
     // names as a reporter or a reader.
     tools.extend(unanswered::tool_defs(state, &engine, &session.role));
+    // Then the notification tools: binding, for a role a rule of
+    // `notifications.yaml` could reach; the delivery log, for its readers.
+    tools.extend(crate::notifications::tool_defs(
+        state,
+        &engine,
+        &session.role,
+    ));
     // Then the configuration tools, for a role the current release names as
     // an editor.
     tools.extend(configuration::tool_defs(state, session));
@@ -2774,7 +2781,7 @@ fn mutation_output_schema() -> Json {
 /// Build a successful tool-call result. `structuredContent` carries the exact
 /// data; `content.text` deliberately avoids duplicating untrusted DB values
 /// into the model-visible transcript.
-fn tool_ok(data: Json) -> Json {
+pub(crate) fn tool_ok(data: Json) -> Json {
     if json_encoded_len(&data) > MCP_MAX_TOOL_RESULT_BYTES {
         return tool_err(
             format!("tool result omitted because it exceeded {MCP_MAX_TOOL_RESULT_BYTES} bytes"),
@@ -2790,7 +2797,7 @@ fn tool_ok(data: Json) -> Json {
 
 /// Build an error tool-call result: `content` (the message), `isError: true`,
 /// optionally carrying the GraphQL errors under `structuredContent`.
-fn tool_err(message: impl Into<String>, errors: Option<Json>) -> Json {
+pub(crate) fn tool_err(message: impl Into<String>, errors: Option<Json>) -> Json {
     let message = message.into();
     let message_too_large = message.len() > MCP_MAX_TOOL_ERROR_BYTES;
     let (message, message_sanitized) = if message_too_large {
@@ -2951,6 +2958,10 @@ async fn call_configured_tool(
     // A question the agent could not answer, reported or read back, for a
     // role `context.unanswered` names.
     if let Some(result) = unanswered::call(state, session, name, params).await {
+        return result;
+    }
+    // A person's own notification channels, and the delivery log.
+    if let Some(result) = crate::notifications::call(state, session, name, params).await {
         return result;
     }
     // A tool of a company's MCP server, called by the engine as a client.
@@ -3290,7 +3301,7 @@ fn tool_name_arg(params: &Json) -> Result<&str, String> {
     Ok(name)
 }
 
-fn tool_arguments(params: &Json, allowed: &[&str]) -> Result<Json, String> {
+pub(crate) fn tool_arguments(params: &Json, allowed: &[&str]) -> Result<Json, String> {
     let Some(args) = params.get("arguments").filter(|v| !v.is_null()) else {
         return Ok(Json::Object(JsonMap::new()));
     };

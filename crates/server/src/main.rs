@@ -180,6 +180,9 @@ enum Command {
     /// Calls that waited for a person's approval: list, forget.
     #[command(subcommand)]
     Approvals(ApprovalsCommand),
+    /// The chats people bound to be told what waits for them: forget.
+    #[command(subcommand)]
+    Notifications(NotificationsCommand),
     /// A company's existing MCP servers: pin what a published tool says.
     #[command(subcommand)]
     Mcp(McpCommand),
@@ -1130,6 +1133,31 @@ enum ApprovalsCommand {
     List(ApprovalsListArgs),
     /// Remove everything one person asked, or sweep what expired.
     Forget(ApprovalsForgetArgs),
+}
+
+/// A person binds their own chat to be told what waits for them (spec 023);
+/// nobody's address is in metadata, and no role reads the table. The operator
+/// removes a person's bindings here, as part of their erasure.
+#[derive(clap::Subcommand, Debug)]
+enum NotificationsCommand {
+    /// Remove everything notifications keep about one person.
+    Forget(NotificationsForgetArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct NotificationsForgetArgs {
+    /// Metadata source whose database holds the bindings.
+    #[arg(long)]
+    source: String,
+    /// Remove this person's bindings, codes and deliveries, in every role and
+    /// tenant.
+    #[arg(long)]
+    subject: String,
+    /// Repeat the subject. A bare flag would be too easy to paste.
+    #[arg(long)]
+    confirm: Option<String>,
+    #[arg(long)]
+    metadata_dir: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -2270,6 +2298,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
                 {
                     eprintln!("{warning}");
                 }
+                for warning in donat_server::notifications::advisories(&metadata) {
+                    eprintln!("{warning}");
+                }
             }
             require_consistent_metadata(&problems)?;
             return Ok(());
@@ -2366,6 +2397,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
         }
         Some(Command::Approvals(command)) => {
             return run_approvals_command(&args, command).await;
+        }
+        Some(Command::Notifications(command)) => {
+            return run_notifications_command(&args, command).await;
         }
         Some(Command::Mcp(command)) => {
             return run_mcp_command(&args, command).await;
@@ -2470,6 +2504,7 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
             iam: None,
             quotas: None,
             scim: None,
+            notifications: None,
             cubes: Vec::new(),
             knowledge: Default::default(),
         },
@@ -2505,6 +2540,12 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     // api-surfaces/033).
     if let Some(problem) =
         donat_server::connect::boot_problem(&metadata, auth.as_ref().map(|auth| &auth.config))
+    {
+        anyhow::bail!("{problem}");
+    }
+    // Every notice links to the panel: somewhere has to say where it is.
+    if let Some(problem) =
+        donat_server::notifications::boot_problem(&metadata, auth.as_ref().map(|auth| &auth.config))
     {
         anyhow::bail!("{problem}");
     }
@@ -2662,6 +2703,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     // Questions agents could not answer are kept the declared days.
     donat_server::mcp::spawn_unanswered_sweep(state.clone(), shutdown.stopping.clone(), &workers)
         .await;
+    // What the deployment owes people is sent, and kept 30 days, where
+    // `notifications.yaml` declares it.
+    donat_server::notifications::spawn(state.clone(), shutdown.stopping.clone(), &workers).await;
     // Metrics and spans pushed to the deployment's collector, when it names
     // one: on a timer, and once more after the last request of a stop is
     // answered (`requests_answered`, cancelled by the drain below).
@@ -3388,6 +3432,35 @@ async fn run_approvals_command(args: &Args, command: &ApprovalsCommand) -> anyho
     }
 }
 
+/// Forget one person's notification bindings, resolved as the memory
+/// commands are: the metadata directory names the source, and the source
+/// names its database.
+async fn run_notifications_command(
+    args: &Args,
+    command: &NotificationsCommand,
+) -> anyhow::Result<()> {
+    match command {
+        NotificationsCommand::Forget(forget) => {
+            let metadata_dir = forget
+                .metadata_dir
+                .clone()
+                .or_else(|| args.metadata_dir.clone())
+                .ok_or_else(|| anyhow::anyhow!("notifications commands need --metadata-dir"))?;
+            let selected =
+                resolve_metadata_source(args, metadata_dir, Some(&forget.source), &|name| {
+                    std::env::var(name)
+                })?;
+            donat_server::notifications_cli::forget_subject(
+                &selected.database_url,
+                &selected.source_name,
+                &forget.subject,
+                forget.confirm.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
 /// What the metadata names in the environment outside the prefix the
 /// deployment allows it, and what it asks of its connection past the ceiling
 /// the deployment set, in the words `serve` refuses with. Nothing without
@@ -3427,6 +3500,12 @@ fn serve_session_problems(metadata_dir: &Path) -> Vec<String> {
                 // api-surfaces/033); `serve` refuses without them.
                 .or_else(|| {
                     donat_server::connect::boot_problem(
+                        &metadata,
+                        sessions.auth.as_ref().map(|auth| &auth.config),
+                    )
+                })
+                .or_else(|| {
+                    donat_server::notifications::boot_problem(
                         &metadata,
                         sessions.auth.as_ref().map(|auth| &auth.config),
                     )

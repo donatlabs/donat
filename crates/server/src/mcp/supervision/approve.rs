@@ -276,6 +276,15 @@ async fn approve(
                     "marking approval request {id} executed changed {marked} rows"
                 )));
             }
+            crate::notifications::approval_decided(
+                engine,
+                &*tx,
+                id,
+                &claimed.tool,
+                crate::notifications::Decision::Approved,
+            )
+            .await
+            .map_err(|error| unrecorded(database_error(error)))?;
             Approved::Executed(id)
         }
         Err(refused)
@@ -306,6 +315,15 @@ async fn approve(
                     "marking approval request {id} failed changed {marked} rows"
                 )));
             }
+            crate::notifications::approval_decided(
+                engine,
+                &*tx,
+                id,
+                &claimed.tool,
+                crate::notifications::Decision::Failed,
+            )
+            .await
+            .map_err(|error| unrecorded(database_error(error)))?;
             Approved::Failed(id)
         }
     };
@@ -374,7 +392,7 @@ async fn approve_upstream(
     }
     // The connection the outcome is recorded on, before anything is sent: a
     // pool that cannot give one now refuses the approval with nothing sent.
-    let recorder = who
+    let mut recorder = who
         .store
         .pool(engine)
         .map_err(unrecorded)?
@@ -409,7 +427,8 @@ async fn approve_upstream(
     let state = state.clone();
     let task = tokio::spawn(async move {
         let sent = crate::mcp::gateway::dispatch(&state, &metadata, &tool, arguments, &kept).await;
-        let recorded = record_dispatch(&recorder, id, &tool, &sent).await;
+        let engine = state.engine_snapshot().await;
+        let recorded = record_dispatch(&engine, &mut recorder, id, &tool, &sent).await;
         if let Err(error) = &recorded {
             tracing::error!(target: "donat::mcp", %id, %error, outcome = sent.word(), "an approved upstream call was sent and its outcome could not be recorded");
         }
@@ -460,7 +479,8 @@ fn not_connected_for_approver(id: Uuid, requester: &str, upstream: &str, refused
 
 /// Record what sending an approved upstream call of `tool` came to.
 async fn record_dispatch(
-    client: &deadpool_postgres::Object,
+    engine: &Engine,
+    client: &mut deadpool_postgres::Object,
     id: Uuid,
     tool: &str,
     sent: &crate::mcp::gateway::Dispatch,
@@ -494,11 +514,29 @@ async fn record_dispatch(
                 serde_json::to_vec(result).is_ok_and(|encoded| encoded.len() <= MAX_RESULT_BYTES)
             });
             let omitted = kept.is_none();
-            client
-                .execute(MARK_SENT_EXECUTED, &[&id, &kept, &omitted])
-                .await
+            return decided(
+                engine,
+                client,
+                id,
+                tool,
+                MARK_SENT_EXECUTED,
+                &[&id, &kept, &omitted],
+                crate::notifications::Decision::Approved,
+            )
+            .await;
         }
-        Dispatch::Refused(error) => client.execute(MARK_SENT_FAILED, &[&id, error]).await,
+        Dispatch::Refused(error) => {
+            return decided(
+                engine,
+                client,
+                id,
+                tool,
+                MARK_SENT_FAILED,
+                &[&id, error],
+                crate::notifications::Decision::Failed,
+            )
+            .await;
+        }
         Dispatch::NotSent(_) | Dispatch::NotConnected { .. } => {
             match client.execute(MARK_NOT_SENT, &[&id, &not_made]).await {
                 // The same call was asked for again while this one was being
@@ -515,6 +553,27 @@ async fn record_dispatch(
         Dispatch::Unknown(_) => return Ok(()),
     };
     outcome.map(|_| ()).map_err(database_error)
+}
+
+/// Record what an approved upstream call came to, and tell the person who
+/// asked, in one transaction.
+async fn decided(
+    engine: &Engine,
+    client: &mut deadpool_postgres::Object,
+    id: Uuid,
+    tool: &str,
+    statement: &str,
+    values: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    decision: crate::notifications::Decision,
+) -> Result<(), String> {
+    let tx = client.transaction().await.map_err(database_error)?;
+    tx.execute(statement, values)
+        .await
+        .map_err(database_error)?;
+    crate::notifications::approval_decided(engine, &*tx, id, tool, decision)
+        .await
+        .map_err(database_error)?;
+    tx.commit().await.map_err(database_error)
 }
 
 /// Why a call did not plan, in one line: the planner's first message, or why

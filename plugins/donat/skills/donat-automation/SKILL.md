@@ -1,6 +1,6 @@
 ---
 name: donat-automation
-description: Use when something must happen on a schedule, when a row changes, or when an outside system calls in - cron triggers, event triggers, verified inbound webhooks and actions, and which of them need no receiver at all.
+description: Use when something must happen on a schedule, when a row changes, when an outside system calls in, or when people must be told that something waits for them - cron triggers, event triggers, verified inbound webhooks, actions, notifications.yaml, and which of them need no receiver at all.
 ---
 
 # Scheduling, reacting, and being called
@@ -319,6 +319,53 @@ inserting into its own table, a bulk import. Nothing declarative can intercept
 those, so a trigger is the only place. Say so in a comment, and keep it to the
 minimum.
 
+## Telling people — notifications.yaml
+
+"Tell the manager when a call waits for them", "tell me when my request is
+approved", "tell ops when a refund flow fails" — about the engine's own events
+— is `notifications.yaml`, never a bot service, a trigger or a process of
+your own:
+
+```yaml
+# notifications.yaml
+channels:
+  - name: telegram
+    connector: workspace_bot       # a telegram instance declaring message.send
+    bot_username: acme_ops_bot     # links are https://t.me/<bot>?start=<code>
+notify:
+  - { on: approval.requested, to: deciders, via: [telegram] }   # approval.by, never the asker
+  - { on: approval.decided,   to: requester, via: [telegram] }  # approved / rejected / failed
+  - { on: process.failed, process: refund_order, to: { roles: [operator] }, via: [telegram] }
+  - { on: question.unanswered, to: readers, via: [telegram] }   # context.unanswered.readers
+link_base: https://panel.acme.example    # else DONAT_AUTH_PUBLIC_URL
+readers: [owner]                         # who gets list_notification_deliveries
+```
+
+- **Four events only.** A row changing is an event trigger's business. `to`
+  must fit the event (`deciders` only with `approval.requested`, `requester`
+  only with `approval.decided`, `readers` only with `question.unanswered`);
+  `{ roles: [...] }` fits all of them. `validate` refuses a mismatch by name.
+- **Who receives.** People who bound a chat themselves, at a role the rule
+  admits, in the event's tenant. No address — chat id, email — ever goes in
+  metadata. A person connects in the panel (`connect_notification_channel`
+  gives a ten-minute, one-use code; they send `/start <code>` to the bot) and
+  disconnects there. The bindings tools go to every role a rule can reach.
+- **What a message never contains:** the call's arguments, a rejection
+  reason, a process's input, a question's text. It says what happened and
+  links to the panel, where the person reads the details signed in. The
+  button in the chat opens the panel; it never approves anything.
+- The events must be kept in the database notifications live in
+  (`notifications.source`, default the tenanted source or `default`): a
+  notice is written in the same transaction as its event, and a send that
+  got no answer is never repeated (`unknown` in the delivery log).
+- **`process.failed` in a tenanted deployment** reaches the tenant the
+  instance's caller session carries. An instance started with none — by a
+  cron trigger, or a start as a fixed role — belongs to no tenant, and its
+  failure reaches nobody; `validate` warns. Start such a process with an
+  `invoke` that binds the tenant variable when its failures must be told.
+- Telling a business's own customers ("text the client their order
+  shipped") is still a process calling a connector — not this file.
+
 ## Choosing
 
 | What they said | Primitive |
@@ -333,6 +380,8 @@ minimum.
 | "every five minutes, pull each customer's data with their token" | cron trigger with `invoke: { action, foreach, then }` |
 | "every night, start the settlement flow for every store" | cron trigger with `invoke: { command, foreach }` |
 | "when the integration token is saved, sync once" | event trigger with `invoke` |
+| "tell the manager in Telegram when a call waits for approval" | `notifications.yaml`, `to: deciders` |
+| "tell ops when a flow fails" | `notifications.yaml`, `on: process.failed` |
 
 ## Talking about it to a non-technical partner
 
@@ -360,7 +409,9 @@ cheaper to ask now.
     variable where the source is tenanted, and its command is idempotent.
 9. Database triggers only for mechanical bookkeeping or unmediated writes, each
    with a comment saying which.
-10. `donat validate` green; a fired trigger observed, not assumed.
+10. Telling staff about approvals, failed processes or unanswered questions is
+    `notifications.yaml`: no address in metadata, no content in a message.
+11. `donat validate` green; a fired trigger observed, not assumed.
 
 ## Files to read
 

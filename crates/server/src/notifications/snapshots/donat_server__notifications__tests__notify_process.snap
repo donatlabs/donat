@@ -1,0 +1,18 @@
+---
+source: crates/server/src/notifications/mod.rs
+expression: "process_statement(\"''\")"
+---
+insert into donat.notification_delivery
+       (event, item, channel, binding_id, recipient_subject, recipient_role, tenant, body, link)
+select $1::text, e.item, b.channel, b.id, b.subject, b.role, b.tenant, e.body, e.link
+  from (select i.id::text as item, i.process_name, '' as tenant,
+               i.process_name || ' ' || i.id::text || ' failed in ' || i.current_state || '.' as body,
+               '/processes/' || i.id::text as link
+          from donat.process_instances i
+         where i.source_name = $5::text and i.id = $6::uuid) e
+  join donat.notification_binding b on b.tenant = e.tenant
+ where (b.role, b.channel) in (
+        select t.role, t.channel
+          from unnest($2::text[], $3::text[], $4::text[]) as t(process, role, channel)
+         where t.process = '' or t.process = e.process_name)
+on conflict (event, item, binding_id) do nothing

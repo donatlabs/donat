@@ -1,0 +1,19 @@
+---
+source: crates/server/src/notifications/mod.rs
+expression: approval_requested_statement(true)
+---
+insert into donat.notification_delivery
+       (event, item, channel, binding_id, recipient_subject, recipient_role, tenant, body, link)
+select $1::text, e.item, b.channel, b.id, b.subject, b.role, b.tenant, e.body, e.link
+  from (select r.id::text as item, r.tenant, r.requester_subject, r.requester_role,
+       coalesce((select nullif(btrim(u.user_alias), '') from donat.auth_user u where u.user_id = r.requester_subject limit 1), r.requester_subject) || ' asks to run ' || $8::text || '. Decide:' as body,
+       '/approvals?request=' || r.id::text as link
+  from donat.approval_request r
+ where r.id = $7::uuid) e
+  join donat.notification_binding b on b.tenant = e.tenant
+ where ((b.role, b.channel) in (select * from unnest($2::text[], $3::text[]))
+        and b.subject is distinct from e.requester_subject)
+    or (b.role, b.channel) in (select * from unnest($4::text[], $5::text[]))
+    or (b.subject = e.requester_subject and b.role = e.requester_role
+        and b.channel = any($6::text[]))
+on conflict (event, item, binding_id) do nothing

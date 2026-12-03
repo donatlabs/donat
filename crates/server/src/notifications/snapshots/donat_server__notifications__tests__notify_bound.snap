@@ -1,0 +1,10 @@
+---
+source: crates/server/src/notifications/mod.rs
+expression: bound_statement(None)
+---
+with c as (
+    select $3::text as tenant
+)
+select b.channel, to_char(b.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as connected_at
+  from donat.notification_binding b, c
+ where b.subject = $1::text and b.role = $2::text and b.tenant = c.tenant

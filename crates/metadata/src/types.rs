@@ -127,6 +127,10 @@ pub struct Metadata {
     /// people as (ADR api-surfaces/032). Absent, no `/scim` route is served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scim: Option<crate::scim::ScimMetadata>,
+    /// The optional `notifications.yaml`: which engine event tells whom,
+    /// through which connector (spec 023). Absent, nobody is told anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<crate::notifications::NotificationsMetadata>,
 
     /// Deployment-wide permission policy from the optional `permissions.yaml`.
     /// Absent means the default, which is what unconverted v2 metadata gets.

@@ -513,7 +513,7 @@ async fn report(
         None => String::new(),
     };
     let sentence = "the question could not be kept. Nothing was written.";
-    let client = store
+    let mut client = store
         .pool(engine)
         .map_err(|error| failed(REPORT_UNANSWERED, &error, sentence))?
         .get()
@@ -530,16 +530,32 @@ async fn report(
     if let Some(serving) = &store.serving {
         values.push(serving);
     }
-    let rows = client
-        .query(&store.report, &values)
-        .await
-        .map_err(|error| {
-            failed(
-                REPORT_UNANSWERED,
-                &crate::journal::database_error(&error),
-                sentence,
-            )
-        })?;
+    let database = |error: tokio_postgres::Error| {
+        failed(
+            REPORT_UNANSWERED,
+            &crate::journal::database_error(&error),
+            sentence,
+        )
+    };
+    let rows = if crate::notifications::tells_questions(engine) {
+        // Its readers are told in the transaction that keeps it.
+        let tx = client.transaction().await.map_err(database)?;
+        let rows = tx.query(&store.report, &values).await.map_err(database)?;
+        if let Some(row) = rows.first() {
+            let id = uuid::Uuid::parse_str(row.get::<_, &str>(0))
+                .map_err(|error| failed(REPORT_UNANSWERED, &error.to_string(), sentence))?;
+            crate::notifications::question_unanswered(engine, &*tx, id)
+                .await
+                .map_err(database)?;
+        }
+        tx.commit().await.map_err(database)?;
+        rows
+    } else {
+        client
+            .query(&store.report, &values)
+            .await
+            .map_err(database)?
+    };
     if rows.is_empty() {
         return Err("your tenant is not being served, so nothing was kept".to_string());
     }

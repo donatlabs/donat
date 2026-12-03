@@ -754,6 +754,9 @@ pub struct Engine {
     /// Where the questions agents could not answer are kept, and who reports
     /// and reads them: nothing without `context.unanswered` in `mcp.yaml`.
     pub(crate) unanswered: Option<Arc<crate::mcp::UnansweredStore>>,
+    /// Which event tells whom, through which channel, and the statements
+    /// that write and read what is owed: nothing without `notifications.yaml`.
+    pub(crate) notifications: Option<Arc<crate::notifications::NotificationStore>>,
 }
 
 /// Stages 1-7 of Process candidate construction. The value contains only
@@ -770,6 +773,7 @@ pub struct PureEngineCandidate {
     mcp_supervision: Arc<crate::mcp::SupervisionCatalog>,
     journal: Option<Arc<crate::journal::JournalStore>>,
     unanswered: Option<Arc<crate::mcp::UnansweredStore>>,
+    notifications: Option<Arc<crate::notifications::NotificationStore>>,
 }
 
 impl PureEngineCandidate {
@@ -924,6 +928,18 @@ fn compile_unanswered(
         .map_err(|problem| PlanError::validation("$.mcp.context.unanswered", problem))
 }
 
+/// Where the snapshot keeps what it owes people — or why the deployment
+/// cannot tell them as it declares.
+fn compile_notifications(
+    metadata: &Metadata,
+    catalogs: &HashMap<String, Catalog>,
+    supervision: &crate::mcp::SupervisionCatalog,
+) -> Result<Option<Arc<crate::notifications::NotificationStore>>, PlanError> {
+    crate::notifications::NotificationStore::compile(metadata, catalogs, supervision)
+        .map(|store| store.map(Arc::new))
+        .map_err(|problem| PlanError::validation("$.notifications", problem))
+}
+
 /// Compile one all-or-nothing serving candidate in dependency order without
 /// touching a database or publishing mutable state.
 pub fn compile_pure_engine_candidate(
@@ -989,6 +1005,7 @@ pub fn compile_pure_engine_candidate(
     )?;
     let journal = compile_journal(metadata, catalogs)?;
     let unanswered = compile_unanswered(metadata, catalogs)?;
+    let notifications = compile_notifications(metadata, catalogs, &mcp_supervision)?;
 
     Ok(PureEngineCandidate {
         rule_catalog,
@@ -1001,6 +1018,7 @@ pub fn compile_pure_engine_candidate(
         mcp_supervision,
         journal,
         unanswered,
+        notifications,
     })
 }
 
@@ -1040,6 +1058,7 @@ impl Engine {
             mcp_supervision: Arc::default(),
             journal: None,
             unanswered: None,
+            notifications: None,
         }
     }
 
@@ -1093,6 +1112,7 @@ impl Engine {
             compile_mcp_supervision(&metadata, &catalogs, rule_catalog.as_ref(), &compiled)?;
         let journal = compile_journal(&metadata, &catalogs)?;
         let unanswered = compile_unanswered(&metadata, &catalogs)?;
+        let notifications = compile_notifications(&metadata, &catalogs, &mcp_supervision)?;
         let allowed_queries = compile_allowed_queries(&metadata);
         let rest_queries = crate::rest::compile_saved_queries(&metadata);
         let remote_permission_schemas = crate::remote::compile_permission_schemas(&metadata);
@@ -1113,6 +1133,7 @@ impl Engine {
             mcp_supervision,
             journal,
             unanswered,
+            notifications,
         })
     }
 
@@ -1143,6 +1164,7 @@ impl Engine {
             mcp_supervision: candidate.mcp_supervision,
             journal: candidate.journal,
             unanswered: candidate.unanswered,
+            notifications: candidate.notifications,
         }
     }
 }

@@ -542,6 +542,7 @@ fn validate_knowledge(
     // What a supervised tool needs is proven against the schema the engine
     // would serve. A schema that does not compile here is a problem the
     // checks above report; supervision is then held to nothing more.
+    let mut supervision = None;
     if let Some(rules) = rule_catalog
         && (metadata.mcp.preview.is_some()
             || donat_metadata::supervision::supervised_tools(&metadata.mcp)
@@ -555,14 +556,22 @@ fn validate_knowledge(
             std::sync::Arc::new(command_catalog),
             true,
         )
-        && let Err(refusals) =
-            crate::mcp::compile_supervision(metadata, &catalogs, rules, &compiled)
     {
-        problems.extend(
-            refusals
-                .into_iter()
-                .map(|(path, problem)| format!("{path}: {problem}")),
-        );
+        match crate::mcp::compile_supervision(metadata, &catalogs, rules, &compiled) {
+            Ok(catalog) => supervision = Some(catalog),
+            Err(refusals) => problems.extend(
+                refusals
+                    .into_iter()
+                    .map(|(path, problem)| format!("{path}: {problem}")),
+            ),
+        }
+    }
+    // Where each event a rule names is kept, and the tables the deliveries
+    // are written to.
+    if let Some(problem) =
+        crate::notifications::problem(metadata, &catalogs, &supervision.unwrap_or_default())
+    {
+        problems.push(format!("$.notifications: {problem}"));
     }
     if let Err(unprovable) = crate::mcp::compile_context(metadata, &catalogs) {
         problems.extend(
