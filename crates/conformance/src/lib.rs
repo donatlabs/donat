@@ -4148,6 +4148,7 @@ mod tests {
             "metadata_env",
             "metrics_endpoint",
             "migrate",
+            "notifications",
             "otlp_export",
             "petshop_mcp_yaml",
             "petshop_yaml",

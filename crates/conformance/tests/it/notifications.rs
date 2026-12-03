@@ -29,6 +29,27 @@ const SEND: &str = "/bot123456ABC/sendMessage";
 const WEBHOOK: &str = "/v1/connectors/workspace_bot/webhooks";
 const PANEL: &str = "https://panel.example.com";
 
+/// The sender's timings in these suites, in milliseconds.
+const POLL_MS: u64 = 50;
+const RETRY_MS: u64 = 100;
+/// Long enough that `queued` below is checked, and moved out of the way,
+/// well before the held send times out and the sender would claim it.
+const SEND_TIMEOUT_MS: u64 = 3_000;
+/// The engine's ceiling on attempts of one delivery.
+const MAX_ATTEMPTS: u64 = 5;
+
+/// The longest one owed delivery can take to leave `pending` or in flight:
+/// five attempts, each at most a send timeout and a poll, and the backoff
+/// before each next one — 100, 200, 400, 800 ms — so 5 × (3000 + 50) + 1500
+/// = 16750 ms. The sender works one delivery at a time, so `n` outstanding take
+/// at most n times that; 10 s more is the allowance for a loaded runner's
+/// scheduling and connections.
+fn settle_bound(outstanding: u64) -> Duration {
+    let backoff: u64 = (0..MAX_ATTEMPTS - 1).map(|n| RETRY_MS << n).sum();
+    let one = MAX_ATTEMPTS * (SEND_TIMEOUT_MS + POLL_MS) + backoff;
+    Duration::from_millis(10_000 + outstanding.max(1) * one)
+}
+
 const ITEM: &[FixtureColumn] = &[
     FixtureColumn {
         name: "id",
@@ -57,9 +78,15 @@ fn sent_ok() -> ScriptedResponse {
 fn deployment(name: &str, stub: &ProviderStub) -> Running {
     let s = Suite::new(name)
         .with_migrations()
-        .env("DONAT_NOTIFICATION_POLL_MILLISECONDS", "50")
-        .env("DONAT_NOTIFICATION_RETRY_MILLISECONDS", "100")
-        .env("DONAT_NOTIFICATION_SEND_TIMEOUT_MILLISECONDS", "1500")
+        .env("DONAT_NOTIFICATION_POLL_MILLISECONDS", &POLL_MS.to_string())
+        .env(
+            "DONAT_NOTIFICATION_RETRY_MILLISECONDS",
+            &RETRY_MS.to_string(),
+        )
+        .env(
+            "DONAT_NOTIFICATION_SEND_TIMEOUT_MILLISECONDS",
+            &SEND_TIMEOUT_MS.to_string(),
+        )
         .env("DONAT_PROCESS_POLL_MILLISECONDS", "50")
         .env("CONFORMANCE_TELEGRAM_TOKEN", TOKEN)
         .env("CONFORMANCE_TELEGRAM_SECRET", SECRET)
@@ -276,7 +303,7 @@ fn settled(s: &Running) -> Vec<(String, String, String)> {
 
 /// [`settled`], where the deliveries of `unknown` items may stay unknown.
 fn settled_except(s: &Running, unknown: &[&str]) -> Vec<(String, String, String)> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut deadline = None;
     let unknown = unknown
         .iter()
         .map(|item| item.to_string())
@@ -292,6 +319,10 @@ fn settled_except(s: &Running, unknown: &[&str]) -> Vec<(String, String, String)
             )
             .unwrap()
             .get(0);
+        // Bounded by what was outstanding when the wait began.
+        let deadline = *deadline.get_or_insert_with(|| {
+            Instant::now() + settle_bound(u64::try_from(pending).unwrap_or(0))
+        });
         if pending == 0 {
             return db
                 .query(
@@ -573,6 +604,16 @@ fn a_refused_send_is_tried_again_and_one_without_an_answer_is_never_repeated() {
             )
             .unwrap();
     };
+    let set_due = |s: &Running, item: &str, when: &str| {
+        database(s)
+            .execute(
+                &format!(
+                    "UPDATE donat.notification_delivery SET next_attempt_at = {when} WHERE item = $1"
+                ),
+                &[&item],
+            )
+            .unwrap();
+    };
     let state = |s: &Running, item: &str| -> (String, i32, Option<i32>) {
         let row = database(s)
             .query_one(
@@ -605,16 +646,21 @@ fn a_refused_send_is_tried_again_and_one_without_an_answer_is_never_repeated() {
     owed(&s, "queued");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(state(&s, "queued").0, "pending");
+    // Then out of the way: the stub holds every send while it holds this
+    // one, so `queued`, claimed once the first send times out, would itself
+    // be held past its timeout on a slow runner and end `unknown` too.
+    set_due(&s, "queued", "now() + interval '1 hour'");
     let deadline = Instant::now() + Duration::from_secs(10);
     while state(&s, "ambiguous").0 != "unknown" {
         assert!(Instant::now() < deadline, "the send never became unknown");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Past the send's deadline (1.5 s here), while the provider still holds
-    // it: the engine gave up waiting, and does not send it again.
-    std::thread::sleep(Duration::from_millis(2_500));
+    // Past the send's deadline, while the provider still holds it: the
+    // engine gave up waiting, and does not send it again.
+    std::thread::sleep(Duration::from_millis(SEND_TIMEOUT_MS + 1_000));
     assert_eq!(state(&s, "ambiguous"), ("unknown".to_string(), 1, None));
     stub.release(SEND);
+    set_due(&s, "queued", "now()");
     owed(&s, "after");
     settled_except(&s, &["ambiguous"]);
     assert_eq!(state(&s, "after").0, "sent");
