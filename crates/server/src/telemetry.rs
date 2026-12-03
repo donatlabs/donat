@@ -218,7 +218,7 @@ pub fn render() -> String {
     let _ = writeln!(
         out,
         "# HELP donat_build_info The engine's version.\n# TYPE donat_build_info gauge\ndonat_build_info{{version=\"{}\"}} 1",
-        env!("CARGO_PKG_VERSION")
+        crate::version()
     );
     let _ = writeln!(
         out,

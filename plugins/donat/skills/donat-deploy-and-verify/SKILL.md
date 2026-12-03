@@ -27,8 +27,11 @@ journals — which ships **inside the image** at `/usr/share/donat/migrations`, 
 the binary that applies it. Nothing to vendor and nothing to mount. It is not
 optional for any deployment: the serving engine checks its helpers at boot
 (`donat.check_violation` among them) and refuses to start without them, however
-little of the format the metadata uses. Both sets share one history table,
-which is why every migration is timestamped rather than numbered.
+little of the format the metadata uses. The two sets keep separate histories,
+so an application migration may share a version with one of the engine's.
+Before an upgrade, `donat migrate --migrations-dir <dir> --check` (each set)
+says what would be applied and refuses nothing it has not named; a run that
+fails keeps nothing.
 
 `validate` checks metadata against the schema **as it actually is**, so running
 it before `migrate` passes for the wrong reason. Both belong in CI and in the

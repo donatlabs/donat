@@ -815,3 +815,179 @@ fn migrate_schema_only_refuses_a_source_it_cannot_resolve() {
         "nothing reached DONAT_DATABASE_URL"
     );
 }
+
+/// The engine's migrations and an application's keep separate histories: an
+/// application migration may carry the same version as one of the engine's,
+/// in either order, and a database migrated before the histories were
+/// separated is carried over. (A team's `V20261202120000__ws_create_workspace`
+/// collided with the engine's `V20261202120000__donat_config_draft`, and the
+/// upgrade stopped half applied.)
+#[test]
+fn an_application_migration_may_share_a_version_with_the_engines() {
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let engine = engine.to_str().unwrap();
+    let app = tmpdir("shares_engine_version");
+    write(
+        &app.join("V20261202120000__ws_create_workspace.sql"),
+        "CREATE TABLE ws_workspace (id int PRIMARY KEY);",
+    );
+    let app = app.to_str().unwrap();
+    let applied = |db: &str, table: &str| -> Vec<String> {
+        let mut client = postgres::Client::connect(db, postgres::NoTls).unwrap();
+        client
+            .query(
+                &format!("SELECT name FROM {table} WHERE version = 20261202120000"),
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+
+    // Application first, then the engine; then the engine first.
+    for (label, order) in [
+        ("app_first", [app, engine]),
+        ("engine_first", [engine, app]),
+    ] {
+        let db = fresh_db(&format!("conf_migrate_shared_version_{label}"));
+        for dir in order {
+            let (ok, out) = run(&db, &["migrate", "--migrations-dir", dir]);
+            assert!(ok, "{label}: migrate {dir} failed:\n{out}");
+        }
+        assert_eq!(
+            applied(&db, "refinery_schema_history"),
+            ["ws_create_workspace"],
+            "{label}"
+        );
+        assert_eq!(
+            applied(&db, "donat.engine_migration_history"),
+            ["donat_config_draft"],
+            "{label}"
+        );
+        // Both again: nothing to do.
+        for dir in order {
+            let (ok, out) = run(&db, &["migrate", "--migrations-dir", dir]);
+            assert!(
+                ok && out.contains("up to date"),
+                "{label}: second run of {dir}:\n{out}"
+            );
+        }
+    }
+
+    // A database migrated before the histories were separated: the engine's
+    // rows sit in refinery_schema_history beside the application's. The
+    // engine's are moved out, the application's stay, and the colliding
+    // application migration then applies.
+    let db = fresh_db("conf_migrate_shared_version_legacy");
+    let (ok, out) = run(&db, &["migrate", "--migrations-dir", engine]);
+    assert!(ok, "{out}");
+    {
+        let mut client = postgres::Client::connect(&db, postgres::NoTls).unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO refinery_schema_history (version, name, applied_on)
+                   SELECT version, name, applied_on FROM donat.engine_migration_history
+                   WHERE version < 20261202120000;
+                 DELETE FROM donat.engine_migration_history WHERE version < 20261202120000;",
+            )
+            .unwrap();
+    }
+    let (ok, out) = run(&db, &["migrate", "--migrations-dir", app]);
+    assert!(ok, "legacy, application: {out}");
+    let mut client = postgres::Client::connect(&db, postgres::NoTls).unwrap();
+    let left: Vec<String> = client
+        .query(
+            "SELECT name FROM refinery_schema_history ORDER BY version",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(left, ["ws_create_workspace"], "only the application's stay");
+    let (ok, out) = run(&db, &["migrate", "--migrations-dir", engine]);
+    assert!(ok && out.contains("up to date"), "legacy, engine: {out}");
+}
+
+/// Every divergence is found before anything is applied, and a run that
+/// fails part way keeps nothing; `--check` says what would happen and
+/// changes nothing.
+#[test]
+fn a_run_is_checked_whole_and_applied_whole() {
+    let db = fresh_db("conf_migrate_whole");
+    let dir = tmpdir("migrate_whole");
+    write(&dir.join("V1__one.sql"), "CREATE TABLE one (id int);");
+    let path = dir.to_str().unwrap();
+    let (ok, out) = run(&db, &["migrate", "--migrations-dir", path]);
+    assert!(ok, "{out}");
+
+    // Renamed: refused, and the new migration beside it is not applied.
+    std::fs::rename(dir.join("V1__one.sql"), dir.join("V1__uno.sql")).unwrap();
+    write(&dir.join("V2__two.sql"), "CREATE TABLE two (id int);");
+    let (ok, out) = run(&db, &["migrate", "--migrations-dir", path, "--check"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("would apply V2__two"), "{out}");
+    assert!(out.contains("already applied as \"one\""), "{out}");
+    let (ok, out) = run(&db, &["migrate", "--migrations-dir", path]);
+    assert!(!ok && out.contains("nothing was applied"), "{out}");
+    let mut client = postgres::Client::connect(&db, postgres::NoTls).unwrap();
+    let two: bool = client
+        .query_one("SELECT to_regclass('public.two') IS NOT NULL", &[])
+        .unwrap()
+        .get(0);
+    assert!(!two, "a refused run applied V2");
+
+    // Fails on the second of two: the first is not kept either.
+    std::fs::rename(dir.join("V1__uno.sql"), dir.join("V1__one.sql")).unwrap();
+    write(
+        &dir.join("V3__broken.sql"),
+        "CREATE TABLE three (id no_such_type);",
+    );
+    let (ok, out) = run(&db, &["migrate", "--migrations-dir", path]);
+    assert!(!ok, "{out}");
+    let two: bool = client
+        .query_one("SELECT to_regclass('public.two') IS NOT NULL", &[])
+        .unwrap()
+        .get(0);
+    assert!(!two, "a failed run kept V2");
+    let recorded: i64 = client
+        .query_one("SELECT count(*) FROM refinery_schema_history", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(recorded, 1, "only V1 is recorded");
+
+    // `--check` changes nothing, on a database never migrated either.
+    let empty = fresh_db("conf_migrate_check_only");
+    let (ok, out) = run(&empty, &["migrate", "--migrations-dir", path, "--check"]);
+    assert!(ok && out.contains("would apply V1__one"), "{out}");
+    let mut client = postgres::Client::connect(&empty, postgres::NoTls).unwrap();
+    let history: bool = client
+        .query_one(
+            "SELECT to_regclass('public.refinery_schema_history') IS NOT NULL",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(!history, "--check created the history table");
+}
+
+/// `donat --version` says which engine this is, as `/v1/version` does: the
+/// release tag an image was built for, else the crate's version.
+#[test]
+fn the_binary_says_its_version() {
+    let out = Command::new(engine_binary())
+        .arg("--version")
+        .output()
+        .expect("spawn donat");
+    assert!(out.status.success(), "{out:?}");
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let version = printed
+        .trim()
+        .strip_prefix("donat ")
+        .unwrap_or_else(|| panic!("{printed}"));
+    assert!(
+        version.split('.').count() == 3 && version.split('.').all(|p| p.parse::<u32>().is_ok()),
+        "{printed}"
+    );
+}

@@ -259,6 +259,21 @@ fn assert_refused_soon(base: &str, key: &str, what: &str) {
     }
 }
 
+/// The twin of `assert_refused_soon`: a replica remembers what it learned
+/// about a key for a few seconds, so a key given back is answered once that
+/// has passed.
+#[track_caller]
+fn assert_answers_soon(base: &str, key: &str, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !answers(base, key) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: still refused"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 fn mcp(base: &str, key: &str, method: &str, params: Json) -> reqwest::blocking::Response {
     client()
         .post(format!("{base}/mcp"))
@@ -1125,4 +1140,98 @@ fn a_key_ended_by_its_id_in_capitals_is_refused_at_once() {
         json!({ "replaces": id }),
         "the journal names the key as it is"
     );
+}
+
+/// An operator stops and removes people from the command line: `block`
+/// refuses the person's key and sign-in without deleting anything, `unblock`
+/// gives it back, and `delete` (with the address repeated) removes the row
+/// and the keys hanging off it.
+#[test]
+fn an_operator_blocks_unblocks_and_deletes_a_person() {
+    let s = suite("auth_keys_cli_people");
+    let base = s.base_url();
+    let created = donat_auth(
+        &s,
+        &[
+            "user",
+            "--email",
+            "leaver@example.test",
+            "--role",
+            "operator",
+        ],
+        None,
+    );
+    let key = donat_auth(
+        &s,
+        &["key", "--email", "leaver@example.test", "--name", "laptop"],
+        None,
+    )
+    .lines()
+    .find_map(|line| line.strip_prefix("key: "))
+    .map(str::to_string)
+    .unwrap_or_else(|| panic!("a key in {created}"));
+    assert!(answers(&base, &key));
+
+    donat_auth(&s, &["block", "--email", "leaver@example.test"], None);
+    assert_refused_soon(&base, &key, "a blocked person's key");
+    // Unblocked, the person may be given access again — but what the block
+    // ended stays ended: a key issued before it is not brought back.
+    donat_auth(&s, &["unblock", "--email", "Leaver@Example.test"], None);
+    assert!(!answers(&base, &key), "a key the block ended came back");
+    let key = donat_auth(
+        &s,
+        &[
+            "key",
+            "--email",
+            "leaver@example.test",
+            "--name",
+            "laptop",
+            "--replace",
+        ],
+        None,
+    )
+    .lines()
+    .find_map(|line| line.strip_prefix("key: "))
+    .map(str::to_string)
+    .expect("a new key");
+    assert_answers_soon(&base, &key, "a key issued after the unblock");
+
+    let refused = try_donat_auth(
+        &s,
+        &[
+            "delete",
+            "--email",
+            "leaver@example.test",
+            "--confirm",
+            "someone@example.test",
+        ],
+        None,
+    )
+    .expect_err("a delete without the address repeated");
+    assert!(refused.contains("--confirm must repeat"), "{refused}");
+    let deleted = donat_auth(
+        &s,
+        &[
+            "delete",
+            "--email",
+            "leaver@example.test",
+            "--confirm",
+            "leaver@example.test",
+        ],
+        None,
+    );
+    assert!(deleted.starts_with("user: "), "{deleted}");
+    let left: i64 = database(&s)
+        .query_one(
+            "SELECT (SELECT count(*) FROM donat.auth_user WHERE user_email = 'leaver@example.test')
+                  + (SELECT count(*) FROM donat.auth_key)",
+            &[],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(left, 0, "the row and its key are gone");
+    assert_refused_soon(&base, &key, "a deleted person's key");
+    let again = try_donat_auth(&s, &["block", "--email", "leaver@example.test"], None)
+        .expect_err("nobody to block");
+    assert!(again.contains("nobody has the address"), "{again}");
 }

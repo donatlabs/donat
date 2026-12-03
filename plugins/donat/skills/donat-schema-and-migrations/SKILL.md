@@ -16,13 +16,16 @@ migrations/V{YYYYMMDDHHMMSS}__{description}.sql
 ```
 
 For example `V20260613222215__create_widget.sql`. Applied in version order,
-tracked in `refinery_schema_history`; re-running is idempotent.
+tracked in `refinery_schema_history`; re-running is idempotent. One run is
+checked whole and applied whole: every version already applied under another
+name is named before anything runs, and the pending migrations commit together
+or not at all. `donat migrate --migrations-dir <dir> --check` prints what would
+be applied and what would be refused, and changes nothing — run it against the
+database (or a copy) before an upgrade.
 
 **Use a timestamp, not a counter.** Two branches that each add "the next"
 migration both pick the same counter and collide on merge; two timestamps never
-do. And two independently versioned sets — the engine's own schema and the
-application's — can share one history table, which a counter makes impossible
-because both would start at `V1`.
+do.
 
 Any integer that fits in `BIGINT` is accepted, so an existing sequential set
 keeps working, and moving it onto timestamps is safe: `migrate` carries the
@@ -30,7 +33,7 @@ applied history onto the new versions by joining on the migration name. It
 refuses to guess when a name does not identify exactly one migration on both
 sides.
 
-## Two sets of migrations, one history table
+## Two sets of migrations, two histories
 
 **The image ships the binary and the engine's migrations** — the runtime
 stage copies `/usr/local/bin/donat`, the repository's `migrations/` to
@@ -72,9 +75,15 @@ binary that needs it. Nothing to vendor, nothing to mount, and no way for the
 schema to disagree with the engine applying it — pull a different tag and the
 migrations move with it.
 
-Both sets share one `refinery_schema_history`, which is only possible because
-both are versioned by timestamp — two sets of counters would each start at `V1`
-and collide. That is the concrete reason for the naming rule above.
+The two sets keep **separate histories**: the application's in
+`refinery_schema_history`, the engine's in `donat.engine_migration_history`.
+The binary knows its own migrations by version and name, so an application
+migration may carry any version — the same timestamp as one of the engine's
+included — and either set may be applied first. A database migrated before the
+histories were separated has the engine's rows moved out of
+`refinery_schema_history` on the next `migrate`; the application's stay. A
+directory that mixes copies of the engine's migrations with the application's
+is refused: the engine's are applied from the image's directory only.
 
 Non-`.sql` files in a migrations directory are skipped, so the directory can
 carry a README without confusing anything.

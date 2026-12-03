@@ -1,0 +1,6 @@
+kind: changed
+area: skills
+body: >
+  The API surfaces skill gives the exact arguments and results of a table
+  tool's query, insert, update and delete, so a test step or a knowledge
+  example can name a write without a command of its own.
