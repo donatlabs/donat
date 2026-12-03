@@ -137,31 +137,52 @@ async fn migrate(database_url: &str, dir: &Path, check_only: bool) -> Result<Mig
         ensure_history_tables(&client)
             .await
             .context("ensuring migration history tables")?;
-        separate_engine_history(&mut client)
+        copy_engine_history(&client)
             .await
-            .context("moving the engine's migrations into their own history")?;
+            .context("copying the engine's migrations into their own history")?;
     }
     let mut applied = applied_migrations(&client, set)
         .await
         .context("loading migration history")?;
-    if !check_only
-        && set == MigrationSet::Application
+
+    // What the history becomes before anything is applied: an existing
+    // schema adopted, sequential versions carried onto timestamps. `--check`
+    // works it out the same way and writes none of it.
+    let adopt = set == MigrationSet::Application
         && applied.is_empty()
         && adopt_existing_schema_enabled()
-        && existing_user_schema(&client).await?
-    {
-        adopt_existing_migrations(&mut client, &migrations)
-            .await
-            .context("adopting existing database schema")?;
-        applied = applied_migrations(&client, set)
-            .await
-            .context("loading migration history after adoption")?;
+        && existing_user_schema(&client).await?;
+    if adopt {
+        if check_only {
+            for migration in &migrations {
+                applied.insert(migration.version, migration.name.clone());
+            }
+        } else {
+            adopt_existing_migrations(&mut client, &migrations)
+                .await
+                .context("adopting existing database schema")?;
+            applied = applied_migrations(&client, set)
+                .await
+                .context("loading migration history after adoption")?;
+        }
     }
-
-    if !check_only && adopt_timestamp_versions(&mut client, set, &migrations, &applied).await? {
-        applied = applied_migrations(&client, set)
-            .await
-            .context("loading migration history after renumbering")?;
+    let moves = if set == MigrationSet::Application {
+        timestamp_moves(&migrations, &applied)
+    } else {
+        Vec::new()
+    };
+    if !moves.is_empty() {
+        if check_only {
+            for (from, to, name) in &moves {
+                applied.remove(from);
+                applied.insert(*to, name.clone());
+            }
+        } else {
+            renumber(&mut client, &moves).await?;
+            applied = applied_migrations(&client, set)
+                .await
+                .context("loading migration history after renumbering")?;
+        }
     }
 
     // The whole plan first: every version already recorded under another
@@ -204,76 +225,87 @@ async fn migrate(database_url: &str, dir: &Path, check_only: bool) -> Result<Mig
         return Ok(plan);
     }
 
-    // Every pending migration in one transaction: a run that fails part way
-    // leaves the database as it found it, never half migrated.
-    let tx = client
-        .transaction()
-        .await
-        .context("starting the migrations' transaction")?;
-    if let Some(setting) = &lock_timeout {
-        tx.batch_execute(setting)
-            .await
-            .context("bounding the lock wait")?;
-    }
-    let record = format!(
-        "INSERT INTO {} (version, name, applied_on) VALUES ($1, $2, now())",
-        set.history()
-    );
+    // Each migration commits on its own, as Postgres needs for some of them
+    // (a value `ALTER TYPE … ADD VALUE` adds is usable only after it
+    // commits). A run stops at the first that fails; what it committed
+    // before stays, and running again resumes there.
     for migration in migrations
         .iter()
         .filter(|m| !applied.contains_key(&m.version))
     {
-        tx.batch_execute(&migration.sql).await.with_context(|| {
-            format!(
-                "applying migration {} (nothing from this run was kept)",
-                migration.path.display()
-            )
-        })?;
-        tx.execute(&record, &[&migration.version, &migration.name])
+        let tx = client
+            .transaction()
             .await
-            .with_context(|| format!("recording migration {}", migration.path.display()))?;
+            .with_context(|| format!("starting transaction for {}", migration.path.display()))?;
+        if let Some(setting) = &lock_timeout {
+            tx.batch_execute(setting).await.with_context(|| {
+                format!("bounding the lock wait for {}", migration.path.display())
+            })?;
+        }
+        if set == MigrationSet::Application {
+            // A database migrated before the histories were separated may
+            // hold one of the engine's rows at this very version; the engine
+            // keeps its copy in its own history, so the shared one makes room.
+            tx.execute(
+                "DELETE FROM refinery_schema_history WHERE version = $1",
+                &[&migration.version],
+            )
+            .await
+            .with_context(|| format!("making room for {}", migration.path.display()))?;
+        }
+        tx.batch_execute(&migration.sql)
+            .await
+            .with_context(|| format!("applying migration {}", migration.path.display()))?;
+        tx.execute(
+            &format!(
+                "INSERT INTO {} (version, name, applied_on) VALUES ($1, $2, now())",
+                set.history()
+            ),
+            &[&migration.version, &migration.name],
+        )
+        .await
+        .with_context(|| format!("recording migration {}", migration.path.display()))?;
+        tx.commit()
+            .await
+            .with_context(|| format!("committing migration {}", migration.path.display()))?;
         tracing::info!(
             version = migration.version,
             name = %migration.name,
             "applied migration"
         );
     }
-    tx.commit().await.context("committing the migrations")?;
     conn.abort();
     Ok(plan)
 }
 
 /// A database migrated before the engine kept its own history has the
 /// engine's migrations in `refinery_schema_history`, beside the
-/// application's. Move them: an engine migration is recognised by its
-/// version and name together, so an application migration that happens to
-/// share a version stays where it is.
-async fn separate_engine_history(client: &mut tokio_postgres::Client) -> Result<()> {
+/// application's. Copy them into the engine's history — recognised by
+/// version and name together, so an application migration that shares a
+/// version is never taken for one. The rows stay where they were, so an
+/// older engine image rolled back to still finds its own history; one is
+/// removed only when an application migration needs its version.
+async fn copy_engine_history(client: &tokio_postgres::Client) -> Result<()> {
     let versions: Vec<i64> = ENGINE_MIGRATIONS.iter().map(|(v, _)| *v).collect();
     let names: Vec<String> = ENGINE_MIGRATIONS
         .iter()
         .map(|(_, n)| n.to_string())
         .collect();
-    let tx = client.transaction().await?;
-    let moved = tx
+    let copied = client
         .execute(
-            "WITH engine(version, name) AS (SELECT * FROM unnest($1::bigint[], $2::text[])),
-                  moved AS (
-                    DELETE FROM refinery_schema_history r
-                    USING engine e
-                    WHERE r.version = e.version AND r.name = e.name
-                    RETURNING r.version, r.name, r.applied_on)
-             INSERT INTO donat.engine_migration_history (version, name, applied_on)
-             SELECT version, name, applied_on FROM moved
+            "INSERT INTO donat.engine_migration_history (version, name, applied_on)
+             SELECT r.version, r.name, r.applied_on
+             FROM refinery_schema_history r
+             JOIN unnest($1::bigint[], $2::text[]) AS e(version, name)
+               ON r.version = e.version AND r.name = e.name
              ON CONFLICT (version) DO NOTHING",
             &[&versions, &names],
         )
         .await?;
-    tx.commit().await?;
-    if moved > 0 {
+    if copied > 0 {
         tracing::info!(
-            moved,
-            "moved the engine's migrations out of refinery_schema_history into donat.engine_migration_history"
+            copied,
+            "copied the engine's migrations from refinery_schema_history into donat.engine_migration_history"
         );
     }
     Ok(())
@@ -469,13 +501,12 @@ const LEGACY_SEQUENTIAL_VERSION_CEILING: i64 = 1_000_000;
 ///
 /// This only ever moves a row from a legacy counter onto a timestamp, and only
 /// when exactly one migration on each side carries that name; anything
-/// ambiguous is left alone for the version check below to report.
-async fn adopt_timestamp_versions(
-    client: &mut tokio_postgres::Client,
-    set: MigrationSet,
+/// ambiguous is left alone for the version check to report. An application's
+/// history only: the engine's migrations have always been timestamped.
+fn timestamp_moves(
     migrations: &[SqlMigration],
     applied: &HashMap<i64, String>,
-) -> Result<bool> {
+) -> Vec<(i64, i64, String)> {
     let mut moves = Vec::new();
     for migration in migrations {
         if migration.version < LEGACY_SEQUENTIAL_VERSION_CEILING
@@ -502,17 +533,14 @@ async fn adopt_timestamp_versions(
         };
         moves.push((from, migration.version, migration.name.clone()));
     }
-    if moves.is_empty() {
-        return Ok(false);
-    }
+    moves
+}
 
+async fn renumber(client: &mut tokio_postgres::Client, moves: &[(i64, i64, String)]) -> Result<()> {
     let tx = client.transaction().await?;
-    for (from, to, name) in &moves {
+    for (from, to, name) in moves {
         tx.execute(
-            &format!(
-                "UPDATE {} SET version = $1 WHERE version = $2",
-                set.history()
-            ),
+            "UPDATE refinery_schema_history SET version = $1 WHERE version = $2",
             &[to, from],
         )
         .await
@@ -523,7 +551,7 @@ async fn adopt_timestamp_versions(
         renumbered = moves.len(),
         "carried applied migrations from sequential versions onto their timestamp versions"
     );
-    Ok(true)
+    Ok(())
 }
 
 fn adopt_existing_schema_enabled() -> bool {
@@ -540,7 +568,10 @@ async fn existing_user_schema(client: &tokio_postgres::Client) -> Result<bool> {
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
-              AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'donat')
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+              -- The engine's own schemas: what its migrations made is not an
+              -- application's existing schema to adopt.
+              AND n.nspname NOT LIKE 'donat%'
               AND NOT (n.nspname = 'public' AND c.relname = 'refinery_schema_history')
             ",
             &[],

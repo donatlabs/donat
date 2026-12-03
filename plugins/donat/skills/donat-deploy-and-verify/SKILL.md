@@ -30,8 +30,8 @@ optional for any deployment: the serving engine checks its helpers at boot
 little of the format the metadata uses. The two sets keep separate histories,
 so an application migration may share a version with one of the engine's.
 Before an upgrade, `donat migrate --migrations-dir <dir> --check` (each set)
-says what would be applied and refuses nothing it has not named; a run that
-fails keeps nothing.
+says what would be applied and what would be refused, and changes nothing;
+a run names every divergence before it applies anything.
 
 `validate` checks metadata against the schema **as it actually is**, so running
 it before `migrate` passes for the wrong reason. Both belong in CI and in the

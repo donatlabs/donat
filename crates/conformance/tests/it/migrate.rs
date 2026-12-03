@@ -895,17 +895,28 @@ fn an_application_migration_may_share_a_version_with_the_engines() {
     }
     let (ok, out) = run(&db, &["migrate", "--migrations-dir", app]);
     assert!(ok, "legacy, application: {out}");
+    // The application's migration took its version; the engine's own rows
+    // stay in the shared table too (an older image rolled back to still
+    // reads its history there), and are in the engine's history as well.
+    assert_eq!(
+        applied(&db, "refinery_schema_history"),
+        ["ws_create_workspace"]
+    );
     let mut client = postgres::Client::connect(&db, postgres::NoTls).unwrap();
-    let left: Vec<String> = client
-        .query(
-            "SELECT name FROM refinery_schema_history ORDER BY version",
-            &[],
-        )
-        .unwrap()
-        .into_iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert_eq!(left, ["ws_create_workspace"], "only the application's stay");
+    let (shared, copied): (i64, i64) = {
+        let row = client
+            .query_one(
+                "SELECT (SELECT count(*) FROM refinery_schema_history WHERE version < 20261202120000),
+                        (SELECT count(*) FROM donat.engine_migration_history WHERE version < 20261202120000)",
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    assert!(
+        shared > 0 && shared == copied,
+        "shared {shared}, copied {copied}"
+    );
     let (ok, out) = run(&db, &["migrate", "--migrations-dir", engine]);
     assert!(ok && out.contains("up to date"), "legacy, engine: {out}");
 }
@@ -938,7 +949,10 @@ fn a_run_is_checked_whole_and_applied_whole() {
         .get(0);
     assert!(!two, "a refused run applied V2");
 
-    // Fails on the second of two: the first is not kept either.
+    // Fails on the second of two: the first commits, the run stops there,
+    // and running again resumes once the broken one is fixed. (One
+    // transaction for the whole run would refuse a migration that uses an
+    // enum value an earlier one added.)
     std::fs::rename(dir.join("V1__uno.sql"), dir.join("V1__one.sql")).unwrap();
     write(
         &dir.join("V3__broken.sql"),
@@ -946,16 +960,24 @@ fn a_run_is_checked_whole_and_applied_whole() {
     );
     let (ok, out) = run(&db, &["migrate", "--migrations-dir", path]);
     assert!(!ok, "{out}");
-    let two: bool = client
-        .query_one("SELECT to_regclass('public.two') IS NOT NULL", &[])
-        .unwrap()
-        .get(0);
-    assert!(!two, "a failed run kept V2");
     let recorded: i64 = client
         .query_one("SELECT count(*) FROM refinery_schema_history", &[])
         .unwrap()
         .get(0);
-    assert_eq!(recorded, 1, "only V1 is recorded");
+    assert_eq!(recorded, 2, "V1 and V2 are recorded, V3 is not");
+    write(
+        &dir.join("V3__broken.sql"),
+        "CREATE TYPE mood AS ENUM ('calm'); ALTER TYPE mood ADD VALUE 'busy';",
+    );
+    write(
+        &dir.join("V4__uses_the_value.sql"),
+        "CREATE TABLE four (m mood DEFAULT 'busy');",
+    );
+    let (ok, out) = run(&db, &["migrate", "--migrations-dir", path]);
+    assert!(
+        ok,
+        "resumed, an added enum value usable by the next migration: {out}"
+    );
 
     // `--check` changes nothing, on a database never migrated either.
     let empty = fresh_db("conf_migrate_check_only");
@@ -986,8 +1008,36 @@ fn the_binary_says_its_version() {
         .trim()
         .strip_prefix("donat ")
         .unwrap_or_else(|| panic!("{printed}"));
+    // MAJOR.MINOR.PATCH, with a pre-release suffix for an `-rc` tag.
+    let core = version.split(['-', '+']).next().unwrap_or_default();
     assert!(
-        version.split('.').count() == 3 && version.split('.').all(|p| p.parse::<u32>().is_ok()),
+        core.split('.').count() == 3 && core.split('.').all(|p| p.parse::<u32>().is_ok()),
         "{printed}"
+    );
+}
+
+/// Adopting an existing schema (`DONAT_ADOPT_EXISTING_SCHEMA`) looks only at
+/// the application's tables: on a fresh database migrated engine-first, the
+/// engine's own schemas are not mistaken for one, and the application's
+/// migrations run.
+#[test]
+fn adoption_does_not_mistake_the_engines_schema_for_the_applications() {
+    let db = fresh_db("conf_migrate_adopt_engine_first");
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let app = tmpdir("adopt_engine_first");
+    write(&app.join("V1__widget.sql"), "CREATE TABLE widget (id int);");
+    let adopt = [("DONAT_ADOPT_EXISTING_SCHEMA", "true")];
+    for dir in [engine.to_str().unwrap(), app.to_str().unwrap()] {
+        let (ok, out) = run_with_env(&db, &["migrate", "--migrations-dir", dir], &adopt);
+        assert!(ok, "{dir}: {out}");
+    }
+    let mut client = postgres::Client::connect(&db, postgres::NoTls).unwrap();
+    let made: bool = client
+        .query_one("SELECT to_regclass('public.widget') IS NOT NULL", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        made,
+        "the application's migration was adopted instead of run"
     );
 }

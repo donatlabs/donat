@@ -16,10 +16,12 @@ migrations/V{YYYYMMDDHHMMSS}__{description}.sql
 ```
 
 For example `V20260613222215__create_widget.sql`. Applied in version order,
-tracked in `refinery_schema_history`; re-running is idempotent. One run is
-checked whole and applied whole: every version already applied under another
-name is named before anything runs, and the pending migrations commit together
-or not at all. `donat migrate --migrations-dir <dir> --check` prints what would
+tracked in `refinery_schema_history`; re-running is idempotent. A run is
+checked whole before anything runs: every version already applied under
+another name is named, and nothing is applied while there is one. Each
+migration then commits on its own (a value `ALTER TYPE … ADD VALUE` adds is
+usable by the next migration only after it commits), so a run that fails
+part way keeps what it committed and the next run resumes there. `donat migrate --migrations-dir <dir> --check` prints what would
 be applied and what would be refused, and changes nothing — run it against the
 database (or a copy) before an upgrade.
 
@@ -80,8 +82,10 @@ The two sets keep **separate histories**: the application's in
 The binary knows its own migrations by version and name, so an application
 migration may carry any version — the same timestamp as one of the engine's
 included — and either set may be applied first. A database migrated before the
-histories were separated has the engine's rows moved out of
-`refinery_schema_history` on the next `migrate`; the application's stay. A
+histories were separated has the engine's rows copied into the engine's
+history on the next `migrate`; they also stay in `refinery_schema_history`,
+so an older image rolled back to still finds them, until an application
+migration needs one of their versions. A
 directory that mixes copies of the engine's migrations with the application's
 is refused: the engine's are applied from the image's directory only.
 

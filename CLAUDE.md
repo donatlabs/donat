@@ -54,7 +54,7 @@ conformance harness (`crates/conformance`).
 | Build | `make build` |
 | Unit/snapshot tests | `make test` (or `cargo test -p <crate>`) |
 | Run with fixture metadata | `make run` (serves :8080) |
-| Apply schema migrations (DDL) | `donat migrate --migrations-dir migrations` (refinery; the engine's own set is recorded in `donat.engine_migration_history`, an application's in `refinery_schema_history`; a run is checked whole and applied in one transaction; `--check` prints the plan and changes nothing); a second Postgres source's schema, in its own database: `donat migrate --schema-only --metadata-dir <dir> --source <name> --migrations-dir <dir>` |
+| Apply schema migrations (DDL) | `donat migrate --migrations-dir migrations` (refinery; the engine's own set is recorded in `donat.engine_migration_history`, an application's in `refinery_schema_history`; a run is checked whole before anything is applied, then each migration commits on its own; `--check` prints the plan and changes nothing); a second Postgres source's schema, in its own database: `donat migrate --schema-only --metadata-dir <dir> --source <name> --migrations-dir <dir>` |
 | Validate metadata vs DB | `donat validate --metadata-dir <dir>` (non-zero exit on inconsistency; reads the serving environment and refuses what `serve` would refuse about sessions — `--embedded` for metadata an embedding program serves) |
 | Conformance, the engine's contract | `make conformance` (or `cargo test -p donat-conformance [--test it <module>::]`) |
 | Conformance, whole applications and the object store | `make conformance-system` (or `cargo test -p donat-conformance --test system [<module>::]`); `make conformance-all` runs both, as CI does |
