@@ -58,6 +58,11 @@ rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 webpki-roots = { workspace = true }
 donat-storage = { path = "../storage" }
+# A `local` storage backend's bytes (ADR declarative-saas/105): every file read,
+# written, sized and deleted goes through `LocalFileSystem` — staged writes
+# renamed into place, path segments it refuses to resolve outside its root.
+# Apache-2.0 (Apache Arrow); `fs` alone, none of the cloud clients.
+object_store = { version = "0.14", default-features = false, features = ["fs"] }
 sha2 = { workspace = true }
 ring = { workspace = true }
 base64 = { workspace = true }

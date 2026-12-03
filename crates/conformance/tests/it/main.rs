@@ -52,6 +52,7 @@ mod connectors;
 mod cron_triggers;
 mod enabled_apis;
 mod event_triggers;
+mod files_local;
 mod graphql_mutations;
 mod graphql_queries;
 mod introspect;

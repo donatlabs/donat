@@ -3955,28 +3955,39 @@ impl Metadata {
 }
 
 /// One deployment-configured place to put bytes. `kind` selects the compiled
-/// implementation; metadata can never supply code or a request shape.
-/// Where bytes go. The enum has one variant today, and stays an enum because
-/// the tag is what a deployment writes: adding a second store must not change
-/// the shape of the first.
+/// implementation; metadata can never supply code or a request shape. The tag
+/// is what a deployment writes, so adding a store never changes the shape of
+/// another.
 ///
-/// There is deliberately no local-disk store. Serving bytes from the engine's
-/// own origin put caller-supplied content next to the GraphQL API, made the
-/// engine a file server on the request path, and needed a second signing
-/// scheme, a second download route, and a traversal guard — all to reimplement
-/// what an object store already does.
+/// `local` keeps the bytes in a directory on the engine's own disk, for a
+/// deployment too small to run an object store. Its URLs are the engine's own
+/// and carry the same signature as the completion call; the protections that
+/// serving caller-supplied bytes from the API's origin needs are in ADR
+/// declarative-saas/105.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StorageBackend {
     S3(S3Backend),
+    Local(LocalBackend),
 }
 
 impl StorageBackend {
     pub fn name(&self) -> &str {
         match self {
             StorageBackend::S3(b) => &b.name,
+            StorageBackend::Local(b) => &b.name,
         }
     }
+}
+
+/// A directory on the engine's disk. It must be absolute, exist and be
+/// writable by the engine at boot and in `validate`; the engine never creates
+/// it. One engine process, or several sharing the directory as a volume.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalBackend {
+    pub name: String,
+    pub path: String,
 }
 
 /// An S3-compatible bucket. `endpoint` and `path_style` cover SeaweedFS, Ceph RGW and the
@@ -4002,11 +4013,12 @@ pub struct S3Backend {
     pub public_base_url: Option<String>,
 }
 
-/// URL lifetimes, and the secret behind the one URL the engine serves itself.
+/// URL lifetimes, and the secret behind the URLs the engine serves itself.
 ///
-/// Upload and download URLs are presigned by the object store, but the call a
-/// client makes to report an upload finished is answered by the engine, and
-/// that capability carries no other proof.
+/// On S3 the upload and download URLs are presigned by the object store, but
+/// the call a client makes to report an upload finished is answered by the
+/// engine, and that capability carries no other proof. On a `local` backend
+/// every URL is the engine's own and signed with this secret.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageSigning {

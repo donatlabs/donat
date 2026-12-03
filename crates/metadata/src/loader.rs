@@ -757,6 +757,19 @@ fn validate_storage(metadata: &Metadata) -> Result<(), String> {
                 ));
             }
             Some(crate::types::StorageBackend::S3(_)) => {}
+            // A local backend serves every byte through the engine's own
+            // signed route. An unsigned, immutable address on the API's own
+            // origin would be a file server open to anyone holding a link, so
+            // publishing is left to a store that a CDN can front.
+            Some(crate::types::StorageBackend::Local(_)) if a.attachment.public => {
+                return Err(format!(
+                    "attachment {key} is public, but storage backend '{}' is local: a local \
+                     backend serves only signed URLs; publish through an s3 backend with a \
+                     public_base_url",
+                    a.attachment.backend
+                ));
+            }
+            Some(crate::types::StorageBackend::Local(_)) => {}
             None => {
                 return Err(format!(
                     "attachment {key}: unknown storage backend '{}'",
@@ -788,6 +801,19 @@ fn validate_storage(metadata: &Metadata) -> Result<(), String> {
             return Err(format!(
                 "storage backend '{}' is declared twice",
                 backend.name()
+            ));
+        }
+        // Relative to what? The working directory of whichever process reads
+        // the metadata — `validate` in CI and `serve` in a container need not
+        // agree, and the bytes would land somewhere nobody looked. Whether the
+        // directory exists and is writable is a property of the machine, not
+        // of the metadata, so it is checked where the backend is resolved.
+        if let crate::types::StorageBackend::Local(local) = backend
+            && !std::path::Path::new(&local.path).is_absolute()
+        {
+            return Err(format!(
+                "storage backend '{}': path '{}' must be an absolute directory",
+                local.name, local.path
             ));
         }
     }
