@@ -31,8 +31,17 @@ jobs:
         with:
           # The gate diffs against the merge base with the target branch.
           fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: PyYAML, to read release-notes fragments
+        run: python3 -m pip install --quiet pyyaml==6.0.2
       - name: Gate self-test
-        run: python3 scripts/check_change_gate.py --self-test
+        run: |
+          python3 scripts/check_change_gate.py --self-test
+          python3 scripts/release_notes.py --self-test
+      - name: Every pending release-notes fragment renders
+        run: python3 scripts/release_notes.py check
       - name: Read the description as it is now
         env:
           GH_TOKEN: ${{ github.token }}

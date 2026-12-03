@@ -56,6 +56,8 @@ lending-system-tests:
 GATE_BASE ?= main
 gate:
 	python3 scripts/check_change_gate.py --self-test
+	python3 scripts/release_notes.py --self-test
+	python3 scripts/release_notes.py check
 	python3 scripts/check_change_gate.py --base $(GATE_BASE) $(if $(GATE_BODY),--body-file $(GATE_BODY))
 
 # Which CI jobs this branch's change reaches, and why — what a pull request
