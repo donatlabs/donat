@@ -147,6 +147,31 @@ table_tools:
 - `table_tools` publish generic query/insert/update over a table. Every
   operation is still bound by the role's permissions — an agent running as
   `staff` sees exactly what a `staff` request sees.
+- **What a table tool is called with** — the shapes, so a `*_test.yaml`
+  step, a knowledge example or an analyst's question can name a write
+  without a command of its own. Columns are the role's permitted columns;
+  `where` is the GraphQL boolean expression (`{status: {_eq: available}}`,
+  `_and` / `_or` / `_not`, `_in`, `_gt`, `_is_null` …):
+
+  | Operation | Arguments | Returns |
+  |---|---|---|
+  | `query` | `where`, `columns` (list), `order_by` (`{name: asc}` or a list of them), `limit` (default and ceiling the engine's), `offset` — all optional | the rows |
+  | `insert` | `objects` — a list of `{column: value}`, required; `returning` — columns, optional | `{affected_rows}`, plus `returning: [...]` when asked |
+  | `update` | `where` and `set: {column: value}`, both required; `returning` | `{affected_rows}`, plus `returning` |
+  | `delete` | `where`, required; `returning` | `{affected_rows}`, plus `returning` |
+
+  ```yaml
+  # inventory_create
+  { objects: [{ name: Rex, status: available }], returning: [id] }
+  # inventory_update
+  { where: { id: { _eq: 1 } }, set: { status: sold }, returning: [id, status] }
+  ```
+
+  A write never returns rows unless `returning` names columns: what the
+  database holds is untrusted text to an agent. A key the role may not set,
+  or a `where` on a column it may not read, is refused, not ignored. An
+  `update` or `delete` with an empty `where` is refused — a write to every
+  row is a command's job, with a guard.
 - `permissions:` on a tool lists which roles may see and call it. A tool with a
   role the table does not grant is a tool that always fails; `donat validate`
   is the place to catch it.

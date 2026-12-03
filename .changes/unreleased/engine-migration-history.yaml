@@ -1,0 +1,21 @@
+kind: fixed
+area: cli
+body: >
+  An application migration may carry the same version as one of the
+  engine's: the engine's own migrations are now recorded in
+  `donat.engine_migration_history`, apart from an application's in
+  `refinery_schema_history`, and either set may be applied first. Before,
+  `V20261202120000__donat_config_draft` collided with an application's
+  migration of the same timestamp ("migration version 20261202120000 was
+  already applied as …") and the upgrade stopped with the database half
+  migrated. Every run is now checked whole before anything is applied: a
+  version applied under another name stops the run before its first
+  migration.
+upgrade: >
+  Nothing to do: the next `donat migrate` copies the engine's rows from
+  `refinery_schema_history` into `donat.engine_migration_history`; they stay
+  in the shared table as well, so rolling back to an older image still
+  works. A database left half
+  migrated by an earlier failed upgrade needs only the upgrade run again. If
+  you renamed one of your own migrations to get past the collision, keep the
+  name it was applied under.

@@ -104,6 +104,7 @@ fn parse_enabled_apis(raw: Option<&str>) -> EnabledApis {
 #[derive(Parser, Debug)]
 #[command(
     name = "donat",
+    version = donat_server::version(),
     about = "GraphQL engine over Postgres (Donat v2-compatible)",
     // `help` is ours: it describes the integration surface, not the flags.
     // clap would otherwise claim the name for a second usage printer, which is
@@ -918,6 +919,31 @@ enum AuthCommand {
     Key(AuthKeyArgs),
     /// Revoke a user's access key of this name now.
     RevokeKey(AuthRevokeKeyArgs),
+    /// Stop a user signing in and end the sessions, keys and connected
+    /// applications they hold, without deleting the row.
+    Block(AuthEmailArgs),
+    /// Let a blocked user sign in again. What the block ended stays ended:
+    /// they sign in anew, and a service account is issued a new key.
+    Unblock(AuthEmailArgs),
+    /// Delete a user, with their sessions, keys, devices and connected
+    /// applications. `--confirm` repeats the address. Prints the user id, for
+    /// `donat memory forget --subject` and `donat approvals forget --subject`.
+    Delete(AuthDeleteArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct AuthEmailArgs {
+    #[arg(long)]
+    email: String,
+}
+
+#[derive(clap::Args, Debug)]
+struct AuthDeleteArgs {
+    #[arg(long)]
+    email: String,
+    /// The same address again: deleting a person cannot be undone.
+    #[arg(long)]
+    confirm: String,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1470,6 +1496,12 @@ struct MigrateArgs {
     /// Postgres source gets its schema before its metadata is deployed.
     #[arg(long)]
     schema_only: bool,
+    /// Change nothing: print the migrations this run would apply and every
+    /// version already applied under another name, and exit non-zero if
+    /// there is one. Run it against the database (or a copy of it) before an
+    /// upgrade.
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -2078,6 +2110,37 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     // Deploy-time subcommands: do their job and exit (no server, no
     // request-path mutation surface).
     match &args.command {
+        Some(Command::Migrate(m)) if m.check => {
+            let (database_url, migrations_dir) =
+                match resolve_migrate_selection(&args, m, |name| std::env::var(name))? {
+                    DeploymentSelection::RefineryOnly {
+                        database_url,
+                        migrations_dir,
+                    } => (database_url, Some(migrations_dir)),
+                    DeploymentSelection::MetadataSource {
+                        database_url,
+                        migrations_dir,
+                        ..
+                    } => (database_url, migrations_dir),
+                };
+            let Some(migrations_dir) = migrations_dir else {
+                anyhow::bail!("--check needs --migrations-dir: it checks migrations");
+            };
+            let plan = migrate::check_migrate(&database_url, &migrations_dir).await?;
+            for (version, name) in &plan.pending {
+                println!("would apply V{version}__{name}");
+            }
+            if plan.pending.is_empty() {
+                println!("nothing to apply");
+            }
+            for problem in &plan.diverged {
+                println!("refused: {problem}");
+            }
+            if !plan.diverged.is_empty() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Some(Command::Migrate(m)) => {
             match resolve_migrate_selection(&args, m, |name| std::env::var(name))? {
                 DeploymentSelection::RefineryOnly {
@@ -3844,6 +3907,22 @@ async fn run_auth_command(args: &Args, command: &AuthCommand) -> anyhow::Result<
             println!("user: {user_id}");
             Ok(())
         }
+        AuthCommand::Block(who) | AuthCommand::Unblock(who) => {
+            let blocked = matches!(command, AuthCommand::Block(_));
+            let user_id = cli::set_blocked(&database_url, &who.email, blocked).await?;
+            println!("user: {user_id}");
+            Ok(())
+        }
+        AuthCommand::Delete(delete) => {
+            let user_id = cli::delete(&database_url, &delete.email, &delete.confirm).await?;
+            println!("user: {user_id}");
+            eprintln!(
+                "deleted. What else the deployment keeps about this person is removed with \
+                 `donat memory forget --source <source> --subject {user_id} --confirm {user_id}` and \
+                 `donat approvals forget --source <source> --subject {user_id} --confirm {user_id}`"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -3877,7 +3956,7 @@ async fn readyz(shutdown: donat_server::shutdown::Shutdown) -> impl IntoResponse
 }
 
 async fn version() -> Json<Value> {
-    Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({ "version": donat_server::version() }))
 }
 
 async fn graphql(
@@ -4233,6 +4312,7 @@ mod tests {
             metadata_dir,
             source: source.map(str::to_owned),
             schema_only: false,
+            check: false,
         }
     }
 
