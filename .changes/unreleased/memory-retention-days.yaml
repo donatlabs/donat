@@ -1,0 +1,8 @@
+kind: added
+area: mcp
+body: >
+  How long an agent's memory is kept is declared: `retention_days` in
+  `context.store_query` of `mcp.yaml` (90 when left out, 1 to 3650). It covers
+  both the questions an agent stored and the facts it remembered, and the two
+  tools tell the agent the number. A deployment that wants what its agents
+  learn about customers kept for two years writes `retention_days: 730`.

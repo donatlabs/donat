@@ -2892,7 +2892,7 @@ fn tags_are_split_on_commas_and_the_empty_ones_dropped() {
 
 #[test]
 fn the_write_tool_says_what_it_does() {
-    let def = memory::store_query_def();
+    let def = memory::store_query_def(90);
     assert_eq!(def["name"], json!("store_query"));
     // Not read-only, and nothing is destroyed: the call a store replaces is
     // kept. Storing the same pair twice is storing it once.

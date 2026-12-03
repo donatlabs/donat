@@ -2418,9 +2418,18 @@ async fn configured_tool_defs(state: &SharedState, session: &Session) -> Json {
         None => Vec::new(),
     };
     if stores {
-        tools.push(context::store_query_def());
+        let retention_days = metadata
+            .mcp
+            .context
+            .as_ref()
+            .and_then(|context| context.store_query.as_ref())
+            .map_or(
+                donat_metadata::knowledge::DEFAULT_MEMORY_RETENTION_DAYS,
+                |store| store.retention_days,
+            );
+        tools.push(context::store_query_def(retention_days));
         // What the agent remembers about things, beside what it stored.
-        tools.extend(context::facts::tool_defs());
+        tools.extend(context::facts::tool_defs(retention_days));
     }
     // Then the metric tools, for a role the `metrics:` section admits.
     if metrics::admits(metadata, &session.role) {

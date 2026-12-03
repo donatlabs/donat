@@ -2946,6 +2946,7 @@ table_tools:
         assert_eq!(store.permissions, ["staff"]);
         assert_eq!(store.subject, "X-Donat-User-Id");
         assert_eq!(store.source, None);
+        assert_eq!(store.retention_days, 90);
         // Without a tenancy declaration the pairs are kept in `default`.
         assert_eq!(
             crate::knowledge::stored_query_source(&metadata),
@@ -2980,6 +2981,36 @@ table_tools:
         assert_eq!(
             serde_json::to_value(context).expect("context serializes"),
             serde_json::json!({ "permissions": ["customer", "staff"] })
+        );
+    }
+
+    #[test]
+    fn memory_retention_is_declared_in_days_within_ten_years() {
+        let with = |days: &str| {
+            format!(
+                "context:\n  permissions: [customer, staff]\n  store_query:\n    permissions: [staff]\n    retention_days: {days}\n"
+            )
+        };
+        for days in ["0", "3651"] {
+            assert_eq!(
+                context_refusal(&with(days), &[]),
+                "context.store_query.retention_days must be from 1 to 3650",
+                "{days}"
+            );
+        }
+        let root = tempdir("store_query_retention");
+        app_dir(&root, &with("3650"), &[]);
+        let metadata = load_metadata_dir(&root).expect("ten years loads");
+        let store = metadata
+            .mcp
+            .context
+            .as_ref()
+            .and_then(|context| context.store_query.as_ref())
+            .expect("store_query is declared");
+        assert_eq!(store.retention_days, 3650);
+        assert_eq!(
+            serde_json::to_value(store).expect("serializes")["retention_days"],
+            serde_json::json!(3650)
         );
     }
 
