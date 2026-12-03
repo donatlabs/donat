@@ -242,8 +242,9 @@ services:
     ports:
       - "8080:8080"
 
-  # Object storage. The engine has no local-disk backend: a browser uploads
-  # straight to this store with a presigned URL, and downloads come from it
+  # Object storage, by choice: `kind: local` keeps files on the engine's disk
+  # instead (ADR declarative-saas/105). With a store, a browser uploads
+  # straight to it with a presigned URL, and downloads come from it
   # too, so no file byte ever passes through the engine. SeaweedFS (Apache-2.0)
   # with one identity for the engine and anonymous reads of the bucket
   # (files/s3.json): the avatar column is declared public, so its URL carries

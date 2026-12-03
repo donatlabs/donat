@@ -312,9 +312,10 @@ jobs:
           chmod +x dist/donat dist/it dist/system
           mkdir -p target/debug
           cp dist/donat target/debug/donat
-      # File attachments have no local-disk backend: every one of their cases
-      # goes to an S3-compatible store, so the reference run needs one exactly
-      # the way it needs a database.
+      # The file-attachment system cases run against an S3-compatible store
+      # (the `kind: local` disk backend, ADR declarative-saas/105, is tested
+      # without one), so the reference run needs one the way it needs a
+      # database.
       - name: Start Postgres and the object store
         run: |
           docker compose -f docker-compose.conformance.yml up -d --wait postgres files
