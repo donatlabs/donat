@@ -429,6 +429,7 @@ context:
   permissions: [customer, staff]
   store_query:
     permissions: [staff]     # each must also be in context.permissions
+    retention_days: 90       # 90 when left out; 1 to 3650
 ```
 
 The roles it names are listed a sixth engine tool, `store_query`, the only one
@@ -444,7 +445,7 @@ user told the agent or confirmed — what it is about (`customer 42`), its topic
 (`payment`), one sentence (`pays by bank transfer`). A newer fact on the same
 topic about the same thing replaces the older one, which is kept closed as
 history, and `recall_facts` returns what is true now. Facts follow every rule
-below for pairs — the person's own, kept 90 days, removed by `donat memory
+below for pairs — the person's own, kept as long, removed by `donat memory
 forget --subject` and with the tenant — and need nothing declared beyond the
 block. "Remember that this customer pays by transfer" is this, never a notes
 column or a table of your own.
@@ -476,8 +477,15 @@ What the block means, none of which you declare:
   pair would be offered as the way to answer. An example *you* write may name
   a tool that writes; an agent's may not. Do not look for a key that allows
   it.
-- **It expires** ninety days after it was last stored. The numbers are the
-  engine's; there is no key for them.
+- **It expires** `retention_days` after it was last stored — ninety when the
+  block leaves it out, at most 3650 (ten years). "Keep what the agent learns
+  for two years" is `retention_days: 730` in `context.store_query`; the tool
+  descriptions tell the agent the number. Lowering it shortens what is
+  already kept, from the sweep's next pass (at boot, then hourly); raising it
+  lengthens only what is stored from then on. There is no "never": a person's
+  memory that outlives them is what `donat memory dump` turns into reviewed
+  knowledge instead. The other ceilings (200 pairs per person) are the
+  engine's.
 - **The engine's own migrations must be applied.** The pairs are kept in
   `donat.stored_query`, which they create; without it the deployment does not
   start and `donat validate` names the command.

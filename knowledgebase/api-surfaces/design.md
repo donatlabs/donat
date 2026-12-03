@@ -132,8 +132,9 @@ a pair whose tool was
 unpublished or whose call the role can no longer make is left out, not
 deleted — and rank them on one scale with the examples an analyst wrote, a
 hand-written example first on a tie; every row says which it is in `source`,
-and `agent` is a source no file may claim. A pair expires ninety days after it
-was last stored; a drainable sweep, running only where a role may store,
+and `agent` is a source no file may claim. A pair expires
+`context.store_query.retention_days` (ninety unless declared) after it was
+last stored; a drainable sweep, running only where a role may store,
 removes what expired. The operator's side is deploy-time: `donat memory list`,
 `forget` and `dump` — the last writes knowledge example files that do not
 load until a person has replaced the source the dump gave them, and never

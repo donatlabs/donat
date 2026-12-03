@@ -246,7 +246,7 @@ function Memory({ tools }: { tools: ReadonlySet<string> }): ReactElement {
       <ReadOnlyNote title="Forgetting is done from the command line">
         This screen only reads. A stored pair is removed by whoever operates this deployment, with{' '}
         <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">donat memory forget</code>; on its
-        own it is gone 90 days after your agent last stored it.
+        own it is gone once the time this deployment keeps memory for has passed since your agent last stored it.
       </ReadOnlyNote>
 
       {views.length > 1 ? <ScreenTabs label="Memory" tabs={views} value={view} onChange={setView} testId="memory-views" /> : null}
@@ -652,7 +652,7 @@ function HowItIsKept({
         </div>
       ) : null}
       <p className="text-xs text-pretty text-muted-foreground">
-        Each is forgotten 90 days after it was last stored. Storing the same question again replaces its call; a newer
+        Each is forgotten once the time this deployment keeps memory for has passed since it was last stored. Storing the same question again replaces its call; a newer
         fact on the same topic replaces the older one.
       </p>
     </>

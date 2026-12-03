@@ -2211,6 +2211,21 @@ pub struct McpStoreQuery {
     /// `default` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// How many days a stored pair is kept after it was last stored, and a
+    /// remembered fact after it was remembered. Left out, ninety.
+    #[serde(
+        default = "default_memory_retention_days",
+        skip_serializing_if = "is_default_memory_retention_days"
+    )]
+    pub retention_days: u32,
+}
+
+fn default_memory_retention_days() -> u32 {
+    crate::knowledge::DEFAULT_MEMORY_RETENTION_DAYS
+}
+
+fn is_default_memory_retention_days(days: &u32) -> bool {
+    *days == crate::knowledge::DEFAULT_MEMORY_RETENTION_DAYS
 }
 
 fn default_store_query_subject() -> String {

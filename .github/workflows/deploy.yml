@@ -1,14 +1,17 @@
 # Contains adapted third-party material; see THIRD_PARTY_NOTICES.md.
 #
-# The Helm chart and the Terraform module are declarations too, and a broken
-# one is refused here rather than on somebody's cluster. Neither needs Rust or
-# Postgres, so this is its own workflow, run only when they change.
+# The Helm chart, the Terraform module and the compose stands are declarations
+# too, and a broken one is refused here rather than on somebody's cluster. None
+# needs Rust or Postgres, so this is its own workflow, run only when they change.
 name: Deploy artifacts
 
 on:
   push:
     branches: [main]
     paths:
+      - "docker-compose.yml"
+      - "examples/*/docker-compose.yml"
+      - "scripts/check_compose_gate.py"
       - "deploy/helm/**"
       - "deploy/terraform/**"
       - "deploy/metadata/**"
@@ -17,6 +20,9 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - "docker-compose.yml"
+      - "examples/*/docker-compose.yml"
+      - "scripts/check_compose_gate.py"
       - "deploy/helm/**"
       - "deploy/terraform/**"
       - "deploy/metadata/**"
@@ -31,6 +37,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A compose stand replaces its engine only after a one-shot `validate` that
+  # sees what the engine will — the metadata, and every variable — so a change
+  # the engine would refuse fails before the old one stops (`make apply`).
+  compose:
+    name: Compose stands check before they serve
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The engine waits on a validate that sees what it sees
+        run: |
+          python3 -m pip install --quiet pyyaml==6.0.2
+          python3 scripts/check_compose_gate.py --self-test
+          python3 scripts/check_compose_gate.py
+
   helm:
     name: Helm chart
     runs-on: ubuntu-latest

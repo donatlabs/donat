@@ -1,0 +1,5 @@
+kind: internal
+area: engine
+body: >
+  The engine no longer depends on `pin-project-lite` 0.2.17, which was yanked
+  from crates.io; it uses 0.2.19.

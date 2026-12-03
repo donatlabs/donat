@@ -253,6 +253,12 @@ A refusal would leave an employee with a memory nobody but an operator can
 empty, and pairs that no longer prove would count against it invisibly;
 eviction keeps the store self-maintaining. The ceiling, the 90 days and the
 one kept version are constants of the engine, not keys of `mcp.yaml`.
+(Amended 2026-12-02: the 90 days became `context.store_query.retention_days`,
+90 when left out, 1 to 3650 — see
+[[030-an-agent-remembers-facts-for-its-person-and-a-newer-fact-closes-the-older]].
+Shortening it brings forward the expiry of what is already stored; lengthening
+it applies to what is stored from then on. The ceiling and the one kept
+version are still the engine's.)
 
 **A pair expires 90 days after it was last stored.** Reads filter on the
 expiry, so correctness never waits on anything; a drainable sweep removes

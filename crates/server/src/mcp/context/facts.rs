@@ -13,8 +13,8 @@
 //! client's agent states the fact.
 //!
 //! A fact is a second kind of the same memory as a stored query: kept for the
-//! roles `context.store_query` admits, in its source, for the same ninety
-//! days, swept by the same loop.
+//! roles `context.store_query` admits, in its source, for the same
+//! `retention_days`, swept by the same loop.
 
 use donat_schema::Session;
 use serde_json::{Value as Json, json};
@@ -35,7 +35,7 @@ const DEFAULT_RECALL: i64 = 20;
 const MAX_RECALL: i64 = 100;
 
 /// The two tool definitions, for a role whose agent may store.
-pub(crate) fn tool_defs() -> Vec<Json> {
+pub(crate) fn tool_defs(retention_days: u32) -> Vec<Json> {
     let annotations = |title: &str, read_only: bool| {
         json!({ "title": title, "readOnlyHint": read_only, "destructiveHint": false,
                 "idempotentHint": read_only, "openWorldHint": false })
@@ -45,7 +45,7 @@ pub(crate) fn tool_defs() -> Vec<Json> {
             "name": REMEMBER_FACT,
             "title": "Remember a fact",
             "annotations": annotations("Remember a fact", false),
-            "description": "Remember one fact the user told you or confirmed, so that recall_facts returns it to you next time: what it is about (\"customer 42\"), its topic (\"payment\") and the fact in one sentence (\"pays by bank transfer\"). A newer fact on the same topic about the same thing replaces the older one, which is kept as history. Remember only what the user said or confirmed, never a guess. Spell `about` as recall_facts showed it, so the newer fact replaces the older. What you remember is yours alone: no other person, role or tenant is shown it, and it expires 90 days after you remembered it.",
+            "description": format!("Remember one fact the user told you or confirmed, so that recall_facts returns it to you next time: what it is about (\"customer 42\"), its topic (\"payment\") and the fact in one sentence (\"pays by bank transfer\"). A newer fact on the same topic about the same thing replaces the older one, which is kept as history. Remember only what the user said or confirmed, never a guess. Spell `about` as recall_facts showed it, so the newer fact replaces the older. What you remember is yours alone: no other person, role or tenant is shown it, and it expires {retention_days} days after you remembered it."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -225,7 +225,7 @@ async fn remember(
         .get()
         .await
         .map_err(|error| format!("the memory's database could not be reached: {error}"))?;
-    let days = memory::EXPIRY_DAYS;
+    let days = store.retention_days;
     // The one topic about the one thing, for the one person: what the lock
     // below serializes.
     let key = [session.role.as_str(), &subject, &tenant, about, &topic].join("\u{1f}");

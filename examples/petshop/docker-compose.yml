@@ -118,6 +118,27 @@ services:
       PETSHOP_FILE_SIGNING_SECRET: petshop-file-signing-secret
       PETSHOP_S3_KEY: petshopfiles
       PETSHOP_S3_SECRET: petshopfilessecret
+      # How a session is resolved: `check` below refuses on it as `serve`
+      # would. The engine names the same values (scripts/check_compose_gate.py
+      # holds the two equal).
+      DONAT_GRAPHQL_UNAUTHORIZED_ROLE: anonymous
+      DONAT_AUTH_PUBLIC_URL: http://localhost:8080
+      DONAT_AUTH_SESSION_KEY: petshop-demo-session-key-change-me-0123456789abcdef
+    volumes:
+      - ./metadata:/metadata:ro
+    restart: "no"
+
+  # One-shot: the whole check before the engine is (re)started — the metadata
+  # against the migrated schema, every credential it names, and everything
+  # `serve` would refuse about sessions. A change that would stop the engine
+  # from starting stops here, while a running engine keeps serving.
+  check:
+    image: ghcr.io/donatlabs/donat:${ENGINE_TAG:-latest}
+    command: ["validate", "--metadata-dir", "/metadata"]
+    depends_on:
+      deploy:
+        condition: service_completed_successfully
+    environment: *connector-env
     volumes:
       - ./metadata:/metadata:ro
     restart: "no"
@@ -171,7 +192,7 @@ services:
     #   ENGINE_TAG=v1.2.3 docker compose up
     image: ghcr.io/donatlabs/donat:${ENGINE_TAG:-latest}
     depends_on:
-      deploy:
+      check:
         condition: service_completed_successfully
       mock-providers:
         condition: service_healthy

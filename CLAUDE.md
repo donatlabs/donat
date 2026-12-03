@@ -62,6 +62,7 @@ conformance harness (`crates/conformance`).
 | Review snapshot changes | `cargo insta review` |
 | Format and lint gates (CI blocks on both) | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` |
 | What the change gate will ask this branch to declare | `make gate` (`GATE_BASE=<target branch>`, `GATE_BODY=<file holding the PR description>`) |
+| Release notes: check the pending fragments, assemble a version | `python3 scripts/release_notes.py check`; at release, `python3 scripts/release_notes.py render <version>` (writes `.changes/<version>.md` and `CHANGELOG.md`, removes the fragments) |
 | Which CI jobs a pull request from this branch will run, and why | `make affected` (`AFFECTED_BASE=<target branch>`); a push to main runs all of them (`knowledgebase/engineering/decisions/003-*`) |
 | Inspect one Process instance | `donat process inspect --source <name> --instance <uuid>` (read-only) |
 | Check one instance's history | `donat process verify-history --source <name> --instance <uuid>` (read-only, non-zero exit on inconsistency) |
@@ -223,6 +224,12 @@ right change, so the change gate does not forbid them — it asks for the reason
 in the pull request description, one line per kind, `gate:<kind> <reason>`.
 `make gate` prints the lines it is missing. A new fixture or snapshot is free;
 rewriting an existing one is what needs a reason.
+
+A change somebody running or using donat would notice adds one release-notes
+fragment, `.changes/unreleased/<slug>.yaml`, written for the person upgrading
+(`.claude/skills/release-notes-fragment`); the release's notes are assembled
+from them and nobody writes notes at release time. A change nobody outside the
+repository can notice says so instead: `gate:changelog <reason>`.
 
 A change under `plugins/donat/skills/` names a measurement that the edit helps
 a skill — a paired benchmark arm, where a corpus to run one exists — or says why

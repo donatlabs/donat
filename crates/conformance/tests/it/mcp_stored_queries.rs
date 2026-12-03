@@ -3521,7 +3521,9 @@ impl Removals {
 }
 
 /// One seeded row: `number` is the end of its id, `expires` and `superseded`
-/// are SQL for when it expires and when it was superseded.
+/// are SQL for when it expires and when it was superseded. It was stored 90
+/// days before it expires, as the default `retention_days` would have it —
+/// a row stored longer ago would be expired early by the sweep.
 fn seed_row(
     s: &Running,
     number: u32,
@@ -3536,7 +3538,7 @@ fn seed_row(
                (id, role, subject, tenant, question, tool, arguments, \
                 created_at, stored_at, expires_at, superseded_at) \
              VALUES ('{id}', 'user', '{subject}', '', '{question}', 'pets_lookup', '{{\"limit\": {number}}}', \
-                     now() - interval '100 days', now() - interval '95 days', {expires}, {superseded})",
+                     ({expires}) - interval '95 days', ({expires}) - interval '90 days', {expires}, {superseded})",
             id = seeded(number),
         ))
         .expect("seed a row");
@@ -4573,4 +4575,80 @@ fn a_tenant_claim_spelled_another_way_is_the_same_tenant() {
         ),
         Vec::<String>::new()
     );
+}
+
+/// Lowering `retention_days` shortens what is already kept: a pair stored
+/// under a longer period expires as if stored under this one, and the sweep
+/// removes it. Storing a question again moves its expiry by the declared
+/// days, and the replaced call keeps the expiry it had.
+#[test]
+fn a_shorter_retention_shortens_what_is_already_kept() {
+    let s = Suite::new("mcp_stored_queries_shorter_retention")
+        .env("DONAT_STORED_QUERY_SWEEP_SECONDS", "1")
+        .start();
+    s.setup_v1q(&format!("{STORED}/setup.yaml"));
+    s.set_mcp_metadata(
+        serde_yaml::from_str::<McpMetadata>(&SERVED_MCP.replace(
+            "  store_query:\n    permissions: [user]\n",
+            "  store_query:\n    permissions: [user]\n    retention_days: 30\n",
+        ))
+        .expect("mcp.yaml parses"),
+    );
+    // Written while the deployment kept 90 days.
+    //   1  stored 40 days ago, expires in 50: past 30 days   goes
+    //   2  stored 5 days ago, expires in 85                  stays, in 25
+    database(&s)
+        .batch_execute(
+            "INSERT INTO donat.stored_query
+               (id, role, subject, tenant, question, tool, arguments,
+                created_at, stored_at, expires_at, superseded_at)
+             VALUES
+               ('00000000-0000-8000-8000-000000000001', 'user', 'alice', '', 'Old?', 'pets_lookup', '{}',
+                now() - interval '40 days', now() - interval '40 days', now() + interval '50 days', NULL),
+               ('00000000-0000-8000-8000-000000000002', 'user', 'alice', '', 'Recent?', 'pets_lookup', '{}',
+                now() - interval '5 days', now() - interval '5 days', now() + interval '85 days', NULL);",
+        )
+        .expect("seed the table");
+    let mut removals = Removals::watch(&s);
+    // The first request starts the engine, which sweeps as it starts.
+    stored_questions(&s, &as_person("user", Some("alice")));
+    removals.until_only(&s, &[2], "the first pass");
+    let days_left = |question: &str| -> Vec<i32> {
+        database(&s)
+            .query(
+                "SELECT round(extract(epoch FROM expires_at - now()) / 86400)::int \
+                 FROM donat.stored_query WHERE question = $1 \
+                 ORDER BY superseded_at NULLS FIRST",
+                &[&question],
+            )
+            .expect("read the expiry")
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+    assert_eq!(days_left("Recent?"), [25]);
+
+    // Stored again: the live call expires 30 days from now; the call it
+    // replaced keeps its own expiry. Stored first through the tool, so the
+    // second store finds it, then aged ten days.
+    let store = |arguments: Json| {
+        let stored = store_with(
+            &s,
+            &as_person("user", Some("alice")),
+            json!({ "nl_query": "Again?", "tool": "pets_lookup", "arguments": arguments }),
+        );
+        assert_eq!(stored["isError"], json!(false), "{stored}");
+    };
+    store(json!({ "where": { "status": { "_eq": "sold" } } }));
+    database(&s)
+        .batch_execute(
+            "UPDATE donat.stored_query \
+             SET stored_at = stored_at - interval '10 days', \
+                 expires_at = expires_at - interval '10 days' \
+             WHERE question = 'Again?'",
+        )
+        .expect("age the pair");
+    assert_eq!(days_left("Again?"), [20]);
+    store(json!({ "where": { "status": { "_eq": "available" } } }));
+    assert_eq!(days_left("Again?"), [30, 20]);
 }
