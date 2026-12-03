@@ -357,7 +357,11 @@ impl JsonTemplate {
             Self::Object(fields) => {
                 let mut object = JsonMap::new();
                 for (name, value) in fields {
-                    if let Self::WhenGiven { input: given, value } = value {
+                    if let Self::WhenGiven {
+                        input: given,
+                        value,
+                    } = value
+                    {
                         if input.get(given).is_none_or(JsonValue::is_null) {
                             continue;
                         }

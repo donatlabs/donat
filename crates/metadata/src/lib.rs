@@ -15,11 +15,11 @@ pub mod limits;
 mod loader;
 pub mod local;
 pub mod media;
+pub mod notifications;
 mod phone;
 pub mod quotas;
 pub mod recurrence;
 mod roles;
-pub mod notifications;
 pub mod scim;
 pub mod skills;
 pub mod supervision;
@@ -70,6 +70,7 @@ pub use media::{
     MediaMetadata, SVG_MEDIA_TYPE, Symbology, parse_origin, url_origin,
     validate_media_declarations,
 };
+pub use notifications::NotificationsMetadata;
 pub use phone::{PhoneRegion, PhoneRegionError, PhoneRejection, normalize_phone};
 pub use quotas::{
     Entitlement, QuotaConsumer, QuotaCounters, QuotaDeclarationError, QuotaLimitLookup,
@@ -81,7 +82,6 @@ pub use recurrence::{
     parse_window_seconds, validate_recurrence_declarations,
 };
 pub use roles::{declared_roles, role_admitted, select_permissions};
-pub use notifications::NotificationsMetadata;
 pub use scim::ScimMetadata;
 pub use tenancy::{
     ColumnBinding, CrossTenantRead, SharedAccess, SubjectBinding, TableScope, TenancyBinding,

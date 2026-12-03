@@ -486,6 +486,9 @@ fn parse_cursor(text: &str) -> Option<(i64, Uuid)> {
     Some((micros.parse().ok()?, Uuid::parse_str(id).ok()?))
 }
 
+/// The tool of a request just rejected, in the rejection's transaction.
+const REJECTED_TOOL: &str = "select tool from donat.approval_request where id = $1::uuid";
+
 /// `reject_call`: the call is not made, and the person who asked is told why.
 async fn reject_call(engine: &Engine, session: &Session, params: &Json) -> Result<Json, String> {
     admitted(engine, session)?;
@@ -493,7 +496,7 @@ async fn reject_call(engine: &Engine, session: &Session, params: &Json) -> Resul
     let id = required_id(&args)?;
     let reason = reason_argument(&args)?;
     let who = decider(engine, session, REJECT_CALL)?;
-    let client = who
+    let mut client = who
         .store
         .pool(engine)
         .map_err(unrecorded)?
@@ -512,10 +515,38 @@ async fn reject_call(engine: &Engine, session: &Session, params: &Json) -> Resul
     if let Some(serving) = &who.store.serving {
         values.push(serving);
     }
-    let rejected = client
-        .query_opt(who.store.reject.as_str(), &values)
-        .await
-        .map_err(|error| unrecorded(super::database_error(error)))?;
+    let database = |error| unrecorded(super::database_error(error));
+    let rejected = if crate::notifications::tells_decisions(engine) {
+        // The person who asked is told in the transaction that rejects it.
+        let tx = client.transaction().await.map_err(database)?;
+        let rejected = tx
+            .query_opt(who.store.reject.as_str(), &values)
+            .await
+            .map_err(database)?;
+        if rejected.is_some() {
+            let tool: String = tx
+                .query_one(REJECTED_TOOL, &[&id])
+                .await
+                .map_err(database)?
+                .get(0);
+            crate::notifications::approval_decided(
+                engine,
+                &*tx,
+                id,
+                &tool,
+                crate::notifications::Decision::Rejected,
+            )
+            .await
+            .map_err(database)?;
+        }
+        tx.commit().await.map_err(database)?;
+        rejected
+    } else {
+        client
+            .query_opt(who.store.reject.as_str(), &values)
+            .await
+            .map_err(database)?
+    };
     match rejected {
         Some(_) => Ok(json!({ "id": id.to_string(), "status": "rejected" })),
         None => Err(not_waiting(id)),

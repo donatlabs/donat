@@ -1,0 +1,12 @@
+---
+source: crates/server/src/notifications/mod.rs
+expression: connect_statement(None)
+---
+with c as (
+    select $5::text as tenant
+)
+insert into donat.notification_code (code_hash, channel, subject, role, tenant, expires_at)
+select sha256(convert_to($1::text, 'UTF8')), $2::text, $3::text, $4::text, c.tenant,
+       now() + interval '10 minutes'
+  from c
+returning to_char(expires_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as expires_at

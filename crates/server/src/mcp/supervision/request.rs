@@ -616,6 +616,14 @@ async fn keep_request(
             }
         }
     };
+    // The people who may decide it are told, in the transaction that keeps
+    // it: a request that is not kept tells nobody, and one that waits already
+    // was told when it was first kept.
+    if let Kept::Waiting { id, .. } = &outcome {
+        crate::notifications::approval_requested(engine, &*tx, *id, tool, role)
+            .await
+            .map_err(crate::mcp::supervision::database_error)?;
+    }
     tx.commit()
         .await
         .map_err(crate::mcp::supervision::database_error)?;

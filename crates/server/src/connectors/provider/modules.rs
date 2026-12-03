@@ -27,8 +27,7 @@ use super::{
     bind_nothing, build_declared_instance, build_declared_instance_with_webhook,
     build_registered_instance as build_provider_instance, invalid_configuration, no_pagination,
     optional_setting, optional_usize_setting, required_setting, resolve_optional_secret,
-    resolve_secret,
-    resolve_secret_key, resolve_webhook_secret,
+    resolve_secret, resolve_secret_key, resolve_webhook_secret,
 };
 use crate::connectors::{ConnectorRegistryError, ModuleContext, RegisteredConnector};
 use crate::state::ConnectorConfigError;
@@ -983,9 +982,9 @@ pub(crate) mod telegram_module {
     ) {
         RULES.validate(instance, path, errors);
         if let Some(origin) = optional_setting(&instance.config, telegram::BOT_API_ORIGIN)
-            && let Err(error) = connector().resolve_origin(&ConnectorConfiguration::from_deployment(
-                [(telegram::BOT_API_ORIGIN, origin)],
-            ))
+            && let Err(error) = connector().resolve_origin(
+                &ConnectorConfiguration::from_deployment([(telegram::BOT_API_ORIGIN, origin)]),
+            )
         {
             RULES.refuse_setting(path, telegram::BOT_API_ORIGIN, error.message(), errors);
         }

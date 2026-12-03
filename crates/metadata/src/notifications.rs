@@ -363,7 +363,11 @@ pub fn problems(metadata: &Metadata) -> Vec<String> {
         }
         match (&rule.process, rule.on.as_str()) {
             (Some(process), PROCESS_FAILED) => {
-                if !metadata.processes.iter().any(|known| &known.name == process) {
+                if !metadata
+                    .processes
+                    .iter()
+                    .any(|known| &known.name == process)
+                {
                     problems.push(format!(
                         "{at} ({}): process `{process}` is not declared in flows.yaml",
                         rule.on
@@ -395,6 +399,11 @@ pub fn problems(metadata: &Metadata) -> Vec<String> {
         }
     }
 
+    if !declared.channels.is_empty() && !metadata.mcp.is_configured() {
+        problems.push(
+            "notifications.channels need mcp.yaml: a person connects a channel through the engine's MCP tools, which are served where mcp.yaml is declared".to_string(),
+        );
+    }
     if let Some(link_base) = &declared.link_base
         && !is_link_base(link_base)
     {

@@ -295,7 +295,10 @@ fn operations() -> Result<Vec<Operation>, OperationError> {
                     JsonTemplate::object([(
                         "inline_keyboard",
                         JsonTemplate::array([JsonTemplate::array([JsonTemplate::object([
-                            ("text", JsonTemplate::literal(serde_json::json!(BUTTON_TEXT))),
+                            (
+                                "text",
+                                JsonTemplate::literal(serde_json::json!(BUTTON_TEXT)),
+                            ),
                             ("url", JsonTemplate::input(BUTTON_URL)),
                         ])])]),
                     )]),

@@ -298,6 +298,25 @@ impl PreparedTransition {
 }
 
 impl ProcessRuntime {
+    /// Tell who `notifications.yaml` says of a failed instance, in the
+    /// transaction that fails it (spec 023): a failure that rolls back tells
+    /// nobody, and one that commits is never lost.
+    async fn tell_failure(
+        &self,
+        transaction: &Transaction<'_>,
+        instance_id: Uuid,
+    ) -> anyhow::Result<()> {
+        crate::notifications::process_failed(
+            self.notifications.as_deref(),
+            transaction,
+            &self.source_name,
+            instance_id,
+        )
+        .await
+        .context("telling who is told of a failed Process instance")?;
+        Ok(())
+    }
+
     /// Consume one due deterministic state token.
     ///
     /// Pure binding evaluation, rule evaluation, and command planning happen
@@ -474,6 +493,7 @@ impl ProcessRuntime {
                 failing.instance_id
             );
         }
+        self.tell_failure(&transaction, failing.instance_id).await?;
         consume_event(&transaction, &self.source_name, failing.event_id).await?;
         transaction
             .commit()
@@ -606,6 +626,8 @@ impl ProcessRuntime {
                 }
                 PreparedTransition::Fail(prepared) => {
                     commit_fail(&transaction, &self.source_name, &prepared).await?;
+                    self.tell_failure(&transaction, prepared.snapshot.instance_id)
+                        .await?;
                     TransitionConsumption::Failed {
                         instance_id: prepared.snapshot.instance_id,
                         event_id: prepared.snapshot.event_id,
@@ -637,6 +659,8 @@ impl ProcessRuntime {
                 }
                 PreparedTransition::FanOutFailure(prepared) => {
                     commit_fanout_failure(&transaction, &self.source_name, &prepared).await?;
+                    self.tell_failure(&transaction, prepared.snapshot.instance_id)
+                        .await?;
                     TransitionConsumption::Failed {
                         instance_id: prepared.snapshot.instance_id,
                         event_id: prepared.snapshot.event_id,
@@ -883,6 +907,8 @@ impl ProcessRuntime {
                         "command_result_contract_violation",
                     )
                     .await?;
+                    self.tell_failure(transaction, prepared.snapshot.instance_id)
+                        .await?;
                     return Ok(TransitionConsumption::CommandFailed {
                         instance_id: prepared.snapshot.instance_id,
                         event_id: prepared.snapshot.event_id,
@@ -899,6 +925,8 @@ impl ProcessRuntime {
             }
             ProcessCommandOutcome::Rejected { error } => {
                 commit_rejected_command(transaction, &self.source_name, prepared, &error).await?;
+                self.tell_failure(transaction, prepared.snapshot.instance_id)
+                    .await?;
                 Ok(TransitionConsumption::CommandRejected {
                     instance_id: prepared.snapshot.instance_id,
                     event_id: prepared.snapshot.event_id,
@@ -907,6 +935,8 @@ impl ProcessRuntime {
             }
             ProcessCommandOutcome::Unrecoverable { code } => {
                 commit_failed_command(transaction, &self.source_name, prepared, code).await?;
+                self.tell_failure(transaction, prepared.snapshot.instance_id)
+                    .await?;
                 Ok(TransitionConsumption::CommandFailed {
                     instance_id: prepared.snapshot.instance_id,
                     event_id: prepared.snapshot.event_id,

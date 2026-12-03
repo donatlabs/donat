@@ -138,10 +138,9 @@ fn a_complete_declaration_loads() {
         }
     );
     assert_eq!(
-        donat_metadata::notifications::notification_source(&load_metadata_dir(
-            &deployment(MCP, GOOD)
-        )
-        .unwrap()),
+        donat_metadata::notifications::notification_source(
+            &load_metadata_dir(&deployment(MCP, GOOD)).unwrap()
+        ),
         Some("default")
     );
 }
@@ -159,19 +158,27 @@ fn a_recipient_set_must_fit_its_event() {
     let channel =
         "channels: [{ name: telegram, connector: workspace_bot, bot_username: workspace_bot }]\n";
     refused(
-        &format!("{channel}notify:\n  - {{ on: approval.decided, to: deciders, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: approval.decided, to: deciders, via: [telegram] }}\n"
+        ),
         "notify[0] (approval.decided): to: deciders is only for `approval.requested`",
     );
     refused(
-        &format!("{channel}notify:\n  - {{ on: approval.requested, to: requester, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: approval.requested, to: requester, via: [telegram] }}\n"
+        ),
         "notify[0] (approval.requested): to: requester is only for `approval.decided`",
     );
     refused(
-        &format!("{channel}notify:\n  - {{ on: approval.requested, to: readers, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: approval.requested, to: readers, via: [telegram] }}\n"
+        ),
         "notify[0] (approval.requested): to: readers is only for `question.unanswered`",
     );
     refused(
-        &format!("{channel}notify:\n  - {{ on: approval.requested, to: everybody, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: approval.requested, to: everybody, via: [telegram] }}\n"
+        ),
         "notify[0] (approval.requested): to `everybody` is not a recipient set",
     );
 }
@@ -181,7 +188,9 @@ fn a_role_and_a_channel_must_be_declared() {
     let channel =
         "channels: [{ name: telegram, connector: workspace_bot, bot_username: workspace_bot }]\n";
     refused(
-        &format!("{channel}notify:\n  - {{ on: approval.decided, to: {{ roles: [ghost] }}, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: approval.decided, to: {{ roles: [ghost] }}, via: [telegram] }}\n"
+        ),
         "notify[0] (approval.decided): role `ghost` holds no permission anywhere in this deployment",
     );
     refused(
@@ -219,11 +228,15 @@ fn a_process_names_a_declared_process_on_its_own_event() {
     let channel =
         "channels: [{ name: telegram, connector: workspace_bot, bot_username: workspace_bot }]\n";
     refused(
-        &format!("{channel}notify:\n  - {{ on: process.failed, process: refund_order, to: {{ roles: [operator] }}, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: process.failed, process: refund_order, to: {{ roles: [operator] }}, via: [telegram] }}\n"
+        ),
         "notify[0] (process.failed): process `refund_order` is not declared in flows.yaml",
     );
     refused(
-        &format!("{channel}notify:\n  - {{ on: approval.decided, process: refund_order, to: requester, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: approval.decided, process: refund_order, to: requester, via: [telegram] }}\n"
+        ),
         "notify[0] (approval.decided): process `refund_order` is only for `process.failed`",
     );
 }
@@ -239,12 +252,16 @@ fn deciders_need_a_supervised_tool_and_readers_need_the_block() {
         "channels: [{ name: telegram, connector: workspace_bot, bot_username: workspace_bot }]\n";
     refused_with(
         unsupervised,
-        &format!("{channel}notify:\n  - {{ on: approval.requested, to: deciders, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: approval.requested, to: deciders, via: [telegram] }}\n"
+        ),
         "notify[0] (approval.requested): to: deciders, and no published tool declares approval:",
     );
     refused_with(
         unsupervised,
-        &format!("{channel}notify:\n  - {{ on: question.unanswered, to: readers, via: [telegram] }}\n"),
+        &format!(
+            "{channel}notify:\n  - {{ on: question.unanswered, to: readers, via: [telegram] }}\n"
+        ),
         "notify[0] (question.unanswered): to: readers needs context.unanswered in mcp.yaml",
     );
 }
@@ -295,7 +312,9 @@ fn two_directories_cannot_both_declare_notifications() {
     std::fs::write(overlay.join("notifications.yaml"), "readers: [manager]\n").unwrap();
     let error = load_metadata_dir(&overlay).expect_err("refused");
     assert!(
-        error.to_string().contains("both directories declare notifications"),
+        error
+            .to_string()
+            .contains("both directories declare notifications"),
         "{error}"
     );
 }
