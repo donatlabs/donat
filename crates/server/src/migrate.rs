@@ -1,7 +1,8 @@
 //! Deploy-time subcommands that are NOT part of the serving request path:
 //!
 //! - `migrate` — apply versioned `.sql` schema migrations (DDL) via refinery,
-//!   tracked in a `refinery_schema_history` table. This is the only thing
+//!   tracked in `refinery_schema_history` for an application's migrations
+//!   and in `donat.engine_migration_history` for the engine's own. This is the only thing
 //!   that mutates the database schema; the serving binary never runs DDL.
 //! - `validate` — load the YAML metadata, introspect the (migrated) database,
 //!   and report inconsistencies (tracked tables / relationship targets /
@@ -35,62 +36,203 @@ const BUILTIN_CATALOG_MIGRATIONS: &[&str] = &[
 // process journals, and their helpers must be applied through the explicit
 // `donat migrate --migrations-dir ...` path only.
 
+include!(concat!(env!("OUT_DIR"), "/engine_migrations.rs"));
+
+/// Where the engine keeps the history of its own migrations: apart from an
+/// application's, so that an application migration may carry any version —
+/// including one the engine's own migrations also carry — without either
+/// being mistaken for the other.
+const ENGINE_HISTORY: &str = "donat.engine_migration_history";
+/// Where an application's migrations are recorded, as they always were.
+const APPLICATION_HISTORY: &str = "refinery_schema_history";
+
+/// Whose migrations a directory holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrationSet {
+    /// The engine's own, shipped in the image at `/usr/share/donat/migrations`.
+    Engine,
+    /// An application's.
+    Application,
+}
+
+impl MigrationSet {
+    fn history(self) -> &'static str {
+        match self {
+            Self::Engine => ENGINE_HISTORY,
+            Self::Application => APPLICATION_HISTORY,
+        }
+    }
+}
+
+fn is_engine_migration(version: i64, name: &str) -> bool {
+    ENGINE_MIGRATIONS
+        .binary_search_by(|(v, n)| (*v, *n).cmp(&(version, name)))
+        .is_ok()
+}
+
+/// The set a directory's migrations belong to. A directory that holds some
+/// of the engine's migrations and some of its own is refused: the engine's
+/// are applied from the engine's directory, and a copy beside an
+/// application's would be recorded as the application's.
+fn classify(migrations: &[SqlMigration]) -> Result<MigrationSet> {
+    let engine: Vec<&SqlMigration> = migrations
+        .iter()
+        .filter(|m| is_engine_migration(m.version, &m.name))
+        .collect();
+    if engine.is_empty() {
+        return Ok(MigrationSet::Application);
+    }
+    if engine.len() == migrations.len() {
+        return Ok(MigrationSet::Engine);
+    }
+    let example = engine[0];
+    bail!(
+        "this directory holds {} of the engine's own migrations (V{}__{} among them) beside {} of its own; \
+         the engine's are applied from the engine's directory (/usr/share/donat/migrations in the image) — \
+         remove the copies from this one",
+        engine.len(),
+        example.version,
+        example.name,
+        migrations.len() - engine.len()
+    )
+}
+
+/// What one run would do: the migrations to apply, in order, and every
+/// version already recorded under another name. Nothing is applied when the
+/// second list is not empty.
+#[derive(Debug, Default)]
+pub struct MigrationPlan {
+    pub pending: Vec<(i64, String)>,
+    pub diverged: Vec<String>,
+}
+
 /// Apply all pending `.sql` migrations in `dir` to the database.
 pub async fn run_migrate(database_url: &str, dir: &Path) -> Result<()> {
+    migrate(database_url, dir, false).await.map(|_| ())
+}
+
+/// Say what `run_migrate` would apply, and why it would refuse, without
+/// changing anything.
+pub async fn check_migrate(database_url: &str, dir: &Path) -> Result<MigrationPlan> {
+    migrate(database_url, dir, true).await
+}
+
+async fn migrate(database_url: &str, dir: &Path, check_only: bool) -> Result<MigrationPlan> {
     let migrations = load_sql_migrations(dir)
         .with_context(|| format!("loading migrations from {}", dir.display()))?;
     if migrations.is_empty() {
         tracing::warn!(dir = %dir.display(), "no .sql migrations found");
-        return Ok(());
+        return Ok(MigrationPlan::default());
     }
+    let set = classify(&migrations)?;
     let (mut client, conn) = tokio_postgres::connect(database_url, crate::pgtls::connector())
         .await
         .context("connecting to database for migrate")?;
     let conn = tokio::spawn(conn);
 
-    ensure_engine_catalog(&client)
-        .await
-        .context("ensuring engine catalog")?;
-    ensure_history_table(&client)
-        .await
-        .context("ensuring migration history table")?;
-    let mut applied = applied_migrations(&client)
+    if !check_only {
+        ensure_engine_catalog(&client)
+            .await
+            .context("ensuring engine catalog")?;
+        ensure_history_tables(&client)
+            .await
+            .context("ensuring migration history tables")?;
+        copy_engine_history(&client)
+            .await
+            .context("copying the engine's migrations into their own history")?;
+    }
+    let mut applied = applied_migrations(&client, set)
         .await
         .context("loading migration history")?;
-    if applied.is_empty()
+
+    // What the history becomes before anything is applied: an existing
+    // schema adopted, sequential versions carried onto timestamps. `--check`
+    // works it out the same way and writes none of it.
+    let adopt = set == MigrationSet::Application
+        && applied.is_empty()
         && adopt_existing_schema_enabled()
-        && existing_user_schema(&client).await?
-    {
-        adopt_existing_migrations(&mut client, &migrations)
-            .await
-            .context("adopting existing database schema")?;
-        applied = applied_migrations(&client)
-            .await
-            .context("loading migration history after adoption")?;
+        && existing_user_schema(&client).await?;
+    if adopt {
+        if check_only {
+            for migration in &migrations {
+                applied.insert(migration.version, migration.name.clone());
+            }
+        } else {
+            adopt_existing_migrations(&mut client, &migrations)
+                .await
+                .context("adopting existing database schema")?;
+            applied = applied_migrations(&client, set)
+                .await
+                .context("loading migration history after adoption")?;
+        }
+    }
+    let moves = if set == MigrationSet::Application {
+        timestamp_moves(&migrations, &applied)
+    } else {
+        Vec::new()
+    };
+    if !moves.is_empty() {
+        if check_only {
+            for (from, to, name) in &moves {
+                applied.remove(from);
+                applied.insert(*to, name.clone());
+            }
+        } else {
+            renumber(&mut client, &moves).await?;
+            applied = applied_migrations(&client, set)
+                .await
+                .context("loading migration history after renumbering")?;
+        }
     }
 
-    if adopt_timestamp_versions(&mut client, &migrations, &applied).await? {
-        applied = applied_migrations(&client)
-            .await
-            .context("loading migration history after renumbering")?;
+    // The whole plan first: every version already recorded under another
+    // name is named, and nothing is applied while there is one.
+    let mut plan = MigrationPlan::default();
+    for migration in &migrations {
+        match applied.get(&migration.version) {
+            Some(applied_name) if applied_name != &migration.name => {
+                plan.diverged.push(format!(
+                    "migration version {} was already applied as {:?}, but {} has {:?}",
+                    migration.version,
+                    applied_name,
+                    migration.path.display(),
+                    migration.name
+                ));
+            }
+            Some(_) => {}
+            None => plan
+                .pending
+                .push((migration.version, migration.name.clone())),
+        }
+    }
+    if check_only {
+        conn.abort();
+        return Ok(plan);
+    }
+    if !plan.diverged.is_empty() {
+        bail!(
+            "nothing was applied: {} — a migration that already ran is never edited or renamed; \
+             add a new one",
+            plan.diverged.join("; ")
+        );
     }
 
     let lock_timeout = lock_timeout_setting(std::env::var(LOCK_TIMEOUT_VARIABLE).ok().as_deref())
         .map_err(anyhow::Error::msg)?;
-    let mut applied_count = 0usize;
-    for migration in migrations {
-        if let Some(applied_name) = applied.get(&migration.version) {
-            if applied_name != &migration.name {
-                bail!(
-                    "migration version {} was already applied as {:?}, but filesystem has {:?}",
-                    migration.version,
-                    applied_name,
-                    migration.name
-                );
-            }
-            continue;
-        }
+    if plan.pending.is_empty() {
+        tracing::info!("migrations already up to date");
+        conn.abort();
+        return Ok(plan);
+    }
 
+    // Each migration commits on its own, as Postgres needs for some of them
+    // (a value `ALTER TYPE … ADD VALUE` adds is usable only after it
+    // commits). A run stops at the first that fails; what it committed
+    // before stays, and running again resumes there.
+    for migration in migrations
+        .iter()
+        .filter(|m| !applied.contains_key(&m.version))
+    {
         let tx = client
             .transaction()
             .await
@@ -100,11 +242,25 @@ pub async fn run_migrate(database_url: &str, dir: &Path) -> Result<()> {
                 format!("bounding the lock wait for {}", migration.path.display())
             })?;
         }
+        if set == MigrationSet::Application {
+            // A database migrated before the histories were separated may
+            // hold one of the engine's rows at this very version; the engine
+            // keeps its copy in its own history, so the shared one makes room.
+            tx.execute(
+                "DELETE FROM refinery_schema_history WHERE version = $1",
+                &[&migration.version],
+            )
+            .await
+            .with_context(|| format!("making room for {}", migration.path.display()))?;
+        }
         tx.batch_execute(&migration.sql)
             .await
             .with_context(|| format!("applying migration {}", migration.path.display()))?;
         tx.execute(
-            "INSERT INTO refinery_schema_history (version, name, applied_on) VALUES ($1, $2, now())",
+            &format!(
+                "INSERT INTO {} (version, name, applied_on) VALUES ($1, $2, now())",
+                set.history()
+            ),
             &[&migration.version, &migration.name],
         )
         .await
@@ -112,19 +268,46 @@ pub async fn run_migrate(database_url: &str, dir: &Path) -> Result<()> {
         tx.commit()
             .await
             .with_context(|| format!("committing migration {}", migration.path.display()))?;
-
         tracing::info!(
             version = migration.version,
             name = %migration.name,
             "applied migration"
         );
-        applied_count += 1;
-    }
-
-    if applied_count == 0 {
-        tracing::info!("migrations already up to date");
     }
     conn.abort();
+    Ok(plan)
+}
+
+/// A database migrated before the engine kept its own history has the
+/// engine's migrations in `refinery_schema_history`, beside the
+/// application's. Copy them into the engine's history — recognised by
+/// version and name together, so an application migration that shares a
+/// version is never taken for one. The rows stay where they were, so an
+/// older engine image rolled back to still finds its own history; one is
+/// removed only when an application migration needs its version.
+async fn copy_engine_history(client: &tokio_postgres::Client) -> Result<()> {
+    let versions: Vec<i64> = ENGINE_MIGRATIONS.iter().map(|(v, _)| *v).collect();
+    let names: Vec<String> = ENGINE_MIGRATIONS
+        .iter()
+        .map(|(_, n)| n.to_string())
+        .collect();
+    let copied = client
+        .execute(
+            "INSERT INTO donat.engine_migration_history (version, name, applied_on)
+             SELECT r.version, r.name, r.applied_on
+             FROM refinery_schema_history r
+             JOIN unnest($1::bigint[], $2::text[]) AS e(version, name)
+               ON r.version = e.version AND r.name = e.name
+             ON CONFLICT (version) DO NOTHING",
+            &[&versions, &names],
+        )
+        .await?;
+    if copied > 0 {
+        tracing::info!(
+            copied,
+            "copied the engine's migrations from refinery_schema_history into donat.engine_migration_history"
+        );
+    }
     Ok(())
 }
 
@@ -228,7 +411,7 @@ async fn ensure_engine_catalog(client: &tokio_postgres::Client) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_history_table(client: &tokio_postgres::Client) -> Result<()> {
+async fn ensure_history_tables(client: &tokio_postgres::Client) -> Result<()> {
     client
         .batch_execute(
             "
@@ -241,20 +424,64 @@ async fn ensure_history_table(client: &tokio_postgres::Client) -> Result<()> {
                 ALTER COLUMN version TYPE BIGINT;
             ALTER TABLE refinery_schema_history
                 ALTER COLUMN name TYPE TEXT;
+            CREATE SCHEMA IF NOT EXISTS donat;
+            CREATE TABLE IF NOT EXISTS donat.engine_migration_history (
+                version BIGINT PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_on TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
             ",
         )
         .await?;
     Ok(())
 }
 
-async fn applied_migrations(client: &tokio_postgres::Client) -> Result<HashMap<i64, String>> {
-    let rows = client
-        .query("SELECT version, name FROM refinery_schema_history", &[])
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.get::<_, i64>(0), row.get::<_, String>(1)))
-        .collect())
+/// What the set's history records, read without changing anything: its own
+/// table, and — for a database migrated before the engine kept its own
+/// history — the rows of `refinery_schema_history` that belong to the set.
+async fn applied_migrations(
+    client: &tokio_postgres::Client,
+    set: MigrationSet,
+) -> Result<HashMap<i64, String>> {
+    let mut applied = HashMap::new();
+    let engine_table: bool = client
+        .query_one(
+            "SELECT to_regclass('donat.engine_migration_history') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .get(0);
+    let shared_table: bool = client
+        .query_one(
+            "SELECT to_regclass('public.refinery_schema_history') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .get(0);
+    if set == MigrationSet::Engine && engine_table {
+        for row in client
+            .query(
+                "SELECT version, name FROM donat.engine_migration_history",
+                &[],
+            )
+            .await?
+        {
+            applied.insert(row.get::<_, i64>(0), row.get::<_, String>(1));
+        }
+    }
+    if shared_table {
+        for row in client
+            .query("SELECT version, name FROM refinery_schema_history", &[])
+            .await?
+        {
+            let (version, name): (i64, String) = (row.get(0), row.get(1));
+            let engine = is_engine_migration(version, &name);
+            if engine == (set == MigrationSet::Engine) {
+                applied.entry(version).or_insert(name);
+            }
+        }
+    }
+    Ok(applied)
 }
 
 /// Below this a version is a legacy hand-numbered sequence rather than a
@@ -274,12 +501,12 @@ const LEGACY_SEQUENTIAL_VERSION_CEILING: i64 = 1_000_000;
 ///
 /// This only ever moves a row from a legacy counter onto a timestamp, and only
 /// when exactly one migration on each side carries that name; anything
-/// ambiguous is left alone for the version check below to report.
-async fn adopt_timestamp_versions(
-    client: &mut tokio_postgres::Client,
+/// ambiguous is left alone for the version check to report. An application's
+/// history only: the engine's migrations have always been timestamped.
+fn timestamp_moves(
     migrations: &[SqlMigration],
     applied: &HashMap<i64, String>,
-) -> Result<bool> {
+) -> Vec<(i64, i64, String)> {
     let mut moves = Vec::new();
     for migration in migrations {
         if migration.version < LEGACY_SEQUENTIAL_VERSION_CEILING
@@ -306,12 +533,12 @@ async fn adopt_timestamp_versions(
         };
         moves.push((from, migration.version, migration.name.clone()));
     }
-    if moves.is_empty() {
-        return Ok(false);
-    }
+    moves
+}
 
+async fn renumber(client: &mut tokio_postgres::Client, moves: &[(i64, i64, String)]) -> Result<()> {
     let tx = client.transaction().await?;
-    for (from, to, name) in &moves {
+    for (from, to, name) in moves {
         tx.execute(
             "UPDATE refinery_schema_history SET version = $1 WHERE version = $2",
             &[to, from],
@@ -324,7 +551,7 @@ async fn adopt_timestamp_versions(
         renumbered = moves.len(),
         "carried applied migrations from sequential versions onto their timestamp versions"
     );
-    Ok(true)
+    Ok(())
 }
 
 fn adopt_existing_schema_enabled() -> bool {
@@ -341,7 +568,10 @@ async fn existing_user_schema(client: &tokio_postgres::Client) -> Result<bool> {
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
-              AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'donat')
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+              -- The engine's own schemas: what its migrations made is not an
+              -- application's existing schema to adopt.
+              AND n.nspname NOT LIKE 'donat%'
               AND NOT (n.nspname = 'public' AND c.relname = 'refinery_schema_history')
             ",
             &[],

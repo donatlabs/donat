@@ -1,0 +1,7 @@
+kind: added
+area: cli
+body: >
+  `donat migrate --migrations-dir <dir> --check` prints the migrations a run
+  would apply and every version already applied under another name, changes
+  nothing, and exits non-zero when it would refuse — run it against the
+  database, or a copy, before an upgrade.

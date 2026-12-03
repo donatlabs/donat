@@ -2171,7 +2171,7 @@ fn initialize_result(version: &str, instructions: Option<&str>) -> Json {
     let mut result = json!({
         "protocolVersion": version,
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": "donat", "version": env!("CARGO_PKG_VERSION") },
+        "serverInfo": { "name": "donat", "version": crate::version() },
     });
     if let Some(instructions) = instructions {
         result["instructions"] = Json::String(instructions.to_string());
