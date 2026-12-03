@@ -1,7 +1,7 @@
 .PHONY: build test conformance conformance-system conformance-all app-test db-up db-down db-logs conformance-backend \
 	backend-runtime conformance-matrix perf perf-matrix perf-mixed run claude codex \
 	petshop-up petshop-down petshop-system-tests wasm-core go-test \
-	lending-up lending-down lending-system-tests gate affected \
+	lending-up lending-down lending-system-tests gate affected apply \
 	setup-loop-infrastructure loop loop-status loop-off
 
 build:
@@ -282,6 +282,23 @@ up: .env
 	@port=$$(sed -n 's/^DONAT_ADMIN_PORT=//p' .env); echo "open http://localhost:$${port:-5180}"
 	@echo "sign in as operator@example.com with:"
 	@grep DONAT_ADMIN_PASSWORD .env
+
+# Apply a change to a running stack — new metadata, migrations or engine —
+# without stopping what is serving until the change is known to start.
+#
+# Not `docker compose up -d --force-recreate engine` and not `restart`: both
+# stop the running engine first, and a change it then refuses leaves nothing
+# serving. Here `check` (`donat validate` with everything the engine is started
+# with) runs first, with the one-shots it depends on — the migrations, the
+# first person — and starts the database if it is down; only when it passes
+# is the engine replaced (`--no-deps`: nothing it depends on is recreated),
+# and a refusal leaves the old one serving. `--wait` is the proof the new
+# engine started: `validate` checks the declarations, not the network.
+.PHONY: apply
+apply: .env
+	docker compose build engine
+	docker compose run --rm check
+	docker compose up -d --no-deps --force-recreate --wait engine
 
 .PHONY: down
 down:
