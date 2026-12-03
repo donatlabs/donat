@@ -1,0 +1,12 @@
+---
+source: crates/server/src/notifications/mod.rs
+expression: disconnect_statement(None)
+---
+with c as (
+    select $4::text as tenant
+)
+delete from donat.notification_binding b
+ using c
+ where b.channel = $1::text and b.subject = $2::text and b.role = $3::text
+   and b.tenant = c.tenant
+returning b.id

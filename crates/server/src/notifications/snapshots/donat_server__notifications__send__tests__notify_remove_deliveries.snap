@@ -1,0 +1,10 @@
+---
+source: crates/server/src/notifications/send.rs
+expression: REMOVE_DELIVERIES
+---
+delete from donat.notification_delivery
+ where id in (select id from donat.notification_delivery
+               where created_at <= now() - make_interval(days => $2::int)
+               order by created_at
+               limit $1::bigint
+               for update skip locked)

@@ -441,6 +441,10 @@ fn origin(spec: &OriginSpec) -> String {
             "a host this deployment names, from a compiled template".to_owned()
         }
         OriginSpec::DeploymentOrigin { key } => format!("named by configuration key `{key}`"),
+        OriginSpec::FixedUnlessConfigured { origin, key } => format!(
+            "{}, unless configuration key `{key}` names another",
+            origin.as_str()
+        ),
     }
 }
 

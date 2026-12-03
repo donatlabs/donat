@@ -26,8 +26,8 @@ use super::{
     CredentialShape, Key, PaginationLookup, ProviderRules, ProviderRuntime, WebhookShape,
     bind_nothing, build_declared_instance, build_declared_instance_with_webhook,
     build_registered_instance as build_provider_instance, invalid_configuration, no_pagination,
-    optional_usize_setting, required_setting, resolve_optional_secret, resolve_secret,
-    resolve_secret_key, resolve_webhook_secret,
+    optional_setting, optional_usize_setting, required_setting, resolve_optional_secret,
+    resolve_secret, resolve_secret_key, resolve_webhook_secret,
 };
 use crate::connectors::{ConnectorRegistryError, ModuleContext, RegisteredConnector};
 use crate::state::ConnectorConfigError;
@@ -958,7 +958,59 @@ signed_inbound_module!(github_module, github, github::pagination);
 // SDK's link plan does not read. Both therefore declare no plan and send
 // exactly one request per attempt
 // ([[055-a-cursor-in-a-body-is-not-a-pagination-plan]]).
-signed_inbound_module!(telegram_module, telegram, no_pagination);
+pub(crate) mod telegram_module {
+    use super::*;
+
+    const RULES: ProviderRules = ProviderRules {
+        module: telegram::NAME,
+        credential: CredentialShape::SecretKey,
+        webhook: WebhookShape::RequiredSecret,
+        // A Bot API server of the deployment's own, when it runs one; the
+        // token is sent there instead of to Telegram.
+        settings: &[Key::optional(telegram::BOT_API_ORIGIN)],
+        secrets: &[],
+    };
+
+    pub(crate) fn connector() -> &'static Connector {
+        telegram::connector()
+    }
+
+    pub(crate) fn validate_instance_metadata(
+        instance: &ConnectorInstance,
+        path: &str,
+        errors: &mut Vec<ConnectorConfigError>,
+    ) {
+        RULES.validate(instance, path, errors);
+        if let Some(origin) = optional_setting(&instance.config, telegram::BOT_API_ORIGIN)
+            && let Err(error) = connector().resolve_origin(
+                &ConnectorConfiguration::from_deployment([(telegram::BOT_API_ORIGIN, origin)]),
+            )
+        {
+            RULES.refuse_setting(path, telegram::BOT_API_ORIGIN, error.message(), errors);
+        }
+    }
+
+    pub(crate) fn build_registered_instance(
+        context: &mut ModuleContext<'_>,
+    ) -> Result<Box<dyn RegisteredConnector>, ConnectorRegistryError> {
+        let config = &context.instance.config;
+        let invalid = invalid_configuration(context.instance);
+        let token = resolve_secret_key(config).map_err(&invalid)?;
+        let webhook_secret = resolve_webhook_secret(config).map_err(&invalid)?;
+        let origin = optional_setting(config, telegram::BOT_API_ORIGIN).map(str::to_owned);
+        build_declared_instance_with_webhook(
+            context,
+            Credential::secret(token),
+            origin
+                .as_deref()
+                .map(|origin| (telegram::BOT_API_ORIGIN, origin)),
+            telegram::error_map(),
+            bind_nothing,
+            no_pagination,
+            Some(webhook_secret),
+        )
+    }
+}
 signed_inbound_module!(calendly_module, calendly, calendly::pagination);
 signed_inbound_module!(sentry_module, sentry, no_pagination);
 

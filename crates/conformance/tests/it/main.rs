@@ -79,6 +79,7 @@ mod mcp_unanswered;
 mod metadata_env;
 mod metrics_endpoint;
 mod migrate;
+mod notifications;
 mod otlp_export;
 mod process_activity;
 mod process_inbound;

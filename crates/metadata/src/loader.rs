@@ -84,6 +84,8 @@ pub enum LoadError {
     Tenancy { path: PathBuf, message: String },
     #[error("invalid scim metadata ({path}): {message}")]
     Scim { path: PathBuf, message: String },
+    #[error("invalid notifications metadata ({path}): {message}")]
+    Notifications { path: PathBuf, message: String },
     #[error("invalid extends ({path}): {message}")]
     Extends { path: PathBuf, message: String },
     #[error("invalid iam metadata ({path}): {message}")]
@@ -343,6 +345,7 @@ fn load_one_metadata_dir(
         iam: load_section(dir, "iam.yaml")?,
         quotas: load_section(dir, "quotas.yaml")?,
         scim: load_section(dir, "scim.yaml")?,
+        notifications: load_section(dir, "notifications.yaml")?,
         cubes: load_section(dir, "cubes.yaml")?,
         knowledge,
     };
@@ -442,6 +445,7 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
         .or_else(|| crate::supervision::tracked_approval_table(metadata))
         .or_else(|| crate::journal::tracked_journal_table(metadata))
         .or_else(|| crate::unanswered::tracked_unanswered_table(metadata))
+        .or_else(|| crate::notifications::tracked_notification_table(metadata))
         .or_else(|| tracked_configuration_table(metadata))
     {
         return Err(LoadError::Mcp {
@@ -560,6 +564,15 @@ fn validate_composed(dir: &Path, metadata: &Metadata) -> Result<(), LoadError> {
         return Err(LoadError::Scim {
             path: dir.join("scim.yaml"),
             message: scim_errors.join("; "),
+        });
+    }
+    // Which event tells whom names roles, processes, connectors, supervised
+    // tools and `context.unanswered`, any of which may come from a base.
+    let notification_errors = crate::notifications::problems(metadata);
+    if !notification_errors.is_empty() {
+        return Err(LoadError::Notifications {
+            path: dir.join("notifications.yaml"),
+            message: notification_errors.join("; "),
         });
     }
     let iam_errors = crate::iam::validate_iam_declaration(metadata);
@@ -1018,6 +1031,11 @@ pub(crate) fn reserved_tool_name(name: &str) -> Result<(), String> {
     if crate::unanswered::is_unanswered_tool_name(name) {
         return Err(format!(
             "tool name `{name}` is reserved for the engine's unanswered-question tools"
+        ));
+    }
+    if crate::notifications::is_notification_tool_name(name) {
+        return Err(format!(
+            "tool name `{name}` is reserved for the engine's notification tools"
         ));
     }
     Ok(())
@@ -1692,6 +1710,7 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
         iam,
         quotas,
         scim,
+        notifications,
         cubes,
         knowledge,
     } = base;
@@ -1841,6 +1860,11 @@ fn merge_metadata(base: Metadata, overlay: Metadata) -> Result<Metadata, String>
     match (&merged.scim, scim) {
         (Some(_), Some(_)) => return Err("both directories declare scim".to_string()),
         (None, base_scim) => merged.scim = base_scim,
+        (Some(_), None) => {}
+    }
+    match (&merged.notifications, notifications) {
+        (Some(_), Some(_)) => return Err("both directories declare notifications".to_string()),
+        (None, base_notifications) => merged.notifications = base_notifications,
         (Some(_), None) => {}
     }
     match (&merged.tenancy, tenancy) {

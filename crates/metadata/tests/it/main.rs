@@ -20,6 +20,7 @@ mod document_templates;
 mod extends_composition;
 mod load_fixture;
 mod loader_includes;
+mod notifications_declaration;
 mod permission_bounds;
 mod petshop_contract;
 mod phone_validator;

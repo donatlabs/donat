@@ -1,0 +1,26 @@
+---
+source: crates/server/src/notifications/bind.rs
+expression: BIND_STATEMENT
+---
+with used as (
+    update donat.notification_code c
+       set used_at = now()
+     where c.code_hash = sha256(convert_to($1::text, 'UTF8'))
+       and c.channel = any($2::text[])
+       and c.used_at is null and c.expires_at > now()
+    returning c.code_hash, c.channel, c.subject, c.role, c.tenant
+), bound as (
+    insert into donat.notification_binding (channel, subject, role, tenant, address)
+    select channel, subject, role, tenant, $3::text from used
+    on conflict (channel, subject, role, tenant)
+    do update set address = excluded.address, created_at = now()
+    returning id, channel, subject, role, tenant
+)
+insert into donat.notification_delivery
+       (event, item, channel, binding_id, recipient_subject, recipient_role, tenant, body, link)
+select 'channel.connected', encode(u.code_hash, 'hex'), b.channel, b.id, b.subject, b.role,
+       b.tenant, $4::text, null
+  from bound b
+  join used u on u.channel = b.channel
+on conflict (event, item, binding_id) do nothing
+returning binding_id

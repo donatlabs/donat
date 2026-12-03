@@ -316,9 +316,16 @@ pub async fn forget_subject(
     } else {
         0
     };
+    // The chats the person bound for notifications (spec 023), where the
+    // tables' migration has reached this database: an address goes with the
+    // person.
+    let notifications = crate::notifications_cli::forget_on(&client, subject).await?;
     println!("Forgot {forgotten} pair(s).");
     println!("Forgot {facts} fact(s).");
     println!("Forgot {questions} unanswered question(s).");
+    if let Some(notifications) = notifications {
+        println!("Forgot {} notification binding(s).", notifications.bindings);
+    }
     Ok(())
 }
 

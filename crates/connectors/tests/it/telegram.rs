@@ -118,6 +118,68 @@ async fn telegram_request_shape() {
     stub.assert_satisfied();
 }
 
+/// `message.send` with a link (spec 023): one inline keyboard button, "Open",
+/// that opens it; without one, no `reply_markup` is sent at all.
+#[tokio::test]
+async fn telegram_message_carries_a_link_button_only_when_given() {
+    let stub = ProviderStub::start([
+        Expectation::new("POST", &format!("{TOKEN_SEGMENT}/sendMessage"))
+            .json_body(json!({
+                "chat_id": -1001,
+                "text": "hello",
+                "reply_markup": {
+                    "inline_keyboard": [[{ "text": "Open", "url": "https://panel.example.com/approvals?request=1" }]]
+                }
+            }))
+            .respond_json(200, message()),
+        Expectation::new("POST", &format!("{TOKEN_SEGMENT}/sendMessage"))
+            .json_body(json!({ "chat_id": -1001, "text": "plain" }))
+            .respond_json(200, message()),
+    ])
+    .await;
+    for input in [
+        json!({ "chat_id": -1001, "text": "hello", "button_url": "https://panel.example.com/approvals?request=1" }),
+        json!({ "chat_id": -1001, "text": "plain", "button_url": null }),
+    ] {
+        stub.send(render(&stub, "message.send", input))
+            .await
+            .expect("the stub answers");
+    }
+    stub.assert_satisfied();
+    let contract = operation("message.send").project();
+    let button = contract
+        .inputs()
+        .iter()
+        .find(|input| input.name() == "button_url")
+        .expect("the link is an input");
+    assert!(!button.required(), "a message needs no link");
+}
+
+/// A deployment may send its bot's requests to a Bot API server of its own;
+/// left out, they go to Telegram's.
+#[test]
+fn telegram_origin_is_telegrams_unless_configured() {
+    use donat_connectors::sdk::ConnectorConfiguration;
+    let connector = telegram::connector();
+    assert_eq!(
+        connector
+            .resolve_origin(&ConnectorConfiguration::from_deployment([]))
+            .expect("resolves")
+            .as_str(),
+        "https://api.telegram.org"
+    );
+    assert_eq!(
+        connector
+            .resolve_origin(&ConnectorConfiguration::from_deployment([(
+                telegram::BOT_API_ORIGIN,
+                "http://127.0.0.1:8081"
+            )]))
+            .expect("resolves")
+            .as_str(),
+        "http://127.0.0.1:8081"
+    );
+}
+
 /// `telegram_auth_is_applied` (spec 013 §1): the bot token becomes the request's
 /// first path segment, percent-encoded, and a sentinel placed there appears in
 /// nothing this crate can print.

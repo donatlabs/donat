@@ -917,6 +917,7 @@ fn default_metadata_with_configuration(
         iam: None,
         quotas: None,
         scim: None,
+        notifications: None,
         cubes: Vec::new(),
         knowledge: Default::default(),
     }
@@ -2345,6 +2346,13 @@ impl Running {
             )
             .unwrap();
         }
+        if let Some(notifications) = &md.notifications {
+            std::fs::write(
+                dir.join("notifications.yaml"),
+                serde_yaml::to_string(notifications).expect("serialize notifications"),
+            )
+            .unwrap();
+        }
         if !md.cubes.is_empty() {
             std::fs::write(
                 dir.join("cubes.yaml"),
@@ -2774,6 +2782,17 @@ impl Running {
         let scim: donat_metadata::ScimMetadata =
             serde_json::from_value(scim).expect("fixture scim");
         self.metadata.borrow_mut().scim = Some(scim);
+    }
+
+    /// Declare `notifications.yaml` before the engine starts.
+    pub fn set_notifications(&self, notifications: Json) {
+        assert!(
+            self.engine.borrow().is_none(),
+            "set_notifications must be called before the engine spawns"
+        );
+        let notifications: donat_metadata::NotificationsMetadata =
+            serde_json::from_value(notifications).expect("fixture notifications");
+        self.metadata.borrow_mut().notifications = Some(notifications);
     }
 
     /// Declare plan entitlements before the engine starts.
@@ -4130,6 +4149,7 @@ mod tests {
             "metadata_env",
             "metrics_endpoint",
             "migrate",
+            "notifications",
             "otlp_export",
             "petshop_mcp_yaml",
             "petshop_yaml",

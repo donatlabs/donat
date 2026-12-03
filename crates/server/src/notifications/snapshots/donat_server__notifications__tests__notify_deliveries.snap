@@ -1,0 +1,19 @@
+---
+source: crates/server/src/notifications/mod.rs
+expression: deliveries_statement(None)
+---
+with c as (
+    select $1::text as tenant
+)
+select d.id, d.event, d.item, d.channel, d.recipient_subject, d.recipient_role, d.status,
+       d.attempts, d.provider_status, to_char(d.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as created_at, to_char(d.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as updated_at,
+       (extract(epoch from d.created_at) * 1000000)::bigint as created_us
+  from donat.notification_delivery d, c
+ where d.tenant = c.tenant
+   and ($2::text is null or d.status = $2::text)
+   and ($3::text is null or d.event = $3::text)
+   and ($5::bigint is null
+        or (d.created_at, d.id) < (timestamptz 'epoch' + $5::bigint * interval '1 microsecond',
+                                   $6::uuid))
+ order by d.created_at desc, d.id desc
+ limit $4::bigint

@@ -310,6 +310,27 @@ impl SupervisionCatalog {
             .unwrap_or_default()
     }
 
+    /// The roles whose people may decide a call of `tool` asked at
+    /// `requester_role`: the roles a notification of the waiting call goes
+    /// to. The requester's own role is never one of them.
+    pub(crate) fn deciders_of(&self, tool: &str, requester_role: &str) -> Vec<String> {
+        self.eligible
+            .iter()
+            .filter(|(_, pairs)| {
+                pairs
+                    .iter()
+                    .any(|(name, requester)| name == tool && requester == requester_role)
+            })
+            .map(|(approver, _)| approver.clone())
+            .collect()
+    }
+
+    /// The source waiting calls are kept in, when some tool is supervised and
+    /// its database was read.
+    pub(crate) fn store_source(&self) -> Option<&str> {
+        self.store.as_ref().map(|store| store.source.as_str())
+    }
+
     /// The tools published to `role` that can be previewed, in `tools/list`
     /// order: saved tools as `mcp.yaml` lists them, then table tool
     /// operations.

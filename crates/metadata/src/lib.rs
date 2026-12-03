@@ -15,6 +15,7 @@ pub mod limits;
 mod loader;
 pub mod local;
 pub mod media;
+pub mod notifications;
 mod phone;
 pub mod quotas;
 pub mod recurrence;
@@ -69,6 +70,7 @@ pub use media::{
     MediaMetadata, SVG_MEDIA_TYPE, Symbology, parse_origin, url_origin,
     validate_media_declarations,
 };
+pub use notifications::NotificationsMetadata;
 pub use phone::{PhoneRegion, PhoneRegionError, PhoneRejection, normalize_phone};
 pub use quotas::{
     Entitlement, QuotaConsumer, QuotaCounters, QuotaDeclarationError, QuotaLimitLookup,
