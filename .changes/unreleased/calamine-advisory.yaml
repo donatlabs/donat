@@ -1,0 +1,6 @@
+kind: security
+area: connectors
+body: >
+  Spreadsheets read by `spreadsheet.read` go through calamine 0.39.0: a
+  crafted .xls, .xlsb or .ods file could make 0.38.0 panic or allocate without
+  bound (RUSTSEC-2026-0628).
