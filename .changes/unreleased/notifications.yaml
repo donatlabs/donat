@@ -1,0 +1,25 @@
+kind: added
+area: mcp
+body: >
+  `notifications.yaml` tells people what waits for them through a Telegram bot:
+  a call waiting for their decision, a decision on their call, a process that
+  failed, a question an agent could not answer. Each rule names the event,
+  who receives it (`deciders`, `requester`, `readers` or roles) and the
+  channels; nobody's address is in metadata — a person connects their own
+  chat with a one-time code (`connect_notification_channel`, then
+  `/start <code>` to the bot). A message is a notice and a link to the panel,
+  never the call's arguments, a reason or a question's text, and it is
+  written in the same transaction as its event. `list_notification_deliveries`
+  shows the roles `readers:` names who was told what and how it went.
+  `donat notifications forget --subject` removes a person's bindings, and
+  `donat memory forget --subject` now does too. A Telegram instance may send
+  to a Bot API server of the deployment's own with
+  `config.settings.bot_api_origin`.
+upgrade: >
+  Run `donat migrate` before the new version starts: it creates
+  `donat.notification_binding`, `notification_code` and
+  `notification_delivery`.
+env:
+  - { name: DONAT_NOTIFICATION_POLL_MILLISECONDS, change: added, note: Optional; how often due notifications are sent, 1000 when unset. }
+  - { name: DONAT_NOTIFICATION_SEND_TIMEOUT_MILLISECONDS, change: added, note: Optional; a send with no answer in this time is recorded unknown and never repeated, 10000 when unset. }
+  - { name: DONAT_NOTIFICATION_RETRY_MILLISECONDS, change: added, note: Optional; the first backoff after a provider 429/5xx, doubled each time, 30000 when unset. }

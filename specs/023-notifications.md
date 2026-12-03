@@ -182,3 +182,54 @@ plain link.
 3. **Mail.** An `smtp` connector module (`mail.send`, STARTTLS/TLS, a
    deployment's own server) and mail channels with an address confirmed by a
    mailed code.
+
+## Phase 1 as built — where it differs from the text above
+
+Recorded when phase 1 landed; each is the smallest correct thing against the
+code as it is.
+
+- **The bot's username is declared**, `bot_username:` on a Telegram channel,
+  rather than read with `getMe`: the binding link is
+  `https://t.me/<bot_username>?start=<code>`, and a channel without it is
+  refused at load.
+- **`notifications.source`** names the database the three tables live in
+  (default: the tenanted source, else `default`). A delivery is written in its
+  event's transaction, so every event a rule names must be kept in that same
+  database — the approval source, `context.unanswered`'s source, each named
+  process's source; `validate` and boot refuse otherwise, naming the source to
+  set.
+- **Telegram `config.settings.bot_api_origin`** sends an instance's requests to
+  a Bot API server of the deployment's own (Telegram's "local Bot API
+  server"); left out, `https://api.telegram.org`. Conformance points it at a
+  stub. The connector's contract is 1.1.0: `message.send` takes an optional
+  `button_url`, sent as one inline keyboard button "Open".
+- **Publication** (ADR 015): the three binding tools go to every role one of
+  the rules could reach (deciders: roles some `approval.by` admits; requester:
+  roles a supervised tool is published to; readers; listed roles), never to
+  the unauthenticated role; `list_notification_deliveries` to `readers:`.
+  They are served where `mcp.yaml` is declared, so channels without
+  `mcp.yaml` are refused.
+- **A person** is named by `approvals.subject` (default `X-Donat-User-Id`), so a
+  requester's binding is found under the name their request is kept with.
+  `<requester>` is `donat.auth_user.user_alias` when the notification source
+  tracks people and the subject is a `user_id`, else the subject.
+- **Text and link.** A row keeps the panel path; the loop prefixes `link_base`
+  (else `DONAT_AUTH_PUBLIC_URL`) when it sends, appends the link to the text
+  and, for Telegram, sends it as the button too.
+- **One statement per event, beside the event's own.** The delivery insert is a
+  fixed statement run in the event's transaction, not a CTE inside it, so the
+  existing approval statements are unchanged. `reject_call` and
+  `report_unanswered`, which were one autocommit statement, open a
+  transaction only when a rule applies. The same item is told once per binding
+  (a unique index), so a call asked again while it waits tells nobody twice.
+- **Sending.** A claim marks a row `unknown` (one more attempt) before the send;
+  a send with no answer within `DONAT_NOTIFICATION_SEND_TIMEOUT_MILLISECONDS`
+  (default 10 s), or a transport failure, stays `unknown`. Only `429` and
+  `5xx` are retried, with doubling backoff from
+  `DONAT_NOTIFICATION_RETRY_MILLISECONDS` (30 s), up to five attempts; any
+  other refusal is `failed` at once with its status.
+- **The chat's confirmation** ("Connected to <link_base>") is a delivery row of
+  its own event, `channel.connected`, sent by the same loop. A `/start` to a
+  channel's bot is answered `200` whether or not it bound.
+- **Erasure.** `donat memory forget --subject` also removes the person's
+  bindings, codes and deliveries when the tables are in its database.
