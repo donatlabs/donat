@@ -40,6 +40,13 @@ let it write that column, and may read a download URL exactly when its
 planner every other field uses. Command-only permissions do not count: they
 exist to let a closed command write a table without opening a CRUD root.
 
+> **2026-12-03:** the paragraph below is superseded by
+> [[105-a-file-can-live-on-the-engines-disk-behind-the-engines-own-signature]]:
+> `kind: local` keeps bytes in a directory on the engine's disk, behind the
+> engine's own signature under the purposes `upload` and `download`, with each
+> objection below answered there. So is the alternatives row "Keep a local-disk
+> store beside S3". The rest of this decision stands for both backends.
+
 Bytes live in an S3-compatible object store and nowhere else. A local-disk store
 existed first and was removed: serving bytes from the engine's own origin put
 caller-supplied content next to the GraphQL API, made the engine a file server on

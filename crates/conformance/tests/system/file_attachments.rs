@@ -7,9 +7,10 @@
 //! the column back, and follow the download URL.
 //!
 //! The store is a real S3-compatible one (SeaweedFS) from `docker-compose.conformance.yml`, not a
-//! double. The engine has no local-disk backend, so "the upload worked" has to
-//! mean an actual S3 implementation accepted our presigned URL — and "a forged
-//! URL is refused" has to mean it rejected one.
+//! double, so "the upload worked" has to mean an actual S3 implementation
+//! accepted our presigned URL — and "a forged URL is refused" has to mean it
+//! rejected one. The `local` backend, which needs no store, is
+//! `tests/it/files_local.rs`.
 //!
 //! Collection windows are whole days by declaration, so the tests backdate rows
 //! in the catalog instead of waiting — the same trick `cron_triggers.rs` uses

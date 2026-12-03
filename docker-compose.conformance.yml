@@ -44,9 +44,10 @@ services:
     tmpfs:
       - /var/lib/mysql
 
-  # Object storage for file attachments. The engine has no local-disk backend:
-  # every attachment goes to an S3-compatible store, so the suite needs a real
-  # one rather than a hand-written double — a stub can only prove our signatures
+  # Object storage for file attachments. The S3 cases need a real
+  # S3-compatible store (the `kind: local` disk backend, ADR
+  # declarative-saas/105, is covered by tests/it/files_local.rs without one),
+  # and a real one rather than a hand-written double — a stub can only prove our signatures
   # are canonical, not that an implementation accepts them.
   #
   # SeaweedFS (Apache-2.0), with one identity for the suites and anonymous

@@ -1,10 +1,15 @@
-//! The engine-served half of file attachments (spec 008): the completion route
-//! and the background collector.
+//! The engine-served half of file attachments (spec 008): the completion route,
+//! the `local` backend's upload and download routes, and the background
+//! collector.
 //!
-//! It is deliberately small. Bytes never pass through the engine — the object
-//! store presigns both the upload and the download — so the only call the
-//! engine answers is the one reporting an upload finished, and the only file
-//! I/O it performs is deleting what nothing references any more.
+//! On S3 no byte passes through the engine — the object store presigns both
+//! the upload and the download — so the only call the engine answers is the one
+//! reporting an upload finished. A `local` backend (ADR declarative-saas/105)
+//! has no store to presign anything, so the engine serves `PUT` and `GET` on
+//! `/v1/files/{id}` itself, through `crate::file_disk`, and every protection
+//! that serving caller-supplied bytes from the API's origin needs is applied
+//! there: a running byte count, an attachment-only download in a sandbox, and
+//! no cookie or session read on the way.
 //!
 //! Authorization here is the signature, not a session: the URL was minted by a
 //! statement that had already passed the role's own permission on the owning
@@ -18,15 +23,19 @@ use std::time::Duration;
 const STAGING_SUFFIX: &str = ".part";
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{post, put};
 use chrono::Utc;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use donat_storage::{Backend, PURPOSE_COMPLETE};
+use donat_storage::{Backend, PURPOSE_COMPLETE, PURPOSE_DOWNLOAD, PURPOSE_UPLOAD};
+
+use crate::file_disk::{self, DiskError};
 
 use crate::state::SharedState;
 
@@ -48,7 +57,21 @@ pub fn router(state: &SharedState) -> Option<Router<SharedState>> {
     // consults the limit — a layer would only imply a protection the surface
     // does not have. The real gate is the running byte count in `upload`, which
     // holds the body to the column's own `max_bytes` and abandons it mid-stream.
-    Some(Router::new().route("/v1/files/complete/{id}", post(complete).options(preflight)))
+    let mut router =
+        Router::new().route("/v1/files/complete/{id}", post(complete).options(preflight));
+    // The engine serves bytes only for a backend that has no store of its own.
+    // A deployment whose files all live in S3 has no route that reads a disk.
+    if state
+        .storage
+        .attachments()
+        .any(|spec| matches!(state.storage.backend_for(spec), Some(Backend::Local(_))))
+    {
+        router = router.route(
+            "/v1/files/{id}",
+            put(upload).get(download).options(preflight),
+        );
+    }
+    Some(router)
 }
 
 /// `POST /v1/files/complete/{id}`
@@ -125,11 +148,13 @@ fn log_outcome(route: &'static str, id: Uuid, response: &Response) {
 /// One upload row, as the routes need it.
 struct Upload {
     id: Uuid,
-    #[allow(dead_code)]
     attachment: String,
     backend: String,
     object_key: String,
     declared_bytes: u64,
+    media_type: String,
+    /// What the engine measured, once it has.
+    byte_size: Option<i64>,
     state: String,
 }
 
@@ -139,7 +164,8 @@ async fn load_upload(state: &SharedState, id: Uuid) -> Option<(Upload, Attachmen
     let client = pool.get().await.ok()?;
     let row = client
         .query_opt(
-            "SELECT id, attachment, backend, object_key, declared_bytes, state \
+            "SELECT id, attachment, backend, object_key, declared_bytes, media_type, \
+             byte_size, state \
              FROM donat.file_uploads WHERE id = $1 AND expires_at > now()",
             &[&id],
         )
@@ -151,6 +177,8 @@ async fn load_upload(state: &SharedState, id: Uuid) -> Option<(Upload, Attachmen
         backend: row.get("backend"),
         object_key: row.get("object_key"),
         declared_bytes: row.get::<_, i64>("declared_bytes").max(0) as u64,
+        media_type: row.get("media_type"),
+        byte_size: row.get("byte_size"),
         state: row.get("state"),
     };
     let spec = state.storage.attachment(&upload.attachment)?;
@@ -198,8 +226,26 @@ async fn complete_inner(
     if upload.state != "pending" {
         return (StatusCode::CONFLICT, "upload is already claimed").into_response();
     }
-    let Some(Backend::S3(s3)) = state.storage.backend(&upload.backend) else {
-        return (StatusCode::NOT_FOUND, "unknown upload").into_response();
+    let s3 = match state.storage.backend(&upload.backend) {
+        Some(Backend::S3(s3)) => s3,
+        // The engine measured the bytes itself as the PUT streamed them in, so
+        // there is nothing left to ask a store. Answered all the same, so one
+        // client works against either backend.
+        Some(Backend::Local(local)) => {
+            if matches!(upload.byte_size, Some(size) if size > 0) {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            // The bytes may be on disk with their size never recorded — the
+            // PUT stored them and then lost the database. Measuring them here
+            // is the disk's equivalent of asking S3, and what lets the upload
+            // be claimed after all.
+            return match adopt_stored(&state, &upload, &spec, local).await {
+                Some(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+                Some(Err(response)) => response,
+                None => (StatusCode::NOT_FOUND, "the object was not uploaded").into_response(),
+            };
+        }
+        None => return (StatusCode::NOT_FOUND, "unknown upload").into_response(),
     };
 
     // Already finished. A staging key is `<key>/<id>.part` and a final key is
@@ -342,6 +388,397 @@ async fn finalize_upload(
 }
 
 // ---------------------------------------------------------------------------
+// The local backend's own routes
+// ---------------------------------------------------------------------------
+
+/// `PUT /v1/files/{id}` — a `local` backend's upload.
+///
+/// The capability is the signature; no cookie, token or session is read. The
+/// path is the upload id and nothing else, and the bytes go to the key the
+/// engine recorded for that id — which, on a local backend, is the id again.
+async fn upload(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(capability): Query<Capability>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let mut response = upload_inner(&state, id, capability, &headers, body).await;
+    apply_cors(&state, &headers, &mut response);
+    log_outcome("upload", id, &response);
+    response
+}
+
+async fn upload_inner(
+    state: &SharedState,
+    id: Uuid,
+    capability: Capability,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    if !state
+        .storage
+        .verify_token(PURPOSE_UPLOAD, id, capability.exp, &capability.sig)
+    {
+        return (StatusCode::FORBIDDEN, "invalid or expired upload URL").into_response();
+    }
+    let Some((upload, spec)) = load_upload(state, id).await else {
+        return (StatusCode::NOT_FOUND, "unknown upload").into_response();
+    };
+    let Some(Backend::Local(local)) = state.storage.backend(&upload.backend) else {
+        return (StatusCode::NOT_FOUND, "unknown upload").into_response();
+    };
+    if upload.state != "pending" || upload.byte_size.is_some() {
+        return (StatusCode::CONFLICT, "the upload already has its bytes").into_response();
+    }
+    // Bytes stored by an earlier PUT whose size never reached the row: record
+    // them rather than refuse every retry, which would leave an upload that
+    // can neither be written nor claimed.
+    match adopt_stored(state, &upload, &spec, local).await {
+        Some(Ok(())) => {
+            return (StatusCode::CONFLICT, "the upload already has its bytes").into_response();
+        }
+        Some(Err(response)) => return response,
+        None => {}
+    }
+    // The media type was checked against the column when the URL was minted;
+    // the body must be what was declared, exactly as a presigned S3 URL that
+    // binds `content-type` would require.
+    let sent_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if sent_type != upload.media_type {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "the content type is not the one the upload was requested for",
+        )
+            .into_response();
+    }
+    // Never more than the column admits, nor more than the caller declared.
+    let limit = spec.max_bytes.min(upload.declared_bytes);
+    // A declared length over the limit is refused before a byte is read; the
+    // running count below is what holds a body that lies about its length.
+    if let Some(length) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        && length > limit
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the body exceeds the accepted size",
+        )
+            .into_response();
+    }
+
+    let stream = body.into_data_stream().boxed();
+    let size = match file_disk::write_stream(local, &upload.object_key, limit, stream).await {
+        Ok(size) => size,
+        Err(DiskError::TooLarge) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the body exceeds the accepted size",
+            )
+                .into_response();
+        }
+        Err(DiskError::AlreadyExists) => {
+            // Another PUT for this id published first; its bytes stand.
+            if let Some(Err(response)) = adopt_stored(state, &upload, &spec, local).await {
+                return response;
+            }
+            return (StatusCode::CONFLICT, "the upload already has its bytes").into_response();
+        }
+        Err(DiskError::Body) => {
+            return (StatusCode::BAD_REQUEST, "the body was interrupted").into_response();
+        }
+        Err(error) => {
+            tracing::warn!(target: "donat::files", %id, error = %error,
+                "cannot store an upload on disk");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the upload could not be stored",
+            )
+                .into_response();
+        }
+    };
+    if size == 0 {
+        // Nothing a claim may certify; the empty object is removed again so
+        // the id stays usable for the upload it was minted for.
+        let _ = file_disk::delete(local, &upload.object_key).await;
+        return (StatusCode::BAD_REQUEST, "the body is empty").into_response();
+    }
+    // The size the claim gate requires is the one the engine counted. The row
+    // already names the key the bytes were written to, so only the size moves.
+    if let Err(message) = record_size(state, upload.id, size as i64).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+    }
+    StatusCode::OK.into_response()
+}
+
+/// Record the size of bytes already on disk for a pending upload whose row has
+/// none. `None` when nothing is stored; otherwise the outcome of recording.
+///
+/// Only bytes this engine wrote can be there — the key is the upload id and the
+/// write that put them there held them to this same limit — but the limit is
+/// applied again, so a file placed by hand cannot be claimed past it.
+async fn adopt_stored(
+    state: &SharedState,
+    upload: &Upload,
+    spec: &AttachmentLimits,
+    local: &donat_storage::LocalBackend,
+) -> Option<Result<(), Response>> {
+    let size = match file_disk::size(local, &upload.object_key).await {
+        Ok(Some(size)) => size,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(target: "donat::files", id = %upload.id, error = %error,
+                "cannot measure an upload on disk");
+            return Some(Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the upload could not be measured",
+            )
+                .into_response()));
+        }
+    };
+    if size == 0 || size > spec.max_bytes.min(upload.declared_bytes) {
+        return Some(Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the stored object exceeds the accepted size",
+        )
+            .into_response()));
+    }
+    match record_size(state, upload.id, size as i64).await {
+        Ok(()) => Some(Ok(())),
+        Err(message) => Some(Err(
+            (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+        )),
+    }
+}
+
+/// Record what the engine counted, once.
+async fn record_size(state: &SharedState, id: Uuid, size: i64) -> Result<(), &'static str> {
+    let pool = storage_pool(state).await.ok_or("no storage source")?;
+    let client = pool.get().await.map_err(|_| "no storage source")?;
+    let updated = client
+        .execute(
+            "UPDATE donat.file_uploads SET byte_size = $2 \
+             WHERE id = $1 AND state = 'pending' AND byte_size IS NULL",
+            &[&id, &size],
+        )
+        .await
+        .map_err(|_| "cannot record the upload")?;
+    if updated == 0 {
+        return Err("the upload changed while its bytes were stored");
+    }
+    Ok(())
+}
+
+/// `GET /v1/files/{id}` — a `local` backend's download.
+///
+/// Whatever the bytes are, the response makes a browser treat them as a file
+/// to save and never as a page of the API's origin: `attachment`, `nosniff`,
+/// a sandboxing CSP that allows nothing, and a resource policy that keeps
+/// other origins from embedding it.
+async fn download(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(capability): Query<Capability>,
+    headers: HeaderMap,
+) -> Response {
+    let mut response = download_inner(&state, id, capability).await;
+    protect(&mut response, !state.storage.cors().is_empty());
+    apply_cors(&state, &headers, &mut response);
+    log_outcome("download", id, &response);
+    response
+}
+
+async fn download_inner(state: &SharedState, id: Uuid, capability: Capability) -> Response {
+    if !state
+        .storage
+        .verify_token(PURPOSE_DOWNLOAD, id, capability.exp, &capability.sig)
+    {
+        return (StatusCode::FORBIDDEN, "invalid or expired download URL").into_response();
+    }
+    let Some(stored) = load_stored(state, id).await else {
+        return (StatusCode::NOT_FOUND, "no such file").into_response();
+    };
+    let Some(Backend::Local(local)) = state.storage.backend(&stored.backend) else {
+        return (StatusCode::NOT_FOUND, "no such file").into_response();
+    };
+    let result = match file_disk::read(local, &stored.object_key).await {
+        Ok(result) => result,
+        Err(DiskError::NotFound) => {
+            return (StatusCode::NOT_FOUND, "no such file").into_response();
+        }
+        Err(error) => {
+            tracing::warn!(target: "donat::files", %id, error = %error,
+                "cannot read a file from disk");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the file could not be read",
+            )
+                .into_response();
+        }
+    };
+    let size = result.meta.size;
+    let mut response = Response::new(Body::from_stream(result.into_stream()));
+    let headers = response.headers_mut();
+    let media_type = HeaderValue::from_str(&stored.media_type)
+        .ok()
+        .filter(is_media_type)
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, media_type);
+    if let Ok(value) = HeaderValue::from_str(&size.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&content_disposition(&stored.file_name)) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    // The URL is a capability, and the bytes may be anybody's document: no
+    // cache keeps them, a shared one least of all.
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+/// The headers every answer of the download route carries, an error included.
+///
+/// `Cross-Origin-Resource-Policy` is `same-site` unless the deployment declared
+/// browser origins in `storage.yaml` `cors`: then a front end on another site is
+/// expected to show these files (an `<img>` of an avatar), and `cross-origin`
+/// is what lets it. The capability in the URL is still the whole authorization
+/// either way; the policy only stops an unrelated site from embedding a URL it
+/// somehow holds, which is all it can do.
+fn protect(response: &mut Response, cross_origin: bool) {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static(if cross_origin {
+            "cross-origin"
+        } else {
+            "same-site"
+        }),
+    );
+    // The capability is in the query string; a page that links onward must
+    // not hand it to the next site.
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if !response.status().is_success() {
+        return;
+    }
+    if !response.headers().contains_key(header::CONTENT_DISPOSITION) {
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+}
+
+/// A stored media type is served only when it reads as one: `type/subtype`,
+/// optionally with parameters, in visible ASCII. Anything else is served as
+/// opaque bytes.
+fn is_media_type(value: &HeaderValue) -> bool {
+    let Ok(text) = value.to_str() else {
+        return false;
+    };
+    let essence = text.split(';').next().unwrap_or_default().trim();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+    };
+    token(kind) && token(subtype)
+}
+
+/// `attachment; filename="…"; filename*=UTF-8''…` (RFC 6266, RFC 8187).
+///
+/// The name is the one recorded when the URL was minted, which a caller chose,
+/// so it is reduced to its last path segment and stripped of control
+/// characters; the quoted fallback keeps only printable ASCII without quotes
+/// or backslashes, and the extended form percent-encodes everything else.
+fn content_disposition(file_name: &str) -> String {
+    let base = file_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let base = base.trim();
+    let base = if base.is_empty() || base == "." || base == ".." {
+        "file"
+    } else {
+        base
+    };
+    let fallback: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut encoded = String::new();
+    for byte in base.bytes() {
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// A claimed file, as the download route needs it.
+struct Stored {
+    backend: String,
+    object_key: String,
+    file_name: String,
+    media_type: String,
+}
+
+/// A claimed upload, whatever its upload window was: a download outlives it.
+/// A pending one is bytes nobody bound to a column yet, which no row's select
+/// permission could have produced a URL for.
+async fn load_stored(state: &SharedState, id: Uuid) -> Option<Stored> {
+    let pool = storage_pool(state).await?;
+    let client = pool.get().await.ok()?;
+    let row = client
+        .query_opt(
+            "SELECT backend, object_key, file_name, media_type \
+             FROM donat.file_uploads WHERE id = $1 AND state = 'claimed'",
+            &[&id],
+        )
+        .await
+        .ok()??;
+    Some(Stored {
+        backend: row.get("backend"),
+        object_key: row.get("object_key"),
+        file_name: row.get("file_name"),
+        media_type: row.get("media_type"),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // The collector
 // ---------------------------------------------------------------------------
 
@@ -455,6 +892,18 @@ pub async fn collect(state: &SharedState) -> anyhow::Result<usize> {
             }
         }
     }
+
+    // 3. On a `local` backend, staging files a crash left between the end of a
+    //    write and its publish. No row names them, so steps 1 and 2 never do.
+    for local in state.storage.local_backends() {
+        match file_disk::sweep_staging(local, file_disk::STAGING_GRACE).await {
+            Ok(removed) => reclaimed += removed,
+            Err(error) => {
+                tracing::warn!(backend = %local.name, error = %error,
+                    "cannot sweep staging files");
+            }
+        }
+    }
     Ok(reclaimed)
 }
 
@@ -517,6 +966,13 @@ async fn reclaim(
     let object_key: String = row.get("object_key");
 
     let removed = match state.storage.backend(&backend) {
+        Some(Backend::Local(local)) => match file_disk::delete(local, &object_key).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%id, error = %error, "cannot delete a file from disk");
+                false
+            }
+        },
         Some(Backend::S3(s3)) => {
             let url = s3.presign("DELETE", &object_key, Utc::now(), 60);
             match state
@@ -562,7 +1018,57 @@ fn quote_ident(ident: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLLECT_BATCH, drain_continues};
+    use super::{COLLECT_BATCH, content_disposition, drain_continues, is_media_type};
+    use axum::http::HeaderValue;
+
+    /// The name a caller chose is reduced to something a header can carry and
+    /// a browser cannot read as a path, with the full name in RFC 8187 form.
+    #[test]
+    fn a_download_names_the_file_without_trusting_the_name() {
+        assert_eq!(
+            content_disposition("cat.png"),
+            "attachment; filename=\"cat.png\"; filename*=UTF-8''cat.png"
+        );
+        assert_eq!(
+            content_disposition("../../etc/passwd"),
+            "attachment; filename=\"passwd\"; filename*=UTF-8''passwd"
+        );
+        assert_eq!(
+            content_disposition("a\"b\r\nSet-Cookie: x.txt"),
+            "attachment; filename=\"a_bSet-Cookie: x.txt\"; \
+             filename*=UTF-8''a%22bSet-Cookie%3A%20x.txt"
+        );
+        assert_eq!(
+            content_disposition("счёт.pdf"),
+            "attachment; filename=\"____.pdf\"; \
+             filename*=UTF-8''%D1%81%D1%87%D1%91%D1%82.pdf"
+        );
+        assert_eq!(
+            content_disposition(".."),
+            "attachment; filename=\"file\"; filename*=UTF-8''file"
+        );
+        // Every result is a valid header value.
+        for name in ["cat.png", "a\u{0}b", "x\ty", "😀.png"] {
+            assert!(
+                HeaderValue::from_str(&content_disposition(name)).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_media_type_is_served_as_one() {
+        for good in [
+            "image/png",
+            "text/plain; charset=utf-8",
+            "application/vnd.ms-excel",
+        ] {
+            assert!(is_media_type(&HeaderValue::from_static(good)), "{good}");
+        }
+        for bad in ["png", "image/", "/png", "text/html<script>", "a b/c"] {
+            assert!(!is_media_type(&HeaderValue::from_static(bad)), "{bad}");
+        }
+    }
 
     /// The drain keeps going while there is more to collect, and stops when
     /// there is not — including the case that used to spin forever: a full

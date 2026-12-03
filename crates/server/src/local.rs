@@ -792,11 +792,33 @@ pub fn plan_artifact(
             "local capability produced a file larger than its column admits",
         ));
     }
-    let Some(Backend::S3(s3)) = storage.backend_for(spec) else {
-        return Err(refused(
-            "local_artifact_backend_unknown",
-            "local capability produced a file for a column whose backend is not resolved",
-        ));
+    let s3 = match storage.backend_for(spec) {
+        Some(Backend::S3(s3)) => s3,
+        // On the engine's own disk the key is the id, exactly as an upload's
+        // is, and the bytes are written by `crate::file_disk` — there is no URL
+        // to presign and no header to bind.
+        Some(Backend::Local(_)) => {
+            return Ok(ArtifactPlan {
+                id,
+                attachment: spec.key.clone(),
+                backend: spec.backend.clone(),
+                object_key: id.to_string(),
+                file_name: artifact.file_name().to_owned(),
+                media_type: artifact.media_type().to_owned(),
+                claim_role: artifact.claim_role().to_owned(),
+                claim_session_key: artifact.claim_session_key().map(str::to_owned),
+                byte_size: byte_size as i64,
+                url: String::new(),
+                headers: Vec::new(),
+                expires_at_epoch: now.timestamp() + ARTIFACT_CLAIM_WINDOW_SECONDS,
+            });
+        }
+        None => {
+            return Err(refused(
+                "local_artifact_backend_unknown",
+                "local capability produced a file for a column whose backend is not resolved",
+            ));
+        }
     };
     // Under the same prefix an upload lands in, so every object an attachment
     // holds is in one place per tenant.
@@ -866,6 +888,26 @@ impl StorageArtifactStore {
     ) -> Result<StoredArtifact, ConnectorFailure> {
         let plan = plan_artifact(&self.storage, artifact, Uuid::new_v4(), Utc::now(), tenant)?;
 
+        if let Some(Backend::Local(local)) = self.storage.backend(&plan.backend) {
+            if let Err(error) =
+                crate::file_disk::write_all(local, &plan.object_key, artifact.bytes().to_vec())
+                    .await
+            {
+                tracing::warn!(
+                    target: "donat::local",
+                    %error,
+                    attachment = %plan.attachment,
+                    "cannot write a produced artifact to disk"
+                );
+                return Err(ConnectorFailure::new(
+                    ConnectorErrorClass::Transport,
+                    "local_artifact_storage_refused",
+                    "the attachment store refused a produced file",
+                ));
+            }
+            return self.record(plan).await;
+        }
+
         let mut request = self
             .http
             .put(&plan.url)
@@ -898,10 +940,13 @@ impl StorageArtifactStore {
             }
         }
 
-        // The row is written after the bytes, and never before: a pending row
-        // pointing at an object that does not exist is a claim that fails at
-        // commit, while an object with no row is an orphan the collector
-        // removes.
+        self.record(plan).await
+    }
+
+    /// The row is written after the bytes, and never before: a pending row
+    /// pointing at an object that does not exist is a claim that fails at
+    /// commit, while an object with no row is an orphan the collector removes.
+    async fn record(&self, plan: ArtifactPlan) -> Result<StoredArtifact, ConnectorFailure> {
         let client = self.pool.get().await.map_err(|_| {
             ConnectorFailure::new(
                 ConnectorErrorClass::Transport,
@@ -1027,11 +1072,37 @@ impl StorageArtifactStore {
                 "the stored file belongs to a column this deployment does not declare",
             ));
         };
-        let Some(Backend::S3(s3)) = self.storage.backend_for(spec) else {
-            return Err(refused(
-                "local_source_backend_unknown",
-                "the stored file's backend is not resolved",
-            ));
+        let s3 = match self.storage.backend_for(spec) {
+            Some(Backend::S3(s3)) => s3,
+            // The size is read from the file's own metadata before a byte of
+            // it is, so the bound still runs before the work it bounds.
+            Some(Backend::Local(local)) => {
+                let bytes = crate::file_disk::read_all(local, &object_key, max_bytes)
+                    .await
+                    .map_err(|error| match error {
+                        crate::file_disk::DiskError::TooLarge => refused(
+                            "ingest_source_too_large",
+                            "the stored file is larger than a local capability will open",
+                        ),
+                        _ => ConnectorFailure::new(
+                            ConnectorErrorClass::Transport,
+                            "local_source_storage_refused",
+                            "the attachment store refused a stored file",
+                        ),
+                    })?;
+                return Ok(SourceFile::new(
+                    id.to_string(),
+                    file_name,
+                    media_type,
+                    bytes,
+                ));
+            }
+            None => {
+                return Err(refused(
+                    "local_source_backend_unknown",
+                    "the stored file's backend is not resolved",
+                ));
+            }
         };
 
         let url = s3.presign("GET", &object_key, Utc::now(), SOURCE_GET_TTL_SECONDS);
@@ -2365,5 +2436,35 @@ storage:
             format!("___other/public.pet.photo/{id}"),
             "a hostile tenant reached outside its prefix"
         );
+    }
+
+    /// On a `local` backend a produced file is keyed by its id alone, exactly
+    /// as an upload is — no tenant string reaches a path on the engine's disk —
+    /// and there is no URL to presign.
+    #[test]
+    fn a_produced_artifact_on_disk_is_keyed_by_its_id_alone() {
+        let metadata: Metadata = serde_yaml::from_str(&TEST_STORAGE_METADATA.replace(
+            "      kind: s3\n      bucket: donat-test\n      region: eu-central-1\n      \
+             endpoint: http://127.0.0.1:19000\n      path_style: true\n      \
+             access_key_id: { value_from_env: DONAT_LOCAL_TEST_STORAGE_KEY }\n      \
+             secret_access_key: { value_from_env: DONAT_LOCAL_TEST_STORAGE_SECRET }\n",
+            "      kind: local\n      path: /srv/donat-files\n",
+        ))
+        .expect("local storage metadata");
+        let storage = StorageRegistry::build_with(&metadata, &|_| Some("s3cr3t".to_owned()))
+            .expect("a resolved local registry");
+        let artifact = LocalArtifact::new(
+            "public.pet.photo",
+            "app",
+            "receipt.txt",
+            "text/plain",
+            b"bytes".to_vec(),
+        )
+        .expect("artifact");
+        let id = Uuid::from_u128(5);
+        let plan =
+            plan_artifact(&storage, &artifact, id, Utc::now(), Some("../other")).expect("plan");
+        assert_eq!(plan.object_key, id.to_string());
+        assert!(plan.url.is_empty() && plan.headers.is_empty());
     }
 }

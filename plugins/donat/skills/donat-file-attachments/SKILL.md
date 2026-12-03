@@ -7,8 +7,9 @@ description: Use when a record in a donat application needs an avatar, document 
 
 A file is a **uuid column on a table**, declared beside that table's
 permissions. There is no upload service, no second permission model and no
-cleanup cron to write. No file byte passes through the engine: the browser
-talks to the object store over presigned URLs.
+cleanup cron to write. With an object store no file byte passes through the
+engine: the browser talks to the store over presigned URLs. A small deployment
+can keep the files on the engine's own disk instead (`kind: local`, below).
 
 ## Declare the column
 
@@ -40,8 +41,9 @@ issued.
 
 ## Configure the store: `storage.yaml`
 
-Files live in an S3-compatible object store — never on the engine's disk
-(ADR declarative-saas/033). Which one is the deployment's choice: AWS S3,
+Files live in an S3-compatible object store (ADR declarative-saas/033), or in a
+directory on the engine's disk for a deployment too small to run one (ADR
+declarative-saas/105, next section). Which store is the deployment's choice: AWS S3,
 SeaweedFS (Apache-2.0, what the examples run), Ceph RGW, or any other that
 speaks SigV4 presigned URLs, `CopyObject` and `HEAD`. A team whose licence
 policy rules out AGPL services picks one of the first three; nothing in the
@@ -88,6 +90,49 @@ is holding. `cors` is here because a browser uploading to a presigned URL does
 so cross-origin, and nothing else in the engine needs it.
 
 Pointing this at a real S3 bucket changes only this file.
+
+### Files on the engine's disk: `kind: local`
+
+When the person says "no object store", "just keep the files on the server",
+or the whole install is one machine, declare a local backend. It takes a
+directory and nothing else — no credentials:
+
+```yaml
+backends:
+  - name: media
+    kind: local
+    path: /var/lib/donat/files          # absolute; must exist and be writable by the engine
+
+signing:
+  secret: { value_from_env: PETSHOP_FILE_SIGNING_SECRET }
+```
+
+- The engine never creates the directory — create it (and mount it as a volume
+  in a container) first. A relative path fails `donat validate`. Whether the
+  directory exists, is writable and takes hard links is checked by `serve` at
+  boot, by backend name — not by `validate`, which often runs where the volume
+  is not mounted (a Helm pre-upgrade Job, CI).
+- Not for an embedding program (the Go SDK): its URLs are routes only `donat
+  serve` mounts, and `validate --embedded` refuses it.
+- **One engine, or a shared volume.** Every replica must see the same
+  directory. Two engines with two separate disks each hold half the files.
+- Back the directory up together with the database, like a bucket.
+- `public: true` is refused on a local backend: a link that never expires on
+  the API's own origin is a file server open to anyone. Publish through S3
+  with a `public_base_url`, or keep the column private.
+- `donat migrate` must have run (it adds `donat.file_url`, which signs each
+  download URL in the query).
+
+The flow below is the same three calls. The upload `url` is the engine's own
+(`/v1/files/<id>?exp=…&sig=…`): the engine counts the bytes as they arrive and
+refuses the first one past the size, the `Content-Type` must be the one the URL
+was asked for, and an upload is written once. The completion call answers 204
+right away. Downloads always arrive as an attachment in a sandbox
+(`nosniff`, `Content-Security-Policy: sandbox`), so an uploaded HTML file is
+saved, never rendered. A front end on the engine's own site can show them in an
+`<img>`; one on another site needs its origin in `cors.allow_origins`, which
+also lets it embed them (`Cross-Origin-Resource-Policy: cross-origin`). Moving
+to S3 later changes only `storage.yaml`.
 
 ## The upload flow
 
@@ -164,7 +209,9 @@ deadline, that is a `gc` window question.
 2. `public:` decided deliberately and written down.
 3. The role's `update_permissions` include the column — that is the upload
    grant; `select_permissions` include it — that is the read grant.
-4. `storage.yaml` backend, signing secret and CORS origins, all from env.
+4. `storage.yaml` backend, signing secret and CORS origins, all from env. A
+   `local` backend: an absolute directory that exists, and one engine or a
+   shared volume.
 5. `limits` set to something a single session should not exceed.
 6. A test that a different session cannot complete this session's upload.
 
@@ -174,3 +221,4 @@ deadline, that is a `gc` window question.
 - [`examples/petshop/metadata/databases/default/tables/public_customer.yaml`](https://github.com/donatlabs/donat/blob/main/examples/petshop/metadata/databases/default/tables/public_customer.yaml)
 - [`examples/petshop/README.md`](https://github.com/donatlabs/donat/blob/main/examples/petshop/README.md), "Attaching a file"
 - [`crates/conformance/tests/system/file_attachments.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/system/file_attachments.rs)
+- [`crates/conformance/tests/it/files_local.rs`](https://github.com/donatlabs/donat/blob/main/crates/conformance/tests/it/files_local.rs) — the `local` backend, end to end

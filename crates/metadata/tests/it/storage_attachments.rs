@@ -382,3 +382,64 @@ fn attachments_on_two_sources_are_refused() {
         "unexpected: {message}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The local backend
+// ---------------------------------------------------------------------------
+
+const LOCAL_STORAGE_YAML: &str = "\
+backends:
+  - name: media
+    kind: local
+    path: /var/lib/donat/files
+signing:
+  secret: { value_from_env: DONAT_FILE_SIGNING_SECRET }
+";
+
+#[test]
+fn a_local_backend_names_a_directory_and_no_credentials() {
+    let dir = build("local_ok", "postgres", PET_TABLE, Some(LOCAL_STORAGE_YAML));
+    let metadata = load_metadata_dir(&dir).unwrap();
+    match metadata.storage.backend("media") {
+        Some(StorageBackend::Local(local)) => assert_eq!(local.path, "/var/lib/donat/files"),
+        other => panic!("expected a local backend, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_local_backend_with_a_relative_path_is_refused_by_name() {
+    let storage = LOCAL_STORAGE_YAML.replace("/var/lib/donat/files", "files");
+    let dir = build("local_relative", "postgres", PET_TABLE, Some(&storage));
+    let message = storage_error(load_metadata_dir(&dir));
+    assert!(
+        message.contains("storage backend 'media'") && message.contains("absolute"),
+        "unexpected: {message}"
+    );
+}
+
+#[test]
+fn a_local_backend_takes_no_credentials() {
+    let storage = LOCAL_STORAGE_YAML.replace(
+        "    path: /var/lib/donat/files\n",
+        "    path: /var/lib/donat/files\n    access_key_id: { value_from_env: DONAT_S3_KEY }\n",
+    );
+    let dir = build("local_credentials", "postgres", PET_TABLE, Some(&storage));
+    assert!(
+        load_metadata_dir(&dir).is_err(),
+        "a credential on a local backend must not load"
+    );
+}
+
+#[test]
+fn a_public_attachment_on_a_local_backend_is_refused() {
+    let table = PET_TABLE.replace(
+        "    max_bytes: 5242880\n",
+        "    max_bytes: 5242880\n    public: true\n",
+    );
+    let dir = build("local_public", "postgres", &table, Some(LOCAL_STORAGE_YAML));
+    let message = storage_error(load_metadata_dir(&dir));
+    assert!(
+        message.contains("is public") && message.contains("local"),
+        "unexpected: {message}"
+    );
+}

@@ -20,6 +20,7 @@ pub mod credentials;
 pub mod cron;
 pub mod endpoint_auth;
 pub mod events;
+pub mod file_disk;
 pub mod files;
 pub mod gql;
 pub mod help;

@@ -2266,6 +2266,12 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
             // Whatever `serve` would refuse about how sessions are resolved,
             // through the call `serve` makes. Reported beside the metadata's
             // own problems, so one run names everything.
+            if v.embedded
+                && let Ok(metadata) = donat_metadata::load_metadata_dir(&selected.metadata_dir)
+                && let Some(refusal) = donat_storage::embedded_refusal(&metadata)
+            {
+                problems.push(format!("storage configuration: {refusal}"));
+            }
             if !v.embedded {
                 problems.extend(serve_session_problems(&selected.metadata_dir));
                 // Where `serve` would push metrics and spans, checked the
@@ -2590,6 +2596,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
     // listener binds: a missing credential must stop the boot, not surface as
     // a failed upload later.
     let storage = Arc::new(donat_storage::StorageRegistry::build(&metadata)?);
+    // A `local` backend's directory is checked here, where it is served from,
+    // and not in `validate`, which runs where the volume may not be mounted.
+    storage.check_directories()?;
 
     if let Some(jwt) = &jwt {
         jwt.spawn_refresher(reqwest::Client::new());

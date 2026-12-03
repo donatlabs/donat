@@ -174,7 +174,7 @@ fn trace_mutation_sql(root: &donat_ir::MutationRoot, sql: &str) {
             // A mutation that returns a file column carries the day-scoped
             // signing key in its statement, so that one is described rather
             // than printed. Everything else logs in full, as before.
-            if sql.contains("donat.s3_presigned_url(") {
+            if !mutation_sql_is_printable(sql) {
                 tracing::trace!(
                     target: "donat::sql",
                     statement = "mutation returning a file column",
@@ -185,6 +185,14 @@ fn trace_mutation_sql(root: &donat_ir::MutationRoot, sql: &str) {
             }
         }
     }
+}
+
+/// Whether a mutation's statement may be written to the SQL trace: not when it
+/// returns a file column, whose download URL is signed in the statement with
+/// a day-scoped key — `donat.s3_presigned_url` on S3, `donat.file_url` on a
+/// `local` backend (`donat_storage::SIGNED_URL_SQL_MARKERS`).
+fn mutation_sql_is_printable(sql: &str) -> bool {
+    !donat_storage::carries_signing_key(sql)
 }
 
 /// Cheap pre-parse guard: reject a query whose `{`/`(`/`[` nesting exceeds
@@ -2277,6 +2285,21 @@ fn error_json(code: &str, message: impl Into<String>) -> Json {
 
 #[cfg(test)]
 mod tests {
+    /// A mutation returning a file column carries a day key in its statement,
+    /// on either backend; the trace describes such a statement, never prints it.
+    #[test]
+    fn a_statement_carrying_a_signing_key_is_not_traced() {
+        assert!(!super::mutation_sql_is_printable(
+            "WITH m AS (INSERT …) SELECT donat.file_url('\\x00'::bytea, 'download', …)"
+        ));
+        assert!(!super::mutation_sql_is_printable(
+            "SELECT donat.s3_presigned_url('\\x00'::bytea, …)"
+        ));
+        assert!(super::mutation_sql_is_printable(
+            "INSERT INTO pet VALUES (1)"
+        ));
+    }
+
     use std::io::{self, Write};
     use std::sync::Arc;
     use std::sync::Mutex;

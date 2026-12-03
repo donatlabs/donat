@@ -4122,6 +4122,7 @@ mod tests {
             "enabled_apis",
             "event_triggers",
             "file_attachments",
+            "files_local",
             "graphql_mutations",
             "graphql_queries",
             "introspect",

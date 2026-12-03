@@ -700,6 +700,31 @@ fn a_missing_storage_secret_is_refused_at_snapshot_compile() {
     );
 }
 
+/// A `local` storage backend's URLs are routes only `donat serve` mounts, so an
+/// embedding program would hand out URLs nothing answers. The snapshot is
+/// refused while it compiles, naming the backend.
+#[test]
+fn a_local_storage_backend_is_refused_by_the_embedded_core() {
+    let mut value = serde_json::to_value(metadata_with_attachment()).expect("serializes");
+    value["storage"]["backends"] = serde_json::json!([{
+        "name": "files",
+        "kind": "local",
+        "path": "/srv/donat-files"
+    }]);
+    let metadata: Metadata = serde_json::from_value(value).expect("local metadata");
+    let err = CoreState::compile_snapshot_with_secrets(
+        metadata,
+        HashMap::from([("default".to_string(), catalog())]),
+        HashMap::from([("TEST_STORAGE_SECRET".to_string(), "s3cr3t".to_string())]),
+    )
+    .err()
+    .expect("an embedded engine must not compile a local backend");
+    assert!(
+        err.message.contains("storage backend `files` is local"),
+        "the refusal must name the backend: {err:?}"
+    );
+}
+
 /// A deployment that declares no attachment must be byte-for-byte unaffected:
 /// no registry, no clock requirement, no change to the statement.
 #[test]

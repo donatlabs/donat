@@ -140,6 +140,25 @@ ignore = [
     # loader is on a maintained parser — both, since either alone leaves it.
     "RUSTSEC-2024-0449", # unsafe-libyaml: unmaintained, via serde_yaml (ours and typst's)
 
+    # `humantime` 2.4.0 arrives with `object_store` 0.14.2, the library a
+    # `local` storage backend reads and writes files through (ADR
+    # declarative-saas/105).
+    #
+    # What it does here: nothing reachable. `object_store` uses it only in
+    # `config.rs`, to parse and print durations in the option strings its
+    # cloud builders take (`AmazonS3Builder::with_config` and the like). The
+    # engine builds only `LocalFileSystem`, with the `fs` feature and none of
+    # the cloud ones, and passes it no configuration string at all.
+    #
+    # Why nothing replaces it today: it is an unconditional dependency of
+    # `object_store` at its newest published release, so no feature
+    # selection drops it, and the owner chose that library over hand-written
+    # file handling for the staged, create-only writes it gets right.
+    #
+    # Removable when `object_store` moves to a maintained duration parser or
+    # makes `humantime` optional.
+    "RUSTSEC-2026-0542", # humantime: unmaintained, via object_store (local storage backend)
+
     # --- Unsound ---------------------------------------------------------
     #
     # Nine advisories and one crate, `heapless` 0.7.17. All nine are fixed in

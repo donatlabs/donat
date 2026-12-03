@@ -27,13 +27,23 @@ use donat_metadata::{Metadata, StorageBackend, StorageGc};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// The purpose tag bound into an engine-served token.
+/// The purpose tags bound into an engine-served token.
 ///
-/// There is one: uploading and downloading are presigned by the object store,
-/// so the only capability the engine issues itself is the call reporting an
-/// upload finished. The tag stays in the payload so a second capability could
-/// never be replayed as this one.
+/// On S3 uploading and downloading are presigned by the object store, so the
+/// only capability the engine issues is the call reporting an upload finished.
+/// A `local` backend has no store to presign anything, so the engine issues
+/// the upload and the download capability as well. The tag is part of the
+/// signed payload, so one capability can never be replayed as another: a
+/// download URL does not upload, and an upload URL does not read.
 pub const PURPOSE_COMPLETE: &str = "complete";
+/// The engine-served `PUT` of a `local` backend.
+pub const PURPOSE_UPLOAD: &str = "upload";
+/// The engine-served `GET` of a `local` backend.
+pub const PURPOSE_DOWNLOAD: &str = "download";
+
+/// Where the engine serves a `local` backend's bytes: `PUT` and `GET` on
+/// `{FILE_ROUTE_PREFIX}{id}`. The id is the only thing the path carries.
+pub const FILE_ROUTE_PREFIX: &str = "/v1/files/";
 
 const SIGNING_KEY_CONTEXT: &[u8] = b"donat-file-v1";
 
@@ -41,9 +51,24 @@ const SIGNING_KEY_CONTEXT: &[u8] = b"donat-file-v1";
 /// variable, never a resolved value.
 #[derive(Debug)]
 pub enum StorageRegistryError {
-    MissingSecret { backend: String, var: String },
-    MissingSigningSecret { var: String },
-    Invalid { backend: String, message: String },
+    MissingSecret {
+        backend: String,
+        var: String,
+    },
+    MissingSigningSecret {
+        var: String,
+    },
+    Invalid {
+        backend: String,
+        message: String,
+    },
+    /// A `local` backend's directory is missing, not a directory, or not
+    /// writable by this process.
+    Directory {
+        backend: String,
+        path: String,
+        problem: String,
+    },
 }
 
 impl std::fmt::Display for StorageRegistryError {
@@ -60,6 +85,14 @@ impl std::fmt::Display for StorageRegistryError {
             Self::Invalid { backend, message } => {
                 write!(formatter, "storage backend `{backend}`: {message}")
             }
+            Self::Directory {
+                backend,
+                path,
+                problem,
+            } => write!(
+                formatter,
+                "storage backend `{backend}`: directory {path} {problem}"
+            ),
         }
     }
 }
@@ -80,11 +113,20 @@ pub struct StorageRegistry {
     identity: String,
 }
 
-/// The resolved store. One variant today; see [`donat_metadata::StorageBackend`]
-/// for why there is no local-disk one.
+/// The resolved store.
 #[derive(Debug)]
 pub enum Backend {
     S3(S3Backend),
+    Local(LocalBackend),
+}
+
+/// A directory on the engine's own disk. The bytes are read and written by the
+/// server through the `object_store` crate's `LocalFileSystem`; this crate only
+/// knows where the directory is and signs the engine's own URLs to it.
+#[derive(Debug)]
+pub struct LocalBackend {
+    pub name: String,
+    pub path: std::path::PathBuf,
 }
 
 #[derive(Debug)]
@@ -191,8 +233,32 @@ impl StorageRegistry {
     /// Resolve the deployment's storage configuration from the process
     /// environment. Returns an empty registry when no table declares an
     /// attachment, in which case nothing downstream is mounted.
+    ///
+    /// A `local` backend's directory is *not* checked here, because
+    /// `validate` builds this too, and `validate` runs where the files volume
+    /// is usually not mounted — a Helm pre-upgrade Job, a CI step. The serving
+    /// process checks it with [`StorageRegistry::check_directories`].
     pub fn build(metadata: &Metadata) -> Result<Self, StorageRegistryError> {
         Self::build_with(metadata, &|name| std::env::var(name).ok())
+    }
+
+    /// Check every `local` backend's directory, where the engine will serve
+    /// from it: it must exist, be a directory, take a file from this process,
+    /// and take a hard link (see [`check_directory`]). The engine never creates
+    /// it — a directory the operator did not make is one nobody backs up.
+    pub fn check_directories(&self) -> Result<(), StorageRegistryError> {
+        for local in self.local_backends() {
+            check_directory(local)?;
+        }
+        Ok(())
+    }
+
+    /// The `local` backends some column uses.
+    pub fn local_backends(&self) -> impl Iterator<Item = &LocalBackend> {
+        self.backends.values().filter_map(|backend| match backend {
+            Backend::Local(local) => Some(local),
+            Backend::S3(_) => None,
+        })
     }
 
     /// The same, with the secrets supplied by the caller instead of read from
@@ -348,11 +414,81 @@ impl StorageRegistry {
     }
 }
 
+/// Why an embedding program cannot serve this metadata's attachments, if it
+/// cannot: a `local` backend some column uses. Its URLs point at
+/// `/v1/files/{id}`, a route only the engine's own server mounts — the
+/// embedded core would plan the URL and nothing would ever answer it.
+pub fn embedded_refusal(metadata: &Metadata) -> Option<String> {
+    let used: std::collections::BTreeSet<&str> = metadata
+        .attachments()
+        .map(|a| a.attachment.backend.as_str())
+        .collect();
+    metadata
+        .storage
+        .backends
+        .iter()
+        .find_map(|backend| match backend {
+            StorageBackend::Local(local) if used.contains(local.name.as_str()) => Some(format!(
+                "storage backend `{}` is local, which an embedding program cannot serve: its \
+             upload and download URLs are routes only `donat serve` mounts. Use an s3 backend",
+                local.name
+            )),
+            _ => None,
+        })
+}
+
+/// Whether a `local` backend's directory can hold files: it exists, it is a
+/// directory, this process can create and remove a file in it, and the file
+/// system takes a hard link — an upload is published with one, so that a
+/// second upload for the same id cannot replace the first, and some shared
+/// file systems refuse them.
+///
+/// The probe is a configuration check rather than attachment I/O — it writes no
+/// byte anybody uploaded — so it uses `std::fs` and keeps this crate free of the
+/// store implementation the server reads and writes through.
+pub fn check_directory(local: &LocalBackend) -> Result<(), StorageRegistryError> {
+    let refuse = |problem: String| StorageRegistryError::Directory {
+        backend: local.name.clone(),
+        path: local.path.display().to_string(),
+        problem,
+    };
+    match std::fs::metadata(&local.path) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(refuse("is not a directory".to_string())),
+        Err(_) => return Err(refuse("does not exist".to_string())),
+    }
+    let probe = local.path.join(format!(
+        ".donat-write-probe-{}-{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    if let Err(error) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        return Err(refuse(format!("is not writable by the engine ({error})")));
+    }
+    let link = probe.with_extension("link");
+    let linked = std::fs::hard_link(&probe, &link);
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_file(&probe);
+    linked.map_err(|error| {
+        refuse(format!(
+            "does not support hard links, which publishing an upload needs ({error})"
+        ))
+    })
+}
+
 fn resolve_backend(
     declared: &StorageBackend,
     secret_of: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Backend, StorageRegistryError> {
     match declared {
+        StorageBackend::Local(local) => Ok(Backend::Local(LocalBackend {
+            name: local.name.clone(),
+            path: std::path::PathBuf::from(&local.path),
+        })),
         StorageBackend::S3(s3) => {
             let access_key_id = secret_of(&s3.access_key_id.value_from_env).ok_or_else(|| {
                 StorageRegistryError::MissingSecret {
@@ -801,12 +937,30 @@ impl RequestContext<'_> {
     /// computes after the fact.
     pub fn download_url_sql(&self, attachment: &AttachmentSpec) -> Option<String> {
         let backend = self.registry.backend_for(attachment)?;
+        let s3 = match backend {
+            Backend::S3(s3) => s3,
+            // The engine's own route, signed per row by `donat.file_url` with
+            // the day key derived here — the same scheme as the completion
+            // call, under its own purpose. The path carries the upload id and
+            // nothing else, so there is no key a caller could steer.
+            Backend::Local(_) => {
+                let ttl = self.registry.download_ttl_seconds();
+                let signed_at = self.signed_at(ttl);
+                let key = self.day_key(signed_at)?;
+                return Some(format!(
+                    "donat.file_url({key}, {purpose}, {prefix}, {{row}}.id, {expires})",
+                    key = bytea_literal(&key),
+                    purpose = sql_literal(PURPOSE_DOWNLOAD),
+                    prefix = sql_literal(&self.path(FILE_ROUTE_PREFIX)),
+                    expires = signed_at.timestamp() + ttl as i64,
+                ));
+            }
+        };
         // A public file needs no capability, so its URL carries no signature,
         // no expiry, and no HMAC at all — just the object's stable address.
         // Because a stored object is immutable, that address is correct
         // forever: a CDN and a browser can cache it indefinitely, and a
         // subscription never sees it change.
-        let Backend::S3(s3) = backend;
         if attachment.public {
             // Refused at load time when it is missing, so a published
             // attachment always has one.
@@ -842,6 +996,46 @@ impl RequestContext<'_> {
         let expires_at_epoch = signed_at.timestamp() + ttl as i64;
 
         match backend {
+            Backend::Local(_) => {
+                let key = self.day_key(signed_at)?;
+                // The bytes pass through the engine, which measures them as
+                // they arrive and refuses the first byte past the limit — so
+                // the URL binds no size, and the size is recorded by the PUT
+                // itself. The headers are listed anyway, so a client written
+                // for S3 sends exactly what it always sends.
+                let headers = vec![
+                    ("Content-Length".to_string(), declared_bytes.to_string()),
+                    ("Content-Type".to_string(), media_type.to_string()),
+                ];
+                Some(UploadTarget {
+                    upload_id,
+                    // The id is the whole key: no attachment prefix, no tenant,
+                    // nothing a caller chose. It is also the only path segment
+                    // the routes accept, so the two cannot disagree.
+                    object_key: upload_id.to_string(),
+                    method: "PUT".to_string(),
+                    url: self.path(&file_url(
+                        &key,
+                        PURPOSE_UPLOAD,
+                        FILE_ROUTE_PREFIX,
+                        upload_id,
+                        expires_at_epoch,
+                    )),
+                    headers,
+                    // Nothing is left to verify once the PUT has answered, but
+                    // the call is still offered and answered, so one client
+                    // works against either backend.
+                    complete_url: Some(self.path(&file_url(
+                        &key,
+                        PURPOSE_COMPLETE,
+                        "/v1/files/complete/",
+                        upload_id,
+                        expires_at_epoch,
+                    ))),
+                    byte_size: None,
+                    expires_at_epoch,
+                })
+            }
             Backend::S3(s3) => {
                 let key = self.day_key(signed_at)?;
                 // The presigned PUT writes to a staging key, never to the
@@ -963,6 +1157,17 @@ impl S3Backend {
     }
 }
 
+/// The SQL functions a statement calls with a day-scoped key as a literal.
+/// A statement containing any of them must not be written to a log.
+pub const SIGNED_URL_SQL_MARKERS: &[&str] = &["donat.s3_presigned_url(", "donat.file_url("];
+
+/// Whether a rendered statement carries signing material.
+pub fn carries_signing_key(sql: &str) -> bool {
+    SIGNED_URL_SQL_MARKERS
+        .iter()
+        .any(|marker| sql.contains(marker))
+}
+
 /// `'\x…'::bytea` — a key literal for a rendered statement.
 fn bytea_literal(bytes: &[u8; 32]) -> String {
     format!("'\\x{}'::bytea", hex(bytes))
@@ -975,13 +1180,9 @@ fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// The S3 deployment the stability and local-backend tests share.
 #[cfg(test)]
-mod stability_tests {
-    use super::*;
-    use chrono::TimeZone;
-    use donat_metadata::Metadata;
-
-    const TEST_METADATA: &str = r#"
+const TEST_METADATA: &str = r#"
 version: 3
 sources:
   - name: default
@@ -1008,6 +1209,12 @@ storage:
   signing:
     secret: { value_from_env: DONAT_TEST_STORAGE_SECRET }
 "#;
+
+#[cfg(test)]
+mod stability_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use donat_metadata::Metadata;
 
     fn registry() -> StorageRegistry {
         // Safety: the test process sets its own variables and never unsets them.
@@ -1144,5 +1351,240 @@ storage:
             lost <= (ttl as i64) / 2,
             "a URL lost {lost}s of a {ttl}s lifetime"
         );
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use donat_metadata::Metadata;
+
+    fn metadata(path: &str) -> Metadata {
+        serde_yaml::from_str(&format!(
+            r#"
+version: 3
+sources:
+  - name: default
+    kind: postgres
+    configuration:
+      connection_info:
+        database_url: postgresql://localhost/x
+    tables:
+      - table: {{schema: public, name: pet}}
+        attachments:
+          - column: photo
+            backend: disk
+            max_bytes: 1024
+storage:
+  backends:
+    - name: disk
+      kind: local
+      path: {path}
+  signing:
+    secret: {{ value_from_env: DONAT_TEST_LOCAL_SIGNING }}
+"#
+        ))
+        .expect("test metadata")
+    }
+
+    fn registry(path: &str) -> StorageRegistry {
+        StorageRegistry::build_with(&metadata(path), &|name| {
+            (name == "DONAT_TEST_LOCAL_SIGNING").then(|| "s3cr3t".to_string())
+        })
+        .expect("registry")
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "donat-storage-local-{tag}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn context(registry: &StorageRegistry) -> RequestContext<'_> {
+        RequestContext {
+            tenant: Some("acme/../other".to_string()),
+            registry,
+            now: Utc::now(),
+            fixed_upload_id: Some(Uuid::from_u128(42)),
+            external_base_url: "https://api.example.com".to_string(),
+        }
+    }
+
+    /// The upload URL is the engine's own, carries the id and nothing a caller
+    /// chose, and verifies under its own purpose only.
+    #[test]
+    fn a_local_upload_url_is_an_engine_route_signed_for_uploading_only() {
+        let registry = registry("/srv/files");
+        let attachment = registry.attachment("public.pet.photo").unwrap();
+        let target = context(&registry)
+            .upload_target(attachment, "image/png", 10)
+            .expect("a local backend signs its own URL");
+        let id = Uuid::from_u128(42);
+
+        assert_eq!(target.object_key, id.to_string(), "the key is the id alone");
+        assert!(target.byte_size.is_none(), "the PUT measures the size");
+        let prefix = format!("https://api.example.com/v1/files/{id}?exp=");
+        assert!(target.url.starts_with(&prefix), "{}", target.url);
+
+        let query = target.url.split_once('?').unwrap().1;
+        let mut exp = 0i64;
+        let mut sig = String::new();
+        for pair in query.split('&') {
+            match pair.split_once('=').unwrap() {
+                ("exp", value) => exp = value.parse().unwrap(),
+                ("sig", value) => sig = value.to_string(),
+                _ => panic!("unexpected query parameter in {query}"),
+            }
+        }
+        assert_eq!(exp, target.expires_at_epoch);
+        assert!(registry.verify_token(PURPOSE_UPLOAD, id, exp, &sig));
+        assert!(!registry.verify_token(PURPOSE_DOWNLOAD, id, exp, &sig));
+        assert!(!registry.verify_token(PURPOSE_COMPLETE, id, exp, &sig));
+        assert!(!registry.verify_token(PURPOSE_UPLOAD, Uuid::from_u128(43), exp, &sig));
+
+        let complete = target.complete_url.expect("the completion call is offered");
+        assert!(complete.starts_with(&format!("https://api.example.com/v1/files/complete/{id}?")));
+    }
+
+    /// The download URL is built per row by `donat.file_url`, from a day key
+    /// rendered as a literal — never the deployment secret itself.
+    #[test]
+    fn a_local_download_url_is_signed_per_row_in_sql() {
+        let registry = registry("/srv/files");
+        let attachment = registry.attachment("public.pet.photo").unwrap();
+        let context = context(&registry);
+        let sql = context.download_url_sql(attachment).unwrap();
+        assert!(sql.starts_with("donat.file_url('\\x"), "{sql}");
+        assert!(
+            sql.contains("'download', 'https://api.example.com/v1/files/', {row}.id, "),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("s3cr3t"),
+            "the secret never reaches SQL: {sql}"
+        );
+        let key = context
+            .day_key(context.signed_at(registry.download_ttl_seconds()))
+            .unwrap();
+        assert!(
+            sql.contains(&hex(&key)),
+            "the day key is the literal: {sql}"
+        );
+    }
+
+    /// The Rust twin of `donat.file_url`, pinned so the SQL half has a fixed
+    /// value to be compared with in the conformance suite.
+    #[test]
+    fn a_download_signature_is_bound_to_its_purpose() {
+        let key = day_key(b"s3cr3t", "20260801");
+        let id = Uuid::from_u128(7);
+        let at = Utc
+            .with_ymd_and_hms(2026, 8, 1, 12, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_ne!(
+            token(&key, PURPOSE_DOWNLOAD, id, at),
+            token(&key, PURPOSE_UPLOAD, id, at)
+        );
+        assert_eq!(
+            file_url(&key, PURPOSE_DOWNLOAD, FILE_ROUTE_PREFIX, id, at),
+            format!(
+                "/v1/files/{id}?exp={at}&sig={}",
+                token(&key, PURPOSE_DOWNLOAD, id, at)
+            )
+        );
+    }
+
+    #[test]
+    fn a_directory_that_exists_and_takes_a_file_is_accepted() {
+        let dir = scratch("ok");
+        let registry = StorageRegistry::build_with(&metadata(dir.to_str().unwrap()), &|_| {
+            Some("s3cr3t".to_string())
+        })
+        .unwrap();
+        let Some(Backend::Local(local)) = registry.backend("disk") else {
+            panic!("a local backend");
+        };
+        check_directory(local).expect("a writable directory");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "the probe leaves nothing behind"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_directory_or_a_file_is_refused_by_name() {
+        let dir = scratch("missing");
+        let missing = LocalBackend {
+            name: "disk".into(),
+            path: dir.join("absent"),
+        };
+        let error = check_directory(&missing).unwrap_err().to_string();
+        assert!(
+            error.contains("storage backend `disk`") && error.contains("does not exist"),
+            "{error}"
+        );
+
+        std::fs::write(dir.join("plain"), b"x").unwrap();
+        let file = LocalBackend {
+            name: "disk".into(),
+            path: dir.join("plain"),
+        };
+        let error = check_directory(&file).unwrap_err().to_string();
+        assert!(error.contains("is not a directory"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_the_engine_cannot_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("readonly");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let local = LocalBackend {
+            name: "disk".into(),
+            path: dir.clone(),
+        };
+        let result = check_directory(&local);
+        // A superuser writes through any mode bit; there is nothing to prove
+        // when this process can write the directory anyway.
+        let writable_anyway = std::fs::write(dir.join("anyway"), b"").is_ok();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        if writable_anyway {
+            return;
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("is not writable"), "{error}");
+    }
+
+    #[test]
+    fn an_embedding_program_is_refused_a_local_backend_by_name() {
+        let refusal = embedded_refusal(&metadata("/srv/files")).expect("refused");
+        assert!(
+            refusal.contains("storage backend `disk` is local"),
+            "{refusal}"
+        );
+        let s3: Metadata = serde_yaml::from_str(super::TEST_METADATA).expect("s3 metadata");
+        assert!(embedded_refusal(&s3).is_none());
+    }
+
+    /// Every statement carrying a download URL carries a day key; the marker
+    /// that keeps such a statement out of the SQL trace must see both kinds.
+    #[test]
+    fn both_signers_are_recognised_as_carrying_a_key() {
+        let registry = registry("/srv/files");
+        let attachment = registry.attachment("public.pet.photo").unwrap();
+        let sql = context(&registry).download_url_sql(attachment).unwrap();
+        assert!(carries_signing_key(&sql), "{sql}");
+        assert!(carries_signing_key("select donat.s3_presigned_url('x')"));
+        assert!(!carries_signing_key("select 1"));
     }
 }

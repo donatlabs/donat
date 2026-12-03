@@ -1,0 +1,20 @@
+kind: added
+area: storage
+body: >
+  File attachments can be kept on the engine's own disk: a `storage.yaml`
+  backend `kind: local` with an absolute `path` and no credentials. The engine
+  serves `PUT` and `GET /v1/files/{id}` itself, signed like the completion
+  call under the purposes `upload` and `download` (the download URL is still
+  signed per row in SQL), holds an upload to its size while it streams, and
+  answers every download as an attachment with `nosniff`, a sandboxing CSP and
+  `Cross-Origin-Resource-Policy` (`same-site`, or `cross-origin` when `cors`
+  declares browser origins). The claim gate, the per-session budget and the
+  collector work as they do on S3. `serve` refuses a directory that is
+  missing, not writable or without hard links; `validate` refuses a relative
+  path and a `public: true` column on a local backend, and `validate
+  --embedded` refuses a local backend outright. One engine, or several sharing
+  the directory as a volume.
+upgrade: >
+  Run `donat migrate` before serving a deployment that declares a `local`
+  backend: it adds `donat.file_signature` and `donat.file_url`, which the
+  download URL is built with.

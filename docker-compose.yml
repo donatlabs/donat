@@ -95,8 +95,9 @@ services:
     volumes:
       - postgres:/var/lib/postgresql/data
 
-  # Object storage. The engine has no local-disk backend: a browser uploads
-  # straight to this store with a presigned URL and downloads come from it too,
+  # Object storage, by choice: `kind: local` keeps files on the engine's disk
+  # instead (ADR declarative-saas/105). With a store, a browser uploads
+  # straight to it with a presigned URL and downloads come from it too,
   # so no file byte ever passes through the engine. Any S3-compatible store
   # works (S3 itself, SeaweedFS, Ceph RGW, MinIO…); this one is SeaweedFS,
   # Apache-2.0, so the example carries no copyleft service. Its one identity is
