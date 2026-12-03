@@ -85,6 +85,11 @@ impl CoreState {
         // registry and never notices this. One that does declare an attachment
         // but whose secret the host did not supply must fail here rather than
         // at the first request for a URL it cannot sign.
+        // A `local` backend's URLs are routes only `donat serve` mounts; an
+        // embedding program would hand out URLs nothing answers.
+        if let Some(refusal) = donat_storage::embedded_refusal(&metadata) {
+            return Err(PlanError::validation("storage", refusal));
+        }
         let storage = donat_storage::StorageRegistry::build_with(&metadata, &|name| {
             secrets.get(name).cloned()
         })

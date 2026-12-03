@@ -7,11 +7,13 @@ body: >
   call under the purposes `upload` and `download` (the download URL is still
   signed per row in SQL), holds an upload to its size while it streams, and
   answers every download as an attachment with `nosniff`, a sandboxing CSP and
-  `Cross-Origin-Resource-Policy: same-origin`. The claim gate, the per-session
-  budget and the collector work as they do on S3. `validate` and the boot
-  refuse a directory that is missing or not writable, and a `public: true`
-  column on a local backend. One engine, or several sharing the directory as a
-  volume.
+  `Cross-Origin-Resource-Policy` (`same-site`, or `cross-origin` when `cors`
+  declares browser origins). The claim gate, the per-session budget and the
+  collector work as they do on S3. `serve` refuses a directory that is
+  missing, not writable or without hard links; `validate` refuses a relative
+  path and a `public: true` column on a local backend, and `validate
+  --embedded` refuses a local backend outright. One engine, or several sharing
+  the directory as a volume.
 upgrade: >
   Run `donat migrate` before serving a deployment that declares a `local`
   backend: it adds `donat.file_signature` and `donat.file_url`, which the

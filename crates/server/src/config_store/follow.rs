@@ -293,7 +293,7 @@ async fn start_up_would_build(
     registry
         .attach_upstream_credentials(metadata, &state.default_url)
         .await?;
-    donat_storage::StorageRegistry::build(metadata)?;
+    donat_storage::StorageRegistry::build(metadata)?.check_directories()?;
     // And the engine itself, its catalogs read, against that registry.
     state.check_candidate(metadata.clone(), &registry).await
 }

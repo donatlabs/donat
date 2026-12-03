@@ -87,6 +87,11 @@ fn graphql(s: &donat_conformance::Running, user: &str, query: &str) -> Json {
 
 /// A suite whose `pet.photo` is kept in `dir`.
 fn suite(tag: &str, dir: &Directory) -> donat_conformance::Running {
+    suite_with(tag, dir, json!({}))
+}
+
+/// The same, with `extra_storage` merged into `storage.yaml`.
+fn suite_with(tag: &str, dir: &Directory, extra_storage: Json) -> donat_conformance::Running {
     let suite = Suite::new(&format!("files_local_{tag}"))
         .with_migrations()
         .env("DONAT_FILE_SIGNING_SECRET", SIGNING_SECRET)
@@ -123,17 +128,18 @@ fn suite(tag: &str, dir: &Directory) -> donat_conformance::Running {
             "media_types": ["image/png"]
         }),
     );
-    suite.set_storage(
-        serde_json::from_value(json!({
-            "backends": [{
-                "name": "disk",
-                "kind": "local",
-                "path": dir.path().to_str().unwrap()
-            }],
-            "signing": { "secret": { "value_from_env": "DONAT_FILE_SIGNING_SECRET" } }
-        }))
-        .expect("storage metadata"),
-    );
+    let mut storage = json!({
+        "backends": [{
+            "name": "disk",
+            "kind": "local",
+            "path": dir.path().to_str().unwrap()
+        }],
+        "signing": { "secret": { "value_from_env": "DONAT_FILE_SIGNING_SECRET" } }
+    });
+    for (key, value) in extra_storage.as_object().cloned().unwrap_or_default() {
+        storage[key] = value;
+    }
+    suite.set_storage(serde_json::from_value(storage).expect("storage metadata"));
     suite
 }
 
@@ -341,7 +347,8 @@ fn a_file_travels_from_an_engine_url_to_disk_to_a_protected_download() {
     );
     assert_eq!(
         header(&headers, "cross-origin-resource-policy"),
-        Some("same-origin")
+        Some("same-site"),
+        "no browser origin is declared, so only the engine's own site embeds it"
     );
     assert_eq!(header(&headers, "set-cookie"), None);
 
@@ -525,6 +532,14 @@ fn the_collector_removes_orphans_and_abandoned_uploads_from_disk() {
     all.sort();
     assert_eq!(dir.entries(), all);
 
+    // What a crash between the end of a write and its publish leaves: a
+    // staging file no row names, old enough not to be a write still running.
+    let leftover = format!("{orphan}.{abandoned}.part");
+    std::fs::File::create(dir.path().join(&leftover))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 86_400))
+        .unwrap();
+
     client(s.db_url())
         .batch_execute(
             "UPDATE donat.file_uploads SET claimed_at = now() - interval '3 days' \
@@ -568,36 +583,193 @@ fn validate(s: &donat_conformance::Running, metadata_dir: &Path) -> (bool, Strin
 }
 
 #[test]
-fn validate_refuses_a_directory_that_is_missing_or_not_writable() {
+fn validate_leaves_the_directory_to_serve_which_refuses_a_missing_one() {
     let dir = Directory::new("validate");
     let s = suite("validate", &dir);
     let metadata_dir = s.metadata_dir();
 
+    // `validate` runs where the files volume is often not mounted — a Helm
+    // pre-upgrade Job, a CI step — so it does not look at the directory.
+    std::fs::remove_dir_all(dir.path()).unwrap();
     let (ok, output) = validate(&s, &metadata_dir);
-    assert!(ok, "a writable directory validates: {output}");
+    assert!(ok, "validate does not probe the directory: {output}");
+
+    // `serve` does, and refuses by name.
+    let said = refused_boot(&s, &metadata_dir);
+    assert!(
+        said.contains("storage backend `disk`") && said.contains("does not exist"),
+        "serve names the backend and the problem: {said}"
+    );
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir.path()).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-        let writable_anyway = std::fs::write(dir.path().join("probe"), b"").is_ok();
-        let (ok, output) = validate(&s, &metadata_dir);
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         // A superuser writes through any mode bit; there is nothing to prove.
-        if !writable_anyway {
-            assert!(!ok, "a read-only directory must not validate: {output}");
+        if std::fs::write(dir.path().join("probe"), b"").is_err() {
+            let said = refused_boot(&s, &metadata_dir);
             assert!(
-                output.contains("storage backend `disk`") && output.contains("is not writable"),
-                "validate names the backend and the problem: {output}"
+                said.contains("storage backend `disk`") && said.contains("is not writable"),
+                "serve names the backend and the problem: {said}"
             );
         }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+}
 
-    std::fs::remove_dir_all(dir.path()).unwrap();
-    let (ok, output) = validate(&s, &metadata_dir);
-    assert!(!ok, "a missing directory must not validate: {output}");
+/// `serve` against `metadata_dir`: what it said before it exited. Panics if it
+/// kept serving.
+fn refused_boot(s: &donat_conformance::Running, metadata_dir: &Path) -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let output = Command::new(engine_binary())
+        .args(["--port", &port.to_string(), "--metadata-dir"])
+        .arg(metadata_dir)
+        .env(VALIDATE_SESSION_ENV.0, VALIDATE_SESSION_ENV.1)
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_FILE_SIGNING_SECRET", SIGNING_SECRET)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run donat");
+    let mut child = output;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if child.try_wait().expect("poll donat").is_some() {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the engine kept serving a directory it cannot use");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().expect("collect donat output");
     assert!(
-        output.contains("storage backend `disk`") && output.contains("does not exist"),
-        "validate names the backend and the problem: {output}"
+        !output.status.success(),
+        "serve must refuse, not exit cleanly"
+    );
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Recovery and the browser
+// ---------------------------------------------------------------------------
+
+/// Bytes on disk whose size never reached the row — the PUT stored them and
+/// then lost the database — are measured and recorded, by the completion call
+/// or by a retried PUT, instead of leaving an upload that can neither be
+/// written again nor claimed.
+#[test]
+fn bytes_stored_without_their_size_are_recovered() {
+    let dir = Directory::new("recover");
+    let s = suite("recover", &dir);
+    let forget = |id: &str| {
+        client(s.db_url())
+            .execute(
+                "UPDATE donat.file_uploads SET byte_size = NULL WHERE id::text = $1",
+                &[&id],
+            )
+            .expect("forget the size");
+    };
+    let recorded = |id: &str| -> Option<i64> {
+        client(s.db_url())
+            .query_one(
+                "SELECT byte_size FROM donat.file_uploads WHERE id::text = $1",
+                &[&id],
+            )
+            .unwrap()
+            .get(0)
+    };
+
+    // Through the completion call.
+    let upload = request_upload(&s, "u-1", PNG.len());
+    let id = upload["id"].as_str().unwrap().to_string();
+    assert_eq!(put_bytes(&s, &upload, PNG), 200);
+    forget(&id);
+    let (status, _) = s.request_url("POST", upload["complete_url"].as_str().unwrap(), b"", &[]);
+    assert_eq!(status, 204, "completion measures what is on disk");
+    assert_eq!(recorded(&id), Some(PNG.len() as i64));
+    let inserted = insert_pet(&s, "u-1", "Kit", &id);
+    assert!(
+        inserted.get("errors").is_none(),
+        "the claim succeeds: {inserted}"
+    );
+
+    // Through a retried PUT, which keeps the bytes that are there.
+    let upload = request_upload(&s, "u-1", PNG.len());
+    let id = upload["id"].as_str().unwrap().to_string();
+    assert_eq!(put_bytes(&s, &upload, PNG), 200);
+    forget(&id);
+    assert_eq!(put_bytes(&s, &upload, PNG), 409);
+    assert_eq!(recorded(&id), Some(PNG.len() as i64));
+    let inserted = insert_pet(&s, "u-1", "Rex", &id);
+    assert!(
+        inserted.get("errors").is_none(),
+        "the claim succeeds: {inserted}"
+    );
+}
+
+/// A deployment that declares browser origins expects a front end on another
+/// site to show these files, so the download lets it.
+#[test]
+fn declared_browser_origins_let_another_site_embed_a_download() {
+    let dir = Directory::new("cors");
+    let s = suite_with(
+        "cors",
+        &dir,
+        json!({ "cors": { "allow_origins": ["http://shop.example.com"] } }),
+    );
+    store_file(&s, "u-1", "Kit");
+    let (status, headers) = s.request_url_with_headers(
+        "GET",
+        &download_url(&s, "u-1"),
+        b"",
+        &[("Origin", "http://shop.example.com")],
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        header(&headers, "cross-origin-resource-policy"),
+        Some("cross-origin")
+    );
+    assert_eq!(
+        header(&headers, "access-control-allow-origin"),
+        Some("http://shop.example.com")
+    );
+    assert_eq!(header(&headers, "x-content-type-options"), Some("nosniff"));
+}
+
+/// An embedding program serves no `/v1/files` route, so a local backend's URLs
+/// would point at nothing: `validate --embedded` refuses it by name.
+#[test]
+fn validate_for_an_embedding_program_refuses_a_local_backend() {
+    let dir = Directory::new("embedded");
+    let s = suite("embedded", &dir);
+    let metadata_dir = s.metadata_dir();
+    let output = Command::new(engine_binary())
+        .args(["validate", "--embedded", "--metadata-dir"])
+        .arg(&metadata_dir)
+        .env("DONAT_DATABASE_URL", s.db_url())
+        .env("DONAT_FILE_SIGNING_SECRET", SIGNING_SECRET)
+        .output()
+        .expect("run donat validate --embedded");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "must refuse: {said}");
+    assert!(
+        said.contains("storage backend `disk` is local"),
+        "names the backend: {said}"
     );
 }

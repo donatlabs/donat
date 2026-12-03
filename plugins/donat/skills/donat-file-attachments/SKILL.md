@@ -107,9 +107,13 @@ signing:
   secret: { value_from_env: PETSHOP_FILE_SIGNING_SECRET }
 ```
 
-- The engine never creates the directory. `donat validate` and the boot refuse
-  one that is relative, missing, not a directory or not writable, naming the
-  backend — create it (and mount it as a volume in a container) first.
+- The engine never creates the directory — create it (and mount it as a volume
+  in a container) first. A relative path fails `donat validate`. Whether the
+  directory exists, is writable and takes hard links is checked by `serve` at
+  boot, by backend name — not by `validate`, which often runs where the volume
+  is not mounted (a Helm pre-upgrade Job, CI).
+- Not for an embedding program (the Go SDK): its URLs are routes only `donat
+  serve` mounts, and `validate --embedded` refuses it.
 - **One engine, or a shared volume.** Every replica must see the same
   directory. Two engines with two separate disks each hold half the files.
 - Back the directory up together with the database, like a bucket.
@@ -125,7 +129,10 @@ refuses the first one past the size, the `Content-Type` must be the one the URL
 was asked for, and an upload is written once. The completion call answers 204
 right away. Downloads always arrive as an attachment in a sandbox
 (`nosniff`, `Content-Security-Policy: sandbox`), so an uploaded HTML file is
-saved, never rendered. Moving to S3 later changes only `storage.yaml`.
+saved, never rendered. A front end on the engine's own site can show them in an
+`<img>`; one on another site needs its origin in `cors.allow_origins`, which
+also lets it embed them (`Cross-Origin-Resource-Policy: cross-origin`). Moving
+to S3 later changes only `storage.yaml`.
 
 ## The upload flow
 

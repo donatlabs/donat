@@ -29,11 +29,18 @@ I/O with a maintained library rather than hand-written path handling.
 ## Decision
 
 `storage.yaml` gains `kind: local` with one field, `path`: an absolute
-directory. It takes no credentials. `validate` and the boot refuse it, naming
-the backend, when the path is relative (at load), missing, not a directory, or
-not writable by the engine (a probe file is created and removed). The engine
-never creates the directory: one the operator did not make is one nobody backs
-up.
+directory. It takes no credentials. A relative path is refused at load, so by
+`validate` too. The directory itself is probed only by `serve`, at boot and
+before a configuration release is followed: it must exist, be a directory,
+take a file, and take a hard link (an upload is published with one, and some
+shared file systems refuse them) — each refused by name. `validate` does not
+probe it, because `validate` runs where the files volume is usually not
+mounted: the Helm chart's pre-upgrade Job, a CI step. The engine never creates
+the directory: one the operator did not make is one nobody backs up.
+
+An embedding program (the wasm core behind the Go SDK) is refused a local
+backend by name, in `validate --embedded` and when the core compiles its
+snapshot: the URLs point at `/v1/files/{id}`, which only `donat serve` mounts.
 
 **One signing scheme, not two.** The engine already issued one capability of
 its own — the completion URL — as `HMAC(day key, "<purpose>:<id>:<expires>")`
@@ -64,10 +71,16 @@ library removes what it wrote. Writes are fsynced before they are published.
 `Content-Disposition: attachment` (the stored name reduced to its last segment,
 control characters removed, an ASCII fallback and the RFC 8187 form),
 `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox;
-default-src 'none'`, `Cross-Origin-Resource-Policy: same-origin`,
+default-src 'none'`, `Cross-Origin-Resource-Policy`,
 `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`; the
 stored media type is served only when it reads as one. A refusal carries the
-same headers. Neither route reads a cookie, a token or a session: the signature
+same headers. The resource policy is `same-site` by default — a front end on
+`app.example.com` beside an engine on `api.example.com` can show an image —
+and `cross-origin` when `storage.yaml` `cors` declares browser origins, because
+a deployment that names another site's origin expects that site to embed its
+files (an S3 URL has no such limit either). The capability in the URL remains
+the whole authorization; the policy only keeps an unrelated site from
+embedding a URL it somehow obtained. Neither route reads a cookie, a token or a session: the signature
 is the whole authorization, as it is for the completion call. Only a claimed
 upload is downloadable.
 
@@ -77,7 +90,10 @@ over it is refused before a byte is read; a body without one, or one that lies,
 is refused at the first byte past the limit, and nothing is kept. The body must
 carry the media type the URL was requested for, as a presigned S3 URL binding
 `content-type` would require. The size the claim gate needs is the one the
-engine counted.
+engine counted. When bytes reached the disk but their size never reached the
+row (the database failed in between), the completion call — or a retried PUT,
+which keeps the bytes already there — measures the stored file and records it,
+so the upload stays claimable instead of refusing every retry.
 
 **Everything after the bytes is shared.** The pending row, the per-session
 budget, the claim gate, the collector and the size the gate requires are the
@@ -103,6 +119,8 @@ local directory.
 | Keep the tenant and attachment prefix in the disk key | The prefix exists for bucket policy and per-tenant erasure in a store. On disk it would put a caller-influenced string into a path for no operational gain; the row still records which attachment and session the file belongs to. |
 | Allow `public: true` on a local backend | An unsigned, permanent address on the API's own origin is a file server open to whoever holds a link, and no CDN fronts it. Refused at load; publishing stays on S3 with a `public_base_url`. |
 | Serve the stored media type inline | A caller chooses it; `text/html` inline on the API origin is a stored XSS. The bytes are always an attachment in a sandbox. |
+| Probe the directory in `validate` too | `validate` gates the Helm upgrade from a Job that does not mount the files volume, so every upgrade would be refused for a directory the serving pods do have. `serve` probes it where it matters. |
+| `Cross-Origin-Resource-Policy: same-origin` always | Breaks an `<img>` in a front end served from a sibling host or another declared origin, which an S3 deployment never had to think about. |
 | Refuse more than one replica | The engine cannot tell a shared volume from a local directory, and refusing a working deployment to prevent a misconfigured one is the wrong trade. Documented instead. |
 
 ## Consequences
@@ -121,5 +139,10 @@ excused by name in `.cargo/audit.toml` with the reachability argument (only the
 cloud builders' option parsing uses it, and none is built).
 
 A staging file can outlive a crash between the end of a write and its publish.
-The collector works from rows and never sees it; such a file is named
-`<id>.<uuid>.part` and is safe to delete by hand.
+No row names one, so the collector sweeps them separately: a `<id>.<uuid>.part`
+or a library `…#<n>` file older than a day is removed on each pass.
+
+Every statement whose download URL is signed in SQL carries a day key as a
+literal, `donat.file_url(` as much as `donat.s3_presigned_url(`; the SQL trace
+describes such a statement instead of printing it
+(`donat_storage::SIGNED_URL_SQL_MARKERS`).

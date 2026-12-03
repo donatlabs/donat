@@ -234,18 +234,31 @@ impl StorageRegistry {
     /// environment. Returns an empty registry when no table declares an
     /// attachment, in which case nothing downstream is mounted.
     ///
-    /// This is what `serve` and `validate` call, so it is also where a `local`
-    /// backend's directory is checked: it must exist, be a directory, and take
-    /// a file from this process. The engine never creates it — a directory the
-    /// operator did not make is one nobody backs up.
+    /// A `local` backend's directory is *not* checked here, because
+    /// `validate` builds this too, and `validate` runs where the files volume
+    /// is usually not mounted — a Helm pre-upgrade Job, a CI step. The serving
+    /// process checks it with [`StorageRegistry::check_directories`].
     pub fn build(metadata: &Metadata) -> Result<Self, StorageRegistryError> {
-        let registry = Self::build_with(metadata, &|name| std::env::var(name).ok())?;
-        for backend in registry.backends.values() {
-            if let Backend::Local(local) = backend {
-                check_directory(local)?;
-            }
+        Self::build_with(metadata, &|name| std::env::var(name).ok())
+    }
+
+    /// Check every `local` backend's directory, where the engine will serve
+    /// from it: it must exist, be a directory, take a file from this process,
+    /// and take a hard link (see [`check_directory`]). The engine never creates
+    /// it — a directory the operator did not make is one nobody backs up.
+    pub fn check_directories(&self) -> Result<(), StorageRegistryError> {
+        for local in self.local_backends() {
+            check_directory(local)?;
         }
-        Ok(registry)
+        Ok(())
+    }
+
+    /// The `local` backends some column uses.
+    pub fn local_backends(&self) -> impl Iterator<Item = &LocalBackend> {
+        self.backends.values().filter_map(|backend| match backend {
+            Backend::Local(local) => Some(local),
+            Backend::S3(_) => None,
+        })
     }
 
     /// The same, with the secrets supplied by the caller instead of read from
@@ -401,8 +414,34 @@ impl StorageRegistry {
     }
 }
 
+/// Why an embedding program cannot serve this metadata's attachments, if it
+/// cannot: a `local` backend some column uses. Its URLs point at
+/// `/v1/files/{id}`, a route only the engine's own server mounts — the
+/// embedded core would plan the URL and nothing would ever answer it.
+pub fn embedded_refusal(metadata: &Metadata) -> Option<String> {
+    let used: std::collections::BTreeSet<&str> = metadata
+        .attachments()
+        .map(|a| a.attachment.backend.as_str())
+        .collect();
+    metadata
+        .storage
+        .backends
+        .iter()
+        .find_map(|backend| match backend {
+            StorageBackend::Local(local) if used.contains(local.name.as_str()) => Some(format!(
+                "storage backend `{}` is local, which an embedding program cannot serve: its \
+             upload and download URLs are routes only `donat serve` mounts. Use an s3 backend",
+                local.name
+            )),
+            _ => None,
+        })
+}
+
 /// Whether a `local` backend's directory can hold files: it exists, it is a
-/// directory, and this process can create and remove a file in it.
+/// directory, this process can create and remove a file in it, and the file
+/// system takes a hard link — an upload is published with one, so that a
+/// second upload for the same id cannot replace the first, and some shared
+/// file systems refuse them.
 ///
 /// The probe is a configuration check rather than attachment I/O — it writes no
 /// byte anybody uploaded — so it uses `std::fs` and keeps this crate free of the
@@ -423,17 +462,22 @@ pub fn check_directory(local: &LocalBackend) -> Result<(), StorageRegistryError>
         std::process::id(),
         Uuid::new_v4()
     ));
-    match std::fs::OpenOptions::new()
+    if let Err(error) = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
     {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(error) => Err(refuse(format!("is not writable by the engine ({error})"))),
+        return Err(refuse(format!("is not writable by the engine ({error})")));
     }
+    let link = probe.with_extension("link");
+    let linked = std::fs::hard_link(&probe, &link);
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_file(&probe);
+    linked.map_err(|error| {
+        refuse(format!(
+            "does not support hard links, which publishing an upload needs ({error})"
+        ))
+    })
 }
 
 fn resolve_backend(
@@ -1113,6 +1157,17 @@ impl S3Backend {
     }
 }
 
+/// The SQL functions a statement calls with a day-scoped key as a literal.
+/// A statement containing any of them must not be written to a log.
+pub const SIGNED_URL_SQL_MARKERS: &[&str] = &["donat.s3_presigned_url(", "donat.file_url("];
+
+/// Whether a rendered statement carries signing material.
+pub fn carries_signing_key(sql: &str) -> bool {
+    SIGNED_URL_SQL_MARKERS
+        .iter()
+        .any(|marker| sql.contains(marker))
+}
+
 /// `'\x…'::bytea` — a key literal for a rendered statement.
 fn bytea_literal(bytes: &[u8; 32]) -> String {
     format!("'\\x{}'::bytea", hex(bytes))
@@ -1131,7 +1186,7 @@ mod stability_tests {
     use chrono::TimeZone;
     use donat_metadata::Metadata;
 
-    const TEST_METADATA: &str = r#"
+    pub(super) const TEST_METADATA: &str = r#"
 version: 3
 sources:
   - name: default
@@ -1496,19 +1551,39 @@ storage:
             path: dir.clone(),
         };
         let result = check_directory(&local);
+        // A superuser writes through any mode bit; there is nothing to prove
+        // when this process can write the directory anyway.
+        let writable_anyway = std::fs::write(dir.join("anyway"), b"").is_ok();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        // A superuser writes through any mode bit; there is nothing to prove.
-        if running_as_root() {
+        if writable_anyway {
             return;
         }
         let error = result.unwrap_err().to_string();
         assert!(error.contains("is not writable"), "{error}");
     }
 
-    fn running_as_root() -> bool {
-        std::env::var("USER")
-            .map(|user| user == "root")
-            .unwrap_or(false)
+    #[test]
+    fn an_embedding_program_is_refused_a_local_backend_by_name() {
+        let refusal = embedded_refusal(&metadata("/srv/files")).expect("refused");
+        assert!(
+            refusal.contains("storage backend `disk` is local"),
+            "{refusal}"
+        );
+        let s3: Metadata =
+            serde_yaml::from_str(super::stability_tests::TEST_METADATA).expect("s3 metadata");
+        assert!(embedded_refusal(&s3).is_none());
+    }
+
+    /// Every statement carrying a download URL carries a day key; the marker
+    /// that keeps such a statement out of the SQL trace must see both kinds.
+    #[test]
+    fn both_signers_are_recognised_as_carrying_a_key() {
+        let registry = registry("/srv/files");
+        let attachment = registry.attachment("public.pet.photo").unwrap();
+        let sql = context(&registry).download_url_sql(attachment).unwrap();
+        assert!(carries_signing_key(&sql), "{sql}");
+        assert!(carries_signing_key("select donat.s3_presigned_url('x')"));
+        assert!(!carries_signing_key("select 1"));
     }
 }

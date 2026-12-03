@@ -231,10 +231,18 @@ async fn complete_inner(
         // The engine measured the bytes itself as the PUT streamed them in, so
         // there is nothing left to ask a store. Answered all the same, so one
         // client works against either backend.
-        Some(Backend::Local(_)) => {
-            return match upload.byte_size {
-                Some(size) if size > 0 => StatusCode::NO_CONTENT.into_response(),
-                _ => (StatusCode::NOT_FOUND, "the object was not uploaded").into_response(),
+        Some(Backend::Local(local)) => {
+            if matches!(upload.byte_size, Some(size) if size > 0) {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            // The bytes may be on disk with their size never recorded — the
+            // PUT stored them and then lost the database. Measuring them here
+            // is the disk's equivalent of asking S3, and what lets the upload
+            // be claimed after all.
+            return match adopt_stored(&state, &upload, &spec, local).await {
+                Some(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+                Some(Err(response)) => response,
+                None => (StatusCode::NOT_FOUND, "the object was not uploaded").into_response(),
             };
         }
         None => return (StatusCode::NOT_FOUND, "unknown upload").into_response(),
@@ -423,6 +431,16 @@ async fn upload_inner(
     if upload.state != "pending" || upload.byte_size.is_some() {
         return (StatusCode::CONFLICT, "the upload already has its bytes").into_response();
     }
+    // Bytes stored by an earlier PUT whose size never reached the row: record
+    // them rather than refuse every retry, which would leave an upload that
+    // can neither be written nor claimed.
+    match adopt_stored(state, &upload, &spec, local).await {
+        Some(Ok(())) => {
+            return (StatusCode::CONFLICT, "the upload already has its bytes").into_response();
+        }
+        Some(Err(response)) => return response,
+        None => {}
+    }
     // The media type was checked against the column when the URL was minted;
     // the body must be what was declared, exactly as a presigned S3 URL that
     // binds `content-type` would require.
@@ -465,6 +483,10 @@ async fn upload_inner(
                 .into_response();
         }
         Err(DiskError::AlreadyExists) => {
+            // Another PUT for this id published first; its bytes stand.
+            if let Some(Err(response)) = adopt_stored(state, &upload, &spec, local).await {
+                return response;
+            }
             return (StatusCode::CONFLICT, "the upload already has its bytes").into_response();
         }
         Err(DiskError::Body) => {
@@ -492,6 +514,46 @@ async fn upload_inner(
         return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
     }
     StatusCode::OK.into_response()
+}
+
+/// Record the size of bytes already on disk for a pending upload whose row has
+/// none. `None` when nothing is stored; otherwise the outcome of recording.
+///
+/// Only bytes this engine wrote can be there — the key is the upload id and the
+/// write that put them there held them to this same limit — but the limit is
+/// applied again, so a file placed by hand cannot be claimed past it.
+async fn adopt_stored(
+    state: &SharedState,
+    upload: &Upload,
+    spec: &AttachmentLimits,
+    local: &donat_storage::LocalBackend,
+) -> Option<Result<(), Response>> {
+    let size = match file_disk::size(local, &upload.object_key).await {
+        Ok(Some(size)) => size,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(target: "donat::files", id = %upload.id, error = %error,
+                "cannot measure an upload on disk");
+            return Some(Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the upload could not be measured",
+            )
+                .into_response()));
+        }
+    };
+    if size == 0 || size > spec.max_bytes.min(upload.declared_bytes) {
+        return Some(Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the stored object exceeds the accepted size",
+        )
+            .into_response()));
+    }
+    match record_size(state, upload.id, size as i64).await {
+        Ok(()) => Some(Ok(())),
+        Err(message) => Some(Err(
+            (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+        )),
+    }
 }
 
 /// Record what the engine counted, once.
@@ -525,7 +587,7 @@ async fn download(
     headers: HeaderMap,
 ) -> Response {
     let mut response = download_inner(&state, id, capability).await;
-    protect(&mut response);
+    protect(&mut response, !state.storage.cors().is_empty());
     apply_cors(&state, &headers, &mut response);
     log_outcome("download", id, &response);
     response
@@ -583,7 +645,14 @@ async fn download_inner(state: &SharedState, id: Uuid, capability: Capability) -
 }
 
 /// The headers every answer of the download route carries, an error included.
-fn protect(response: &mut Response) {
+///
+/// `Cross-Origin-Resource-Policy` is `same-site` unless the deployment declared
+/// browser origins in `storage.yaml` `cors`: then a front end on another site is
+/// expected to show these files (an `<img>` of an avatar), and `cross-origin`
+/// is what lets it. The capability in the URL is still the whole authorization
+/// either way; the policy only stops an unrelated site from embedding a URL it
+/// somehow holds, which is all it can do.
+fn protect(response: &mut Response, cross_origin: bool) {
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -595,7 +664,11 @@ fn protect(response: &mut Response) {
     );
     headers.insert(
         "cross-origin-resource-policy",
-        HeaderValue::from_static("same-origin"),
+        HeaderValue::from_static(if cross_origin {
+            "cross-origin"
+        } else {
+            "same-site"
+        }),
     );
     // The capability is in the query string; a page that links onward must
     // not hand it to the next site.
@@ -816,6 +889,18 @@ pub async fn collect(state: &SharedState) -> anyhow::Result<usize> {
             reclaimed += progressed;
             if !drain_continues(batch, progressed) {
                 break;
+            }
+        }
+    }
+
+    // 3. On a `local` backend, staging files a crash left between the end of a
+    //    write and its publish. No row names them, so steps 1 and 2 never do.
+    for local in state.storage.local_backends() {
+        match file_disk::sweep_staging(local, file_disk::STAGING_GRACE).await {
+            Ok(removed) => reclaimed += removed,
+            Err(error) => {
+                tracing::warn!(backend = %local.name, error = %error,
+                    "cannot sweep staging files");
             }
         }
     }

@@ -12,8 +12,8 @@
 //! - a key is a `Path` the crate parses, which refuses `.` and `..` segments,
 //!   and every key handed to it here is an upload id (a uuid) besides.
 //!
-//! The directory is checked when the registry is built
-//! (`donat_storage::check_directory`); a store is opened per call, which costs
+//! The directory is checked when `serve` starts
+//! (`donat_storage::StorageRegistry::check_directories`); a store is opened per call, which costs
 //! one `canonicalize`, so no handle outlives a change of the directory.
 
 use axum::body::Bytes;
@@ -162,6 +162,103 @@ pub async fn read_all(backend: &LocalBackend, key: &str, limit: u64) -> Result<V
     Ok(result.bytes().await?.to_vec())
 }
 
+/// The size of a stored object, or `None` when there is none.
+pub async fn size(backend: &LocalBackend, key: &str) -> Result<Option<u64>, DiskError> {
+    let target = location(key)?;
+    let store = open(backend)?;
+    match store.head(&target).await {
+        Ok(meta) => Ok(Some(meta.size)),
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// How long a staging file may sit before the collector treats it as left
+/// over from a write that never finished. Far longer than any upload streams.
+pub const STAGING_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Remove staging files older than `older_than`: what a crash between the
+/// end of a write and its publish leaves behind. No row names one, so the
+/// row-driven collection never would. Returns how many were removed.
+///
+/// Two kinds, each matched by its exact shape and nothing else: this module's
+/// own `<uuid>.<uuid>.part`, listed and deleted through the store, and
+/// `LocalFileSystem`'s `<name>#<n>`, which the store hides from listings by
+/// design and so is removed directly.
+pub async fn sweep_staging(
+    backend: &LocalBackend,
+    older_than: std::time::Duration,
+) -> Result<usize, DiskError> {
+    let store = open(backend)?;
+    let cutoff = chrono::Utc::now()
+        - chrono::Duration::from_std(older_than).unwrap_or(chrono::Duration::days(1));
+    let mut removed = 0;
+    let mut listing = store.list(None);
+    let mut stale = Vec::new();
+    while let Some(meta) = listing.next().await {
+        let meta = meta?;
+        if is_own_staging(meta.location.as_ref()) && meta.last_modified < cutoff {
+            stale.push(meta.location);
+        }
+    }
+    for location in stale {
+        match store.delete(&location).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => removed += 1,
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let directory = backend.path.clone();
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(older_than)
+        .unwrap_or(std::time::UNIX_EPOCH);
+    removed += tokio::task::spawn_blocking(move || {
+        let mut removed = 0;
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_library_staging(&name) {
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified < cutoff);
+            if old && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    })
+    .await
+    .unwrap_or(0);
+    Ok(removed)
+}
+
+/// `<uuid>.<uuid>.part`, the staging name [`write_stream`] gives a body.
+fn is_own_staging(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".part") else {
+        return false;
+    };
+    let Some((target, request)) = stem.split_once('.') else {
+        return false;
+    };
+    Uuid::parse_str(target).is_ok() && Uuid::parse_str(request).is_ok()
+}
+
+/// `<uuid>#<n>` or `<uuid>.<uuid>.part#<n>`: `LocalFileSystem`'s own staging
+/// file for a write to one of ours.
+fn is_library_staging(name: &str) -> bool {
+    let Some((base, suffix)) = name.rsplit_once('#') else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && (Uuid::parse_str(base).is_ok() || is_own_staging(base))
+}
+
 /// Delete an object. One that is already gone counts as deleted: that is the
 /// state the caller wanted.
 pub async fn delete(backend: &LocalBackend, key: &str) -> Result<(), DiskError> {
@@ -273,6 +370,33 @@ mod tests {
             );
             assert!(matches!(delete(&backend, key).await, Err(DiskError::Key)));
         }
+        std::fs::remove_dir_all(&backend.path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_sweep_removes_old_staging_files_and_nothing_else() {
+        let backend = backend("sweep");
+        let live = Uuid::new_v4().to_string();
+        write_stream(&backend, &live, 10, body(&[b"live"]))
+            .await
+            .unwrap();
+        let own = format!("{}.{}.part", Uuid::new_v4(), Uuid::new_v4());
+        let library = format!("{}#1", Uuid::new_v4());
+        let foreign = "notes.txt".to_string();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        for name in [&own, &library, &foreign] {
+            let file = std::fs::File::create(backend.path.join(name)).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        // A staging file of a write that may still be running is spared.
+        let young = format!("{}.{}.part", Uuid::new_v4(), Uuid::new_v4());
+        std::fs::write(backend.path.join(&young), b"").unwrap();
+
+        let removed = sweep_staging(&backend, STAGING_GRACE).await.unwrap();
+        assert_eq!(removed, 2);
+        let mut expected = vec![live, foreign, young];
+        expected.sort();
+        assert_eq!(entries(&backend), expected);
         std::fs::remove_dir_all(&backend.path).unwrap();
     }
 
