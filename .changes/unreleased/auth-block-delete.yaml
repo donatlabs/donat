@@ -1,0 +1,9 @@
+kind: added
+area: auth
+body: >
+  `donat auth block --email <e>` stops a person signing in and ends their
+  sessions, keys and connected applications; `donat auth unblock` lets them
+  sign in again (what the block ended stays ended). `donat auth delete --email
+  <e> --confirm <e>` removes the person and everything of the engine's login
+  hanging off them, and prints their id for removing their memory and
+  approvals. People no longer need to be removed with SQL.

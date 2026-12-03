@@ -1,0 +1,6 @@
+kind: added
+area: cli
+body: >
+  `donat --version` prints the release the binary is. `/v1/version`, MCP's
+  `serverInfo` and the `donat_build_info` metric say the same; they used to
+  say 0.1.0 whatever the release.

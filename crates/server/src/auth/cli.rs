@@ -350,6 +350,47 @@ pub async fn revoke_key(database_url: &str, email: &str, name: &str) -> Result<S
     Ok(user.user_id)
 }
 
+/// Block or unblock a user. A blocked row signs nobody in, and every session,
+/// key and connected application it held is ended — within the few seconds a
+/// serving replica remembers one for. Nothing is deleted, but unblocking does
+/// not bring back what the block ended: the person signs in again, and a key
+/// is issued again.
+pub async fn set_blocked(database_url: &str, email: &str, blocked: bool) -> Result<String> {
+    let email = normalized(email)?;
+    let client = connect(database_url).await?;
+    let user = the_user(&client, &email).await?;
+    client
+        .execute(
+            "update donat.auth_user set blocked = $2 where user_id = $1",
+            &[&user.user_id, &blocked],
+        )
+        .await
+        .with_context(|| format!("blocking the user ({SCHEMA_HINT})"))?;
+    Ok(user.user_id)
+}
+
+/// Delete a user and everything of the engine's login that hangs off the
+/// row — sessions, keys, devices, grants, connected applications. `confirm`
+/// must repeat the address. What else the deployment keeps about the person
+/// (an agent's memory, approvals) is removed by its own command, under the
+/// user id this returns.
+pub async fn delete(database_url: &str, email: &str, confirm: &str) -> Result<String> {
+    let email = normalized(email)?;
+    if normalized(confirm).ok().as_deref() != Some(email.as_str()) {
+        bail!("--confirm must repeat the address `{email}`: deleting a person cannot be undone");
+    }
+    let client = connect(database_url).await?;
+    let user = the_user(&client, &email).await?;
+    client
+        .execute(
+            "delete from donat.auth_user where user_id = $1",
+            &[&user.user_id],
+        )
+        .await
+        .with_context(|| format!("deleting the user ({SCHEMA_HINT})"))?;
+    Ok(user.user_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

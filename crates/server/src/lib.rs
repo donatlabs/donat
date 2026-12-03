@@ -64,3 +64,13 @@ pub async fn mcp_gateway_list_tools(
 ) -> Result<(serde_json::Value, Vec<serde_json::Value>), String> {
     mcp::gateway::list_tools(upstream, authorization).await
 }
+
+/// The release this binary is: the tag the release workflow built it for
+/// (`DONAT_RELEASE_VERSION` at build time, without its `v`), else the crate's
+/// own version for a build from a working tree.
+pub fn version() -> &'static str {
+    match option_env!("DONAT_RELEASE_VERSION") {
+        Some(release) if !release.trim().is_empty() => release.trim().trim_start_matches('v'),
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}

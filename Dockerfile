@@ -5,7 +5,10 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release -p donat-server --bin donat
+# The release this image is (`v0.15.0`), passed by the release workflow:
+# `donat --version`, `/v1/version` and MCP's serverInfo say it.
+ARG DONAT_RELEASE_VERSION=
+RUN DONAT_RELEASE_VERSION="$DONAT_RELEASE_VERSION" cargo build --release -p donat-server --bin donat
 
 # The UI, built here so the image is one container and one process:
 # the engine serves these files itself (`DONAT_UI_DIR`), which is what puts
