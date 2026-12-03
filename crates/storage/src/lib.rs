@@ -1180,13 +1180,9 @@ fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// The S3 deployment the stability and local-backend tests share.
 #[cfg(test)]
-mod stability_tests {
-    use super::*;
-    use chrono::TimeZone;
-    use donat_metadata::Metadata;
-
-    pub(super) const TEST_METADATA: &str = r#"
+const TEST_METADATA: &str = r#"
 version: 3
 sources:
   - name: default
@@ -1213,6 +1209,12 @@ storage:
   signing:
     secret: { value_from_env: DONAT_TEST_STORAGE_SECRET }
 "#;
+
+#[cfg(test)]
+mod stability_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use donat_metadata::Metadata;
 
     fn registry() -> StorageRegistry {
         // Safety: the test process sets its own variables and never unsets them.
@@ -1570,8 +1572,7 @@ storage:
             refusal.contains("storage backend `disk` is local"),
             "{refusal}"
         );
-        let s3: Metadata =
-            serde_yaml::from_str(super::stability_tests::TEST_METADATA).expect("s3 metadata");
+        let s3: Metadata = serde_yaml::from_str(super::TEST_METADATA).expect("s3 metadata");
         assert!(embedded_refusal(&s3).is_none());
     }
 
