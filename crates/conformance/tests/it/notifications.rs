@@ -151,6 +151,7 @@ context:
         "channels": [{ "name": "telegram", "connector": "workspace_bot", "bot_username": "donat_test_bot" }],
         "notify": [
             { "on": "approval.requested", "to": "deciders", "via": ["telegram"] },
+            { "on": "approval.requested", "to": { "roles": ["staff"] }, "via": ["telegram"] },
             { "on": "approval.decided", "to": "requester", "via": ["telegram"] },
             { "on": "question.unanswered", "to": "readers", "via": ["telegram"] },
             { "on": "process.failed", "process": "refund_order", "to": { "roles": ["operator"] }, "via": ["telegram"] }
@@ -371,6 +372,15 @@ fn a_waiting_call_tells_its_deciders_and_its_decision_tells_the_one_who_asked() 
         vec![("manager".into(), "m1".into(), "1001".into())],
         "a reused code bound nothing"
     );
+    // Every /start is acknowledged, a bare one and one addressed to the bot
+    // too, and binds nothing without a code.
+    assert_eq!(deliver(&s, &update(7777, "/start"), SECRET), 200);
+    assert_eq!(
+        deliver(&s, &update(7777, "/start@donat_test_bot"), SECRET),
+        200
+    );
+    assert_eq!(deliver(&s, &update(7777, "/start not a code"), SECRET), 200);
+    assert_eq!(bindings(&s).len(), 1);
     // Another delivery to the bot keeps today's answer.
     assert_eq!(deliver(&s, &update(1001, "hello"), SECRET), 503);
     bind(&s, "staff", "s1", 2001);
@@ -460,8 +470,11 @@ fn a_waiting_call_tells_its_deciders_and_its_decision_tells_the_one_who_asked() 
         rows.contains(&row("question.unanswered", "1001", "sent")),
         "{rows:?}"
     );
+    // s1 reported it: never told of their own question, at any role.
     assert!(
-        rows.contains(&row("question.unanswered", "3001", "sent")),
+        !rows
+            .iter()
+            .any(|(event, address, _)| event == "question.unanswered" && address == "3001"),
         "{rows:?}"
     );
     let question = messages_to(&stub, 1001).pop().unwrap();
@@ -507,6 +520,17 @@ fn a_waiting_call_tells_its_deciders_and_its_decision_tells_the_one_who_asked() 
     assert_eq!(deliveries[0]["recipient_subject"], json!("m1"));
     assert_eq!(deliveries[0]["status"], json!("sent"));
     assert!(!log.to_string().contains("1001"), "{log}");
+    let confirmations = answered(&call_tool(
+        &s,
+        &person("manager", "m1"),
+        "list_notification_deliveries",
+        json!({ "event": "channel.connected" }),
+    ));
+    assert_eq!(
+        confirmations["deliveries"].as_array().map(Vec::len),
+        Some(4),
+        "{confirmations}"
+    );
     // Not a reader: the tool does not exist for them.
     let refused = call_tool(
         &s,
@@ -576,6 +600,11 @@ fn a_refused_send_is_tried_again_and_one_without_an_answer_is_never_repeated() {
     stub.hold(SEND);
     owed(&s, "ambiguous");
     assert!(stub.await_held(SEND, 1, Duration::from_secs(10)));
+    // Only the row being sent is claimed: what waits behind it stays pending,
+    // so a sender stopped now loses nothing it never tried.
+    owed(&s, "queued");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(state(&s, "queued").0, "pending");
     let deadline = Instant::now() + Duration::from_secs(10);
     while state(&s, "ambiguous").0 != "unknown" {
         assert!(Instant::now() < deadline, "the send never became unknown");
@@ -591,7 +620,7 @@ fn a_refused_send_is_tried_again_and_one_without_an_answer_is_never_repeated() {
     assert_eq!(state(&s, "after").0, "sent");
     // The held send is counted once it is answered; the next one after it.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while stub.count_for(SEND) < before + 2 {
+    while stub.count_for(SEND) < before + 3 {
         assert!(
             Instant::now() < deadline,
             "the stub never counted both sends"
@@ -601,7 +630,7 @@ fn a_refused_send_is_tried_again_and_one_without_an_answer_is_never_repeated() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         stub.count_for(SEND),
-        before + 2,
+        before + 3,
         "the ambiguous send was repeated"
     );
     assert_eq!(state(&s, "ambiguous"), ("unknown".to_string(), 1, None));
@@ -634,6 +663,40 @@ fn an_event_that_rolls_back_tells_nobody() {
         .unwrap()
         .get(0);
     assert_eq!(kept, 0);
+    assert_eq!(settled(&s), vec![]);
+
+    // A failed process is the exception: its failure is recorded even when
+    // the notice about it cannot be written.
+    bind(&s, "operator", "o1", 4001);
+    database(&s)
+        .batch_execute(
+            "ALTER TABLE donat.notification_delivery
+               ADD CONSTRAINT conformance_refuses_failures CHECK (event <> 'process.failed')",
+        )
+        .unwrap();
+    let (status, body) = s.post(
+        "/v1/graphql",
+        &json!({ "query": "mutation { start_refund(request_id: \"5d2c1f0e-3a1b-4c7d-8e9f-0a1b2c3d4e5f\") { request_id } }" }),
+        &person("staff", "s1"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("errors").is_none(), "{body}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let failed: i64 = database(&s)
+            .query_one(
+                "SELECT count(*) FROM donat.process_instances
+                  WHERE process_name = 'refund_order' AND status = 'failed'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        if failed == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the failure was never recorded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(settled(&s), vec![]);
 }
 

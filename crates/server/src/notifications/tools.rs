@@ -34,6 +34,15 @@ const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 100;
 /// The statuses a delivery may be in, in the order a refusal names them.
 const STATUSES: [&str; 4] = ["pending", "sent", "failed", "unknown"];
+/// The events a delivery may be of: the four a rule names, and the
+/// confirmation a chat is sent when it is connected.
+const EVENTS: [&str; 5] = [
+    NOTIFICATION_EVENTS[0],
+    NOTIFICATION_EVENTS[1],
+    NOTIFICATION_EVENTS[2],
+    NOTIFICATION_EVENTS[3],
+    "channel.connected",
+];
 
 fn annotations(title: &str, read_only: bool, destructive: bool) -> Json {
     json!({
@@ -99,7 +108,7 @@ fn deliveries_def() -> Json {
             "type": "object",
             "properties": {
                 "status": { "type": "string", "enum": STATUSES, "description": "Only deliveries in this status." },
-                "event": { "type": "string", "enum": NOTIFICATION_EVENTS, "description": "Only deliveries of this event." },
+                "event": { "type": "string", "enum": EVENTS, "description": "Only deliveries of this event." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "At most this many; 50 when left out." },
                 "after": { "type": "string", "description": "The `next` a previous call returned." }
             },
@@ -344,7 +353,7 @@ async fn deliveries(
 ) -> Result<Json, String> {
     let args = tool_arguments(params, &["status", "event", "limit", "after"])?;
     let status = one_of(&args, "status", &STATUSES)?;
-    let event = one_of(&args, "event", &NOTIFICATION_EVENTS)?;
+    let event = one_of(&args, "event", &EVENTS)?;
     let limit = match args.get("limit").filter(|value| !value.is_null()) {
         None => DEFAULT_LIMIT,
         Some(value) => value

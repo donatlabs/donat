@@ -154,7 +154,15 @@ pub enum NotificationRecipients {
     /// `deciders`, `requester` or `readers`.
     Named(String),
     /// `{ roles: [...] }`: the people of these roles, named exactly.
-    Roles { roles: Vec<String> },
+    Roles(RoleRecipients),
+}
+
+/// `{ roles: [...] }`, and nothing else: a misspelt key beside `roles` is
+/// refused rather than ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleRecipients {
+    pub roles: Vec<String>,
 }
 
 /// What a named recipient set means.
@@ -178,7 +186,7 @@ impl NotificationRecipients {
                 "readers" => Some(RecipientSet::Readers),
                 _ => None,
             },
-            Self::Roles { .. } => None,
+            Self::Roles(_) => None,
         }
     }
 }
@@ -293,7 +301,7 @@ pub fn problems(metadata: &Metadata) -> Vec<String> {
             continue;
         }
         match &rule.to {
-            NotificationRecipients::Roles { roles: listed } => {
+            NotificationRecipients::Roles(RoleRecipients { roles: listed }) => {
                 if listed.is_empty() {
                     problems.push(format!("{at} ({}): to.roles names no role", rule.on));
                 }

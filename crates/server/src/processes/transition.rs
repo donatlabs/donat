@@ -306,14 +306,50 @@ impl ProcessRuntime {
         transaction: &Transaction<'_>,
         instance_id: Uuid,
     ) -> anyhow::Result<()> {
-        crate::notifications::process_failed(
-            self.notifications.as_deref(),
+        // The deployment as it serves now: a release that changed the rules
+        // since this worker started is the one that decides.
+        let Some(serving) = &self.serving else {
+            return Ok(());
+        };
+        let engine = serving.engine_snapshot().await;
+        let Some(store) = engine
+            .notifications
+            .as_deref()
+            .filter(|store| store.tells_failures() && store.source == self.source_name)
+        else {
+            return Ok(());
+        };
+        // Under a savepoint: a notice that cannot be written is lost, and the
+        // failure it is about is still recorded.
+        transaction
+            .batch_execute("SAVEPOINT donat_tell_failure")
+            .await
+            .context("opening the savepoint of a failure notice")?;
+        match crate::notifications::process_failed(
+            Some(store),
             transaction,
             &self.source_name,
             instance_id,
         )
         .await
-        .context("telling who is told of a failed Process instance")?;
+        {
+            Ok(_) => transaction
+                .batch_execute("RELEASE SAVEPOINT donat_tell_failure")
+                .await
+                .context("releasing the savepoint of a failure notice")?,
+            Err(error) => {
+                tracing::error!(
+                    source = %self.source_name,
+                    %instance_id,
+                    %error,
+                    "a failed Process instance could not be told of; the failure is recorded"
+                );
+                transaction
+                    .batch_execute("ROLLBACK TO SAVEPOINT donat_tell_failure")
+                    .await
+                    .context("rolling back the savepoint of a failure notice")?;
+            }
+        }
         Ok(())
     }
 

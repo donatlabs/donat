@@ -2235,6 +2235,9 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
                 {
                     eprintln!("{warning}");
                 }
+                for warning in donat_server::notifications::advisories(&metadata) {
+                    eprintln!("{warning}");
+                }
             }
             require_consistent_metadata(&problems)?;
             return Ok(());

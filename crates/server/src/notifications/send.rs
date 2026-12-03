@@ -1,9 +1,10 @@
 //! The delivery loop: what is owed is sent, and what came of it is written
 //! down (spec 023, "How it is delivered").
 //!
-//! A pass claims the deliveries that are due with `for update skip locked`,
-//! and marks each `unknown` with one more attempt **before** anything is sent,
-//! in the claim's own statement: a send that is started and never recorded —
+//! A pass claims the deliveries that are due one at a time, with `for update
+//! skip locked`, each just before its own send, and marks it `unknown` with
+//! one more attempt in the claim's own statement: a send that is started and
+//! never recorded —
 //! the engine stopped, the connection dropped — stays `unknown` and is never
 //! sent again. A message is at most once (ADR declarative-saas/063): Telegram
 //! publishes no idempotency key, and a repeat is a second message. What the
@@ -12,9 +13,9 @@
 //! `failed` when it refused for good, with its status and never its body; and
 //! `unknown` when no answer came.
 //!
-//! The loop waits with [`crate::shutdown::idle`], so a draining deployment
-//! stops it between passes; a delivery claimed by a pass that was stopped is
-//! what `unknown` means. Deliveries older than 30 days, and codes a day past
+//! The loop waits with [`crate::shutdown::idle`], and a pass looks at the
+//! shutdown token before every send, so a draining deployment stops it after
+//! the send in flight; every delivery it did not reach stays `pending`. Deliveries older than 30 days, and codes a day past
 //! their expiry, are removed hourly.
 
 use std::time::{Duration, Instant};
@@ -32,7 +33,8 @@ use crate::state::{Engine, SharedState};
 pub(crate) const MAX_ATTEMPTS: i32 = 5;
 /// How long a delivery is kept, in days.
 pub(crate) const KEEP_DAYS: i32 = 30;
-/// How many deliveries one pass claims.
+/// How many deliveries one pass sends, one after another, before it looks at
+/// the clock again.
 const BATCH: i64 = 20;
 /// How many rows one sweep statement removes.
 const SWEEP_BATCH: i64 = 1_000;
@@ -50,17 +52,18 @@ const SEND_TIMEOUT_VARIABLE: &str = "DONAT_NOTIFICATION_SEND_TIMEOUT_MILLISECOND
 const RETRY: Duration = Duration::from_secs(30);
 const RETRY_VARIABLE: &str = "DONAT_NOTIFICATION_RETRY_MILLISECONDS";
 
-/// Claim what is due: marked `unknown` with one more attempt in the same
-/// statement, so nothing claimed is ever sent twice. `$1` the most rows.
+/// Claim the one delivery due first, just before it is sent: marked
+/// `unknown` with one more attempt in the same statement, so nothing claimed
+/// is ever sent twice, and nothing is marked that is not about to be sent.
 pub(crate) const CLAIM_STATEMENT: &str = "\
 update donat.notification_delivery d
    set status = 'unknown', attempts = d.attempts + 1, updated_at = now()
   from donat.notification_binding b
- where d.id in (select id from donat.notification_delivery
-                 where status = 'pending' and next_attempt_at <= now()
-                 order by next_attempt_at, id
-                 limit $1::bigint
-                 for update skip locked)
+ where d.id = (select id from donat.notification_delivery
+                where status = 'pending' and next_attempt_at <= now()
+                order by next_attempt_at, id
+                limit 1
+                for update skip locked)
    and b.id = d.binding_id
 returning d.id, d.channel, d.body, d.link, d.attempts, b.address";
 
@@ -178,7 +181,7 @@ async fn run(state: SharedState, shutdown: CancellationToken) {
                     }
                 }
             }
-            match pass(&state, &engine, &store).await {
+            match pass(&state, &engine, &store, &shutdown).await {
                 Ok(claimed) => full = claimed >= BATCH.unsigned_abs(),
                 Err(error) => {
                     tracing::warn!(target: "donat::notifications", %error, "a notification pass failed");
@@ -278,36 +281,45 @@ async fn pass(
     state: &SharedState,
     engine: &Engine,
     store: &NotificationStore,
+    shutdown: &CancellationToken,
 ) -> Result<u64, String> {
     let client = store
         .pool(engine)?
         .get()
         .await
         .map_err(|error| error.to_string())?;
-    let rows = client
-        .query(CLAIM_STATEMENT, &[&BATCH])
-        .await
-        .map_err(|error| error.to_string())?;
-    let claimed = rows
-        .iter()
-        .map(|row| Claimed {
+    let base = super::link_base(state, store);
+    let timeout = millis(SEND_TIMEOUT_VARIABLE, SEND_TIMEOUT);
+    let retry = millis(RETRY_VARIABLE, RETRY);
+    let mut claimed = 0;
+    // One at a time: a row is marked `unknown` only just before its own send,
+    // so a pass that is stopped — drained, killed — leaves every row it did
+    // not reach `pending`.
+    while claimed < BATCH.unsigned_abs() {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        let Some(row) = client
+            .query_opt(CLAIM_STATEMENT, &[])
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            break;
+        };
+        claimed += 1;
+        let delivery = Claimed {
             id: row.get("id"),
             channel: row.get("channel"),
             body: row.get("body"),
             link: row.get("link"),
             attempts: row.get("attempts"),
             address: row.get("address"),
-        })
-        .collect::<Vec<_>>();
-    let base = super::link_base(state, store);
-    let timeout = millis(SEND_TIMEOUT_VARIABLE, SEND_TIMEOUT);
-    let retry = millis(RETRY_VARIABLE, RETRY);
-    for delivery in &claimed {
+        };
         let outcome = send(
             state,
             engine,
             store,
-            delivery,
+            &delivery,
             base.as_deref(),
             timeout,
             retry,
@@ -329,7 +341,7 @@ async fn pass(
             tracing::warn!(target: "donat::notifications", id = %delivery.id, %error, "what came of a notification could not be recorded");
         }
     }
-    Ok(claimed.len() as u64)
+    Ok(claimed)
 }
 
 async fn send(

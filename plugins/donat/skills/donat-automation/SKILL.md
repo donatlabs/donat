@@ -358,6 +358,11 @@ readers: [owner]                         # who gets list_notification_deliveries
   (`notifications.source`, default the tenanted source or `default`): a
   notice is written in the same transaction as its event, and a send that
   got no answer is never repeated (`unknown` in the delivery log).
+- **`process.failed` in a tenanted deployment** reaches the tenant the
+  instance's caller session carries. An instance started with none — by a
+  cron trigger, or a start as a fixed role — belongs to no tenant, and its
+  failure reaches nobody; `validate` warns. Start such a process with an
+  `invoke` that binds the tenant variable when its failures must be told.
 - Telling a business's own customers ("text the client their order
   shipped") is still a process calling a connector — not this file.
 

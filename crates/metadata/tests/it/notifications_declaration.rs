@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use donat_metadata::notifications::{NotificationRecipients, RecipientSet};
+use donat_metadata::notifications::{NotificationRecipients, RecipientSet, RoleRecipients};
 use donat_metadata::{LoadError, load_metadata_dir};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -133,9 +133,9 @@ fn a_complete_declaration_loads() {
     assert_eq!(declared.notify[0].to.named(), Some(RecipientSet::Deciders));
     assert_eq!(
         declared.notify[3].to,
-        NotificationRecipients::Roles {
+        NotificationRecipients::Roles(RoleRecipients {
             roles: vec!["operator".to_string()]
-        }
+        })
     );
     assert_eq!(
         donat_metadata::notifications::notification_source(
@@ -334,4 +334,14 @@ fn an_engine_notification_table_is_never_tracked() {
         ),
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+#[test]
+fn a_key_beside_roles_is_refused_not_ignored() {
+    let error = load_metadata_dir(&deployment(
+        MCP,
+        "channels: [{ name: telegram, connector: workspace_bot, bot_username: workspace_bot }]\nnotify:\n  - { on: approval.decided, to: { roles: [operator], rols: [manager] }, via: [telegram] }\nlink_base: https://x.example.com\n",
+    ))
+    .expect_err("an unknown key is refused");
+    assert!(matches!(error, LoadError::Yaml { .. }), "{error:?}");
 }

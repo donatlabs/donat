@@ -233,3 +233,15 @@ code as it is.
   channel's bot is answered `200` whether or not it bound.
 - **Erasure.** `donat memory forget --subject` also removes the person's
   bindings, codes and deliveries when the tables are in its database.
+- **Review fixes (PR #159).** A role a rule names on `approval.requested` is,
+  like a decider, never told of the person's own call, and a question's
+  readers never include the person who reported it. A process failure is the
+  one event whose notice is written under a savepoint: a notice that cannot be
+  written is logged and lost, and the failure is still recorded; the rules
+  that decide it are the engine's serving now. The sender claims one delivery
+  at a time, just before its send, and looks at the shutdown token before
+  each, so a stopped sender leaves everything it did not try `pending`. Every
+  `/start` to a channel's bot — bare, `/start@<bot>`, with or without a valid
+  code — is answered `200`. In a tenanted deployment `validate` warns that a
+  process instance started with no caller session belongs to no tenant and
+  its failure reaches nobody.

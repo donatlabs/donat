@@ -5,10 +5,10 @@ expression: CLAIM_STATEMENT
 update donat.notification_delivery d
    set status = 'unknown', attempts = d.attempts + 1, updated_at = now()
   from donat.notification_binding b
- where d.id in (select id from donat.notification_delivery
-                 where status = 'pending' and next_attempt_at <= now()
-                 order by next_attempt_at, id
-                 limit $1::bigint
-                 for update skip locked)
+ where d.id = (select id from donat.notification_delivery
+                where status = 'pending' and next_attempt_at <= now()
+                order by next_attempt_at, id
+                limit 1
+                for update skip locked)
    and b.id = d.binding_id
 returning d.id, d.channel, d.body, d.link, d.attempts, b.address

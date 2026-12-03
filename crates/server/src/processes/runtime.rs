@@ -83,9 +83,10 @@ pub struct ProcessRuntime {
     /// Where a person connects their own account at a connector instance,
     /// and how a tenant is spelled (ADR declarative-saas/102).
     pub(crate) person_accounts: Arc<super::activity::PersonAccounts>,
-    /// Who is told when an instance fails, written in the transaction that
-    /// fails it (spec 023). Nothing without `notifications.yaml`.
-    pub(crate) notifications: Option<Arc<crate::notifications::NotificationStore>>,
+    /// The serving state, read at the moment an instance fails for who is
+    /// told of it (spec 023): the rules of the engine serving now, not of the
+    /// one this worker started under. Nothing outside the serving binary.
+    pub(crate) serving: Option<crate::state::SharedState>,
 }
 
 /// Releases the instance when the worker is done with it, however it ends.
@@ -191,7 +192,7 @@ pub fn build_process_runtime_with_activity_executor(
         activity_executor,
         in_flight: Arc::new(Mutex::new(HashSet::new())),
         person_accounts: Arc::default(),
-        notifications: None,
+        serving: None,
     })
 }
 
@@ -300,7 +301,7 @@ pub async fn spawn(
     });
     for runtime in &mut runtimes {
         runtime.person_accounts = Arc::clone(&person_accounts);
-        runtime.notifications = engine.notifications.clone();
+        runtime.serving = Some(state.clone());
     }
 
     let poll_interval = process_poll_interval();

@@ -362,6 +362,37 @@ pub fn boot_problem(metadata: &Metadata, auth: Option<&crate::auth::AuthConfig>)
     })
 }
 
+/// What `donat validate` says about `notifications.yaml` without refusing it.
+///
+/// A process instance carries no tenant of its own: the tenant it belongs to
+/// is the one its caller session carries. In a tenanted deployment an instance
+/// started with no caller session — by a schedule, or by a start that names a
+/// fixed role and no person — belongs to no tenant, and its failure reaches
+/// nobody, since every binding is in a tenant.
+pub fn advisories(metadata: &Metadata) -> Vec<String> {
+    let Some(declared) = &metadata.notifications else {
+        return Vec::new();
+    };
+    if metadata.tenancy.is_none() {
+        return Vec::new();
+    }
+    declared
+        .notify
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule.on == PROCESS_FAILED)
+        .map(|(index, rule)| {
+            format!(
+                "warning: $.notifications: notify[{index}] ({PROCESS_FAILED}) in a tenanted deployment tells of an instance in the tenant its caller session carries; an instance started with no caller session (a cron trigger, a start as a fixed role) belongs to no tenant, and its failure reaches nobody{}",
+                rule.process
+                    .as_ref()
+                    .map(|process| format!(" (process `{process}`)"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
 impl NotificationStore {
     /// The store of the deployment's notifications, or nothing when it
     /// declares no `notifications.yaml` or the source's database was not read
@@ -454,7 +485,12 @@ impl NotificationStore {
         let mut recipients = BTreeSet::new();
         for rule in &declared.notify {
             match (&rule.to, rule.to.named()) {
-                (donat_metadata::notifications::NotificationRecipients::Roles { roles }, _) => {
+                (
+                    donat_metadata::notifications::NotificationRecipients::Roles(
+                        donat_metadata::notifications::RoleRecipients { roles },
+                    ),
+                    _,
+                ) => {
                     recipients.extend(roles.iter().cloned());
                     for role in roles {
                         for channel in &rule.via {
@@ -653,13 +689,24 @@ pub(crate) async fn approval_requested<C: GenericClient + Sync>(
             }
         }
     }
+    // A role a rule names is told of the waiting call too — but, like a
+    // decider, never the person who asked: they know.
+    for (role, channel) in store
+        .requested
+        .roles
+        .roles
+        .iter()
+        .zip(&store.requested.roles.channels)
+    {
+        deciders.push(role, channel);
+    }
     let title = tool_title(&engine.metadata, tool);
     deliver(
         client,
         &store.statements.approval_requested,
         APPROVAL_REQUESTED,
         &deciders,
-        &store.requested.roles,
+        &Pairs::default(),
         &[],
         &[&id, &title],
     )
@@ -719,12 +766,13 @@ pub(crate) async fn question_unanswered<C: GenericClient + Sync>(
     let Some(store) = &engine.notifications else {
         return Ok(0);
     };
+    // Readers and roles, never the person who reported it.
     deliver(
         client,
         &store.statements.question,
         QUESTION_UNANSWERED,
-        &Pairs::default(),
         &store.unanswered,
+        &Pairs::default(),
         &[],
         &[&id],
     )
@@ -794,6 +842,37 @@ mod tests {
         insta::assert_snapshot!("notify_disconnect", disconnect_statement(None));
         insta::assert_snapshot!("notify_bound", bound_statement(None));
         insta::assert_snapshot!("notify_deliveries", deliveries_statement(None));
+    }
+
+    #[test]
+    fn a_failure_rule_in_a_tenanted_deployment_is_an_advisory() {
+        let mut metadata: Metadata =
+            serde_json::from_value(serde_json::json!({ "version": 3, "sources": [] }))
+                .expect("metadata");
+        metadata.notifications = Some(
+            serde_json::from_value(serde_json::json!({
+                "notify": [
+                    { "on": "process.failed", "process": "refund_order", "to": { "roles": ["operator"] }, "via": ["telegram"] },
+                    { "on": "approval.decided", "to": "requester", "via": ["telegram"] }
+                ]
+            }))
+            .expect("notifications"),
+        );
+        assert!(advisories(&metadata).is_empty(), "no tenancy, no advisory");
+        metadata.tenancy = Some(
+            serde_yaml::from_str(
+                "source: default\nvariable: X-Donat-Tenant-Id\nkey: tenant_id\nregistry:\n  table: { schema: public, name: store }\n  key: id\n  status: { column: status, serving: [active] }\n",
+            )
+            .expect("tenancy"),
+        );
+        let said = advisories(&metadata);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with(
+                "warning: $.notifications: notify[0] (process.failed) in a tenanted deployment"
+            ) && said[0].ends_with("(process `refund_order`)"),
+            "{said:?}"
+        );
     }
 
     #[test]

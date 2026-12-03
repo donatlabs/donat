@@ -50,18 +50,54 @@ select 'channel.connected', encode(u.code_hash, 'hex'), b.channel, b.id, b.subje
 on conflict (event, item, binding_id) do nothing
 returning binding_id";
 
-/// The code of a `/start <code>` message, when the delivery is one.
-fn start_code(update: &Json) -> Option<(&str, i64)> {
-    let message = update.get("message")?;
-    let text = message.get("text")?.as_str()?;
-    let chat = message.get("chat")?.get("id")?.as_i64()?;
-    let code = text.strip_prefix("/start ")?.trim();
+/// What a delivery to a channel's bot is, as far as binding goes.
+#[derive(Debug, PartialEq, Eq)]
+enum Start<'a> {
+    /// Not a `/start` message: the route answers as it always did.
+    Other,
+    /// A `/start` — bare, `/start@<bot>`, or with something that is not a
+    /// code: acknowledged, and nothing is bound.
+    NoCode,
+    /// `/start <code>` (or `/start@<bot> <code>`) in chat `chat`.
+    Code { code: &'a str, chat: i64 },
+}
+
+/// Read a Telegram update as a `/start`.
+fn start_of(update: &Json) -> Start<'_> {
+    let Some(text) = update
+        .get("message")
+        .and_then(|message| message.get("text"))
+        .and_then(Json::as_str)
+    else {
+        return Start::Other;
+    };
+    let Some(rest) = text.strip_prefix("/start") else {
+        return Start::Other;
+    };
+    // `/start@<bot>`: Telegram's spelling of a command meant for one bot.
+    let rest = match rest.strip_prefix('@') {
+        Some(addressed) => addressed
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, after)| after),
+        None if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest,
+        // `/startle` is not `/start`.
+        None => return Start::Other,
+    };
+    let code = rest.trim();
+    let chat = update
+        .get("message")
+        .and_then(|message| message.get("chat"))
+        .and_then(|chat| chat.get("id"))
+        .and_then(Json::as_i64);
     let valid = !code.is_empty()
         && code.len() <= MAX_CODE
         && code
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'));
-    valid.then_some((code, chat))
+    match chat {
+        Some(chat) if valid => Start::Code { code, chat },
+        _ => Start::NoCode,
+    }
 }
 
 /// Answer a verified delivery to `instance` that is a `/start <code>` to a
@@ -81,7 +117,12 @@ pub(crate) async fn receive(state: &SharedState, instance: &str, body: &[u8]) ->
         return None;
     }
     let update: Json = serde_json::from_slice(body).ok()?;
-    let (code, chat) = start_code(&update)?;
+    let (code, chat) = match start_of(&update) {
+        Start::Other => return None,
+        // Acknowledged, so Telegram does not send it again; nothing to bind.
+        Start::NoCode => return Some(StatusCode::OK.into_response()),
+        Start::Code { code, chat } => (code, chat),
+    };
     let confirmation = match super::link_base(state, &store) {
         Some(base) => format!("Connected to {base}. You will be told here what waits for you."),
         None => "Connected. You will be told here what waits for you.".to_string(),
@@ -121,21 +162,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_a_start_message_with_a_code_binds() {
+    fn every_start_is_acknowledged_and_only_a_code_binds() {
         let update = |text: &str| json!({ "update_id": 1, "message": { "message_id": 1, "date": 1, "chat": { "id": -42 }, "text": text } });
+        let code = |code| Start::Code { code, chat: -42 };
+        assert_eq!(start_of(&update("/start abc_123-X")), code("abc_123-X"));
+        assert_eq!(start_of(&update("/start@donat_bot abc")), code("abc"));
+        assert_eq!(start_of(&update("/start")), Start::NoCode);
+        assert_eq!(start_of(&update("/start ")), Start::NoCode);
+        assert_eq!(start_of(&update("/start@donat_bot")), Start::NoCode);
+        assert_eq!(start_of(&update("/start a b")), Start::NoCode);
         assert_eq!(
-            start_code(&update("/start abc_123-X")),
-            Some(("abc_123-X", -42))
+            start_of(&update(&format!("/start {}", "a".repeat(65)))),
+            Start::NoCode
         );
-        assert_eq!(start_code(&update("/start")), None);
-        assert_eq!(start_code(&update("/start ")), None);
-        assert_eq!(start_code(&update("hello")), None);
-        assert_eq!(start_code(&update("/start a b")), None);
-        assert_eq!(
-            start_code(&update(&format!("/start {}", "a".repeat(65)))),
-            None
-        );
-        assert_eq!(start_code(&json!({ "update_id": 1 })), None);
+        assert_eq!(start_of(&update("hello")), Start::Other);
+        assert_eq!(start_of(&update("/startle")), Start::Other);
+        assert_eq!(start_of(&json!({ "update_id": 1 })), Start::Other);
     }
 
     #[test]
