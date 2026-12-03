@@ -2407,6 +2407,7 @@ async fn run(secret_references: std::collections::BTreeMap<String, String>) -> a
             iam: None,
             quotas: None,
             scim: None,
+            notifications: None,
             cubes: Vec::new(),
             knowledge: Default::default(),
         },

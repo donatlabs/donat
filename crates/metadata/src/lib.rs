@@ -19,6 +19,7 @@ mod phone;
 pub mod quotas;
 pub mod recurrence;
 mod roles;
+pub mod notifications;
 pub mod scim;
 pub mod skills;
 pub mod supervision;
@@ -80,6 +81,7 @@ pub use recurrence::{
     parse_window_seconds, validate_recurrence_declarations,
 };
 pub use roles::{declared_roles, role_admitted, select_permissions};
+pub use notifications::NotificationsMetadata;
 pub use scim::ScimMetadata;
 pub use tenancy::{
     ColumnBinding, CrossTenantRead, SharedAccess, SubjectBinding, TableScope, TenancyBinding,

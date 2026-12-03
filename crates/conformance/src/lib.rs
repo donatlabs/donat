@@ -917,6 +917,7 @@ fn default_metadata_with_configuration(
         iam: None,
         quotas: None,
         scim: None,
+        notifications: None,
         cubes: Vec::new(),
         knowledge: Default::default(),
     }
