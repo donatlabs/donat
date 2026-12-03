@@ -124,11 +124,33 @@ pub enum OriginSpec {
     /// becomes the same immutable [`Origin`] every other connector renders
     /// against.
     DeploymentOrigin { key: &'static str },
+    /// A compile-time constant origin a deployment may replace with its own,
+    /// from one configuration key: a provider that publishes a self-hosted
+    /// server speaking its API (Telegram's local Bot API server).
+    FixedUnlessConfigured { origin: Origin, key: &'static str },
 }
 
 impl OriginSpec {
     pub fn fixed(origin: &str) -> Result<Self, OperationError> {
         Origin::parse(origin).map(Self::Fixed)
+    }
+
+    /// A fixed origin, unless the deployment configures `key`: the provider's
+    /// own server by default, the deployment's server speaking its API when it
+    /// names one.
+    pub fn fixed_unless_configured(
+        origin: &str,
+        key: &'static str,
+    ) -> Result<Self, OperationError> {
+        if key.is_empty() {
+            return Err(OperationError::new(
+                "a configurable origin must name its configuration key",
+            ));
+        }
+        Ok(Self::FixedUnlessConfigured {
+            origin: Origin::parse(origin)?,
+            key,
+        })
     }
 
     /// The deploy-time declarative connector's origin, read from one
@@ -196,6 +218,7 @@ impl OriginSpec {
             Self::Fixed(_) => None,
             Self::TemplatedHost(template) => Some(template.variable()),
             Self::DeploymentOrigin { key } => Some(key),
+            Self::FixedUnlessConfigured { key, .. } => Some(key),
         }
     }
 
@@ -238,6 +261,10 @@ impl OriginSpec {
                 })?;
                 Origin::parse(value)
             }
+            Self::FixedUnlessConfigured { origin, key } => match configuration.get(key) {
+                Some(value) => Origin::parse(value),
+                None => Ok(origin.clone()),
+            },
         }
     }
 }

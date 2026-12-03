@@ -93,7 +93,7 @@ use crate::sdk::webhook::WebhookVerifier;
 pub const NAME: &str = "telegram";
 
 /// The SemVer core of this connector's contract.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.1.0";
 
 /// "All queries to the Telegram Bot API must be served over HTTPS."
 const ORIGIN: &str = "https://api.telegram.org";
@@ -102,11 +102,29 @@ const ORIGIN: &str = "https://api.telegram.org";
 /// word 'bot' to your token."
 pub const TOKEN_PREFIX: &str = "bot";
 
+/// The input `message.send` takes a link in: sent, it is one inline keyboard
+/// button that opens it.
+pub const BUTTON_URL: &str = "button_url";
+
+/// What that button says.
+pub const BUTTON_TEXT: &str = "Open";
+
+/// The deploy-time setting that sends this instance's requests to a Bot API
+/// server of the deployment's own instead of Telegram's: "If you switch to a
+/// local Bot API server, your bot will be able to ... The Bot API server
+/// source code is available at telegram-bot-api"
+/// (<https://core.telegram.org/bots/api#using-a-local-bot-api-server>). Left
+/// out, every request goes to `https://api.telegram.org`.
+pub const BOT_API_ORIGIN: &str = "bot_api_origin";
+
 /// This connector's static declaration (spec 010 §4).
 pub fn connector() -> &'static Connector {
     static CONNECTOR: LazyLock<Connector> = LazyLock::new(|| {
         let mut builder = Connector::declare(NAME, VERSION)
-            .origin(OriginSpec::fixed(ORIGIN).expect("Telegram's published origin is valid"))
+            .origin(
+                OriginSpec::fixed_unless_configured(ORIGIN, BOT_API_ORIGIN)
+                    .expect("Telegram's published origin is valid"),
+            )
             .credential(CredentialSpec::for_plan(
                 AuthPlan::api_key_path_segment(TOKEN_PREFIX)
                     .expect("Telegram's published token prefix is valid"),
@@ -260,11 +278,31 @@ fn common(builder: OperationBuilder) -> OperationBuilder {
 fn operations() -> Result<Vec<Operation>, OperationError> {
     // "Use this method to send text messages. On success, the sent Message is
     // returned."
+    //
+    // `reply_markup` is "Additional interface options. A JSON-serialized
+    // object for an inline keyboard", and an `InlineKeyboardButton` with `url`
+    // is "HTTP or tg:// URL to be opened when the button is pressed". It is
+    // sent only when `button_url` is given: one button, "Open", that opens a
+    // link and decides nothing (spec 023).
     let message_send = common(Operation::post("message.send", "/sendMessage"))
         .body(JsonTemplate::object([
             ("chat_id", JsonTemplate::input("chat_id")),
             ("text", JsonTemplate::input("text")),
+            (
+                "reply_markup",
+                JsonTemplate::when_given(
+                    BUTTON_URL,
+                    JsonTemplate::object([(
+                        "inline_keyboard",
+                        JsonTemplate::array([JsonTemplate::array([JsonTemplate::object([
+                            ("text", JsonTemplate::literal(serde_json::json!(BUTTON_TEXT))),
+                            ("url", JsonTemplate::input(BUTTON_URL)),
+                        ])])]),
+                    )]),
+                ),
+            ),
         ]))
+        .declared_input(BUTTON_URL, ValueScalar::String, Required::No)
         .success_statuses([StatusCode::OK])
         .output_pointer(
             "message_id",
