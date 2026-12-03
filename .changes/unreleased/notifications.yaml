@@ -20,6 +20,12 @@ upgrade: >
   `donat.notification_binding`, `notification_code` and
   `notification_delivery`.
 env:
-  - { name: DONAT_NOTIFICATION_POLL_MILLISECONDS, change: added, note: Optional; how often due notifications are sent, 1000 when unset. }
-  - { name: DONAT_NOTIFICATION_SEND_TIMEOUT_MILLISECONDS, change: added, note: Optional; a send with no answer in this time is recorded unknown and never repeated, 10000 when unset. }
-  - { name: DONAT_NOTIFICATION_RETRY_MILLISECONDS, change: added, note: Optional; the first backoff after a provider 429/5xx, doubled each time, 30000 when unset. }
+  - name: DONAT_NOTIFICATION_POLL_MILLISECONDS
+    change: added
+    note: Optional. How often due notifications are sent; 1000 when unset.
+  - name: DONAT_NOTIFICATION_SEND_TIMEOUT_MILLISECONDS
+    change: added
+    note: Optional. A send with no answer in this time is recorded unknown and never repeated; 10000 when unset.
+  - name: DONAT_NOTIFICATION_RETRY_MILLISECONDS
+    change: added
+    note: Optional. The first backoff after a provider 429 or 5xx, doubled each time; 30000 when unset.
