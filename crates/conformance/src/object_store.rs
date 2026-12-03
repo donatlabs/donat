@@ -1,10 +1,10 @@
 //! The S3-compatible object store the file-attachment suites run against.
 //!
 //! It is a real S3-compatible store (SeaweedFS) from
-//! `docker-compose.conformance.yml`, not a double. The
-//! engine has no local-disk backend, so "the upload worked" has to mean an
-//! actual S3 implementation accepted our presigned URL — a hand-written stub
-//! could only prove the signature is canonical by our own reading of the spec.
+//! `docker-compose.conformance.yml`, not a double: "the upload worked" has to
+//! mean an actual S3 implementation accepted our presigned URL — a
+//! hand-written stub could only prove the signature is canonical by our own
+//! reading of the spec.
 //!
 //! Two buckets, matching how a deployment would separate them: one private, and
 //! one served anonymously for attachments declared public.
