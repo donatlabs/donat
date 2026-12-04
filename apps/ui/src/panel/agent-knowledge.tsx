@@ -196,7 +196,11 @@ function Knowledge({ tools }: { tools: ReadonlySet<string> }): ReactElement {
     ...(offers.examples ? [{ value: 'examples' as const, label: 'Examples', count: count(examples, queries.length) }] : []),
     ...(offers.instructions ? [{ value: 'rules' as const, label: 'Rules', count: count(instructions, rules.length) }] : []),
     ...(offers.skills ? [{ value: 'skills' as const, label: 'Skills', count: count(skills, skillList.length) }] : []),
-    ...(offers.schema ? [{ value: 'data' as const, label: 'Data', count: count(schema, items.length) }] : []),
+    // A deployment that describes no table to its agents (`context.data:
+    // false`, a hosted console) has no Data view at all, not an empty one.
+    ...(offers.schema && !(schema.status === 'ready' && schema.data.schema.trim() === '')
+      ? [{ value: 'data' as const, label: 'Data', count: count(schema, items.length) }]
+      : []),
     ...(tries ? [{ value: 'try' as const, label: 'Try a question' }] : []),
   ];
   const [search, setSearch] = useSearchParams();

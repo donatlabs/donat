@@ -2189,6 +2189,21 @@ pub struct McpContext {
     /// reports to the roles it names as readers (ADR api-surfaces/035).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unanswered: Option<crate::unanswered::McpUnanswered>,
+    /// Whether `describe_schema` and `get_context` describe the tables the
+    /// role's tools reach. `false` for a deployment whose tools are the whole
+    /// contract — a hosted console whose tables are its own workings, not
+    /// the caller's data: its agents are served the rules, examples and
+    /// skills, and no table, column or relationship. Default `true`.
+    #[serde(default = "describes_data", skip_serializing_if = "is_true")]
+    pub data: bool,
+}
+
+fn describes_data() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// `context.store_query` in `mcp.yaml`: which roles may store a question with

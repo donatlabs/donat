@@ -116,6 +116,16 @@ describe('KnowledgeScreen', () => {
     expect(screen.queryByTestId('knowledge-stat-Rules')).toBeNull();
   });
 
+  it('has no Data view for a deployment that describes no table to its agents', async () => {
+    // `context.data: false` (a hosted console): describe_schema answers an empty schema.
+    stubMcp({ tools: [...CONTEXT, 'store_query'], calls: { ...answers, describe_schema: () => ok({ schema: '' }) } });
+    knowledge();
+    await examplesTable();
+    await waitFor(() =>
+      expect(screen.getAllByRole('tab').slice(0, 3).map((tab) => tab.textContent)).toEqual(['Examples2', 'Rules2', 'Try a question']),
+    );
+  });
+
   it('shows every rule as a row, its id beside it, cut until shown whole', async () => {
     stubMcp({ tools: CONTEXT, calls: answers });
     knowledge();
