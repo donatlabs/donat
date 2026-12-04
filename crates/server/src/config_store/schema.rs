@@ -97,6 +97,85 @@ pub fn canonical_type(declared: &str) -> Result<String, String> {
     ))
 }
 
+/// Whether a column of type `live` can take `declared` with every value it
+/// holds unchanged: a wider integer, a longer or unbounded `varchar`, a
+/// `numeric` with more digits before the point (the same after it), or an
+/// unbounded `numeric`.
+pub fn widens(live: &str, declared: &str) -> bool {
+    let integer = |t: &str| match t {
+        "smallint" => Some(2),
+        "integer" => Some(4),
+        "bigint" => Some(8),
+        _ => None,
+    };
+    let varchar = |t: &str| {
+        t.strip_prefix("character varying(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|n| n.parse::<u32>().ok())
+    };
+    let numeric = |t: &str| {
+        let inside = t.strip_prefix("numeric(")?.strip_suffix(')')?;
+        let mut parts = inside.split(',').map(|n| n.trim().parse::<u32>().ok());
+        let precision = parts.next()??;
+        let scale = parts.next().unwrap_or(Some(0))?;
+        Some((precision, scale))
+    };
+    if let (Some(from), Some(to)) = (integer(live), integer(declared)) {
+        return to > from;
+    }
+    if integer(live).is_some() && declared == "numeric" {
+        return true;
+    }
+    if let Some(from) = varchar(live) {
+        return declared == "text" || varchar(declared).is_some_and(|to| to >= from);
+    }
+    if let Some((precision, scale)) = numeric(live) {
+        return declared == "numeric"
+            || numeric(declared).is_some_and(|(p, s)| s == scale && p >= precision);
+    }
+    false
+}
+
+/// Whether a step makes a column required: a contract step, made once the
+/// release that declares it required is served (the release before may
+/// still insert rows without it), and counted at the check without being
+/// made ([`count_only`]).
+pub fn makes_required(step: &str) -> bool {
+    step.starts_with("DO $donat$ DECLARE empty bigint;") && step.contains(" SET NOT NULL;")
+}
+
+/// A step that makes a column required, as the count alone: refuses with the
+/// number of rows without a value, makes nothing.
+pub fn count_only(step: &str) -> Option<String> {
+    if !makes_required(step) {
+        return None;
+    }
+    let (counted, _) = step.rsplit_once("END IF; ")?;
+    Some(format!("{counted}END IF; END $donat$"))
+}
+
+/// Above how many rows a type that rewrites the table is not changed in
+/// place: the rewrite holds the table locked, so it is not served, for as
+/// long as it takes.
+pub const REWRITE_ROWS: i64 = 100_000;
+
+/// The SQLSTATE a column made required raises while a row has no value in it.
+pub const ROWS_WITHOUT_A_VALUE: &str = "DN002";
+
+/// Make a column required, in one statement that counts the rows without a
+/// value and refuses, saying how many, unless there are none.
+fn made_required(schema: &str, name: &str, column: &str) -> String {
+    let table = format!("{}.{}", ident(schema), ident(name));
+    format!(
+        "DO $donat$ DECLARE empty bigint; BEGIN \
+         SELECT count(*) INTO empty FROM {table} WHERE {col} IS NULL; \
+         IF empty > 0 THEN RAISE EXCEPTION USING ERRCODE = '{ROWS_WITHOUT_A_VALUE}', \
+         MESSAGE = format('%s rows of {name} have no value in {column}; give them one with a data change first', empty); \
+         END IF; ALTER TABLE {table} ALTER COLUMN {col} SET NOT NULL; END $donat$",
+        col = ident(column)
+    )
+}
+
 /// The `DEFAULT` expression for a declared default.
 fn default_sql(column: &str, value: &serde_json::Value) -> Result<String, String> {
     use serde_json::Value;
@@ -315,18 +394,27 @@ pub fn plan(
                         Some(live) => {
                             let declared = canonical_type(&column.column_type).unwrap_or_default();
                             if !declared.is_empty() && live.data_type != declared {
-                                refusals.push(format!(
-                                    "`{qualified}`: column `{}` is {} in the database and declared {declared}; changing a column's type is not done by the applier yet",
-                                    column.name, live.data_type
-                                ));
+                                if widens(&live.data_type, &declared) {
+                                    // Every value the column holds is one the
+                                    // new type holds as it is.
+                                    steps.push(format!(
+                                        "ALTER TABLE {table_sql} ALTER COLUMN {} TYPE {declared}",
+                                        ident(&column.name)
+                                    ));
+                                } else {
+                                    refusals.push(format!(
+                                        "`{qualified}`: column `{}` is {} in the database and declared {declared}, which does not hold every value it may hold; add a column of the new type that is renamed_from it (the values are copied), and drop the old one once it is not served",
+                                        column.name, live.data_type
+                                    ));
+                                }
                             }
                             let required =
                                 is_required(column, entry.primary_key.contains(&column.name));
                             if required && live.nullable {
-                                refusals.push(format!(
-                                    "`{qualified}`: column `{}` may be empty in the database and is declared required; making a column required is not done by the applier yet",
-                                    column.name
-                                ));
+                                // Required from now on: refused, with the
+                                // count, while a row has no value — checked
+                                // and made in one statement.
+                                steps.push(made_required(&schema, &name, &column.name));
                             } else if !required && !live.nullable {
                                 steps.push(format!(
                                     "ALTER TABLE {table_sql} ALTER COLUMN {} DROP NOT NULL",
@@ -1201,6 +1289,45 @@ async fn plan_tables(
         }
     }
     let owned: Vec<TableEntry> = owned.into_iter().cloned().collect();
+    // An integer widened in place rewrites the table under a lock that stops
+    // it being served: not done on a large one.
+    let mut rewrites = Vec::new();
+    for entry in &owned {
+        let (schema, name) = (
+            entry.table.schema().to_string(),
+            entry.table.name().to_string(),
+        );
+        let Some(existing) = live.get(&(schema.clone(), name.clone())) else {
+            continue;
+        };
+        for column in &entry.columns {
+            let Some(live_column) = existing.iter().find(|live| live.name == column.name) else {
+                continue;
+            };
+            let declared = canonical_type(&column.column_type).unwrap_or_default();
+            let integer = matches!(live_column.data_type.as_str(), "smallint" | "integer");
+            if integer
+                && declared != live_column.data_type
+                && widens(&live_column.data_type, &declared)
+            {
+                let rows: i64 = client
+                    .query_one(
+                        "SELECT greatest(c.reltuples, 0)::bigint FROM pg_catalog.pg_class c
+                           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                          WHERE n.nspname = $1 AND c.relname = $2",
+                        &[&schema, &name],
+                    )
+                    .await?
+                    .get(0);
+                if rows > REWRITE_ROWS {
+                    rewrites.push(format!(
+                        "`{schema}.{name}`: column `{}` would be widened by rewriting the table's ~{rows} rows, which stops it being served while it runs; add a column of the new type that is renamed_from it instead",
+                        column.name
+                    ));
+                }
+            }
+        }
+    }
     // How many values each column a release drops still holds.
     let mut counts: HashMap<(String, String, String), i64> = HashMap::new();
     for entry in &owned {
@@ -1246,6 +1373,7 @@ async fn plan_tables(
         }
         Err(more) => refusals.extend(more),
     }
+    refusals.extend(rewrites);
     // Indexes are built after the transaction: whatever the plans put
     // where, they go last.
     let (later, mut steps): (Vec<String>, Vec<String>) =
@@ -1258,9 +1386,17 @@ async fn plan_tables(
     })
 }
 
-/// A step as a person reads it: a guarded drop by the drop it makes.
+/// What the database said, rather than the client's bare "db error".
+fn database_said(error: &tokio_postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(db) => db.message().to_string(),
+        None => error.to_string(),
+    }
+}
+
+/// A step as a person reads it: a guarded one by the statement it makes.
 pub fn shown(step: &str) -> &str {
-    if destroys(step) {
+    if step.starts_with("DO $donat$") {
         step.rsplit_once("END IF; ")
             .and_then(|(_, rest)| rest.strip_suffix("; END $donat$"))
             .unwrap_or(step)
@@ -1287,9 +1423,13 @@ pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<App
     for step in &in_transaction {
         if let Err(error) = transaction.batch_execute(step).await {
             return Ok(if is_passing(&error) {
-                Applied::Retry(format!("`{}`: {error}", shown(step)))
+                Applied::Retry(format!("`{}`: {}", shown(step), database_said(&error)))
             } else {
-                Applied::Refused(vec![format!("`{}` failed: {error}", shown(step))])
+                Applied::Refused(vec![format!(
+                    "`{}` failed: {}",
+                    shown(step),
+                    database_said(&error)
+                )])
             });
         }
     }
@@ -1322,7 +1462,8 @@ pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<App
                     ))
                     .await;
                 return Ok(Applied::Refused(vec![format!(
-                    "the check {constraint} on {table} is broken by rows already there ({error}); it was not added"
+                    "the check {constraint} on {table} is broken by rows already there ({}); it was not added",
+                    database_said(&error)
                 )]));
             }
             done.push(step.clone());
@@ -1349,12 +1490,17 @@ pub async fn execute(database_url: &str, steps: &[String]) -> anyhow::Result<App
         match outcome {
             Ok(()) => done.push(step.clone()),
             Err(error) if is_passing(&error) => {
-                return Ok(Applied::Retry(format!("`{}`: {error}", shown(step))));
+                return Ok(Applied::Retry(format!(
+                    "`{}`: {}",
+                    shown(step),
+                    database_said(&error)
+                )));
             }
             Err(error) => {
                 return Ok(Applied::Refused(vec![format!(
-                    "`{}` failed: {error}",
-                    shown(step)
+                    "`{}` failed: {}",
+                    shown(step),
+                    database_said(&error)
                 )]));
             }
         }
@@ -1427,8 +1573,51 @@ primary_key: [id]
     }
 
     #[test]
+    fn a_column_made_required_is_counted_at_the_check_and_made_later() {
+        let step = made_required("public", "pets", "name");
+        assert!(makes_required(&step));
+        assert!(!destroys(&step));
+        let count = count_only(&step).unwrap();
+        assert!(count.contains(r#"WHERE "name" IS NULL"#), "{count}");
+        assert!(!count.contains("SET NOT NULL"), "{count}");
+        assert_eq!(
+            shown(&step),
+            r#"ALTER TABLE "public"."pets" ALTER COLUMN "name" SET NOT NULL"#
+        );
+        assert!(count_only("ALTER TABLE x ADD COLUMN y text").is_none());
+    }
+
+    #[test]
+    fn a_type_is_widened_only_when_every_value_fits() {
+        for (from, to) in [
+            ("smallint", "integer"),
+            ("integer", "bigint"),
+            ("integer", "numeric"),
+            ("character varying(20)", "text"),
+            ("character varying(20)", "character varying(40)"),
+            ("numeric(10,2)", "numeric(12,2)"),
+            ("numeric(10,2)", "numeric"),
+        ] {
+            assert!(widens(from, to), "{from} -> {to}");
+        }
+        for (from, to) in [
+            ("bigint", "integer"),
+            ("text", "character varying(20)"),
+            ("character varying(40)", "character varying(20)"),
+            ("numeric(10,2)", "numeric(12,3)"),
+            ("numeric(12,2)", "numeric(10,2)"),
+            ("text", "integer"),
+            ("numeric", "numeric(10,2)"),
+        ] {
+            assert!(!widens(from, to), "{from} -> {to}");
+        }
+    }
+
+    #[test]
     fn what_would_hurt_the_rows_or_the_serving_release_is_refused_with_why() {
-        let refusals = plan(
+        // Widening and making required are steps; the required one counts
+        // the rows without a value first, in the statement that makes it.
+        let steps = plan(
             &[table(PETS)],
             &live(&[
                 ("id", "integer", false),
@@ -1438,13 +1627,36 @@ primary_key: [id]
                 ("legacy", "text", true),
             ]),
         )
-        .unwrap_err();
-        assert_eq!(refusals.len(), 2, "{refusals:?}");
-        assert!(refusals[0].contains("column `id` is integer in the database and declared bigint"));
-        assert!(
-            refusals[1]
-                .contains("column `name` may be empty in the database and is declared required")
+        .unwrap();
+        assert_eq!(
+            steps[0],
+            r#"ALTER TABLE "public"."pets" ALTER COLUMN "id" TYPE bigint"#
         );
+        assert!(steps[1].contains(r#"WHERE "name" IS NULL"#), "{}", steps[1]);
+        assert!(
+            steps[1].contains(r#"ALTER COLUMN "name" SET NOT NULL"#),
+            "{}",
+            steps[1]
+        );
+        // Narrowing is refused, with what to do instead.
+        let refusals = plan(
+            &[table(PETS)],
+            &live(&[
+                ("id", "bigint", false),
+                ("name", "text", false),
+                ("price", "numeric(12,2)", true),
+                ("born", "timestamp with time zone", true),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(
+            refusals[0].contains(
+                "column `price` is numeric(12,2) in the database and declared numeric(10,2)"
+            ),
+            "{refusals:?}"
+        );
+        assert!(refusals[0].contains("renamed_from"), "{refusals:?}");
         // `legacy`, in the database and not declared, is left alone.
 
         let required = table(

@@ -322,8 +322,46 @@ projects that already have them.
    statement that locks the table, counts again and reads the mark again,
    and drops only if nothing changed since the count (otherwise SQLSTATE
    `DN001`: the release is refused, or a waiting drop kept and said). `DROP
-   TABLE` without `CASCADE`: a foreign key from another table refuses it. *Not yet:* type changes, data
-   changes, the scratch check. Formerly not yet: `checks`, renames,
+   TABLE` without `CASCADE`: a foreign key from another table refuses it. *Widened types and required
+   columns (built after table drops):* a column whose declared type holds
+   every value its type in the database may hold is altered (`smallint` →
+   `integer` → `bigint`, an integer → `numeric`, `varchar(n)` → a longer
+   `varchar` or `text`, `numeric(p,s)` → more digits before the point or an
+   unbounded `numeric`); any other type change — a narrowing — is refused
+   with what to do instead (a new column `renamed_from` the old one). An integer widened in place
+   rewrites the table under its lock, so above ~100,000 rows it is refused
+   (a new column `renamed_from` it instead). A column declared required that
+   may be empty in the database is counted at the check — after the
+   release's data changes, so one release may fill it and require it — and
+   refused with the count (SQLSTATE `DN002`) while a row has no value; it is
+   made required (`SET NOT NULL`, counted again in the same statement) once
+   the release is served, on the applier's next look, as drops are — the
+   release before it may still insert rows without the column. A
+   refusal now quotes the database's own message. *Data changes (built):*
+   `data/<n>-<slug>.sql` documents run once each, in path order, after the
+   schema's additive steps and the release's check, before its drops, over
+   `DONAT_DATA_CHANGE_DATABASE_URL` — a login role the deployment creates
+   with rights on the application's tables only. The applier refuses one
+   that, or any role it is a member of (inherited or not, since `SET ROLE`
+   reaches it), is a superuser, bypasses row security, belongs to
+   `pg_read_server_files`, `pg_write_server_files` or
+   `pg_execute_server_program`, may use the `donat_config` or `donat`
+   schemas, or may create in any schema (a function a trigger would run as
+   whoever writes the table next). Not `SET ROLE` inside the
+   applier's session, which the SQL could `RESET`: the bound is the
+   database's whatever the SQL says. Each is recorded in
+   `donat_config.data_change`, `started` before and `done` after its
+   transaction committed; a failed one is rolled back and forgotten
+   — unless part of it committed (SQL that says `COMMIT`; asked of the
+   database by transaction id), when it stays `started`; one left `started`
+   refuses the release until `donat config data-change
+   --forget <path>`, and one that ran and changed is refused (add a new
+   one). A release with data changes and no such role is refused. *The scratch check:* not
+   built, by decision — platform/011: every refusal is planned before
+   anything changes, what runs before the check is additive, data changes
+   roll back, destructive and contract steps run after it under their lock;
+   a scratch copy would need `CREATEDB` and `pg_dump`, which hosted roles do
+   not have, and would add only running the release's tests first. Formerly not yet: `checks`, renames,
    confirmed destructive steps, data changes, the scratch check. Because only
    additive steps run, a release refused after them leaves new tables or
    columns that the serving release does not read. Every check that does not

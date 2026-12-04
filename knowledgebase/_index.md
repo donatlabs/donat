@@ -58,7 +58,12 @@ the engine's own database, edited by the roles a release names as editors
 (panel, MCP); a table's shape is declared and migrations are derived; only a
 separate applier makes a release current, and serving swaps without a
 restart. Accepted; design in `specs/022`.
-**Status: draft, August 2026; 009 proposed November 2026; 010 accepted December 2026.**
+[[platform/decisions/011-a-release-is-checked-against-the-live-database-not-a-scratch-copy|011]]:
+the applier checks a release on the live database: every refusal is planned
+first, only additive steps precede the check, and data changes roll back.
+There is no scratch copy, which would need `CREATEDB` and `pg_dump`; the gap
+is running a release's tests before it is applied.
+**Status: draft, August 2026; 009 proposed November 2026; 010 and 011 accepted December 2026.**
 
 ### [[platform/research-multitenancy-elsewhere|Multitenancy elsewhere]]
 What Hasura, Supabase/PostgREST and Nile do about tenants, written to check the

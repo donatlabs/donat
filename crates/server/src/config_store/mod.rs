@@ -7,6 +7,7 @@
 //! current one by writing it into a private directory and handing that to the
 //! existing loader, so every reader the loader has keeps working unchanged.
 
+pub mod data_change;
 pub mod db;
 pub mod documents;
 pub mod init;

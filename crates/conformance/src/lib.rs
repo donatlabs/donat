@@ -4111,6 +4111,7 @@ mod tests {
             "column_masks",
             "commands",
             "config_connectors",
+            "config_data",
             "config_editors",
             "config_publish",
             "config_schema",
